@@ -84,7 +84,8 @@ deliverables of the spike brief:
   row is marked `behaviour_matches`, because no test here ran against NeeView output. A test ID
   resolves only to a test every lane runs: a function under a `test` attribute, not ignored or
   conditionally compiled, in a source file that a target `cargo metadata` reports as tested
-  (and that keeps the test harness) reaches through `mod` declarations. The check reads source;
+  (and that keeps the test harness) reaches through `mod` declarations. Only the built-in
+  `#[test]` counts. The check reads source;
   it does not ask the harness what it registered.
 - Pending: 135 P0 rows wait on `phase-1` and 600 P1 rows on `phase-2`. That is the bound: the
   validator refuses a pending milestone that is unknown, already done, or later than the tier's
@@ -112,30 +113,32 @@ deliverables of the spike brief:
 - Hostile input: a save file is limited to 256 MiB and a profile to 512 MiB and 100,000
   entries, counted after decompression; a backup archive is limited to 256 MiB as stored, checked
   before it is parsed, because the ZIP reader allocates the ZIP64 end record's extensible data
-  whole and that record lies inside the archive; the archive must start at the first byte, as
-  NeeView writes it, so the reader never scans for a shifted start; a backup's entry count is taken from its end
+  whole and that record lies inside the archive; ZIP offsets are read as counted from the first
+  byte, as NeeView writes them, so the reader never scans for a shifted origin; a backup's entry count is taken from its end
   record and its central directory is read one header at a time, so nothing is indexed before
   the cap;
   nesting is limited to 128 levels in both JSON readers; values of the wrong shape are reported,
   never indexed into.
 - Applying over an earlier import: library records merge. `UserSetting.json` replaces what
-  `UserSettingTools.Restore` replaces when NeeView imports it: settings when the file has a
-  `Config` object, every command binding, and drag actions when it has that table, so a value
-  the newer file no longer sets returns to its default instead of lingering. A file with a value
-  of the wrong type, which NeeView cannot deserialise, resets nothing; its readable values are staged and a
-  note says so. A source with scripts but no settings file updates script bindings as NeeView
-  does when it reads the script folder again: a binding the user changed outlives a new header.
-  Under a replaced command table the bindings of a script the source does not carry are left as
-  they were, and script and theme files are only added. Tests:
+  `UserSettingTools.Restore` replaces when NeeView imports it: every setting (a file without
+  `Config` restores defaults), every command binding, and drag actions when the file has that
+  table, so a value the newer file no longer sets returns to its default instead of lingering.
+  A file with a value of the wrong type, which NeeView cannot deserialise, stages and resets
+  nothing; the report lists what was wrong and says so. The check is as complete as the reader's
+  type checks: the 52 properties carried as raw JSON are not checked. A source with scripts but
+  no settings file updates script bindings as NeeView does when it reads the script folder
+  again: gestures and the argument the user changed outlive a new header. Under a replaced
+  command table the bindings of a script the source does not carry are left as they were, and
+  script and theme files are only added. Tests:
   `a_later_settings_file_replaces_what_an_earlier_one_staged`,
   `a_settings_file_replaces_only_the_tables_neeview_restores_from_it`,
-  `a_settings_file_neeview_would_refuse_resets_nothing`,
+  `a_settings_file_neeview_cannot_load_stages_and_resets_nothing`,
   `a_script_folder_read_again_keeps_the_bindings_the_user_set`.
 - Script files are decoded as upstream's `StreamReader` does, by UTF-8, UTF-16 or UTF-32
   byte-order mark, before their header is read for default bindings.
 - Tests: 177 added (`lt-core` 5, `lt-catalog` 6, `lt-settings` 92, `xtask` 74).
   The push gate (`tools/rust_coverage_gate.sh`, changed lines against `origin/main`) reports
-  98%: 10,210 lines, 103 missed. `lt-core` and `lt-catalog` are at 100%; the lowest files are
+  98%: 10,354 lines, 105 missed. `lt-core` and `lt-catalog` are at 100%; the lowest files are
   `xtask/src/main.rs` (the 10-line binary entry point, 0%) and
   `crates/lt-settings/src/neeview/report.rs` (96.2%, the failing-writer branch of five
   `writeln!` calls).
