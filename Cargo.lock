@@ -4490,6 +4490,12 @@ dependencies = [
 [[package]]
 name = "lt-fx"
 version = "0.1.0"
+dependencies = [
+ "lt-core",
+ "lt-raster",
+ "pollster 0.4.0",
+ "wgpu",
+]
 
 [[package]]
 name = "lt-heif"

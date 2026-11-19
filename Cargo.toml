@@ -14,9 +14,13 @@ gpui-kit = { version = "=0.10.0", features = ["profiler"] }
 image = { version = "0.25", default-features = false }
 # A version beside the path keeps cargo-deny's wildcard ban satisfied.
 lt-core = { path = "crates/lt-core", version = "0.1.0" }
+lt-fx = { path = "crates/lt-fx", version = "0.1.0" }
 lt-provider-zip = { path = "providers/zip", version = "0.1.0" }
 lt-raster = { path = "crates/lt-raster", version = "0.1.0" }
 lt-source = { path = "crates/lt-source", version = "0.1.0" }
+pollster = "0.4"
+# Matches the wgpu that GPUI's Linux renderer pins, so one copy is built.
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "gles"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"
