@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedSender;
-use gpui_kit::component::dock::{DockArea, DockSkin, panel_handle};
+use gpui_kit::component::dock::{DockArea, DockEvent, DockSkin, panel_handle};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
     Focusable as _, Global, Image, ImageFormat, Pixels, TitlebarOptions, Window, WindowBounds,
@@ -364,7 +364,18 @@ impl Probe {
         match opened {
             Ok((handle, view)) => {
                 let area = view.read(cx).area().clone();
-                self.refresh_regions(window_id, &view, cx);
+                self.refresh_regions(&view, &area, cx);
+                // Kit selecting another tab on its own (a click) changes the
+                // shown panel without the controller's help.
+                let followed = window_id.clone();
+                cx.subscribe(&area, move |probe, area, event: &DockEvent, cx| {
+                    if matches!(event, DockEvent::LayoutChanged)
+                        && let Some(view) = probe.reader_view(&followed).cloned()
+                    {
+                        probe.refresh_regions(&view, &area, cx);
+                    }
+                })
+                .detach();
                 self.windows.insert(
                     window_id.clone(),
                     OpenWindow {
@@ -436,29 +447,28 @@ impl Probe {
         }
     }
 
-    /// Tell a reader view which handles F6 cycles: the first panel of each
-    /// region of *that window*, never a panel mounted in another window.
+    /// Tell a reader view which handles F6 cycles: the shown tab of each region
+    /// of *that window*, read from its live dock so a tab Kit selected by
+    /// itself is followed, and never a panel mounted in another window.
     fn refresh_regions(
         &self,
-        window_id: &WindowId,
         view: &Entity<ReaderView>,
+        area: &Entity<DockArea>,
         cx: &mut Context<Self>,
     ) {
-        let Some(WindowContent::Reader(model)) =
-            self.layout.window(window_id).map(|window| &window.content)
-        else {
+        let Ok(live) = reader_from_state(&area.read(cx).dump(cx)) else {
             return;
         };
         let first = |tree: Option<&DockTree>| tree.and_then(active_panel);
         let candidates = [
-            ("content", first(Some(&model.center))),
+            ("content", first(Some(&live.center))),
             (
                 "dock.left",
-                first(model.docks.get(&DockSide::Left).map(|dock| &dock.tree)),
+                first(live.docks.get(&DockSide::Left).map(|dock| &dock.tree)),
             ),
             (
                 "dock.right",
-                first(model.docks.get(&DockSide::Right).map(|dock| &dock.tree)),
+                first(live.docks.get(&DockSide::Right).map(|dock| &dock.tree)),
             ),
         ];
         let regions: Vec<_> = candidates
@@ -478,9 +488,9 @@ impl Probe {
 
     /// Rebuild every reader's focus ring after panels moved between windows.
     fn refresh_all_regions(&self, cx: &mut Context<Self>) {
-        for (window_id, open) in &self.windows {
+        for open in self.windows.values() {
             if let WindowView::Reader(view) = &open.view {
-                self.refresh_regions(window_id, view, cx);
+                self.refresh_regions(view, &open.area, cx);
             }
         }
     }
@@ -1573,6 +1583,29 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
+    #[gpui_kit::test]
+    fn selecting_a_tab_directly_in_kit_retargets_f6(cx: &mut TestAppContext) {
+        let (probe, _) = setup(cx);
+        open_classic(cx, &probe);
+        let (handle, view) = reader(cx, &probe);
+        let (area, page_list) = cx.read(|cx| {
+            let probe = probe.read(cx);
+            let area = probe.area(&window_id("main")).unwrap().clone();
+            (area, probe.panel(&id("page-list")).unwrap().clone())
+        });
+        let before = cx.read(|cx| view.read(cx).region_handle("dock.left").unwrap());
+        let wanted = cx.read(|cx| page_list.read(cx).focus_handle(cx));
+        assert_ne!(before, wanted, "Bookshelf is shown first");
+        cx.update_window(handle, |_, window, cx| {
+            let panel = gpui_kit::component::dock::PanelId::from(page_list.entity_id());
+            area.update(cx, |area, cx| area.select_panel(panel, window, cx));
+        })
+        .unwrap();
+        draw_all(cx, &probe);
+        let after = cx.read(|cx| view.read(cx).region_handle("dock.left").unwrap());
+        assert_eq!(after, wanted);
+    }
+
         std::fs::write(&path, ghost).unwrap();
         run(cx, &probe, Command::RestoreLayout(path));
         let plans = events.events_of("layout.restore.plan");
