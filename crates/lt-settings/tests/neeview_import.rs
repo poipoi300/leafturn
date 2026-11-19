@@ -520,6 +520,94 @@ fn applying_the_same_import_twice_duplicates_nothing() {
 }
 
 #[test]
+fn a_later_settings_file_replaces_what_an_earlier_one_staged() {
+    let import = |files: &[(&str, &str)]| {
+        let profile = Profile::from_files(
+            files
+                .iter()
+                .map(|&(name, text)| (name.to_owned(), text.as_bytes().to_vec())),
+        );
+        dry_run(&profile, &mini_schema(), &no_map(), None).unwrap()
+    };
+    let earlier = import(&[
+        (
+            "UserSetting.json",
+            r#"{ "Format": "NeeView/46.3.0",
+                "Config": { "System": { "DestinationFolderCollection": [{ "Name": "Sorted" }] },
+                            "History": { "LimitSize": 100 } },
+                "Commands": { "NextPage": { "ShortCutKey": "A" },
+                              "Script_Volume": { "ShortCutKey": "F9" },
+                              "Script_Mute": { "ShortCutKey": "F10" } },
+                "DragActions": { "Move": { "MouseButton": "MiddleButton" } } }"#,
+        ),
+        ("Scripts\\Volume.nvjs", "// @shortcutkey F1"),
+        ("Scripts\\Mute.nvjs", "// @shortcutkey F2"),
+        ("Themes\\Dark.json", "{}"),
+    ]);
+    // The retired spelling written as null empties the list, as its setter does.
+    let later = import(&[
+        (
+            "UserSetting.json",
+            r#"{ "Format": "NeeView/46.3.0",
+                "Config": { "System": { "DestinationFodlerCollection": null },
+                            "History": { "LimitSize": 100 } } }"#,
+        ),
+        ("Scripts\\Mute.nvjs", "// @shortcutkey F2"),
+    ]);
+    assert!(earlier.whole_settings && later.whole_settings);
+
+    let mut profile = StagedProfile::default();
+    let first = earlier.apply(&mut profile);
+    assert_eq!((first.settings_changed, first.bindings_changed), (2, 7));
+    assert_eq!(
+        profile.settings.keys().collect::<Vec<_>>(),
+        ["History.LimitSize", "System.DestinationFolderCollection"]
+    );
+
+    let second = later.apply(&mut profile);
+    assert_eq!(
+        profile.settings.keys().collect::<Vec<_>>(),
+        ["History.LimitSize"],
+        "a list the source emptied does not survive from the earlier import"
+    );
+    assert_eq!(second.settings_changed, 1);
+    // `NextPage` and the drag action return to their defaults and `Mute`
+    // to its header. `Volume` is not in this source, so it is left alone.
+    assert_eq!(second.bindings_changed, 3);
+    assert_eq!(
+        profile
+            .keymap
+            .commands
+            .iter()
+            .map(|(name, command)| (name.as_str(), command.binding.shortcut.as_str()))
+            .collect::<Vec<_>>(),
+        [("Script_Mute", "F2"), ("Script_Volume", "F9")]
+    );
+    assert!(profile.keymap.drag_actions.is_empty());
+    assert_eq!(
+        profile.keymap.scripts.len(),
+        2,
+        "script files are only added"
+    );
+    assert_eq!(profile.themes.len(), 1, "theme files are only added");
+    assert!(later.apply(&mut profile).is_noop());
+
+    // A source without the settings file says nothing about settings.
+    let library_only = import(&[(
+        "History.json",
+        r#"{ "Format": "NeeView.History/46.3.0", "Items": [] }"#,
+    )]);
+    assert!(!library_only.whole_settings);
+    let settled = profile.clone();
+    let third = library_only.apply(&mut profile);
+    assert_eq!((third.settings_changed, third.bindings_changed), (0, 0));
+    assert_eq!(
+        (&profile.settings, &profile.keymap),
+        (&settled.settings, &settled.keymap)
+    );
+}
+
+#[test]
 fn a_later_backup_updates_what_moved_and_a_new_mapping_resolves_in_place() {
     let mut profile = StagedProfile::default();
     current_plan(&no_map()).apply(&mut profile);

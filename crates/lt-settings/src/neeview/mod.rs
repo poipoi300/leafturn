@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lt_catalog::library::{Library, MergeReport, Records, Resolution, SourceFingerprint};
 use serde_json::Value;
 
-use commands::StagedKeymap;
+use commands::{Origin, StagedKeymap};
 use format::{FormatError, FormatVersion};
 use json::Dialect;
 use library::Stage;
@@ -73,6 +73,11 @@ pub enum ImportError {
 pub struct ImportPlan {
     /// Identifies the exact source files.
     pub fingerprint: SourceFingerprint,
+    /// Whether the source held `UserSetting.json`. If so, `settings` and the
+    /// bindings in `keymap` are that file's whole state, and anything they
+    /// leave out is at NeeView's default; if not, the source says nothing
+    /// about them beyond what its script headers bind.
+    pub whole_settings: bool,
     /// Settings the profile changed from NeeView's defaults.
     pub settings: StagedSettings,
     /// Command bindings, drag actions and scripts.
@@ -103,9 +108,10 @@ pub struct StagedProfile {
 pub struct ApplyReport {
     /// The library merge.
     pub library: MergeReport,
-    /// Settings whose value changed.
+    /// Settings added, changed or returned to their default.
     pub settings_changed: usize,
-    /// Command bindings, drag actions, scripts and themes added or changed.
+    /// Command bindings, drag actions, scripts and themes added, changed or
+    /// returned to their default.
     pub bindings_changed: usize,
 }
 
@@ -117,41 +123,68 @@ impl ApplyReport {
     }
 }
 
-fn put<K: Ord + Clone, V: PartialEq + Clone>(
+/// Gives `target` every entry of `source` and, when `source` is the whole
+/// state, drops the entries it lacks unless `outside` says the source does
+/// not speak for them. Returns how many entries changed.
+fn take<K: Ord + Clone, V: PartialEq + Clone>(
     target: &mut BTreeMap<K, V>,
-    key: &K,
-    value: &V,
+    source: &BTreeMap<K, V>,
+    whole: bool,
+    outside: impl Fn(&V) -> bool,
 ) -> usize {
-    if target.get(key) == Some(value) {
-        return 0;
+    let mut changed = 0;
+    if whole {
+        target.retain(|key, value| {
+            let kept = source.contains_key(key) || outside(value);
+            changed += usize::from(!kept);
+            kept
+        });
     }
-    target.insert(key.clone(), value.clone());
-    1
+    for (key, value) in source {
+        if target.get(key) != Some(value) {
+            target.insert(key.clone(), value.clone());
+            changed += 1;
+        }
+    }
+    changed
 }
 
 impl ImportPlan {
     /// Merges the plan into `profile`. Library records follow
-    /// [`Library::merge`]; settings and bindings take the imported value,
-    /// since the source is one consistent snapshot of them. Applying the same
-    /// plan again changes nothing.
+    /// [`Library::merge`]. A source with `UserSetting.json` is one consistent
+    /// snapshot of the settings, command bindings and drag actions, so they
+    /// replace what an earlier import staged: a value the source no longer
+    /// sets returns to NeeView's default, as it does when NeeView loads the
+    /// file. The bindings of a script the source does not carry stay as they
+    /// were, since its header was not read. Scripts and themes are files and
+    /// are only ever added. Applying the same plan again changes nothing.
     pub fn apply(&self, profile: &mut StagedProfile) -> ApplyReport {
         let library = profile
             .library
             .merge(self.fingerprint.clone(), self.records.clone());
-        let settings_changed: usize = self
-            .settings
-            .values
-            .iter()
-            .map(|(path, value)| put(&mut profile.settings, path, value))
-            .sum();
+        let whole = self.whole_settings;
+        let settings_changed = take(&mut profile.settings, &self.settings.values, whole, |_| {
+            false
+        });
 
-        let mut bindings_changed = 0;
-        for (name, command) in &self.keymap.commands {
-            bindings_changed += put(&mut profile.keymap.commands, name, command);
-        }
-        for (name, action) in &self.keymap.drag_actions {
-            bindings_changed += put(&mut profile.keymap.drag_actions, name, action);
-        }
+        let carried: BTreeSet<&str> = self
+            .keymap
+            .scripts
+            .iter()
+            .map(|script| script.name.as_str())
+            .collect();
+        let mut bindings_changed = take(
+            &mut profile.keymap.commands,
+            &self.keymap.commands,
+            whole,
+            |command| matches!(&command.origin, Origin::Script { script, .. } if !carried.contains(script.as_str())),
+        );
+        bindings_changed += take(
+            &mut profile.keymap.drag_actions,
+            &self.keymap.drag_actions,
+            whole,
+            |_| false,
+        );
         for script in &self.keymap.scripts {
             bindings_changed += usize::from(profile.keymap.scripts.insert(script.clone()));
         }
@@ -233,7 +266,9 @@ pub fn dry_run(
             ))
         })
         .collect();
-    let (settings, keymap) = match reader.root(USER_SETTING)? {
+    let user_setting = reader.root(USER_SETTING)?;
+    let whole_settings = user_setting.is_some();
+    let (settings, keymap) = match user_setting {
         Some(mut document) => {
             let format =
                 FormatVersion::of(&document, &["NeeView"]).map_err(format_error(USER_SETTING))?;
@@ -350,6 +385,7 @@ pub fn dry_run(
     report.files = reader.files;
     Ok(ImportPlan {
         fingerprint: profile.fingerprint(),
+        whole_settings,
         settings,
         keymap,
         records,
