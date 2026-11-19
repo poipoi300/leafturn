@@ -35,14 +35,25 @@ run() {
 # Short scenarios first, so a late failure cannot cost them.
 run open-huge-amd "$amd" 0x13c0 wayland 1 none --scenario open-huge --windows 1 --seconds 90 --sprite-work-us "$work"
 run open-pages-amd "$amd" 0x13c0 wayland 1 none --scenario open-pages --windows 1 --seconds 90 --sprite-work-us "$work"
-run pan-amd "$amd" 0x13c0 wayland 1 none --scenario pan --windows 1 --seconds 60 --sprite-work-us "$work"
+run pan-amd "$amd" 0x13c0 wayland 1 none --scenario pan --windows 1 --seconds 90 --sprite-work-us "$work"
 run open-huge-nvidia "$nvidia" 0x2b85 wayland 1 none --scenario open-huge --windows 1 --seconds 60 --sprite-work-us "$work"
 run open-pages-nvidia "$nvidia" 0x2b85 wayland 1 none --scenario open-pages --windows 1 --seconds 60 --sprite-work-us "$work"
-run rotate-half-amd "$amd" 0x13c0 wayland 1 20 --scenario rotate --preview 0.5 --windows 1 --seconds 60 --threads 4
+run rotate-half-amd "$amd" 0x13c0 wayland 1 none --scenario rotate --preview 0.5 --windows 1 --seconds 60 --threads 4
 run rotate-third-amd "$amd" 0x13c0 wayland 1 none --scenario rotate --preview 0.333 --windows 1 --seconds 30 --threads 4
-run scale125-amd "$amd" 0x13c0 wayland 1.25 12 --scenario open-huge --windows 1 --seconds 20 --width 2048 --height 1152
-run scale150-amd "$amd" 0x13c0 wayland 1.5 12 --scenario open-huge --windows 1 --seconds 20 --width 1707 --height 960
-run churn-wayland-amd "$amd" 0x13c0 wayland 1 60,300,590 --scenario churn --seconds 600 --sprite-work-us "$work"
+# Live seams: tiles in window 0, one unsplit image in window 1, real output scales.
+for scale in 1.25 1.5; do
+  size=$(awk -v s="$scale" 'BEGIN { printf "%d %d", 2560 / s + 0.5, 1440 / s + 0.5 }')
+  for zoom in 1.37 0.4; do
+    run "seams-$scale-$zoom-amd" "$amd" 0x13c0 wayland "$scale" 4 --scenario seams --zoom "$zoom" --windows 2 \
+      --seconds 6 --width "${size% *}" --height "${size#* }"
+  done
+done
+run seams-1.25-1.37-nvidia "$nvidia" 0x2b85 wayland 1.25 4 --scenario seams --zoom 1.37 --windows 2 \
+  --seconds 6 --width 2048 --height 1152
+run churn-wayland-amd "$amd" 0x13c0 wayland 1 60,900,1790 --scenario churn --seconds 1800 --sprite-work-us "$work"
 run churn-wayland-nvidia "$nvidia" 0x2b85 wayland 1 60,300,590 --scenario churn --seconds 600 --sprite-work-us "$work"
 run churn-x11-amd "$amd" 0x13c0 x11 1 60,300,590 --scenario churn --seconds 600 --sprite-work-us "$work"
+# PLAN §13 asks for two 4K windows.
+OUTPUT_MODE=3840x2160 run churn-4k-wayland-amd "$amd" 0x13c0 wayland 1 60,300,590 --scenario churn --seconds 600 \
+  --sprite-work-us "$work" --width 3840 --height 2160
 echo "== done $(date -Is)"

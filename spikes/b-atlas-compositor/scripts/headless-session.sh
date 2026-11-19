@@ -4,7 +4,8 @@
 # usage: headless-session.sh RENDER_NODE LANE SCALE OUT_DIR SHOT_SECONDS -- COMMAND...
 #   RENDER_NODE   DRM render node sway renders with, e.g. /dev/dri/renderD129
 #   LANE          wayland, or x11 for sway's own Xwayland
-#   SCALE         output scale for both 2560x1440 outputs, e.g. 1 or 1.25
+#   SCALE         output scale for both outputs, e.g. 1 or 1.25; OUTPUT_MODE
+#                 sets their size (default 2560x1440)
 #   OUT_DIR       receives sway.log, memwatch.jsonl and grim captures
 #   SHOT_SECONDS  comma-separated capture times, or "none"
 #
@@ -25,9 +26,10 @@ chmod 700 "$runtime"
 export XDG_RUNTIME_DIR=$runtime
 unset WAYLAND_DISPLAY DISPLAY NIRI_SOCKET SWAYSOCK
 
+mode=${OUTPUT_MODE:-2560x1440}
 cat >"$runtime/sway.conf" <<EOF
-output HEADLESS-1 mode 2560x1440@60Hz position 0 0 scale $scale
-output HEADLESS-2 mode 2560x1440@60Hz position 2560 0 scale $scale
+output HEADLESS-1 mode $mode@60Hz position 0 0 scale $scale
+output HEADLESS-2 mode $mode@60Hz position ${mode%x*} 0 scale $scale
 xwayland $([[ $lane == x11 ]] && echo force || echo disable)
 default_border none
 workspace 1 output HEADLESS-1
