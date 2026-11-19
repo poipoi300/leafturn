@@ -429,7 +429,14 @@ def run_command(driver: Driver, line: str) -> str:
             return "error: no input-method protocol"
         if action == "wait":
             return "ok active" if driver.ime_wait() else "error: ime never activated"
-        {"preedit": driver.ime_preedit, "commit": driver.ime_commit}.get(action, lambda _a: driver.ime_cancel())(argument)
+        if action == "preedit":
+            driver.ime_preedit(argument)
+        elif action == "commit":
+            driver.ime_commit(argument)
+        elif action == "cancel":
+            driver.ime_cancel()
+        else:
+            return f"error: unknown ime action {action!r}"
     elif verb == "sleep":
         time.sleep(int(rest) / 1000)
         driver.settle(0)
