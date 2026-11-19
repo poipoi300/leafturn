@@ -13,7 +13,8 @@
     "libarchive",
     "libarchive-cp932",
     "libarchive-8k",
-    "libarchive-skip"
+    "libarchive-skip",
+    "libarchive-index"
   ],
   "cpu": "AMD Ryzen 9 9950X3D 16-Core Processor",
   "crate_version": "0.1.0",
@@ -31,136 +32,136 @@
 }
 ```
 
-Runs: 560 records, 0 with a non-zero exit or timeout.
+Runs: 528 records, 0 with a non-zero exit or timeout.
 
 ## Index
 
 | backend | fixture | entries | open ms median (min–max) | MiB read | read calls | RSS growth MiB | peak growth MiB | index MiB (self-reported) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| libarchive-cp932 | solid-128m-jpeglike | 53 | 0.2 (0.2–0.2) | 0.06 | 3 | 1.3 | 1.3 | – |
-| libarchive-cp932 | solid-128m-noise | 53 | 0.1 (0.1–0.3) | 0.06 | 3 | 1.3 | 1.3 | – |
-| libarchive-cp932 | solid-1g | 411 | 0.3 (0.3–0.3) | 0.07 | 3 | 1.4 | 1.4 | – |
-| libarchive-cp932 | solid-1g-blocks | 411 | 0.3 (0.3–0.3) | 0.07 | 3 | 1.4 | 1.4 | – |
-| libarchive-cp932 | solid-1g-highratio | 411 | 0.3 (0.3–0.5) | 0.07 | 3 | 1.4 | 1.4 | – |
-| libarchive-cp932 | zip-10k | 10,000 | 23.2 (22.5–23.5) | 98.99 | 1,585 | 3.7 | 3.7 | – |
-| libarchive-cp932 | zip-1m | 1,000,000 | 1,569.2 (1,562.3–1,599.3) | 129.81 | 2,079 | 253.6 | 253.6 | – |
-| libarchive-cp932 | zip-4gib-offsets | 5 | 0.2 (0.1–0.2) | 0.26 | 7 | 1.2 | 1.2 | – |
-| own-zip | zip-10k | 10,000 | 0.6 (0.6–0.6) | 0.79 | 13 | 0.9 | 0.9 | 0.6 |
-| own-zip | zip-1m | 1,000,000 | 38.8 (28.5–40.1) | 72.54 | 1,164 | 55.7 | 55.7 | 55.3 |
-| own-zip | zip-4gib-offsets | 5 | 0.0 (0.0–0.0) | 0.06 | 4 | 0.3 | 0.3 | 0.0 |
-| sevenz-rust2 | solid-128m-jpeglike | 53 | 0.1 (0.0–0.1) | 0.06 | 3 | 0.5 | 0.5 | – |
-| sevenz-rust2 | solid-128m-noise | 53 | 0.1 (0.0–0.1) | 0.06 | 3 | 0.4 | 0.4 | – |
-| sevenz-rust2 | solid-1g | 411 | 0.2 (0.1–0.2) | 0.07 | 3 | 0.5 | 0.5 | – |
-| sevenz-rust2 | solid-1g-blocks | 411 | 0.1 (0.1–0.2) | 0.07 | 3 | 0.5 | 0.5 | – |
-| sevenz-rust2 | solid-1g-highratio | 411 | 0.2 (0.1–0.2) | 0.07 | 3 | 0.5 | 0.5 | – |
-| sevenz-rust2-mt | solid-128m-jpeglike | 53 | 0.1 (0.0–0.2) | 0.06 | 3 | 0.5 | 0.5 | – |
-| sevenz-rust2-mt | solid-128m-noise | 53 | 0.1 (0.0–0.1) | 0.06 | 3 | 0.4 | 0.4 | – |
+| libarchive-cp932 | solid-128m-jpeglike | 53 | 0.1 (0.1–0.2) | 0.06 | 3 | 1.4 | 1.4 | – |
+| libarchive-cp932 | solid-128m-noise | 53 | 0.1 (0.1–0.2) | 0.06 | 3 | 1.4 | 1.4 | – |
+| libarchive-cp932 | solid-1g | 411 | 0.3 (0.3–0.3) | 0.07 | 3 | 1.6 | 1.6 | – |
+| libarchive-cp932 | solid-1g-blocks | 411 | 0.3 (0.3–0.4) | 0.07 | 3 | 1.6 | 1.6 | – |
+| libarchive-cp932 | solid-1g-highratio | 411 | 0.3 (0.3–0.3) | 0.07 | 3 | 1.6 | 1.6 | – |
+| libarchive-cp932 | zip-10k | 10,000 | 22.9 (21.7–23.4) | 98.99 | 1,585 | 3.8 | 3.8 | – |
+| libarchive-cp932 | zip-1m | 1,000,000 | 1,523.1 (1,511.2–1,533.7) | 129.81 | 2,079 | 253.7 | 253.7 | – |
+| libarchive-cp932 | zip-4gib-offsets | 5 | 0.2 (0.1–0.2) | 0.26 | 7 | 1.3 | 1.3 | – |
+| libarchive-index | zip-10k | 10,000 | 21.6 (20.9–23.4) | 98.99 | 1,585 | 3.0 | 3.0 | – |
+| libarchive-index | zip-1m | 1,000,000 | 1,377.6 (1,370.3–1,388.9) | 129.81 | 2,079 | 169.1 | 169.1 | – |
+| own-zip | zip-10k | 10,000 | 0.4 (0.4–0.5) | 0.79 | 13 | 1.0 | 1.0 | 0.6 |
+| own-zip | zip-1m | 1,000,000 | 34.9 (33.5–36.1) | 72.54 | 1,164 | 55.7 | 55.7 | 55.3 |
+| own-zip | zip-4gib-offsets | 5 | 0.0 (0.0–0.0) | 0.06 | 4 | 0.5 | 0.5 | 0.0 |
+| sevenz-rust2 | solid-128m-jpeglike | 53 | 0.1 (0.1–0.1) | 0.06 | 3 | 0.5 | 0.5 | – |
+| sevenz-rust2 | solid-128m-noise | 53 | 0.1 (0.0–0.1) | 0.06 | 3 | 0.6 | 0.6 | – |
+| sevenz-rust2 | solid-1g | 411 | 0.2 (0.1–0.2) | 0.07 | 3 | 0.6 | 0.6 | – |
+| sevenz-rust2 | solid-1g-blocks | 411 | 0.2 (0.2–0.2) | 0.07 | 3 | 0.6 | 0.6 | – |
+| sevenz-rust2 | solid-1g-highratio | 411 | 0.2 (0.2–0.2) | 0.07 | 3 | 0.6 | 0.6 | – |
+| sevenz-rust2-mt | solid-128m-jpeglike | 53 | 0.1 (0.1–0.1) | 0.06 | 3 | 0.5 | 0.5 | – |
+| sevenz-rust2-mt | solid-128m-noise | 53 | 0.0 (0.0–0.1) | 0.06 | 3 | 0.6 | 0.6 | – |
 | sevenz-rust2-mt | solid-1g | 411 | 0.2 (0.2–0.2) | 0.07 | 3 | 0.6 | 0.6 | – |
-| sevenz-rust2-mt | solid-1g-blocks | 411 | 0.2 (0.1–0.2) | 0.07 | 3 | 0.5 | 0.5 | – |
-| sevenz-rust2-mt | solid-1g-highratio | 411 | 0.2 (0.1–0.2) | 0.07 | 3 | 0.5 | 0.5 | – |
-| zip-crate | zip-10k | 10,000 | 1.4 (1.3–1.8) | 0.79 | 15 | 2.6 | 2.6 | – |
-| zip-crate | zip-1m | 1,000,000 | 180.4 (174.0–196.1) | 72.48 | 1,165 | 216.8 | 224.0 | – |
-| zip-crate | zip-4gib-offsets | 5 | 0.0 (0.0–0.0) | 0.00 | 6 | 0.4 | 0.4 | – |
+| sevenz-rust2-mt | solid-1g-blocks | 411 | 0.2 (0.1–0.2) | 0.07 | 3 | 0.6 | 0.6 | – |
+| sevenz-rust2-mt | solid-1g-highratio | 411 | 0.2 (0.2–0.2) | 0.07 | 3 | 0.6 | 0.6 | – |
+| zip-crate | zip-10k | 10,000 | 1.3 (1.2–1.6) | 0.79 | 15 | 2.7 | 2.7 | – |
+| zip-crate | zip-1m | 1,000,000 | 182.9 (180.1–190.9) | 72.48 | 1,165 | 216.8 | 223.7 | – |
+| zip-crate | zip-4gib-offsets | 5 | 0.0 (0.0–0.2) | 0.00 | 6 | 0.5 | 0.5 | – |
 
 ## First rows
 
 | fixture | rows | ms median | bytes read | peak growth KiB |
 | --- | --- | --- | --- | --- |
-| zip-10k | 100 | 0.018 | 131,093 | 320 |
-| zip-1m | 100 | 0.018 | 131,169 | 320 |
+| zip-10k | 100 | 0.026 | 131,093 | 384 |
+| zip-1m | 100 | 0.024 | 131,169 | 384 |
 
 ## Random member
 
 | backend | fixture | samples | size verified | p50 µs | p95 µs | max µs | mean source bytes per member |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| libarchive-cp932 | zip-10k | 300 | 300/300 | 12,755.9 | 19,555.5 | 20,895.6 | 54,269,948 |
-| own-zip | zip-10k | 300 | 300/300 | 4.2 | 29.1 | 122.0 | 10,991 |
-| own-zip | zip-1m | 300 | 300/300 | 0.6 | 1.0 | 6.2 | 30 |
-| zip-crate | zip-10k | 300 | 300/300 | 6.2 | 20.7 | 41.3 | 65,536 |
-| zip-crate | zip-1m | 300 | 300/300 | 0.3 | 0.5 | 10.9 | 0 |
+| libarchive-cp932 | zip-10k | 300 | 300/300 | 12,851.8 | 19,742.1 | 21,312.6 | 54,269,948 |
+| own-zip | zip-10k | 300 | 300/300 | 3.9 | 30.8 | 61.5 | 10,991 |
+| own-zip | zip-1m | 300 | 300/300 | 0.9 | 1.3 | 7.1 | 30 |
+| zip-crate | zip-10k | 300 | 300/300 | 5.6 | 21.6 | 40.7 | 129,324 |
+| zip-crate | zip-1m | 300 | 300/300 | 1.8 | 2.5 | 13.6 | 65,536 |
 
 ## Solid
 
-| backend | fixture | depth | farthest alone ms | ten nearby ms | ten / alone | ten independent / alone | bytes correct | MiB decoded and dropped | MiB source read | peak RSS MiB | CPU s | first progress ms | max gap ms |
+| backend | fixture | depth | farthest alone ms | ten nearby ms | ten / faster alone | ten independent / alone | bytes correct | MiB decoded and dropped | MiB source read | peak RSS MiB | CPU s | first progress ms | max gap ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| libarchive-cp932 | solid-128m-jpeglike | 95% | 2,561 | 2,271 | 0.887 | – | True | 120 | 121 | 42 | 2.5 | 0.2 | 4.0 |
-| libarchive-cp932 | solid-128m-noise | 95% | 43 | 42 | 0.994 | 9.0 | True | 120 | 123 | 43 | 0.0 | 0.1 | 1.0 |
-| libarchive-cp932 | solid-1g | 25% | 2,108 | 1,971 | 0.935 | 7.9 | True | 255 | 97 | 41 | 1.9 | 0.3 | 7.2 |
-| libarchive-cp932 | solid-1g | 95% | 6,060 | 5,743 | 0.948 | – | True | 970 | 368 | 41 | 6.0 | 0.2 | 2.9 |
-| libarchive-cp932 | solid-1g-blocks | 25% | 1,476 | 1,475 | 0.999 | 9.7 | True | 255 | 97 | 41 | 1.5 | 0.1 | 1.6 |
-| libarchive-cp932 | solid-1g-blocks | 95% | 5,589 | 5,558 | 0.994 | – | True | 970 | 368 | 41 | 5.6 | 0.5 | 1.6 |
-| libarchive-cp932 | solid-1g-highratio | 95% | 318 | 317 | 0.998 | – | True | 970 | 2 | 43 | 0.3 | 0.1 | 1.1 |
-| libarchive-skip | solid-128m-jpeglike | 95% | 2,055 | 2,062 | 1.004 | – | True | 0 | 121 | 40 | 2.0 | 0.1 | 22.9 |
-| libarchive-skip | solid-1g | 25% | 1,458 | 1,494 | 1.025 | – | True | 0 | 97 | 43 | 1.4 | 2.0 | 382.1 |
-| libarchive-skip | solid-1g | 95% | 5,434 | 5,430 | 0.999 | – | True | 0 | 368 | 43 | 5.4 | 95.8 | 2,890.7 |
-| libarchive-skip | solid-1g-blocks | 25% | 44 | 396 | 8.930 | – | True | 0 | 3 | 19 | 0.0 | 13.1 | 16.5 |
-| libarchive-skip | solid-1g-blocks | 95% | 198 | 205 | 1.036 | – | True | 0 | 14 | 43 | 0.2 | 183.5 | 183.5 |
-| libarchive-skip | solid-1g-highratio | 95% | 105 | 110 | 1.039 | – | True | 0 | 2 | 43 | 0.1 | 0.2 | 4.6 |
-| sevenz-rust2 | solid-128m-jpeglike | 95% | 2,799 | 2,786 | 0.995 | – | True | 120 | 121 | 42 | 2.8 | 0.0 | 1.5 |
-| sevenz-rust2 | solid-128m-noise | 95% | 21 | 20 | 0.970 | 8.4 | True | 120 | 123 | 41 | 0.0 | 0.0 | 1.5 |
-| sevenz-rust2 | solid-1g | 25% | 2,062 | 2,054 | 0.996 | 9.5 | True | 255 | 97 | 39 | 2.0 | 0.0 | 2.0 |
-| sevenz-rust2 | solid-1g | 95% | 7,743 | 7,755 | 1.001 | – | True | 970 | 368 | 40 | 7.7 | 0.0 | 2.0 |
-| sevenz-rust2 | solid-1g-blocks | 25% | 63 | 563 | 8.900 | 50.7 | True | 5 | 3 | 16 | 0.1 | 0.0 | 1.4 |
-| sevenz-rust2 | solid-1g-blocks | 95% | 286 | 285 | 0.995 | – | True | 32 | 13 | 40 | 0.3 | 0.0 | 1.8 |
-| sevenz-rust2 | solid-1g-highratio | 95% | 163 | 163 | 0.999 | – | True | 970 | 2 | 42 | 0.1 | 0.0 | 1.6 |
-| sevenz-rust2-mt | solid-128m-jpeglike | 95% | 3,016 | 2,999 | 0.994 | – | True | 120 | 129 | 363 | 3.0 | 19.9 | 2,989.3 |
-| sevenz-rust2-mt | solid-128m-noise | 95% | 47 | 40 | 0.864 | 9.3 | True | 120 | 130 | 300 | 0.0 | 23.0 | 23.0 |
-| sevenz-rust2-mt | solid-1g | 25% | 1,195 | 1,201 | 1.005 | 12.1 | True | 255 | 388 | 1,957 | 9.2 | 86.5 | 1,049.8 |
-| sevenz-rust2-mt | solid-1g | 95% | 1,813 | 1,729 | 0.954 | – | True | 970 | 388 | 1,947 | 10.9 | 1.0 | 1,364.3 |
-| sevenz-rust2-mt | solid-1g-blocks | 25% | 564 | 1,095 | 1.942 | 9.2 | True | 5 | 24 | 144 | 0.6 | 3.5 | 558.2 |
-| sevenz-rust2-mt | solid-1g-blocks | 95% | 522 | 519 | 0.994 | – | True | 32 | 24 | 146 | 0.5 | 4.2 | 514.7 |
-| sevenz-rust2-mt | solid-1g-highratio | 95% | 182 | 184 | 1.011 | – | True | 970 | 2 | 1,635 | 1.0 | 0.7 | 134.1 |
-| sevenz-rust2-t2 | solid-128m-jpeglike | 95% | 3,025 | 2,994 | 0.990 | – | True | 120 | 129 | 360 | 3.1 | 18.2 | 2,998.8 |
-| sevenz-rust2-t2 | solid-128m-noise | 95% | 45 | 47 | 1.051 | – | True | 120 | 130 | 300 | 0.0 | 19.2 | 19.8 |
-| sevenz-rust2-t2 | solid-1g | 95% | 4,556 | 4,326 | 0.950 | – | True | 970 | 388 | 759 | 9.0 | 36.1 | 1,068.1 |
-| sevenz-rust2-t4 | solid-128m-noise | 95% | 149 | 122 | 0.821 | – | True | 120 | 130 | 300 | 0.1 | 20.3 | 81.9 |
-| sevenz-rust2-t4 | solid-1g | 95% | 2,263 | 2,813 | 1.243 | – | True | 970 | 388 | 1,178 | 8.8 | 65.7 | 1,093.1 |
+| libarchive-cp932 | solid-128m-jpeglike | 95% | 2,058 | 2,088 | 1.014 | – | True | 120 | 121 | 43 | 2.0 | 0.0 | 1.7 |
+| libarchive-cp932 | solid-128m-noise | 95% | 45 | 44 | 0.991 | 9.3 | True | 120 | 123 | 43 | 0.0 | 0.0 | 1.0 |
+| libarchive-cp932 | solid-1g | 25% | 1,483 | 1,488 | 1.013 | 9.5 | True | 255 | 97 | 43 | 1.5 | 0.0 | 1.6 |
+| libarchive-cp932 | solid-1g | 95% | 5,585 | 5,647 | 1.011 | – | True | 970 | 368 | 43 | 5.5 | 0.0 | 1.6 |
+| libarchive-cp932 | solid-1g-blocks | 25% | 1,511 | 1,503 | 1.001 | 9.3 | True | 255 | 97 | 42 | 1.5 | 0.0 | 1.6 |
+| libarchive-cp932 | solid-1g-blocks | 95% | 5,625 | 5,592 | 1.005 | – | True | 970 | 368 | 43 | 5.6 | 0.0 | 1.6 |
+| libarchive-cp932 | solid-1g-highratio | 95% | 329 | 326 | 1.010 | – | True | 970 | 2 | 43 | 0.3 | 0.0 | 1.1 |
+| libarchive-skip | solid-128m-jpeglike | 95% | 2,051 | 2,056 | 1.003 | – | True | – | 121 | 43 | 2.0 | 0.0 | 2.0 |
+| libarchive-skip | solid-1g | 25% | 1,426 | 1,420 | 0.999 | – | True | – | 97 | 42 | 1.4 | 0.0 | 2.6 |
+| libarchive-skip | solid-1g | 95% | 5,349 | 5,347 | 1.002 | – | True | – | 368 | 43 | 5.3 | 0.0 | 2.5 |
+| libarchive-skip | solid-1g-blocks | 25% | 43 | 395 | 9.190 | – | True | – | 3 | 19 | 0.0 | 0.0 | 1.9 |
+| libarchive-skip | solid-1g-blocks | 95% | 198 | 202 | 1.030 | – | True | – | 14 | 43 | 0.2 | 0.0 | 1.9 |
+| libarchive-skip | solid-1g-highratio | 95% | 103 | 108 | 1.054 | – | True | – | 2 | 43 | 0.1 | 0.0 | 4.4 |
+| sevenz-rust2 | solid-128m-jpeglike | 95% | 2,821 | 2,850 | 1.010 | – | True | 120 | 121 | 42 | 2.8 | 0.0 | 1.7 |
+| sevenz-rust2 | solid-128m-noise | 95% | 21 | 21 | 1.023 | 8.8 | True | 120 | 123 | 42 | 0.0 | 0.0 | 1.5 |
+| sevenz-rust2 | solid-1g | 25% | 2,070 | 2,060 | 1.003 | 9.5 | True | 255 | 97 | 42 | 2.0 | 0.0 | 2.0 |
+| sevenz-rust2 | solid-1g | 95% | 7,767 | 7,791 | 1.003 | – | True | 970 | 368 | 42 | 7.7 | 0.0 | 2.1 |
+| sevenz-rust2 | solid-1g-blocks | 25% | 64 | 563 | 9.241 | 50.0 | True | 5 | 3 | 18 | 0.1 | 0.0 | 1.6 |
+| sevenz-rust2 | solid-1g-blocks | 95% | 291 | 290 | 1.000 | – | True | 32 | 13 | 41 | 0.3 | 0.1 | 1.7 |
+| sevenz-rust2 | solid-1g-highratio | 95% | 171 | 169 | 1.011 | – | True | 970 | 2 | 41 | 0.2 | 0.0 | 1.2 |
+| sevenz-rust2-mt | solid-128m-jpeglike | 95% | 2,986 | 2,991 | 1.012 | – | True | 120 | 129 | 363 | 3.0 | 0.1 | 2,959.8 |
+| sevenz-rust2-mt | solid-128m-noise | 95% | 58 | 57 | 0.991 | 9.4 | True | 120 | 130 | 300 | 0.1 | 0.0 | 25.0 |
+| sevenz-rust2-mt | solid-1g | 25% | 1,109 | 1,103 | 0.995 | 10.0 | True | 255 | 388 | 1,959 | 8.5 | 0.1 | 982.3 |
+| sevenz-rust2-mt | solid-1g | 95% | 1,145 | 1,159 | 1.012 | – | True | 970 | 388 | 1,962 | 8.6 | 0.1 | 990.7 |
+| sevenz-rust2-mt | solid-1g-blocks | 25% | 523 | 1,035 | 1.998 | 9.9 | True | 5 | 24 | 146 | 0.5 | 0.0 | 516.4 |
+| sevenz-rust2-mt | solid-1g-blocks | 95% | 524 | 521 | 0.994 | – | True | 32 | 24 | 148 | 0.5 | 0.1 | 518.1 |
+| sevenz-rust2-mt | solid-1g-highratio | 95% | 186 | 186 | 1.002 | – | True | 970 | 2 | 1,522 | 1.1 | 0.0 | 131.2 |
+| sevenz-rust2-t2 | solid-128m-jpeglike | 95% | 2,982 | 2,971 | 0.997 | – | True | 120 | 129 | 362 | 3.0 | 0.0 | 2,957.1 |
+| sevenz-rust2-t2 | solid-128m-noise | 95% | 103 | 96 | 1.110 | – | True | 120 | 130 | 300 | 0.1 | 0.1 | 47.0 |
+| sevenz-rust2-t2 | solid-1g | 95% | 4,203 | 4,902 | 1.166 | – | True | 970 | 388 | 756 | 8.4 | 0.1 | 995.3 |
+| sevenz-rust2-t4 | solid-128m-noise | 95% | 56 | 54 | 0.995 | – | True | 120 | 130 | 300 | 0.1 | 0.1 | 25.5 |
+| sevenz-rust2-t4 | solid-1g | 95% | 2,391 | 2,289 | 1.019 | – | True | 970 | 388 | 1,177 | 9.4 | 0.1 | 1,107.8 |
 
 ## Cancel
 
 | backend | fixture | cancel after | stop via | ack ms median (min–max) | outcome | MiB decoded before stop |
 | --- | --- | --- | --- | --- | --- | --- |
-| libarchive-8k | solid-1g | 2500 ms | both | 0.14 (0.14–0.19) | cancelled | 431 |
-| libarchive-8k | solid-1g | 2500 ms | source | 0.34 (0.22–0.43) | cancelled | 433 |
-| libarchive-8k | solid-1g | 300 ms | both | 0.17 (0.09–0.26) | cancelled | 53 |
-| libarchive-8k | solid-1g | 300 ms | source | 0.17 (0.11–0.19) | cancelled | 53 |
-| libarchive-8k | solid-1g-highratio | 40 ms | both | 0.09 (0.09–0.17) | cancelled | 120 |
-| libarchive-8k | solid-1g-highratio | 40 ms | source | 1.22 (0.51–1.33) | cancelled | 125 |
-| libarchive-cp932 | solid-1g | 2500 ms | both | 0.22 (0.20–0.44) | cancelled | 438 |
-| libarchive-cp932 | solid-1g | 2500 ms | source | 0.41 (0.28–1.26) | cancelled | 436 |
-| libarchive-cp932 | solid-1g | 300 ms | both | 0.32 (0.12–0.38) | cancelled | 54 |
-| libarchive-cp932 | solid-1g | 300 ms | source | 0.47 (0.13–0.67) | cancelled | 54 |
-| libarchive-cp932 | solid-1g-highratio | 40 ms | both | 0.08 (0.08–0.16) | cancelled | 120 |
-| libarchive-cp932 | solid-1g-highratio | 40 ms | source | 7.30 (6.41–7.57) | cancelled | 140 |
-| libarchive-skip | solid-1g | 2500 ms | both | 0.57 (0.48–0.72) | cancelled | 0 |
-| libarchive-skip | solid-1g | 2500 ms | source | 1.06 (0.63–1.11) | cancelled | 0 |
-| libarchive-skip | solid-1g | 300 ms | both | 0.83 (0.65–0.89) | cancelled | 0 |
-| libarchive-skip | solid-1g | 300 ms | source | 0.52 (0.50–0.53) | cancelled | 0 |
-| libarchive-skip | solid-1g-highratio | 40 ms | both | 3.24 (2.16–3.28) | cancelled | 0 |
-| libarchive-skip | solid-1g-highratio | 40 ms | source | 1.71 (1.60–2.33) | cancelled | 0 |
-| own-zip | zip-4gib-offsets | 200 ms | source | 0.00 (0.00–0.00) | finished-before-cancel | 2,560 |
-| own-zip | zip-4gib-offsets | 5 ms | source | 0.01 (0.01–0.01) | cancelled | 165 |
-| sevenz-rust2 | solid-1g | 2500 ms | both | 0.70 (0.64–0.70) | cancelled | 314 |
-| sevenz-rust2 | solid-1g | 2500 ms | source | 1.17 (0.59–1.35) | cancelled | 314 |
-| sevenz-rust2 | solid-1g | 300 ms | both | 0.63 (0.54–0.81) | cancelled | 38 |
-| sevenz-rust2 | solid-1g | 300 ms | source | 0.63 (0.61–1.41) | cancelled | 38 |
-| sevenz-rust2 | solid-1g-highratio | 40 ms | both | 0.61 (0.41–0.64) | cancelled | 228 |
-| sevenz-rust2 | solid-1g-highratio | 40 ms | source | 4.43 (3.40–4.62) | cancelled | 250 |
-| zip-crate | zip-4gib-offsets | 200 ms | source | 0.00 (0.00–0.00) | finished-before-cancel | 2,560 |
-| zip-crate | zip-4gib-offsets | 5 ms | source | 0.01 (0.01–0.02) | cancelled | 162 |
+| libarchive-8k | solid-1g | 2500 ms | both | 0.16 (0.13–0.17) | cancelled | 436 |
+| libarchive-8k | solid-1g | 2500 ms | source | 0.20 (0.19–0.24) | cancelled | 410 |
+| libarchive-8k | solid-1g | 300 ms | both | 0.11 (0.10–0.13) | cancelled | 53 |
+| libarchive-8k | solid-1g | 300 ms | source | 0.20 (0.13–0.33) | cancelled | 53 |
+| libarchive-8k | solid-1g-highratio | 40 ms | both | 0.59 (0.32–1.50) | cancelled | 78 |
+| libarchive-8k | solid-1g-highratio | 40 ms | source | 2.51 (0.50–2.92) | cancelled | 75 |
+| libarchive-cp932 | solid-1g | 2500 ms | both | 0.21 (0.17–0.48) | cancelled | 438 |
+| libarchive-cp932 | solid-1g | 2500 ms | source | 0.48 (0.36–0.82) | cancelled | 439 |
+| libarchive-cp932 | solid-1g | 300 ms | both | 0.40 (0.33–0.48) | cancelled | 53 |
+| libarchive-cp932 | solid-1g | 300 ms | source | 0.38 (0.37–1.19) | cancelled | 54 |
+| libarchive-cp932 | solid-1g-highratio | 40 ms | both | 0.09 (0.08–0.24) | cancelled | 121 |
+| libarchive-cp932 | solid-1g-highratio | 40 ms | source | 6.60 (6.31–6.84) | cancelled | 140 |
+| libarchive-skip | solid-1g | 2500 ms | both | 3.94 (1.35–6.09) | cancelled | 0 |
+| libarchive-skip | solid-1g | 2500 ms | source | 5.45 (0.98–8.96) | cancelled | 0 |
+| libarchive-skip | solid-1g | 300 ms | both | 1.04 (0.19–1.97) | cancelled | 0 |
+| libarchive-skip | solid-1g | 300 ms | source | 1.33 (0.63–2.36) | cancelled | 0 |
+| libarchive-skip | solid-1g-highratio | 40 ms | both | 9.89 (3.60–11.26) | cancelled | 0 |
+| libarchive-skip | solid-1g-highratio | 40 ms | source | 2.67 (1.96–3.07) | cancelled | 0 |
+| own-zip | zip-4gib-offsets | 5 ms | source | 0.00 (0.00–0.01) | cancelled | 211 |
+| sevenz-rust2 | solid-1g | 2500 ms | both | 1.07 (0.84–1.41) | cancelled | 305 |
+| sevenz-rust2 | solid-1g | 2500 ms | source | 0.88 (0.69–1.53) | cancelled | 312 |
+| sevenz-rust2 | solid-1g | 300 ms | both | 0.72 (0.58–0.97) | cancelled | 37 |
+| sevenz-rust2 | solid-1g | 300 ms | source | 2.13 (1.00–2.54) | cancelled | 38 |
+| sevenz-rust2 | solid-1g-highratio | 40 ms | both | 0.58 (0.52–0.60) | cancelled | 230 |
+| sevenz-rust2 | solid-1g-highratio | 40 ms | source | 4.33 (4.20–4.77) | cancelled | 250 |
+| zip-crate | zip-4gib-offsets | 5 ms | source | 0.01 (0.01–1.59) | cancelled | 120 |
 
 ## Names
 
-| backend | fixture | entries | ordinals ascending | raw bytes match | UTF-8 label match | member size ok | Auto policy label match | shown mismatches |
+| backend | fixture | entries | ordinals ascending | raw bytes match | UTF-8 label match | member bodies ok | Auto policy label match (own-zip only) | shown mismatches |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| libarchive | names-mixed | 12/12 | True | 12 | 7 | 12/12 | 12 | 0 |
-| libarchive | names-sjis | 12/12 | True | 12 | 1 | 12/12 | 12 | 0 |
+| libarchive | names-mixed | 12/12 | True | 12 | 7 | 12/12 | – | 0 |
+| libarchive | names-sjis | 12/12 | True | 12 | 1 | 12/12 | – | 0 |
 | libarchive-cp932 | duplicates-7z | 6/6 | True | 6 | 6 | 6/6 | – | 0 |
 | libarchive-cp932 | names-7z | 12/12 | True | 12 | 12 | 12/12 | – | 0 |
 | libarchive-cp932 | names-duplicates | 8/8 | True | 7 | 7 | 8/8 | – | 1 |
-| libarchive-cp932 | names-mixed | 12/12 | True | 7 | 12 | 12/12 | 12 | 0 |
-| libarchive-cp932 | names-sjis | 12/12 | True | 1 | 12 | 12/12 | 12 | 0 |
-| libarchive-cp932 | names-utf8 | 12/12 | True | 12 | 12 | 12/12 | 12 | 0 |
+| libarchive-cp932 | names-mixed | 12/12 | True | 7 | 12 | 12/12 | – | 0 |
+| libarchive-cp932 | names-sjis | 12/12 | True | 1 | 12 | 12/12 | – | 0 |
+| libarchive-cp932 | names-utf8 | 12/12 | True | 12 | 12 | 12/12 | – | 0 |
 | own-zip | names-duplicates | 8/8 | True | 8 | 8 | 8/8 | – | 0 |
 | own-zip | names-mixed | 12/12 | True | 12 | 7 | 12/12 | 12 | 0 |
 | own-zip | names-sjis | 12/12 | True | 12 | 1 | 12/12 | 12 | 0 |
@@ -169,10 +170,10 @@ Runs: 560 records, 0 with a non-zero exit or timeout.
 | sevenz-rust2 | names-7z | 12/12 | True | 12 | 12 | 12/12 | – | 0 |
 | sevenz-rust2-mt | duplicates-7z | 6/6 | True | 6 | 6 | 6/6 | – | 0 |
 | sevenz-rust2-mt | names-7z | 12/12 | True | 12 | 12 | 12/12 | – | 0 |
-| zip-crate | names-duplicates | 6/8 | True | 1 | 1 | 6/6 | – | 5 |
-| zip-crate | names-mixed | 12/12 | True | 12 | 7 | 12/12 | 12 | 0 |
-| zip-crate | names-sjis | 12/12 | True | 12 | 1 | 12/12 | 12 | 0 |
-| zip-crate | names-utf8 | 12/12 | True | 12 | 12 | 12/12 | 12 | 0 |
+| zip-crate | names-duplicates | 6/8 | True | 1 | 1 | 0/6 | – | 5 |
+| zip-crate | names-mixed | 12/12 | True | 12 | 7 | 12/12 | – | 0 |
+| zip-crate | names-sjis | 12/12 | True | 12 | 1 | 12/12 | – | 0 |
+| zip-crate | names-utf8 | 12/12 | True | 12 | 12 | 12/12 | – | 0 |
 
 ## Name mismatches
 
@@ -191,18 +192,20 @@ Runs: 560 records, 0 with a non-zero exit or timeout.
 
 | backend | member | mode | depth | stored MiB | total ms | outer MiB read | peak growth MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| libarchive-cp932 | volumes/vol1.7z | spool | 3% | 15.9 | 11.9 | 15.9 | 3.7 |
-| libarchive-cp932 | volumes/vol1.7z | spool | 90% | 15.9 | 221.0 | 15.9 | 9.3 |
-| libarchive-cp932 | volumes/vol1.7z | window | 3% | 15.9 | 7.7 | 0.6 | 2.1 |
-| libarchive-cp932 | volumes/vol1.7z | window | 90% | 15.9 | 220.8 | 14.4 | 9.3 |
-| libarchive-cp932 | volumes/vol3.7z | spool | 90% | 15.9 | 249.3 | 15.9 | 9.4 |
+| libarchive-cp932 | volumes/vol1.7z | spool | 3% | 15.9 | 13.2 | 15.9 | 2.2 |
+| libarchive-cp932 | volumes/vol1.rar | spool | 50% | 0.0 | 0.4 | 0.0 | 1.3 |
+| libarchive-cp932 | volumes/vol1.7z | spool | 90% | 15.9 | 228.3 | 15.9 | 9.3 |
+| libarchive-cp932 | volumes/vol1.7z | window | 3% | 15.9 | 9.4 | 0.6 | 2.0 |
+| libarchive-cp932 | volumes/vol1.rar | window | 50% | 0.0 | 0.4 | 0.0 | 1.2 |
+| libarchive-cp932 | volumes/vol1.7z | window | 90% | 15.9 | 231.2 | 14.4 | 9.3 |
+| libarchive-cp932 | volumes/vol3.7z | spool | 90% | 15.9 | 261.4 | 15.9 | 9.4 |
 | own-zip | volumes/vol2.zip | window | 90% | 25.0 | 0.1 | 0.3 | 0.0 |
-| sevenz-rust2 | volumes/vol1.7z | spool | 3% | 15.9 | 15.8 | 15.9 | 0.8 |
-| sevenz-rust2 | volumes/vol1.7z | spool | 90% | 15.9 | 321.5 | 15.9 | 7.8 |
-| sevenz-rust2 | volumes/vol1.7z | window | 3% | 15.9 | 11.1 | 0.6 | 1.1 |
-| sevenz-rust2 | volumes/vol1.7z | window | 90% | 15.9 | 325.6 | 14.3 | 7.9 |
-| sevenz-rust2 | volumes/vol3.7z | spool | 90% | 15.9 | 345.4 | 15.9 | 7.7 |
-| zip-crate | volumes/vol2.zip | window | 90% | 25.0 | 0.7 | 6.5 | 0.3 |
+| sevenz-rust2 | volumes/vol1.7z | spool | 3% | 15.9 | 17.7 | 15.9 | 1.0 |
+| sevenz-rust2 | volumes/vol1.7z | spool | 90% | 15.9 | 426.4 | 15.9 | 7.4 |
+| sevenz-rust2 | volumes/vol1.7z | window | 3% | 15.9 | 11.5 | 0.6 | 0.9 |
+| sevenz-rust2 | volumes/vol1.7z | window | 90% | 15.9 | 332.2 | 14.3 | 8.0 |
+| sevenz-rust2 | volumes/vol3.7z | spool | 90% | 15.9 | 375.7 | 15.9 | 7.9 |
+| zip-crate | volumes/vol2.zip | window | 90% | 25.0 | 1.2 | 6.5 | 0.3 |
 
 ## Damaged and foreign archives
 
@@ -210,12 +213,16 @@ Runs: 560 records, 0 with a non-zero exit or timeout.
 | --- | --- | --- | --- | --- |
 | count-bomb.zip | read | corrupt | – | corrupt |
 | data-flip.zip | corrupt | corrupt | – | corrupt |
-| directory-cut.zip | read | unsupported | – | corrupt |
+| directory-cut.zip | read | corrupt | – | corrupt |
 | directory-offset-bad.zip | read | corrupt | – | corrupt |
-| empty.7z | read | – | corrupt | – |
-| empty.zip | read | unsupported | – | corrupt |
-| eocd-cut.zip | read | unsupported | – | corrupt |
-| half.zip | corrupt | unsupported | – | corrupt |
+| empty.7z | read (0 entries) | – | corrupt | – |
+| empty.zip | read (0 entries) | unsupported | – | corrupt |
+| encrypted/aes256.zip | unsupported | unsupported | – | unsupported |
+| encrypted/data.7z | unsupported | – | unsupported | – |
+| encrypted/headers.7z | unsupported | – | unsupported | – |
+| encrypted/zipcrypto.zip | unsupported | unsupported | – | unsupported |
+| eocd-cut.zip | read | corrupt | – | corrupt |
+| half.zip | corrupt | corrupt | – | corrupt |
 | header-cut.7z | corrupt | – | corrupt | – |
 | header-flip.7z | corrupt | – | corrupt | – |
 | healthy.7z | read | – | read | – |
@@ -287,9 +294,9 @@ Runs: 560 records, 0 with a non-zero exit or timeout.
  "first_sorted": "vol_0000/ch_000/page_00000.jpg",
  "head_distinct": 1000,
  "input": "seeded shuffle",
- "peak_growth_kib": 192,
+ "peak_growth_kib": 44,
  "scenario": "sort",
- "sort_ms": 15.284298,
+ "sort_ms": 18.216333,
  "sorted": true
 }
 ```
@@ -305,10 +312,9 @@ Runs: 560 records, 0 with a non-zero exit or timeout.
  "first_sorted": "vol_0000/ch_000/page_00000.jpg",
  "head_distinct": 1000,
  "input": "seeded shuffle",
- "peak_growth_kib": 2752,
+ "peak_growth_kib": 3388,
  "scenario": "sort",
- "sort_ms": 3032.632318,
+ "sort_ms": 3285.045985,
  "sorted": true
 }
 ```
-

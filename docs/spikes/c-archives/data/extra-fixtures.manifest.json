@@ -1,0 +1,27 @@
+[
+ {
+  "file": "nested-rar.zip",
+  "bytes": 1901,
+  "sha256": "457b4ce185e405f3b24802352b7a5f77ce951c5eae3c98b1d6f0f3a653c8b9a8"
+ },
+ {
+  "file": "zipcrypto.zip",
+  "bytes": 594,
+  "sha256": "2884aea9411e52eabd0d426c9bd43cdcf7cd2e09211f2c118c147658e33c99d5"
+ },
+ {
+  "file": "aes256.zip",
+  "bytes": 632,
+  "sha256": "68ea721a096c134ce93d2719f9a5e7a95b986cef4cf149eebdcf5ee31e69f849"
+ },
+ {
+  "file": "data.7z",
+  "bytes": 474,
+  "sha256": "ee4285f8b8ac3cd8968c7fc43c3746b4cdc2f1eab036de78d50ff9316f268775"
+ },
+ {
+  "file": "headers.7z",
+  "bytes": 528,
+  "sha256": "8b79758e508e36e6ce3d6d7d77d30ca98924837679ab53c410db3738c5cb155d"
+ }
+]
