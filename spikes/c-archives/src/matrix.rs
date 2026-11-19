@@ -115,6 +115,11 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
         ]));
     }
 
+    // Members that lie beyond 4 GiB.
+    for backend in &zip_backends {
+        runs.push(inv(&["tail-members", backend, "zip-4gib-offsets", "3"]));
+    }
+
     // Names, order and duplicates.
     for backend in &zip_backends {
         for fixture in [
@@ -255,7 +260,8 @@ mod tests {
                         "directory-order",
                         "nested",
                         "sort",
-                        "corpus"
+                        "corpus",
+                        "tail-members"
                     ]
                     .contains(&scenario),
                     "{run:?}"

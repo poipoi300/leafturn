@@ -615,6 +615,29 @@ fn damaged(backend: &str, fixture: &Path) -> Result<Value> {
     }))
 }
 
+/// Extracts the last `count` members one at a time: the members of a ZIP whose
+/// offsets lie beyond 4 GiB, reached without reading what precedes them.
+fn tail_members(backend: &str, fixture: &Path, count: usize) -> Result<Value> {
+    let backend = backend_named(backend)?;
+    let token = CancelToken::new();
+    let (probe, source) = open_source(fixture, &token)?;
+    let mut opened = backend.open(source).map_err(|error| error.to_string())?;
+    let members = member_ordinals(opened.as_mut());
+    let tail = &members[members.len().saturating_sub(count)..];
+    let mut runs = Vec::new();
+    for &ordinal in tail {
+        let expected = opened.entry(ordinal).map_or(0, |row| row.size);
+        let (run, _) = timed_extract(opened.as_mut(), &probe, &token, &[ordinal]);
+        runs.push(json!({
+            "ordinal": ordinal,
+            "expected_bytes": expected,
+            "correct": run.result.is_ok() && run.out_bytes == expected,
+            "run": run.to_json(),
+        }));
+    }
+    Ok(json!({"entries": opened.len(), "members": runs}))
+}
+
 /// Opens a member of a ZIP as an archive: through a window over the outer
 /// file (stored members) or through a spool (any member).
 fn nested(
@@ -747,7 +770,8 @@ fn sort_names(fixture: &Path) -> Result<Value> {
 /// `solid <backend> <fixture> <depth‰> [naive]`,
 /// `cancel <backend> <fixture> <depth‰> <delay-ms> <both|source>`,
 /// `names <backend> <fixture>`, `directory-order <backend>`,
-/// `damaged <backend> <file>`, `nested <backend> <member> <window|spool> <depth‰>`,
+/// `damaged <backend> <file>`, `tail-members <backend> <fixture> <count>`,
+/// `nested <backend> <member> <window|spool> <depth‰> [fixture]`,
 /// `archive <backend> <relative-path>` (the `damaged` check on any file),
 /// `corpus`, `sort <fixture>`.
 ///
@@ -791,9 +815,10 @@ pub fn run(args: &[String], store: &Store) -> Result<Value> {
         "names" => names_check(arg(1)?, arg(2)?, &fixture_path(arg(2)?)?)?,
         "directory-order" => directory_order(arg(1)?, &fixture_path("zip-cd-reordered")?)?,
         "damaged" => damaged(arg(1)?, &store.path("damaged").join(arg(2)?))?,
+        "tail-members" => tail_members(arg(1)?, &fixture_path(arg(2)?)?, number(3)?)?,
         "nested" => nested(
             arg(1)?,
-            &fixture_path("nested")?,
+            &fixture_path(args.get(5).map_or("nested", String::as_str))?,
             number(2)?,
             arg(3)?,
             number(4)?,
@@ -941,6 +966,12 @@ mod tests {
         }
         let deflated = go(&store, &["nested", "sevenz-rust2", "3", "spool", "500"]);
         assert!(deflated["far_out_bytes"].as_u64().unwrap() > 0);
+        let tail = go(
+            &store,
+            &["tail-members", "own-zip", "zip-4gib-offsets", "3"],
+        );
+        assert_eq!(tail["members"].as_array().unwrap().len(), 3);
+        assert!(tail["members"][0]["correct"].as_bool().unwrap());
         let sorted = go(&store, &["sort", "zip-1m"]);
         assert_eq!(sorted["entries"], 5000);
         assert_eq!(sorted["sorted"], true);
