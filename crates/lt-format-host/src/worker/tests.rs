@@ -102,21 +102,75 @@ fn output_rejections_are_sticky_and_bounded_by_the_arena() {
     ));
 }
 
+/// A sink that fails the test if the supervisor consults it.
+struct Untouchable;
+
+impl FrameSink for Untouchable {
+    fn reserve(&mut self, _: FrameShape) -> Result<(), ProviderError> {
+        panic!("reserve reached the sink")
+    }
+    fn write_rows(&mut self, _: u32, _: &[u8]) -> Result<(), ProviderError> {
+        panic!("a write without a reservation reached the sink")
+    }
+    fn commit(&mut self) -> Result<(), ProviderError> {
+        panic!("commit reached the sink")
+    }
+}
+
 #[test]
-fn output_without_a_reservation_lets_the_sink_refuse() {
+fn a_write_without_a_reservation_is_rejected_before_the_sink() {
     let mut output = Output::default();
-    let mut sink = buf(1, 1);
-    assert!(matches!(
-        output.write_rows(Some(&mut sink), 0, 1, &[0]),
-        Some(Err(ProviderError::OutputRejected(_)))
-    ));
-    assert_eq!(
-        Output::default().reserve(None, &shape(1, 1), 1),
-        None,
-        "sink calls outside decode"
+    let rejected = output.write_rows(Some(&mut Untouchable), 0, 1, &[0]);
+    assert!(
+        matches!(rejected, Some(Err(ProviderError::OutputRejected(message))) if message.contains("outside a reservation"))
     );
+    assert!(
+        output.commit(Some(&mut Untouchable)).unwrap().is_err(),
+        "the rejection is sticky"
+    );
+}
+
+#[test]
+fn sink_calls_outside_a_decode_have_no_sink() {
+    assert_eq!(Output::default().reserve(None, &shape(1, 1), 1), None);
     assert_eq!(Output::default().write_rows(None, 0, 1, &[0]), None);
     assert_eq!(Output::default().commit(None), None);
+}
+
+#[test]
+fn confinement_needs_the_report_and_the_kernel_to_agree() {
+    let full = Confinement {
+        no_new_privs: true,
+        landlock_abi: 9,
+        seccomp: true,
+    };
+    assert!(confinement_holds(&full, true));
+    assert!(
+        !confinement_holds(&full, false),
+        "the kernel must confirm the report"
+    );
+    let inherited = Confinement {
+        seccomp: false,
+        ..full
+    };
+    assert!(
+        !confinement_holds(&inherited, true),
+        "an inherited filter is not the worker's own"
+    );
+    assert!(!confinement_holds(
+        &Confinement {
+            landlock_abi: 0,
+            ..full
+        },
+        true
+    ));
+    assert!(!confinement_holds(
+        &Confinement {
+            no_new_privs: false,
+            ..full
+        },
+        true
+    ));
 }
 
 #[test]

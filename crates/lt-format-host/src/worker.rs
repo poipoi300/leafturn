@@ -94,6 +94,14 @@ pub enum StartError {
     Unconfined(Confinement),
 }
 
+/// Whether a worker that had to confine itself did. Its own report must
+/// show every mechanism, because `/proc` also shows filters a child merely
+/// inherited from an already-confined host; `/proc` must agree, because the
+/// report is the worker's word.
+const fn confinement_holds(report: &Confinement, kernel: bool) -> bool {
+    report.no_new_privs && report.seccomp && report.landlock_abi >= 1 && kernel
+}
+
 /// Whether the kernel shows `child` with no-new-privs and a seccomp filter.
 /// The worker's own report covers Landlock, which `/proc` does not show.
 fn kernel_confined(child: &Child) -> bool {
@@ -360,8 +368,7 @@ impl Supervisor {
             process.stop();
             return Err(StartError::Identity(info.id, known.id.clone()));
         }
-        if self.spec.confine && !(confinement.landlock_abi >= 1 && kernel_confined(&process.child))
-        {
+        if self.spec.confine && !confinement_holds(&confinement, kernel_confined(&process.child)) {
             process.stop();
             return Err(StartError::Unconfined(confinement));
         }
