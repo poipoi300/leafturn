@@ -1,0 +1,90 @@
+// UNTESTED: written from NeeView 46.3 source, never executed.
+//
+// @name Leafturn oracle driver
+// @description Runs the steps in run.js and records one observation per step.
+//
+// Started by Invoke-OracleRun.ps1 through `NeeView.exe --script driver.nvjs`
+// (NeeView/System/AppSequence.cs:182-191). --script passes no arguments, so the run
+// description arrives through run.js, which the host writes beside this file:
+//   var LT_RUN = { out, shots, settle_ms, layer, setup: [...], steps: [...], finish: [...] };
+// Scripts run on a worker thread (NeeView/Script/ScriptUnit.cs:23); commands marshal to the
+// UI thread themselves (NeeView/Script/CommandAccessor.cs:65-89).
+
+include("observe.js");
+include("run.js");
+
+function ltSetPath(root, path, value) {
+    var parts = path.split(".");
+    var target = root;
+    for (var i = 0; i < parts.length - 1; i++) {
+        target = target[parts[i]];
+    }
+    target[parts[parts.length - 1]] = value;
+}
+
+function ltExecute(step) {
+    switch (step.do) {
+        case "command":
+            var command = nv.Command[step.name];
+            if (step.patch) {
+                command = command.Patch(step.patch);
+            }
+            var a = step.args || [];
+            if (a.length == 0) return command.Execute();
+            if (a.length == 1) return command.Execute(a[0]);
+            return command.Execute(a[0], a[1]);
+        case "config":
+            ltSetPath(nv.Config, step.path, step.value);
+            return true;
+        case "book_config":
+            nv.Book.Config[step.key] = step.value;
+            return true;
+        case "window":
+            nv.Window.Width = step.width;
+            nv.Window.Height = step.height;
+            return true;
+        case "sleep":
+            sleep(step.ms);
+            return true;
+        default:
+            throw new Error("unknown step: " + step.do);
+    }
+}
+
+function ltRun(phase, steps) {
+    for (var i = 0; i < steps.length; i++) {
+        var step = steps[i];
+        var record = { phase: phase, n: i + 1, input: step, executed: null, error: null, observe: null, shot: null };
+        try {
+            record.executed = ltExecute(step);
+        } catch (e) {
+            record.error = String(e);
+        }
+        // Settle: Book.Wait() awaits the stable view page
+        // (NeeView/BookOperation/BookOperation.cs:269-272); the sleep pads rendering.
+        nv.Book.Wait();
+        sleep(step.settle_ms || LT_RUN.settle_ms);
+        if (phase == "steps") {
+            record.observe = ltObserve();
+            var prefix = "s" + ltPad(i + 1);
+            if (ltExportView(LT_RUN.shots, prefix)) {
+                record.shot = ltWaitForFile(LT_RUN.shots, prefix, 5000);
+            }
+        }
+        ltWriteLine(LT_RUN.out + "\\observations.jsonl", JSON.stringify(record));
+    }
+}
+
+ltRun("setup", LT_RUN.setup);
+if (LT_RUN.layer == "raw") {
+    // The host injects raw input now. OnPageChanged.nvjs observes; this script waits.
+    ltWriteLine(LT_RUN.out + "\\ready.flag", "ready");
+    while (!System.IO.File.Exists(LT_RUN.out + "\\finish.flag")) {
+        sleep(100);
+    }
+} else {
+    ltRun("steps", LT_RUN.steps);
+}
+ltRun("finish", LT_RUN.finish);
+ltWriteLine(LT_RUN.out + "\\done.flag", "done");
+nv.Command.CloseApplication.Execute();

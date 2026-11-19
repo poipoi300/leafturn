@@ -1,0 +1,23 @@
+// UNTESTED: written from NeeView 46.3 source, never executed.
+//
+// @name Leafturn oracle observer
+// @description Records an observation whenever the view page changes (raw-input layer only).
+//
+// The host copies this file, observe.js and run.js into <profile>\Scripts for raw-layer
+// runs. NeeView runs a script with this exact name on ViewPageChanged
+// (NeeView/Script/ScriptEventer.cs:57-64) when Script.IsScriptFolderEnabled is true
+// (NeeView/Script/ScriptCommandSourceMap.cs:15).
+// Open question: whether the event fires when only the visible half of the same page
+// changes. The host's window-title log covers that case either way.
+
+include("observe.js");
+include("run.js");
+
+// Date.now() orders records and names shots; it is never compared.
+var ltStamp = Date.now();
+var ltRecord = { phase: "event", event: "OnPageChanged", stamp: ltStamp, observe: ltObserve(), shot: null };
+var ltPrefix = "e" + ltStamp;
+if (ltExportView(LT_RUN.shots, ltPrefix)) {
+    ltRecord.shot = ltWaitForFile(LT_RUN.shots, ltPrefix, 5000);
+}
+ltWriteLine(LT_RUN.out + "\\events-" + ltStamp + ".json", JSON.stringify(ltRecord));
