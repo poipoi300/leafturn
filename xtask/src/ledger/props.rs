@@ -53,6 +53,20 @@ pub struct Obsolete {
     /// for such plain forwards: a setter that converts or ignores the value
     /// has none, whatever replacement upstream names.
     pub forwards_to: Option<String>,
+    /// What a forwarding setter does with `null`.
+    pub forwards_null: Option<NullForward>,
+}
+
+/// What a forwarding setter does when the value is `null`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NullForward {
+    /// `X = value;`: the successor becomes null.
+    Assign,
+    /// `if (value is not null) X = value;`: the successor keeps its value.
+    Keep,
+    /// `X = value ?? new();`: the successor becomes a fresh default.
+    Default,
 }
 
 /// One JSON-visible property.
@@ -338,12 +352,16 @@ fn property(
         default,
         default_expr: init.map(|init| source.slice(init)),
         json: json_access(source, member.attr("JsonIgnore")),
-        obsolete: obsolete(source, &member.attrs).map(|retired| Obsolete {
-            forwards_to: member
+        obsolete: obsolete(source, &member.attrs).map(|retired| {
+            let forward = member
                 .setter
                 .clone()
-                .and_then(|setter| forward_target(source, setter)),
-            ..retired
+                .and_then(|setter| forward_target(source, setter));
+            Obsolete {
+                forwards_to: forward.as_ref().map(|(target, _)| target.clone()),
+                forwards_null: forward.map(|(_, on_null)| on_null),
+                ..retired
+            }
         }),
         source: source.path.clone(),
     })
@@ -516,6 +534,7 @@ pub fn obsolete(source: &Source, attrs: &[Attr]) -> Option<Obsolete> {
             alternative: None,
             since: None,
             forwards_to: None,
+            forwards_null: None,
         });
     };
     let args = decl::split_commas(source, alternative.args.clone());
@@ -529,21 +548,48 @@ pub fn obsolete(source: &Source, attrs: &[Attr]) -> Option<Obsolete> {
         alternative: target,
         since,
         forwards_to: None,
+        forwards_null: None,
     })
 }
 
-/// The member a setter assigns its value to unchanged: `X = value;`, with
-/// an optional `this.`, a null guard around it or a `?? new()` fallback.
-/// `None` for a setter that converts, ignores or does more than that.
-fn forward_target(source: &Source, setter: Range<usize>) -> Option<String> {
+/// The member a setter assigns its value to unchanged, and what it does
+/// with `null`. Three shapes count: `X = value;`, the same under
+/// `if (value is not null)` or `if (value != null)`, and `X = value ?? new();`,
+/// each with an optional `this.`. `None` for a setter that converts, ignores
+/// or does more than that.
+fn forward_target(source: &Source, setter: Range<usize>) -> Option<(String, NullForward)> {
+    let texts = |range: Range<usize>| range.map(|index| source.text_of(index)).collect::<Vec<_>>();
     let mut assignments = setter.clone().filter(|&index| source.is(index, "="));
     let (assign, None) = (assignments.next()?, assignments.next()) else {
         return None;
     };
-    let unchanged = source.is(assign + 1, "value")
-        && (assign + 2 == setter.end || source.is(assign + 2, ";") || source.is(assign + 2, "??"));
-    (unchanged && assign > setter.start && source.is_ident(assign - 1))
-        .then(|| source.text_of(assign - 1).to_owned())
+    if assign == setter.start || !source.is_ident(assign - 1) || !source.is(assign + 1, "value") {
+        return None;
+    }
+    let mut tail = texts(assign + 2..setter.end);
+    if tail.last() == Some(&";") {
+        tail.pop();
+    }
+    let fresh_for_null = match tail.as_slice() {
+        [] => false,
+        ["??", "new", "(", ")"] => true,
+        _ => return None,
+    };
+    let qualified =
+        assign >= setter.start + 3 && source.is(assign - 2, ".") && source.is(assign - 3, "this");
+    let target_start = if qualified { assign - 3 } else { assign - 1 };
+    let guarded = match texts(setter.start..target_start).as_slice() {
+        [] => false,
+        ["if", "(", "value", "is", "not", "null", ")"]
+        | ["if", "(", "value", "!=", "null", ")"] => true,
+        _ => return None,
+    };
+    let on_null = match (guarded, fresh_for_null) {
+        (true, _) => NullForward::Keep,
+        (false, true) => NullForward::Default,
+        (false, false) => NullForward::Assign,
+    };
+    Some((source.text_of(assign - 1).to_owned(), on_null))
 }
 
 /// A string literal or the last identifier of a `nameof(...)` argument.
@@ -695,6 +741,9 @@ mod tests {
             [Obsolete] public Strings Strigns { get => Strings; set => Strings = value ?? new(); }
             [Obsolete] public string Pattern { get => ""; set { Format = string.IsNullOrEmpty(value) ? "" : $"^{value}$"; } }
             [Obsolete] public bool Twice { get => false; set { Flag = value; Ratio = 2; } }
+            [Obsolete] public string? Guarded { get => null; set { if (value != null) Format = value; } }
+            [Obsolete] public bool Logged { get => false; set { Log(value); Flag = value; } }
+            [Obsolete] public string? Padded { get => null; set => Format = value ?? "none"; }
             [Obsolete("Typo"), Alternative(nameof(Flag), 41)] [JsonIgnore] public bool Falg { get { return Flag; } set { Flag = value; } }
             [Obsolete("Typo json interface")] [JsonPropertyName("Falg"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Falg_Typo { get { return default; } set { Flag = value; } }
             [Obsolete("json interface")] [JsonPropertyName("Wdith"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public int Wdith_Legacy { get { return default; } set { } }
@@ -723,8 +772,8 @@ mod tests {
                 "Hex", "Whole", "Suffixed", "Empty", "Computed", "Folder", "Borrowed", "Quoted",
                 "Looping", "Stranger", "Called", "Format", "Copied", "Width", "Size", "Items",
                 "Nested", "Strings", "Custom", "Gone", "Legacy", "Kept", "Name", "Folders",
-                "Ratoi", "Old", "Dead", "Bare", "Netsed", "Strigns", "Pattern", "Twice", "Falg",
-                "Wdith"
+                "Ratoi", "Old", "Dead", "Bare", "Netsed", "Strigns", "Pattern", "Twice", "Guarded",
+                "Logged", "Padded", "Falg", "Wdith"
             ]
         );
         assert_eq!(enums.keys().collect::<Vec<_>>(), ["Bits", "Mode"]);
@@ -842,7 +891,8 @@ mod tests {
             Some(Obsolete {
                 alternative: Some("Ratio".to_owned()),
                 since: Some(39),
-                forwards_to: None
+                forwards_to: None,
+                forwards_null: None
             })
         );
         assert_eq!(
@@ -850,7 +900,8 @@ mod tests {
             Some(Obsolete {
                 alternative: Some("nv.Config.X".to_owned()),
                 since: Some(42),
-                forwards_to: None
+                forwards_to: None,
+                forwards_null: None
             })
         );
         assert_eq!(
@@ -858,7 +909,8 @@ mod tests {
             Some(Obsolete {
                 alternative: None,
                 since: Some(46),
-                forwards_to: None
+                forwards_to: None,
+                forwards_null: None
             })
         );
         assert_eq!(
@@ -866,7 +918,8 @@ mod tests {
             Some(Obsolete {
                 alternative: None,
                 since: None,
-                forwards_to: None
+                forwards_to: None,
+                forwards_null: None
             })
         );
         for (name, alternative, since, forwards_to) in [
@@ -880,25 +933,36 @@ mod tests {
                     Some(Obsolete {
                         alternative: Some(alternative.to_owned()),
                         since: Some(since),
-                        forwards_to: forwards_to.map(str::to_owned)
+                        forwards_to: forwards_to.map(str::to_owned),
+                        forwards_null: forwards_to.map(|_| NullForward::Assign)
                     })
                 ),
                 "the JSON twin inherits the replacement, whichever is declared first"
             );
         }
-        let forwards = |name: &str| get(name).obsolete.clone().unwrap().forwards_to;
+        let forwards = |name: &str| {
+            let retired = get(name).obsolete.clone().unwrap();
+            (retired.forwards_to, retired.forwards_null)
+        };
         assert_eq!(
-            forwards("Netsed").as_deref(),
-            Some("Nested"),
-            "a guarded assignment"
+            forwards("Netsed"),
+            (Some("Nested".to_owned()), Some(NullForward::Keep)),
+            "a guarded assignment ignores null"
         );
         assert_eq!(
-            forwards("Strigns").as_deref(),
-            Some("Strings"),
-            "a fallback for null"
+            forwards("Strigns"),
+            (Some("Strings".to_owned()), Some(NullForward::Default)),
+            "a fallback turns null into a fresh value"
         );
-        assert_eq!(forwards("Pattern"), None, "the setter converts the value");
-        assert_eq!(forwards("Twice"), None, "the setter does more than forward");
+        assert_eq!(forwards("Guarded").1, Some(NullForward::Keep));
+        for (name, why) in [
+            ("Pattern", "the setter converts the value"),
+            ("Twice", "the setter does more than forward"),
+            ("Logged", "something else runs before the assignment"),
+            ("Padded", "the fallback is not a fresh value"),
+        ] {
+            assert_eq!(forwards(name), (None, None), "{why}");
+        }
         assert_eq!(get("Shared").obsolete, None);
         assert_eq!(get("Shared").source, "NeeView/Leaf.cs");
     }

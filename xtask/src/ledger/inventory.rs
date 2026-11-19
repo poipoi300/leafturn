@@ -936,7 +936,8 @@ pub(crate) mod tests {
             Some(Obsolete {
                 alternative: Some("Book".to_owned()),
                 since: Some(39),
-                forwards_to: None
+                forwards_to: None,
+                forwards_null: None
             })
         );
         assert_eq!(
