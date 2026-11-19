@@ -509,7 +509,7 @@ impl Element for PageElement {
             };
             used.push(draw.key);
             let mask = ContentMask {
-                bounds: logical_bounds(draw.clip.intersect(&viewport), scale),
+                bounds: mask_bounds(draw.clip.intersect(&viewport), scale),
             };
             window.with_content_mask(Some(mask), |window| {
                 window
@@ -640,6 +640,19 @@ fn logical_bounds(rect: Rect, scale: f64) -> Bounds<Pixels> {
     )
 }
 
+/// GPUI floors and ceils `logical * scale` in f32 for content masks
+/// (`gpui-pre` 0.3.12 `cover_bounds`), so a device edge converted to logical
+/// pixels can land a hair past the integer and grow the mask by a pixel.
+/// Pulling each edge in by a fraction of a pixel, far above f32 error and far
+/// below a pixel, makes the mask round back to exactly `rect`.
+const MASK_INSET: f64 = 1.0 / 64.0;
+
+/// Logical bounds of a device-pixel mask that GPUI rounds back to exactly
+/// `rect`.
+fn mask_bounds(rect: Rect, scale: f64) -> Bounds<Pixels> {
+    logical_bounds(rect.inflate(-MASK_INSET), scale)
+}
+
 /// A window's view of one page over a solid background.
 pub struct PageView {
     model: Entity<PageModel>,
@@ -695,5 +708,54 @@ impl Render for PageView {
                 self.atlas.clone(),
                 self.camera,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GPUI's `cover_bounds` arithmetic: floor the near edge and ceil the far
+    /// edge of `logical * scale`, in f32.
+    fn covered(bounds: Bounds<Pixels>, scale: f32) -> (f32, f32, f32, f32) {
+        (
+            (f32::from(bounds.left()) * scale).floor(),
+            (f32::from(bounds.top()) * scale).floor(),
+            (f32::from(bounds.right()) * scale).ceil(),
+            (f32::from(bounds.bottom()) * scale).ceil(),
+        )
+    }
+
+    #[test]
+    fn masks_round_back_to_their_device_rectangle_at_fractional_scales() {
+        for scale in [1.1f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for edge in (0..3840u16).step_by(7) {
+                let (lo, hi) = (f64::from(edge), f64::from(edge) + 211.0);
+                let device = Rect::new(lo, lo, hi, hi);
+                let bounds = mask_bounds(device, f64::from(scale));
+                let (lo, hi) = (f32::from(edge), f32::from(edge) + 211.0);
+                assert_eq!(
+                    covered(bounds, scale),
+                    (lo, lo, hi, hi),
+                    "scale {scale}, edge {edge}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unadjusted_masks_leak_a_pixel_at_some_scales() {
+        let leaks = (0..3840u16)
+            .filter(|&edge| {
+                let (lo, hi) = (f64::from(edge), f64::from(edge) + 211.0);
+                let (_, _, right, _) =
+                    covered(logical_bounds(Rect::new(lo, lo, hi, hi), 1.75), 1.75);
+                right > f32::from(edge) + 211.0
+            })
+            .count();
+        assert!(
+            leaks > 0,
+            "GPUI's rounding no longer leaks; MASK_INSET may be unnecessary"
+        );
     }
 }
