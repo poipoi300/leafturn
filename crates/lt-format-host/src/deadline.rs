@@ -3,6 +3,9 @@
 use std::time::Duration;
 
 /// How long each provider call may run before the host stops it.
+///
+/// Each deadline is added to the current `Instant`, so it must be a real
+/// duration: `Duration::MAX` overflows and panics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallDeadlines {
     /// A worker's start up to its hello, which includes provider

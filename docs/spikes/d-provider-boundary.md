@@ -161,7 +161,9 @@ ticks (deadline/10 + 1). On the macOS CI runner under coverage the ticker's
 wall-clock deadline and either traps or runs one more tick. A cutoff can no
 longer land early, and it lands within one actual tick after the deadline
 however slowly the ticker runs. On an idle Linux machine the bound is the
-same 10 ms or so, so the table above still bounds it.
+same 10 ms or so. The Wasm cutoff row was not re-measured after this
+change; the conformance suite pins the new bound, and a review reproduced it
+with sleeps stretched 3× and 6×.
 
 Behaviour pinned by tests (CI, not timed):
 
