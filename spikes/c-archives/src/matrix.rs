@@ -67,9 +67,9 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
         .chain(with_libarchive.then_some("libarchive-8k"))
         .collect();
     for backend in &cancelling {
-        for fixture in ["solid-1g", "solid-1g-highratio"] {
+        for (fixture, delay) in [("solid-1g", "300"), ("solid-1g-highratio", "40")] {
             for via in ["both", "source"] {
-                runs.push(inv(&["cancel", backend, fixture, "950", "300", via]));
+                runs.push(inv(&["cancel", backend, fixture, "950", delay, via]));
             }
         }
     }
@@ -114,6 +114,8 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
     {
         runs.push(inv(&["nested", backend, "1", "window", "900"]));
         runs.push(inv(&["nested", backend, "1", "spool", "900"]));
+        runs.push(inv(&["nested", backend, "1", "window", "30"]));
+        runs.push(inv(&["nested", backend, "1", "spool", "30"]));
         runs.push(inv(&["nested", backend, "3", "spool", "900"]));
     }
     for backend in ["own-zip", "zip-crate"] {

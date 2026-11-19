@@ -56,7 +56,13 @@ fn map_error(error: Error) -> BackendError {
         | Error::BadTerminatedSubStreamsInfo
         | Error::BadTerminatedHeader(_) => BackendError::Corrupt(error.to_string()),
         Error::MaxMemLimited { .. } => BackendError::Limit(error.to_string()),
-        Error::Other(_) | Error::FileNotFound => BackendError::Other(error.to_string()),
+        // `Other` carries decoder verdicts such as "dist overflow" and "next header
+        // offset out of range": malformed data, except for allocation failures.
+        Error::Other(ref text) if text.contains("allocate") => {
+            BackendError::Limit(error.to_string())
+        }
+        Error::Other(_) => BackendError::Corrupt(error.to_string()),
+        Error::FileNotFound => BackendError::Other(error.to_string()),
     }
 }
 
@@ -330,7 +336,11 @@ mod tests {
                 },
                 "limit",
             ),
-            (Error::Other("x".into()), "other"),
+            (Error::Other("x".into()), "corrupt"),
+            (
+                Error::Other("cannot allocate the name index".into()),
+                "limit",
+            ),
             (Error::FileNotFound, "other"),
             (
                 Error::Io(ErrorKind::UnexpectedEof.into(), "x".into()),

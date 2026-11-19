@@ -568,8 +568,11 @@ fn damaged(backend: &str, fixture: &Path) -> Result<Value> {
     let before = memory().map_err(|error| error.to_string())?;
     let started = Instant::now();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || -> std::result::Result<(u64, usize, bool), BackendError> {
+        || -> std::result::Result<(u64, usize, bool, usize), BackendError> {
             let mut opened = backend.open(source)?;
+            let unreadable = (0..crate::ordinal(opened.len()))
+                .filter(|&ordinal| opened.entry(ordinal).is_none())
+                .count();
             let members = member_ordinals(opened.as_mut());
             let mut sink = Measure::new(&token);
             sink.cap = Some(BOMB_CAP);
@@ -585,15 +588,20 @@ fn damaged(backend: &str, fixture: &Path) -> Result<Value> {
                     sink.out_bytes + sink.discarded_bytes,
                     opened.len(),
                     sink.capped,
+                    unreadable,
                 )),
             }
         },
     ));
     let after = memory().map_err(|error| error.to_string())?;
     let (verdict, detail) = match outcome {
-        Ok(Ok((bytes, entries, capped))) => (
-            "opened-and-read",
-            json!({"out_bytes": bytes, "entries": entries, "output_cap_hit": capped}),
+        Ok(Ok((bytes, entries, capped, unreadable))) => (
+            if unreadable == 0 {
+                "opened-and-read"
+            } else {
+                "partial"
+            },
+            json!({"out_bytes": bytes, "entries": entries, "output_cap_hit": capped, "unreadable_entries": unreadable}),
         ),
         Ok(Err(error)) => ("error", error_json(&error)),
         Err(_) => ("panic", Value::Null),
@@ -701,6 +709,14 @@ fn sort_names(fixture: &Path) -> Result<Value> {
         .map(|view| String::from_utf8_lossy(view.entry.name).into_owned())
         .collect();
     let mut order: Vec<u32> = (0..crate::ordinal(names.len())).collect();
+    // Archives are rarely listed in sorted order; sort a seeded shuffle, which
+    // is the case a presorted input would hide.
+    let mut rng = SplitMix64::new(0x50_27);
+    for position in (1..order.len()).rev() {
+        let other = usize::try_from(rng.next_u64() % (position as u64 + 1))
+            .map_err(|error| error.to_string())?;
+        order.swap(position, other);
+    }
     let _ = reset_peak();
     let before = memory().map_err(|error| error.to_string())?;
     let started = Instant::now();
@@ -710,8 +726,13 @@ fn sort_names(fixture: &Path) -> Result<Value> {
     let elapsed = started.elapsed();
     let after = memory().map_err(|error| error.to_string())?;
     let distinct: BTreeSet<_> = order.iter().take(1000).collect();
+    let sorted = order.windows(2).all(|pair| {
+        compare_entry_paths(&names[pair[0] as usize], &names[pair[1] as usize]).is_le()
+    });
     Ok(json!({
         "entries": names.len(),
+        "input": "seeded shuffle",
+        "sorted": sorted,
         "sort_ms": millis(elapsed),
         "peak_growth_kib": after.peak_rss_kib.saturating_sub(before.rss_kib),
         "first_sorted": order.first().map(|&o| names[o as usize].clone()),
@@ -922,6 +943,7 @@ mod tests {
         assert!(deflated["far_out_bytes"].as_u64().unwrap() > 0);
         let sorted = go(&store, &["sort", "zip-1m"]);
         assert_eq!(sorted["entries"], 5000);
+        assert_eq!(sorted["sorted"], true);
         assert_eq!(sorted["first_sorted"], "vol_0000/ch_000/page_00000.jpg");
     }
 
