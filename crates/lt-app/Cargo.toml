@@ -7,3 +7,7 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+lt-ui.workspace = true

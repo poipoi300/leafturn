@@ -4404,6 +4404,10 @@ dependencies = [
 [[package]]
 name = "lt-app"
 version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "lt-ui",
+]
 
 [[package]]
 name = "lt-catalog"
@@ -4625,6 +4629,7 @@ dependencies = [
  "image",
  "lt-core",
  "lt-raster",
+ "serde_json",
 ]
 
 [[package]]

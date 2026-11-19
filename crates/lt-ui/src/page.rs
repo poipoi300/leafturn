@@ -292,6 +292,17 @@ impl AtlasState {
         }
     }
 
+    /// Drops every sprite this state put in the window's atlas, as when the
+    /// page closes.
+    pub fn release(&mut self, window: &mut Window) {
+        for (key, image) in self.images.drain() {
+            self.residency.remove(&key);
+            window
+                .drop_image(image)
+                .expect("dropping an atlas image cannot fail");
+        }
+    }
+
     /// Restarts the open clock, as when a new page is shown.
     pub fn reopen(&mut self) {
         self.opened = Instant::now();
