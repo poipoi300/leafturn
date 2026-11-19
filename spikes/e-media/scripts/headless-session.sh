@@ -24,7 +24,7 @@ sink=${AUDIO_SINK:-agent-test}
 emedia=${EMEDIA:-e-media}
 mkdir -p "$out"
 
-pactl --format=json list sinks | grep -q "\"name\": \"$sink\"" ||
+pactl list short sinks | awk '{print $2}' | grep -qx "$sink" ||
   { echo "audio sink $sink does not exist; refusing to run" >&2; exit 1; }
 pulse_server=$(pactl info | sed -n 's/^Server String: //p')
 
@@ -86,7 +86,7 @@ echo "isolated: pid $app_pid on $runtime (wayland, $mode, $node), audio to $sink
 
 # Streams exist once playback has begun.
 sleep 3
-"$emedia" check-audio --sink "$sink" --pid "$app_pid" >"$out/audio-check.json" ||
+PULSE_SERVER="$pulse_server" "$emedia" check-audio --sink "$sink" --pid "$app_pid" >"$out/audio-check.json" ||
   { echo "audio isolation failed" >&2; cat "$out/audio-check.json" >&2; exit 1; }
 
 "$emedia" memwatch "$app_pid" "$out/memwatch.jsonl" 5 >/dev/null &
@@ -104,6 +104,11 @@ if [[ $shots != none ]]; then
 fi
 
 status=0
+# The streams must still be on the null sink at the end of the run, not just at the start.
+if [[ $shots != none ]] || kill -0 "$app_pid" 2>/dev/null; then
+  PULSE_SERVER="$pulse_server" "$emedia" check-audio --sink "$sink" --pid "$app_pid" >"$out/audio-check-end.json" ||
+    { echo "audio isolation failed at the end" >&2; cat "$out/audio-check-end.json" >&2; status=1; }
+fi
 wait "$app_pid" || status=$?
 app_pid=
 wait "$watch_pid" || true

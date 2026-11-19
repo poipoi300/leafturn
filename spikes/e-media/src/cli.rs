@@ -234,6 +234,35 @@ fn clips_command(flags: &Flags) -> Result<serde_json::Value, String> {
     Ok(json!({"clip": path, "bytes": path.metadata().map_or(0, |m| m.len())}))
 }
 
+fn zip_command(flags: &Flags) -> Result<serde_json::Value, String> {
+    use lt_provider_zip::builder::Storage;
+    let clip = PathBuf::from(flags.require("clip")?);
+    let bytes = std::fs::read(&clip).map_err(|error| error.to_string())?;
+    let storage = match flags.get("storage").unwrap_or("stored") {
+        "stored" => Storage::Stored,
+        "deflated" => Storage::Deflated,
+        other => return Err(format!("unknown storage {other}")),
+    };
+    let out = PathBuf::from(flags.require("out")?);
+    let (dir, name) = (
+        out.parent().unwrap_or(std::path::Path::new(".")),
+        out.file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("--out needs a file name")?,
+    );
+    let member = flags.get("member").unwrap_or("clips/video.mp4");
+    let path = media_fixtures::archive::write_zip(
+        dir,
+        name,
+        &[
+            ("001.txt", b"a page", Storage::Stored),
+            (member, &bytes, storage),
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(json!({"zip": path, "member": member, "bytes": path.metadata().map_or(0, |m| m.len())}))
+}
+
 fn avsync_record(flags: &Flags) -> Result<serde_json::Value, String> {
     let mut capture = PulseCapture::open(flags.require("source")?).map_err(|e| e.to_string())?;
     let mut out = BufWriter::new(File::create(flags.require("out")?).map_err(|e| e.to_string())?);
@@ -333,6 +362,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
         "storm" => storm_command(&flags()?)?,
         "matrix" => matrix_command(&flags()?)?,
         "clips" => clips_command(&flags()?)?,
+        "zip" => zip_command(&flags()?)?,
         "avsync-record" => avsync_record(&flags()?)?,
         "avsync-match" => avsync_match(&flags()?)?,
         "check-audio" => check_audio(&flags()?)?,
@@ -344,7 +374,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
 }
 
 /// The usage text.
-pub const USAGE: &str = "usage: e-media <playback|seek|storm|matrix|clips|avsync-record|avsync-match|check-audio|summarize|memwatch> [--flag value]…";
+pub const USAGE: &str = "usage: e-media <playback|seek|storm|matrix|clips|zip|avsync-record|avsync-match|check-audio|summarize|memwatch> [--flag value]…";
 
 #[cfg(test)]
 mod tests {
@@ -445,6 +475,31 @@ mod tests {
         let summary: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(summary["matched"], 3);
         assert_eq!(summary["abs_offset_ms"]["max"], 40.0);
+    }
+
+    #[test]
+    fn a_zip_holds_the_clip_as_a_playable_member_in_either_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("c.bin");
+        std::fs::write(&clip, vec![7_u8; 3000]).unwrap();
+        for storage in ["stored", "deflated"] {
+            let zip = dir.path().join(format!("{storage}.zip"));
+            let out = run(&words(&format!(
+                "zip --clip {} --out {} --storage {storage} --member m/x.mp4",
+                clip.display(),
+                zip.display()
+            )))
+            .unwrap();
+            assert!(out.contains("m/x.mp4"));
+            let source = media_fixtures::archive::member_source(&zip, "m/x.mp4").unwrap();
+            assert_eq!(source.len, 3000);
+        }
+        let bad = run(&words(&format!(
+            "zip --clip {} --out x.zip --storage nope",
+            clip.display()
+        )));
+        assert!(bad.unwrap_err().contains("unknown storage"));
+        assert!(run(&words("zip --clip /nonexistent --out x.zip")).is_err());
     }
 
     #[test]

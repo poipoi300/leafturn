@@ -44,6 +44,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) = session.play() {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
     let out = BufWriter::new(File::create(&args.out).expect("the output file opens"));
     let failed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&failed);

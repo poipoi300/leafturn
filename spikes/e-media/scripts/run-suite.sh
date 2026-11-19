@@ -55,7 +55,16 @@ for backend in $backends; do
   done
   "$EMEDIA" storm --worker "$worker" --backend "$backend" --clip "$media/c1080.mp4" --rounds 200 --seed 5 \
     $(clock "$backend") >"$d/storm.json" || echo "!! storm"
-  # Archive member: a stored ZIP member and a deflated one.
+  # Archive member: a stored ZIP member (read in place) and a deflated one (spooled).
+  for storage in stored deflated; do
+    zip=$media/book-$storage.zip
+    [[ -e $zip ]] || "$EMEDIA" zip --clip "$media/c1080s.mp4" --out "$zip" --storage "$storage" --member clips/video.mp4 >/dev/null
+    "$EMEDIA" playback --worker "$worker" --backend "$backend" --clip "$zip" --member clips/video.mp4 --box 1920x1080 \
+      --seconds 20 --hz 60 --out "$d/zip-$storage.jsonl" --cpus "$cores" $(clock "$backend") \
+      $(sink "$backend" | sed 's/agent-test/clocked/') >"$d/zip-$storage.json" || echo "!! zip $storage"
+    "$EMEDIA" seek --worker "$worker" --backend "$backend" --clip "$zip" --member clips/video.mp4 --count 30 --seed 4 \
+      --cpus "$cores" $(clock "$backend") >"$d/zip-$storage-seek.json" || echo "!! zip $storage seek"
+  done
   # 4K ceilings, window-less: native 4K box and a 1080p box the worker scales into.
   for clipname in c2160p30 c2160p60; do
     for box in 3840x2160 1920x1080; do
