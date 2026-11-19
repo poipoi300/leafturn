@@ -50,8 +50,9 @@ Push tests run under LLVM instrumentation. The Rust and Python gate suites each
 require at least 90% coverage on changed executable lines against `origin/main`.
 For a different base set `DIFF_COVER_COMPARE_BRANCH` to a fetched ref or commit.
 Never lower a threshold, disable a check or expand an exclusion to land a change.
-The one exclusion is spike binary entry points, `spikes/*/src/main.rs` and
-`spikes/*/src/bin/**`, listed in `tools/rust_coverage_gate.sh`. Spike library code,
+The one exclusion is spike binary entry points, `spikes/<name>/src/main.rs` and
+files under `spikes/<name>/src/bin/`, where `<name>` is a single spike directory
+(`tools/spike_coverage_excludes.sh` lists them literally). Spike library code,
 tests and everything under `crates/` stay covered, and every other gate applies
 to spikes.
 

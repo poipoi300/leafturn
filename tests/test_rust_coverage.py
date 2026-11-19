@@ -1,7 +1,5 @@
 """Platform-only executable lines must survive a merge, even inside a shared file."""
 
-import re
-import shlex
 import subprocess
 from pathlib import Path
 
@@ -52,10 +50,16 @@ def test_diff_gate_counts_a_windows_only_line_and_shared_hits(tmp_path):
     assert diff_cover().returncode == 0
 
 
-def spike_entry_points():
-    script = (ROOT / "tools/rust_coverage_gate.sh").read_text()
-    (declaration,) = re.findall(r"^spike_entry_points=\((.*)\)$", script, re.MULTILINE)
-    return shlex.split(declaration)
+SPIKE_EXCLUDES = ROOT / "tools/spike_coverage_excludes.sh"
+# How the docs describe the exemption; `<name>` is one spike directory, never a path.
+DOCUMENTED_EXEMPTIONS = ["spikes/<name>/src/main.rs", "spikes/<name>/src/bin/"]
+
+
+def spike_entry_points(repo):
+    result = subprocess.run(
+        ["bash", str(SPIKE_EXCLUDES)], cwd=repo, text=True, capture_output=True, check=True
+    )
+    return result.stdout.splitlines()
 
 
 def test_diff_gate_exempts_only_spike_binary_entry_points(tmp_path):
@@ -71,6 +75,8 @@ def test_diff_gate_exempts_only_spike_binary_entry_points(tmp_path):
         "spikes/a/src/lib.rs", "spikes/a/src/main_util.rs", "spikes/a/src/mainx/mod.rs",
         "spikes/a/build.rs", "spikes/a/tests/bench.rs", "crates/lt-core/src/main.rs",
         "crates/lt-core/src/bin/tool.rs",
+        # fnmatch's `*` crosses `/`: nested crates inside a spike must stay gated.
+        "spikes/a/src/engine/src/main.rs", "spikes/a/src/engine/src/bin/worker.rs",
     ]
     trace = ""
     for source in [*exempt, *gated]:
@@ -82,7 +88,7 @@ def test_diff_gate_exempts_only_spike_binary_entry_points(tmp_path):
     git("commit", "-qm", "add")
     result = subprocess.run(
         ["diff-cover", "lcov.info", "--compare-branch=HEAD^", "--fail-under=90",
-         "--exclude", *spike_entry_points()],
+         "--exclude", *spike_entry_points(tmp_path)],
         cwd=tmp_path, text=True, capture_output=True,
     )
     reported = {line.split()[0] for line in result.stdout.splitlines() if "Missing lines" in line}
@@ -93,5 +99,25 @@ def test_diff_gate_exempts_only_spike_binary_entry_points(tmp_path):
 @pytest.mark.parametrize("document", ["AGENTS.md", "docs/spikes/README.md"])
 def test_spike_exemption_is_documented_where_authors_look(document):
     text = (ROOT / document).read_text()
-    for pattern in spike_entry_points():
+    for pattern in DOCUMENTED_EXEMPTIONS:
         assert f"`{pattern}`" in text
+    assert "spikes/*/" not in text
+
+
+def test_spike_exclusions_name_each_spike_literally(tmp_path):
+    (tmp_path / "spikes/b-atlas/src").mkdir(parents=True)
+    (tmp_path / "spikes/c.archives").mkdir(parents=True)
+    assert spike_entry_points(tmp_path) == [
+        "spikes/b-atlas/src/main.rs", "spikes/b-atlas/src/bin/*",
+        "spikes/c.archives/src/main.rs", "spikes/c.archives/src/bin/*",
+    ]
+    assert spike_entry_points(tmp_path / "spikes") == []
+
+
+def test_spike_exclusions_reject_names_that_fnmatch_would_expand(tmp_path):
+    (tmp_path / "spikes/a[b]").mkdir(parents=True)
+    result = subprocess.run(
+        ["bash", str(SPIKE_EXCLUDES)], cwd=tmp_path, text=True, capture_output=True
+    )
+    assert result.returncode == 1
+    assert "a[b]" in result.stderr

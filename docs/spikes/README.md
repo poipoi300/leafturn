@@ -9,7 +9,9 @@ and the reference profiles and latency budgets from [PLAN §12](../../PLAN.md#12
 Put each harness in `spikes/<name>/`, add it to the workspace members and set
 `publish = false`. Keep the measurement logic in library modules with tests and
 make the binary a thin entry point. The diff-coverage gate exempts only
-`spikes/*/src/main.rs` and `spikes/*/src/bin/**`. Formatting, clippy, dependency
+`spikes/<name>/src/main.rs` and files under `spikes/<name>/src/bin/`, where
+`<name>` is the spike directory itself, never a nested path. Spike directory
+names must match `[A-Za-z0-9._-]+`. Formatting, clippy, dependency
 policy, the dependency rule and nextest still apply, and so does diff coverage
 for library code. Never move logic into a binary to avoid coverage.
 

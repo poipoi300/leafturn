@@ -27,6 +27,10 @@ else
 fi
 # Spike harnesses keep their logic in tested library modules, so only their
 # binary entry points are exempt. Everything under crates/ stays covered.
-spike_entry_points=('spikes/*/src/main.rs' 'spikes/*/src/bin/**')
-uv run --locked diff-cover target/coverage/combined.info "${diff_args[@]}" \
-  --exclude "${spike_entry_points[@]}"
+spike_patterns=$(bash tools/spike_coverage_excludes.sh)
+exclude_args=()
+if [[ -n $spike_patterns ]]; then
+  mapfile -t spike_entry_points <<<"$spike_patterns"
+  exclude_args=(--exclude "${spike_entry_points[@]}")
+fi
+uv run --locked diff-cover target/coverage/combined.info "${diff_args[@]}" "${exclude_args[@]}"
