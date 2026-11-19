@@ -96,6 +96,29 @@ def test_a_crop_that_runs_off_the_screenshot_is_an_error_not_a_pass():
     assert "error" in an.compare_crop(short, 1.0, (268, 64))
 
 
+@pytest.mark.parametrize("origin", [(-300, 64), (268, -10), (-1000, -1000)])
+def test_a_crop_origin_left_of_or_above_the_screenshot_is_an_error_not_a_wrapped_pass(origin):
+    pixels = np.full((1080, 1000, 3), 255, np.uint8)
+    result = an.compare_crop(pixels, 1.0, origin)
+    assert "outside the screenshot" in result["error"]
+
+
+def test_a_wrapped_negative_crop_that_happens_to_match_is_still_refused():
+    scale = 1.0
+    pattern = checkerboard(scale)
+    pixels = np.full((200, 1000, 3), 255, np.uint8)
+    pixels[:96, 700 : 700 + 256] = pattern
+    # An origin of x=-300 would wrap to x=700 where the pattern sits.
+    assert "error" in an.compare_crop(pixels, scale, (-300, 0))
+    assert an.compare_crop(pixels, scale, (700, 0))["pattern_mismatches"] == 0
+
+
+def test_a_crop_that_ends_past_the_right_or_bottom_edge_is_an_error():
+    pixels = np.full((100, 1000, 3), 255, np.uint8)
+    assert "error" in an.compare_crop(pixels, 1.0, (900, 0))
+    assert "error" in an.compare_crop(pixels, 1.0, (0, 50))
+
+
 def test_crisp_reads_the_painted_origin_from_the_newest_process(tmp_path):
     shot = tmp_path / "shot.png"
     Image.fromarray(screenshot(1.25, (268, 64), checkerboard(1.25))).save(shot)

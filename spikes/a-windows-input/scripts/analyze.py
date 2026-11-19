@@ -71,6 +71,9 @@ def compare_crop(pixels, scale: float, origin: tuple[float, float]) -> dict:
 
     x0, y0 = round(origin[0] * scale), round(origin[1] * scale)
     width, height = round(CELL * COLUMNS * scale), round(CELL * ROWS_COMPARED * scale)
+    # NumPy wraps negative slice bounds around the far edge, so refuse them first.
+    if x0 < 0 or y0 < 0:
+        return {"scale": scale, "error": f"crop origin ({x0}, {y0}) is outside the screenshot"}
     region = pixels[y0 : y0 + height, x0 : x0 + width, :3]
     if region.shape != (height, width, 3):
         return {"scale": scale, "error": f"crop is {region.shape}, expected {(height, width, 3)}"}
