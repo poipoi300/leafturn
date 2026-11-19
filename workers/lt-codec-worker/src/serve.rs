@@ -264,6 +264,17 @@ pub fn run(mut provider: impl FormatProvider) -> ExitCode {
         eprintln!("{WORKER_FD_ENV} must be {WORKER_FD}; start this worker through lt-format-host");
         return ExitCode::FAILURE;
     }
+    // A crashing worker must close its socket at once rather than wait for a
+    // core dump (systemd-coredump holds a dying process for seconds), and a
+    // non-dumpable process cannot be ptraced by its siblings either.
+    // SAFETY: PR_SET_DUMPABLE takes an integer and touches no memory.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } == -1 {
+        eprintln!(
+            "PR_SET_DUMPABLE failed: {}",
+            std::io::Error::last_os_error()
+        );
+        return ExitCode::FAILURE;
+    }
     // SAFETY: the supervisor placed the connected socket on WORKER_FD and
     // announced it through WORKER_FD_ENV; nothing else owns that number.
     let channel = Channel::new(UnixStream::from(unsafe { OwnedFd::from_raw_fd(WORKER_FD) }));

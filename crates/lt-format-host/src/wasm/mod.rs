@@ -665,11 +665,13 @@ impl Instance {
     }
 }
 
+/// Epoch ticks for `deadline`. The ticker may be part-way through a tick
+/// when a call starts, so one extra tick keeps a cutoff from ever landing
+/// before the deadline; it lands at most two ticks after.
 fn ticks(deadline: Duration) -> u64 {
     let tick = EPOCH_TICK.as_nanos();
     u64::try_from(deadline.as_nanos().div_ceil(tick))
-        .unwrap_or(u64::MAX)
-        .max(1)
+        .map_or(u64::MAX, |ticks| ticks.saturating_add(1))
 }
 
 fn classify(error: &wasmtime::Error) -> ProviderError {

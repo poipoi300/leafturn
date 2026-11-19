@@ -192,7 +192,9 @@ impl Supervisor {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // SAFETY: the closure runs between fork and exec and calls only
-        // async-signal-safe functions (dup2, fcntl, prctl, setrlimit).
+        // async-signal-safe functions (dup2, fcntl, prctl, setrlimit). A
+        // worker gets no core dumps: they would delay crash detection and
+        // could hold decoded user content.
         unsafe {
             command.pre_exec(move || {
                 if child_fd == WORKER_FD {
@@ -203,6 +205,13 @@ impl Supervisor {
                     return Err(std::io::Error::last_os_error());
                 }
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let no_core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if let Some(bytes) = memory {

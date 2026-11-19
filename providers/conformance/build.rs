@@ -58,6 +58,9 @@ fn main() {
     for name in HOST_ONLY {
         cargo.env_remove(name);
     }
+    // Wasmtime compiles Wasm SIMD on every target it JITs for; the png
+    // crate's filters vectorise with it.
+    cargo.env("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-feature=+simd128");
     for (name, _) in env::vars_os() {
         if name
             .to_str()
