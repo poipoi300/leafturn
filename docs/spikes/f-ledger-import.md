@@ -50,10 +50,10 @@ deliverables of the spike brief:
 | 3. Real 46.3 backup imported | 0 | none | no backup written by NeeView was available | every value accounted for | **Fail (blocked):** replaced by criterion 6 on derived fixtures |
 | 4. Event script through the broker | 0 | none | not attempted: `lt-script` has no host. Script files are listed, their header bindings parsed, and `Script_*` bindings imported | one `On*` script executes | **Fail (not attempted)** |
 | 5a. Ledger generation, Linux | 1 | `cargo run -p xtask -- ledger generate` then `ledger check` | 1,308 rows written; regeneration is byte-identical to the checked-in ledger and schema | reproduces the checked-in files | **Pass** |
-| 5b. Ledger rules in CI, all lanes | 1 | `cargo nextest run -p xtask` (72 tests; none needs `ref/`) | checked-in ledger satisfies every rule: unique IDs, one owner that is a workspace crate, known lanes, tests-or-pending with the milestone bound, every test ID resolves | 0 violations | **Pass** |
+| 5b. Ledger rules in CI, all lanes | 1 | `cargo nextest run -p xtask` (74 tests; none needs `ref/`) | checked-in ledger satisfies every rule: unique IDs, one owner that is a workspace crate, known lanes, tests-or-pending with the milestone bound, every test ID resolves | 0 violations | **Pass** |
 | 6a. Import of derived fixtures, Linux | 1 | `cargo nextest run -p lt-settings` (84 tests); `cargo run -p xtask -- import-dry-run crates/lt-settings/tests/fixtures/neeview-46.3` | 46.3 fixture: 6 files, 14 locations, 6 books, 0 conflicts, 1 value not staged (search history); legacy fixture: 5 files, 4 values reported, 2 notes | every fixture value staged or reported | **Pass** |
 | 6b. Idempotent apply | 1 | tests `applying_the_same_import_twice_duplicates_nothing`, `merging_the_same_batch_twice_changes_nothing`, `a_later_backup_updates_what_moved_and_a_new_mapping_resolves_in_place` | second apply: 0 inserted, 0 updated, staged profile equal before and after; the same data as a backup ZIP has the same fingerprint; a later backup updates 1 book and 1 location, 0 conflicts | second apply is a no-op | **Pass** |
-| Gates, Linux | 1 | `uv run --locked pre-commit run --all-files`, `cargo nextest run --workspace`, `cargo deny check`, `bash tools/rust_coverage_gate.sh` | commit hooks pass; 168 Rust tests pass; deny: advisories, bans, licenses, sources ok; changed-line coverage 98% | all green, coverage ≥ 90% | **Pass** |
+| Gates, Linux | 1 | `uv run --locked pre-commit run --all-files`, `cargo nextest run --workspace`, `cargo deny check`, `bash tools/rust_coverage_gate.sh` | commit hooks pass; 175 Rust tests pass; deny: advisories, bans, licenses, sources ok; changed-line coverage 98% | all green, coverage ≥ 90% | **Pass** |
 
 ### Measured: the ledger
 
@@ -82,7 +82,8 @@ deliverables of the spike brief:
   `lt-settings` 8, `lt-source` 1. 38 rows are restricted to some lanes.
 - Evidence: 46 rows carry test IDs (P0 1, P1 36, P2 9) and 37 are marked `input_accepted`. No
   row is marked `behaviour_matches`, because no test here ran against NeeView output. A test ID
-  resolves only to a function under a `test` attribute, found by parsing the crate's sources.
+  resolves only to a test every lane runs: a function under a `test` attribute, not ignored or
+  conditionally compiled, in a source file a Cargo target reaches through `mod` declarations.
 - Pending: 135 P0 rows wait on `phase-1` and 600 P1 rows on `phase-2`. That is the bound: the
   validator refuses a pending milestone that is unknown, already done, or later than the tier's
   phase, and marking `phase-1` done fails CI while any P0 row still points at it.
@@ -107,15 +108,26 @@ deliverables of the spike brief:
 - Version steps implemented from `UserSettingValidator.cs`: 38, 39, 40, 40.3, 40.5, 41, 42.0.6,
   43, 45, and the 46.0 alpha 1, 2 and 5 blocks, except the parts listed under follow-ups.
 - Hostile input: a save file is limited to 256 MiB and a profile to 512 MiB and 100,000
-  entries, counted after decompression; a backup's entry count is taken from its end record and
-  its central directory is read one header at a time, so nothing is indexed before the cap;
+  entries, counted after decompression; a backup archive is limited to 256 MiB as stored, checked
+  before it is parsed, because the ZIP reader allocates the ZIP64 end record's extensible data
+  whole and that record lies inside the archive; a backup's entry count is taken from its end
+  record and its central directory is read one header at a time, so nothing is indexed before
+  the cap;
   nesting is limited to 128 levels in both JSON readers; values of the wrong shape are reported,
   never indexed into.
-- Tests: 167 added (`lt-core` 5, `lt-catalog` 6, `lt-settings` 84, `xtask` 72).
+- Applying over an earlier import: library records merge; a source that holds
+  `UserSetting.json` replaces the staged settings, command bindings and drag actions, so a value
+  the newer file no longer sets returns to its default instead of lingering (test
+  `a_later_settings_file_replaces_what_an_earlier_one_staged`). The bindings of a script the
+  source does not carry are left as they were, and script and theme files are only added.
+- Script files are decoded as upstream's `StreamReader` does, by UTF-8, UTF-16 or UTF-32
+  byte-order mark, before their header is read for default bindings.
+- Tests: 174 added (`lt-core` 5, `lt-catalog` 6, `lt-settings` 89, `xtask` 74).
   The push gate (`tools/rust_coverage_gate.sh`, changed lines against `origin/main`) reports
-  98%: 9,722 lines, 105 missed. `lt-core` and `lt-catalog` are at 100%; the lowest files are
+  98%: 10,007 lines, 103 missed. `lt-core` and `lt-catalog` are at 100%; the lowest files are
   `xtask/src/main.rs` (the 10-line binary entry point, 0%) and
-  `crates/lt-settings/src/neeview/source.rs` (96.4%, file-system error branches).
+  `crates/lt-settings/src/neeview/report.rs` (96.2%, the failing-writer branch of five
+  `writeln!` calls).
 - Dry run of the 46.3 fixture with one mapping rule (`--map 'D:\Manga=/srv/manga'`):
 
 ```text
