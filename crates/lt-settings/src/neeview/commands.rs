@@ -503,6 +503,82 @@ fn section<'v>(
     }
 }
 
+/// Drag-action parameter types by the name `JsonDragActionParameterConverter`
+/// gives them, with their properties (`MouseInput/DragActionParameter.cs`).
+/// A property is a number where `false`, a boolean where `true`.
+const DRAG_PARAMETERS: [(&str, &[(&str, bool)]); 3] = [
+    (
+        "MoveScale",
+        &[("Sensitivity", false), ("IsInertiaEnabled", true)],
+    ),
+    ("Move", &[("IsInertiaEnabled", true)]),
+    ("Sensitive", &[("Sensitivity", false)]),
+];
+const DRAG_PARAMETER_SUFFIX: &str = "DragActionParameter";
+
+/// The first member of a drag-action memento that NeeView's deserialiser
+/// rejects, as a path below the action, the value and what was expected.
+/// `DragActionMemento` has a `MouseButton` read with `GetString` and a
+/// `Parameter` read by `JsonDragActionParameterConverter`: an object whose
+/// first member is `$type` with a known name, or the older `Type` with a
+/// class name followed by a `Value` object. Null means "not set" for the
+/// memento and for either member; other members are skipped.
+fn drag_action_fault(action: &Value) -> Option<(String, &Value, &'static str)> {
+    let memento = match action {
+        Value::Null => return None,
+        Value::Object(memento) => memento,
+        other => return Some((String::new(), other, "an object")),
+    };
+    if let Some(button) = memento.get("MouseButton")
+        && !(button.is_string() || button.is_null())
+    {
+        return Some((".MouseButton".to_owned(), button, "a string"));
+    }
+    let parameter = match memento.get("Parameter") {
+        None | Some(Value::Null) => return None,
+        Some(parameter) => parameter,
+    };
+    let tagged = "an object that starts with `$type` or `Type`";
+    let at = ".Parameter".to_owned();
+    let Some(members) = parameter.as_object() else {
+        return Some((at, parameter, tagged));
+    };
+    let mut members = members.iter();
+    let (properties, class) = match members.next() {
+        Some((tag, Value::String(name))) if tag == "$type" => {
+            let class = DRAG_PARAMETERS.iter().find(|(known, _)| known == name);
+            let Some(class) = class else {
+                return Some((at, parameter, "a known drag-action parameter type"));
+            };
+            (members, Some(class))
+        }
+        Some((tag, Value::String(name))) if tag == "Type" => {
+            let Some((value, Value::Object(properties))) = members.next() else {
+                return Some((at, parameter, "a `Value` object after `Type`"));
+            };
+            if value != "Value" {
+                return Some((at, parameter, "a `Value` object after `Type`"));
+            }
+            // An unknown legacy class is skipped upstream, value and all.
+            let class = DRAG_PARAMETERS
+                .iter()
+                .find(|(known, _)| name.strip_suffix(DRAG_PARAMETER_SUFFIX) == Some(known));
+            (properties.iter(), class)
+        }
+        _ => return Some((at, parameter, tagged)),
+    };
+    let (_, known) = class?;
+    properties.into_iter().find_map(|(name, value)| {
+        let &(_, boolean) = known.iter().find(|(property, _)| property == name)?;
+        let (fits, expected) = if boolean {
+            (value.is_boolean(), "a boolean")
+        } else {
+            (value.is_number(), "a number")
+        };
+        (!fits).then(|| (format!("{at}.{name}"), value, expected))
+    })
+}
+
 /// Reads `Commands` and `DragActions`.
 pub(crate) fn read_keymap(
     document: &Map<String, Value>,
@@ -630,23 +706,21 @@ pub(crate) fn read_keymap(
         .into_iter()
         .flatten()
     {
+        let at = format!("DragActions.{name}");
         if !schema.drag_actions.contains(name) {
-            report.unmapped(
+            report.unmapped(USER_SETTING, at, action, Why::UnknownKey);
+            continue;
+        }
+        match drag_action_fault(action) {
+            None => {
+                keymap.drag_actions.insert(name.clone(), action.clone());
+            }
+            Some((member, value, expected)) => report.unmapped(
                 USER_SETTING,
-                format!("DragActions.{name}"),
-                action,
-                Why::UnknownKey,
-            );
-        } else if action.is_object() || action.is_null() {
-            keymap.drag_actions.insert(name.clone(), action.clone());
-        } else {
-            let expected = "an object";
-            report.unmapped(
-                USER_SETTING,
-                format!("DragActions.{name}"),
-                action,
+                format!("{at}{member}"),
+                value,
                 Why::WrongType { expected },
-            );
+            ),
         }
     }
     report.count("drag actions changed", keymap.drag_actions.len());
@@ -816,6 +890,75 @@ mod tests {
             decode_script(&[0xFF, 0xFE, 0x00, 0x00, b'a', 0x00, 0x00, 0x00, b'b', 0x00]),
             "a\u{FFFD}"
         );
+    }
+
+    #[test]
+    fn a_drag_action_is_checked_as_its_deserialiser_reads_it() {
+        for accepted in [
+            json!(null),
+            json!({}),
+            json!({ "MouseButton": "MiddleButton", "Unknown": 7 }),
+            json!({ "MouseButton": null, "Parameter": null }),
+            json!({ "Parameter": { "$type": "Sensitive", "Sensitivity": 1.5, "Unknown": "x" } }),
+            json!({ "Parameter": { "$type": "MoveScale", "Sensitivity": 1, "IsInertiaEnabled": false } }),
+            json!({ "Parameter": { "Type": "MoveDragActionParameter", "Value": { "IsInertiaEnabled": true } } }),
+            // An unknown class in the old form is skipped, value and all.
+            json!({ "Parameter": { "Type": "GoneDragActionParameter", "Value": { "IsInertiaEnabled": 7 } } }),
+        ] {
+            assert_eq!(drag_action_fault(&accepted), None, "{accepted}");
+        }
+        let tagged = "an object that starts with `$type` or `Type`";
+        let value = "a `Value` object after `Type`";
+        for (refused, at, expected) in [
+            (json!(7), "", "an object"),
+            (json!({ "MouseButton": 7 }), ".MouseButton", "a string"),
+            (json!({ "Parameter": 7 }), ".Parameter", tagged),
+            (json!({ "Parameter": {} }), ".Parameter", tagged),
+            (
+                json!({ "Parameter": { "Sensitivity": 1, "$type": "Sensitive" } }),
+                ".Parameter",
+                tagged,
+            ),
+            (json!({ "Parameter": { "$type": 5 } }), ".Parameter", tagged),
+            (
+                json!({ "Parameter": { "$type": "Teleport" } }),
+                ".Parameter",
+                "a known drag-action parameter type",
+            ),
+            (
+                json!({ "Parameter": { "$type": "Move", "IsInertiaEnabled": 7 } }),
+                ".Parameter.IsInertiaEnabled",
+                "a boolean",
+            ),
+            (
+                json!({ "Parameter": { "$type": "MoveScale", "IsInertiaEnabled": true, "Sensitivity": "high" } }),
+                ".Parameter.Sensitivity",
+                "a number",
+            ),
+            (
+                json!({ "Parameter": { "Type": "MoveDragActionParameter" } }),
+                ".Parameter",
+                value,
+            ),
+            (
+                json!({ "Parameter": { "Type": "MoveDragActionParameter", "Value": 7 } }),
+                ".Parameter",
+                value,
+            ),
+            (
+                json!({ "Parameter": { "Type": "MoveDragActionParameter", "Body": {} } }),
+                ".Parameter",
+                value,
+            ),
+            (
+                json!({ "Parameter": { "Type": "SensitiveDragActionParameter", "Value": { "Sensitivity": false } } }),
+                ".Parameter.Sensitivity",
+                "a number",
+            ),
+        ] {
+            let fault = drag_action_fault(&refused).map(|(at, _, expected)| (at, expected));
+            assert_eq!(fault, Some((at.to_owned(), expected)), "{refused}");
+        }
     }
 
     #[test]
