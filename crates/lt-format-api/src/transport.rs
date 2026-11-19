@@ -1,5 +1,8 @@
 //! One side of a worker connection over a Unix stream socket, with
 //! descriptors attached as `SCM_RIGHTS` to the first byte of a frame.
+//!
+//! Linux only, like the worker executor: macOS needs `SO_NOSIGPIPE` in place
+//! of `MSG_NOSIGNAL` and an explicit close-on-exec after `recvmsg`.
 
 use std::cell::Cell;
 use std::io::{IoSlice, IoSliceMut, Read};

@@ -7,7 +7,7 @@
 mod frame;
 mod provider;
 mod reader;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod transport;
 mod types;
 pub mod wire;

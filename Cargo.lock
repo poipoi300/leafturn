@@ -912,6 +912,7 @@ dependencies = [
 name = "lt-format-guest"
 version = "0.1.0"
 dependencies = [
+ "lt-fault",
  "lt-format-api",
  "wit-bindgen",
 ]
