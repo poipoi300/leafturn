@@ -6,7 +6,7 @@
 //! to decide pass or fail.
 
 use std::cell::RefCell;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
@@ -27,9 +27,11 @@ pub struct EventLog {
 }
 
 impl EventLog {
-    /// A log that appends to `path`, creating or truncating it.
+    /// A log that appends to `path`, creating it if needed. A restarted probe
+    /// continues the same stream; `app.start` marks each start.
     pub fn to_file(path: &Path) -> io::Result<Self> {
-        Ok(Self::new(Sink::File(File::create(path)?)))
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self::new(Sink::File(file)))
     }
 
     /// A log that keeps its lines in memory, for tests.
@@ -140,6 +142,19 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(log.lines().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_log_on_the_same_file_continues_the_stream() {
+        let dir = std::env::temp_dir().join(format!("spike-a-append-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let _ = std::fs::remove_file(&path);
+        EventLog::to_file(&path).unwrap().emit("first", json!(1));
+        EventLog::to_file(&path).unwrap().emit("second", json!(2));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

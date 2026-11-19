@@ -113,6 +113,15 @@ pub fn classic_layout(monitor: MonitorId) -> Layout {
     }
 }
 
+/// GPUI's window bounds for a restored window state.
+pub fn window_bounds_for(state: WindowState, bounds: Bounds<Pixels>) -> WindowBounds {
+    match state {
+        WindowState::Normal => WindowBounds::Windowed(bounds),
+        WindowState::Maximized => WindowBounds::Maximized(bounds),
+        WindowState::Fullscreen => WindowBounds::Fullscreen(bounds),
+    }
+}
+
 /// The monitors GPUI reports, in the model's terms.
 pub fn monitors(cx: &App) -> Vec<Monitor> {
     let primary = cx.primary_display().map(|display| display.id());
@@ -271,7 +280,9 @@ impl Probe {
                 size(px(placed.size.width), px(placed.size.height)),
             );
             match window_layout.content {
-                WindowContent::Reader(reader) => self.open_reader(&window_id, &reader, bounds, cx),
+                WindowContent::Reader(reader) => {
+                    self.open_reader(&window_id, &reader, bounds, placed.state, cx)
+                }
                 WindowContent::Panel(floating) => {
                     self.open_float(&window_id, &floating, bounds, cx)
                 }
@@ -293,9 +304,9 @@ impl Probe {
         Some(created)
     }
 
-    fn window_options(title: &str, bounds: Bounds<Pixels>) -> WindowOptions {
+    fn window_options(title: &str, bounds: Bounds<Pixels>, state: WindowState) -> WindowOptions {
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(window_bounds_for(state, bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some(title.to_owned().into()),
                 ..Default::default()
@@ -310,6 +321,7 @@ impl Probe {
         window_id: &WindowId,
         reader: &Reader,
         bounds: Bounds<Pixels>,
+        state: WindowState,
         cx: &mut Context<Self>,
     ) {
         for panel in reader
@@ -325,7 +337,7 @@ impl Probe {
         let label = window_id.as_str().to_owned();
         let title = format!("spike-a {label}");
         let opened = gpui_kit::open_window(
-            Self::window_options(&title, bounds),
+            Self::window_options(&title, bounds, state),
             cx,
             move |window, cx| {
                 let area = cx.new(|cx| {
@@ -342,7 +354,7 @@ impl Probe {
         match opened {
             Ok((handle, view)) => {
                 let area = view.read(cx).area().clone();
-                self.refresh_regions(&view, cx);
+                self.refresh_regions(window_id, &view, cx);
                 self.windows.insert(
                     window_id.clone(),
                     OpenWindow {
@@ -375,7 +387,7 @@ impl Probe {
         let (events, label) = (self.events.clone(), window_id.as_str().to_owned());
         let title = format!("spike-a {label}: {}", floating.panel.as_str());
         let opened = gpui_kit::open_window(
-            Self::window_options(&title, bounds),
+            Self::window_options(&title, bounds, WindowState::Normal),
             cx,
             move |window, cx| {
                 let area = cx.new(|cx| {
@@ -413,32 +425,55 @@ impl Probe {
         }
     }
 
-    /// Tell a reader view which handles F6 cycles.
-    fn refresh_regions(&self, view: &Entity<ReaderView>, cx: &mut Context<Self>) {
-        let focus = |panel: &str| {
-            self.pool
-                .get(&id(panel))
-                .map(|p| p.read(cx).focus_handle(cx))
+    /// Tell a reader view which handles F6 cycles: the first panel of each
+    /// region of *that window*, never a panel mounted in another window.
+    fn refresh_regions(
+        &self,
+        window_id: &WindowId,
+        view: &Entity<ReaderView>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(WindowContent::Reader(model)) =
+            self.layout.window(window_id).map(|window| &window.content)
+        else {
+            return;
         };
-        let regions: Vec<_> = [
-            ("content", vec!["viewer".to_owned()], "viewer"),
+        let first = |tree: Option<&DockTree>| {
+            tree.and_then(|tree| tree.panels().first().map(|panel| (*panel).clone()))
+        };
+        let candidates = [
+            ("content", first(Some(&model.center))),
             (
                 "dock.left",
-                vec!["panel.bookshelf".to_owned(), "panel".to_owned()],
-                "bookshelf",
+                first(model.docks.get(&DockSide::Left).map(|dock| &dock.tree)),
             ),
             (
                 "dock.right",
-                vec!["panel.settings".to_owned(), "panel".to_owned()],
-                "settings",
+                first(model.docks.get(&DockSide::Right).map(|dock| &dock.tree)),
             ),
-        ]
-        .into_iter()
-        .filter_map(|(name, scopes, panel)| {
-            focus(panel).map(|handle| (name.to_owned(), scopes, handle))
-        })
-        .collect();
+        ];
+        let regions: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|(name, panel)| {
+                let panel = panel?;
+                let handle = self.pool.get(&panel)?.read(cx).focus_handle(cx);
+                let scopes = match name {
+                    "content" => vec!["viewer".to_owned()],
+                    _ => vec![format!("panel.{}", panel.as_str()), "panel".to_owned()],
+                };
+                Some((name.to_owned(), scopes, handle))
+            })
+            .collect();
         view.update(cx, |view, _| view.set_regions(regions));
+    }
+
+    /// Rebuild every reader's focus ring after panels moved between windows.
+    fn refresh_all_regions(&self, cx: &mut Context<Self>) {
+        for (window_id, open) in &self.windows {
+            if let WindowView::Reader(view) = &open.view {
+                self.refresh_regions(window_id, view, cx);
+            }
+        }
     }
 
     /// Read every window's live state back into the model.
@@ -551,6 +586,7 @@ impl Probe {
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(420.0), px(360.0)));
         self.open_float(&window_id, &floating, bounds, cx);
         self.events.emit("panel.detached", json!({ "panel": panel.as_str(), "window": window_id.as_str(), "from": source_id.as_str() }));
+        self.refresh_all_regions(cx);
         self.verify_consistency("detach", cx);
     }
 
@@ -613,6 +649,7 @@ impl Probe {
             });
         }
         self.events.emit("panel.attached", json!({ "window": window_id.as_str(), "into": attached.window.as_str(), "region": format!("{:?}", attached.region) }));
+        self.refresh_all_regions(cx);
         self.verify_consistency("attach", cx);
     }
 
@@ -638,35 +675,44 @@ impl Probe {
     /// Check that the model and Kit's live state agree, and log the result.
     fn verify_consistency(&mut self, after: &str, cx: &mut Context<Self>) {
         let mut mismatches = Vec::new();
-        for (window_id, open) in &self.windows {
-            let WindowView::Reader(_) = &open.view else {
+        for window_layout in &self.layout.windows {
+            let name = window_layout.id.as_str();
+            let Some(open) = self.windows.get(&window_layout.id) else {
+                mismatches.push(format!("{name}: not open"));
                 continue;
             };
-            let live = reader_from_state(&open.area.read(cx).dump(cx)).ok();
-            let model = self
-                .layout
-                .window(window_id)
-                .and_then(|w| match &w.content {
-                    WindowContent::Reader(r) => Some(r),
-                    WindowContent::Panel(_) => None,
-                });
-            if let (Some(live), Some(model)) = (live, model) {
-                let trees = |reader: &Reader| {
-                    reader
-                        .docks
-                        .iter()
-                        .map(|(side, dock)| (*side, dock.tree.clone()))
-                        .collect::<Vec<_>>()
-                };
-                if live.center != model.center || trees(&live) != trees(model) {
-                    mismatches.push(window_id.as_str().to_owned());
+            let live = reader_from_state(&open.area.read(cx).dump(cx));
+            match (&window_layout.content, &open.view, live) {
+                (WindowContent::Reader(model), WindowView::Reader(_), Ok(live)) => {
+                    let trees = |reader: &Reader| {
+                        reader
+                            .docks
+                            .iter()
+                            .map(|(side, dock)| (*side, dock.tree.clone()))
+                            .collect::<Vec<_>>()
+                    };
+                    if live.center != model.center || trees(&live) != trees(model) {
+                        mismatches.push(format!("{name}: dock differs from the model"));
+                    }
                 }
+                (WindowContent::Panel(floating), WindowView::Float(_), Ok(live)) => {
+                    if live.center.panels() != [&floating.panel] {
+                        mismatches.push(format!("{name}: hosts a different panel"));
+                    }
+                }
+                (_, _, Err(error)) => mismatches.push(format!("{name}: {error}")),
+                _ => mismatches.push(format!("{name}: window kind differs from the model")),
+            }
+        }
+        for open_id in self.windows.keys() {
+            if self.layout.window(open_id).is_none() {
+                mismatches.push(format!("{}: open but not in the model", open_id.as_str()));
             }
         }
         let panels = self.layout.panels().len();
         self.events.emit(
             "layout.consistent",
-            json!({ "after": after, "ok": mismatches.is_empty(), "mismatched_windows": mismatches, "panels": panels }),
+            json!({ "after": after, "ok": mismatches.is_empty(), "mismatches": mismatches, "panels": panels }),
         );
     }
 
@@ -916,7 +962,7 @@ impl Probe {
             content: WindowContent::Reader(reader.clone()),
         });
         let bounds = Bounds::new(point(px(40.0), px(40.0)), size(px(640.0), px(480.0)));
-        self.open_reader(&window_id, &reader, bounds, cx);
+        self.open_reader(&window_id, &reader, bounds, WindowState::Normal, cx);
     }
 }
 
@@ -978,6 +1024,35 @@ pub fn apply_reader(
     }
 }
 
+const SAMPLE_BYTES: &[u8] = b"PK probe sample";
+
+/// Create the drag-out sample file. An existing file is accepted only when it
+/// is this probe's own earlier sample; anything else is never overwritten.
+pub fn write_sample(path: &Path) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(SAMPLE_BYTES),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            if std::fs::read(path)? == SAMPLE_BYTES {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a probe sample", path.display()),
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// A 16 by 16 RGBA gradient as PNG bytes.
 pub fn test_image_png() -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -1024,11 +1099,12 @@ pub fn forward_control_lines(path: PathBuf, tx: UnboundedSender<String>) {
 
 /// Start the probe: open the layout, process activations, listen for commands.
 pub fn start(args: crate::args::Args, events: EventLog, cx: &mut App) {
-    let fixtures = args.fixtures.clone().unwrap_or_else(std::env::temp_dir);
+    let fixtures = args
+        .fixtures
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("spike-a-{}", std::process::id())));
     let sample = fixtures.join("sample.cbz");
-    if let Err(error) = std::fs::create_dir_all(&fixtures)
-        .and_then(|()| std::fs::write(&sample, b"PK probe sample"))
-    {
+    if let Err(error) = write_sample(&sample) {
         events.emit("fixtures.failed", json!({ "error": error.to_string() }));
     }
     let base = std::env::current_dir().unwrap_or_default();
@@ -1119,7 +1195,7 @@ mod tests {
 
     use std::time::Duration;
 
-    use gpui_kit::{TestAppContext, point};
+    use gpui_kit::{TestAppContext, WindowBounds, point};
     use lt_layout::Edge;
 
     fn window_id(text: &str) -> WindowId {
@@ -1270,20 +1346,120 @@ mod tests {
         dir.join(name)
     }
 
+    type Shape = (WindowId, Vec<PanelId>, Vec<(DockSide, DockTree)>);
+
+    fn shapes(layout: &Layout) -> Vec<Shape> {
+        layout
+            .windows
+            .iter()
+            .map(|window| match &window.content {
+                WindowContent::Reader(reader) => (
+                    window.id.clone(),
+                    reader.center.panels().into_iter().cloned().collect(),
+                    reader
+                        .docks
+                        .iter()
+                        .map(|(side, dock)| (*side, dock.tree.clone()))
+                        .collect(),
+                ),
+                WindowContent::Panel(floating) => {
+                    (window.id.clone(), vec![floating.panel.clone()], Vec::new())
+                }
+            })
+            .collect()
+    }
+
     #[gpui_kit::test]
-    fn a_dumped_layout_restores_to_the_same_windows(cx: &mut TestAppContext) {
+    fn a_dumped_layout_restores_the_saved_windows_after_the_live_layout_changed(
+        cx: &mut TestAppContext,
+    ) {
         let (probe, events) = setup(cx);
         open_classic(cx, &probe);
         run(cx, &probe, Command::Detach("bookshelf".into()));
         let path = temp_file("restore.toml");
         run(cx, &probe, Command::DumpLayout(path.clone()));
         assert_eq!(events.events_of("layout.dumped").len(), 1);
-        let before = cx.read(|cx| probe.read(cx).layout().clone());
-        run(cx, &probe, Command::RestoreLayout(path.clone()));
+        let saved = cx.read(|cx| shapes(probe.read(cx).layout()));
+        assert_eq!(saved.len(), 2);
+
+        run(cx, &probe, Command::Attach("float-1".into()));
+        assert_eq!(window_count(cx, &probe), 1);
+        run(cx, &probe, Command::RestoreLayout(path));
         assert_eq!(window_count(cx, &probe), 2);
         assert_eq!(events.events_of("layout.restored").len(), 1);
-        let after = cx.read(|cx| probe.read(cx).layout().clone());
-        assert_eq!(before.panels(), after.panels());
+        let restored = cx.read(|cx| shapes(probe.read(cx).layout()));
+        assert_eq!(restored, saved);
+        run(cx, &probe, Command::Snapshot);
+        assert!(events.events_of("sync.error").is_empty());
+    }
+
+    #[test]
+    fn restored_window_state_maps_to_gpui_window_bounds() {
+        let bounds = Bounds::new(point(px(1.0), px(2.0)), size(px(300.0), px(200.0)));
+        assert_eq!(
+            window_bounds_for(WindowState::Normal, bounds),
+            WindowBounds::Windowed(bounds)
+        );
+        assert_eq!(
+            window_bounds_for(WindowState::Maximized, bounds),
+            WindowBounds::Maximized(bounds)
+        );
+        assert_eq!(
+            window_bounds_for(WindowState::Fullscreen, bounds),
+            WindowBounds::Fullscreen(bounds)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_consistency_check_reports_every_kind_of_drift(cx: &mut TestAppContext) {
+        let (probe, events) = setup(cx);
+        open_classic(cx, &probe);
+        cx.update(|cx| {
+            probe.update(cx, |probe, cx| {
+                probe.verify_consistency("clean", cx);
+                if let WindowContent::Reader(reader) = &mut probe.layout.windows[0].content {
+                    reader.center = DockTree::tabs([id("compare")]);
+                }
+                probe.verify_consistency("dock", cx);
+                probe.layout.windows[0].id = window_id("renamed");
+                probe.verify_consistency("name", cx);
+            });
+        });
+        let reports = events.events_of("layout.consistent");
+        assert_eq!(reports[0]["data"]["ok"], true);
+        let dock = reports[1]["data"]["mismatches"][0].as_str().unwrap();
+        assert!(dock.contains("dock differs"), "{dock}");
+        let all = reports[2]["data"]["mismatches"].to_string();
+        assert!(
+            all.contains("not open") && all.contains("open but not in the model"),
+            "{all}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn each_reader_cycles_focus_only_through_its_own_panels(cx: &mut TestAppContext) {
+        let (probe, _) = setup(cx);
+        open_classic(cx, &probe);
+        run(cx, &probe, Command::OpenWindow);
+        run(cx, &probe, Command::Detach("bookshelf".into()));
+        let main = cx.read(|cx| {
+            probe
+                .read(cx)
+                .reader_view(&window_id("main"))
+                .unwrap()
+                .read(cx)
+                .region_names()
+        });
+        assert_eq!(main, ["content", "dock.left", "dock.right"]);
+        let second = cx.read(|cx| {
+            probe
+                .read(cx)
+                .reader_view(&window_id("second"))
+                .unwrap()
+                .read(cx)
+                .region_names()
+        });
+        assert_eq!(second, ["content"]);
     }
 
     #[gpui_kit::test]
@@ -1647,5 +1823,40 @@ mod tests {
             assert!(window.try_find_by_label("Bookshelf").is_some());
         })
         .unwrap();
+    }
+
+    #[test]
+    fn the_sample_file_is_created_once_and_never_overwritten() {
+        let dir = temp_file("samples");
+        let _ = std::fs::remove_dir_all(&dir);
+        let sample = dir.join("sample.cbz");
+        write_sample(&sample).unwrap();
+        write_sample(&sample).unwrap();
+        assert_eq!(std::fs::read(&sample).unwrap(), SAMPLE_BYTES);
+        let foreign = dir.join("foreign.cbz");
+        std::fs::write(&foreign, b"someone else's data").unwrap();
+        let error = write_sample(&foreign).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"someone else's data");
+    }
+
+    #[gpui_kit::test]
+    fn hovering_the_revealed_right_panel_does_not_reveal_the_top_bar_below_the_edge_pixel(
+        cx: &mut TestAppContext,
+    ) {
+        let (probe, _) = setup(cx);
+        open_classic(cx, &probe);
+        move_pointer(cx, &probe, 1095.0, 300.0);
+        assert!(visible(cx, &probe, Edge::Right));
+        move_pointer(cx, &probe, 1095.0, 20.0);
+        assert!(
+            !visible(cx, &probe, Edge::Top),
+            "AllowPixel suppresses the top zone over the panel"
+        );
+        move_pointer(cx, &probe, 1095.0, 1.0);
+        assert!(
+            visible(cx, &probe, Edge::Top),
+            "the outermost pixel row still reveals it"
+        );
     }
 }

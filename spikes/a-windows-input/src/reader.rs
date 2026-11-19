@@ -18,7 +18,9 @@ use gpui_kit::{
 };
 use lt_input::{Direction, FocusRing, RegionId, RegionSpec};
 use lt_layout::geometry::{Edge, Point, Size};
-use lt_layout::reveal::{EdgeReveal, FocusObservation, PointerState, RevealConfig, RevealMode};
+use lt_layout::reveal::{
+    EdgeReveal, FocusObservation, PointerState, RevealConfig, RevealMode, SidePanelHover,
+};
 use lt_layout::window::EdgeSetting;
 use serde_json::json;
 
@@ -58,6 +60,7 @@ pub struct ReaderView {
     overlay_input: Entity<InputState>,
     ring: FocusRing,
     handles: BTreeMap<String, FocusHandle>,
+    ring_names: Vec<String>,
     timer: Option<Task<()>>,
 }
 
@@ -86,6 +89,7 @@ impl ReaderView {
             overlay_input,
             ring: FocusRing::new(Vec::new()).expect("an empty ring is valid"),
             handles: BTreeMap::new(),
+            ring_names: Vec::new(),
             timer: None,
         };
         let focus = view.overlay_input.read(cx).focus_handle(cx);
@@ -132,6 +136,7 @@ impl ReaderView {
     pub fn set_regions(&mut self, regions: Vec<(String, Vec<String>, FocusHandle)>) {
         let mut specs = Vec::new();
         self.handles.clear();
+        self.ring_names.clear();
         for (name, scopes, handle) in regions {
             let Ok(id) = RegionId::new(name.clone()) else {
                 continue;
@@ -141,6 +146,7 @@ impl ReaderView {
                 scopes,
                 focusable: true,
             });
+            self.ring_names.push(name.clone());
             self.handles.insert(name, handle);
         }
         self.ring = FocusRing::new(specs).expect("region names are unique by construction");
@@ -153,6 +159,11 @@ impl ReaderView {
             .iter()
             .find(|(_, handle)| handle.contains_focused(window, cx))
             .map(|(name, _)| name.clone())
+    }
+
+    /// The names of the focus regions, in cycling order.
+    pub fn region_names(&self) -> Vec<String> {
+        self.ring_names.clone()
     }
 
     /// The name of the focused region, if any.
@@ -175,23 +186,37 @@ impl ReaderView {
             .saturating_duration_since(self.started)
     }
 
+    /// What `edge` sees of the pointer: whether it is over that edge's own
+    /// panel, and, for the top bar, whether it is over the revealed right
+    /// panel so the conflict rule applies.
     fn pointer_state(
         &self,
+        edge: Edge,
         position: Option<gpui_kit::Point<Pixels>>,
         window: &Window,
     ) -> PointerState {
         let bounds = window.bounds().size;
         let area = Size::new(f32::from(bounds.width), f32::from(bounds.height));
         let position = position.map(|p| Point::new(f32::from(p.x), f32::from(p.y)));
-        let over_panel = position.is_some_and(|p| {
-            (self.top.machine.is_visible() && p.y < TOP_BAR_HEIGHT)
-                || (self.right.machine.is_visible() && p.x > area.width - RIGHT_PANEL_WIDTH)
+        let over_top = |p: Point| self.top.machine.is_visible() && p.y < TOP_BAR_HEIGHT;
+        let over_right =
+            |p: Point| self.right.machine.is_visible() && p.x > area.width - RIGHT_PANEL_WIDTH;
+        let over_panel = position.is_some_and(|p| match edge {
+            Edge::Top => over_top(p),
+            Edge::Right => over_right(p),
+            Edge::Left | Edge::Bottom => false,
         });
+        let side_panel = position
+            .filter(|p| edge == Edge::Top && over_right(*p))
+            .map(|p| SidePanelHover {
+                y: p.y,
+                height: area.height,
+            });
         PointerState {
             position,
             area,
             over_panel,
-            side_panel: None,
+            side_panel,
         }
     }
 
@@ -201,11 +226,12 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let state = self.pointer_state(position, window);
+        let top = self.pointer_state(Edge::Top, position, window);
+        let right = self.pointer_state(Edge::Right, position, window);
         let now = self.now(cx);
         let changes = [
-            (Edge::Top, self.top.machine.pointer(now, &state)),
-            (Edge::Right, self.right.machine.pointer(now, &state)),
+            (Edge::Top, self.top.machine.pointer(now, &top)),
+            (Edge::Right, self.right.machine.pointer(now, &right)),
         ];
         self.settled(&changes, cx);
     }
