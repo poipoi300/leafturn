@@ -1,4 +1,4 @@
-"""The dashboard registry names executable hooks; Linux CI executes those hooks."""
+"""The dashboard registry names executable hooks and CI runs them as blocking gates."""
 
 import tomllib
 from pathlib import Path
@@ -39,7 +39,7 @@ def load_ci():
     return yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
 
 
-def test_linux_runs_the_commit_stage_and_each_registered_push_gate():
+def test_ci_runs_the_commit_stage_and_each_registered_push_gate():
     check_ci(load_ci())
 
 
@@ -61,12 +61,9 @@ def check_ci(workflow):
     registry = tomllib.loads((ROOT / "forge.project.toml").read_text())["checks"]
     for check in registry:
         if check["stage"] == "push":
-            expected = (
-                "github.event_name == 'pull_request'"
-                if check["id"] == "tests-and-diff-coverage"
-                else None
-            )
-            assert commands[" ".join(check["argv"])] == expected
+            job = "coverage" if check["id"] == "tests-and-diff-coverage" else "linux"
+            step, = (s for s in workflow["jobs"][job]["steps"] if s.get("run") == " ".join(check["argv"]))
+            assert "if" not in step
     assert (
         commands["cargo nextest run --locked --workspace"]
         == "github.event_name == 'push'"
@@ -92,3 +89,25 @@ def test_registry_rejects_nonblocking_workflows(bypass):
         gate["run"] += " || true"
     with pytest.raises((AssertionError, KeyError)):
         check_ci(workflow)
+
+
+def test_all_native_reports_feed_the_diff_gate():
+    jobs = load_ci()["jobs"]
+    coverage = jobs["coverage"]
+    assert set(coverage["needs"]) == {"linux", "portable"}
+    assert coverage["if"] == "github.event_name == 'pull_request'"
+    portable = jobs["portable"]
+    assert portable["runs-on"] == "${{ matrix.os }}"
+    assert set(portable["strategy"]["matrix"]["os"]) == {"macos-latest", "windows-latest"}
+    assert portable["if"] == "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
+    for job, condition in [(jobs["linux"], coverage["if"]), (portable, None)]:
+        collect, = (s for s in job["steps"] if s.get("run") == "bash tools/collect_rust_coverage.sh")
+        upload, = (s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+        assert collect.get("if") == upload.get("if") == condition
+        assert upload["with"]["name"] == "lcov-${{ runner.os }}"
+        assert upload["with"]["if-no-files-found"] == "error"
+    download, = (s for s in coverage["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
+    gate, = (s for s in coverage["steps"] if "tests-and-diff-coverage" in s.get("run", ""))
+    assert gate["env"]["NATIVE_COVERAGE_DIR"] == download["with"]["path"]
+    assert "if" not in download
+    assert download["with"] == {"pattern": "lcov-*", "path": "target/coverage"}

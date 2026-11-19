@@ -7,9 +7,15 @@ if ! git rev-parse --verify --quiet "${compare_branch}^{commit}" >/dev/null; the
   git fetch origin "${compare_branch#origin/}"
 fi
 
-mkdir -p target/coverage
-cargo llvm-cov nextest --workspace --locked --lcov --output-path target/coverage/lcov.info
-uv run --locked diff-cover target/coverage/lcov.info --compare-branch="$compare_branch" --fail-under=90
+if [[ -n "${NATIVE_COVERAGE_DIR:-}" ]]; then
+  reports=("$NATIVE_COVERAGE_DIR"/lcov-{Linux,macOS,Windows})
+else
+  bash tools/collect_rust_coverage.sh
+  reports=(target/coverage)
+fi
+# A single trace adds hit counts for shared lines and retains target-only misses.
+uv run --locked python tools/merge_lcov.py "${reports[@]}" > target/coverage/combined.info
+uv run --locked diff-cover target/coverage/combined.info --compare-branch="$compare_branch" --fail-under=90
 
 # Forge's companion gate exercises the Python tools against the same diff.
 DIFF_COVER_FAIL_UNDER=90 bash tools/coverage_gate.sh
