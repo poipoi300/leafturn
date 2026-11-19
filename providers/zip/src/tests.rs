@@ -355,6 +355,54 @@ fn multi_disk_archives_are_unsupported() {
     assert!(matches!(error, ZipError::Unsupported(_)), "{error}");
 }
 
+/// Puts `prefix` before `zip` and shifts every offset by its length, as
+/// `zip -A` and most self-extractor writers do.
+fn with_adjusted_prefix(zip: &[u8], prefix: &[u8]) -> Vec<u8> {
+    let shift = u32::try_from(prefix.len()).unwrap();
+    let mut bytes = zip.to_vec();
+    let eocd = bytes.len() - 22;
+    let count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]);
+    let directory = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap());
+    let mut at = directory as usize;
+    for _ in 0..count {
+        let local = u32::from_le_bytes(bytes[at + 42..at + 46].try_into().unwrap());
+        bytes[at + 42..at + 46].copy_from_slice(&(local + shift).to_le_bytes());
+        let variable: usize = [28, 30, 32]
+            .iter()
+            .map(|&field| {
+                usize::from(u16::from_le_bytes([
+                    bytes[at + field],
+                    bytes[at + field + 1],
+                ]))
+            })
+            .sum();
+        at += 46 + variable;
+    }
+    bytes[eocd + 16..eocd + 20].copy_from_slice(&(directory + shift).to_le_bytes());
+    [prefix, &bytes].concat()
+}
+
+#[test]
+fn a_zip_whose_offsets_are_adjusted_for_a_prefix_opens_normally() {
+    let plain = sample();
+    let prefixed = with_adjusted_prefix(&plain, b"MZ self-extractor stub");
+    let expected = ZipIndex::open(&plain, DEFAULT_INDEX_BUDGET).unwrap();
+    let index = ZipIndex::open(&prefixed, DEFAULT_INDEX_BUDGET).unwrap();
+    assert_eq!(index.len(), expected.len());
+    for ordinal in 0..index.len() {
+        assert_eq!(
+            index.get(ordinal).unwrap().entry.name,
+            expected.get(ordinal).unwrap().entry.name
+        );
+        if !index.get(ordinal).unwrap().is_directory(NameEncoding::Utf8) {
+            assert_eq!(
+                read_member(&index, &prefixed, ordinal),
+                read_member(&expected, &plain, ordinal)
+            );
+        }
+    }
+}
+
 #[test]
 fn a_zip_with_bytes_before_it_is_refused_instead_of_misread() {
     let mut bytes = b"MZ self-extractor stub".to_vec();
