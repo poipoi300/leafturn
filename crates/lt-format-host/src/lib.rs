@@ -5,5 +5,6 @@ pub mod conformance;
 mod deadline;
 pub mod registry;
 pub mod source;
+pub mod wasm;
 
 pub use deadline::CallDeadlines;

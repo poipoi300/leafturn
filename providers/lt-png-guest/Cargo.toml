@@ -1,0 +1,16 @@
+[package]
+name = "lt-png-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+lt-format-guest = { path = "../lt-format-guest", version = "0.1.0" }
+lt-png = { path = "../lt-png", version = "0.1.0" }
+
+[lints]
+workspace = true

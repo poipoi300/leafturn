@@ -1,0 +1,167 @@
+//! Guest-side SDK: exports any [`FormatProvider`] as an `lt:format`
+//! component.
+//!
+//! ```ignore
+//! lt_format_guest::export_provider!(my_crate::MyProvider);
+//! ```
+//!
+//! The provider type must implement `Default`. Imports become
+//! [`ByteSource`] and [`FrameSink`] trait objects, so provider code is the
+//! same whether it is compiled in or runs as a component.
+
+mod convert;
+
+use std::cell::RefCell;
+use std::sync::Mutex;
+
+use lt_format_api::{
+    ByteSource, FormatProvider, FrameShape, FrameSink, ProviderError, ReadError, Session,
+};
+
+#[doc(hidden)]
+pub mod bindings {
+    wit_bindgen::generate!({
+        path: "../../wit/lt-format@1",
+        world: "format-provider",
+        pub_export_macro: true,
+        export_macro_name: "export_bindings",
+        default_bindings_module: "lt_format_guest::bindings",
+    });
+}
+
+use bindings::exports::lt::format::provider as exports;
+use bindings::lt::format::{log as wit_log, output, source, types as wit};
+
+/// Writes one line through the host's rate-limited `log` import.
+pub fn log(level: lt_format_api::Level, message: &str) {
+    wit_log::log(convert::level_into(level), message);
+}
+
+static PROVIDER: Mutex<Option<Box<dyn FormatProvider>>> = Mutex::new(None);
+
+/// Exports `P` through the generated bindings; see [`export_provider!`].
+#[doc(hidden)]
+pub struct Bridge<P>(std::marker::PhantomData<P>);
+
+fn with_provider<P: FormatProvider + Default + 'static, R>(
+    call: impl FnOnce(&mut dyn FormatProvider) -> R,
+) -> R {
+    let mut provider = PROVIDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    call(
+        provider
+            .get_or_insert_with(|| Box::new(P::default()))
+            .as_mut(),
+    )
+}
+
+impl<P: FormatProvider + Default + 'static> exports::Guest for Bridge<P> {
+    type Session = GuestSession;
+
+    fn info() -> wit::ProviderInfo {
+        with_provider::<P, _>(|provider| convert::info_into(provider.info().clone()))
+    }
+
+    fn probe(head: Vec<u8>, name_hint: Option<String>) -> wit::ProbeResult {
+        // A provider's probe cannot fail inside the guest; only executors can.
+        with_provider::<P, _>(|provider| provider.probe(&head, name_hint.as_deref())).map_or(
+            wit::ProbeResult {
+                score: 0,
+                media: wit::MediaClass::Still,
+                access: wit::AccessClass::Random,
+            },
+            convert::probe_into,
+        )
+    }
+
+    fn open(source: source::ByteSource) -> Result<exports::Session, wit::ProviderError> {
+        let session =
+            with_provider::<P, _>(|provider| provider.open(Box::new(ImportedSource(source))))
+                .map_err(convert::error_into)?;
+        Ok(exports::Session::new(GuestSession(RefCell::new(session))))
+    }
+}
+
+/// A session owned by the component's resource table.
+#[doc(hidden)]
+pub struct GuestSession(RefCell<Box<dyn Session>>);
+
+impl exports::GuestSession for GuestSession {
+    fn describe(&self) -> Result<wit::Description, wit::ProviderError> {
+        self.0
+            .borrow_mut()
+            .describe()
+            .map(convert::description_into)
+            .map_err(convert::error_into)
+    }
+
+    fn decode(
+        &self,
+        request: wit::DecodeRequest,
+        sink: &output::FrameSink,
+    ) -> Result<(), wit::ProviderError> {
+        self.0
+            .borrow_mut()
+            .decode(&convert::request_from(request), &mut ImportedSink(sink))
+            .map_err(convert::error_into)
+    }
+
+    fn list(&self, cursor: u64, limit: u32) -> Result<wit::ListPage, wit::ProviderError> {
+        self.0
+            .borrow_mut()
+            .list(cursor, limit)
+            .map(convert::page_into)
+            .map_err(convert::error_into)
+    }
+}
+
+struct ImportedSource(source::ByteSource);
+
+impl ByteSource for ImportedSource {
+    fn len(&self) -> Option<u64> {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        let len = u32::try_from(buf.len()).map_err(|_| ReadError::TooLarge)?;
+        let bytes = self
+            .0
+            .read_at(offset, len)
+            .map_err(convert::read_error_from)?;
+        let target = buf
+            .get_mut(..bytes.len())
+            .ok_or_else(|| ReadError::Io("host returned more than asked".into()))?;
+        target.copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+}
+
+struct ImportedSink<'a>(&'a output::FrameSink);
+
+impl FrameSink for ImportedSink<'_> {
+    fn reserve(&mut self, shape: FrameShape) -> Result<(), ProviderError> {
+        self.0
+            .reserve(convert::shape_into(shape))
+            .map_err(convert::error_from)
+    }
+
+    fn write_rows(&mut self, first_row: u32, pixels: &[u8]) -> Result<(), ProviderError> {
+        self.0
+            .write_rows(first_row, pixels)
+            .map_err(convert::error_from)
+    }
+
+    fn commit(&mut self) -> Result<(), ProviderError> {
+        self.0.commit().map_err(convert::error_from)
+    }
+}
+
+/// Exports a `Default` [`FormatProvider`] as this component's provider.
+#[macro_export]
+macro_rules! export_provider {
+    ($provider:ty) => {
+        type LtFormatExported = $crate::Bridge<$provider>;
+        $crate::bindings::export_bindings!(LtFormatExported with_types_in $crate::bindings);
+    };
+}

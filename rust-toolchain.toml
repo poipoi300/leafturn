@@ -2,3 +2,5 @@
 channel = "1.100.0"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
+# First-party Wasm guests build in providers/conformance/build.rs.
+targets = ["wasm32-unknown-unknown"]
