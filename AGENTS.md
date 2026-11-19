@@ -12,6 +12,9 @@ Wayland, X11, macOS and Windows before Phase 1 implements the reading MVP.
 - `lt-core` owns the pure reader model. Its dependency allow-list starts empty.
   To add a pure data or maths crate, review its entire resolved tree in
   `tools/dependency_policy.py`. Keep IO, codecs and UI in their owning crates.
+- `spikes/<name>/` holds a Phase 0 measurement harness as a workspace member with
+  `publish = false`. Its logic lives in tested library modules behind a thin
+  binary. See [the spike template](docs/spikes/README.md).
 - `workers/lt-codec-worker` holds the worker-side library. `xtask` holds
   developer tooling. Their executable interfaces arrive with the first users.
 - `ledger/` defines the parity row contract. `docs/spikes/` holds measurement
@@ -47,6 +50,10 @@ Push tests run under LLVM instrumentation. The Rust and Python gate suites each
 require at least 90% coverage on changed executable lines against `origin/main`.
 For a different base set `DIFF_COVER_COMPARE_BRANCH` to a fetched ref or commit.
 Never lower a threshold, disable a check or expand an exclusion to land a change.
+The one exclusion is spike binary entry points, `spikes/*/src/main.rs` and
+`spikes/*/src/bin/**`, listed in `tools/rust_coverage_gate.sh`. Spike library code,
+tests and everything under `crates/` stay covered, and every other gate applies
+to spikes.
 
 Clippy warnings fail the build. We opt into the pedantic narrowing and sign-loss
 lints because page geometry and byte budgets cross integer widths. Other

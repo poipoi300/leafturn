@@ -4,6 +4,15 @@ Use one report per spike A–F. Record the outcome even when a spike fails. Take
 the time box and pass/fail criteria from [PLAN §13](../../PLAN.md#13-roadmap)
 and the reference profiles and latency budgets from [PLAN §12](../../PLAN.md#12-performance-budgets).
 
+## Harness layout
+
+Put each harness in `spikes/<name>/`, add it to the workspace members and set
+`publish = false`. Keep the measurement logic in library modules with tests and
+make the binary a thin entry point. The diff-coverage gate exempts only
+`spikes/*/src/main.rs` and `spikes/*/src/bin/**`. Formatting, clippy, dependency
+policy, the dependency rule and nextest still apply, and so does diff coverage
+for library code. Never move logic into a binary to avoid coverage.
+
 ## Question
 
 Name the spike, the decision it informs and the uncertainty the experiment must

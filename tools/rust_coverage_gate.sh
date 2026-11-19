@@ -25,4 +25,8 @@ if [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/main ]]; t
 else
   DIFF_COVER_FAIL_UNDER=90 bash tools/coverage_gate.sh
 fi
-uv run --locked diff-cover target/coverage/combined.info "${diff_args[@]}"
+# Spike harnesses keep their logic in tested library modules, so only their
+# binary entry points are exempt. Everything under crates/ stays covered.
+spike_entry_points=('spikes/*/src/main.rs' 'spikes/*/src/bin/**')
+uv run --locked diff-cover target/coverage/combined.info "${diff_args[@]}" \
+  --exclude "${spike_entry_points[@]}"

@@ -1,8 +1,15 @@
 """Platform-only executable lines must survive a merge, even inside a shared file."""
 
+import re
+import shlex
 import subprocess
+from pathlib import Path
+
+import pytest
 
 from tools.merge_lcov import merge_lcov
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_diff_gate_counts_a_windows_only_line_and_shared_hits(tmp_path):
@@ -43,3 +50,48 @@ def test_diff_gate_counts_a_windows_only_line_and_shared_hits(tmp_path):
     windows = tmp_path / "Windows/lcov.info"
     windows.write_text(windows.read_text().replace("DA:2,0", "DA:2,1"))
     assert diff_cover().returncode == 0
+
+
+def spike_entry_points():
+    script = (ROOT / "tools/rust_coverage_gate.sh").read_text()
+    (declaration,) = re.findall(r"^spike_entry_points=\((.*)\)$", script, re.MULTILINE)
+    return shlex.split(declaration)
+
+
+def test_diff_gate_exempts_only_spike_binary_entry_points(tmp_path):
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.org")
+    git("config", "user.name", "Test")
+    git("commit", "--allow-empty", "-qm", "base")
+    exempt = ["spikes/a/src/main.rs", "spikes/a/src/bin/probe.rs", "spikes/a/src/bin/probe/main.rs"]
+    gated = [
+        "spikes/a/src/lib.rs", "spikes/a/src/main_util.rs", "spikes/a/src/mainx/mod.rs",
+        "spikes/a/build.rs", "spikes/a/tests/bench.rs", "crates/lt-core/src/main.rs",
+        "crates/lt-core/src/bin/tool.rs",
+    ]
+    trace = ""
+    for source in [*exempt, *gated]:
+        (tmp_path / source).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / source).write_text("fn uncovered() {}\n")
+        trace += f"SF:{source}\nDA:1,0\nend_of_record\n"
+    (tmp_path / "lcov.info").write_text(trace)
+    git("add", ".")
+    git("commit", "-qm", "add")
+    result = subprocess.run(
+        ["diff-cover", "lcov.info", "--compare-branch=HEAD^", "--fail-under=90",
+         "--exclude", *spike_entry_points()],
+        cwd=tmp_path, text=True, capture_output=True,
+    )
+    reported = {line.split()[0] for line in result.stdout.splitlines() if "Missing lines" in line}
+    assert result.returncode == 1
+    assert reported == set(gated)
+
+
+@pytest.mark.parametrize("document", ["AGENTS.md", "docs/spikes/README.md"])
+def test_spike_exemption_is_documented_where_authors_look(document):
+    text = (ROOT / document).read_text()
+    for pattern in spike_entry_points():
+        assert f"`{pattern}`" in text
