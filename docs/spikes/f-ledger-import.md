@@ -53,7 +53,7 @@ deliverables of the spike brief:
 | 5b. Ledger rules in CI, all lanes | 1 | `cargo nextest run -p xtask` (78 tests; none needs `ref/`; the validator's call `cargo metadata`), then `bash tools/ledger_tests_gate.sh` on each lane | checked-in ledger satisfies every rule: unique IDs, one owner that is a workspace crate, known lanes, tests-or-pending with the milestone bound, every test ID resolves in source and is in the harness's own test list | 0 violations | **Pass** |
 | 6a. Import of derived fixtures, Linux | 1 | `cargo nextest run -p lt-settings` (84 tests); `cargo run -p xtask -- import-dry-run crates/lt-settings/tests/fixtures/neeview-46.3` | 46.3 fixture: 6 files, 14 locations, 6 books, 0 conflicts, 1 value not staged (search history); legacy fixture: 5 files, 4 values reported, 2 notes | every fixture value staged or reported | **Pass** |
 | 6b. Idempotent apply | 1 | tests `applying_the_same_import_twice_duplicates_nothing`, `merging_the_same_batch_twice_changes_nothing`, `a_later_backup_updates_what_moved_and_a_new_mapping_resolves_in_place` | second apply: 0 inserted, 0 updated, staged profile equal before and after; the same data as a backup ZIP has the same fingerprint; a later backup updates 1 book and 1 location, 0 conflicts | second apply is a no-op | **Pass** |
-| Gates, Linux | 1 | `uv run --locked pre-commit run --all-files`, `cargo nextest run --workspace`, `cargo deny check`, `bash tools/ledger_tests_gate.sh`, `bash tools/rust_coverage_gate.sh` | commit hooks pass; 465 Rust tests pass (183 from this spike); deny: advisories, bans, licenses, sources ok; changed-line coverage 99% | all green, coverage ≥ 90% | **Pass** |
+| Gates, Linux | 1 | `uv run --locked pre-commit run --all-files`, `cargo nextest run --workspace`, `cargo deny check`, `bash tools/ledger_tests_gate.sh`, `bash tools/rust_coverage_gate.sh` | commit hooks pass; 467 Rust tests pass (185 from this spike); deny: advisories, bans, licenses, sources ok; changed-line coverage 99% | all green, coverage ≥ 90% | **Pass** |
 
 ### Measured: the ledger
 
@@ -127,10 +127,13 @@ deliverables of the spike brief:
   table, so a value the newer file no longer sets returns to its default instead of lingering.
   A file with a value of the wrong type, which NeeView cannot deserialise, stages and resets
   nothing; the report lists what was wrong and says so. Null is not such a value where NeeView
-  reads it as "not set" (a command memento or its members, a drag action) or where .NET takes it
-  (any string, object or collection); it is for a number, boolean or enumeration. Drag actions
-  are checked as `JsonDragActionParameterConverter` reads them, from a table of its three
-  parameter types kept in the importer. The check is as complete as the reader's type checks:
+  reads it as "not set" (the members of a command memento), where .NET takes it (any string,
+  object or collection) or for an enumeration, which NeeView's converter reads as the zero
+  member; it is for a number or boolean. A null command memento or drag action leaves the
+  binding staged earlier as it was, as NeeView's restore does, and creates a clone or script
+  command that was not there; leaving the entry out is what resets it. Drag actions are checked
+  as `JsonDragActionParameterConverter` reads them, in both its forms and before the action's
+  name is looked up, from a table of its three parameter types kept in the importer. The check is as complete as the reader's type checks:
   the 52 settings carried as raw JSON are not checked. A source with scripts but
   no settings file updates script bindings as NeeView does when it reads the script folder
   again: gestures and the argument the user changed outlive a new header. Under a replaced
@@ -142,9 +145,9 @@ deliverables of the spike brief:
   `a_script_folder_read_again_keeps_the_bindings_the_user_set`.
 - Script files are decoded as upstream's `StreamReader` does, by UTF-8, UTF-16 or UTF-32
   byte-order mark, before their header is read for default bindings.
-- Tests: 183 added (`lt-core` 5, `lt-catalog` 6, `lt-settings` 94, `xtask` 78).
+- Tests: 185 added (`lt-core` 5, `lt-catalog` 6, `lt-settings` 96, `xtask` 78).
   The push gate (`tools/rust_coverage_gate.sh`, changed lines against `origin/main`) reports
-  99%: 10,648 lines, 105 missed. The spike's `lt-core` and `lt-catalog` files are at 100%; the lowest files are
+  99%: 10,627 lines, 105 missed. The spike's `lt-core` and `lt-catalog` files are at 100%; the lowest files are
   `xtask/src/main.rs` (the 10-line binary entry point, 0%) and
   `crates/lt-settings/src/neeview/report.rs` (96.2%, the failing-writer branch of five
   `writeln!` calls).
@@ -351,6 +354,7 @@ These are estimates from the counts above, not measurements.
 | `lt-settings` | Leafturn's own settings schema with a mapping from each `cfg.*` row; staged values that have no Leafturn meaning (Windows paths, Susie, WIC) become explicit declines. | The dry run's "staged" count splits into mapped and declined, with no silent third group. |
 | `lt-settings` | Conversions not implemented: panel layout renames, drag-action parameter changes, the pre-46 effect layers, pre-39 font sizes, external-app placeholders, pre-44 bookmark re-sort, and 43 of the 45 retired settings whose setter converts or drops the value (`Book.BookThumbnailFileName`, `Bookshelf.ExcludePattern`, `SlideShow.IsSlideShowByLoop` and others; `System.IsNaturalSortEnabled` and `Panels.IsVisibleItemsCount` are done). Each is reported today when its input is present. | Each has a step and a test, or a written decline in its ledger row. |
 | `xtask`, `lt-settings` | Generate the three drag-action parameter types into the importer schema; the importer checks them against a hand-written table (`DRAG_PARAMETERS`). | The table is gone and the schema test covers them. |
+| `lt-settings` | `Commands` entries under an unknown name are reported as unknown without checking their members, although NeeView deserialises every entry first; drag actions are checked first. More generally, drive "would NeeView load this file" from its converters and from reference traces, not from hand-written checks. | A file NeeView refuses is refused for the same reason, shown by a trace. |
 | `lt-settings` | Read backups through `lt-provider-zip` instead of the `zip` crate, now that `main` has it. | `zip` is no longer a dependency of `lt-settings`. |
 | `lt-settings` | Stage the context menu, search histories and Susie plugin list (reported as "not staged"). | They have records or written declines. |
 | `lt-command` | Command ID type carrying base, clone number and script reference; table mapping every `cmd.*` and `cmdalias.*` row to a Leafturn ID. | A test fails when an upstream name has no mapping (PLAN §8.3). |
