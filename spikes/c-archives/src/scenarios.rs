@@ -41,6 +41,15 @@ fn open_source(path: &Path, token: &CancelToken) -> Result<Probed> {
     Ok((probe, source))
 }
 
+/// Starts a fresh peak-memory window; a failure would leave every "peak growth" figure meaningless.
+fn start_peak() -> Result<()> {
+    reset_peak().map_err(|error| format!("cannot reset peak memory: {error}"))
+}
+
+fn cpu() -> Result<f64> {
+    cpu_seconds().map_err(|error| format!("cannot read CPU time: {error}"))
+}
+
 fn backend_named(id: &str) -> Result<Box<dyn Backend>> {
     registry::backend(id).ok_or_else(|| {
         format!(
@@ -158,13 +167,13 @@ fn timed_extract(
     wanted: &[u32],
 ) -> Result<(Run, Measure)> {
     let mut sink = Measure::new(token);
-    reset_peak().map_err(|error| format!("cannot reset peak memory: {error}"))?;
-    let cpu_before = cpu_seconds().map_err(|error| format!("cannot read CPU time: {error}"))?;
+    start_peak()?;
+    let cpu_before = cpu()?;
     probe.restart();
     sink.started = Instant::now();
     let result = opened.extract(wanted, &mut sink);
     let elapsed = sink.started.elapsed();
-    let cpu = cpu_seconds().map_err(|error| format!("cannot read CPU time: {error}"))? - cpu_before;
+    let cpu = cpu()? - cpu_before;
     let traffic = probe.traffic();
     let end = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
     let mut events: Vec<u64> = probe.events().iter().map(|event| event.micros).collect();
@@ -231,20 +240,23 @@ fn index(backend: &str, fixture: &Path) -> Result<Value> {
     let backend = backend_named(backend)?;
     let token = CancelToken::new();
     let (probe, source) = open_source(fixture, &token)?;
-    let file_bytes = source.len().unwrap_or(0);
-    let _ = reset_peak();
+    let file_bytes = source
+        .len()
+        .ok_or_else(|| format!("{} has no known length", fixture.display()))?;
+    start_peak()?;
     let before = memory().map_err(|error| error.to_string())?;
-    let cpu_before = cpu_seconds().unwrap_or(0.0);
+    let cpu_before = cpu()?;
     probe.restart();
     let started = Instant::now();
     let opened = backend.open(source);
     let elapsed = started.elapsed();
+    let cpu_used = cpu()? - cpu_before;
     let after = memory().map_err(|error| error.to_string())?;
     let traffic = probe.traffic();
     let base = json!({
         "file_bytes": file_bytes,
         "open_ms": millis(elapsed),
-        "cpu_s": cpu_seconds().unwrap_or(0.0) - cpu_before,
+        "cpu_s": cpu_used,
         "bytes_read": traffic.bytes,
         "read_calls": traffic.calls,
         "rss_before_kib": before.rss_kib,
@@ -271,7 +283,7 @@ fn index(backend: &str, fixture: &Path) -> Result<Value> {
 fn first_rows(fixture: &Path, rows: u64) -> Result<Value> {
     let token = CancelToken::new();
     let (probe, source) = open_source(fixture, &token)?;
-    let _ = reset_peak();
+    start_peak()?;
     let before = memory().map_err(|error| error.to_string())?;
     probe.restart();
     let started = Instant::now();
@@ -357,12 +369,19 @@ fn solid(backend: &str, fixture: &Path, depth_permille: usize, naive: bool) -> R
     let far_index = ((members.len() - 1) * depth_permille / 1000).max(9);
     let far = members[far_index];
     let ten: Vec<u32> = members[far_index - 9..=far_index].to_vec();
-    let expected_far = opened.entry(far).map_or(0, |row| row.size);
-    let expected_ten: u64 = ten
-        .iter()
-        .filter_map(|&o| opened.entry(o))
+    let expected_far = opened
+        .entry(far)
         .map(|row| row.size)
-        .sum();
+        .ok_or_else(|| format!("no entry {far}"))?;
+    let expected_ten = ten
+        .iter()
+        .map(|&o| {
+            opened
+                .entry(o)
+                .map(|row| row.size)
+                .ok_or_else(|| format!("no entry {o}"))
+        })
+        .sum::<Result<u64>>()?;
     let (alone, _) = timed_extract(opened.as_mut(), &probe, &token, &[far])?;
     let (batch, _) = timed_extract(opened.as_mut(), &probe, &token, &ten)?;
     let (again, _) = timed_extract(opened.as_mut(), &probe, &token, &[far])?;
@@ -378,6 +397,9 @@ fn solid(backend: &str, fixture: &Path, depth_permille: usize, naive: bool) -> R
         "alone_again": again.to_json(),
         "ratio_ten_over_alone": batch.wall_ms / alone.wall_ms.min(again.wall_ms),
         "ratio_ten_over_first_alone": batch.wall_ms / alone.wall_ms,
+        // "correct" is a length check against the listing: the run ended without
+        // error and produced as many bytes as the entry's size. The harness does
+        // not compare content here; backends verify their own checksums.
         "alone_correct": alone.out_bytes == expected_far && alone.result.is_ok(),
         "ten_correct": batch.out_bytes == expected_ten && batch.result.is_ok(),
     });
@@ -595,7 +617,7 @@ fn damaged(backend: &str, fixture: &Path) -> Result<Value> {
     let backend = backend_named(backend)?;
     let token = CancelToken::new();
     let (probe, source) = open_source(fixture, &token)?;
-    let _ = reset_peak();
+    start_peak()?;
     let before = memory().map_err(|error| error.to_string())?;
     let started = Instant::now();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -658,11 +680,15 @@ fn tail_members(backend: &str, fixture: &Path, count: usize) -> Result<Value> {
     let tail = &members[members.len().saturating_sub(count)..];
     let mut runs = Vec::new();
     for &ordinal in tail {
-        let expected = facts.entry(ordinal).map_or(0, |row| row.size);
+        let expected = facts
+            .entry(ordinal)
+            .map(|row| row.size)
+            .ok_or_else(|| format!("no entry {ordinal}"))?;
         let (run, _) = timed_extract(opened.as_mut(), &probe, &token, &[ordinal])?;
         runs.push(json!({
             "ordinal": ordinal,
             "expected_bytes": expected,
+            // A length check against the listing, as in `solid`.
             "correct": run.result.is_ok() && run.out_bytes == expected,
             "run": run.to_json(),
         }));
@@ -690,7 +716,7 @@ fn nested(
     let size = row.entry.uncompressed_size;
     probe.restart();
     let started = Instant::now();
-    let _ = reset_peak();
+    start_peak()?;
     let before = memory().map_err(|error| error.to_string())?;
     let (inner_source, spool): (Arc<dyn ByteSource>, Option<PathBuf>) = match mode {
         "window" => {
@@ -772,7 +798,7 @@ fn sort_names(fixture: &Path) -> Result<Value> {
             .map_err(|error| error.to_string())?;
         order.swap(position, other);
     }
-    let _ = reset_peak();
+    start_peak()?;
     let before = memory().map_err(|error| error.to_string())?;
     let started = Instant::now();
     order.sort_by(|&a, &b| {

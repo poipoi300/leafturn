@@ -154,7 +154,7 @@ def section_solid(groups):
                 ]
             )
     return table(
-        ["backend", "fixture", "depth", "farthest alone ms", "ten nearby ms", "ten / faster alone", "ten independent / alone", "bytes correct", "MiB decoded and dropped", "MiB source read", "peak RSS MiB", "CPU s", "first progress ms", "max gap ms"],
+        ["backend", "fixture", "depth", "farthest alone ms", "ten nearby ms", "ten / faster alone", "ten independent / alone", "size verified", "MiB decoded and dropped", "MiB source read", "peak RSS MiB", "CPU s", "first progress ms", "max gap ms"],
         rows,
     )
 

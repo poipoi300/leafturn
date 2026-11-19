@@ -174,7 +174,11 @@ impl Reader {
         charset: Option<&str>,
         block: usize,
     ) -> Result<Self, BackendError> {
-        use_utf8_locale();
+        if !use_utf8_locale() {
+            return Err(BackendError::Other(
+                "no UTF-8 locale could be installed; libarchive would return no names".into(),
+            ));
+        }
         // SAFETY: plain constructor.
         let raw = unsafe { archive_read_new() };
         if raw.is_null() {
