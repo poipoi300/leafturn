@@ -30,15 +30,17 @@ pub(crate) fn check(
     schema: &Schema,
 ) -> Result<(), (Why, Option<Value>)> {
     if value.is_null() {
-        return if expected.nullable {
-            Ok(())
-        } else {
-            Err((
+        // .NET takes null for a reference type whatever its annotation says
+        // and refuses the file only where the property is a value type.
+        return match expected.kind {
+            _ if expected.nullable => Ok(()),
+            Kind::String | Kind::Object | Kind::Opaque => Err((Why::NullReference, None)),
+            Kind::Bool | Kind::Int | Kind::Double | Kind::Enum => Err((
                 Why::WrongType {
                     expected: "a value, not null",
                 },
                 None,
-            ))
+            )),
         };
     }
     let wrong = |expected| Err((Why::WrongType { expected }, None));

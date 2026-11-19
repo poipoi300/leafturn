@@ -719,6 +719,68 @@ fn a_settings_file_neeview_cannot_load_stages_and_resets_nothing() {
 }
 
 #[test]
+fn nulls_neeview_reads_as_unset_do_not_make_it_refuse_the_file() {
+    let earlier = import(&[(
+        "UserSetting.json",
+        r#"{ "Format": "NeeView/46.3.0",
+            "Config": { "History": { "LimitSize": 100 } },
+            "Commands": { "NextPage": { "ShortCutKey": "A" } } }"#,
+    )]);
+    let mut profile = StagedProfile::default();
+    earlier.apply(&mut profile);
+
+    // A null memento, null members of one and a null drag action are all
+    // "not set"; a null for a string setting is taken by .NET as well.
+    let later = import(&[(
+        "UserSetting.json",
+        r#"{ "Format": "NeeView/46.3.0",
+            "Config": { "History": { "LimitSize": 111 }, "System": { "Language": null } },
+            "Commands": { "NextPage": { "ShortCutKey": null, "TouchGesture": null, "MouseGesture": null,
+                                        "IsShowMessage": null, "Parameter": null },
+                          "PrevPage": null,
+                          "NextPage:1": null },
+            "DragActions": { "Move": null } }"#,
+    )]);
+    assert_eq!(
+        later.whole,
+        Whole {
+            settings: true,
+            commands: true,
+            drag_actions: true
+        }
+    );
+    assert!(later.report.notes.is_empty(), "{:?}", later.report.notes);
+    assert_eq!(
+        later
+            .report
+            .unmapped
+            .iter()
+            .map(|unmapped| (unmapped.at.as_str(), unmapped.why.clone()))
+            .collect::<Vec<_>>(),
+        [("Config.System.Language", Why::NullReference)]
+    );
+    let text = later.report.to_string();
+    assert!(
+        text.contains("Config.System.Language = null: null where NeeView declares none"),
+        "{text}"
+    );
+    later.apply(&mut profile);
+    assert_eq!(profile.settings["History.LimitSize"], json!(111));
+    assert_eq!(
+        shortcuts(&profile),
+        [("NextPage:1", "")],
+        "the null bindings are the defaults; the clone still exists"
+    );
+
+    // Null for a value type is another matter: .NET cannot read it.
+    let refused = import(&[(
+        "UserSetting.json",
+        r#"{ "Format": "NeeView/46.3.0", "Config": { "History": { "LimitSize": null } } }"#,
+    )]);
+    assert_eq!(refused.whole, Whole::default());
+}
+
+#[test]
 fn a_script_folder_read_again_keeps_the_bindings_the_user_set() {
     let earlier = import(&[
         (

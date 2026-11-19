@@ -15,11 +15,15 @@ pub enum Why {
         /// The member upstream would use.
         fallback: String,
     },
-    /// The JSON value has the wrong type for the property.
+    /// The JSON value has the wrong type for the property. NeeView cannot
+    /// deserialise a file that holds one.
     WrongType {
         /// What the property holds.
         expected: &'static str,
     },
+    /// Null for a string, object or collection that NeeView does not declare
+    /// nullable. NeeView reads the file; the value is not staged.
+    NullReference,
     /// An obsolete property that 46.3 itself neither reads nor writes.
     IgnoredByUpstream,
     /// A pre-46.3 construct whose conversion this importer does not implement.
@@ -49,6 +53,7 @@ impl fmt::Display for Why {
                 )
             }
             Self::WrongType { expected } => write!(formatter, "expected {expected}"),
+            Self::NullReference => formatter.write_str("null where NeeView declares none"),
             Self::IgnoredByUpstream => formatter.write_str("obsolete; NeeView 46.3 ignores it"),
             Self::LegacyNotMigrated => {
                 formatter.write_str("legacy construct, conversion not implemented")

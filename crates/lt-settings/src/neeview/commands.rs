@@ -552,13 +552,27 @@ pub(crate) fn read_keymap(
             report.unmapped(USER_SETTING, at, memento, Why::UnknownCommand);
             continue;
         };
-        let Some(memento) = memento.as_object() else {
-            let expected = "an object";
-            report.unmapped(USER_SETTING, at, memento, Why::WrongType { expected });
-            continue;
+        // `CommandElement.Restore` returns on a null memento and reads a
+        // null member as its default, so null anywhere here means "not set".
+        let unset = serde_json::Map::new();
+        let memento = match memento {
+            Value::Object(memento) => memento,
+            Value::Null => &unset,
+            other => {
+                let expected = "an object";
+                report.unmapped(USER_SETTING, at, other, Why::WrongType { expected });
+                continue;
+            }
         };
         let mut binding = default.clone();
         for (field, value) in memento {
+            let known = matches!(
+                field.as_str(),
+                "ShortCutKey" | "TouchGesture" | "MouseGesture" | "IsShowMessage" | "Parameter"
+            );
+            if known && value.is_null() {
+                continue;
+            }
             let at = format!("{at}.{field}");
             let gesture = |target: &mut String, report: &mut Report| match value.as_str() {
                 Some(text) => *target = text.to_owned(),
