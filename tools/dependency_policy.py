@@ -4,15 +4,25 @@ import json
 import subprocess
 from pathlib import Path
 
+NATIVE_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc")
 UI_MEMBERS = {"lt-ui", "lt-app"}
 # Review the complete dependency tree before admitting pure data/maths crates.
 CORE_ALLOWED: set[str] = set()
 
 
 def boundary_violations(root: Path) -> set[str]:
+    # Each supported CI build is native: its build scripts and proc macros
+    # run on the same platform as the target being evaluated.
+    return set().union(*(target_violations(root, target) for target in NATIVE_TARGETS))
+
+
+def target_violations(root: Path, target: str) -> set[str]:
     metadata = json.loads(
         subprocess.check_output(
-            ["cargo", "metadata", "--format-version=1", "--locked", "--all-features"],
+            [
+                "cargo", "metadata", "--format-version=1", "--locked", "--all-features",
+                "--filter-platform", target,
+            ],
             cwd=root,
         )
     )
@@ -23,9 +33,7 @@ def boundary_violations(root: Path) -> set[str]:
         owner = packages[member]["name"]
         if owner in UI_MEMBERS:
             continue
-        # Cargo retains the real package name here even for renamed, optional,
-        # target-specific and build/dev declarations.
-        names = {dep["name"] for dep in packages[member]["dependencies"]}
+        names = set()
         seen = {member}
         pending = [member]
         while pending:

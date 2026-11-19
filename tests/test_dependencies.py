@@ -50,6 +50,16 @@ def test_workspace_respects_headless_boundaries():
 def test_policy_follows_real_packages_across_target_and_feature_edges(
     cargo_workspace, owner, package, errors
 ):
+    create_bridge_workspace(cargo_workspace, owner, package, "build-dependencies")
+    assert boundary_violations(cargo_workspace) == errors
+
+
+def test_unix_build_script_cannot_reach_a_windows_dependency(cargo_workspace):
+    create_bridge_workspace(cargo_workspace, "lt-input", "gpui", "target.'cfg(unix)'.build-dependencies")
+    assert not boundary_violations(cargo_workspace)
+
+
+def create_bridge_workspace(cargo_workspace, owner, package, section):
     # An external bridge hides a package behind a renamed, optional Windows dependency.
     (cargo_workspace / "Cargo.toml").write_text(
         '[workspace]\nmembers = ["owner"]\nexclude = ["bridge", "leaf"]\nresolver = "3"\n'
@@ -58,7 +68,8 @@ def test_policy_follows_real_packages_across_target_and_feature_edges(
         (
             "owner",
             owner,
-            '[build-dependencies]\nbridge = { path = "../bridge", features = ["alias"] }',
+            f"[{section}]\n"
+            'bridge = { path = "../bridge", features = ["alias"] }',
         ),
         (
             "bridge",
@@ -76,7 +87,6 @@ def test_policy_follows_real_packages_across_target_and_feature_edges(
     subprocess.run(
         ["cargo", "generate-lockfile", "--offline"], cwd=cargo_workspace, check=True
     )
-    assert boundary_violations(cargo_workspace) == errors
 
 
 def test_fixture_cargo_uses_the_workspace_toolchain(cargo_workspace):
