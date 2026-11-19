@@ -120,7 +120,32 @@ struct Process {
     reader: Option<JoinHandle<()>>,
 }
 
+/// How long a worker may take to exit after its connection closes.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
 impl Process {
+    /// Closes the connection and lets the worker exit on its own, killing it
+    /// if it outlives [`EXIT_GRACE`].
+    fn retire(self) {
+        // Shutting down a socket the worker already closed is not an error
+        // worth reporting; the wait below settles the process either way.
+        let _ = self.channel.stream().shutdown(std::net::Shutdown::Both);
+        // A pidfd becomes readable when the process exits; `stop` reaps it
+        // or kills it if the grace period ran out.
+        let pid = rustix::process::Pid::from_child(&self.child);
+        if let Ok(pidfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+            let mut ready = [rustix::event::PollFd::new(
+                &pidfd,
+                rustix::event::PollFlags::IN,
+            )];
+            let grace = rustix::time::Timespec::try_from(EXIT_GRACE)
+                .expect("half a second fits a timespec");
+            let _ = rustix::event::poll(&mut ready, Some(&grace));
+        }
+        self.stop();
+    }
+
+    /// Kills the worker now and returns its stderr tail.
     fn stop(mut self) -> String {
         // The child may already be gone; kill and wait both report that,
         // and either way the process is reaped below.
@@ -474,7 +499,7 @@ impl Output {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         if let Some(process) = self.process.take() {
-            process.stop();
+            process.retire();
         }
     }
 }
