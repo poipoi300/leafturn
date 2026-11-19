@@ -642,19 +642,40 @@ fn a_member_that_cannot_be_read_from_the_source_keeps_its_io_cause() {
 
 #[test]
 fn reading_exactly_the_declared_size_reports_a_wrong_checksum() {
+    // The directory's CRC is wrong while the data is intact, so only the
+    // checksum comparison can notice, and it must at the declared size.
     for member in [spec(b"a.bin"), deflated(b"a.bin")] {
         let mut bytes = build(&[(member, &[9_u8; 64])]);
-        let at = first_data(5);
-        bytes[at + 1] ^= 1;
+        let location = locate_directory(bytes.as_slice()).unwrap();
+        bytes[usize::try_from(location.offset).unwrap() + 16] ^= 1;
         let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
         let mut reader = index.open_member(&bytes, 0).unwrap();
         let mut exact = [0_u8; 64];
         let error = reader.read_exact(&mut exact).unwrap_err();
         assert!(
-            matches!(ZipError::from_member_io(error), ZipError::Corrupt(_)),
+            matches!(
+                ZipError::from_member_io(error),
+                ZipError::Corrupt("member CRC-32 does not match")
+            ),
             "{member:?}"
         );
     }
+}
+
+#[test]
+fn damaged_stored_data_is_reported_when_the_declared_size_is_read() {
+    let mut bytes = build(&[(spec(b"a.bin"), &[9_u8; 64])]);
+    bytes[first_data(5) + 1] ^= 1;
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let error = index
+        .open_member(&bytes, 0)
+        .unwrap()
+        .read_exact(&mut [0_u8; 64])
+        .unwrap_err();
+    assert!(matches!(
+        ZipError::from_member_io(error),
+        ZipError::Corrupt(_)
+    ));
 }
 
 #[test]
@@ -756,4 +777,140 @@ fn a_sparse_buffer_refuses_to_overwrite_what_it_holds() {
     memory.seek(SeekFrom::Start(8)).unwrap();
     assert!(memory.write(b"ijkl").is_err());
     assert_eq!(memory.write(b"ij").unwrap(), 2);
+}
+
+/// Fails reads at or after `from` once per listed error, then behaves.
+struct Flaky {
+    bytes: Vec<u8>,
+    from: u64,
+    failures: std::sync::Mutex<Vec<std::io::Error>>,
+}
+
+impl ByteSource for Flaky {
+    fn len(&self) -> Option<u64> {
+        ByteSource::len(&self.bytes)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if offset >= self.from
+            && let Some(error) = self.failures.lock().unwrap().pop()
+        {
+            return Err(error);
+        }
+        self.bytes.read_at(offset, buf)
+    }
+}
+
+#[test]
+fn a_transient_source_error_does_not_poison_a_healthy_member() {
+    for member in [spec(b"a.bin"), deflated(b"a.bin")] {
+        let data: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
+        let bytes = build(&[(member, &data)]);
+        let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+        let source = Flaky {
+            bytes: bytes.clone(),
+            from: first_data(5) as u64,
+            failures: std::sync::Mutex::new(vec![std::io::ErrorKind::Interrupted.into()]),
+        };
+        let mut out = Vec::new();
+        index
+            .open_member(&source, 0)
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, data, "{member:?}");
+    }
+}
+
+#[test]
+fn a_source_failure_of_any_kind_keeps_its_cause_on_stored_and_deflated_members() {
+    let make: [fn() -> std::io::Error; 3] = [
+        || std::io::Error::from_raw_os_error(5),
+        || std::io::Error::from_raw_os_error(22),
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "source says no"),
+    ];
+    for member in [spec(b"a.bin"), deflated(b"a.bin")] {
+        let bytes = build(&[(member, &[7_u8; 4096])]);
+        let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+        for failure in make {
+            let source = Flaky {
+                bytes: bytes.clone(),
+                from: first_data(5) as u64,
+                failures: std::sync::Mutex::new(vec![failure()]),
+            };
+            let error = index
+                .open_member(&source, 0)
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .unwrap_err();
+            let expected = failure();
+            match ZipError::from_member_io(error) {
+                ZipError::Io(cause) => {
+                    assert_eq!(cause.kind(), expected.kind(), "{member:?}");
+                    assert_eq!(cause.raw_os_error(), expected.raw_os_error(), "{member:?}");
+                }
+                other => panic!("{member:?}: {other}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_deflate_stream_that_ends_inside_its_declared_span_is_corrupt_not_truncated() {
+    let data: Vec<u8> = (0..60_000_u32).map(|n| (n * 31 % 253) as u8).collect();
+    let mut bytes = build(&[(deflated(b"a.bin"), &data)]);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let directory = usize::try_from(location.offset).unwrap();
+    let declared = u32::from_le_bytes(bytes[directory + 20..directory + 24].try_into().unwrap());
+    bytes[directory + 20..directory + 24].copy_from_slice(&(declared / 2).to_le_bytes());
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let error = index
+        .open_member(&bytes, 0)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(
+        ZipError::from_member_io(error),
+        ZipError::Corrupt(_)
+    ));
+}
+
+#[test]
+fn a_failing_probe_of_the_first_bytes_is_not_reported_as_not_a_zip() {
+    struct NoStart(Vec<u8>);
+    impl ByteSource for NoStart {
+        fn len(&self) -> Option<u64> {
+            ByteSource::len(&self.0)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset == 0 {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            self.0.read_at(offset, buf)
+        }
+    }
+    let error = locate_directory(&NoStart(vec![0x55; 100])).unwrap_err();
+    assert!(
+        matches!(&error, ZipError::Io(cause) if cause.raw_os_error() == Some(5)),
+        "{error}"
+    );
+    assert!(matches!(
+        locate_directory(vec![0x55_u8; 3].as_slice()).unwrap_err(),
+        ZipError::NotZip
+    ));
+}
+
+#[test]
+fn a_count_check_that_fails_keeps_failing_on_the_next_call() {
+    let mut bytes = sample();
+    let eocd = bytes.len() - 22;
+    bytes[eocd + 8..eocd + 10].copy_from_slice(&2_u16.to_le_bytes());
+    bytes[eocd + 10..eocd + 12].copy_from_slice(&2_u16.to_le_bytes());
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let mut entries = EntryIter::new(bytes.as_slice(), location).unwrap();
+    assert!(entries.next_entry().unwrap().is_some());
+    assert!(entries.next_entry().unwrap().is_some());
+    for _ in 0..3 {
+        assert!(matches!(entries.next_entry(), Err(ZipError::Corrupt(_))));
+    }
 }

@@ -145,7 +145,7 @@ impl ZipIndex {
             Method::Stored => Body::Stored(cursor),
             Method::Deflate => Body::Deflate(DeflateDecoder::new(BufReader::with_capacity(
                 COMPRESSED_BUFFER,
-                cursor,
+                TagSource(cursor),
             ))),
         };
         Ok(MemberReader {
@@ -161,7 +161,33 @@ impl ZipIndex {
 
 enum Body<'s, S: ?Sized> {
     Stored(ReadAtCursor<Window<&'s S>>),
-    Deflate(DeflateDecoder<BufReader<ReadAtCursor<Window<&'s S>>>>),
+    Deflate(DeflateDecoder<BufReader<TagSource<ReadAtCursor<Window<&'s S>>>>>),
+}
+
+/// Marks an error as coming from the byte source, not from the decoder above it.
+///
+/// The kind is kept, so an `Interrupted` is still retried by `read_to_end`;
+/// [`decoder_error`] unwraps the original.
+#[derive(Debug)]
+struct SourceFailure(io::Error);
+
+impl std::fmt::Display for SourceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for SourceFailure {}
+
+/// Reads the compressed bytes and tags every failure as [`SourceFailure`].
+struct TagSource<R>(R);
+
+impl<R: Read> Read for TagSource<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .read(buf)
+            .map_err(|error| io::Error::new(error.kind(), SourceFailure(error)))
+    }
 }
 
 /// Where a [`MemberReader`] is in its life.
@@ -226,17 +252,21 @@ impl<S: ByteSource + ?Sized> MemberReader<'_, S> {
     }
 }
 
-/// A deflate decoder reports damaged data as `InvalidInput` or `InvalidData`;
-/// anything else comes from the byte source and passes through unchanged.
+/// An error from the deflate decoder: the original error if the byte source
+/// failed underneath it, otherwise the decoder's own verdict that the stream
+/// is damaged, including a stream that ends inside the member's declared span.
 fn decoder_error(error: io::Error) -> io::Error {
-    match error.kind() {
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
-            if error.get_ref().is_none_or(|inner| !inner.is::<ZipError>()) =>
-        {
-            ZipError::Corrupt("deflate stream is damaged").into()
-        }
-        _ => error,
+    let from_source = error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<SourceFailure>());
+    if !from_source {
+        return ZipError::Corrupt("deflate stream is damaged").into();
     }
+    let payload = error.into_inner().expect("a source failure has a payload");
+    payload
+        .downcast::<SourceFailure>()
+        .expect("the payload was checked to be a SourceFailure")
+        .0
 }
 
 impl<S: ByteSource + ?Sized> Read for MemberReader<'_, S> {
@@ -253,7 +283,12 @@ impl<S: ByteSource + ?Sized> Read for MemberReader<'_, S> {
             State::Reading => {}
         }
         let result = self.step(buf);
-        if result.is_err() {
+        // Only the reader's own verdicts latch. A failure of the source may be
+        // transient (an interrupted read) or a cancellation, and the next read
+        // reports the source's state afresh.
+        if let Err(error) = &result
+            && error.get_ref().is_some_and(|inner| inner.is::<ZipError>())
+        {
             self.state = State::Failed;
         }
         result

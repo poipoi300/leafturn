@@ -27,13 +27,17 @@ pub struct DirectoryLocation {
 
 /// What to call a source with no end record: a truncated archive if it begins
 /// the way every ZIP does, otherwise something that is not a ZIP.
-fn missing_end_record<S: ByteSource + ?Sized>(source: &S) -> ZipError {
+fn missing_end_record<S: ByteSource + ?Sized>(source: &S, len: u64) -> ZipError {
     let mut start = [0_u8; 4];
+    if len < start.len() as u64 {
+        return ZipError::NotZip;
+    }
     match read_exact_at(source, 0, &mut start) {
         Ok(()) if start == *b"PK\x03\x04" => ZipError::Truncated(
             "end of central directory is missing from a file that starts like a ZIP",
         ),
-        _ => ZipError::NotZip,
+        Ok(()) => ZipError::NotZip,
+        Err(error) => ZipError::from_io(error, "start of archive"),
     }
 }
 
@@ -68,7 +72,7 @@ pub fn locate_directory<S: ByteSource + ?Sized>(source: &S) -> Result<DirectoryL
         ));
     };
     if len < EOCD_LEN as u64 {
-        return Err(missing_end_record(source));
+        return Err(missing_end_record(source, len));
     }
     let window_len = len.min((EOCD_LEN + MAX_COMMENT) as u64);
     let window_start = len - window_len;
@@ -84,7 +88,7 @@ pub fn locate_directory<S: ByteSource + ?Sized>(source: &S) -> Result<DirectoryL
             && at + EOCD_LEN + usize::from(le16(&window, at + 20)) <= window.len()
     });
     let Some(at) = found else {
-        return Err(missing_end_record(source));
+        return Err(missing_end_record(source, len));
     };
     let record_start = window_start + at as u64;
 

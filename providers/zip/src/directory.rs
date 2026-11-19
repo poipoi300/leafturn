@@ -107,19 +107,20 @@ impl<'a, S: ByteSource + ?Sized> EntryIter<'a, S> {
     /// Refuses a directory that holds another entry after the announced count,
     /// which would otherwise hide that entry without a sign.
     fn check_directory_end(&mut self) -> Result<(), ZipError> {
-        if std::mem::replace(&mut self.end_checked, true) {
+        if self.end_checked {
             return Ok(());
         }
         let unread = (self.filled - self.start) as u64 + (self.end - self.next_read);
-        if unread < ENTRY_SIGNATURE.len() as u64 {
-            return Ok(());
+        if unread >= ENTRY_SIGNATURE.len() as u64 {
+            self.ensure(ENTRY_SIGNATURE.len())?;
+            if self.buffer[self.start..self.start + ENTRY_SIGNATURE.len()] == ENTRY_SIGNATURE {
+                return Err(ZipError::Corrupt(
+                    "directory holds more entries than the end record announces",
+                ));
+            }
         }
-        self.ensure(ENTRY_SIGNATURE.len())?;
-        if self.buffer[self.start..self.start + ENTRY_SIGNATURE.len()] == ENTRY_SIGNATURE {
-            return Err(ZipError::Corrupt(
-                "directory holds more entries than the end record announces",
-            ));
-        }
+        // Set only once the check has run to completion, so a failure repeats.
+        self.end_checked = true;
         Ok(())
     }
 
