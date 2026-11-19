@@ -255,8 +255,13 @@ fn collect_file(
         path: file.display().to_string(),
         source,
     })?;
-    // `#![cfg(...)]` at the top of a file gates everything in it.
-    if !unconditional(&parsed.attrs) {
+    // `#![cfg(...)]` at the top of a file gates everything in it, and a
+    // target with `#![no_main]` has no harness to register a test with.
+    let no_main = parsed
+        .attrs
+        .iter()
+        .any(|attribute| attribute.path().is_ident("no_main"));
+    if no_main || !unconditional(&parsed.attrs) {
         return Ok(());
     }
     let beside = file.parent().expect("a source file has a parent directory");
@@ -275,14 +280,14 @@ fn collect_items(
     for item in items {
         match item {
             syn::Item::Fn(function) if unconditional(&function.attrs) => {
+                // Only the built-in attribute counts: `#[tokio::test]` and
+                // its kind may well register a test, but `#[rustfmt::test]`
+                // does not, and a path cannot tell the two apart.
                 let has = |name: &str| {
-                    function.attrs.iter().any(|attribute| {
-                        attribute
-                            .path()
-                            .segments
-                            .last()
-                            .is_some_and(|segment| segment.ident == name)
-                    })
+                    function
+                        .attrs
+                        .iter()
+                        .any(|attribute| attribute.path().is_ident(name))
                 };
                 if has("test") && !has("ignore") {
                     tests.insert(function.sig.ident.to_string());
@@ -549,7 +554,7 @@ pub(crate) mod tests {
             ),
             (
                 "src/deep/mod.rs",
-                "#[test]\n// plain\nfn next_turns() {}\nfn mix() {}\n// #[test]\n// fn quoted() {}\n#[test]\nfn other() {}\nfn after_other() {}\nconst S: &str = \"fn in_string() {}\";\nconst R: &str = r#\"\n#[test]\nfn in_raw_string() {}\n\"#;\nmod tests {\n    #[tokio::test]\n    async fn nested() {}\n}\n#[test]\n#[ignore]\nfn skipped() {}\n#[cfg(windows)]\n#[test]\nfn windows_only() {}\nmod inner;\n#[path = \"elsewhere.rs\"]\nmod renamed;\n#[cfg_attr(windows, ignore)]\n#[test]\nfn sometimes() {}\n#[path = \"side\"]\nmod inline {\n    mod placed;\n}\nmod plain {\n    #[path = \"deeper.rs\"]\n    mod relocated;\n}\nmod gated;\n",
+                "#[test]\n// plain\nfn next_turns() {}\nfn mix() {}\n// #[test]\n// fn quoted() {}\n#[test]\nfn other() {}\nfn after_other() {}\nconst S: &str = \"fn in_string() {}\";\nconst R: &str = r#\"\n#[test]\nfn in_raw_string() {}\n\"#;\nmod tests {\n    #[test]\n    fn nested() {}\n    #[tokio::test]\n    async fn on_a_runtime() {}\n    #[rustfmt::test]\n    fn tool_attribute() {}\n}\n#[test]\n#[ignore]\nfn skipped() {}\n#[cfg(windows)]\n#[test]\nfn windows_only() {}\nmod inner;\n#[path = \"elsewhere.rs\"]\nmod renamed;\n#[cfg_attr(windows, ignore)]\n#[test]\nfn sometimes() {}\n#[path = \"side\"]\nmod inline {\n    mod placed;\n}\nmod plain {\n    #[path = \"deeper.rs\"]\n    mod relocated;\n}\nmod gated;\n",
             ),
             (
                 "src/deep/inner.rs",
@@ -573,6 +578,10 @@ pub(crate) mod tests {
                 "#[test]\nfn bin_test() {}\nfn main() {}\n",
             ),
             ("tests/it.rs", "#[test]\nfn integration() {}\n"),
+            (
+                "tests/bare.rs",
+                "#![no_main]\n#[test]\nfn without_harness() {}\n",
+            ),
             ("tests/suite/main.rs", "#[test]\nfn suite_test() {}\n"),
         ] {
             fs::write(core.join(file), text).unwrap();
@@ -770,6 +779,9 @@ pub(crate) mod tests {
             "test:lt-core::skipped",
             "test:lt-core::sometimes",
             "test:lt-core::windows_only",
+            "test:lt-core::on_a_runtime",
+            "test:lt-core::tool_attribute",
+            "test:lt-core::without_harness",
             "test:lt-core::compiled_out",
             "test:lt-core::gated_file",
             "test:lt-core::orphaned",
@@ -794,6 +806,9 @@ pub(crate) mod tests {
                 "api.a: `test:lt-core::skipped` does not resolve: no test `skipped` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::sometimes` does not resolve: no test `sometimes` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::windows_only` does not resolve: no test `windows_only` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::on_a_runtime` does not resolve: no test `on_a_runtime` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::tool_attribute` does not resolve: no test `tool_attribute` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::without_harness` does not resolve: no test `without_harness` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::compiled_out` does not resolve: no test `compiled_out` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::gated_file` does not resolve: no test `gated_file` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::orphaned` does not resolve: no test `orphaned` that every lane runs in `lt-core`",
@@ -866,6 +881,7 @@ pub(crate) mod tests {
                 "checks/odd.rs",
                 "src/bin/tool.rs",
                 "src/lib.rs",
+                "tests/bare.rs",
                 "tests/it.rs",
                 "tests/suite/main.rs",
             ]
@@ -888,7 +904,7 @@ pub(crate) mod tests {
         let workspace = Workspace::load(root).unwrap();
         assert_eq!(
             listed(&workspace),
-            ["src/deep/mod.rs", "tests/suite/main.rs"]
+            ["src/deep/mod.rs", "tests/bare.rs", "tests/suite/main.rs"]
         );
         let mut row = row("api.a", Tier::P2);
         row.tests = [
@@ -915,7 +931,12 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(
             listed(&Workspace::load(root).unwrap()),
-            ["src/bin/tool.rs", "tests/it.rs", "tests/suite/main.rs"]
+            [
+                "src/bin/tool.rs",
+                "tests/bare.rs",
+                "tests/it.rs",
+                "tests/suite/main.rs"
+            ]
         );
     }
 

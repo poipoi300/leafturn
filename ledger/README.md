@@ -37,10 +37,11 @@ as a change to parity behaviour.
 A test ID has one of two forms, and CI resolves both:
 
 - `test:<crate>::<function>` names a test that every CI lane runs. It resolves
-  when a function of that name carries a `test` attribute in a source file
-  that a tested target of the crate reaches through `mod` declarations. The
-  targets are the ones `cargo metadata` reports as built for testing, less any
-  that needs a feature or has `harness = false`. The function must not be
+  when a function of that name carries the built-in `#[test]` attribute (not
+  a runtime's, such as `#[tokio::test]`) in a source file that a tested target
+  of the crate reaches through `mod` declarations. The targets are the ones
+  `cargo metadata` reports as built for testing, less any that needs a
+  feature, has `harness = false` or starts with `#![no_main]`. The function must not be
   `#[ignore]`d, and neither it, a module above it, nor the top of a file on
   the way may carry `cfg_attr` or any `cfg` other than `cfg(test)`. A
   production function, a comment or string with that name, a file no target
