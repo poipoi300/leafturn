@@ -3,7 +3,8 @@
 //! The probe records percentiles within each one-second window, which cannot
 //! be merged into exact run percentiles. Summaries therefore report the
 //! median and worst per-second value of a statistic, alongside exact totals:
-//! frame counts, late intervals, uploads and every cold open.
+//! frame counts, late intervals, uploads, every cold open and, from the raw
+//! samples each record carries, exact exposure-latency percentiles.
 
 use std::collections::BTreeMap;
 
@@ -31,6 +32,29 @@ fn median_and_max(mut values: Vec<f64>) -> Value {
     }
     values.sort_by(f64::total_cmp);
     json!({ "median_second": values[values.len() / 2], "worst_second": values[values.len() - 1] })
+}
+
+/// Summarises one run directory: its `probe.jsonl` and `memwatch.jsonl`.
+///
+/// # Errors
+///
+/// Fails when the directory or either file is missing or not JSON lines.
+pub fn summarize_run(dir: &std::path::Path) -> Result<Value, String> {
+    if !dir.is_dir() {
+        return Err(format!("{} is not a run directory", dir.display()));
+    }
+    let read = |name: &str| -> Result<Vec<Value>, String> {
+        let path = dir.join(name);
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        parse_lines(&text).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let (probe, memory) = (read("probe.jsonl")?, read("memwatch.jsonl")?);
+    Ok(json!({
+        "run": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "probe": summarize_probe(&probe, 5),
+        "memory": summarize_memory(&memory),
+    }))
 }
 
 /// Exact nearest-rank percentiles of raw values.
@@ -103,6 +127,13 @@ pub fn summarize_probe(records: &[Value], warmup: u64) -> Value {
         "exposure_ms_p95": median_and_max(stat("exposure_ms", "p95")),
         "exposure_ms_max": median_and_max(stat("exposure_ms", "max")),
         "exposed_tiles": stat("exposure_ms", "n").iter().sum::<f64>(),
+        "exposure_ms": percentiles(
+            &kept
+                .iter()
+                .flat_map(|r| r["exposure_raw_ms"].as_array().cloned().unwrap_or_default())
+                .filter_map(|v| v.as_f64())
+                .collect::<Vec<_>>()
+        ),
         "sprite_ms_p95": median_and_max(stat("sprite_ms", "p95")),
         "opens": opens.len(),
         "first_preview_ms": percentiles(&opens.iter().map(|o| o.0).collect::<Vec<_>>()),
@@ -276,5 +307,27 @@ mod tests {
         assert_eq!(percentiles(&[3.0, 1.0, 2.0])["p50"], 2.0);
         assert_eq!(slope_per_minute(&[(1.0, 1.0)]), None);
         assert!(median_and_max(Vec::new()).is_null());
+    }
+
+    #[test]
+    fn runs_need_a_directory_with_both_files_and_report_raw_exposures() {
+        let dir = std::env::temp_dir().join(format!("summarize-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let mut line = record(6, 0, 1.0, 0, 60);
+        line["exposure_raw_ms"] = json!([10.0, 20.0, 30.0]);
+        std::fs::write(dir.join("probe.jsonl"), format!("{line}\n")).expect("writes");
+        assert!(summarize_run(&dir).is_err_and(|e| e.contains("memwatch.jsonl")));
+        std::fs::write(
+            dir.join("memwatch.jsonl"),
+            "{\"t\": 0.0, \"rss_mib\": 1.0}\n",
+        )
+        .expect("writes");
+        let summary = summarize_run(&dir).expect("a complete run");
+        assert_eq!(summary["probe"]["exposure_ms"]["p50"], 20.0);
+        assert_eq!(summary["memory"]["samples"], 1);
+        std::fs::write(dir.join("memwatch.jsonl"), "not json\n").expect("writes");
+        assert!(summarize_run(&dir).is_err_and(|e| e.contains("memwatch.jsonl")));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert!(summarize_run(&dir).is_err_and(|e| e.contains("not a run directory")));
     }
 }
