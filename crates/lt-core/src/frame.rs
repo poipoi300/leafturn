@@ -25,6 +25,43 @@ impl View {
         1.0 / self.source_to_device.mean_scale()
     }
 
+    /// Quantises the view so every tile edge of `level` lands on a whole
+    /// device pixel: the scale becomes a whole number of device pixels per
+    /// tile span and the translation a whole number of pixels, keeping the
+    /// viewport centre's source point within one device pixel. GPUI rounds
+    /// both destinations and atlas sub-rectangles to whole pixels, so only a
+    /// snapped view samples every tile with the same phase as one unsplit
+    /// image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::NotAxisAligned`] for rotated, sheared or mirrored views.
+    pub fn snapped_to_tiles(&self, pyramid: &Pyramid, level: u8) -> Result<Self, PlanError> {
+        let (sx, sy) = self
+            .source_to_device
+            .positive_axis_scale()
+            .ok_or(PlanError::NotAxisAligned)?;
+        let span = f64::from(pyramid.grid().interior()) * pyramid.level_scale(level);
+        let quantise = |scale: f64| (scale * span).round().max(1.0) / span;
+        let (qx, qy) = (quantise(sx), quantise(sy));
+        let middle = self.viewport.center();
+        let anchor = self
+            .source_to_device
+            .invert()
+            .expect("positive axis scales are invertible")
+            .apply(middle);
+        Ok(Self {
+            source_to_device: Affine {
+                a: qx,
+                d: qy,
+                e: (middle.x - qx * anchor.x).round(),
+                f: (middle.y - qy * anchor.y).round(),
+                ..Affine::IDENTITY
+            },
+            viewport: self.viewport,
+        })
+    }
+
     /// The part of `image` inside the viewport, in source coordinates.
     ///
     /// # Panics
@@ -154,6 +191,8 @@ pub fn plan_frame(
         });
     };
 
+    let image = map.map_rect_bounds(&pyramid.bounds()).round_edges();
+    let detail_clip = view.viewport.intersect(&image);
     let detail = pyramid.tiles_covering(level, &visible);
     let mut fallbacks = Vec::new();
     let mut missing = Vec::new();
@@ -162,7 +201,7 @@ pub fn plan_frame(
         plan.visible_detail += 1;
         if is_resident(key) {
             plan.draws
-                .push(draw(pyramid, &map, key, Layer::Detail, view.viewport));
+                .push(draw(pyramid, &map, key, Layer::Detail, detail_clip));
             continue;
         }
         missing.push(key);
@@ -248,8 +287,10 @@ fn fallback_for(
 }
 
 fn draw(pyramid: &Pyramid, map: &Affine, key: TileKey, layer: Layer, clip: Rect) -> TileDraw {
+    // Map the whole footprint so texels keep their scale; the clip trims any
+    // overhang past the image edge.
     let interior = map
-        .map_rect_bounds(&pyramid.tile_source_rect(key))
+        .map_rect_bounds(&pyramid.tile_footprint(key))
         .round_edges();
     let rect = pyramid.tile_rect(key);
     let gutter = f64::from(pyramid.grid().gutter());
@@ -274,7 +315,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::geom::floor_clamped;
+    use crate::geom::{Point, floor_clamped};
     use crate::pyramid::TileGrid;
 
     fn fit_view(pyramid: &Pyramid, scale: f64, origin: (f64, f64)) -> View {
@@ -327,7 +368,7 @@ mod tests {
             for draw in &plan.draws {
                 assert_eq!(draw.layer, Layer::Detail);
                 assert_eq!(draw.interior, draw.interior.round_edges());
-                let visible = draw.interior.intersect(&view.viewport);
+                let visible = draw.interior.intersect(&draw.clip);
                 let columns =
                     floor_clamped(visible.min.x, 2560)..floor_clamped(visible.max.x, 2560);
                 for y in floor_clamped(visible.min.y, 1440)..floor_clamped(visible.max.y, 1440) {
@@ -453,5 +494,83 @@ mod tests {
             }]
         );
         assert_eq!(plan.uncovered_detail, 1);
+    }
+
+    #[test]
+    fn snapped_views_put_every_tile_edge_on_a_device_pixel() {
+        let pyramid = Pyramid::new(24_000, 16_000, TileGrid::DEFAULT);
+        for (scale, origin) in [
+            (0.37, (-1234.37, -987.61)),
+            (1.25, (-77.7, 12.2)),
+            (1.5, (3.3, 4.4)),
+            (0.8, (0.5, 0.5)),
+        ] {
+            let view = fit_view(&pyramid, scale, origin);
+            let level = pyramid.select_level(view.source_per_device(), None, 0.0);
+            let snapped = view
+                .snapped_to_tiles(&pyramid, level)
+                .expect("axis aligned");
+            let map = snapped.source_to_device;
+            let span = 510.0 * pyramid.level_scale(level);
+            assert!(
+                ((map.a - scale) * span).abs() <= 0.5 + 1e-9,
+                "scale moved by more than half a pixel per tile"
+            );
+            let centre = view.viewport.center();
+            let before = view.source_to_device.invert().unwrap().apply(centre);
+            let after = map.invert().unwrap().apply(centre);
+            assert!(
+                (before.x - after.x).abs() * map.a <= 1.0
+                    && (before.y - after.y).abs() * map.d <= 1.0
+            );
+            for edge in 0..10 {
+                let device = map.apply(Point::new(f64::from(edge) * span, f64::from(edge) * span));
+                assert!(
+                    (device.x - device.x.round()).abs() < 1e-6,
+                    "{scale}: x edge {edge} at {}",
+                    device.x
+                );
+                assert!(
+                    (device.y - device.y.round()).abs() < 1e-6,
+                    "{scale}: y edge {edge} at {}",
+                    device.y
+                );
+            }
+            let plan =
+                plan_frame(&pyramid, &snapped, level, PlanOptions::default(), |_| true).unwrap();
+            let exact = |r: Rect| map.map_rect_bounds(&r);
+            for draw in plan.draws {
+                let unsnapped = exact(pyramid.tile_footprint(draw.key));
+                assert!((unsnapped.min.x - draw.interior.min.x).abs() < 1e-6);
+                assert!((unsnapped.max.y - draw.interior.max.y).abs() < 1e-6);
+            }
+        }
+        let rotated = View {
+            source_to_device: Affine::rotate(0.2),
+            viewport: Rect::from_size(10.0, 10.0),
+        };
+        assert_eq!(
+            rotated.snapped_to_tiles(&pyramid, 0),
+            Err(PlanError::NotAxisAligned)
+        );
+    }
+
+    #[test]
+    fn overhanging_last_tiles_are_clipped_to_the_image() {
+        let pyramid = Pyramid::new(1001, 1001, TileGrid::new(250, 1));
+        let view = View {
+            source_to_device: Affine::scale(0.25, 0.25),
+            viewport: Rect::from_size(400.0, 400.0),
+        };
+        // Level 3 is 126×126 at 8 source pixels each: one tile, 1008 source px wide.
+        let plan = plan_frame(&pyramid, &view, 3, PlanOptions::default(), |_| true).unwrap();
+        assert_eq!(plan.draws.len(), 1);
+        let draw = plan.draws.first().expect("one tile");
+        assert_eq!(draw.interior, Rect::new(0.0, 0.0, 252.0, 252.0));
+        assert_eq!(
+            draw.clip,
+            Rect::new(0.0, 0.0, 250.0, 250.0),
+            "the image is 1001 · 0.25 = 250.25 px wide"
+        );
     }
 }

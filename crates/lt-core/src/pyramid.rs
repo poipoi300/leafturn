@@ -1,8 +1,10 @@
 //! Resolution pyramids cut into gutter-padded tiles.
 //!
 //! Level `k + 1` halves level `k`, rounding odd sizes up, until one tile holds
-//! the whole level. Every level maps onto the full level-0 extent, so a level
-//! pixel spans `width / level_width` source pixels horizontally.
+//! the whole level. Pixel `i` of level `k` covers source pixels
+//! `[i·2^k, (i + 1)·2^k)` exactly, so the last pixel of a level may overhang
+//! the image edge; draws are clipped to the image. Exact power-of-two scales
+//! let a view put every tile edge of a level on a whole device pixel.
 
 use std::ops::Range;
 
@@ -220,14 +222,15 @@ impl Pyramid {
         self.levels[usize::from(level)]
     }
 
-    /// Level-0 source pixels per level pixel on each axis.
+    /// Level-0 source pixels per level pixel: exactly `2^level`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the level does not exist.
     #[must_use]
-    pub fn level_scale(&self, level: u8) -> (f64, f64) {
-        let dims = self.level(level);
-        (
-            f64::from(self.width) / f64::from(dims.width),
-            f64::from(self.height) / f64::from(dims.height),
-        )
+    pub fn level_scale(&self, level: u8) -> f64 {
+        assert!(level <= self.top_level(), "level {level} does not exist");
+        2f64.powi(i32::from(level))
     }
 
     /// The level-0 extent as a rectangle.
@@ -259,17 +262,24 @@ impl Pyramid {
         }
     }
 
-    /// A tile's interior in level-0 source coordinates.
+    /// The source area a tile's interior texels cover, including any
+    /// overhang of the level's last pixel past the image edge.
+    #[must_use]
+    pub fn tile_footprint(&self, key: TileKey) -> Rect {
+        let rect = self.tile_rect(key);
+        let scale = self.level_scale(key.level);
+        Rect::new(
+            f64::from(rect.x) * scale,
+            f64::from(rect.y) * scale,
+            f64::from(rect.x + rect.width) * scale,
+            f64::from(rect.y + rect.height) * scale,
+        )
+    }
+
+    /// The part of the image a tile shows, in level-0 source coordinates.
     #[must_use]
     pub fn tile_source_rect(&self, key: TileKey) -> Rect {
-        let rect = self.tile_rect(key);
-        let (sx, sy) = self.level_scale(key.level);
-        Rect::new(
-            f64::from(rect.x) * sx,
-            f64::from(rect.y) * sy,
-            f64::from(rect.x + rect.width) * sx,
-            f64::from(rect.y + rect.height) * sy,
-        )
+        self.tile_footprint(key).intersect(&self.bounds())
     }
 
     /// The tiles of `level` whose interiors intersect a source rectangle.
@@ -284,16 +294,13 @@ impl Pyramid {
                 rows: 0..0,
             };
         }
-        let (sx, sy) = self.level_scale(level);
-        let interior = f64::from(self.grid.interior());
-        let tile_width = interior * sx;
-        let tile_height = interior * sy;
+        let span = f64::from(self.grid.interior()) * self.level_scale(level);
         TileRange {
             level,
-            cols: floor_clamped(clipped.min.x / tile_width, dims.cols)
-                ..ceil_clamped(clipped.max.x / tile_width, dims.cols),
-            rows: floor_clamped(clipped.min.y / tile_height, dims.rows)
-                ..ceil_clamped(clipped.max.y / tile_height, dims.rows),
+            cols: floor_clamped(clipped.min.x / span, dims.cols)
+                ..ceil_clamped(clipped.max.x / span, dims.cols),
+            rows: floor_clamped(clipped.min.y / span, dims.rows)
+                ..ceil_clamped(clipped.max.y / span, dims.rows),
         }
     }
 
@@ -316,7 +323,7 @@ impl Pyramid {
             "scale must be positive and finite"
         );
         assert!(hysteresis >= 0.0, "hysteresis must be non-negative");
-        let texels_per_pixel = |level: u8| source_per_device / self.level_scale(level).0;
+        let texels_per_pixel = |level: u8| source_per_device / self.level_scale(level);
         if let Some(level) = current.filter(|&level| level <= self.top_level()) {
             let ratio = texels_per_pixel(level);
             let finer_ok = level == 0 || ratio >= 1.0 / (1.0 + hysteresis);
@@ -409,13 +416,27 @@ mod tests {
                 height: 90
             }
         );
-        let source = pyramid.tile_source_rect(TileKey {
+        let top = TileKey {
             level: 2,
             col: 0,
             row: 0,
-        });
-        assert_eq!(source.max.x, 1021.0);
-        assert!((source.max.y - 600.0).abs() < 1e-9);
+        };
+        // Level 2 is 256×150 at exactly 4 source pixels per level pixel.
+        assert_eq!(
+            pyramid.tile_footprint(top),
+            Rect::new(0.0, 0.0, 1024.0, 600.0)
+        );
+        assert_eq!(
+            pyramid.tile_source_rect(top),
+            Rect::new(0.0, 0.0, 1021.0, 600.0)
+        );
+        assert_eq!(pyramid.level_scale(2), 4.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not exist")]
+    fn scales_of_missing_levels_fail_loudly() {
+        let _ = Pyramid::new(100, 100, TileGrid::DEFAULT).level_scale(1);
     }
 
     #[test]
