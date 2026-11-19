@@ -152,13 +152,13 @@ s_scale() {
     [[ $(jq -n --argjson a "$got" --argjson b "$scale" '($a-$b)|fabs < 0.001') == true ]] || ok=0
     # Both patterns must be a real checkerboard (about half black) with no grey.
     for result in "$aligned" "$offset"; do
-      jq -e '(.error|not) and .non_pure_pixels == 0 and .structure_violations == 0 and .black_fraction > 0.45 and .black_fraction < 0.55' <<<"$result" >/dev/null || ok=0
+      jq -e '(.error|not) and .non_pure_pixels == 0 and .pattern_mismatches == 0 and .black_fraction > 0.45 and .black_fraction < 0.55' <<<"$result" >/dev/null || ok=0
     done
   done
   focus_after=$($A last "$(EV)" snapshot data.actual_focus)
   echo "$detail" >"$LANE_DIR/scale-detail.txt"
   [[ $ok == 1 ]] &&
-    check scale.transitions pass "GPUI scale followed 1 -> 1.25 -> 1.5 -> 2 -> 1 and both checkerboards had every cell differing from its neighbours, half black, with 0 grey pixels; details in scale-detail.txt" ||
+    check scale.transitions pass "GPUI scale followed 1 -> 1.25 -> 1.5 -> 2 -> 1 and both checkerboards matched the painted cell pattern pixel for pixel, with 0 grey pixels; details in scale-detail.txt" ||
     check scale.transitions fail "scale or pixel check failed on some step; see scale-detail.txt"
   [[ -n $focus_before && $focus_before != null && $focus_before == "$focus_after" ]] &&
     check scale.focus pass "focus before=$focus_before after=$focus_after" ||
@@ -233,7 +233,7 @@ s_activation() {
   probe_stop
   mkdir -p "$LANE_DIR/args"
   PROBE_ARGS=(-- "file:///tmp/a%20b/%E3%83%9A%E3%83%BC%E3%82%B8.cbz" -x.cbz dup.cbz dup.cbz "https://example.com/x.cbz" "file:///tmp/nul%00.cbz")
-  probe_start "${PROBE_ARGS[@]}" || { check activation.queue fail "the probe did not restart with the activation arguments"; return; }
+  probe_start "${PROBE_ARGS[@]}" || { check activation.queue fail "the probe did not restart with the activation arguments"; exit 1; }
   local queue
   queue=$($A last "$(EV)" activation.queue data)
   echo "$queue" >"$LANE_DIR/activation-queue.json"
@@ -250,7 +250,7 @@ s_ime_x11() {
   # にほん, Enter commits 日本, Escape cancels.
   probe_stop
   xim_start
-  PROBE_XIM=1 probe_start || { check ime.x11_xim_commit_and_cancel fail "the probe did not restart under the stand-in XIM server"; return; }
+  PROBE_XIM=1 probe_start || { check ime.x11_xim_commit_and_cancel fail "the probe did not restart under the stand-in XIM server"; exit 1; }
   ctl focus.field probe
   local base
   base=$($A count "$(EV)" ime.call)
@@ -345,14 +345,14 @@ s_a11y() {
   # A partial redraw (typing in one field) must keep every named node, including the viewport.
   ctl snapshot
   local typed_before
-  typed_before=$($A last "$(EV)" snapshot.field data.kit_text)
+  typed_before=$($A last "$(EV)" snapshot.field data.kit_text) || typed_before=""
   ctl focus.field kit
   drv "type xy" >/dev/null
   sleep 0.8
   ctl snapshot
   local typed_after nodes2 image2 lost
-  typed_after=$($A last "$(EV)" snapshot.field data.kit_text)
-  if [[ $typed_before == "$typed_after" ]]; then
+  typed_after=$($A last "$(EV)" snapshot.field data.kit_text) || typed_after=""
+  if [[ -z $typed_before || -z $typed_after || $typed_before == "$typed_after" ]]; then
     check a11y.tree_after_partial_redraw fail "typing changed nothing in the Kit field, so no redraw was exercised"
     return
   fi

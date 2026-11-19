@@ -67,9 +67,13 @@ def crisp(events_path: str, shot: str, scale: float, name: str = "aligned") -> d
     height = round(96 * scale)
     region = pixels[y0 : y0 + height, x0 : x0 + width]
     cell = round(4 * scale)
-    dark = region < 128
-    # In a checkerboard every cell differs from its horizontal and vertical neighbour.
-    violations = int((dark[:, :-cell] == dark[:, cell:]).sum() + (dark[:-cell, :] == dark[cell:, :]).sum())
+    expected_shape = (height, width)
+    if region.shape != expected_shape:
+        return {"scale": scale, "error": f"crop is {region.shape}, expected {expected_shape}"}
+    # The painted pattern: black where the cell row plus column is even.
+    rows, columns = np.indices(region.shape)
+    expected = ((rows // cell + columns // cell) % 2) == 0
+    mismatches = int(((region < 128) != expected).sum())
     non_pure = int(((region >= 16) & (region <= 239)).sum())
     black = float((region < 16).mean())
     return {
@@ -78,7 +82,7 @@ def crisp(events_path: str, shot: str, scale: float, name: str = "aligned") -> d
         "image": list(Image.open(shot).size),
         "crop_px": [x0, y0, width, height],
         "non_pure_pixels": non_pure,
-        "structure_violations": violations,
+        "pattern_mismatches": mismatches,
         "total_pixels": int(region.size),
         "pure_fraction": round(1 - non_pure / region.size, 5),
         "black_fraction": round(black, 5),

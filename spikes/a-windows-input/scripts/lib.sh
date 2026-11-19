@@ -31,13 +31,13 @@ lane_up() {
   LANE_BACKEND=$1
   LANE_DIR=$2
   shift 2
-  # A fresh directory only: pid files from an earlier run must never be signalled.
-  if [[ -n $(ls -A "$LANE_DIR" 2>/dev/null) ]]; then
-    echo "$LANE_DIR is not empty; use a fresh lane directory" >&2
+  # Claim a directory that does not exist yet; mkdir is atomic, so two launches
+  # cannot share a lane and pid files from an earlier run are never signalled.
+  if ! mkdir "$LANE_DIR" 2>/dev/null; then
+    echo "$LANE_DIR already exists or cannot be created; use a fresh lane directory" >&2
     LANE_DIR=/nonexistent-lane
     return 1
   fi
-  mkdir -p "$LANE_DIR"
   export LANE_DIR LANE_BACKEND
   bash "$SCRIPTS/session.sh" up "$LANE_DIR/session" || { echo "session did not start" >&2; return 1; }
   [[ -s $LANE_DIR/session/env ]] || { echo "session wrote no environment" >&2; return 1; }
