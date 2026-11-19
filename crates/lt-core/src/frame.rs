@@ -292,10 +292,10 @@ fn draw(pyramid: &Pyramid, map: &Affine, key: TileKey, layer: Layer, clip: Rect)
     let interior = map
         .map_rect_bounds(&pyramid.tile_footprint(key))
         .round_edges();
-    let rect = pyramid.tile_rect(key);
+    let span = f64::from(pyramid.grid().interior());
     let gutter = f64::from(pyramid.grid().gutter());
-    let gx = gutter * interior.width() / f64::from(rect.width);
-    let gy = gutter * interior.height() / f64::from(rect.height);
+    let gx = gutter * interior.width() / span;
+    let gy = gutter * interior.height() / span;
     TileDraw {
         key,
         layer,
@@ -566,11 +566,68 @@ mod tests {
         let plan = plan_frame(&pyramid, &view, 3, PlanOptions::default(), |_| true).unwrap();
         assert_eq!(plan.draws.len(), 1);
         let draw = plan.draws.first().expect("one tile");
-        assert_eq!(draw.interior, Rect::new(0.0, 0.0, 252.0, 252.0));
+        // The sprite is a whole span (250 level px · 8 · 0.25 = 500 device px).
+        assert_eq!(draw.interior, Rect::new(0.0, 0.0, 500.0, 500.0));
         assert_eq!(
             draw.clip,
             Rect::new(0.0, 0.0, 250.0, 250.0),
             "the image is 1001 · 0.25 = 250.25 px wide"
+        );
+    }
+
+    #[test]
+    fn partial_edge_tiles_keep_the_span_and_whole_pixel_edges_when_snapped() {
+        // 24000 is not a multiple of 510, so column 47 and row 31 are partial.
+        let pyramid = Pyramid::new(24_000, 16_000, TileGrid::DEFAULT);
+        let view = View {
+            source_to_device: Affine::scale(1.25, 1.25).then(Affine::translate(
+                -(24_000.0 * 1.25) + 1700.3,
+                -(16_000.0 * 1.25) + 900.7,
+            )),
+            viewport: Rect::from_size(2560.0, 1440.0),
+        };
+        let snapped = view.snapped_to_tiles(&pyramid, 0).expect("axis aligned");
+        let plan = plan_frame(&pyramid, &snapped, 0, PlanOptions::default(), |_| true)
+            .expect("axis aligned");
+        let span = 510.0 * snapped.source_to_device.a;
+        assert!(
+            plan.draws
+                .iter()
+                .any(|d| d.key.col == 47 && d.key.row == 31),
+            "the corner tile is visible"
+        );
+        for draw in &plan.draws {
+            for edge in [
+                draw.interior.min.x,
+                draw.interior.max.x,
+                draw.interior.min.y,
+                draw.interior.max.y,
+            ] {
+                assert!(
+                    (edge - edge.round()).abs() < 1e-9,
+                    "{:?} has a fractional edge",
+                    draw.key
+                );
+            }
+            assert!(
+                (draw.interior.width() - span).abs() < 1e-9,
+                "{:?} is stretched",
+                draw.key
+            );
+            assert!(
+                (draw.interior.height() - span).abs() < 1e-9,
+                "{:?} is stretched",
+                draw.key
+            );
+        }
+        let image = snapped
+            .source_to_device
+            .map_rect_bounds(&pyramid.bounds())
+            .round_edges();
+        assert!(
+            plan.draws
+                .iter()
+                .all(|d| d.clip.max.x <= image.max.x && d.clip.max.y <= image.max.y)
         );
     }
 }

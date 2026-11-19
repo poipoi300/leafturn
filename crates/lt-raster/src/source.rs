@@ -176,7 +176,7 @@ mod tests {
             row: 0,
         };
         let sprite = sprites.sprite(key);
-        assert_eq!((sprite.width(), sprite.height()), (252, 152));
+        assert_eq!((sprite.width(), sprite.height()), (252, 252));
         assert_eq!(sprite.pixel(1, 1), [0, 0, 0, 255]);
         assert_eq!(sprite.pixel(250, 1), [255, 255, 255, 255]);
         assert_eq!(sprites.pyramid().top_level(), 2);

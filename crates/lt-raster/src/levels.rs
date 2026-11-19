@@ -112,16 +112,14 @@ pub(crate) fn sprite_from_fn(
         (i64::from(origin) + i64::from(local) - i64::from(gutter)).clamp(0, i64::from(extent) - 1)
     };
     let to_u32 = |v: i64| u32::try_from(v).expect("clamped into the level");
-    Bgra8Image::from_fn(
-        rect.width + 2 * gutter,
-        rect.height + 2 * gutter,
-        |lx, ly| {
-            pixel(
-                to_u32(clamp(rect.x, lx, dims.width)),
-                to_u32(clamp(rect.y, ly, dims.height)),
-            )
-        },
-    )
+    // Every sprite is a whole span, so partial tiles keep the level's scale.
+    let edge = pyramid.grid().sprite_edge();
+    Bgra8Image::from_fn(edge, edge, |lx, ly| {
+        pixel(
+            to_u32(clamp(rect.x, lx, dims.width)),
+            to_u32(clamp(rect.y, ly, dims.height)),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -211,7 +209,11 @@ mod tests {
                 row: 1,
             },
         );
-        assert_eq!((inner.width(), inner.height()), (6, 4));
+        assert_eq!(
+            (inner.width(), inner.height()),
+            (6, 6),
+            "every sprite is a whole span"
+        );
         assert_eq!(
             inner.pixel(0, 0),
             [3, 3, 0, 255],
@@ -241,7 +243,12 @@ mod tests {
                 row: 0,
             },
         );
-        assert_eq!((last.width(), last.height()), (4, 6));
+        assert_eq!((last.width(), last.height()), (6, 6));
+        assert_eq!(
+            last.pixel(5, 1),
+            [9, 0, 0, 255],
+            "past the level the edge repeats"
+        );
         assert_eq!(last.pixel(3, 1), [9, 0, 0, 255]);
     }
 

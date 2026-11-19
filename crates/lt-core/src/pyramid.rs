@@ -262,18 +262,17 @@ impl Pyramid {
         }
     }
 
-    /// The source area a tile's interior texels cover, including any
-    /// overhang of the level's last pixel past the image edge.
+    /// The source area a tile's sprite interior covers: always a whole
+    /// interior span, so every tile edge of a level is a multiple of the span.
+    /// Past the level's last pixel the sprite replicates the edge, and draws
+    /// clip that overhang to the image.
     #[must_use]
     pub fn tile_footprint(&self, key: TileKey) -> Rect {
         let rect = self.tile_rect(key);
         let scale = self.level_scale(key.level);
-        Rect::new(
-            f64::from(rect.x) * scale,
-            f64::from(rect.y) * scale,
-            f64::from(rect.x + rect.width) * scale,
-            f64::from(rect.y + rect.height) * scale,
-        )
+        let span = f64::from(self.grid.interior()) * scale;
+        let (x, y) = (f64::from(rect.x) * scale, f64::from(rect.y) * scale);
+        Rect::new(x, y, x + span, y + span)
     }
 
     /// The part of the image a tile shows, in level-0 source coordinates.
@@ -421,10 +420,11 @@ mod tests {
             col: 0,
             row: 0,
         };
-        // Level 2 is 256×150 at exactly 4 source pixels per level pixel.
+        // Level 2 is 256×150 at exactly 4 source pixels per level pixel; the
+        // footprint is still a whole 510-pixel span.
         assert_eq!(
             pyramid.tile_footprint(top),
-            Rect::new(0.0, 0.0, 1024.0, 600.0)
+            Rect::new(0.0, 0.0, 2040.0, 2040.0)
         );
         assert_eq!(
             pyramid.tile_source_rect(top),
