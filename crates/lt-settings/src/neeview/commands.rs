@@ -714,20 +714,15 @@ pub(crate) fn read_keymap(
         .flatten()
     {
         let at = format!("DragActions.{name}");
-        if !schema.drag_actions.contains(name) {
+        // NeeView deserialises every entry before it looks any name up, so
+        // a fault under an unknown name counts as much as under a known one.
+        if let Some((member, value, expected)) = drag_action_fault(action) {
+            let at = format!("{at}{member}");
+            report.unmapped(USER_SETTING, at, value, Why::WrongType { expected });
+        } else if !schema.drag_actions.contains(name) {
             report.unmapped(USER_SETTING, at, action, Why::UnknownKey);
-            continue;
-        }
-        match drag_action_fault(action) {
-            None => {
-                keymap.drag_actions.insert(name.clone(), action.clone());
-            }
-            Some((member, value, expected)) => report.unmapped(
-                USER_SETTING,
-                format!("{at}{member}"),
-                value,
-                Why::WrongType { expected },
-            ),
+        } else {
+            keymap.drag_actions.insert(name.clone(), action.clone());
         }
     }
     report.count("drag actions changed", keymap.drag_actions.len());

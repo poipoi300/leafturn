@@ -677,6 +677,8 @@ fn a_settings_file_neeview_cannot_load_stages_and_resets_nothing() {
         r#"{ "Format": "NeeView/46.3.0", "Commands": [] }"#,
         r#"{ "Format": "NeeView/46.3.0", "Config": {}, "DragActions": { "Move": 7 } }"#,
         r#"{ "Format": "NeeView/46.3.0", "Config": {}, "DragActions": { "Move": { "Parameter": 7 } } }"#,
+        // NeeView reads every entry before it looks a name up.
+        r#"{ "Format": "NeeView/46.3.0", "Config": {}, "DragActions": { "NoSuchAction": { "Parameter": 7 } } }"#,
         r#"{ "Format": "NeeView/46.3.0", "Config": {},
             "DragActions": { "Move": { "Parameter": { "Type": "MoveDragActionParameter", "Value": {}, "Extra": 1 } } } }"#,
         // Values beside the wrong one are not staged either: the file is
