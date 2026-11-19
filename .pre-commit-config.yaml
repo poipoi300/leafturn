@@ -95,14 +95,14 @@ repos:
         always_run: true
       - id: cargo-deny
         name: Audit dependency policy
-        entry: cargo deny check
+        entry: bash tools/at_push_ref.sh cargo deny check
         language: system
         stages: [pre-push]
         pass_filenames: false
         always_run: true
       - id: tests-and-diff-coverage
         name: Run nextest and enforce changed-line coverage
-        entry: bash tools/rust_coverage_gate.sh
+        entry: bash tools/at_push_ref.sh bash tools/rust_coverage_gate.sh
         language: system
         stages: [pre-push]
         pass_filenames: false
