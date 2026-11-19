@@ -1,0 +1,17 @@
+//! Phase 0 spike C: decode budgets and solid access.
+//!
+//! Generates synthetic archive fixtures, runs each candidate backend over
+//! them in isolation, and records the measurements the report quotes. Nothing
+//! here ships; the production pieces live in `lt-source` and
+//! `lt-provider-zip`.
+
+pub mod fixtures;
+
+/// An entry position as the `u32` ordinal backends use.
+///
+/// # Panics
+///
+/// If `position` exceeds `u32::MAX`, which no supported archive can hold.
+pub fn ordinal(position: usize) -> u32 {
+    u32::try_from(position).expect("entry positions fit in u32")
+}
