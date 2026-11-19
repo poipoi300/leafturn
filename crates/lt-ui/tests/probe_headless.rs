@@ -130,6 +130,7 @@ fn camera_paths_stay_on_the_page() {
         );
         let pan = pan_camera(&page, viewport, t, 1500.0);
         assert!(pan.center.x >= 1280.0 && pan.center.x <= 24_000.0 - 1280.0);
+        assert!(pan.center.y >= 720.0 && pan.center.y <= 16_000.0 - 720.0);
     }
     assert_eq!(drag_angle(0.0), (0.0, true));
     assert_eq!(drag_angle(4.5), (std::f64::consts::TAU, false));
@@ -215,4 +216,26 @@ fn run_ticks_until_the_duration_then_quits() {
     }
     drop(task);
     assert!(!sink.records().is_empty());
+}
+
+#[test]
+fn the_pan_sweeps_every_row_at_constant_speed() {
+    let page = huge_page();
+    let viewport = Rect::from_size(2560.0, 1440.0);
+    let mut rows = std::collections::BTreeSet::new();
+    let mut previous = pan_camera(&page, viewport, 0.0, 1500.0).center;
+    let mut jumps = 0;
+    for step in 1..=20_000 {
+        let t = f64::from(step) * 0.01;
+        let here = pan_camera(&page, viewport, t, 1500.0).center;
+        let moved = (here.x - previous.x).abs() + (here.y - previous.y).abs();
+        if moved > 15.0 + 1e-6 {
+            jumps += 1;
+        }
+        rows.insert(lt_core::geom::floor_clamped(here.y, 16_000));
+        previous = here;
+    }
+    // 16000 px of page in 1440 px rows: ten rows, then back to the top once.
+    assert!(rows.len() > 10, "the pan visited {} heights", rows.len());
+    assert_eq!(jumps, 1, "only the return to the top row jumps");
 }

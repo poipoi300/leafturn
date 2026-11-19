@@ -260,15 +260,32 @@ pub fn churn_camera(pyramid: &Pyramid, viewport: Rect, t: f64, index: usize) -> 
     }
 }
 
-/// The pan path at `t` seconds: 100% zoom, moving right at `speed` device
-/// pixels per second and wrapping at the page edge.
+/// The pan path at `t` seconds: 100% zoom at `speed` device pixels per
+/// second along a serpentine that sweeps every row of the page, one viewport
+/// high, so a lap exposes far more tiles than an atlas holds. At the bottom
+/// it jumps back to the top row.
 #[must_use]
 pub fn pan_camera(pyramid: &Pyramid, viewport: Rect, t: f64, speed: f64) -> Camera {
     let (w, h) = (f64::from(pyramid.width()), f64::from(pyramid.height()));
-    let margin = viewport.width() / 2.0;
-    let travel = (w - 2.0 * margin).max(1.0);
+    let (half_w, half_h) = (viewport.width() / 2.0, viewport.height() / 2.0);
+    let across = (w - viewport.width()).max(0.0);
+    let down = viewport.height();
+    let rows = ((h - viewport.height()).max(0.0) / down).floor() + 1.0;
+    let travelled = t * speed;
+    let leg = across + down;
+    let row = (travelled / leg).floor().rem_euclid(rows);
+    let along = travelled.rem_euclid(leg);
+    let forwards = row.rem_euclid(2.0) == 0.0;
+    let (x, y) = if along < across {
+        (if forwards { along } else { across - along }, row * down)
+    } else {
+        (
+            if forwards { across } else { 0.0 },
+            row * down + (along - across).min(down),
+        )
+    };
     Camera {
-        center: Point::new(margin + (t * speed).rem_euclid(travel), h / 2.0),
+        center: Point::new(half_w + x, (half_h + y).min(h - half_h)),
         device_per_source: 1.0,
     }
 }
@@ -769,13 +786,16 @@ impl Probe {
             let late = intervals.iter().filter(|&&ms| ms > 2.0 * period).count();
             let mut log = log.borrow_mut();
             let frames = std::mem::take(&mut log.frames);
+            // Exposure to the paint that drew the detail; presentation adds
+            // at most one refresh period.
+            let exposures: Vec<f64> = log.latencies.drain(..).map(millis).collect();
             let line = format!(
                 concat!(
                     "{{\"t\":{},\"window\":{},\"page_frames\":{},\"paint_ms\":{},\"draw_ms\":{},\"present_ms\":{},",
                     "\"interval_ms\":{},\"refresh_ms\":{:.3},\"late_intervals\":{},\"uploads\":{},\"upload_mib\":{:.3},",
                     "\"max_upload_mib_per_frame\":{:.3},\"deferred\":{},\"evicted\":{},\"draws\":{},\"missing_frames\":{},",
                     "\"uncovered_frames\":{},\"level\":{},\"atlas_mib\":{:.3},\"cache_mib\":{:.3},\"in_flight\":{},",
-                    "\"exposure_ms\":{},\"sprite_ms\":{},\"opens\":[{}],\"compose_ms\":{},\"refine_ms\":{},\"upload_paint_ms\":{}}}"
+                    "\"exposure_ms\":{},\"exposure_raw_ms\":[{}],\"sprite_ms\":{},\"opens\":[{}],\"compose_ms\":{},\"refine_ms\":{},\"upload_paint_ms\":{}}}"
                 ),
                 self.second,
                 index,
@@ -798,7 +818,12 @@ impl Probe {
                 mib(atlas_bytes),
                 mib(cached),
                 in_flight,
-                Summary::of(log.latencies.drain(..).map(millis).collect()).json(),
+                Summary::of(exposures.clone()).json(),
+                exposures
+                    .iter()
+                    .map(|ms| format!("{ms:.3}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
                 Summary::of(produce).json(),
                 log.opens
                     .drain(..)
