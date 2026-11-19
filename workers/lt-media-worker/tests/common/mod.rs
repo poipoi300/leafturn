@@ -264,13 +264,18 @@ pub fn a_seek_storm_never_shows_a_superseded_frame(under: Under) {
     present(&session, |_| true);
     let targets = [24, 5, 17, 2, 28, 11, 20, 7, 14];
     let mut last_target = 0;
+    // The first picture shown after the final seek: the clock keeps running
+    // while the loop polls, so it may already be on screen when the loop ends.
+    let mut first_after_last = None;
     for round in 0..45_usize {
         last_target = i64::from(targets[round % targets.len()]) * 1_000_000;
         let generation = session.seek(last_target, SeekMode::Exact).unwrap();
+        first_after_last = None;
         for _ in 0..4 {
             if let Some(lease) = session.next_frame() {
                 assert_eq!(lease.generation(), generation, "round {round}");
                 let index = i64::from(counter(&lease));
+                first_after_last.get_or_insert(counter(&lease));
                 // The picture is from the neighbourhood of this seek, not an
                 // earlier one that was ten seconds away.
                 let wanted = last_target * 30 / 1_000_000;
@@ -283,12 +288,13 @@ pub fn a_seek_storm_never_shows_a_superseded_frame(under: Under) {
         }
     }
     let wanted = u32::try_from(last_target * 30 / 1_000_000).unwrap();
-    let mut first = None;
-    present(&session, |lease| {
-        first = Some(counter(lease));
-        true
-    });
-    assert_eq!(first, Some(wanted));
+    if first_after_last.is_none() {
+        present(&session, |lease| {
+            first_after_last = Some(counter(lease));
+            true
+        });
+    }
+    assert_eq!(first_after_last, Some(wanted));
     assert_eq!(session.stats().1.seeks, 45);
 }
 
