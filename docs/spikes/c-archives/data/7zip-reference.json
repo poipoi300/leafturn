@@ -1,0 +1,247 @@
+{
+ "tool": "7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06",
+ "runs": [
+  {
+   "fixture": "solid-1g.7z",
+   "case": "farthest alone",
+   "wall_s": 0.8642163340118714,
+   "exit": 0,
+   "bytes_out": 2621440,
+   "max_rss_kib": 1380908
+  },
+  {
+   "fixture": "solid-1g.7z",
+   "case": "ten nearby, one call",
+   "wall_s": 0.877652566996403,
+   "exit": 0,
+   "bytes_out": 26214400,
+   "max_rss_kib": 1381072
+  },
+  {
+   "fixture": "solid-1g.7z",
+   "case": "list",
+   "wall_s": 0.0033387839794158936,
+   "exit": 0,
+   "bytes_out": 27393,
+   "max_rss_kib": 12396
+  },
+  {
+   "fixture": "solid-1g-blocks.7z",
+   "case": "farthest alone",
+   "wall_s": 0.19861099205445498,
+   "exit": 0,
+   "bytes_out": 2621440,
+   "max_rss_kib": 56704
+  },
+  {
+   "fixture": "solid-1g-blocks.7z",
+   "case": "ten nearby, one call",
+   "wall_s": 0.20719127397751436,
+   "exit": 0,
+   "bytes_out": 26214400,
+   "max_rss_kib": 56528
+  },
+  {
+   "fixture": "solid-1g-blocks.7z",
+   "case": "list",
+   "wall_s": 0.003021023003384471,
+   "exit": 0,
+   "bytes_out": 27408,
+   "max_rss_kib": 12512
+  },
+  {
+   "fixture": "solid-128m-noise.7z",
+   "case": "farthest alone",
+   "wall_s": 0.07049919001292437,
+   "exit": 0,
+   "bytes_out": 2621440,
+   "max_rss_kib": 257888
+  },
+  {
+   "fixture": "solid-128m-noise.7z",
+   "case": "ten nearby, one call",
+   "wall_s": 0.0799644070211798,
+   "exit": 0,
+   "bytes_out": 26214400,
+   "max_rss_kib": 257856
+  },
+  {
+   "fixture": "solid-128m-noise.7z",
+   "case": "list",
+   "wall_s": 0.002650138980243355,
+   "exit": 0,
+   "bytes_out": 4137,
+   "max_rss_kib": 12680
+  },
+  {
+   "fixture": "solid-128m-jpeglike.7z",
+   "case": "farthest alone",
+   "wall_s": 1.8999622580013238,
+   "exit": 0,
+   "bytes_out": 2621440,
+   "max_rss_kib": 256380
+  },
+  {
+   "fixture": "solid-128m-jpeglike.7z",
+   "case": "ten nearby, one call",
+   "wall_s": 1.9113636779948138,
+   "exit": 0,
+   "bytes_out": 26214400,
+   "max_rss_kib": 256204
+  },
+  {
+   "fixture": "solid-128m-jpeglike.7z",
+   "case": "list",
+   "wall_s": 0.0028481040499173105,
+   "exit": 0,
+   "bytes_out": 4143,
+   "max_rss_kib": 12524
+  }
+ ],
+ "rar_test": [
+  {
+   "file": "test_read_format_rar.rar",
+   "exit": 0,
+   "tail": [
+    "Files: 3",
+    "Size:       48",
+    "Compressed: 336"
+   ]
+  },
+  {
+   "file": "test_read_format_rar4_encrypted.rar",
+   "exit": 2,
+   "tail": [
+    "Archives with Errors: 1",
+    "",
+    "Sub items Errors: 2"
+   ]
+  },
+  {
+   "file": "test_read_format_rar4_solid_encrypted.rar",
+   "exit": 2,
+   "tail": [
+    "Archives with Errors: 1",
+    "",
+    "Sub items Errors: 4"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_blake2.rar",
+   "exit": 0,
+   "tail": [
+    "",
+    "Size:       814",
+    "Compressed: 642"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_compressed.rar",
+   "exit": 0,
+   "tail": [
+    "",
+    "Size:       1200",
+    "Compressed: 436"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_encrypted.rar",
+   "exit": 2,
+   "tail": [
+    "Archives with Errors: 1",
+    "",
+    "Sub items Errors: 2"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_encrypted_filenames.rar",
+   "exit": 2,
+   "tail": [
+    "Files: 0",
+    "Size:       0",
+    "Compressed: 0"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_multiple_files.rar",
+   "exit": 0,
+   "tail": [
+    "Files: 4",
+    "Size:       16384",
+    "Compressed: 1656"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_multiple_files_solid.rar",
+   "exit": 0,
+   "tail": [
+    "Files: 4",
+    "Size:       16384",
+    "Compressed: 677"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_solid.rar",
+   "exit": 0,
+   "tail": [
+    "Files: 7",
+    "Size:       25776",
+    "Compressed: 1050"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_stored.rar",
+   "exit": 0,
+   "tail": [
+    "",
+    "Size:       29",
+    "Compressed: 109"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_stored_manyfiles.rar",
+   "exit": 0,
+   "tail": [
+    "Files: 3",
+    "Size:       2419",
+    "Compressed: 2586"
+   ]
+  },
+  {
+   "file": "test_read_format_rar5_unicode.rar",
+   "exit": 0,
+   "tail": [
+    "Files: 3",
+    "Size:       26",
+    "Compressed: 269"
+   ]
+  },
+  {
+   "file": "test_read_format_rar_noeof.rar",
+   "exit": 0,
+   "tail": [
+    "",
+    "Size:       20",
+    "Compressed: 90"
+   ]
+  },
+  {
+   "file": "test_read_format_rar_unicode.rar",
+   "exit": 0,
+   "tail": [
+    "Files: 4",
+    "Size:       75",
+    "Compressed: 666"
+   ]
+  },
+  {
+   "file": "test_read_format_rar_windows.rar",
+   "exit": 0,
+   "tail": [
+    "Files: 3",
+    "Size:       473",
+    "Compressed: 814"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,130 @@
+[
+  {
+    "file": "test_read_format_rar.rar",
+    "stored_name": "test_read_format_rar.rar",
+    "bytes": 336,
+    "sha256": "d421b86f6290aefad61b2a36737253b2b30fe27c156bd95abfc230f24fe0307e",
+    "meaning": "RAR 4, compressed",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar_unicode.rar",
+    "stored_name": "test_read_format_rar_unicode.rar",
+    "bytes": 666,
+    "sha256": "3dc3d2a8f3f6cbfeeb6f45b3bb09fa7b2bf4b52e10e80df29217fdeaa9dbda45",
+    "meaning": "RAR 4, Unicode names",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar_unicode.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar_windows.rar",
+    "stored_name": "test_read_format_rar_windows.rar",
+    "bytes": 814,
+    "sha256": "8d689455e9ecd92c19426604e2360b5ef8eb023890fe46aabbe2864260b70fc9",
+    "meaning": "RAR 4, Windows-made",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar_windows.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar_noeof.rar",
+    "stored_name": "test_read_format_rar_noeof.rar",
+    "bytes": 90,
+    "sha256": "b42c3bdfd96eac9c3ab336b04b3b65d01a26aca099de4fae2b7d77372b83b4cc",
+    "meaning": "RAR 4, no end-of-archive block",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar_noeof.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_stored.rar",
+    "stored_name": "test_read_format_rar5_stored.rar",
+    "bytes": 109,
+    "sha256": "35d75e315d164d2e329afc28f7d844f013271b4fcffd4ddd78efcdd114a383a7",
+    "meaning": "RAR 5, stored",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_stored.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_compressed.rar",
+    "stored_name": "test_read_format_rar5_compressed.rar",
+    "bytes": 436,
+    "sha256": "68f9d7e2662cd5bc5607ba9c6bf1edbf121cf3b08011a7d8643091791750a7c8",
+    "meaning": "RAR 5, compressed",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_compressed.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_multiple_files.rar",
+    "stored_name": "test_read_format_rar5_multiple_files.rar",
+    "bytes": 1656,
+    "sha256": "65305723965a55a89b7e120d54807c6ae30b69532712aa20d3934296799e923b",
+    "meaning": "RAR 5, several files",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_multiple_files.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_multiple_files_solid.rar",
+    "stored_name": "test_read_format_rar5_multiple_files_solid.rar",
+    "bytes": 677,
+    "sha256": "0aa2c652c06304dedd93019663c1d52d5e85055d5fdb8045bfcc4345b90b4a0f",
+    "meaning": "RAR 5, solid, several files",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_multiple_files_solid.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_solid.rar",
+    "stored_name": "test_read_format_rar5_solid.rar",
+    "bytes": 1050,
+    "sha256": "1149dda288494ab6c954d0e3f2a8831318aaf9c69e7da741729bb0c681f924b5",
+    "meaning": "RAR 5, solid",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_solid.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_stored_manyfiles.rar",
+    "stored_name": "test_read_format_rar5_stored_manyfiles.rar",
+    "bytes": 2586,
+    "sha256": "62687f5b5050c71a754f479dda3803cb06359fdfa7af4e62287ed4ac4ed38e8d",
+    "meaning": "RAR 5, many stored files",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_stored_manyfiles.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_unicode.rar",
+    "stored_name": "test_read_format_rar5_unicode.rar",
+    "bytes": 269,
+    "sha256": "062c77fb1d47efbd5a468609a9c283ecb0b4cae43b0f6778935c41a975cedee9",
+    "meaning": "RAR 5, Unicode names",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_unicode.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_blake2.rar",
+    "stored_name": "test_read_format_rar5_blake2.rar",
+    "bytes": 642,
+    "sha256": "e2889c7498cb8065b9fd2338b142a135b906576a30d24acaf44850cca6fb845a",
+    "meaning": "RAR 5, BLAKE2 checksums",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_blake2.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_encrypted.rar",
+    "stored_name": "test_read_format_rar5_encrypted.rar",
+    "bytes": 391,
+    "sha256": "72b69a1d5f5757511e683a9207166c60e91ce0846ae446b8b332b085f9e0ba48",
+    "meaning": "RAR 5, encrypted data",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_encrypted.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar5_encrypted_filenames.rar",
+    "stored_name": "test_read_format_rar5_encrypted_filenames.rar",
+    "bytes": 718,
+    "sha256": "b2b98004c9cbf4f2a4000380ad47a16dea99f2d50835b1602c40d724eb82c300",
+    "meaning": "RAR 5, encrypted names",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar5_encrypted_filenames.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar4_encrypted.rar",
+    "stored_name": "test_read_format_rar4_encrypted.rar",
+    "bytes": 311,
+    "sha256": "c30dc6d10e59aaab1c863afa469d188c644a22d67d6e50ac7ca887e520f5fc8b",
+    "meaning": "RAR 4, encrypted data",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar4_encrypted.rar.uu"
+  },
+  {
+    "file": "test_read_format_rar4_solid_encrypted.rar",
+    "stored_name": "test_read_format_rar4_solid_encrypted.dat",
+    "bytes": 323,
+    "sha256": "428d44a21042069bbc1891c30a66c48f55540aa37dd8b7ff92c39c5914e3a4a6",
+    "meaning": "RAR 4, solid and encrypted",
+    "source": "https://raw.githubusercontent.com/libarchive/libarchive/v3.8.1/libarchive/test/test_read_format_rar4_solid_encrypted.rar.uu"
+  }
+]

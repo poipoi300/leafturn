@@ -1,0 +1,212 @@
+[
+ {
+  "id": "duplicates-7z",
+  "file": "duplicates-7z.7z",
+  "bytes": 296,
+  "sha256": "2925b710f04675f87aacc0e4330fb5d74792f4c4b8e11436009b09a7ece65a93",
+  "entries": 6,
+  "params": {
+   "names": "duplicates"
+  },
+  "tool": null
+ },
+ {
+  "id": "names-7z",
+  "file": "names-7z.7z",
+  "bytes": 566,
+  "sha256": "e7d879c8343b8c02091dfeb01fe1bc6a5ec97ee620e17daf5a2a6746965f50d6",
+  "entries": 12,
+  "params": {
+   "names": "japanese"
+  },
+  "tool": null
+ },
+ {
+  "id": "names-duplicates",
+  "file": "names-duplicates.zip",
+  "bytes": 884,
+  "sha256": "098f88578a73702c45fa2d5f3b67280d835803985e83c0966129b265be33c5fc",
+  "entries": 8,
+  "params": {
+   "cases": 8
+  },
+  "tool": null
+ },
+ {
+  "id": "names-mixed",
+  "file": "names-mixed.zip",
+  "bytes": 1444,
+  "sha256": "5213da9169b3ea53a84f2e1017cdf2c9bc9ba03393d4d9b5af25ec87e3924b10",
+  "entries": 12,
+  "params": {
+   "cases": 12
+  },
+  "tool": null
+ },
+ {
+  "id": "names-sjis",
+  "file": "names-sjis.zip",
+  "bytes": 1414,
+  "sha256": "e5c2514ea7620f07b4cfffcee5d2b904b8a6649e56b79f030423bfe31e66aadd",
+  "entries": 12,
+  "params": {
+   "cases": 12
+  },
+  "tool": null
+ },
+ {
+  "id": "names-utf8",
+  "file": "names-utf8.zip",
+  "bytes": 1496,
+  "sha256": "d89d33014228e441478aa017e867b66040b7c71e1ee798eb87b0d691f9f2db00",
+  "entries": 12,
+  "params": {
+   "cases": 12
+  },
+  "tool": null
+ },
+ {
+  "id": "nested",
+  "file": "nested.zip",
+  "bytes": 59594031,
+  "sha256": "b4d93ee0b4ee36a3a9febd418d9a4a70bf56a6c6c4679c1578098b630896ba46",
+  "entries": 4,
+  "params": {
+   "inner": [
+    100,
+    262144
+   ]
+  },
+  "tool": null
+ },
+ {
+  "id": "solid-128m-jpeglike",
+  "file": "solid-128m-jpeglike.7z",
+  "bytes": 134841229,
+  "sha256": "d73c6b1f6c74ec50ce67e70473d7e60c16b6417af1c8d0d2c61816a6e369da32",
+  "entries": 52,
+  "params": {
+   "blocks": "Whole",
+   "freshness": 256,
+   "member_len": 2621440,
+   "members": 52,
+   "seed": 1592639710,
+   "skewed": true
+  },
+  "tool": "7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06"
+ },
+ {
+  "id": "solid-128m-noise",
+  "file": "solid-128m-noise.7z",
+  "bytes": 136323955,
+  "sha256": "11969888c1b35bd678aeaacc1e15e826d9606e430ddcb463b881fb5762598b38",
+  "entries": 52,
+  "params": {
+   "blocks": "Whole",
+   "freshness": 256,
+   "member_len": 2621440,
+   "members": 52,
+   "seed": 1592639710
+  },
+  "tool": "7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06"
+ },
+ {
+  "id": "solid-1g-blocks",
+  "file": "solid-1g-blocks.7z",
+  "bytes": 407013055,
+  "sha256": "7e7542b8f5dfab220cf669250ea0487dd3ba7945458ed9beb2b743080a6c644e",
+  "entries": 410,
+  "params": {
+   "blocks": {
+    "Limit": 64
+   },
+   "freshness": 96,
+   "member_len": 2621440,
+   "members": 410,
+   "seed": 1592639710
+  },
+  "tool": "7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06"
+ },
+ {
+  "id": "solid-1g-highratio",
+  "file": "solid-1g-highratio.7z",
+  "bytes": 1893323,
+  "sha256": "b252ba98c6f0d230b01fc5a45bf4a5c1a0047004d2381967183d9aeecbe668cb",
+  "entries": 410,
+  "params": {
+   "blocks": "Whole",
+   "freshness": 0,
+   "member_len": 2621440,
+   "members": 410,
+   "seed": 1592639710
+  },
+  "tool": "7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06"
+ },
+ {
+  "id": "solid-1g",
+  "file": "solid-1g.7z",
+  "bytes": 407029382,
+  "sha256": "9ca18b6b4883a5c2dbe3e55830750c422ebb6aa4d2153a5d2515a26917bacb26",
+  "entries": 410,
+  "params": {
+   "blocks": "Whole",
+   "freshness": 96,
+   "member_len": 2621440,
+   "members": 410,
+   "seed": 1592639710
+  },
+  "tool": "7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06"
+ },
+ {
+  "id": "zip-10k",
+  "file": "zip-10k.zip",
+  "bytes": 110433822,
+  "sha256": "44123081ed7d89c6047582d08f1c91c4dc4211d19b391c5c8eaf0dda5a090f4e",
+  "entries": 10000,
+  "params": {
+   "entries": 10000,
+   "member_len": 16384,
+   "mix_methods": true,
+   "seed": 1
+  },
+  "tool": null
+ },
+ {
+  "id": "zip-1m",
+  "file": "zip-1m.zip",
+  "bytes": 136000098,
+  "sha256": "40250f0d6c9ea89f823daa91893af7a1f7955043ba0a23a268abc4c2d2855ff6",
+  "entries": 1000000,
+  "params": {
+   "entries": 1000000,
+   "member_len": 0,
+   "mix_methods": false,
+   "seed": 2
+  },
+  "tool": null
+ },
+ {
+  "id": "zip-4gib-offsets",
+  "file": "zip-4gib-offsets.zip",
+  "bytes": 5368769770,
+  "sha256": "3910f07213103118c428c00243465f787166d05aa2bcb971d7e700b56760b7a1",
+  "entries": 5,
+  "params": {
+   "hole_len": 2684354560,
+   "holes": 2
+  },
+  "tool": null
+ },
+ {
+  "id": "zip-cd-reordered",
+  "file": "zip-cd-reordered.zip",
+  "bytes": 45462,
+  "sha256": "1e5d67b8aacedb98aa853440be59ce59912c3c8e5cbb30bd813b79233c8c80cf",
+  "entries": 40,
+  "params": {
+   "directory": "reversed",
+   "entries": 40
+  },
+  "tool": null
+ }
+]

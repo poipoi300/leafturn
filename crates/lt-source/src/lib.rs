@@ -1,2 +1,16 @@
 //! OS handles, directory snapshots, positional reads, spooling, disk quotas and watcher reconciliation.
 //! May use lt-core, platform IO and filesystem crates. Decoder selection belongs to lt-format-host.
+
+mod accounting;
+mod byte_source;
+mod cancel;
+mod cursor;
+mod file;
+mod window;
+
+pub use accounting::{CountingSource, IoStats};
+pub use byte_source::{ByteSource, MAX_READ_AT, SeekClass, read_exact_at};
+pub use cancel::{CancelToken, CancellableSource, Cancelled, is_cancelled};
+pub use cursor::ReadAtCursor;
+pub use file::FileSource;
+pub use window::Window;

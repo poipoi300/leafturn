@@ -1,0 +1,718 @@
+{
+  "schema": 1,
+  "comparators": {
+    "natural": "NeeView 46.3 managed NaturalComparer (StringComparerType.Natural), commit 686a43362dc4b3c9f2ea014240dbba2d0e9fbcaa. Calls StrCmpLogicalW on single characters and string.Compare(CurrentCulture) for ties.",
+    "native": "NeeView 46.3 NativeNaturalComparer, Win32 StrCmpLogicalW on whole strings (upstream default StringComparerType.Native). Not implemented in lt-core."
+  },
+  "subjects": {
+    "name": "The comparator is applied to the whole strings in names.",
+    "entry-path": "The names are archive entry names ordered as BookPageSort.OrderByFileName does: directory tokens first, then all tokens, each token pair compared by the comparator."
+  },
+  "statuses": {
+    "source-derived": "Order follows from the upstream managed algorithm alone: no StrCmpLogicalW result and no tie-break between otherwise equal names decides it. Checked against the Rust port under several single-character collations and a reversed tie-break, and against the upstream C# compiled under .NET with ordinal stand-ins.",
+    "oracle-pending": "Depends on Win32 or culture collation, or on upstream's 64-bit wrap. The order is a prediction to be replaced by capture on Windows (Phase 0 spike F)."
+  },
+  "order_format": "Indices into names, ascending. A nested array lists names that compare equal.",
+  "cases": [
+    {
+      "id": "digits-ascending-values",
+      "group": "digits",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["10", "9", "100", "1", "2"],
+      "order": [3, 4, 1, 0, 2],
+      "note": "Whole-name numeric tokens compare by value (StringToken.CompareTo)."
+    },
+    {
+      "id": "digits-prefix-then-number",
+      "group": "digits",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["img10.jpg", "img2.jpg", "img1.jpg", "img20.jpg", "img9.jpg"],
+      "order": [2, 1, 4, 0, 3],
+      "note": "Equal letters, then the numeric token decides before the extension is reached."
+    },
+    {
+      "id": "digits-multiple-runs",
+      "group": "digits",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["2-1", "1-10", "1-2", "10-1"],
+      "order": [2, 1, 0, 3],
+      "note": "Each digit run is its own token; the first run that differs decides."
+    },
+    {
+      "id": "digits-embedded-in-words",
+      "group": "digits",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["chapter 10 page 1", "chapter 2 page 10", "chapter 2 page 9"],
+      "order": [2, 1, 0],
+      "note": "Letters and spaces fold to equal units, so only the numeric tokens decide."
+    },
+    {
+      "id": "digits-prefix-shorter-first",
+      "group": "digits",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["img1.jpg", "img", "img1"],
+      "order": [1, 2, 0],
+      "note": "A name whose tokens run out first sorts first."
+    },
+    {
+      "id": "digits-number-against-letter",
+      "group": "digits",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["b", "2", "a", "1"],
+      "order": [3, 1, 2, 0],
+      "note": "PREDICTION. A number token against a letter token is decided by StrCmpLogicalW on '1' vs 'A'; digits are expected before letters."
+    },
+    {
+      "id": "digits-number-then-dot-or-letter",
+      "group": "digits",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["p1a.jpg", "p1.jpg", "p1b.jpg"],
+      "order": [1, 0, 2],
+      "note": "PREDICTION. '.' against a letter is decided by StrCmpLogicalW on one-character strings; punctuation is expected before letters."
+    },
+    {
+      "id": "digits-native-basic",
+      "group": "digits",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["10", "9", "2", "1"],
+      "order": [3, 2, 1, 0],
+      "note": "PREDICTION. StrCmpLogicalW compares digit runs by value."
+    },
+    {
+      "id": "digits-native-embedded",
+      "group": "digits",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["a10b", "a2b", "a1b"],
+      "order": [2, 1, 0],
+      "note": "PREDICTION. Digit runs inside a name compare by value."
+    },
+    {
+      "id": "zero-padded-same-value",
+      "group": "zero-padded",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["a1", "a01", "a001"],
+      "order": [2, 1, 0],
+      "note": "Equal values fall through to StringToken.CompareCharsTo, which compares the digit text, so more zeros sort first."
+    },
+    {
+      "id": "zero-padded-mixed-values",
+      "group": "zero-padded",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["a10", "a010", "a9", "a09"],
+      "order": [3, 2, 1, 0],
+      "note": "Value first (9 before 10), then padding (more zeros first) within one value."
+    },
+    {
+      "id": "zero-padded-all-zeros",
+      "group": "zero-padded",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["000", "0", "00"],
+      "order": [1, 2, 0],
+      "note": "Zero runs are equal in value, and the digit text decides: a shorter run that is a prefix of a longer one sorts first."
+    },
+    {
+      "id": "zero-padded-dotted",
+      "group": "zero-padded",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["1.05", "1.5", "1.005"],
+      "order": [2, 0, 1],
+      "note": "Dotted numbers with equal components compare their text, so '0' sorts before '5'."
+    },
+    {
+      "id": "zero-padded-huge",
+      "group": "zero-padded",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["a00000000000000000000000000000000000000006", "a5", "a00000000000000000000000000000000000000005"],
+      "order": [2, 1, 0],
+      "note": "Leading zeros never overflow upstream's long accumulator, so a 41-digit run is safe; padding breaks the tie between equal values."
+    },
+    {
+      "id": "zero-padded-native-same-value",
+      "group": "zero-padded",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["a1", "a01", "a001"],
+      "order": [[0, 1, 2]],
+      "note": "PREDICTION. Low confidence. Wine's StrCmpLogicalW treats leading zeros as equal; Windows may instead order equal values by digit-run length. Capture decides."
+    },
+    {
+      "id": "zero-padded-native-mixed",
+      "group": "zero-padded",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["a10", "a2", "a02"],
+      "order": [[1, 2], 0],
+      "note": "PREDICTION. Low confidence. Values 2 and 02 are equal; whether Windows breaks that tie is unknown."
+    },
+    {
+      "id": "case-distinct-letters",
+      "group": "case",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["C", "a", "B"],
+      "order": [1, 2, 0],
+      "note": "PREDICTION. Letters fold to upper case, then StrCmpLogicalW compares 'A', 'B', 'C'."
+    },
+    {
+      "id": "case-same-letter-tie-break",
+      "group": "case",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["A", "a"],
+      "order": [1, 0],
+      "note": "PREDICTION. Every token is equal, so upstream ends with string.Compare(.., CurrentCulture), which orders lower case first. The Rust port breaks the tie by UTF-16 code unit and puts 'A' first."
+    },
+    {
+      "id": "case-words-tie-break",
+      "group": "case",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["README.TXT", "readme.txt", "Readme.txt"],
+      "order": [1, 2, 0],
+      "note": "PREDICTION. Equal tokens, then the culture tie-break (lower case first). The Rust port orders by code unit: 'README.TXT', 'Readme.txt', 'readme.txt'."
+    },
+    {
+      "id": "case-native-ignore",
+      "group": "case",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["b", "B", "a", "A"],
+      "order": [[2, 3], [0, 1]],
+      "note": "PREDICTION. StrCmpLogicalW ignores case, so 'a' and 'A' tie and the caller's stable sort decides."
+    },
+    {
+      "id": "case-accented-letter",
+      "group": "case",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["é", "f", "e"],
+      "order": [2, 0, 1],
+      "note": "PREDICTION. 'é' folds to 'É' (U+00C9), then StrCmpLogicalW is expected to place it between 'E' and 'F'. The Rust port compares code units and puts it after 'F'."
+    },
+    {
+      "id": "symbols-class-order",
+      "group": "symbols",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["b", "1", "_", "a", " ", "!"],
+      "order": [4, 2, 5, 1, 3, 0],
+      "note": "PREDICTION. Windows string-sort order puts space, then '_', then '!' before digits, then letters. The Rust approximation orders punctuation by code unit and puts '!' before '_'."
+    },
+    {
+      "id": "symbols-explorer-probe",
+      "group": "symbols",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["!123", "_123", "123", "a", "A", "@", "！123", "＿123", "あ", " ", "\u3000"],
+      "order": [9, 10, 1, 7, 0, 6, 5, 2, 3, 4, 8],
+      "note": "PREDICTION. The upstream unit test SameExplorer asserts that NaturalComparer and StrCmpLogicalW agree on this set but does not state the order. Width twins tie on tokens and fall to the culture tie-break (half-width first). The Rust approximation disagrees on '_' against '!' and '@' (it orders by code unit) and on 'a' against 'A'."
+    },
+    {
+      "id": "symbols-dot-and-hyphen-before-letters",
+      "group": "symbols",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["aab", "a.b", "a-b"],
+      "order": [2, 1, 0],
+      "note": "PREDICTION. Punctuation sorts before letters in StrCmpLogicalW, and '-' before '.'."
+    },
+    {
+      "id": "symbols-native-punctuation",
+      "group": "symbols",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["file(1)", "file[1]", "file_1", "file-1", "file 1"],
+      "order": [4, 2, 3, 0, 1],
+      "note": "PREDICTION. Low confidence. Order follows the Windows string-sort punctuation sequence (space, _, -, (, [); StrCmpLogicalW may differ for hyphen."
+    },
+    {
+      "id": "fullwidth-digits-in-names",
+      "group": "fullwidth",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["ｆ１０", "ｆ２", "f1"],
+      "order": [2, 1, 0],
+      "note": "Full-width digits and letters fold to ASCII before tokenising, so the numeric tokens decide."
+    },
+    {
+      "id": "fullwidth-dotted-versions",
+      "group": "fullwidth",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["ｖ１．１０", "v1.9", "Ｖ１．５"],
+      "order": [2, 1, 0],
+      "note": "The full-width full stop folds to '.', so these are dotted numbers 1.5, 1.9 and 1.10."
+    },
+    {
+      "id": "fullwidth-letters-fold",
+      "group": "fullwidth",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["ＡＢＣ2", "abc10", "Abc1"],
+      "order": [2, 0, 1],
+      "note": "Width and case fold away, so only the numbers decide."
+    },
+    {
+      "id": "fullwidth-width-twins-tie-break",
+      "group": "fullwidth",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["！123", "!123"],
+      "order": [1, 0],
+      "note": "PREDICTION. Tokens are equal; the culture tie-break is expected to put the half-width form first. The Rust port orders by code unit and agrees."
+    },
+    {
+      "id": "fullwidth-space-and-underscore",
+      "group": "fullwidth",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["＿a", "_a", " a", "\u3000a"],
+      "order": [2, 3, 1, 0],
+      "note": "PREDICTION. Width twins tie on tokens; space sorts before underscore."
+    },
+    {
+      "id": "fullwidth-native-digits",
+      "group": "fullwidth",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["１０", "２", "９", "1"],
+      "order": [3, 1, 2, 0],
+      "note": "PREDICTION. Low confidence. Windows 7 and later is believed to implement StrCmpLogicalW with SORT_DIGITSASNUMBERS, which reads full-width digits as digits."
+    },
+    {
+      "id": "kana-width-and-script-fold",
+      "group": "kana",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["ｱｲｳ2", "アイウ10", "あいう1"],
+      "order": [2, 0, 1],
+      "note": "Half-width kana widen and hiragana becomes katakana, so the three prefixes are token-equal and the numbers decide."
+    },
+    {
+      "id": "kana-dakuten-compose",
+      "group": "kana",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["ｶ\uff9e10", "が2", "か\u30991"],
+      "order": [2, 1, 0],
+      "note": "Half-width kana plus U+FF9E, hiragana, and hiragana plus combining U+3099 all become the katakana 'ガ'."
+    },
+    {
+      "id": "kana-handakuten-compose",
+      "group": "kana",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["ﾊ\uff9f3", "ぱ1", "ハ\u309c2"],
+      "order": [1, 2, 0],
+      "note": "Handakuten marks compose into 'パ' from half-width, hiragana and U+309C forms."
+    },
+    {
+      "id": "kana-hiragana-katakana-tie",
+      "group": "kana",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["ア", "あ"],
+      "order": [1, 0],
+      "note": "PREDICTION. Tokens are equal; the culture tie-break is expected to put hiragana first. The Rust port orders by code unit and agrees."
+    },
+    {
+      "id": "kana-gojuon-order",
+      "group": "kana",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["ん", "さ", "あ", "か", "た"],
+      "order": [2, 3, 1, 4, 0],
+      "note": "PREDICTION. Folded katakana compare through StrCmpLogicalW; the Rust approximation uses code unit order, which is the gojuon order for these."
+    },
+    {
+      "id": "kana-small-and-voiced",
+      "group": "kana",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["ヅ", "ツ", "ッ"],
+      "order": [2, 1, 0],
+      "note": "PREDICTION. Small, plain and voiced tsu; code unit order and culture order are expected to agree."
+    },
+    {
+      "id": "kanji-numerals-basic",
+      "group": "kanji-numerals",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["十", "九", "八", "七", "六", "五", "四", "三", "二", "一", "零"],
+      "order": [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+      "note": "Upstream's own KanjiDigitCharacter test. Both are kanji, so the numeral table decides; the mapped hiragana are compared with a culture compare that is monotone for these."
+    },
+    {
+      "id": "kanji-numerals-formal",
+      "group": "kanji-numerals",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["陸", "伍", "肆", "参", "弐", "壱"],
+      "order": [5, 4, 3, 2, 1, 0],
+      "note": "Formal (daiji) numerals follow the same table."
+    },
+    {
+      "id": "kanji-numerals-in-titles",
+      "group": "kanji-numerals",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["第十話", "第二話", "第九話", "第三話"],
+      "order": [1, 3, 2, 0],
+      "note": "The numeral table applies inside names, at the first differing token."
+    },
+    {
+      "id": "kanji-positional-words",
+      "group": "kanji-numerals",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["下", "中", "上", "前", "後"],
+      "order": [2, 3, 1, 0, 4],
+      "note": "The table also orders 上 前 中 下 後."
+    },
+    {
+      "id": "kanji-outside-table",
+      "group": "kanji-numerals",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["漢", "一", "字", "後"],
+      "order": [1, 3, 2, 0],
+      "note": "PREDICTION. Numerals map to hiragana and sort first; two kanji outside the table compare with string.Compare(CurrentCulture), which is not code point order. The Rust port uses code unit order."
+    },
+    {
+      "id": "kanji-ideographic-zero",
+      "group": "kanji-numerals",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["一", "〇", "零"],
+      "order": [1, 2, 0],
+      "note": "PREDICTION. U+3007 is not in upstream's kanji ranges, so it is compared by StrCmpLogicalW rather than the numeral table."
+    },
+    {
+      "id": "kanji-against-digit",
+      "group": "kanji-numerals",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["十", "10"],
+      "order": [1, 0],
+      "note": "PREDICTION. A digit token against a kanji is decided by StrCmpLogicalW; digits are expected first."
+    },
+    {
+      "id": "dotted-components",
+      "group": "dotted-versions",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["1.10", "1.9", "1.5"],
+      "order": [2, 1, 0],
+      "note": "A dot between digit runs joins them into one numeric token compared component by component."
+    },
+    {
+      "id": "dotted-suffix-after-number",
+      "group": "dotted-versions",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["1.5a", "1.5", "1.10"],
+      "order": [1, 0, 2],
+      "note": "'1.5a' is the token 1.5 followed by 'A', so it sorts after '1.5' and before '1.10'."
+    },
+    {
+      "id": "dotted-three-components",
+      "group": "dotted-versions",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["v2.0.1", "v2.0", "v10.0", "v2.10"],
+      "order": [1, 0, 3, 2],
+      "note": "Fewer components sort first when the shared ones are equal."
+    },
+    {
+      "id": "dotted-trailing-and-broken",
+      "group": "dotted-versions",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["1.a", "1.5", "1.", "1"],
+      "order": [3, 2, 0, 1],
+      "note": "A dot only joins when a digit follows: '1.a' and '1.' are the token 1 then '.', which sorts before the two-component token 1.5."
+    },
+    {
+      "id": "dotted-native-versions",
+      "group": "dotted-versions",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["1.10", "1.9", "1.5"],
+      "order": [2, 1, 0],
+      "note": "PREDICTION. Whether '.' is a separator or an ordinary character, the digit runs compare by value."
+    },
+    {
+      "id": "dotted-native-extension-numbers",
+      "group": "dotted-versions",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["a.10.jpg", "a.9.jpg", "a.100.jpg"],
+      "order": [1, 0, 2],
+      "note": "PREDICTION. Digit runs between dots compare by value."
+    },
+    {
+      "id": "paths-directory-prefix",
+      "group": "paths",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "source-derived",
+      "names": ["dir/10.jpg", "dir2/1.jpg", "dir/2.jpg"],
+      "order": [2, 0, 1],
+      "note": "The directory name 'dir' is a token-prefix of 'dir2', so it sorts first, and files within it sort naturally."
+    },
+    {
+      "id": "paths-root-files-first",
+      "group": "paths",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "source-derived",
+      "names": ["d2/x/1.jpg", "d1/1.jpg", "2.jpg", "10.jpg"],
+      "order": [2, 3, 1, 0],
+      "note": "PageComparer.DirectoryName drops each name's last token, so root files have an empty directory and sort before everything else."
+    },
+    {
+      "id": "paths-directory-then-file",
+      "group": "paths",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "source-derived",
+      "names": ["ch1/b1/1.jpg", "ch1/10.jpg", "ch1/9.jpg", "ch2/1.jpg"],
+      "order": [2, 1, 0, 3],
+      "note": "Directory comparison first: [ch1] is a prefix of [ch1, b1], so files directly in ch1 precede its subdirectory, whatever their names."
+    },
+    {
+      "id": "paths-numeric-directories",
+      "group": "paths",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "source-derived",
+      "names": ["ch10/1.jpg", "ch9/1.jpg", "ch1/1.jpg"],
+      "order": [2, 1, 0],
+      "note": "Directory tokens compare naturally."
+    },
+    {
+      "id": "paths-file-before-subdirectory",
+      "group": "paths",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "oracle-pending",
+      "names": ["a/z.jpg", "a/1.jpg", "a/b/1.jpg"],
+      "order": [1, 0, 2],
+      "note": "PREDICTION. '1.jpg' against 'z.jpg' is decided by StrCmpLogicalW on '1' vs 'Z'; digits are expected first. The directory rule places both before a/b/1.jpg regardless."
+    },
+    {
+      "id": "paths-native-numbers",
+      "group": "paths",
+      "comparator": "native",
+      "subject": "entry-path",
+      "status": "oracle-pending",
+      "names": ["dir/10.jpg", "dir/2.jpg", "dir2/1.jpg"],
+      "order": [1, 0, 2],
+      "note": "PREDICTION. Same directory-then-file rule with StrCmpLogicalW per token; 'dir' is a string prefix of 'dir2'."
+    },
+    {
+      "id": "long-digits-within-18",
+      "group": "long-digit-runs",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["id999999999999999999", "id99999999999999999", "id100000000000000000"],
+      "order": [1, 2, 0],
+      "note": "Runs of at most 18 digits cannot overflow upstream's long accumulator."
+    },
+    {
+      "id": "long-digits-at-int64-edge",
+      "group": "long-digit-runs",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["n9223372036854775807", "n9223372036854775806", "n9223372036854775800"],
+      "order": [2, 1, 0],
+      "note": "Nineteen digits up to i64::MAX still fit without wrapping."
+    },
+    {
+      "id": "long-digits-beyond-int64",
+      "group": "long-digit-runs",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["n9223372036854775808", "n1", "n10000000000000000000", "n5", "n9223372036854775807"],
+      "order": [1, 3, 4, 0, 2],
+      "note": "The order is numeric, which is what the Rust port implements on purpose. Upstream's long accumulator wraps (2^63 and 10^19 become negative), and the managed algorithm run under .NET on Linux ordered this set n9223372036854775808, n10000000000000000000, n1, n5, n9223372036854775807. Capture on Windows will show the same wrapped order."
+    },
+    {
+      "id": "long-digits-thirty",
+      "group": "long-digit-runs",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["x999999999999999999999999999999", "x1000000000000000000000000000000", "x99999999999999999999999999999", "x111111111111111111111111111111"],
+      "order": [2, 3, 0, 1],
+      "note": "The order is numeric (29 digits, then 30 digits twice, then 31 digits). Upstream wraps modulo 2^64 and orders these differently; this case records the intended deviation."
+    },
+    {
+      "id": "long-digits-native",
+      "group": "long-digit-runs",
+      "comparator": "native",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["x999999999999999999999999999999", "x99999999999999999999999999999", "x111111111111111111111111111111"],
+      "order": [1, 2, 0],
+      "note": "PREDICTION. Low confidence. Depends on how Windows compares digit runs longer than a 64-bit integer."
+    },
+    {
+      "id": "mixed-separators-same-directory",
+      "group": "mixed-separators",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "source-derived",
+      "names": ["a\\b/2.jpg", "a/b\\10.jpg", "a\\b\\1.jpg"],
+      "order": [2, 0, 1],
+      "note": "LoosePath.Split accepts both separators, so all three share the directory tokens [a, b]."
+    },
+    {
+      "id": "mixed-separators-tie",
+      "group": "mixed-separators",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "source-derived",
+      "names": ["a/b.jpg", "a\\b.jpg", "a//b.jpg", "/a/b.jpg"],
+      "order": [[0, 1, 2, 3]],
+      "note": "Identical token lists compare equal; upstream relies on a stable sort, so the caller must tie-break with the entry ordinal."
+    },
+    {
+      "id": "mixed-separators-unc",
+      "group": "mixed-separators",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "source-derived",
+      "names": ["\\\\srv\\share\\2.jpg", "//srv/share/10.jpg", "\\\\srv\\share\\1.jpg"],
+      "order": [2, 0, 1],
+      "note": "LoosePath.Split gives both UNC spellings the head token '\\\\srv'."
+    },
+    {
+      "id": "mixed-separators-leading-separator",
+      "group": "mixed-separators",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "source-derived",
+      "names": ["/a/2.jpg", "a/10.jpg", "\\a\\1.jpg"],
+      "order": [2, 0, 1],
+      "note": "A single leading separator only yields an empty part, which is dropped; it is not UNC."
+    },
+    {
+      "id": "mixed-separators-unc-against-plain",
+      "group": "mixed-separators",
+      "comparator": "natural",
+      "subject": "entry-path",
+      "status": "oracle-pending",
+      "names": ["srv\\1.jpg", "\\\\srv\\1.jpg"],
+      "order": [1, 0],
+      "note": "PREDICTION. The directory tokens '\\\\srv' and 'srv' differ at their first character; StrCmpLogicalW is expected to sort the backslash before a letter."
+    },
+    {
+      "id": "astral-same-prefix-numbers",
+      "group": "astral",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "source-derived",
+      "names": ["😀10", "😀2", "😀1"],
+      "order": [2, 1, 0],
+      "note": "Surrogate pairs are compared per UTF-16 unit and are equal here, so the numbers decide."
+    },
+    {
+      "id": "astral-against-letters",
+      "group": "astral",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["😀", "z", "あ", "a"],
+      "order": [3, 1, 2, 0],
+      "note": "PREDICTION. Surrogate halves reach StrCmpLogicalW as lone surrogate strings, whose collation is unknown. The Rust approximation puts them after every other script."
+    },
+    {
+      "id": "astral-case-pair",
+      "group": "astral",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["𐐨", "𐐀"],
+      "order": [1, 0],
+      "note": "PREDICTION. Upstream's fold does not touch surrogates, so Deseret capital and small letters stay distinct; the comparison is by StrCmpLogicalW on the low surrogate halves."
+    },
+    {
+      "id": "astral-against-bmp-ligature",
+      "group": "astral",
+      "comparator": "natural",
+      "subject": "name",
+      "status": "oracle-pending",
+      "names": ["𐐀", "ﬁ"],
+      "order": [1, 0],
+      "note": "PREDICTION. By script a Latin ligature precedes Deseret. The Rust approximation compares the high surrogate D801 against FB01 by code unit and puts the astral character first."
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+[package]
+name = "lt-spike-c-archives"
+description = "Phase 0 spike C: archive backends, solid access and cancellation. Measurement harness, not product code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# Reads archives through the system libarchive (linked with -larchive); off by
+# default so the workspace builds on machines without it.
+libarchive = []
+
+[dependencies]
+encoding_rs = "0.8"
+lt-core.workspace = true
+lt-provider-zip = { workspace = true, features = ["builder"] }
+lt-source.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sevenz-rust2 = { version = "0.25", default-features = false, features = ["compress"] }
+sha2 = "0.11"
+zip = { version = "9.7", default-features = false, features = ["deflate-flate2"] }
