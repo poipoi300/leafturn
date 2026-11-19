@@ -4,8 +4,9 @@
 //! GPUI uploads a whole `RenderImage` the first time a window paints its id,
 //! so the element keeps one immutable sprite per tile, admits new uploads
 //! under a per-frame byte cap, tracks what each window's atlas holds and
-//! drops evicted sprites itself. Viewport clipping uses content masks, never
-//! the paint bounds, so GPUI's rounded sub-rectangle path is never taken.
+//! drops evicted sprites itself. Paint bounds only ever exclude a sprite's
+//! gutter, which GPUI's rounded sub-rectangle maps to whole texels; viewport
+//! and image clipping use content masks, so no other rounding applies.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -499,6 +500,45 @@ impl Element for PageElement {
         state.level = Some(level);
         state.residency.begin_frame();
         state.meter.begin_frame();
+        let mut uploads = 0;
+        let mut upload_bytes = 0;
+
+        // The top level is one tile that can stand in for any gap, so keep
+        // it in this window's atlas even while nothing draws it: painting
+        // under an empty content mask uploads a sprite and draws nothing
+        // (gpui-pre 0.3.12 `paint_image`, then `Scene::insert_primitive`).
+        let top = pyramid
+            .tiles_covering(pyramid.top_level(), &pyramid.bounds())
+            .iter()
+            .next()
+            .expect("the top level is one tile");
+        if state.images.contains_key(&top) {
+            state.residency.touch(&top);
+        } else if let Some(image) = model.sprite(top) {
+            let bytes = image_bytes(image);
+            if state.meter.admit(bytes) {
+                let empty = ContentMask {
+                    bounds: Bounds::default(),
+                };
+                let somewhere = logical_bounds(Rect::from_size(1.0, 1.0), scale);
+                window.with_content_mask(Some(empty), |window| {
+                    window
+                        .paint_image(
+                            somewhere,
+                            somewhere,
+                            Corners::default(),
+                            image.clone(),
+                            0,
+                            false,
+                        )
+                        .expect("frame 0 of a sprite exists");
+                });
+                state.residency.insert(top, bytes);
+                state.images.insert(top, image.clone());
+                uploads += 1;
+                upload_bytes += bytes;
+            }
+        }
 
         // Pass 1 assumes every cached sprite is drawable, to rank uploads.
         let cached = |key: TileKey| state.images.contains_key(&key) || model.sprite(key).is_some();
@@ -539,8 +579,6 @@ impl Element for PageElement {
             |key: TileKey| state.images.contains_key(&key) || admitted.contains_key(&key);
         let plan = plan_frame(&pyramid, &view, level, settings.plan, drawable)
             .expect("the page camera never rotates");
-        let mut uploads = 0;
-        let mut upload_bytes = 0;
         let mut used = Vec::with_capacity(plan.draws.len());
         for draw in &plan.draws {
             let image = if let Some(image) = state.images.get(&draw.key) {

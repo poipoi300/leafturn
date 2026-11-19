@@ -126,8 +126,10 @@ fn a_cold_page_fills_from_preview_to_detail_within_the_upload_cap() {
 #[test]
 fn evicted_sprites_leave_the_window_atlas() {
     let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+    // Room for one frame's 24 visible tiles plus the resident top tile; a
+    // frame never evicts what it draws.
     let settings = PageSettings {
-        atlas_bytes: 24 << 20,
+        atlas_bytes: 32 << 20,
         ..PageSettings::default()
     };
     let start = centre_camera(1.0);
@@ -164,17 +166,18 @@ fn evicted_sprites_leave_the_window_atlas() {
     };
     assert_eq!(resident(&mut cx), images.len());
 
-    window
-        .update(&mut cx, |view, _, cx| {
-            view.set_camera(Camera {
-                center: Point::new(3_000.0, 2_000.0),
-                ..start
-            });
-            cx.notify();
-        })
-        .expect("window is open");
-    for _ in 0..40 {
-        frame(&mut cx, window);
+    // Two far moves need 48 new tiles, more than the budget holds, so every
+    // first-view tile is evicted.
+    for center in [Point::new(3_000.0, 2_000.0), Point::new(20_000.0, 13_000.0)] {
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.set_camera(Camera { center, ..start });
+                cx.notify();
+            })
+            .expect("window is open");
+        for _ in 0..40 {
+            frame(&mut cx, window);
+        }
     }
     let reports = frames(&mut cx, window);
     assert!(reports.iter().map(|r| r.evicted).sum::<usize>() >= images.len());
@@ -285,4 +288,57 @@ fn windows_sharing_a_model_run_each_sprite_job_once_within_the_job_cap() {
     let finished = model.update(&mut cx, |m, _| m.take_timings()).len();
     assert_eq!(finished, running, "only the jobs already running finished");
     assert_eq!(model.read_with(&cx, |m, _| m.in_flight()), 0);
+}
+
+#[test]
+fn the_top_tile_stays_in_the_atlas_while_detail_evicts_everything_else() {
+    let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+    let settings = PageSettings {
+        atlas_bytes: 24 << 20,
+        ..PageSettings::default()
+    };
+    let (window, model) = open(&mut cx, settings, centre_camera(0.09));
+    for _ in 0..20 {
+        frame(&mut cx, window);
+    }
+    let top = TileKey {
+        level: 6,
+        col: 0,
+        row: 0,
+    };
+    let image = model
+        .read_with(&cx, |m, _| m.sprite(top).cloned())
+        .expect("the top tile loaded with the first preview");
+    for step in 0..12u32 {
+        window
+            .update(&mut cx, |view, _, cx| {
+                view.set_camera(Camera {
+                    center: Point::new(
+                        2_000.0 + 1_700.0 * f64::from(step),
+                        3_000.0 + 900.0 * f64::from(step % 3),
+                    ),
+                    device_per_source: 1.0,
+                });
+                cx.notify();
+            })
+            .expect("window is open");
+        for _ in 0..8 {
+            frame(&mut cx, window);
+            let resident = cx
+                .update_window(window.into(), |_, window, _| {
+                    window.has_image_atlas_entry(&image)
+                })
+                .expect("window is open");
+            assert!(resident, "the top tile left the atlas at step {step}");
+        }
+    }
+    let reports = frames(&mut cx, window);
+    assert!(
+        reports.iter().map(|r| r.evicted).sum::<usize>() > 24,
+        "the sweep must churn the atlas"
+    );
+    assert!(
+        reports.iter().skip(8).all(|r| r.uncovered_detail == 0),
+        "a gap showed the background"
+    );
 }
