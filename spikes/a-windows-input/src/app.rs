@@ -2038,8 +2038,9 @@ mod tests {
     fn the_opened_file_is_what_gets_judged_a_directory_is_not_a_sample() {
         let dir = temp_file("opened-judged");
         std::fs::create_dir_all(&dir).unwrap();
-        let error = open_regular_file(&dir).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        // Unix opens the directory and the file-type check refuses it; Windows
+        // refuses the open itself. Either way it must be an error.
+        assert!(open_regular_file(&dir).is_err());
         assert!(open_regular_file(&dir.join("absent")).is_err());
     }
 
