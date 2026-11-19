@@ -109,7 +109,8 @@ pub struct TestCard {
 }
 
 impl TestCard {
-    /// Creates a test card; each sprite busy-spins for `work` before returning.
+    /// Creates a test card; each sprite busy-spins for `work` after it is
+    /// generated, so the two costs add.
     #[must_use]
     pub const fn new(pyramid: Pyramid, pattern: Pattern, work: Duration) -> Self {
         Self {
@@ -140,13 +141,14 @@ impl SpriteSource for TestCard {
     }
 
     fn sprite(&self, key: TileKey) -> Bgra8Image {
-        let started = Instant::now();
         let (width, height) = (self.pyramid.width(), self.pyramid.height());
         let sprite = sprite_from_fn(&self.pyramid, key, |x, y| {
             let (sx, sy) = self.source_pixel(key.level, x, y);
             self.pattern.sample(sx, sy, width, height)
         });
-        while started.elapsed() < self.work {
+        // The cost adds to generation, standing in for a decode on top of it.
+        let spinning = Instant::now();
+        while spinning.elapsed() < self.work {
             std::hint::spin_loop();
         }
         sprite
@@ -220,19 +222,35 @@ mod tests {
     }
 
     #[test]
-    fn work_makes_each_sprite_cost_at_least_that_long() {
-        let card = TestCard::new(
-            Pyramid::new(16, 16, TileGrid::DEFAULT),
-            Pattern::Scene,
-            Duration::from_millis(3),
-        );
-        let started = Instant::now();
-        let _ = card.sprite(TileKey {
+    fn work_adds_to_the_generation_cost_of_each_sprite() {
+        let pyramid = Pyramid::new(2000, 2000, TileGrid::DEFAULT);
+        let key = TileKey {
             level: 0,
-            col: 0,
-            row: 0,
-        });
-        assert!(started.elapsed() >= Duration::from_millis(3));
+            col: 1,
+            row: 1,
+        };
+        let work = Duration::from_millis(10);
+        let median = |card: &TestCard| {
+            let mut times: Vec<_> = (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    let _ = card.sprite(key);
+                    started.elapsed()
+                })
+                .collect();
+            times.sort_unstable();
+            times[2]
+        };
+        let plain = median(&TestCard::new(
+            pyramid.clone(),
+            Pattern::Scene,
+            Duration::ZERO,
+        ));
+        let costly = median(&TestCard::new(pyramid, Pattern::Scene, work));
+        assert!(
+            costly >= plain + work * 4 / 5,
+            "{costly:?} with work vs {plain:?} without: the cost must add, not overlap"
+        );
     }
 
     #[test]
