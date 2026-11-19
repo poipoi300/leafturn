@@ -29,11 +29,12 @@ cargo install --locked cargo-deny --version 0.21.0
 uv sync --locked --group dev
 uv run --locked pre-commit install --install-hooks -t pre-commit
 hook=$(git rev-parse --git-path hooks/pre-push)
-printf '#!/bin/sh\nexec bash tools/pre_push.sh\n' > "$hook" && chmod +x "$hook"
+install -m 755 tools/pre_push.sh "$hook"
 cargo build --locked --workspace
 cargo nextest run --locked --workspace
 ```
 
-The workspace pins Rust 1.100.0. See [AGENTS.md](AGENTS.md) for gate commands,
+The pre-push hook is a self-contained copy, so rerun the `install` line after
+`tools/pre_push.sh` changes. The workspace pins Rust 1.100.0. See [AGENTS.md](AGENTS.md) for gate commands,
 [the parity ledger](ledger/README.md) for row ownership and verification, and
 [the spike report template](docs/spikes/README.md) for Phase 0 measurements.
