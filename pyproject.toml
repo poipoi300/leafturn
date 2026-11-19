@@ -1,0 +1,16 @@
+[project]
+name = "leafturn-gates"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pre-commit>=4", "pyyaml>=6", "diff-cover>=9.2", "coverage>=7.6", "pytest>=9"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.coverage.run]
+source = ["tools"]
+relative_files = true
