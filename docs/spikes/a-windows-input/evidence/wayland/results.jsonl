@@ -2,18 +2,18 @@
 {"lane": "wayland", "id": "startup.window", "status": "pass", "measured": "{\"name\":\"spike-a main\",\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"focused\":true}", "detail": ""}
 {"lane": "wayland", "id": "a11y.atspi_tree", "status": "pass", "measured": "1 app(s), 24 nodes; viewport node: role=image name='page 1 of 3, sample.cbz'", "detail": ""}
 {"lane": "wayland", "id": "a11y.buttons_named", "status": "fail", "measured": "7 of 11 buttons have no accessible name (Kit dock zoom and menu icon buttons)", "detail": ""}
-{"lane": "wayland", "id": "a11y.tree_after_partial_redraw", "status": "fail", "measured": "nodes 24 -> 19; viewport image 'page 1 of 3, sample.cbz' -> 'none' after typing in one field", "detail": ""}
+{"lane": "wayland", "id": "a11y.tree_after_partial_redraw", "status": "fail", "measured": "nodes 24 -> 19; 5 named node(s) lost; viewport 'page 1 of 3, sample.cbz' -> 'none' after typing in one field", "detail": ""}
 {"lane": "wayland", "id": "reveal.top.show", "status": "pass", "measured": "visible 2 ms after the pointer-move command was sent (driver latency included)", "detail": ""}
 {"lane": "wayland", "id": "reveal.top.hide_delay", "status": "pass", "measured": "hidden 1001 ms after the pointer left (config 1000 ms)", "detail": ""}
 {"lane": "wayland", "id": "reveal.focus_lock", "status": "pass", "measured": "right panel still visible 2.2 s after the pointer left, text input focused", "detail": ""}
-{"lane": "wayland", "id": "reveal.focus_release", "status": "pass", "measured": "hidden 1108 ms after focus left the panel", "detail": ""}
+{"lane": "wayland", "id": "reveal.focus_release", "status": "pass", "measured": "hidden 1110 ms after focus left the panel", "detail": ""}
 {"lane": "wayland", "id": "keys.chords", "status": "pass", "measured": "chords seen: Ctrl+Shift+Right F6 ", "detail": ""}
-{"lane": "wayland", "id": "keys.f6_focus_routing", "status": "pass", "measured": "ring/actual: \"dock.right\"/\"dock.right\" \"content\"/\"content\" \"dock.left\"/\"dock.left\" \"dock.right\"/\"dock.right\" ", "detail": ""}
+{"lane": "wayland", "id": "keys.f6_focus_routing", "status": "pass", "measured": "ring order dock.right content dock.left dock.right equals real GPUI focus at every step", "detail": ""}
 {"lane": "wayland", "id": "keys.text_entry", "status": "pass", "measured": "field holds 'abc'; Ctrl+a typed nothing", "detail": ""}
-{"lane": "wayland", "id": "scale.transitions", "status": "pass", "measured": "GPUI scale followed 1 -> 1.25 -> 1.5 -> 2 -> 1; details in scale-detail.txt", "detail": ""}
+{"lane": "wayland", "id": "scale.transitions", "status": "pass", "measured": "GPUI scale followed 1 -> 1.25 -> 1.5 -> 2 -> 1 and both checkerboards were exact, half black, with 0 grey pixels; details in scale-detail.txt", "detail": ""}
 {"lane": "wayland", "id": "scale.focus", "status": "pass", "measured": "focus before=\"dock.right\" after=\"dock.right\"", "detail": ""}
-{"lane": "wayland", "id": "clipboard.write_text", "status": "pass", "measured": "wl-paste returned '\u65e5\u672c\u8a9e clipboard \u2713'; types: text/plain;charset=utf-8 UTF8_STRING text/plain pid/118897 ", "detail": ""}
-{"lane": "wayland", "id": "clipboard.write_image", "status": "fail", "measured": "image/png not offered after writing an image; types: text/plain;charset=utf-8 UTF8_STRING text/plain pid/118897 ", "detail": ""}
+{"lane": "wayland", "id": "clipboard.write_text", "status": "pass", "measured": "wl-paste returned '\u65e5\u672c\u8a9e clipboard \u2713'; types: text/plain;charset=utf-8 UTF8_STRING text/plain pid/291228 ", "detail": ""}
+{"lane": "wayland", "id": "clipboard.write_image", "status": "fail", "measured": "image/png not offered after writing an image; types: text/plain;charset=utf-8 UTF8_STRING text/plain pid/291228 ", "detail": ""}
 {"lane": "wayland", "id": "clipboard.read_text", "status": "pass", "measured": "probe read the text set by wl-copy", "detail": ""}
 {"lane": "wayland", "id": "clipboard.read_image", "status": "pass", "measured": "probe read the PNG set by wl-copy (digest 1cad5678068cc0d5)", "detail": ""}
 {"lane": "wayland", "id": "activation.queue", "status": "pass", "measured": "{\"paths\":[\"/tmp/a b/\u30da\u30fc\u30b8.cbz\",\"/home/Tommy/.t3/worktrees/leafturn/spike-a-windows-input-421d365039c7b5ca/-x.cbz\",\"/home/Tommy/.t3/worktrees/leafturn/spike-a-windows-input-421d365039c7b5ca/dup.cbz\"],\"rejected\":[[\"https://example.com/x.cbz\",\"unsupported scheme \\\"https\\\"; only file: URIs can be opened\"],[\"file:///tmp/nul%00.cbz\",\"path contains a NUL byte\"]]}", "detail": ""}
@@ -24,6 +24,6 @@
 {"lane": "wayland", "id": "windows.two", "status": "pass", "measured": "2 toplevels in the compositor: [\"spike-a second\",1920,1080] [\"spike-a main\",1920,1080] ", "detail": ""}
 {"lane": "wayland", "id": "windows.detach", "status": "pass", "measured": "page-list moved to its own OS window (3 toplevels); model and Kit dock agree", "detail": ""}
 {"lane": "wayland", "id": "windows.attach", "status": "pass", "measured": "page-list returned to its dock (2 toplevels); model and Kit dock agree", "detail": ""}
-{"lane": "wayland", "id": "windows.dump_restore", "status": "pass", "measured": "layout.toml had 3 windows; 3 toplevels after restore", "detail": ""}
+{"lane": "wayland", "id": "windows.dump_restore", "status": "pass", "measured": "layout.toml had 3 windows; after attaching float-2 the live layout had 2; restore brought back 3 including float-2", "detail": ""}
 {"lane": "wayland", "id": "windows.missing_monitor", "status": "pass", "measured": "3 window(s) fell back from the missing monitor; plan: {\"window\":\"float-2\",\"monitor\":\"2a7561af-ca51-5fd2-87f5-b2adb357cf87\",\"origin\":null,\"size\":[960.0,1080.0],\"fallback\":\"MonitorMissing(MonitorId(\\\"ghost-monitor\\\"))\"}", "detail": ""}
 {"lane": "wayland", "id": "drop.in_and_out", "status": "pass", "measured": "dragged the file tile out of one window and into another: {\"panel\":\"compare\",\"paths\":[\"/tmp/claude-1000/lanes/wayland/fixtures/sample.cbz\"]}", "detail": ""}

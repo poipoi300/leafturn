@@ -2,15 +2,15 @@
 {"lane": "x11", "id": "startup.window", "status": "pass", "measured": "{\"name\":\"spike-a main\",\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"focused\":true}", "detail": ""}
 {"lane": "x11", "id": "a11y.atspi_tree", "status": "fail", "measured": "1 app(s), 17 nodes; viewport image name='none'", "detail": ""}
 {"lane": "x11", "id": "a11y.buttons_named", "status": "fail", "measured": "7 of 11 buttons have no accessible name (Kit dock zoom and menu icon buttons)", "detail": ""}
-{"lane": "x11", "id": "a11y.tree_after_partial_redraw", "status": "pass", "measured": "nodes 17 -> 19; viewport image still 'none'", "detail": ""}
-{"lane": "x11", "id": "reveal.top.show", "status": "pass", "measured": "visible 2 ms after the pointer-move command was sent (driver latency included)", "detail": ""}
-{"lane": "x11", "id": "reveal.top.hide_delay", "status": "pass", "measured": "hidden 1001 ms after the pointer left (config 1000 ms)", "detail": ""}
+{"lane": "x11", "id": "a11y.tree_after_partial_redraw", "status": "fail", "measured": "nodes 17 -> 19; 0 named node(s) lost; viewport 'none' -> 'none' after typing in one field", "detail": ""}
+{"lane": "x11", "id": "reveal.top.show", "status": "pass", "measured": "visible 1 ms after the pointer-move command was sent (driver latency included)", "detail": ""}
+{"lane": "x11", "id": "reveal.top.hide_delay", "status": "pass", "measured": "hidden 1002 ms after the pointer left (config 1000 ms)", "detail": ""}
 {"lane": "x11", "id": "reveal.focus_lock", "status": "pass", "measured": "right panel still visible 2.2 s after the pointer left, text input focused", "detail": ""}
-{"lane": "x11", "id": "reveal.focus_release", "status": "pass", "measured": "hidden 1115 ms after focus left the panel", "detail": ""}
+{"lane": "x11", "id": "reveal.focus_release", "status": "pass", "measured": "hidden 1113 ms after focus left the panel", "detail": ""}
 {"lane": "x11", "id": "keys.chords", "status": "pass", "measured": "chords seen: Ctrl+Shift+Right F6 ", "detail": ""}
-{"lane": "x11", "id": "keys.f6_focus_routing", "status": "pass", "measured": "ring/actual: \"dock.right\"/\"dock.right\" \"content\"/\"content\" \"dock.left\"/\"dock.left\" \"dock.right\"/\"dock.right\" ", "detail": ""}
+{"lane": "x11", "id": "keys.f6_focus_routing", "status": "pass", "measured": "ring order dock.right content dock.left dock.right equals real GPUI focus at every step", "detail": ""}
 {"lane": "x11", "id": "keys.text_entry", "status": "pass", "measured": "field holds 'abc'; Ctrl+a typed nothing", "detail": ""}
-{"lane": "x11", "id": "scale.transitions", "status": "fail", "measured": "GPUI scale did not follow the output scale; see scale-detail.txt", "detail": ""}
+{"lane": "x11", "id": "scale.transitions", "status": "fail", "measured": "scale or pixel check failed on some step; see scale-detail.txt", "detail": ""}
 {"lane": "x11", "id": "scale.focus", "status": "pass", "measured": "focus before=\"dock.right\" after=\"dock.right\"", "detail": ""}
 {"lane": "x11", "id": "clipboard.write_text", "status": "pass", "measured": "wl-paste returned '\u65e5\u672c\u8a9e clipboard \u2713'; types: text/plain;charset=utf-8 text/plain;charset=utf-8 text/plain;charset=UTF-8 ", "detail": ""}
 {"lane": "x11", "id": "clipboard.write_image", "status": "fail", "measured": "image/png not offered after writing an image; types: text/plain;charset=utf-8 text/plain;charset=utf-8 text/plain;charset=UTF-8 ", "detail": ""}
@@ -23,6 +23,6 @@
 {"lane": "x11", "id": "windows.two", "status": "pass", "measured": "2 toplevels in the compositor: [\"spike-a main\",960,1080] [\"spike-a second\",960,1080] ", "detail": ""}
 {"lane": "x11", "id": "windows.detach", "status": "pass", "measured": "page-list moved to its own OS window (3 toplevels); model and Kit dock agree", "detail": ""}
 {"lane": "x11", "id": "windows.attach", "status": "pass", "measured": "page-list returned to its dock (2 toplevels); model and Kit dock agree", "detail": ""}
-{"lane": "x11", "id": "windows.dump_restore", "status": "pass", "measured": "layout.toml had 3 windows; 3 toplevels after restore", "detail": ""}
+{"lane": "x11", "id": "windows.dump_restore", "status": "pass", "measured": "layout.toml had 3 windows; after attaching float-2 the live layout had 2; restore brought back 3 including float-2", "detail": ""}
 {"lane": "x11", "id": "windows.missing_monitor", "status": "pass", "measured": "3 window(s) fell back from the missing monitor; plan: {\"window\":\"float-2\",\"monitor\":\"00000000-0000-0000-0000-000000000000\",\"origin\":[640.0,0.0],\"size\":[640.0,1080.0],\"fallback\":\"MonitorMissing(MonitorId(\\\"ghost-monitor\\\"))\"}", "detail": ""}
 {"lane": "x11", "id": "drop.drag_out", "status": "not-measured", "measured": "GPUI X11 has no start_external_drag implementation (source); no XDND source tool installed to test drop-in", "detail": ""}

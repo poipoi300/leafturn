@@ -74,7 +74,7 @@ stream of each lane is `events.jsonl` beside them.
 | Two reader windows, Wayland / X11 | 1 each | `windows.two` | 2 toplevels in sway on both | 2 | pass / pass |
 | Detach `page-list` into its own OS window | 1 each | `windows.detach` | 3 toplevels; model and Kit dock agree | agree | pass / pass |
 | Re-attach | 1 each | `windows.attach` | back to 2 toplevels; panel in the same dock, active tab; agree | agree | pass / pass |
-| Layout dump, then restore | 1 each | `windows.dump_restore` | 3 windows in `layout.toml`; 3 toplevels after restore | equal | pass / pass |
+| Layout dump, change, restore | 1 each | `windows.dump_restore` | 3 windows in `layout.toml`; after attaching `float-2` the live layout had 2; the restore brought back 3 including `float-2` | saved windows return | pass / pass |
 | Missing monitor on restore | 1 each | `windows.missing_monitor` | 3/3 windows report `MonitorMissing`; Wayland origin withheld, X11 origin chosen | fallback named | pass / pass |
 | Monitor hot-plug, Wayland | 1 | `monitors.hotplug` | 2 displays, window on a scale-2 output reported 2.0, after unplug 1 display and scale 1.0, no crash | no crash | pass; see the `display()` finding |
 | Auto-hide top bar: show | 1 each | `reveal.top.show` | visible 2 ms after the pointer-move command (driver latency included) | ≤ 100 ms | pass / pass |
@@ -84,7 +84,7 @@ stream of each lane is `events.jsonl` beside them.
 | `F6` ring against real focus | 1 each | `keys.f6_focus_routing` | ring region equals the region holding GPUI focus at each of 4 steps | equal | pass / pass |
 | Typed text; `Ctrl+a` types nothing | 1 each | `keys.text_entry` | field holds `abc` | `abc` | pass / pass |
 | Scale 1 → 1.25 → 1.5 → 2 → 1, Wayland | 1 | `scale.transitions` | GPUI scale 1.0, 1.25, 1.5, 2.0, 1.0; logical size = device size / scale; checkerboard at an aligned and a 1-logical-px-offset origin: **0 grey pixels of 32 768 – 131 072** at every scale | equals; 0 grey | pass |
-| Scale, X11 (under Xwayland) | 1 | `scale.transitions` | GPUI scale stays **1.0**; sway upscales the surface | follows | **fail** |
+| Scale, X11 (under Xwayland) | 1 | `scale.transitions` | GPUI scale stays **1.0**; sway upscales the surface; the checkerboard is not found at the new scales | follows | **fail** |
 | Focus across scale changes | 1 each | `scale.focus` | focus region unchanged | unchanged | pass / pass |
 | Clipboard text out (`wl-paste`) | 1 each | `clipboard.write_text` | `日本語 clipboard ✓` exact | exact | pass / pass |
 | Clipboard image out | 1 each | `clipboard.write_image` | no `image/png` offered on either lane | offered | **fail / fail** |
@@ -93,12 +93,12 @@ stream of each lane is `events.jsonl` beside them.
 | Drag out of one window and into another | 1 | `drop.in_and_out` | `drop.received` with the file path (Wayland data-device, real pointer drag) | received | pass |
 | Drag, X11 | – | – | not measured | – | not measured |
 | IME, Wayland: `にほん` → commit `日本`; `かな` → cancel | 1 | `ime.commit_and_cancel` | field `ab日本`, marked none; calls in `evidence/wayland/ime-calls.jsonl` | commit kept, cancel clears | pass (synthetic input method) |
-| IME, Wayland, Kit `Input` | 1 | `ime.kit_input` | `xy日本`, no marked text | same | pass (synthetic) |
+| IME, Wayland, Kit `Input` | 1 | `ime.kit_input` | final text `xy日本` after commit, a second composition and a cancel; Kit's marked state was not captured, only the value | commit kept, cancel removes preedit text | pass on the value (synthetic) |
 | IME, X11 XIM | 1 | `ime.x11_xim_commit_and_cancel` | `にほん` → `日本`, then `にほ` → cancel; field `日本`, marked none | same | pass (stand-in server) |
 | AT-SPI tree, Wayland | 1 | `a11y.atspi_tree` | 24 nodes; `image` named "page 1 of 3, sample.cbz"; `frame` "Reader"; tabs, entry | named viewport | pass |
 | AT-SPI tree, X11 | 1 | `a11y.atspi_tree` | 17 nodes; **no viewport image** | named viewport | **fail** |
 | Controls named | 1 each | `a11y.buttons_named` | **7 of 11** buttons unnamed (Kit's dock zoom and ellipsis-menu buttons) on both lanes | all named | **fail / fail** |
-| Tree after one partial redraw | 1 each | `a11y.tree_after_partial_redraw` | Wayland: 24 → 19 nodes, **viewport image gone** after typing in one field; X11: 17 → 19, viewport still missing | complete | **fail** (Wayland), fail (X11) |
+| Tree after one partial redraw | 1 each | `a11y.tree_after_partial_redraw` | Wayland: 24 → 19 nodes, 5 named nodes lost including the **viewport image**, after typing in one field; X11: 17 → 19, viewport missing before and after | every named node kept | **fail / fail** |
 
 Tests: the probe has GPUI headless-platform tests for every command, the reveal timings (on the
 test clock), key routing, drops and the accessibility tree; `tools/rust_coverage_gate.sh` reported
@@ -170,8 +170,8 @@ was removed.
 
 **C5 IME.** Wayland: GPUI answers `text-input-v3` with `replace_and_mark_text_in_range` for each
 preedit update, `replace_text_in_range` for the commit and an empty marked replace for a cancel.
-Both the probe's instrumented field and Kit's `Input` end with the committed text and no marked
-range. X11: with the stand-in XIM server the same sequence holds. **These tests used synthetic
+The probe's instrumented field ends with the committed text and no marked range; Kit's `Input`
+ends with the committed text (its marked state was not captured). X11: with the stand-in XIM server the same sequence holds. **These tests used synthetic
 engines.** No real Japanese engine (fcitx5 or ibus with Mozc or Anthy) is installed here, so
 candidate windows, conversion keys, surrounding text and cursor placement of a real engine are
 untested; see the manual plan.
