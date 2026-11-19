@@ -39,8 +39,8 @@ both lockfiles. See the README setup section for dependencies and hook installat
 
 The dashboard's `forge.project.toml` checks are the gate registry. Each entry
 invokes a named hook at its declared stage. The hook owns the command. Linux CI
-runs the commit stage, the audit and nextest on every push and PR, and measures
-diff coverage on PRs. `tests/test_registry.py` compares the registry, hook stages
+runs the commit stage, audit and nextest on every push and PR. PRs and pushes to
+main combine Linux, macOS and Windows coverage. A main push compares its two tips. `tests/test_registry.py` compares the registry, hook stages
 and executable workflow steps. Change these together.
 
 Push tests run under LLVM instrumentation. The Rust and Python gate suites each

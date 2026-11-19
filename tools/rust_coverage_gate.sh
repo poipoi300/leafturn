@@ -15,7 +15,14 @@ else
 fi
 # A single trace adds hit counts for shared lines and retains target-only misses.
 uv run --locked python tools/merge_lcov.py "${reports[@]}" > target/coverage/combined.info
-uv run --locked diff-cover target/coverage/combined.info --compare-branch="$compare_branch" --fail-under=90
-
-# Forge's companion gate exercises the Python tools against the same diff.
-DIFF_COVER_FAIL_UNDER=90 bash tools/coverage_gate.sh
+diff_args=(--compare-branch="$compare_branch" --fail-under=90)
+if [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/main ]]; then
+  # A force push can replace history. Compare the two tips for both languages.
+  diff_args+=(--diff-range-notation=..)
+  uv run --locked coverage run -m pytest
+  uv run --locked coverage xml -o coverage.xml
+  uv run --locked diff-cover coverage.xml "${diff_args[@]}"
+else
+  DIFF_COVER_FAIL_UNDER=90 bash tools/coverage_gate.sh
+fi
+uv run --locked diff-cover target/coverage/combined.info "${diff_args[@]}"

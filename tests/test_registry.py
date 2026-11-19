@@ -66,7 +66,7 @@ def check_ci(workflow):
             assert "if" not in step
     assert (
         commands["cargo nextest run --locked --workspace"]
-        == "github.event_name == 'push'"
+        == "github.event_name == 'push' && github.ref != 'refs/heads/main'"
     )
 
 
@@ -95,11 +95,10 @@ def test_all_native_reports_feed_the_diff_gate():
     jobs = load_ci()["jobs"]
     coverage = jobs["coverage"]
     assert set(coverage["needs"]) == {"linux", "portable"}
-    assert coverage["if"] == "github.event_name == 'pull_request'"
     portable = jobs["portable"]
     assert portable["runs-on"] == "${{ matrix.os }}"
     assert set(portable["strategy"]["matrix"]["os"]) == {"macos-latest", "windows-latest"}
-    assert portable["if"] == "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
+    assert portable["if"] == coverage["if"] == "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
     for job, condition in [(jobs["linux"], coverage["if"]), (portable, None)]:
         collect, = (s for s in job["steps"] if s.get("run") == "bash tools/collect_rust_coverage.sh")
         upload, = (s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
@@ -111,3 +110,13 @@ def test_all_native_reports_feed_the_diff_gate():
     assert gate["env"]["NATIVE_COVERAGE_DIR"] == download["with"]["path"]
     assert "if" not in download
     assert download["with"] == {"pattern": "lcov-*", "path": "target/coverage"}
+
+
+def test_main_push_coverage_compares_the_two_pushed_trees():
+    workflow = load_ci()
+    # Consecutive main pushes have different before SHAs; each diff needs its own run.
+    assert "github.ref == 'refs/heads/main' && github.run_id" in workflow["concurrency"]["group"]
+    job = workflow["jobs"]["coverage"]
+    assert job["if"] == "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
+    gate, = (s for s in job["steps"] if "tests-and-diff-coverage" in s.get("run", ""))
+    assert gate["env"]["DIFF_COVER_COMPARE_BRANCH"] == "${{ github.event.pull_request.base.sha || github.event.before }}"

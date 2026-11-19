@@ -6,7 +6,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -31,20 +31,20 @@ jobs:
         run: uv run --locked pre-commit run --hook-stage pre-commit --all-files
       - name: Audit dependencies
         run: uv run --locked pre-commit run cargo-deny --hook-stage pre-push --all-files
-      - name: Run workspace tests on pushes
-        if: github.event_name == 'push'
+      - name: Run workspace tests on branch and tag pushes
+        if: github.event_name == 'push' && github.ref != 'refs/heads/main'
         run: cargo nextest run --locked --workspace
       - name: Install LLVM coverage tools
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         run: rustup component add llvm-tools-preview
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         with:
           tool: cargo-llvm-cov@0.9.1
       - run: bash tools/collect_rust_coverage.sh
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         with:
           name: lcov-${{ runner.os }}
           path: |
@@ -81,7 +81,7 @@ jobs:
 
   coverage:
     needs: [linux, portable]
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -96,8 +96,14 @@ jobs:
         with:
           pattern: lcov-*
           path: target/coverage
+      - name: Fetch the previous main tip after a force push
+        if: github.event_name == 'push' && github.event.forced
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: git -c 'credential.helper=!gh auth git-credential' fetch --no-tags origin "$BEFORE"
       - name: Check changed Rust and Python lines
         env:
-          DIFF_COVER_COMPARE_BRANCH: ${{ github.event.pull_request.base.sha }}
+          DIFF_COVER_COMPARE_BRANCH: ${{ github.event.pull_request.base.sha || github.event.before }}
           NATIVE_COVERAGE_DIR: target/coverage
         run: uv run --locked pre-commit run tests-and-diff-coverage --hook-stage pre-push --all-files
