@@ -1,0 +1,24 @@
+[package]
+name = "d-provider-boundary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+conformance = { path = "../../providers/conformance", version = "0.1.0" }
+lt-codec-worker = { path = "../../workers/lt-codec-worker", version = "0.1.0" }
+lt-fault = { path = "../../providers/lt-fault", version = "0.1.0" }
+lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
+lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0" }
+lt-heif = { path = "../../providers/lt-heif", version = "0.1.0" }
+lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

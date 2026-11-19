@@ -384,6 +384,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "d-provider-boundary"
+version = "0.1.0"
+dependencies = [
+ "conformance",
+ "lt-codec-worker",
+ "lt-fault",
+ "lt-format-api",
+ "lt-format-host",
+ "lt-heif",
+ "lt-png",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
