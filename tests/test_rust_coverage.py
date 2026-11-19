@@ -114,10 +114,19 @@ def test_spike_exclusions_name_each_spike_literally(tmp_path):
     assert spike_entry_points(tmp_path / "spikes") == []
 
 
-def test_spike_exclusions_reject_names_that_fnmatch_would_expand(tmp_path):
-    (tmp_path / "spikes/a[b]").mkdir(parents=True)
+@pytest.mark.parametrize("name", ["a[b]", ".hidden"])
+def test_spike_exclusions_reject_unsafe_or_hidden_names(tmp_path, name):
+    (tmp_path / "spikes" / name).mkdir(parents=True)
     result = subprocess.run(
         ["bash", str(SPIKE_EXCLUDES)], cwd=tmp_path, text=True, capture_output=True
     )
     assert result.returncode == 1
-    assert "a[b]" in result.stderr
+    assert name in result.stderr
+
+
+@pytest.mark.parametrize("script", sorted((ROOT / "tools").glob("*.sh")), ids=lambda p: p.name)
+def test_gate_scripts_avoid_bash4_only_builtins(script):
+    # macOS ships Bash 3.2 as /bin/bash; these builtins abort a gate there.
+    text = script.read_text()
+    for builtin in ("mapfile", "readarray", "declare -A", "local -A"):
+        assert builtin not in text, f"{script.name} uses {builtin}"

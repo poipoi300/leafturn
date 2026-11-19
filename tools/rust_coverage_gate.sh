@@ -27,10 +27,13 @@ else
 fi
 # Spike harnesses keep their logic in tested library modules, so only their
 # binary entry points are exempt. Everything under crates/ stays covered.
+# Bash 3.2 (macOS /bin/bash) lacks the Bash 4 array readers and treats an empty array as unset
+# under `set -u`, so patterns are read line by line into the non-empty diff_args.
 spike_patterns=$(bash tools/spike_coverage_excludes.sh)
-exclude_args=()
 if [[ -n $spike_patterns ]]; then
-  mapfile -t spike_entry_points <<<"$spike_patterns"
-  exclude_args=(--exclude "${spike_entry_points[@]}")
+  diff_args+=(--exclude)
+  while IFS= read -r pattern; do
+    diff_args+=("$pattern")
+  done <<<"$spike_patterns"
 fi
-uv run --locked diff-cover target/coverage/combined.info "${diff_args[@]}" "${exclude_args[@]}"
+uv run --locked diff-cover target/coverage/combined.info "${diff_args[@]}"

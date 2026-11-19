@@ -11,7 +11,7 @@ Put each harness in `spikes/<name>/`, add it to the workspace members and set
 make the binary a thin entry point. The diff-coverage gate exempts only
 `spikes/<name>/src/main.rs` and files under `spikes/<name>/src/bin/`, where
 `<name>` is the spike directory itself, never a nested path. Spike directory
-names must match `[A-Za-z0-9._-]+`. Formatting, clippy, dependency
+names must match `[A-Za-z0-9][A-Za-z0-9._-]*`. Formatting, clippy, dependency
 policy, the dependency rule and nextest still apply, and so does diff coverage
 for library code. Never move logic into a binary to avoid coverage.
 

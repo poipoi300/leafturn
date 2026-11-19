@@ -9,11 +9,14 @@
 set -euo pipefail
 shopt -s nullglob
 
+# dotglob so a hidden directory is rejected below instead of silently skipped.
+shopt -s dotglob
+
 for dir in spikes/*/; do
   name=${dir#spikes/}
   name=${name%/}
-  if [[ ! $name =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "spike directory '$name' must match [A-Za-z0-9._-]+ to be exempted safely" >&2
+  if [[ ! $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "spike directory '$name' must match [A-Za-z0-9][A-Za-z0-9._-]* to be exempted safely" >&2
     exit 1
   fi
   printf '%s\n' "spikes/$name/src/main.rs" "spikes/$name/src/bin/*"
