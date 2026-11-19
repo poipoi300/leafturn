@@ -238,9 +238,9 @@ impl Profile {
         // The iterable reader takes the entry count from the end record and
         // parses one central-directory header at a time, so the cap applies
         // before anything is indexed and repeated names each count. NeeView
-        // writes a backup with nothing before it; saying so keeps the reader
-        // from searching the archive for where one might start, a search
-        // that remembers every signature it passes.
+        // writes a backup whose offsets count from its first byte; saying so
+        // keeps the reader from searching the archive for a shifted origin,
+        // a search that remembers every signature it passes.
         let at_start = zip::read::Config {
             archive_offset: zip::read::ArchiveOffset::Known(0),
         };
@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_that_does_not_start_at_the_first_byte_is_refused() {
+    fn a_backup_whose_offsets_do_not_count_from_the_first_byte_is_refused() {
         // Looking for where a shifted archive starts would mean scanning it.
         let archive = backup(&[("History.json", b"12")]).into_inner();
         let mut shifted = vec![0; 64];
