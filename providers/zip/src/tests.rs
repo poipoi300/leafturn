@@ -246,9 +246,9 @@ fn an_index_over_budget_is_refused_not_truncated() {
         .map(|name| (spec(name), b"".as_slice()))
         .collect();
     let bytes = build(&members);
-    let error = ZipIndex::open(&bytes, 100 * 40).unwrap_err();
+    let error = ZipIndex::open(&bytes, 100 * 28).unwrap_err();
     assert!(matches!(error, ZipError::LimitExceeded(_)), "{error}");
-    let tight_names = ZipIndex::open(&bytes, 200 * 40 + 10).unwrap_err();
+    let tight_names = ZipIndex::open(&bytes, 200 * 28 + 10).unwrap_err();
     assert!(
         matches!(tight_names, ZipError::LimitExceeded(_)),
         "{tight_names}"
@@ -535,4 +535,51 @@ fn listing_a_member_that_was_never_added_is_an_error() {
     zip.add(spec(b"only"), b"1").unwrap();
     let error = zip.finish_ordered(b"", Zip64::Auto, &[0, 1]).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn the_debug_form_of_an_index_is_a_summary_not_a_dump() {
+    let bytes = sample();
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let shown = format!("{index:?}");
+    assert!(shown.contains("entries: 3") && shown.len() < 200, "{shown}");
+}
+
+#[test]
+fn an_index_costs_under_sixty_bytes_a_row_with_thirty_byte_names() {
+    let names: Vec<Vec<u8>> = (0..20_000)
+        .map(|n| format!("vol_0000/ch_{:03}/page_{n:05}.jpg", n / 100 % 1000).into_bytes())
+        .collect();
+    let members: Vec<_> = names
+        .iter()
+        .map(|name| (spec(name), b"".as_slice()))
+        .collect();
+    let bytes = build(&members);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let per_row = index.resident_bytes() / index.len();
+    assert!(per_row <= 28 + 31, "{per_row} bytes per row");
+}
+
+#[test]
+fn entries_needing_wide_values_keep_them_beside_narrow_neighbours() {
+    const HOLE: u64 = (4 << 30) + 5;
+    let mut zip = ZipBuilder::new(SparseMemory::default());
+    zip.add(spec(b"narrow-before"), b"abc").unwrap();
+    zip.add_hole(spec(b"wide-size"), HOLE, crc32_of_zeros(HOLE))
+        .unwrap();
+    zip.add(spec(b"wide-offset-1"), b"defg").unwrap();
+    zip.add(spec(b"wide-offset-2"), b"hi").unwrap();
+    let memory = zip.finish(b"", Zip64::Auto).unwrap();
+    let index = ZipIndex::open(&memory, DEFAULT_INDEX_BUDGET).unwrap();
+    let sizes: Vec<u64> = index
+        .iter()
+        .map(|view| view.entry.uncompressed_size)
+        .collect();
+    assert_eq!(sizes, [3, HOLE, 4, 2]);
+    let wide_offsets: Vec<bool> = index
+        .iter()
+        .map(|view| view.entry.header_offset > u64::from(u32::MAX))
+        .collect();
+    assert_eq!(wide_offsets, [false, false, true, true]);
+    assert_eq!(read_member(&index, &memory, 3), b"hi");
 }

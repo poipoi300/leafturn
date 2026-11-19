@@ -7,24 +7,52 @@ use std::mem::size_of;
 /// Resident bytes an index may use unless the caller says otherwise (PLAN §4.4: 64 MiB of index, names and sort data).
 pub const DEFAULT_INDEX_BUDGET: usize = 64 * 1024 * 1024;
 
-/// Bytes each entry costs outside its name.
-const ROW_BYTES: usize = size_of::<u64>() * 3 + size_of::<u32>() * 3 + size_of::<u16>() * 2;
+/// Bytes each entry costs outside its name and outside the wide-value table:
+/// three 32-bit offset and size columns, CRC, DOS time, name end, method and flags.
+const ROW_BYTES: usize = size_of::<u32>() * 6 + size_of::<u16>() * 2;
+
+/// Marks a row whose offset or sizes do not fit 32 bits; their true values
+/// are in the wide table.
+const WIDE: u32 = u32::MAX;
+
+/// The true offset and sizes of an entry whose columns hold [`WIDE`].
+#[derive(Clone, Copy, Debug)]
+struct Wide {
+    ordinal: u32,
+    header_offset: u64,
+    compressed_size: u64,
+    uncompressed_size: u64,
+}
 
 /// Central-directory entries in dense columns, in archive order.
 ///
 /// The ordinal of an entry is its position in the central directory. It is
 /// the entry's identity: duplicate names are kept and keep distinct ordinals.
-#[derive(Debug)]
+///
+/// Offsets and sizes are 32-bit columns; the rare entry past 4 GiB keeps its
+/// 64-bit values in a side table ordered by ordinal, so an index costs 28
+/// bytes a row plus the names.
 pub struct ZipIndex {
     names: Vec<u8>,
     name_ends: Vec<u32>,
-    header_offsets: Vec<u64>,
-    compressed_sizes: Vec<u64>,
-    uncompressed_sizes: Vec<u64>,
+    header_offsets: Vec<u32>,
+    compressed_sizes: Vec<u32>,
+    uncompressed_sizes: Vec<u32>,
+    wide: Vec<Wide>,
     crc32s: Vec<u32>,
     dos_datetimes: Vec<u32>,
     methods: Vec<u16>,
     flags: Vec<u16>,
+}
+
+impl std::fmt::Debug for ZipIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZipIndex")
+            .field("entries", &self.len())
+            .field("wide_entries", &self.wide.len())
+            .field("resident_bytes", &self.resident_bytes())
+            .finish()
+    }
 }
 
 /// One row of a [`ZipIndex`].
@@ -78,6 +106,7 @@ impl ZipIndex {
             header_offsets: Vec::with_capacity(announced),
             compressed_sizes: Vec::with_capacity(announced),
             uncompressed_sizes: Vec::with_capacity(announced),
+            wide: Vec::new(),
             crc32s: Vec::with_capacity(announced),
             dos_datetimes: Vec::with_capacity(announced),
             methods: Vec::with_capacity(announced),
@@ -85,7 +114,10 @@ impl ZipIndex {
         };
         let mut entries = EntryIter::new(source, location)?;
         while let Some(entry) = entries.next_entry()? {
-            let resident = index.names.len() + entry.name.len() + announced * ROW_BYTES;
+            let resident = index.names.len()
+                + entry.name.len()
+                + announced * ROW_BYTES
+                + index.wide.len() * size_of::<Wide>();
             if resident > budget {
                 return Err(ZipError::LimitExceeded(format!(
                     "names and rows need more than the {budget}-byte index budget"
@@ -101,10 +133,32 @@ impl ZipIndex {
         self.names.extend_from_slice(entry.name);
         let end = u32::try_from(self.names.len())
             .map_err(|_| ZipError::LimitExceeded("names exceed 4 GiB".into()))?;
+        let ordinal = u32::try_from(self.name_ends.len())
+            .map_err(|_| ZipError::LimitExceeded("more than 2^32 entries".into()))?;
         self.name_ends.push(end);
-        self.header_offsets.push(entry.header_offset);
-        self.compressed_sizes.push(entry.compressed_size);
-        self.uncompressed_sizes.push(entry.uncompressed_size);
+        let narrow = |value: u64| u32::try_from(value).ok().filter(|&value| value != WIDE);
+        match (
+            narrow(entry.header_offset),
+            narrow(entry.compressed_size),
+            narrow(entry.uncompressed_size),
+        ) {
+            (Some(offset), Some(compressed), Some(uncompressed)) => {
+                self.header_offsets.push(offset);
+                self.compressed_sizes.push(compressed);
+                self.uncompressed_sizes.push(uncompressed);
+            }
+            _ => {
+                self.header_offsets.push(WIDE);
+                self.compressed_sizes.push(WIDE);
+                self.uncompressed_sizes.push(WIDE);
+                self.wide.push(Wide {
+                    ordinal,
+                    header_offset: entry.header_offset,
+                    compressed_size: entry.compressed_size,
+                    uncompressed_size: entry.uncompressed_size,
+                });
+            }
+        }
         self.crc32s.push(entry.crc32);
         self.dos_datetimes.push(entry.dos_datetime);
         self.methods.push(entry.method);
@@ -126,9 +180,10 @@ impl ZipIndex {
     pub fn resident_bytes(&self) -> usize {
         self.names.capacity()
             + self.name_ends.capacity() * size_of::<u32>()
-            + self.header_offsets.capacity() * size_of::<u64>()
-            + self.compressed_sizes.capacity() * size_of::<u64>()
-            + self.uncompressed_sizes.capacity() * size_of::<u64>()
+            + self.header_offsets.capacity() * size_of::<u32>()
+            + self.compressed_sizes.capacity() * size_of::<u32>()
+            + self.uncompressed_sizes.capacity() * size_of::<u32>()
+            + self.wide.capacity() * size_of::<Wide>()
             + self.crc32s.capacity() * size_of::<u32>()
             + self.dos_datetimes.capacity() * size_of::<u32>()
             + self.methods.capacity() * size_of::<u16>()
@@ -146,6 +201,26 @@ impl ZipIndex {
             Some(previous) => self.name_ends[previous] as usize,
             None => 0,
         };
+        let (header_offset, compressed_size, uncompressed_size) =
+            if self.header_offsets[ordinal] == WIDE {
+                let wanted = u32::try_from(ordinal).expect("wide rows exist only below 2^32");
+                let at = self
+                    .wide
+                    .binary_search_by_key(&wanted, |row| row.ordinal)
+                    .expect("a WIDE row has a wide-table entry");
+                let row = self.wide[at];
+                (
+                    row.header_offset,
+                    row.compressed_size,
+                    row.uncompressed_size,
+                )
+            } else {
+                (
+                    u64::from(self.header_offsets[ordinal]),
+                    u64::from(self.compressed_sizes[ordinal]),
+                    u64::from(self.uncompressed_sizes[ordinal]),
+                )
+            };
         EntryView {
             ordinal,
             entry: RawEntry {
@@ -154,9 +229,9 @@ impl ZipIndex {
                 method: self.methods[ordinal],
                 dos_datetime: self.dos_datetimes[ordinal],
                 crc32: self.crc32s[ordinal],
-                compressed_size: self.compressed_sizes[ordinal],
-                uncompressed_size: self.uncompressed_sizes[ordinal],
-                header_offset: self.header_offsets[ordinal],
+                compressed_size,
+                uncompressed_size,
+                header_offset,
             },
         }
     }
