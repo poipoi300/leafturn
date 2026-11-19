@@ -5,7 +5,11 @@
 //! here ships; the production pieces live in `lt-source` and
 //! `lt-provider-zip`.
 
+pub mod backend;
 pub mod fixtures;
+pub mod metrics;
+pub mod probe;
+pub mod registry;
 
 /// An entry position as the `u32` ordinal backends use.
 ///
