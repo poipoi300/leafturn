@@ -19,13 +19,11 @@ use seccompiler::{
 /// they support.
 const LANDLOCK_ABI: ABI = ABI::V9;
 
-/// What serving needs: IO on descriptors already held, memory, threads,
-/// clocks and signals for `abort`. `openat` stays callable so libraries that
-/// probe files fail with Landlock's `EACCES` instead of a seccomp `EPERM`;
-/// Landlock, not seccomp, owns the filesystem. Nothing here creates a
-/// socket, a process or a mapping of a new file.
+/// What serving needs: IO on descriptors already held, memory, threads and
+/// clocks. Nothing here creates a socket, a process or a mapping of a new
+/// file. `tgkill`, `prctl` and `openat` are added with conditions by
+/// [`allow_list`].
 const ALLOWED: &[i64] = &[
-    libc::SYS_openat,
     libc::SYS_read,
     libc::SYS_write,
     libc::SYS_readv,
@@ -54,8 +52,6 @@ const ALLOWED: &[i64] = &[
     libc::SYS_rseq,
     libc::SYS_gettid,
     libc::SYS_getpid,
-    libc::SYS_tgkill,
-    libc::SYS_prctl,
     libc::SYS_clock_gettime,
     libc::SYS_clock_nanosleep,
     libc::SYS_nanosleep,
@@ -64,6 +60,7 @@ const ALLOWED: &[i64] = &[
     libc::SYS_rt_sigaction,
     libc::SYS_sigaltstack,
     libc::SYS_membarrier,
+    libc::SYS_restart_syscall,
     libc::SYS_exit,
     libc::SYS_exit_group,
 ];
@@ -75,8 +72,11 @@ fn arch() -> TargetArch {
     return TargetArch::aarch64;
 }
 
-/// The allow-list, plus `clone` only for threads: `CLONE_THREAD` set.
-fn allow_list() -> Result<BpfProgram, seccompiler::Error> {
+/// The allow-list, plus `clone` only for threads (`CLONE_THREAD` set),
+/// `tgkill` only within this process (`abort` signals itself), `prctl` only
+/// to name threads, and `openat` only when Landlock guards the filesystem:
+/// libraries that probe files then fail with Landlock's `EACCES`.
+fn allow_list(pid: u32, landlock: bool) -> Result<BpfProgram, seccompiler::Error> {
     let thread_only = SeccompCondition::new(
         0,
         SeccompCmpArgLen::Qword,
@@ -86,6 +86,19 @@ fn allow_list() -> Result<BpfProgram, seccompiler::Error> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
         ALLOWED.iter().map(|&call| (call, Vec::new())).collect();
     rules.insert(libc::SYS_clone, vec![SeccompRule::new(vec![thread_only])?]);
+    let own_process =
+        SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, u64::from(pid))?;
+    rules.insert(libc::SYS_tgkill, vec![SeccompRule::new(vec![own_process])?]);
+    let set_name = SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Eq,
+        libc::PR_SET_NAME as u64,
+    )?;
+    rules.insert(libc::SYS_prctl, vec![SeccompRule::new(vec![set_name])?]);
+    if landlock {
+        rules.insert(libc::SYS_openat, Vec::new());
+    }
     // clone3 passes its flags in memory, out of seccomp's reach; it is allowed
     // here and answered ENOSYS by `no_clone3`, so libc falls back to clone.
     rules.insert(libc::SYS_clone3, Vec::new());
@@ -132,7 +145,7 @@ pub fn confine() -> Confinement {
     if achieved.no_new_privs {
         let installed = no_clone3()
             .and_then(|program| seccompiler::apply_filter(&program))
-            .and_then(|()| allow_list())
+            .and_then(|()| allow_list(std::process::id(), achieved.landlock_abi >= 1))
             .and_then(|program| seccompiler::apply_filter(&program));
         achieved.seccomp = installed.is_ok();
     }
@@ -176,6 +189,23 @@ mod tests {
             // SAFETY: a raw fork that is refused never returns in a child.
             let fork = unsafe { libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0) };
             let fork = (fork, std::io::Error::last_os_error().raw_os_error());
+            // SAFETY: signal 0 only checks permission; nothing is delivered.
+            let parent = unsafe { libc::getppid() };
+            let foreign = unsafe { libc::syscall(libc::SYS_tgkill, parent, parent, 0) };
+            let foreign = (foreign, std::io::Error::last_os_error().raw_os_error());
+            // SAFETY: an integer argument; refused before it takes effect.
+            let dumpable = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1) };
+            let dumpable = (dumpable, std::io::Error::last_os_error().raw_os_error());
+            assert_eq!(
+                foreign,
+                (-1, Some(libc::EPERM)),
+                "tgkill outside this process is refused"
+            );
+            assert_eq!(
+                dumpable,
+                (-1, Some(libc::EPERM)),
+                "prctl other than PR_SET_NAME is refused"
+            );
             (confinement, open, socket, spawn, fork)
         });
         assert!(confinement.no_new_privs, "{confinement:?}");
@@ -198,10 +228,21 @@ mod tests {
             let mut theirs = theirs;
             std::io::Write::write_all(&mut theirs, b"ok").unwrap();
             let buffer = vec![7_u8; 64 << 20];
-            let summed =
-                std::thread::spawn(move || buffer.iter().map(|&byte| u64::from(byte)).sum::<u64>())
-                    .join()
-                    .unwrap();
+            let summed = std::thread::Builder::new()
+                .name("named-under-seccomp".into())
+                .spawn(move || buffer.iter().map(|&byte| u64::from(byte)).sum::<u64>())
+                .unwrap()
+                .join()
+                .unwrap();
+            // SAFETY: signal 0 to this process only checks permission.
+            assert_eq!(
+                unsafe { libc::kill(libc::getpid(), 0) },
+                -1,
+                "kill is not on the list"
+            );
+            let pid = std::process::id().cast_signed();
+            // SAFETY: as above, through the allowed own-process tgkill.
+            assert_eq!(unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, 0) }, 0);
             let elapsed = std::time::Instant::now().elapsed();
             (summed, elapsed < std::time::Duration::from_secs(1))
         });
@@ -209,6 +250,25 @@ mod tests {
         let mut reply = [0; 2];
         ours.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"ok");
+    }
+
+    #[test]
+    fn without_landlock_seccomp_refuses_openat_itself() {
+        let file = tempfile();
+        let open = std::thread::spawn(move || {
+            // SAFETY: integer arguments only.
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+                0
+            );
+            seccompiler::apply_filter(&allow_list(std::process::id(), false).unwrap()).unwrap();
+            std::fs::File::open(file.path())
+                .map(drop)
+                .map_err(|error| error.raw_os_error())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(open, Err(Some(libc::EPERM)));
     }
 
     #[test]
