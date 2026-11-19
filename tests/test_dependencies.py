@@ -29,6 +29,7 @@ def test_workspace_respects_headless_boundaries():
         ("lt-sched", "gpui-prebuilt", {"lt-sched reaches UI package gpui-prebuilt"}),
         ("lt-ui", "gpui-kit", set()),
         ("lt-app", "gpui", set()),
+        ("spike-a-windows-input", "gpui-kit", set()),
         (
             "lt-core",
             "image",
