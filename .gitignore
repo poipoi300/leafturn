@@ -2,3 +2,18 @@
 /ref/
 *.swp
 .DS_Store
+__pycache__/
+.venv/
+.env
+.idea/
+.zed/
+
+# Agent run artifacts (inspectable step workspaces; never committed)
+runs/
+
+# Test / coverage artifacts
+.coverage
+coverage.xml
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
