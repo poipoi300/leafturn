@@ -1,0 +1,562 @@
+//! Host-owned output and the checks every executor shares.
+//!
+//! The host derives an [`OutputContract`] from the session's description and
+//! the request, then hands the provider a [`FrameBuf`]. Built-in, Wasm and
+//! worker providers all write through the same checks, so a bad stride, a
+//! wrong size or a missing commit fails identically everywhere.
+
+use crate::provider::FrameSink;
+use crate::types::{
+    AlphaMode, DecodeTarget, Description, FrameShape, Limit, PixelFormat, ProviderError, Region,
+};
+
+/// The dimensions a decode must produce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpectedSize {
+    /// Exactly these dimensions.
+    Exact {
+        /// Required width.
+        width: u32,
+        /// Required height.
+        height: u32,
+    },
+    /// The longest edge at most `max_edge`, never larger than native.
+    Within {
+        /// Longest permitted edge.
+        max_edge: u32,
+        /// Native width.
+        width: u32,
+        /// Native height.
+        height: u32,
+    },
+}
+
+/// What the host accepts from one decode call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputContract {
+    /// Required dimensions.
+    pub size: ExpectedSize,
+    /// Required pixel format, as described.
+    pub format: PixelFormat,
+    /// Required alpha mode, as described.
+    pub alpha: AlphaMode,
+    /// Output bytes the host reserved for this call.
+    pub max_bytes: u64,
+}
+
+impl OutputContract {
+    /// Checks `target` and `index` against `description` and derives the
+    /// output the provider must produce.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] for a mode the session lacks, and
+    /// [`ProviderError::OutputRejected`] for an index or region outside the
+    /// source.
+    pub fn for_request(
+        description: &Description,
+        index: u32,
+        target: DecodeTarget,
+        max_bytes: u64,
+    ) -> Result<Self, ProviderError> {
+        if !description.modes.supports(&target) {
+            return Err(ProviderError::Unsupported);
+        }
+        let frames = u32::try_from(description.frames.len())
+            .map_err(|_| ProviderError::OutputRejected("frame count exceeds u32".into()))?;
+        let indices = frames.max(description.page_count).max(1);
+        if index >= indices {
+            return Err(ProviderError::OutputRejected(format!(
+                "index {index} outside {indices} frames or pages"
+            )));
+        }
+        let (width, height) = (description.width, description.height);
+        let size = match target {
+            DecodeTarget::Full => ExpectedSize::Exact { width, height },
+            DecodeTarget::Scaled(0) => {
+                return Err(ProviderError::OutputRejected("scaled edge of 0".into()));
+            }
+            DecodeTarget::Scaled(max_edge) => ExpectedSize::Within {
+                max_edge,
+                width,
+                height,
+            },
+            DecodeTarget::Region(region) => {
+                check_region(region, width, height)?;
+                ExpectedSize::Exact {
+                    width: region.width,
+                    height: region.height,
+                }
+            }
+        };
+        Ok(Self {
+            size,
+            format: description.format,
+            alpha: description.alpha,
+            max_bytes,
+        })
+    }
+
+    fn check(&self, shape: &FrameShape) -> Result<u64, ProviderError> {
+        if shape.format != self.format || shape.alpha != self.alpha {
+            return Err(ProviderError::OutputRejected(format!(
+                "shape {:?}/{:?} differs from described {:?}/{:?}",
+                shape.format, shape.alpha, self.format, self.alpha
+            )));
+        }
+        if shape.width == 0 || shape.height == 0 {
+            return Err(ProviderError::OutputRejected(format!(
+                "empty frame {}x{}",
+                shape.width, shape.height
+            )));
+        }
+        let fits = match self.size {
+            ExpectedSize::Exact { width, height } => shape.width == width && shape.height == height,
+            ExpectedSize::Within {
+                max_edge,
+                width,
+                height,
+            } => {
+                shape.width <= width
+                    && shape.height <= height
+                    && shape.width.max(shape.height) <= max_edge
+            }
+        };
+        if !fits {
+            return Err(ProviderError::OutputRejected(format!(
+                "{}x{} does not satisfy {:?}",
+                shape.width, shape.height, self.size
+            )));
+        }
+        let bytes = shape
+            .frame_bytes()
+            .ok_or_else(|| ProviderError::OutputRejected("frame size overflows u64".into()))?;
+        if bytes > self.max_bytes {
+            return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+        }
+        Ok(bytes)
+    }
+}
+
+fn check_region(region: Region, width: u32, height: u32) -> Result<(), ProviderError> {
+    let inside = region.width >= 1
+        && region.height >= 1
+        && region
+            .x
+            .checked_add(region.width)
+            .is_some_and(|right| right <= width)
+        && region
+            .y
+            .checked_add(region.height)
+            .is_some_and(|bottom| bottom <= height);
+    if inside {
+        Ok(())
+    } else {
+        Err(ProviderError::OutputRejected(format!(
+            "region {region:?} outside {width}x{height}"
+        )))
+    }
+}
+
+/// A committed frame: tightly packed rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// The validated shape.
+    pub shape: FrameShape,
+    /// `shape.height` rows of `shape.row_bytes()` bytes.
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum State {
+    Open,
+    Reserved {
+        shape: FrameShape,
+        row_bytes: usize,
+        pixels: Vec<u8>,
+        written: Vec<bool>,
+        remaining: u32,
+    },
+    Committed(Frame),
+    Rejected(ProviderError),
+}
+
+/// Host memory a provider writes one frame into.
+#[derive(Debug)]
+pub struct FrameBuf {
+    contract: OutputContract,
+    state: State,
+}
+
+impl FrameBuf {
+    /// An empty buffer that accepts only output matching `contract`.
+    #[must_use]
+    pub const fn new(contract: OutputContract) -> Self {
+        Self {
+            contract,
+            state: State::Open,
+        }
+    }
+
+    /// The contract this buffer enforces.
+    #[must_use]
+    pub const fn contract(&self) -> &OutputContract {
+        &self.contract
+    }
+
+    /// The committed frame.
+    ///
+    /// # Errors
+    ///
+    /// The first rejection, or [`ProviderError::OutputRejected`] when the
+    /// provider never committed.
+    pub fn finish(self) -> Result<Frame, ProviderError> {
+        match self.state {
+            State::Committed(frame) => Ok(frame),
+            State::Rejected(error) => Err(error),
+            State::Open | State::Reserved { .. } => Err(ProviderError::OutputRejected(
+                "decode returned without commit".into(),
+            )),
+        }
+    }
+
+    /// Rejection is sticky: once output breaks the contract the frame can
+    /// never be committed.
+    fn reject(&mut self, error: ProviderError) -> ProviderError {
+        self.state = State::Rejected(error.clone());
+        error
+    }
+}
+
+impl FrameSink for FrameBuf {
+    fn reserve(&mut self, shape: FrameShape) -> Result<(), ProviderError> {
+        match &self.state {
+            State::Open => {}
+            State::Rejected(error) => return Err(error.clone()),
+            State::Reserved { .. } | State::Committed(_) => {
+                let error = ProviderError::OutputRejected("reserve called twice".into());
+                return Err(self.reject(error));
+            }
+        }
+        let bytes = match self.contract.check(&shape) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(self.reject(error)),
+        };
+        let row_bytes = shape.row_bytes().and_then(|row| usize::try_from(row).ok());
+        let (Some(row_bytes), Ok(len)) = (row_bytes, usize::try_from(bytes)) else {
+            return Err(self.reject(ProviderError::LimitExceeded(Limit::OutputBytes)));
+        };
+        // The size is the provider's claim, bounded only by the caller's
+        // budget; failing the allocation must fail the call, not the host.
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(len).is_err() {
+            return Err(self.reject(ProviderError::LimitExceeded(Limit::Memory)));
+        }
+        pixels.resize(len, 0);
+        self.state = State::Reserved {
+            shape,
+            row_bytes,
+            pixels,
+            written: vec![false; shape.height as usize],
+            remaining: shape.height,
+        };
+        Ok(())
+    }
+
+    fn write_rows(&mut self, first_row: u32, data: &[u8]) -> Result<(), ProviderError> {
+        let State::Reserved {
+            shape,
+            row_bytes,
+            pixels,
+            written,
+            remaining,
+        } = &mut self.state
+        else {
+            let error = match &self.state {
+                State::Rejected(error) => return Err(error.clone()),
+                _ => ProviderError::OutputRejected("write outside a reservation".into()),
+            };
+            return Err(self.reject(error));
+        };
+        if data.is_empty() || !data.len().is_multiple_of(*row_bytes) {
+            let error = ProviderError::OutputRejected(format!(
+                "{} bytes is not a whole number of {}-byte rows",
+                data.len(),
+                row_bytes
+            ));
+            return Err(self.reject(error));
+        }
+        let rows = data.len() / *row_bytes;
+        let first = first_row as usize;
+        if first
+            .checked_add(rows)
+            .is_none_or(|end| end > shape.height as usize)
+        {
+            let error = ProviderError::OutputRejected(format!(
+                "rows {first}..{} outside height {}",
+                first + rows,
+                shape.height
+            ));
+            return Err(self.reject(error));
+        }
+        let start = first * *row_bytes;
+        pixels[start..start + data.len()].copy_from_slice(data);
+        for flag in &mut written[first..first + rows] {
+            if !*flag {
+                *flag = true;
+                *remaining -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), ProviderError> {
+        match std::mem::replace(&mut self.state, State::Open) {
+            State::Reserved {
+                shape,
+                pixels,
+                remaining: 0,
+                ..
+            } => {
+                self.state = State::Committed(Frame { shape, pixels });
+                Ok(())
+            }
+            State::Reserved { remaining, .. } => Err(self.reject(ProviderError::OutputRejected(
+                format!("commit with {remaining} rows unwritten"),
+            ))),
+            State::Rejected(error) => {
+                self.state = State::Rejected(error.clone());
+                Err(error)
+            }
+            State::Open | State::Committed(_) => Err(self.reject(ProviderError::OutputRejected(
+                "commit without a reservation".into(),
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DecodeModes;
+
+    fn description(width: u32, height: u32) -> Description {
+        Description {
+            width,
+            height,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Straight,
+            frames: Vec::new(),
+            page_count: 0,
+            orientation: 0,
+            icc_profile: None,
+            modes: DecodeModes {
+                full: true,
+                scaled: true,
+                region: true,
+            },
+            peak_working_set: 0,
+        }
+    }
+
+    fn shape(width: u32, height: u32) -> FrameShape {
+        FrameShape {
+            width,
+            height,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Straight,
+        }
+    }
+
+    fn full(width: u32, height: u32) -> FrameBuf {
+        let contract = OutputContract::for_request(
+            &description(width, height),
+            0,
+            DecodeTarget::Full,
+            u64::MAX,
+        )
+        .unwrap();
+        FrameBuf::new(contract)
+    }
+
+    fn rejected(result: Result<(), ProviderError>) -> String {
+        match result {
+            Err(ProviderError::OutputRejected(message)) => message,
+            other => panic!("expected OutputRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rows_written_in_any_order_commit_into_a_packed_frame() {
+        let mut buf = full(2, 3);
+        buf.reserve(shape(2, 3)).unwrap();
+        buf.write_rows(2, &[3; 8]).unwrap();
+        buf.write_rows(0, &[1; 16]).unwrap();
+        buf.write_rows(1, &[2; 8]).unwrap();
+        buf.commit().unwrap();
+        let frame = buf.finish().unwrap();
+        assert_eq!(frame.pixels, [[1; 8], [2; 8], [3; 8]].concat());
+        assert_eq!(frame.shape, shape(2, 3));
+    }
+
+    #[test]
+    fn partial_row_writes_are_rejected_as_a_bad_stride() {
+        let mut buf = full(2, 2);
+        buf.reserve(shape(2, 2)).unwrap();
+        assert!(rejected(buf.write_rows(0, &[0; 12])).contains("whole number"));
+        assert!(buf.write_rows(0, &[0; 8]).is_err(), "rejection is sticky");
+        assert!(buf.finish().is_err());
+    }
+
+    #[test]
+    fn rows_past_the_reservation_are_rejected() {
+        let mut buf = full(2, 2);
+        buf.reserve(shape(2, 2)).unwrap();
+        assert!(rejected(buf.write_rows(1, &[0; 16])).contains("outside height"));
+        let mut buf = full(2, 2);
+        buf.reserve(shape(2, 2)).unwrap();
+        assert!(rejected(buf.write_rows(u32::MAX, &[0; 8])).contains("outside height"));
+    }
+
+    #[test]
+    fn dimensions_other_than_requested_are_rejected() {
+        let mut buf = full(4, 4);
+        assert!(rejected(buf.reserve(shape(4, 5))).contains("does not satisfy"));
+    }
+
+    #[test]
+    fn format_other_than_described_is_rejected() {
+        let mut buf = full(4, 4);
+        let mut wrong = shape(4, 4);
+        wrong.format = PixelFormat::Bgra8;
+        assert!(rejected(buf.reserve(wrong)).contains("differs from described"));
+    }
+
+    #[test]
+    fn output_above_the_budget_is_a_limit_error() {
+        let contract =
+            OutputContract::for_request(&description(4, 4), 0, DecodeTarget::Full, 63).unwrap();
+        let mut buf = FrameBuf::new(contract);
+        assert_eq!(
+            buf.reserve(shape(4, 4)),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+    }
+
+    #[test]
+    fn an_unallocatable_reservation_fails_the_call() {
+        let mut buf = full(u32::MAX, 1 << 22);
+        assert_eq!(
+            buf.reserve(shape(u32::MAX, 1 << 22)),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        );
+    }
+
+    #[test]
+    fn decode_without_commit_is_an_error_not_a_blank_page() {
+        let mut buf = full(1, 1);
+        buf.reserve(shape(1, 1)).unwrap();
+        buf.write_rows(0, &[0; 4]).unwrap();
+        assert!(rejected(buf.finish().map(drop)).contains("without commit"));
+        assert!(rejected(full(1, 1).finish().map(drop)).contains("without commit"));
+    }
+
+    #[test]
+    fn commit_with_missing_rows_is_rejected() {
+        let mut buf = full(1, 2);
+        buf.reserve(shape(1, 2)).unwrap();
+        buf.write_rows(1, &[0; 4]).unwrap();
+        assert!(rejected(buf.commit()).contains("1 rows unwritten"));
+    }
+
+    #[test]
+    fn calls_out_of_order_are_rejected() {
+        let mut buf = full(1, 1);
+        assert!(rejected(buf.write_rows(0, &[0; 4])).contains("outside a reservation"));
+        let mut buf = full(1, 1);
+        assert!(rejected(buf.commit()).contains("without a reservation"));
+        let mut buf = full(1, 1);
+        buf.reserve(shape(1, 1)).unwrap();
+        assert!(rejected(buf.reserve(shape(1, 1))).contains("twice"));
+        assert!(
+            rejected(buf.commit()).contains("twice"),
+            "commit repeats the sticky error"
+        );
+        let mut buf = full(1, 1);
+        buf.reserve(shape(1, 1)).unwrap();
+        buf.write_rows(0, &[0; 4]).unwrap();
+        buf.commit().unwrap();
+        assert!(rejected(buf.commit()).contains("without a reservation"));
+        assert!(rejected(buf.reserve(shape(1, 1))).contains("without a reservation"));
+    }
+
+    #[test]
+    fn scaled_output_fits_the_edge_without_upscaling() {
+        let contract = OutputContract::for_request(
+            &description(100, 50),
+            0,
+            DecodeTarget::Scaled(40),
+            u64::MAX,
+        )
+        .unwrap();
+        assert!(FrameBuf::new(contract).reserve(shape(40, 20)).is_ok());
+        assert!(FrameBuf::new(contract).reserve(shape(41, 20)).is_err());
+        assert!(rejected(FrameBuf::new(contract).reserve(shape(0, 20))).contains("empty frame"));
+        let contract =
+            OutputContract::for_request(&description(10, 5), 0, DecodeTarget::Scaled(40), u64::MAX)
+                .unwrap();
+        assert!(
+            FrameBuf::new(contract).reserve(shape(20, 10)).is_err(),
+            "never above native"
+        );
+        assert!(
+            rejected(
+                OutputContract::for_request(&description(10, 5), 0, DecodeTarget::Scaled(0), 1)
+                    .map(drop)
+            )
+            .contains("edge of 0")
+        );
+    }
+
+    #[test]
+    fn requests_outside_the_source_are_rejected_before_decode() {
+        let source = description(10, 10);
+        let region = |x, y, width, height| {
+            DecodeTarget::Region(Region {
+                x,
+                y,
+                width,
+                height,
+            })
+        };
+        assert!(OutputContract::for_request(&source, 0, region(5, 5, 5, 5), 1).is_ok());
+        for target in [
+            region(6, 5, 5, 5),
+            region(0, 0, 0, 1),
+            region(u32::MAX, 0, 2, 1),
+        ] {
+            assert!(
+                rejected(OutputContract::for_request(&source, 0, target, 1).map(drop))
+                    .contains("outside")
+            );
+        }
+        assert!(
+            rejected(OutputContract::for_request(&source, 1, DecodeTarget::Full, 1).map(drop))
+                .contains("index 1")
+        );
+        let mut still = source;
+        still.modes.region = false;
+        assert_eq!(
+            OutputContract::for_request(&still, 0, region(0, 0, 1, 1), 1),
+            Err(ProviderError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn pages_and_frames_both_bound_the_index() {
+        let mut document = description(1, 1);
+        document.page_count = 3;
+        assert!(OutputContract::for_request(&document, 2, DecodeTarget::Full, 1).is_ok());
+        assert!(OutputContract::for_request(&document, 3, DecodeTarget::Full, 1).is_err());
+    }
+}

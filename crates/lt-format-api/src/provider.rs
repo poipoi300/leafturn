@@ -1,0 +1,131 @@
+//! The provider traits mirrored from `interface provider`, `source` and `output`.
+//!
+//! WIT resources become trait objects: `session` is [`Session`] (dropping it
+//! closes the session), `byte-source` is [`ByteSource`] and `frame-sink` is
+//! [`FrameSink`]. Adapters may fail where a WIT function cannot (a trapped
+//! guest, a dead worker), so `info` is cached at load and `probe` returns a
+//! `Result`.
+
+use crate::types::{
+    DecodeRequest, Description, FrameShape, ListPage, ProbeResult, ProviderError, ProviderInfo,
+    ReadError,
+};
+
+/// The largest `read-at` a provider may request.
+pub const MAX_READ_BYTES: u32 = 1 << 20;
+
+/// The largest head passed to `probe`.
+pub const MAX_PROBE_HEAD: usize = 64 << 10;
+
+/// Host-provided input with bounded positional reads.
+///
+/// `lt-source` owns the host's real sources behind its own IO-level trait;
+/// `lt-format-host::source` adapts sources to this provider-facing one. A
+/// worker executor needs an OS descriptor, so sources expose one when they
+/// have it.
+#[expect(
+    clippy::len_without_is_empty,
+    reason = "mirrors WIT `len`, which may be unknown"
+)]
+pub trait ByteSource: Send {
+    /// Total length when known.
+    fn len(&self) -> Option<u64>;
+
+    /// Reads up to `buf.len()` bytes at `offset`. `buf.len()` must not exceed
+    /// [`MAX_READ_BYTES`]. A short read means end of input.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::TooLarge`] for an oversized buffer, otherwise the
+    /// host's failure.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError>;
+
+    /// A read-only descriptor for the same bytes, when the source is backed
+    /// by one. Workers receive a duplicate; others never see it.
+    #[cfg(unix)]
+    fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        None
+    }
+}
+
+/// Host-owned output: `reserve`, then `write_rows`, then `commit`.
+pub trait FrameSink {
+    /// Declares the output once per decode.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::OutputRejected`] or [`ProviderError::LimitExceeded`]
+    /// when the shape breaks the request or the budget.
+    fn reserve(&mut self, shape: FrameShape) -> Result<(), ProviderError>;
+
+    /// Writes whole, tightly packed rows starting at `first_row`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::OutputRejected`] for a write that is not whole rows
+    /// or lies outside the reservation.
+    fn write_rows(&mut self, first_row: u32, pixels: &[u8]) -> Result<(), ProviderError>;
+
+    /// Seals the frame.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::OutputRejected`] when rows are missing.
+    fn commit(&mut self) -> Result<(), ProviderError>;
+}
+
+/// A format provider, whatever executes it.
+pub trait FormatProvider: Send {
+    /// Static identity.
+    fn info(&self) -> &ProviderInfo;
+
+    /// Classifies at most [`MAX_PROBE_HEAD`] bytes. Pure: performs no IO;
+    /// only logging may happen.
+    ///
+    /// # Errors
+    ///
+    /// Only executor failures; a provider that does not recognise the bytes
+    /// returns [`ProbeResult::NOT_MINE`].
+    fn probe(&mut self, head: &[u8], name_hint: Option<&str>)
+    -> Result<ProbeResult, ProviderError>;
+
+    /// Opens a session that owns `source` until it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Typed open failures; [`ProviderError::Unsupported`] lets the host try
+    /// the next candidate.
+    fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError>;
+}
+
+/// An open source. Dropping it closes the session.
+pub trait Session: Send {
+    /// Reports dimensions, frames, pages and decode modes.
+    ///
+    /// # Errors
+    ///
+    /// Typed failures.
+    fn describe(&mut self) -> Result<Description, ProviderError>;
+
+    /// Writes the requested output into `sink`.
+    ///
+    /// # Errors
+    ///
+    /// Typed failures, including any error `sink` returned.
+    fn decode(
+        &mut self,
+        request: &DecodeRequest,
+        sink: &mut dyn FrameSink,
+    ) -> Result<(), ProviderError>;
+
+    /// Lists up to `limit` members starting at `cursor`; containers only.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] unless the session is a container or
+    /// document.
+    fn list(&mut self, cursor: u64, limit: u32) -> Result<ListPage, ProviderError> {
+        let _ = (cursor, limit);
+        Err(ProviderError::Unsupported)
+    }
+}

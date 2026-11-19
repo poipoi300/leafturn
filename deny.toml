@@ -24,8 +24,11 @@ ignore = [
 # scratch crate passed cargo-deny with the SPDX terms listed below.
 # GPL/LGPL alternatives need no exception. For MPL files, ship notices
 # and tell binary recipients where to obtain the covered source.
+# 2026-11-19, spike D: Wasmtime and Cranelift are licensed only as
+# Apache-2.0 WITH LLVM-exception. The exception grants extra permission for
+# compiled output and removes no Apache-2.0 right, so it is admitted as is.
 allow = [
-    "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0",
+    "0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0",
     "ISC", "MIT", "MPL-2.0", "Unicode-3.0", "Zlib",
 ]
 

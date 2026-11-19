@@ -1,0 +1,13 @@
+[package]
+name = "lt-fault-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lt-fault = { path = "../lt-fault", version = "0.1.0" }
+lt-format-guest = { path = "../lt-format-guest", version = "0.1.0" }
+
+[lints]
+workspace = true
