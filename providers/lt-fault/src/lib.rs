@@ -42,11 +42,15 @@ pub enum Mode {
     Crash,
     /// An archive of [`ENTRIES`] members.
     List,
+    /// A listing that ignores its limit and never advances.
+    BadList,
+    /// A description with EXIF orientation 9.
+    BadDescribe,
 }
 
 impl Mode {
     /// Every mode and its source spelling.
-    pub const ALL: [(Self, &'static str); 10] = [
+    pub const ALL: [(Self, &'static str); 12] = [
         (Self::Tile, "tile"),
         (Self::Loop, "loop"),
         (Self::ProbeLoop, "probe-loop"),
@@ -57,6 +61,8 @@ impl Mode {
         (Self::NoCommit, "no-commit"),
         (Self::Crash, "crash"),
         (Self::List, "list"),
+        (Self::BadList, "bad-list"),
+        (Self::BadDescribe, "bad-describe"),
     ];
 
     /// The source bytes that select this mode.
@@ -122,7 +128,7 @@ impl FormatProvider for FaultProvider {
         if mode == Mode::ProbeLoop {
             spin();
         }
-        let media = if mode == Mode::List {
+        let media = if matches!(mode, Mode::List | Mode::BadList) {
             MediaClass::Archive
         } else {
             MediaClass::Still
@@ -162,7 +168,7 @@ impl FaultSession {
             alpha: AlphaMode::Opaque,
             frames: Vec::new(),
             page_count: 0,
-            orientation: 0,
+            orientation: if self.mode == Mode::BadDescribe { 9 } else { 0 },
             icc_profile: None,
             modes: DecodeModes {
                 full: true,
@@ -247,15 +253,16 @@ impl Session for FaultSession {
                 write_tile(sink)
             }
             Mode::Crash => std::process::abort(),
-            Mode::List => Err(ProviderError::Unsupported),
+            Mode::List | Mode::BadList | Mode::BadDescribe => Err(ProviderError::Unsupported),
         }
     }
 
     fn list(&mut self, cursor: u64, limit: u32) -> Result<ListPage, ProviderError> {
-        if self.mode != Mode::List {
-            return Err(ProviderError::Unsupported);
-        }
-        let end = cursor.saturating_add(u64::from(limit)).min(ENTRIES);
+        let end = match self.mode {
+            Mode::List => cursor.saturating_add(u64::from(limit)).min(ENTRIES),
+            Mode::BadList => cursor + u64::from(limit) + 1,
+            _ => return Err(ProviderError::Unsupported),
+        };
         let entries = (cursor..end)
             .map(|token| Entry {
                 token,
@@ -267,10 +274,11 @@ impl Session for FaultSession {
                 access: AccessClass::Random,
             })
             .collect();
-        Ok(ListPage {
-            entries,
-            next: (end < ENTRIES).then_some(end),
-        })
+        let next = match self.mode {
+            Mode::BadList => Some(cursor),
+            _ => (end < ENTRIES).then_some(end),
+        };
+        Ok(ListPage { entries, next })
     }
 }
 
@@ -387,6 +395,23 @@ mod tests {
         assert_eq!(
             self::session(Mode::Tile).list(0, 1),
             Err(ProviderError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn contract_breaking_modes_break_it_as_documented() {
+        let page = session(Mode::BadList).list(4, 2).unwrap();
+        assert_eq!((page.entries.len(), page.next), (3, Some(4)));
+        assert_eq!(
+            session(Mode::BadDescribe).describe().unwrap().orientation,
+            9
+        );
+        assert_eq!(
+            FaultProvider::default()
+                .probe(&Mode::BadList.source(), None)
+                .unwrap()
+                .media,
+            MediaClass::Archive
         );
     }
 

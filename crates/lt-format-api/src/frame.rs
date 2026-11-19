@@ -246,10 +246,17 @@ impl FrameSink for FrameBuf {
         let (Some(row_bytes), Ok(len)) = (row_bytes, usize::try_from(bytes)) else {
             return Err(self.reject(ProviderError::LimitExceeded(Limit::OutputBytes)));
         };
+        // The size is the provider's claim, bounded only by the caller's
+        // budget; failing the allocation must fail the call, not the host.
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(len).is_err() {
+            return Err(self.reject(ProviderError::LimitExceeded(Limit::Memory)));
+        }
+        pixels.resize(len, 0);
         self.state = State::Reserved {
             shape,
             row_bytes,
-            pixels: vec![0; len],
+            pixels,
             written: vec![false; shape.height as usize],
             remaining: shape.height,
         };
@@ -433,6 +440,15 @@ mod tests {
         assert_eq!(
             buf.reserve(shape(4, 4)),
             Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+    }
+
+    #[test]
+    fn an_unallocatable_reservation_fails_the_call() {
+        let mut buf = full(u32::MAX, 1 << 22);
+        assert_eq!(
+            buf.reserve(shape(u32::MAX, 1 << 22)),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
         );
     }
 

@@ -80,6 +80,9 @@ pub enum RunError {
     /// A worker or component did not start.
     #[error("{0}: {1}")]
     Start(&'static str, String),
+    /// A cutoff scenario ended other than as expected.
+    #[error("{0}: expected {1}, got {2}")]
+    Unexpected(&'static str, String, String),
     /// The results file could not be written.
     #[error("writing results: {0}")]
     Io(#[from] std::io::Error),
@@ -89,8 +92,10 @@ fn worker_spec(program: &Path, executor: Executor) -> WorkerSpec {
     let mut spec = WorkerSpec::new(program.to_path_buf());
     if executor == Executor::WasmInWorker {
         // Wasmtime reserves gigabytes of address space per linear memory,
-        // so an RLIMIT_AS cap stops instantiation; see the report.
+        // so an RLIMIT_AS cap stops instantiation, and it starts threads
+        // before the worker could confine itself; see the report.
         spec.memory_bytes = None;
+        spec.confine = false;
     }
     spec
 }
@@ -401,9 +406,10 @@ pub fn cutoffs(
             for _ in 0..count {
                 let (elapsed, result) = run()?;
                 if result != Err(expected.clone()) {
-                    return Err(RunError::Provider(
+                    return Err(RunError::Unexpected(
                         label,
-                        result.err().unwrap_or(ProviderError::Unsupported),
+                        format!("{expected:?}"),
+                        format!("{result:?}"),
                     ));
                 }
                 times.push(elapsed);
@@ -458,9 +464,17 @@ pub fn cutoffs(
         Box::new(|| {
             let mut worker = start(fault_spec())?;
             let crashed = decode_fault(&mut worker, Mode::Crash);
-            let (elapsed, probed) =
-                elapsed_error(|| worker.probe(&Mode::Tile.source(), None).map(drop));
-            Ok((elapsed, probed.and(crashed)))
+            let started = Instant::now();
+            let probed = worker.probe(&Mode::Tile.source(), None);
+            let elapsed = started.elapsed();
+            match probed {
+                Ok(verdict) if verdict.score > 0 => Ok((elapsed, crashed)),
+                other => Err(RunError::Unexpected(
+                    "probe after crash",
+                    "a recognising probe".into(),
+                    format!("{other:?}"),
+                )),
+            }
         }),
         ProviderError::WorkerGone,
     )?;

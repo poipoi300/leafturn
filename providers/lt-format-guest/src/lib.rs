@@ -64,15 +64,18 @@ impl<P: FormatProvider + Default + 'static> exports::Guest for Bridge<P> {
     }
 
     fn probe(head: Vec<u8>, name_hint: Option<String>) -> wit::ProbeResult {
-        // A provider's probe cannot fail inside the guest; only executors can.
-        with_provider::<P, _>(|provider| provider.probe(&head, name_hint.as_deref())).map_or(
-            wit::ProbeResult {
-                score: 0,
-                media: wit::MediaClass::Still,
-                access: wit::AccessClass::Random,
-            },
-            convert::probe_into,
-        )
+        // WIT probes cannot fail, so a provider error becomes "not mine" and
+        // a log line the host can show in "Open with".
+        match with_provider::<P, _>(|provider| provider.probe(&head, name_hint.as_deref())) {
+            Ok(verdict) => convert::probe_into(verdict),
+            Err(error) => {
+                log(
+                    lt_format_api::Level::Warn,
+                    &format!("probe failed: {error}"),
+                );
+                convert::probe_into(lt_format_api::ProbeResult::NOT_MINE)
+            }
+        }
     }
 
     fn open(source: source::ByteSource) -> Result<exports::Session, wit::ProviderError> {

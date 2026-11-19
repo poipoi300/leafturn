@@ -17,8 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use lt_format_api::transport::Channel;
@@ -26,8 +25,8 @@ use lt_format_api::wire::{
     Confinement, HostMessage, PROTOCOL_VERSION, WORKER_FD, WORKER_FD_ENV, WireError, WorkerMessage,
 };
 use lt_format_api::{
-    ByteSource, DecodeRequest, Description, FormatProvider, FrameShape, FrameSink, Level, Limit,
-    ListPage, MAX_READ_BYTES, ProbeResult, ProviderError, ProviderInfo, Session,
+    ByteSource, DecodeRequest, Description, FormatProvider, FrameShape, FrameSink, Limit, ListPage,
+    MAX_READ_BYTES, ProbeResult, ProviderError, ProviderInfo, Session,
 };
 use memmap2::Mmap;
 use rustix::fs::{MemfdFlags, SealFlags};
@@ -36,9 +35,6 @@ use crate::deadline::CallDeadlines;
 
 /// Bytes of worker stderr kept for diagnostics (PLAN §6.3).
 const STDERR_TAIL: usize = 4 << 10;
-
-/// Log lines kept between [`WorkerProvider::take_logs`] calls.
-const LOG_LINES: usize = 256;
 
 /// How to start and police one worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +89,24 @@ pub enum StartError {
     /// A restarted worker reported a different provider.
     #[error("worker now reports {0}, expected {1}")]
     Identity(String, String),
+    /// Confinement was required and is not in force.
+    #[error("worker is not confined: {0:?}")]
+    Unconfined(Confinement),
+}
+
+/// Whether the kernel shows `child` with no-new-privs and a seccomp filter.
+/// The worker's own report covers Landlock, which `/proc` does not show.
+fn kernel_confined(child: &Child) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", child.id())) else {
+        return false;
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+    };
+    field("NoNewPrivs:") == Some("1") && field("Seccomp:") == Some("2")
 }
 
 /// Counters a host reads for diagnostics and measurement.
@@ -117,7 +131,7 @@ struct Process {
     channel: Channel,
     arena: Mmap,
     stderr: Arc<Mutex<VecDeque<u8>>>,
-    reader: Option<JoinHandle<()>>,
+    reader: Option<mpsc::Receiver<()>>,
 }
 
 /// How long a worker may take to exit after its connection closes.
@@ -151,10 +165,11 @@ impl Process {
         // and either way the process is reaped below.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The pipe reaches end of file once every holder exits. A grandchild
+        // of an unconfined worker could keep it open, so the reader gets a
+        // grace period and is otherwise left to finish on its own.
         if let Some(reader) = self.reader.take() {
-            reader
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let _ = reader.recv_timeout(STDERR_GRACE);
         }
         let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
         String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<_>>()).into_owned()
@@ -169,7 +184,6 @@ struct Supervisor {
     restart_at: Option<Instant>,
     next_session: u32,
     stats: WorkerStats,
-    logs: VecDeque<(Level, String)>,
 }
 
 fn lock(shared: &Mutex<Supervisor>) -> MutexGuard<'_, Supervisor> {
@@ -190,6 +204,41 @@ fn arena(bytes: u64) -> std::io::Result<(File, Mmap)> {
     let map = unsafe { Mmap::map(&file)? };
     Ok((file, map))
 }
+
+/// A spawn request for the spawner thread.
+type SpawnRequest = (Command, mpsc::SyncSender<std::io::Result<Child>>);
+
+/// Spawns `command` from one thread that lives as long as the process.
+///
+/// `PR_SET_PDEATHSIG` fires when the *thread* that forked the child exits,
+/// so a worker started from a short-lived loader or pool thread would die
+/// with that thread. The spawner thread never exits: its sender is a static.
+fn spawn_child(command: Command) -> std::io::Result<Child> {
+    static SPAWNER: OnceLock<mpsc::Sender<SpawnRequest>> = OnceLock::new();
+    let spawner = SPAWNER.get_or_init(|| {
+        let (sender, requests) = mpsc::channel::<SpawnRequest>();
+        std::thread::Builder::new()
+            .name("lt-worker-spawner".into())
+            .spawn(move || {
+                for (mut command, reply) in requests {
+                    // The requester blocks on this reply, so it is listening.
+                    let _ = reply.send(command.spawn());
+                }
+            })
+            .expect("the spawner thread starts");
+        sender
+    });
+    let (reply, spawned) = mpsc::sync_channel(1);
+    spawner
+        .send((command, reply))
+        .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?;
+    spawned
+        .recv()
+        .map_err(|_| std::io::Error::other("worker spawner thread is gone"))?
+}
+
+/// How long `stop` waits for the stderr reader to see end of file.
+const STDERR_GRACE: Duration = Duration::from_millis(100);
 
 fn drain(mut stderr: impl Read, tail: &Mutex<VecDeque<u8>>) {
     let mut chunk = [0; 1024];
@@ -251,12 +300,18 @@ impl Supervisor {
                 Ok(())
             });
         }
-        let mut child = command.spawn()?;
+        let mut child = spawn_child(command)?;
         drop(theirs);
         let stderr = Arc::new(Mutex::new(VecDeque::new()));
         let reader = child.stderr.take().map(|pipe| {
             let tail = Arc::clone(&stderr);
-            std::thread::spawn(move || drain(pipe, &tail))
+            let (done, finished) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                drain(pipe, &tail);
+                // `stop` may have stopped waiting; nobody needs to hear this.
+                let _ = done.send(());
+            });
+            finished
         });
         let process = Process {
             child,
@@ -304,6 +359,11 @@ impl Supervisor {
         {
             process.stop();
             return Err(StartError::Identity(info.id, known.id.clone()));
+        }
+        if self.spec.confine && !(confinement.landlock_abi >= 1 && kernel_confined(&process.child))
+        {
+            process.stop();
+            return Err(StartError::Unconfined(confinement));
         }
         self.info = Some(info);
         self.stats.confinement = confinement;
@@ -364,46 +424,41 @@ impl Supervisor {
         self.ensure_running()?;
         let deadline = Instant::now() + deadline;
         let mut output = Output::default();
-        let result = loop {
-            let process = self.process.as_ref().expect("running");
-            let send = match (output.sent, fd) {
-                (true, _) => Ok(()),
-                (false, Some(fd)) => process.channel.send(request, &[fd]),
-                (false, None) => process.channel.send(request, &[]),
-            };
-            output.sent = true;
-            let step = send.and_then(|()| process.channel.recv::<WorkerMessage>(Some(deadline)));
-            let message = match step {
-                Ok((message, fds)) if fds.is_empty() => message,
-                Ok(_) => break Err(WireError::Protocol("worker sent a descriptor")),
-                Err(error) => break Err(error),
-            };
-            let reply = match message {
-                WorkerMessage::Log { level, message } => {
-                    if self.logs.len() == LOG_LINES {
-                        self.logs.pop_front();
-                    }
-                    self.logs.push_back((level, message));
-                    continue;
-                }
-                WorkerMessage::Reserve(shape) => {
-                    output.reserve(sink.as_deref_mut(), &shape, process.arena.len())
-                }
-                WorkerMessage::WriteRows { first_row, bytes } => {
-                    output.write_rows(sink.as_deref_mut(), first_row, bytes, &process.arena)
-                }
-                WorkerMessage::Commit => output.commit(sink.as_deref_mut()),
-                terminal => break Ok(terminal),
-            };
-            match reply {
-                Some(reply) => {
-                    if let Err(error) = process.channel.send(&HostMessage::SinkReply(reply), &[]) {
-                        break Err(error);
-                    }
-                }
-                None => break Err(WireError::Protocol("sink call outside decode")),
-            }
+        let process = self.process.as_ref().expect("running");
+        let fds: &[BorrowedFd<'_>] = match &fd {
+            Some(fd) => std::slice::from_ref(fd),
+            None => &[],
         };
+        let sent = process.channel.send(request, fds);
+        let result = sent.and_then(|()| {
+            loop {
+                let message = match process.channel.recv::<WorkerMessage>(Some(deadline)) {
+                    Ok((message, fds)) if fds.is_empty() => message,
+                    Ok(_) => break Err(WireError::Protocol("worker sent a descriptor")),
+                    Err(error) => break Err(error),
+                };
+                let reply = match message {
+                    WorkerMessage::Reserve(shape) => {
+                        output.reserve(sink.as_deref_mut(), &shape, process.arena.len())
+                    }
+                    WorkerMessage::WriteRows { first_row, bytes } => {
+                        output.write_rows(sink.as_deref_mut(), first_row, bytes, &process.arena)
+                    }
+                    WorkerMessage::Commit => output.commit(sink.as_deref_mut()),
+                    terminal => break Ok(terminal),
+                };
+                match reply {
+                    Some(reply) => {
+                        if let Err(error) =
+                            process.channel.send(&HostMessage::SinkReply(reply), &[])
+                        {
+                            break Err(error);
+                        }
+                    }
+                    None => break Err(WireError::Protocol("sink call outside decode")),
+                }
+            }
+        });
         result.map_err(|error| self.fail(&error))
     }
 
@@ -416,7 +471,6 @@ impl Supervisor {
 /// Host-side state of one decode's output.
 #[derive(Default)]
 struct Output {
-    sent: bool,
     row_bytes: Option<u64>,
     rejected: Option<ProviderError>,
 }
@@ -465,7 +519,8 @@ impl Output {
             return Some(Err(error.clone()));
         }
         let Some(row_bytes) = self.row_bytes else {
-            return Some(self.settle(sink.write_rows(first_row, &[])));
+            let outside = ProviderError::OutputRejected("write outside a reservation".into());
+            return Some(self.settle(Err(outside)));
         };
         let range = row_bytes
             .checked_mul(u64::from(first_row))
@@ -534,7 +589,6 @@ impl WorkerProvider {
             restart_at: None,
             next_session: 0,
             stats: WorkerStats::default(),
-            logs: VecDeque::new(),
         };
         supervisor.spawn()?;
         let info = supervisor.info.clone().expect("spawn records the identity");
@@ -557,12 +611,6 @@ impl WorkerProvider {
             .process
             .as_ref()
             .map(|process| process.child.id())
-    }
-
-    /// Takes the log lines kept so far.
-    #[must_use]
-    pub fn take_logs(&self) -> Vec<(Level, String)> {
-        lock(&self.shared).logs.drain(..).collect()
     }
 }
 
@@ -621,9 +669,19 @@ impl FormatProvider for WorkerProvider {
     fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
         let len = source.len();
         let fd = match source.descriptor() {
-            Some(fd) => fd
-                .try_clone_to_owned()
-                .map_err(|error| ProviderError::DependencyMissing(error.to_string()))?,
+            Some(fd) => {
+                // Seccomp allows write on held descriptors, so a writable one
+                // would hand the worker the user's file.
+                let mode = rustix::fs::fcntl_getfl(fd)
+                    .map_err(|error| ProviderError::DependencyMissing(error.to_string()))?;
+                if mode & rustix::fs::OFlags::ACCMODE != rustix::fs::OFlags::RDONLY {
+                    return Err(ProviderError::DependencyMissing(
+                        "source descriptor is writable".into(),
+                    ));
+                }
+                fd.try_clone_to_owned()
+                    .map_err(|error| ProviderError::DependencyMissing(error.to_string()))?
+            }
             None => spool(&*source, lock(&self.shared).spec.spool_bytes)?,
         };
         let mut session = WorkerSession {
@@ -676,7 +734,7 @@ impl Session for WorkerSession {
         let session = self.remote(&mut supervisor)?;
         let deadline = supervisor.spec.deadlines.open;
         match supervisor.exchange(&HostMessage::Describe { session }, None, deadline, None)? {
-            WorkerMessage::Described(result) => result,
+            WorkerMessage::Described(result) => result?.checked(),
             _ => Err(supervisor.violation("describe answered out of turn")),
         }
     }
@@ -715,7 +773,7 @@ impl Session for WorkerSession {
             deadline,
             None,
         )? {
-            WorkerMessage::Listed(result) => result,
+            WorkerMessage::Listed(result) => result?.checked(cursor, limit),
             _ => Err(supervisor.violation("list answered out of turn")),
         }
     }

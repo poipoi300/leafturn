@@ -85,3 +85,18 @@ fn a_guest_that_fails_to_load_ends_the_worker() {
         std::process::ExitCode::FAILURE
     );
 }
+
+#[test]
+fn a_worker_required_to_confine_that_cannot_is_refused() {
+    use lt_format_host::worker::{StartError, WorkerProvider, WorkerSpec};
+    // The Wasm worker starts Wasmtime's threads before its hello, so it never
+    // confines; a spec that requires confinement must not accept it.
+    let mut spec = WorkerSpec::new(workers().wasm_fault);
+    spec.memory_bytes = None;
+    match WorkerProvider::start(spec) {
+        Err(StartError::Unconfined(confinement)) => {
+            assert!(!confinement.seccomp, "{confinement:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+}

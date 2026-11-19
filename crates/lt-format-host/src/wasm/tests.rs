@@ -64,3 +64,41 @@ fn the_ticker_idles_without_calls_and_stops_with_the_runtime() {
     assert!(format!("{runtime:?}").contains("cache_dir"));
     drop(runtime);
 }
+
+#[test]
+fn guest_logs_are_bounded_per_call_and_in_total() {
+    let mut state = State {
+        table: ResourceTable::new(),
+        limiter: GuestLimiter {
+            limits: GuestLimits::default(),
+            peak_memory: 0,
+        },
+        sink: SinkSlot(None),
+        imports: 0,
+        logs: std::collections::VecDeque::new(),
+        logs_this_call: 0,
+    };
+    for call in 0..10 {
+        state.logs_this_call = 0;
+        for line in 0..100 {
+            log::Host::log(
+                &mut state,
+                log::Level::Info,
+                format!("{call}:{line}:{}", "é".repeat(LOG_LINE_BYTES)),
+            );
+        }
+    }
+    assert_eq!(state.imports, 1000);
+    assert_eq!(state.logs.len(), LOG_LINES_KEPT);
+    assert!(
+        state
+            .logs
+            .iter()
+            .all(|(_, line)| line.len() <= LOG_LINE_BYTES)
+    );
+    assert!(
+        state.logs.back().unwrap().1.starts_with("9:49:"),
+        "each call keeps its first lines, newest last"
+    );
+    assert!(state.sink().is_err(), "no sink outside decode");
+}

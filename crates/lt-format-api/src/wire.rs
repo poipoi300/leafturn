@@ -14,8 +14,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::types::{
-    DecodeRequest, Description, FrameShape, Level, ListPage, ProbeResult, ProviderError,
-    ProviderInfo,
+    DecodeRequest, Description, FrameShape, ListPage, ProbeResult, ProviderError, ProviderInfo,
 };
 
 /// The descriptor number a supervisor places the connection on.
@@ -136,13 +135,6 @@ pub enum WorkerMessage {
     Decoded(Result<(), ProviderError>),
     /// Reply to [`HostMessage::List`].
     Listed(Result<ListPage, ProviderError>),
-    /// `log.log`; may arrive before any reply.
-    Log {
-        /// Severity.
-        level: Level,
-        /// The line.
-        message: String,
-    },
 }
 
 /// Protocol failures. Any of these ends the connection.
@@ -256,10 +248,6 @@ mod tests {
             format: PixelFormat::Rgba8,
             alpha: AlphaMode::Opaque,
         }));
-        round_trip(&WorkerMessage::Log {
-            level: Level::Warn,
-            message: "hi".into(),
-        });
     }
 
     #[test]

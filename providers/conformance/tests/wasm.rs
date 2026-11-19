@@ -256,11 +256,35 @@ fn a_ten_thousand_entry_listing_pages_without_guest_memory_growth() {
 fn sessions_close_when_dropped() {
     let runtime = runtime();
     let mut wasm = load(&runtime, PNG_GUEST, WasmConfig::default());
+    let bytes: Arc<[u8]> = fixtures::png(8, 8).into();
     for _ in 0..200 {
-        let session = wasm.open(memory(fixtures::png(8, 8))).unwrap();
+        let session = wasm
+            .open(Box::new(MemorySource(Arc::clone(&bytes))))
+            .unwrap();
+        assert_eq!(Arc::strong_count(&bytes), 2, "the guest holds the source");
         drop(session);
+        assert_eq!(
+            Arc::strong_count(&bytes),
+            1,
+            "dropping the session released it"
+        );
     }
     assert_eq!(wasm.stats().poisons, 0);
+}
+
+#[test]
+fn untrusted_pages_and_descriptions_are_checked_at_the_boundary() {
+    let runtime = runtime();
+    let mut wasm = load(&runtime, FAULT_GUEST, WasmConfig::default());
+    let mut listing = wasm.open(memory(Mode::BadList.source())).unwrap();
+    assert_eq!(
+        listing.list(4, 2),
+        Err(ProviderError::LimitExceeded(Limit::Entries))
+    );
+    let mut described = wasm.open(memory(Mode::BadDescribe.source())).unwrap();
+    assert!(
+        matches!(described.describe(), Err(ProviderError::OutputRejected(message)) if message.contains("orientation 9"))
+    );
 }
 
 #[test]

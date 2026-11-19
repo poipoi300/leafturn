@@ -117,6 +117,10 @@ impl ReadMeter {
 }
 
 /// Counts reads and enforces a per-session byte budget.
+///
+/// A worker reads the forwarded descriptor directly, so neither the count
+/// nor the budget covers worker executors; their limits are the call
+/// deadlines and the worker's own caps.
 pub struct MeteredSource {
     inner: Box<dyn ByteSource>,
     meter: Arc<ReadMeter>,

@@ -199,6 +199,23 @@ pub struct Description {
     pub peak_working_set: u64,
 }
 
+impl Description {
+    /// Checks what an untrusted executor reported.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::OutputRejected`] for an orientation outside 0..=8.
+    pub fn checked(self) -> Result<Self, ProviderError> {
+        if self.orientation > 8 {
+            return Err(ProviderError::OutputRejected(format!(
+                "orientation {} outside 0..=8",
+                self.orientation
+            )));
+        }
+        Ok(self)
+    }
+}
+
 /// A rectangle in native pixel coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Region {
@@ -267,6 +284,26 @@ pub struct ListPage {
     pub entries: Vec<Entry>,
     /// Cursor for the next page, absent at the end.
     pub next: Option<u64>,
+}
+
+impl ListPage {
+    /// Checks a page an untrusted executor returned for `list(cursor, limit)`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::LimitExceeded`] for more than `limit` entries and
+    /// [`ProviderError::OutputRejected`] for a cursor that does not advance.
+    pub fn checked(self, cursor: u64, limit: u32) -> Result<Self, ProviderError> {
+        if self.entries.len() > limit as usize {
+            return Err(ProviderError::LimitExceeded(Limit::Entries));
+        }
+        if self.next.is_some_and(|next| next <= cursor) {
+            return Err(ProviderError::OutputRejected(format!(
+                "listing cursor {cursor} did not advance"
+            )));
+        }
+        Ok(self)
+    }
 }
 
 /// Which budget a call exceeded.
@@ -361,4 +398,60 @@ pub enum Level {
     Info,
     /// Developer detail.
     Debug,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry() -> Entry {
+        Entry {
+            token: 0,
+            raw_name: Vec::new(),
+            encoding_hint: None,
+            kind: EntryKind::File,
+            size: None,
+            packed_size: None,
+            access: AccessClass::Random,
+        }
+    }
+
+    #[test]
+    fn pages_beyond_their_limit_or_with_a_stuck_cursor_are_refused() {
+        let page = |entries, next| ListPage {
+            entries: vec![entry(); entries],
+            next,
+        };
+        assert!(page(2, Some(7)).checked(5, 2).is_ok());
+        assert!(page(0, None).checked(5, 2).is_ok());
+        assert_eq!(
+            page(3, None).checked(0, 2),
+            Err(ProviderError::LimitExceeded(Limit::Entries))
+        );
+        assert!(matches!(
+            page(1, Some(5)).checked(5, 2),
+            Err(ProviderError::OutputRejected(_))
+        ));
+    }
+
+    #[test]
+    fn orientations_outside_exif_are_refused() {
+        let description = |orientation| Description {
+            width: 1,
+            height: 1,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Opaque,
+            frames: Vec::new(),
+            page_count: 0,
+            orientation,
+            icc_profile: None,
+            modes: DecodeModes::default(),
+            peak_working_set: 0,
+        };
+        assert!(description(8).checked().is_ok());
+        assert!(matches!(
+            description(9).checked(),
+            Err(ProviderError::OutputRejected(_))
+        ));
+    }
 }

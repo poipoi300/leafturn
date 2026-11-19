@@ -18,6 +18,7 @@ serde_json = "1.0.154"
 thiserror = "2.0.21"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0" }
 tempfile = "3.27.0"
 
 [lints]

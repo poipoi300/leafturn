@@ -53,8 +53,9 @@ const ALLOWED_IMPORTS: [&str; 4] = [
 /// The interface every provider component exports.
 const PROVIDER_EXPORT: &str = "lt:format/provider";
 
-/// Log lines kept per call, and bytes kept per line.
+/// Log lines kept per call, lines kept until taken, and bytes per line.
 const LOG_LINES_PER_CALL: usize = 50;
+const LOG_LINES_KEPT: usize = 256;
 const LOG_LINE_BYTES: usize = 8 << 10;
 
 /// Per-instance resource caps.
@@ -315,14 +316,17 @@ impl WasmRuntime {
         if !cache_hit {
             let artifact = self.engine.precompile_component(wasm).map_err(failed)?;
             std::fs::create_dir_all(dir).map_err(|error| LoadError::Compile(error.to_string()))?;
-            let partial = path.with_extension(format!("{}.partial", std::process::id()));
-            std::fs::write(&partial, artifact)
-                .and_then(|()| std::fs::rename(&partial, &path))
-                .map_err(|error| LoadError::Compile(error.to_string()))?;
+            // A uniquely named temporary file renamed into place keeps
+            // concurrent loads of one component from sharing a partial file.
+            let io = |error: std::io::Error| LoadError::Compile(error.to_string());
+            let mut partial = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+            std::io::Write::write_all(&mut partial, &artifact).map_err(io)?;
+            partial.persist(&path).map_err(|error| io(error.error))?;
         }
         // SAFETY: the file is named by the SHA-256 of the component it was
         // compiled from and the engine compatibility hash, and lives in the
-        // application's private cache, which only this function writes.
+        // application's private cache, which only this function writes, each
+        // file whole by rename.
         let component =
             unsafe { Component::deserialize_file(&self.engine, &path) }.map_err(failed)?;
         Ok((component, cache_hit))
@@ -462,7 +466,7 @@ pub struct State {
     limiter: GuestLimiter,
     sink: SinkSlot,
     imports: u64,
-    logs: Vec<(Level, String)>,
+    logs: std::collections::VecDeque<(Level, String)>,
     logs_this_call: usize,
 }
 
@@ -497,7 +501,10 @@ impl log::Host for State {
                 .unwrap_or(0);
             message.truncate(cut);
         }
-        self.logs.push((convert::level(level), message));
+        if self.logs.len() == LOG_LINES_KEPT {
+            self.logs.pop_front();
+        }
+        self.logs.push_back((convert::level(level), message));
     }
 }
 
@@ -603,7 +610,7 @@ impl Instance {
                 },
                 sink: SinkSlot(None),
                 imports: 0,
-                logs: Vec::new(),
+                logs: std::collections::VecDeque::new(),
                 logs_this_call: 0,
             };
             let mut store = Store::new(&self.runtime.engine, state);
@@ -723,7 +730,7 @@ impl WasmProvider {
         lock(&self.inner)
             .live
             .as_mut()
-            .map(|live| std::mem::take(&mut live.store.data_mut().logs))
+            .map(|live| live.store.data_mut().logs.drain(..).collect())
             .unwrap_or_default()
     }
 }
@@ -761,7 +768,7 @@ impl FormatProvider for WasmProvider {
         let handle = handle.map_err(convert::error_from)?;
         Ok(Box::new(WasmSession {
             inner: Arc::clone(&self.inner),
-            handle: Some(handle),
+            handle,
             generation: instance.generation,
         }))
     }
@@ -769,19 +776,13 @@ impl FormatProvider for WasmProvider {
 
 struct WasmSession {
     inner: Arc<Mutex<Instance>>,
-    handle: Option<ResourceAny>,
+    handle: ResourceAny,
     generation: u64,
-}
-
-impl WasmSession {
-    fn handle(&self) -> Result<ResourceAny, ProviderError> {
-        self.handle.ok_or(ProviderError::SessionExpired)
-    }
 }
 
 impl Session for WasmSession {
     fn describe(&mut self) -> Result<Description, ProviderError> {
-        let handle = self.handle()?;
+        let handle = self.handle;
         let mut instance = lock(&self.inner);
         instance.session(self.generation)?;
         let deadline = instance.config.deadlines.open;
@@ -793,7 +794,8 @@ impl Session for WasmSession {
         })?;
         description
             .map(convert::description)
-            .map_err(convert::error_from)
+            .map_err(convert::error_from)?
+            .checked()
     }
 
     fn decode(
@@ -801,7 +803,7 @@ impl Session for WasmSession {
         request: &DecodeRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<(), ProviderError> {
-        let handle = self.handle()?;
+        let handle = self.handle;
         let mut instance = lock(&self.inner);
         instance.session(self.generation)?;
         let deadline = instance.config.deadlines.decode;
@@ -834,7 +836,7 @@ impl Session for WasmSession {
     }
 
     fn list(&mut self, cursor: u64, limit: u32) -> Result<ListPage, ProviderError> {
-        let handle = self.handle()?;
+        let handle = self.handle;
         let mut instance = lock(&self.inner);
         instance.session(self.generation)?;
         let deadline = instance.config.deadlines.list;
@@ -846,15 +848,15 @@ impl Session for WasmSession {
                 limit,
             )
         })?;
-        page.map(convert::page).map_err(convert::error_from)
+        page.map(convert::page)
+            .map_err(convert::error_from)?
+            .checked(cursor, limit)
     }
 }
 
 impl Drop for WasmSession {
     fn drop(&mut self) {
-        let Some(handle) = self.handle.take() else {
-            return;
-        };
+        let handle = self.handle;
         let mut instance = lock(&self.inner);
         if instance.session(self.generation).is_err() {
             return;

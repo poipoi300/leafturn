@@ -24,7 +24,7 @@ const STORED: &str = "63b5558970c601a7cf24d385a4a7c5d061a7866411b72ed775d18ebb24
 
 fn spec(program: &str) -> WorkerSpec {
     let mut spec = WorkerSpec::new(program.into());
-    spec.backoff = vec![Duration::from_millis(20); 3];
+    spec.backoff = vec![BACKOFF; 3];
     spec
 }
 
@@ -53,8 +53,11 @@ fn hex(bytes: [u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Long enough that a call made right after a failure lands inside it.
+const BACKOFF: Duration = Duration::from_millis(250);
+
 fn wait_out_backoff() {
-    std::thread::sleep(Duration::from_millis(30));
+    std::thread::sleep(BACKOFF + Duration::from_millis(50));
 }
 
 #[test]
@@ -327,5 +330,53 @@ fn a_source_spooled_past_its_limit_is_refused() {
     assert_eq!(
         worker.open(memory(Mode::Tile.source())).err(),
         Some(ProviderError::LimitExceeded(Limit::ReadBytes))
+    );
+}
+
+#[test]
+fn untrusted_pages_and_descriptions_are_checked_at_the_boundary() {
+    let mut worker = fault_worker(|_| {});
+    let mut listing = worker.open(memory(Mode::BadList.source())).unwrap();
+    assert_eq!(
+        listing.list(4, 2),
+        Err(ProviderError::LimitExceeded(Limit::Entries))
+    );
+    let mut described = worker.open(memory(Mode::BadDescribe.source())).unwrap();
+    assert!(
+        matches!(described.describe(), Err(ProviderError::OutputRejected(message)) if message.contains("orientation 9"))
+    );
+}
+
+#[test]
+fn a_worker_outlives_the_thread_that_started_it() {
+    // PR_SET_PDEATHSIG follows the forking thread, so workers fork from a
+    // process-lifetime spawner thread instead of the caller's.
+    let mut worker = std::thread::spawn(|| fault_worker(|_| {})).join().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(worker.probe(&Mode::Tile.source(), None).unwrap().score, 100);
+    assert_eq!(worker.stats().spawns, 1);
+}
+
+#[test]
+fn writable_source_descriptors_are_refused() {
+    struct Writable(std::fs::File);
+    impl ByteSource for Writable {
+        fn len(&self) -> Option<u64> {
+            Some(0)
+        }
+        fn read_at(&self, _: u64, _: &mut [u8]) -> Result<usize, lt_format_api::ReadError> {
+            Ok(0)
+        }
+        fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            Some(std::os::fd::AsFd::as_fd(&self.0))
+        }
+    }
+    let file = tempfile::tempfile().unwrap();
+    let error = fault_worker(|_| {}).open(Box::new(Writable(file))).err();
+    assert_eq!(
+        error,
+        Some(ProviderError::DependencyMissing(
+            "source descriptor is writable".into()
+        ))
     );
 }
