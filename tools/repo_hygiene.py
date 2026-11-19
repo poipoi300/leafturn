@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 import tomllib
+import unicodedata
 from pathlib import Path
 
 import yaml
@@ -64,11 +66,11 @@ def check_merge_conflict(paths: list[str]) -> int:
 
 def check_case_conflict(_paths: list[str]) -> int:
     """Fail if two tracked files differ only by case (breaks on case-insensitive FS)."""
-    result = subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True)
+    paths = os.fsdecode(subprocess.check_output(["git", "ls-files", "-z"]))
     seen: dict[str, str] = {}
     failed = 0
-    for tracked in result.stdout.splitlines():
-        key = tracked.lower()
+    for tracked in paths.split("\0")[:-1]:
+        key = unicodedata.normalize("NFC", tracked).casefold()
         if key in seen and seen[key] != tracked:
             print(f"case-insensitive filename collision: {tracked} vs {seen[key]}")
             failed = 1

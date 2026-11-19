@@ -35,7 +35,8 @@ def test_hook_rejects_bad_input_and_accepts_clean_input(
     assert repo_hygiene.main() == 0
 
 
-def test_case_collision_is_checked_against_the_git_index(tmp_path, monkeypatch):
+@pytest.mark.parametrize("names", [("Readme", "README"), ("É.txt", "é.txt"), ("É", "e\u0301"), ("SS", "ß")])
+def test_case_collision_is_checked_against_the_git_index(tmp_path, monkeypatch, names):
     monkeypatch.chdir(tmp_path)
     subprocess.run(["git", "init", "-q"], check=True)
     # Populate the index directly so the fixture also works on case-insensitive disks.
@@ -45,7 +46,7 @@ def test_case_collision_is_checked_against_the_git_index(tmp_path, monkeypatch):
         .strip()
     )
     monkeypatch.setattr(sys, "argv", ["hygiene", "check-case-conflict"])
-    for name, result in [("Readme", 0), ("README", 1)]:
+    for name, result in zip(names, (0, 1), strict=True):
         subprocess.run(
             [
                 "git",
