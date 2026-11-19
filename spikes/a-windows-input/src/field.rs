@@ -194,3 +194,62 @@ impl Render for ProbeField {
             .child(shown)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+
+    #[gpui_kit::test]
+    fn a_composition_is_replayed_through_the_input_handler_and_logged(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let events = EventLog::in_memory();
+        let log = events.clone();
+        let (field, cx) = cx.add_window_view(|_, cx| ProbeField::new("probe", log, cx));
+        cx.update(|window, cx| {
+            field.update(cx, |field, cx| {
+                field.replace_text_in_range(None, "a", window, cx);
+                field.replace_and_mark_text_in_range(None, "にほ", Some(1..2), window, cx);
+                let mut adjusted = None;
+                let marked = field.text_for_range(1..3, &mut adjusted, window, cx);
+                assert_eq!((marked.as_deref(), adjusted), (Some("にほ"), Some(1..3)));
+                assert_eq!(field.marked_text_range(window, cx), Some(1..3));
+                let selection = field.selected_text_range(false, window, cx).unwrap();
+                assert_eq!((selection.range, selection.reversed), (2..3, false));
+                field.unmark_text(window, cx);
+                assert_eq!(field.marked(), None);
+                field.replace_and_mark_text_in_range(None, "かな", None, window, cx);
+                field.replace_and_mark_text_in_range(None, "", None, window, cx);
+                field.replace_text_in_range(Some(1..3), "日本", window, cx);
+                assert_eq!(field.text(), "a日本");
+                assert_eq!(
+                    field.character_index_for_point(point(px(0.0), px(0.0)), window, cx),
+                    Some(3)
+                );
+                let element = Bounds::new(point(px(10.0), px(5.0)), size(px(200.0), px(28.0)));
+                let bounds = field.bounds_for_range(1..3, element, window, cx).unwrap();
+                assert_eq!((bounds.origin.x, bounds.size.width), (px(26.0), px(32.0)));
+            });
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let calls: Vec<String> = events
+            .events_of("ime.call")
+            .iter()
+            .map(|event| event["data"]["call"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "replace",
+                "replace_and_mark",
+                "unmark",
+                "replace_and_mark",
+                "replace_and_mark",
+                "replace"
+            ]
+        );
+    }
+}
