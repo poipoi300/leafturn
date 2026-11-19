@@ -135,6 +135,9 @@ pub enum RestoreError {
     /// A monitor reported an empty or non-finite area.
     #[error("monitor {0:?} reported unusable bounds")]
     InvalidMonitor(String),
+    /// The saved window bounds are empty or not finite.
+    #[error("the saved window bounds are unusable")]
+    InvalidSavedBounds,
 }
 
 /// Choose where to open a window saved at `saved`.
@@ -146,10 +149,24 @@ pub fn restore(
     if let Some(bad) = monitors.iter().find(|monitor| !monitor.bounds.is_valid()) {
         return Err(RestoreError::InvalidMonitor(bad.id.as_str().to_owned()));
     }
+    if !saved.bounds.is_valid() {
+        return Err(RestoreError::InvalidSavedBounds);
+    }
+    // Backends may list monitors in any order and report no primary, so the
+    // fallback must not depend on list order: the top-left monitor wins ties.
     let primary = monitors
         .iter()
         .find(|monitor| monitor.primary)
-        .or_else(|| monitors.first())
+        .or_else(|| {
+            monitors.iter().min_by(|a, b| {
+                a.bounds
+                    .origin
+                    .x
+                    .total_cmp(&b.bounds.origin.x)
+                    .then(a.bounds.origin.y.total_cmp(&b.bounds.origin.y))
+                    .then(a.id.cmp(&b.id))
+            })
+        })
         .ok_or(RestoreError::NoMonitors)?;
     let (target, mut fallback) = match monitors.iter().find(|monitor| monitor.id == saved.monitor) {
         Some(monitor) => (monitor, None),
@@ -252,15 +269,31 @@ mod tests {
     }
 
     #[test]
-    fn without_a_primary_flag_the_first_monitor_is_the_fallback() {
-        let monitors = vec![monitor("A", 0.0, false), monitor("B", 1920.0, false)];
-        let placed = restore(
-            &saved("gone", 0.0, 0.0, 100.0, 100.0),
-            &monitors,
-            PlacementPolicy::Absolute,
-        )
-        .unwrap();
-        assert_eq!(placed.monitor, id("A"));
+    fn without_a_primary_flag_the_top_left_monitor_is_the_fallback_in_any_order() {
+        let forward = vec![monitor("A", 0.0, false), monitor("B", 1920.0, false)];
+        let backward = vec![monitor("B", 1920.0, false), monitor("A", 0.0, false)];
+        for monitors in [forward, backward] {
+            let placed = restore(
+                &saved("gone", 0.0, 0.0, 100.0, 100.0),
+                &monitors,
+                PlacementPolicy::Absolute,
+            )
+            .unwrap();
+            assert_eq!(placed.monitor, id("A"));
+        }
+    }
+
+    #[test]
+    fn unusable_saved_bounds_are_an_error() {
+        let mut placement = saved("DP-1", 0.0, 0.0, 100.0, 100.0);
+        placement.bounds.size.width = f32::NAN;
+        let result = restore(&placement, &two_monitors(), PlacementPolicy::Absolute);
+        assert_eq!(result, Err(RestoreError::InvalidSavedBounds));
+        assert!(
+            RestoreError::InvalidSavedBounds
+                .to_string()
+                .contains("saved")
+        );
     }
 
     #[test]

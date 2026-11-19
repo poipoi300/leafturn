@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::{Edge, Point, Size};
 
+/// Longest show or hide delay accepted, in seconds.
+pub const MAX_DELAY_SECS: f64 = 3600.0;
+
 /// Distance from the window edge, in logical pixels, below which a pointer
 /// counts as being on the very edge for [`ConflictMode::AllowPixel`].
 const EDGE_PIXEL: f32 = 1.5;
@@ -110,7 +113,7 @@ impl std::fmt::Display for InvalidRevealConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "reveal config field `{}` must be finite and not negative",
+            "reveal config field `{}` must be finite, not negative, and a delay at most {MAX_DELAY_SECS} seconds",
             self.0
         )
     }
@@ -119,7 +122,8 @@ impl std::fmt::Display for InvalidRevealConfig {
 impl std::error::Error for InvalidRevealConfig {}
 
 impl RevealConfig {
-    /// Reject delays or margins that are negative, infinite or NaN.
+    /// Reject delays or margins that are negative, infinite or NaN, and delays
+    /// longer than [`MAX_DELAY_SECS`], so deadline arithmetic cannot overflow.
     pub fn validate(&self) -> Result<(), InvalidRevealConfig> {
         let fields = [
             ("show_delay_secs", self.show_delay_secs),
@@ -130,10 +134,13 @@ impl RevealConfig {
             ),
             ("hit_margin_vertical", f64::from(self.hit_margin_vertical)),
         ];
-        match fields
-            .iter()
-            .find(|(_, value)| !(value.is_finite() && *value >= 0.0))
-        {
+        let delays = ["show_delay_secs", "hide_delay_secs"];
+        let usable = |name: &str, value: f64| {
+            value.is_finite()
+                && value >= 0.0
+                && (!delays.contains(&name) || value <= MAX_DELAY_SECS)
+        };
+        match fields.iter().find(|(name, value)| !usable(name, *value)) {
             Some((name, _)) => Err(InvalidRevealConfig(name)),
             None => Ok(()),
         }
@@ -267,6 +274,9 @@ pub struct EdgeReveal {
     mouse_over: bool,
     focus_lock: bool,
     locked: bool,
+    /// The newest pointer sample, kept while the edge is not auto-hide so that
+    /// enabling auto-hide can recompute hover without a new event.
+    last_pointer: Option<PointerState>,
 }
 
 impl EdgeReveal {
@@ -281,6 +291,7 @@ impl EdgeReveal {
             mouse_over: false,
             focus_lock: false,
             locked: false,
+            last_pointer: None,
         };
         reveal.update(Duration::ZERO, true, true);
         reveal
@@ -299,7 +310,12 @@ impl EdgeReveal {
     /// Switch between auto-hide (`true`) and an always-visible mode.
     pub fn set_enabled(&mut self, now: Duration, enabled: bool) -> Option<bool> {
         self.enabled = enabled;
-        self.apply(|reveal| reveal.update(now, true, true))
+        self.apply(|reveal| {
+            reveal.mouse_over = reveal
+                .last_pointer
+                .is_some_and(|pointer| reveal.is_pointer_inside(&pointer));
+            reveal.update(now, true, true);
+        })
     }
 
     /// Hold the edge visible, for example while a menu from it is open
@@ -311,6 +327,7 @@ impl EdgeReveal {
 
     /// Feed the pointer position.
     pub fn pointer(&mut self, now: Duration, pointer: &PointerState) -> Option<bool> {
+        self.last_pointer = Some(*pointer);
         self.apply(|reveal| {
             reveal.mouse_over = reveal.is_pointer_inside(pointer);
             reveal.update(now, false, false);
@@ -798,6 +815,41 @@ mod tests {
         assert!(config.key_down_delay);
         assert_eq!(config.conflict_top, ConflictMode::AllowPixel);
         assert_eq!(config.conflict_bottom, ConflictMode::Allow);
+    }
+
+    #[test]
+    fn a_stationary_pointer_in_the_margin_keeps_the_edge_when_auto_hide_turns_on() {
+        let mut edge = EdgeReveal::new(Edge::Left, RevealConfig::default(), false);
+        edge.pointer(ms(0), &at(5.0, 400.0));
+        assert_eq!(edge.set_enabled(ms(10), true), None);
+        assert!(edge.is_visible());
+        assert_eq!(edge.next_wakeup(), None);
+    }
+
+    #[test]
+    fn a_pointer_outside_the_margin_lets_auto_hide_turn_the_edge_off() {
+        let mut edge = EdgeReveal::new(Edge::Left, RevealConfig::default(), false);
+        edge.pointer(ms(0), &at(500.0, 400.0));
+        assert_eq!(edge.set_enabled(ms(10), true), Some(false));
+    }
+
+    #[test]
+    fn delays_beyond_an_hour_are_rejected_before_they_can_overflow() {
+        let huge = RevealConfig {
+            hide_delay_secs: 1e30,
+            ..RevealConfig::default()
+        };
+        assert_eq!(huge.validate(), Err(InvalidRevealConfig("hide_delay_secs")));
+        let edge = RevealConfig {
+            show_delay_secs: MAX_DELAY_SECS,
+            ..RevealConfig::default()
+        };
+        assert_eq!(edge.validate(), Ok(()));
+        let over = RevealConfig {
+            show_delay_secs: MAX_DELAY_SECS + 1.0,
+            ..RevealConfig::default()
+        };
+        assert_eq!(over.validate(), Err(InvalidRevealConfig("show_delay_secs")));
     }
 
     #[test]

@@ -349,6 +349,9 @@ impl Layout {
         if self.window(&window).is_some() {
             return Err(LayoutError::DuplicateWindow(window.as_str().to_owned()));
         }
+        if !placement.bounds.is_valid() {
+            return Err(LayoutError::BadBounds(window.as_str().to_owned()));
+        }
         let unknown = || LayoutError::UnknownPanel(panel.as_str().to_owned());
         let (home, region) = self
             .windows
@@ -631,6 +634,16 @@ mod tests {
         assert_eq!(unknown, Err(LayoutError::UnknownPanel("nope".into())));
         let taken = layout.detach_panel(&panel("info"), window_id("main"), placement("DP-1"));
         assert_eq!(taken, Err(LayoutError::DuplicateWindow("main".into())));
+        assert_eq!(layout, classic());
+    }
+
+    #[test]
+    fn detach_refuses_unusable_bounds_without_touching_the_layout() {
+        let mut layout = classic();
+        let mut placement = placement("DP-1");
+        placement.bounds.size.height = f32::INFINITY;
+        let result = layout.detach_panel(&panel("info"), window_id("f"), placement);
+        assert_eq!(result, Err(LayoutError::BadBounds("f".into())));
         assert_eq!(layout, classic());
     }
 
