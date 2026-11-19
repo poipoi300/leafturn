@@ -19,6 +19,9 @@ pub enum JsonError {
     /// The bytes are not UTF-8 text.
     #[error("not UTF-8 text: {0}")]
     Encoding(#[from] std::str::Utf8Error),
+    /// Arrays and objects are nested deeper than any save file NeeView writes.
+    #[error("nested more than {MAX_DEPTH} levels deep")]
+    TooDeep,
     /// Neither reader accepts the text.
     #[error("not JSON ({strict}) nor JSON with comments or trailing commas ({relaxed})")]
     Syntax {
@@ -29,6 +32,53 @@ pub enum JsonError {
     },
 }
 
+/// The nesting `serde_json` accepts. The relaxed reader has no limit of its
+/// own and recurses per level, so the same bound is applied before it runs;
+/// the importer's own walks over the parsed tree rely on it too.
+const MAX_DEPTH: usize = 128;
+
+/// The deepest nesting of `[` and `{` in JSON text, ignoring brackets inside
+/// strings and comments.
+fn nesting_depth(text: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '[' | '{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            ']' | '}' => depth = depth.saturating_sub(1),
+            quote @ ('"' | '\'') => {
+                while let Some(inside) = characters.next() {
+                    match inside {
+                        '\\' => {
+                            characters.next();
+                        }
+                        end if end == quote => break,
+                        _ => {}
+                    }
+                }
+            }
+            '/' if characters.peek() == Some(&'/') => {
+                characters.by_ref().find(|&ch| ch == '\n');
+            }
+            '/' if characters.peek() == Some(&'*') => {
+                characters.next();
+                let mut previous = ' ';
+                for inside in characters.by_ref() {
+                    if previous == '*' && inside == '/' {
+                        break;
+                    }
+                    previous = inside;
+                }
+            }
+            _ => {}
+        }
+    }
+    deepest
+}
+
 /// Parses a save file, accepting a UTF-8 byte-order mark.
 pub fn parse(bytes: &[u8]) -> Result<(Value, Dialect), JsonError> {
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))?;
@@ -36,6 +86,9 @@ pub fn parse(bytes: &[u8]) -> Result<(Value, Dialect), JsonError> {
         Ok(value) => return Ok((value, Dialect::Strict)),
         Err(error) => error,
     };
+    if nesting_depth(text) > MAX_DEPTH {
+        return Err(JsonError::TooDeep);
+    }
     match json5::from_str(text) {
         Ok(value) => Ok((value, Dialect::Relaxed)),
         Err(relaxed) => Err(JsonError::Syntax { strict, relaxed }),
@@ -68,5 +121,30 @@ mod tests {
         assert!(message.starts_with("not JSON ("), "{message}");
         let latin1 = parse(b"{\"a\": \"caf\xE9\"}").unwrap_err();
         assert!(matches!(latin1, JsonError::Encoding(_)), "{latin1}");
+    }
+
+    #[test]
+    fn nesting_beyond_the_strict_readers_limit_is_refused_before_the_relaxed_reader() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert!(matches!(parse(deep.as_bytes()), Err(JsonError::TooDeep)));
+        let relaxed_deep = format!("// x\n{}1,{}", "[".repeat(200), "]".repeat(200));
+        assert!(matches!(
+            parse(relaxed_deep.as_bytes()),
+            Err(JsonError::TooDeep)
+        ));
+
+        let shallow = format!("{}1,{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert_eq!(parse(shallow.as_bytes()).unwrap().1, Dialect::Relaxed);
+    }
+
+    #[test]
+    fn brackets_in_strings_and_comments_do_not_count_as_nesting() {
+        assert_eq!(
+            nesting_depth(r#"{"a": "[[[[", 'b': '{{\'{', "c\"[": [1]}"#),
+            2
+        );
+        assert_eq!(nesting_depth("[ // [[[\n /* {{{ * / [ */ {} ]"), 2);
+        assert_eq!(nesting_depth("]]] [ \"unterminated [["), 1);
+        assert_eq!(nesting_depth("[ /* unterminated {{"), 1);
     }
 }

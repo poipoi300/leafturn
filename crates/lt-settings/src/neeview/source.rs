@@ -43,8 +43,23 @@ const FOLDERS_READ: [(&str, &str); 3] = [
     ("Themes", ".json"),
     ("Scripts", ".nvjs"),
 ];
-/// A save file larger than this is refused rather than held in memory.
-const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// What one profile may hold in memory. A backup is compressed, so its size
+/// on disk says nothing about either number.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    /// Largest single save file.
+    file_bytes: u64,
+    /// All save files together.
+    total_bytes: u64,
+    /// Entries of a backup, or files of a profile folder, looked at.
+    entries: usize,
+}
+
+const LIMITS: Limits = Limits {
+    file_bytes: 256 * 1024 * 1024,
+    total_bytes: 512 * 1024 * 1024,
+    entries: 100_000,
+};
 
 /// A profile that cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -61,11 +76,17 @@ pub enum SourceError {
     #[error("cannot read backup archive: {0}")]
     Zip(#[from] zip::result::ZipError),
     /// A save file exceeds the in-memory limit.
-    #[error("{name} is larger than {MAX_FILE_BYTES} bytes")]
+    #[error("{name} is larger than {} bytes", LIMITS.file_bytes)]
     TooLarge {
         /// Name inside the profile.
         name: String,
     },
+    /// The save files together exceed the in-memory limit.
+    #[error("the save files together are larger than {} bytes", LIMITS.total_bytes)]
+    TotalTooLarge,
+    /// The backup or a profile folder holds more entries than are examined.
+    #[error("more than {} entries", LIMITS.entries)]
+    TooManyEntries,
     /// Neither a directory nor a ZIP holding any NeeView save file.
     #[error("{path} holds no NeeView save file")]
     Empty {
@@ -92,20 +113,28 @@ fn wanted(name: &str) -> bool {
     })
 }
 
+/// Reads one save file within the per-file limit and what is left of the
+/// total, and counts it against the total.
 fn read_limited(
     name: &str,
     reader: impl Read,
-    limit: u64,
+    limits: Limits,
+    used: &mut u64,
 ) -> io::Result<Result<Vec<u8>, SourceError>> {
+    let allowed = limits.file_bytes.min(limits.total_bytes - *used);
     let mut bytes = Vec::new();
-    reader.take(limit + 1).read_to_end(&mut bytes)?;
-    Ok(if bytes.len() as u64 > limit {
-        Err(SourceError::TooLarge {
+    reader.take(allowed + 1).read_to_end(&mut bytes)?;
+    let read = bytes.len() as u64;
+    if read > limits.file_bytes {
+        return Ok(Err(SourceError::TooLarge {
             name: name.to_owned(),
-        })
-    } else {
-        Ok(bytes)
-    })
+        }));
+    }
+    if read > allowed {
+        return Ok(Err(SourceError::TotalTooLarge));
+    }
+    *used += read;
+    Ok(Ok(bytes))
 }
 
 impl Profile {
@@ -130,6 +159,10 @@ impl Profile {
 
     /// Reads the known files of a profile directory.
     pub fn from_directory(directory: &Path) -> Result<Self, SourceError> {
+        Self::from_directory_within(directory, LIMITS)
+    }
+
+    fn from_directory_within(directory: &Path, limits: Limits) -> Result<Self, SourceError> {
         let mut candidates: Vec<(String, PathBuf)> = ROOT_FILES
             .iter()
             .map(|&name| (name.to_owned(), directory.join(name)))
@@ -151,6 +184,9 @@ impl Profile {
                     path: folder_path.clone(),
                     source,
                 })?;
+                if candidates.len() >= limits.entries {
+                    return Err(SourceError::TooManyEntries);
+                }
                 if let Some(file_name) = entry.file_name().to_str() {
                     candidates.push((format!("{folder}/{file_name}"), entry.path()));
                 }
@@ -158,13 +194,14 @@ impl Profile {
         }
 
         let mut files = BTreeMap::new();
+        let mut used = 0;
         for (name, path) in candidates.into_iter().filter(|(name, _)| wanted(name)) {
             let file = match fs::File::open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(source) => return Err(SourceError::Io { path, source }),
             };
-            let bytes = read_limited(&name, file, MAX_FILE_BYTES)
+            let bytes = read_limited(&name, file, limits, &mut used)
                 .map_err(|source| SourceError::Io { path, source })??;
             files.insert(name, bytes);
         }
@@ -174,16 +211,24 @@ impl Profile {
     /// Reads the known entries of a backup ZIP. Entry names are data: they
     /// select which bytes to read and are never used as paths.
     pub fn from_zip(reader: impl Read + Seek) -> Result<Self, SourceError> {
+        Self::from_zip_within(reader, LIMITS)
+    }
+
+    fn from_zip_within(reader: impl Read + Seek, limits: Limits) -> Result<Self, SourceError> {
         let mut archive = zip::ZipArchive::new(reader)?;
+        if archive.len() > limits.entries {
+            return Err(SourceError::TooManyEntries);
+        }
         let mut files = BTreeMap::new();
+        let mut used = 0;
         for index in 0..archive.len() {
             let entry = archive.by_index(index)?;
             let name = entry.name()?.replace('\\', "/");
             if !wanted(&name) {
                 continue;
             }
-            let bytes =
-                read_limited(&name, entry, MAX_FILE_BYTES).map_err(zip::result::ZipError::Io)??;
+            let bytes = read_limited(&name, entry, limits, &mut used)
+                .map_err(zip::result::ZipError::Io)??;
             files.insert(name, bytes);
         }
         Ok(Self { files })
@@ -329,17 +374,63 @@ mod tests {
         assert!(matches!(Profile::open(&not_zip), Err(SourceError::Zip(_))));
     }
 
+    const SMALL: Limits = Limits {
+        file_bytes: 4,
+        total_bytes: 6,
+        entries: 3,
+    };
+
     #[test]
-    fn oversized_input_is_refused() {
+    fn a_file_over_its_limit_is_refused() {
+        let mut used = 0;
+        let large = read_limited("History.json", &b"12345"[..], SMALL, &mut used).unwrap();
+        assert!(matches!(large, Err(SourceError::TooLarge { name }) if name == "History.json"));
+        let fits = read_limited("History.json", &b"1234"[..], SMALL, &mut used).unwrap();
+        assert_eq!((fits.unwrap(), used), (b"1234".to_vec(), 4));
+    }
+
+    #[test]
+    fn a_backup_that_expands_past_the_total_or_the_entry_count_is_refused() {
+        let within = backup(&[("History.json", b"1234"), ("Bookmark.json", b"12")]);
+        assert_eq!(
+            Profile::from_zip_within(within, SMALL).unwrap().files.len(),
+            2
+        );
+
+        let bomb = backup(&[("History.json", b"1234"), ("Bookmark.json", b"123")]);
         assert!(matches!(
-            read_limited("History.json", &b"12345"[..], 4).unwrap(),
-            Err(SourceError::TooLarge { .. })
+            Profile::from_zip_within(bomb, SMALL),
+            Err(SourceError::TotalTooLarge)
+        ));
+        let crowded = backup(&[("a", b""), ("b", b""), ("c", b""), ("d", b"")]);
+        assert!(matches!(
+            Profile::from_zip_within(crowded, SMALL),
+            Err(SourceError::TooManyEntries)
         ));
         assert_eq!(
-            read_limited("History.json", &b"1234"[..], 4)
-                .unwrap()
-                .unwrap(),
-            b"1234"
+            SourceError::TotalTooLarge.to_string(),
+            "the save files together are larger than 536870912 bytes"
         );
+    }
+
+    #[test]
+    fn a_profile_directory_is_held_to_the_same_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join(HISTORY), b"1234").unwrap();
+        fs::write(directory.path().join(BOOKMARK), b"123").unwrap();
+        assert!(matches!(
+            Profile::from_directory_within(directory.path(), SMALL),
+            Err(SourceError::TotalTooLarge)
+        ));
+
+        fs::write(directory.path().join(BOOKMARK), b"12").unwrap();
+        fs::create_dir(directory.path().join("Scripts")).unwrap();
+        for name in ["a.nvjs", "b.nvjs", "c.nvjs"] {
+            fs::write(directory.path().join("Scripts").join(name), b"").unwrap();
+        }
+        assert!(matches!(
+            Profile::from_directory_within(directory.path(), SMALL),
+            Err(SourceError::TooManyEntries)
+        ));
     }
 }
