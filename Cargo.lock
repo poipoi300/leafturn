@@ -7859,6 +7859,7 @@ dependencies = [
  "libpulse-simple-binding",
  "lt-format-api",
  "lt-format-host",
+ "lt-provider-zip",
  "media-fixtures",
  "rustix",
  "serde_json",

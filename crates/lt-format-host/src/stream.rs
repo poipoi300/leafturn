@@ -76,6 +76,32 @@ impl StreamSpec {
     }
 }
 
+/// Parses a CPU list such as `0,1,2,3,16-19` into CPU numbers, in order.
+///
+/// # Errors
+///
+/// A message naming the first bad item or reversed range.
+pub fn parse_cpu_list(list: &str) -> Result<Vec<usize>, String> {
+    let mut cpus = Vec::new();
+    for item in list.split(',') {
+        let bad = || format!("bad cpu {item}");
+        match item.split_once('-') {
+            Some((first, last)) => {
+                let (first, last): (usize, usize) = (
+                    first.parse().map_err(|_| bad())?,
+                    last.parse().map_err(|_| bad())?,
+                );
+                if first > last {
+                    return Err(bad());
+                }
+                cpus.extend(first..=last);
+            }
+            None => cpus.push(item.parse().map_err(|_| bad())?),
+        }
+    }
+    Ok(cpus)
+}
+
 /// The media bytes a worker reads, as a descriptor and a range.
 #[derive(Debug)]
 pub struct StreamSource {
@@ -1711,6 +1737,18 @@ mod tests {
         eventually("the frame", || session.stats().1.frames_received == 1);
         worker.join().unwrap();
         assert!(session.clock_us() < 1_000_000);
+    }
+
+    #[test]
+    fn cpu_lists_take_numbers_and_ranges() {
+        assert_eq!(
+            parse_cpu_list("0-3,16,18-19"),
+            Ok(vec![0, 1, 2, 3, 16, 18, 19])
+        );
+        assert_eq!(parse_cpu_list("5"), Ok(vec![5]));
+        for bad in ["", "a", "3-1", "1-", "-2", "1,,2"] {
+            assert!(parse_cpu_list(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

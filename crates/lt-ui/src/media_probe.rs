@@ -23,7 +23,9 @@ use gpui_kit::{
 use std::path::PathBuf;
 
 use lt_format_api::stream::{AudioFormat, BackendKind, ClockMaster, StreamCaps};
-use lt_format_host::stream::{MediaSession, PcmSink, StreamError, StreamSource, StreamSpec};
+use lt_format_host::stream::{
+    MediaSession, PcmSink, StreamError, StreamSource, StreamSpec, parse_cpu_list,
+};
 use serde_json::json;
 
 use crate::video::{Shown, VideoLog, VideoView, missing_between};
@@ -433,12 +435,7 @@ impl Args {
                 }
                 "--sink" => parsed.sink = Some(value()?),
                 "--ui-load" => parsed.ui_load = true,
-                "--cpus" => {
-                    parsed.cpus = value()?
-                        .split(',')
-                        .map(|cpu| cpu.parse().map_err(|_| format!("bad cpu {cpu}")))
-                        .collect::<Result<_, _>>()?;
-                }
+                "--cpus" => parsed.cpus = parse_cpu_list(&value()?)?,
                 "--clock" => {
                     parsed.clock = match value()?.as_str() {
                         "host" => ClockMaster::Host,
@@ -680,7 +677,7 @@ mod tests {
     fn arguments_parse_and_name_what_is_missing_or_wrong() {
         let args = Args::parse(words(
             "out.jsonl --worker w --backend mpv --clip c.mkv --box 3840x2160 --window 1920x1080 \
-             --seconds 30 --sink agent-test --ui-load --cpus 0,1,16 --clock worker --max-fps 30",
+             --seconds 30 --sink agent-test --ui-load --cpus 0-1,16 --clock worker --max-fps 30",
         ))
         .unwrap();
         assert_eq!(args.backend, BackendKind::Mpv);

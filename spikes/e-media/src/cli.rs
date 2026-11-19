@@ -68,11 +68,8 @@ impl Flags {
     }
 
     fn cpus(&self) -> Result<Vec<usize>, String> {
-        self.get("cpus").map_or(Ok(Vec::new()), |list| {
-            list.split(',')
-                .map(|cpu| cpu.parse().map_err(|_| format!("bad cpu {cpu}")))
-                .collect()
-        })
+        self.get("cpus")
+            .map_or(Ok(Vec::new()), lt_format_host::stream::parse_cpu_list)
     }
 }
 
@@ -392,6 +389,10 @@ mod tests {
         assert_eq!(flags.number("n", 1_u32), Ok(5));
         assert_eq!(flags.number("missing", 7_u32), Ok(7));
         assert_eq!(flags.cpus(), Ok(vec![0, 1]));
+        assert_eq!(
+            Flags::parse(&words("--cpus 0-1,4")).unwrap().cpus(),
+            Ok(vec![0, 1, 4])
+        );
         assert!(
             flags
                 .require("nope")
