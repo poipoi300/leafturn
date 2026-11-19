@@ -37,7 +37,8 @@ as a change to parity behaviour.
 A test ID has one of two forms, and CI resolves both:
 
 - `test:<crate>::<function>` names a test function in a workspace crate. It
-  resolves when a `.rs` file of that crate contains `fn <function>(`.
+  resolves when a `.rs` file of that crate declares `fn <function>(` under a
+  `#[test]` attribute. A production function of that name does not count.
 - `replay:<trace>` names an oracle trace. It resolves when
   `oracle/traces/<trace>/trace.json` exists.
 

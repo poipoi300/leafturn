@@ -325,11 +325,31 @@ fn unresolved(
         None => Some(format!(
             "`{test}` names `{name}`, which is not a workspace crate"
         )),
-        Some(text) if !text.contains(&format!("fn {function}(")) => Some(format!(
-            "`{test}` does not resolve: no `fn {function}(` in `{name}`"
+        Some(text) if !declares_test(text, function) => Some(format!(
+            "`{test}` does not resolve: no `#[test] fn {function}(` in `{name}`"
         )),
         Some(_) => None,
     })
+}
+
+/// Whether `text` declares `function` as a test: a `fn` item under a
+/// `#[test]` attribute, with only further attributes or comments between them.
+/// A production function of that name, or the name in a comment or string,
+/// is not evidence.
+fn declares_test(text: &str, function: &str) -> bool {
+    let declaration = format!("fn {function}(");
+    let mut under_test_attribute = false;
+    for line in text.lines().map(str::trim) {
+        if line == "#[test]" {
+            under_test_attribute = true;
+        } else if !(line.starts_with("#[") || line.starts_with("//")) {
+            if under_test_attribute && line.starts_with(&declaration) {
+                return true;
+            }
+            under_test_attribute = false;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -370,7 +390,7 @@ pub(crate) mod tests {
         .unwrap();
         fs::write(
             root.join("crates/lt-core/src/deep/mod.rs"),
-            "#[test]\nfn next_turns() {}\n",
+            "#[test]\n#[ignore]\n// slow\nfn next_turns() {}\nfn mix() {}\n// #[test]\n// fn quoted() {}\n#[test]\nfn other() {}\nfn after_other() {}\nconst S: &str = \"fn in_string() {}\";\n",
         )
         .unwrap();
         fs::write(
@@ -547,6 +567,12 @@ pub(crate) mod tests {
         let fixture = fixture("resolve");
         let mut row = row("api.a", Tier::P2);
         row.tests = [
+            "test:lt-core::next_turns",
+            "test:lt-core::other",
+            "test:lt-core::mix",
+            "test:lt-core::quoted",
+            "test:lt-core::after_other",
+            "test:lt-core::in_string",
             "test:lt-core::missing",
             "test:lt-core::built_only",
             "test:lt-ui::x",
@@ -560,8 +586,12 @@ pub(crate) mod tests {
         assert_eq!(
             violations(&fixture, &[row]),
             [
-                "api.a: `test:lt-core::missing` does not resolve: no `fn missing(` in `lt-core`",
-                "api.a: `test:lt-core::built_only` does not resolve: no `fn built_only(` in `lt-core`",
+                "api.a: `test:lt-core::mix` does not resolve: no `#[test] fn mix(` in `lt-core`",
+                "api.a: `test:lt-core::quoted` does not resolve: no `#[test] fn quoted(` in `lt-core`",
+                "api.a: `test:lt-core::after_other` does not resolve: no `#[test] fn after_other(` in `lt-core`",
+                "api.a: `test:lt-core::in_string` does not resolve: no `#[test] fn in_string(` in `lt-core`",
+                "api.a: `test:lt-core::missing` does not resolve: no `#[test] fn missing(` in `lt-core`",
+                "api.a: `test:lt-core::built_only` does not resolve: no `#[test] fn built_only(` in `lt-core`",
                 "api.a: `test:lt-ui::x` names `lt-ui`, which is not a workspace crate",
                 "api.a: `replay:absent` does not resolve to oracle/traces/absent/trace.json",
                 "api.a: `replay:../odd-spread` does not resolve to oracle/traces/../odd-spread/trace.json",
