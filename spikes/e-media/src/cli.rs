@@ -77,13 +77,17 @@ impl Flags {
 }
 
 /// The session a measurement plays, from its common flags: `--worker`,
-/// `--backend`, `--clip`, `--box WxH`, `--sink NAME|clocked|none`, `--cpus`,
-/// `--clock host|worker`, `--max-fps N`.
+/// `--backend`, `--clip` (with `--member NAME` when it is a ZIP), `--box WxH`,
+/// `--sink NAME|clocked|none`, `--cpus`, `--clock host|worker`, `--max-fps N`.
 fn session(flags: &Flags) -> Result<MediaSession, String> {
     let mut spec = StreamSpec::new(flags.require("worker")?.into(), flags.backend()?);
     spec.cpus = flags.cpus()?;
-    let source = StreamSource::from_path(&PathBuf::from(flags.require("clip")?))
-        .map_err(|error| error.to_string())?;
+    let clip = PathBuf::from(flags.require("clip")?);
+    let source = match flags.get("member") {
+        Some(member) => media_fixtures::archive::member_source(&clip, member),
+        None => StreamSource::from_path(&clip),
+    }
+    .map_err(|error| error.to_string())?;
     let (width, height) = flags
         .get("box")
         .unwrap_or("1920x1080")
