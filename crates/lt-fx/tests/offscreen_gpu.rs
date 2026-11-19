@@ -88,6 +88,43 @@ fn the_offscreen_pass_matches_the_cpu_reference() {
 }
 
 #[test]
+fn translucent_sources_composite_over_a_translucent_background_like_the_reference() {
+    let mut gpu = offscreen();
+    // Alpha ramps from 64 to 255 across the source, so filtering mixes
+    // texels of different coverage.
+    let level = Bgra8Image::from_fn(300, 200, |x, y| {
+        let [b, g, r, _] = Pattern::Scene.sample(x * 8, y * 8, 2400, 1600);
+        [
+            b,
+            g,
+            r,
+            u8::try_from(64 + x * 191 / 299).expect("ramp stays in u8"),
+        ]
+    });
+    let uploaded = gpu.upload(&level).expect("source fits");
+    for filter in [Filter::Bilinear, Filter::Nearest] {
+        let job = Composition {
+            background: [200, 40, 90, 160],
+            ..rotated(filter)
+        };
+        let mut reference = Bgra8Image::filled(257, 181, [0; 4]);
+        compose(
+            &mut reference,
+            &level,
+            &job,
+            NonZeroUsize::new(4).expect("non-zero"),
+        );
+        let mut out = Bgra8Image::filled(257, 181, [0; 4]);
+        gpu.render(&uploaded, &job, &mut out).expect("pass runs");
+        let share = mismatch_share(&out, &reference, 3);
+        assert!(
+            share < 0.005,
+            "{filter:?}: {share:.4} of pixels differ by more than 3 codes"
+        );
+    }
+}
+
+#[test]
 fn passes_pipeline_through_the_readback_ring_in_order() {
     let mut gpu = offscreen();
     let level = source();
@@ -99,18 +136,18 @@ fn passes_pipeline_through_the_readback_ring_in_order() {
     assert!(
         matches!(
             gpu.submit(&uploaded, &job, 256, 128),
-            Err(FxError::StaleTicket)
+            Err(FxError::RingFull)
         ),
         "the ring is full"
     );
     let mut out = Bgra8Image::filled(256, 128, [0; 4]);
     assert!(
-        matches!(gpu.finish(&second, &mut out), Err(FxError::StaleTicket)),
+        matches!(gpu.finish(&second, &mut out), Err(FxError::OutOfOrder)),
         "finish runs in order"
     );
     gpu.finish(&first, &mut out).expect("oldest finishes");
     assert!(
-        matches!(gpu.finish(&first, &mut out), Err(FxError::StaleTicket)),
+        matches!(gpu.finish(&first, &mut out), Err(FxError::OutOfOrder)),
         "a ticket finishes once"
     );
     let reference = out.clone();
@@ -130,6 +167,7 @@ fn sizes_beyond_the_device_fail_loudly() {
     assert!(matches!(error, FxError::TooLarge { width: 0, .. }));
     assert!(error.to_string().contains("texture limit"));
     assert!(
-        Offscreen::new(Some(0xdead_beef)).is_err_and(|e| e.to_string().contains("no GPU adapter"))
+        Offscreen::new(Some(0xdead_beef))
+            .is_err_and(|e| e.to_string() == "no GPU adapter: PCI device 0xdeadbeef not found")
     );
 }

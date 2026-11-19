@@ -2,9 +2,10 @@
 //! viewport-sized BGRA image and reads it back (escape-ladder rung 3).
 //!
 //! The pass mirrors the CPU reference compositor: every output pixel centre
-//! is inverse-mapped into the source. Source and target are sRGB textures, so
-//! bilinear filtering runs in linear light like the reference. Readbacks go
-//! through a ring of mapped buffers so a caller can keep passes in flight.
+//! is inverse-mapped into the source, and bilinear taps are premultiplied in
+//! linear light (the sRGB source decodes them) before they are interpolated
+//! and composited over a premultiplied background. Readbacks go through a
+//! ring of mapped buffers so a caller can keep passes in flight.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -39,8 +40,12 @@ pub enum FxError {
     Poll(wgpu::PollError),
     /// Mapping the readback buffer failed.
     Map(String),
-    /// A ticket was finished out of order or twice.
-    StaleTicket,
+    /// Every readback slot holds a pass; finish the oldest first.
+    RingFull,
+    /// The ticket is not the oldest pending pass, or was already finished.
+    OutOfOrder,
+    /// The output size cannot change while passes are pending.
+    TargetBusy,
 }
 
 impl std::fmt::Display for FxError {
@@ -57,7 +62,9 @@ impl std::fmt::Display for FxError {
             }
             Self::Poll(error) => write!(f, "waiting for the GPU failed: {error}"),
             Self::Map(error) => write!(f, "mapping the readback failed: {error}"),
-            Self::StaleTicket => write!(f, "readback ticket is not the next pending one"),
+            Self::RingFull => write!(f, "all {RING} readback slots are pending"),
+            Self::OutOfOrder => write!(f, "the ticket is not the oldest pending pass"),
+            Self::TargetBusy => write!(f, "the output size cannot change while passes are pending"),
         }
     }
 }
@@ -136,7 +143,6 @@ pub struct Offscreen {
     info: GpuInfo,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
-    sampler: wgpu::Sampler,
     bilinear: wgpu::RenderPipeline,
     nearest: wgpu::RenderPipeline,
     queries: Option<wgpu::QuerySet>,
@@ -171,13 +177,24 @@ impl Offscreen {
                 wgpu::DeviceType::Cpu => 3,
                 wgpu::DeviceType::Other => 4,
             };
-            // Prefer the native API over GL for the same device.
-            (kind, info.backend == wgpu::Backend::Gl)
+            // Prefer the native API over GL for the same device; the backend
+            // and PCI id break remaining ties so the choice is deterministic.
+            (
+                kind,
+                info.backend == wgpu::Backend::Gl,
+                info.backend as u8,
+                info.device,
+            )
         });
         let adapter = adapters
             .into_iter()
             .find(|adapter| device_id.is_none_or(|id| adapter.get_info().device == id))
-            .ok_or_else(|| FxError::NoAdapter(format!("{device_id:#06x?} not found")))?;
+            .ok_or_else(|| {
+                FxError::NoAdapter(device_id.map_or_else(
+                    || "none enumerated".to_owned(),
+                    |id| format!("PCI device {id:#06x} not found"),
+                ))
+            })?;
         let info = adapter.get_info();
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -211,16 +228,10 @@ impl Offscreen {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -265,12 +276,6 @@ impl Offscreen {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("lt-fx bilinear"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
         let queries = timestamps.then(|| {
             device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("lt-fx pass"),
@@ -290,7 +295,6 @@ impl Offscreen {
             queue,
             layout,
             params,
-            sampler,
             bilinear,
             nearest,
             queries,
@@ -358,10 +362,6 @@ impl Offscreen {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&view),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
             ],
         });
         Ok(Source {
@@ -404,7 +404,7 @@ impl Offscreen {
         self.ensure_target(width, height)?;
         let slot = usize::try_from(self.next_serial % RING as u64).expect("ring index fits usize");
         if self.slots.get(slot).is_some_and(|s| s.pending.is_some()) {
-            return Err(FxError::StaleTicket);
+            return Err(FxError::RingFull);
         }
         self.queue
             .write_buffer(&self.params, 0, &params_bytes(source, job));
@@ -503,8 +503,9 @@ impl Offscreen {
         Ok(Ticket { slot, serial })
     }
 
-    /// Waits for a submitted pass and copies its pixels into `out`. A refused
-    /// ticket stays valid, so it can be finished once older passes are.
+    /// Waits for a submitted pass and copies its pixels into `out`. A ticket
+    /// refused as out of order, or whose wait failed, stays pending and can
+    /// be finished again.
     ///
     /// # Errors
     ///
@@ -516,12 +517,13 @@ impl Offscreen {
     /// Panics when `out` differs in size from the submitted pass.
     pub fn finish(&mut self, ticket: &Ticket, out: &mut Bgra8Image) -> Result<PassTiming, FxError> {
         if ticket.serial != self.oldest_serial {
-            return Err(FxError::StaleTicket);
+            return Err(FxError::OutOfOrder);
         }
         let pending = self.slots[ticket.slot]
             .pending
-            .take()
-            .ok_or(FxError::StaleTicket)?;
+            .as_ref()
+            .filter(|pending| pending.serial == ticket.serial)
+            .ok_or(FxError::OutOfOrder)?;
         let target = self.target.as_ref().expect("a pass was submitted");
         assert_eq!(
             (out.width(), out.height()),
@@ -530,7 +532,7 @@ impl Offscreen {
         );
         self.device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(pending.submission),
+                submission_index: Some(pending.submission.clone()),
                 timeout: Some(WAIT),
             })
             .map_err(FxError::Poll)?;
@@ -571,7 +573,9 @@ impl Offscreen {
                     let stamp = |at: usize| {
                         u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
                     };
-                    stamp(8).saturating_sub(stamp(0))
+                    stamp(8)
+                        .checked_sub(stamp(0))
+                        .expect("the pass ends after it begins")
                 };
                 read.unmap();
                 // Nanoseconds per tick is a small positive float.
@@ -585,10 +589,11 @@ impl Offscreen {
             }
             _ => None,
         };
+        let encode = pending.encode;
+        self.slots[ticket.slot].pending = None;
         self.oldest_serial += 1;
-        debug_assert_eq!(pending.serial, ticket.serial);
         Ok(PassTiming {
-            encode: pending.encode,
+            encode,
             gpu,
             readback,
         })
@@ -615,7 +620,7 @@ impl Offscreen {
             return Ok(());
         }
         if self.slots.iter().any(|slot| slot.pending.is_some()) {
-            return Err(FxError::StaleTicket);
+            return Err(FxError::TargetBusy);
         }
         self.check_size(width, height)?;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -659,6 +664,7 @@ fn map(buffer: &wgpu::Buffer) -> mpsc::Receiver<Result<(), wgpu::BufferAsyncErro
 #[allow(clippy::cast_possible_truncation)] // The shader works in f32.
 fn params_bytes(source: &Source, job: &Composition) -> Vec<u8> {
     let m = job.device_to_level;
+    // The background is premultiplied linear light, alpha included.
     let alpha = f32::from(job.background[3]) / 255.0;
     let channel = |code: u8| srgb::decode(code) * alpha;
     let values: [f32; 12] = [
@@ -675,7 +681,7 @@ fn params_bytes(source: &Source, job: &Composition) -> Vec<u8> {
         channel(job.background[2]),
         channel(job.background[1]),
         channel(job.background[0]),
-        1.0,
+        alpha,
     ];
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
