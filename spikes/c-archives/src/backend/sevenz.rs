@@ -197,6 +197,7 @@ mod tests {
             member_len: MEMBER_LEN,
             seed: 4,
             freshness: 8,
+            skewed: false,
             blocks,
         };
         build_in_process(&path, &params).unwrap();

@@ -37,6 +37,7 @@ pub const IDS: &[&str] = &[
     "solid-1g-blocks",
     "solid-1g-highratio",
     "solid-128m-noise",
+    "solid-128m-jpeglike",
     "nested",
     "damaged",
 ];
@@ -72,6 +73,7 @@ pub fn file_name(id: &str) -> Option<&'static str> {
         "solid-1g-blocks" => "solid-1g-blocks.7z",
         "solid-1g-highratio" => "solid-1g-highratio.7z",
         "solid-128m-noise" => "solid-128m-noise.7z",
+        "solid-128m-jpeglike" => "solid-128m-jpeglike.7z",
         "nested" => "nested.zip",
         "damaged" => "damaged",
         _ => return None,
@@ -91,7 +93,7 @@ pub fn unique_temp_path(label: &str) -> PathBuf {
 /// Parameters of the solid fixtures at `scale`.
 pub fn solid_params(id: &str, scale: Scale) -> Option<SolidParams> {
     let (members, member_len) = match (id, scale) {
-        ("solid-128m-noise", Scale::Full) => (52, 2_621_440),
+        ("solid-128m-noise" | "solid-128m-jpeglike", Scale::Full) => (52, 2_621_440),
         (_, Scale::Full) => (410, 2_621_440),
         (_, Scale::Tiny) => (12, 100_000),
     };
@@ -101,7 +103,7 @@ pub fn solid_params(id: &str, scale: Scale) -> Option<SolidParams> {
         "solid-1g" => (96, Blocks::Whole),
         "solid-1g-blocks" => (96, Blocks::Limit(64)),
         "solid-1g-highratio" => (0, Blocks::Whole),
-        "solid-128m-noise" => (256, Blocks::Whole),
+        "solid-128m-noise" | "solid-128m-jpeglike" => (256, Blocks::Whole),
         _ => return None,
     };
     let blocks = match (scale, blocks) {
@@ -113,6 +115,7 @@ pub fn solid_params(id: &str, scale: Scale) -> Option<SolidParams> {
         member_len,
         seed: 0x5eed_c0de,
         freshness,
+        skewed: id == "solid-128m-jpeglike",
         blocks,
     })
 }
@@ -258,7 +261,11 @@ pub fn generate(
                 None,
             )?]
         }
-        "solid-1g" | "solid-1g-blocks" | "solid-1g-highratio" | "solid-128m-noise" => {
+        "solid-1g"
+        | "solid-1g-blocks"
+        | "solid-1g-highratio"
+        | "solid-128m-noise"
+        | "solid-128m-jpeglike" => {
             let params = solid_params(id, scale).expect("solid ids have parameters");
             let banner = match (scale, tool) {
                 (Scale::Full, Some(tool)) => {
@@ -343,6 +350,7 @@ fn write_nested(path: &Path, scale: Scale) -> io::Result<()> {
         member_len,
         seed: 77,
         freshness: 160,
+        skewed: false,
         blocks: Blocks::Whole,
     };
     let built = sevenz::build_in_process(&seven, &params);
@@ -410,6 +418,7 @@ fn write_damaged(dir: &Path) -> io::Result<()> {
         member_len: 20_000,
         seed: 9,
         freshness: 128,
+        skewed: false,
         blocks: Blocks::Whole,
     };
     sevenz::build_in_process(&seven, &params)?;

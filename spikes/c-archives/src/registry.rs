@@ -16,7 +16,12 @@ pub fn ids() -> Vec<&'static str> {
         "sevenz-rust2-mt",
     ];
     if cfg!(feature = "libarchive") {
-        ids.extend(["libarchive", "libarchive-cp932", "libarchive-8k"]);
+        ids.extend([
+            "libarchive",
+            "libarchive-cp932",
+            "libarchive-8k",
+            "libarchive-skip",
+        ]);
     }
     ids
 }
@@ -46,16 +51,25 @@ pub fn backend(id: &str) -> Option<Box<dyn Backend>> {
         "libarchive" => Box::new(crate::backend::libarchive::Libarchive {
             header_charset: None,
             read_block: 64 * 1024,
+            skip_unwanted: false,
         }),
         #[cfg(feature = "libarchive")]
         "libarchive-cp932" => Box::new(crate::backend::libarchive::Libarchive {
             header_charset: Some("CP932"),
             read_block: 64 * 1024,
+            skip_unwanted: false,
         }),
         #[cfg(feature = "libarchive")]
         "libarchive-8k" => Box::new(crate::backend::libarchive::Libarchive {
             header_charset: Some("CP932"),
             read_block: 8 * 1024,
+            skip_unwanted: false,
+        }),
+        #[cfg(feature = "libarchive")]
+        "libarchive-skip" => Box::new(crate::backend::libarchive::Libarchive {
+            header_charset: Some("CP932"),
+            read_block: 64 * 1024,
+            skip_unwanted: true,
         }),
         _ => return None,
     })

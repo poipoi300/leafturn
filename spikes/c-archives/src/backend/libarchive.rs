@@ -208,16 +208,14 @@ impl Reader {
             archive_read_open1(raw)
         };
         if status != ARCHIVE_OK {
-            return Err(reader.error(status));
+            return Err(reader.error());
         }
         Ok(reader)
     }
 
-    fn error(&mut self, status: c_int) -> BackendError {
-        if let Some(failure) = &self.client.failure {
-            if is_cancelled(failure) {
-                return BackendError::Cancelled;
-            }
+    fn error(&mut self) -> BackendError {
+        if self.client.failure.as_ref().is_some_and(is_cancelled) {
+            return BackendError::Cancelled;
         }
         // SAFETY: `raw` is live; the returned string is owned by libarchive.
         let text = unsafe {
@@ -229,15 +227,15 @@ impl Reader {
             }
         };
         let lower = text.to_lowercase();
-        if lower.contains("unsupported")
+        if lower.contains("passphrase") || lower.contains("encrypted") {
+            BackendError::Unsupported(format!("password required: {text}"))
+        } else if lower.contains("unsupported")
             || lower.contains("unknown")
             || lower.contains("not supported")
         {
             BackendError::Unsupported(text)
         } else if self.client.failure.is_some() {
             BackendError::Other(format!("{text} (source: {:?})", self.client.failure))
-        } else if status == ARCHIVE_WARN {
-            BackendError::Corrupt(text)
         } else {
             BackendError::Corrupt(text)
         }
@@ -251,7 +249,7 @@ impl Reader {
         match status {
             ARCHIVE_EOF => Ok(None),
             ARCHIVE_OK | ARCHIVE_WARN => Ok(Some(entry)),
-            other => Err(self.error(other)),
+            _ => Err(self.error()),
         }
     }
 
@@ -271,14 +269,14 @@ impl Reader {
         // SAFETY: `buffer` is valid for `buffer.len()` bytes.
         let count =
             unsafe { archive_read_data(self.raw, buffer.as_mut_ptr().cast(), buffer.len()) };
-        usize::try_from(count).map_err(|_| self.error(count as c_int))
+        usize::try_from(count).map_err(|_| self.error())
     }
 
     fn skip(&mut self) -> Result<(), BackendError> {
         // SAFETY: `raw` is live.
         match unsafe { archive_read_data_skip(self.raw) } {
             ARCHIVE_OK | ARCHIVE_EOF => Ok(()),
-            other => Err(self.error(other)),
+            _ => Err(self.error()),
         }
     }
 }
@@ -320,6 +318,11 @@ pub struct Libarchive {
     pub header_charset: Option<&'static str>,
     /// Bytes requested from the source per read callback.
     pub read_block: usize,
+    /// Skip unrequested members with `archive_read_data_skip` instead of
+    /// decoding and discarding them in chunks. Skipping lets libarchive jump
+    /// over whole 7z blocks, but a skip cannot report progress or be cancelled
+    /// except through the source.
+    pub skip_unwanted: bool,
 }
 
 impl Backend for Libarchive {
@@ -374,7 +377,7 @@ impl Opened for OpenedLibarchive {
         let Some(&last) = wanted.last() else {
             return Ok(());
         };
-        let skip_cheaply = self.format.starts_with("ZIP");
+        let skip_cheaply = self.format.starts_with("ZIP") || self.settings.skip_unwanted;
         let mut reader = Reader::open(
             &self.source,
             self.settings.header_charset,
@@ -426,6 +429,7 @@ mod tests {
         Libarchive {
             header_charset: None,
             read_block: 64 * 1024,
+            skip_unwanted: false,
         }
     }
 
@@ -443,12 +447,13 @@ mod tests {
             member_len: 100_000,
             seed: 4,
             freshness: 8,
+            skewed: false,
             blocks: Blocks::Whole,
         };
         build_in_process(&path, &params).unwrap();
         let source: Arc<dyn ByteSource> = Arc::new(FileSource::open(&path).unwrap());
         let mut opened = backend().open(source).unwrap();
-        let members: Vec<_> = (0..opened.len() as u32)
+        let members: Vec<_> = (0..crate::ordinal(opened.len()))
             .filter_map(|n| opened.entry(n))
             .filter(|row| !row.is_dir)
             .collect();
@@ -475,6 +480,7 @@ mod tests {
         let with = Libarchive {
             header_charset: Some("CP932"),
             read_block: 4096,
+            skip_unwanted: false,
         };
         let mut opened = with.open(source).unwrap();
         assert_eq!(opened.entry(0).unwrap().name, "第01巻/表.png".as_bytes());

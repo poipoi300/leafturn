@@ -1,7 +1,7 @@
 //! 7z fixtures: solid archives produced by the 7-Zip command line, and small
 //! ones produced in process so tests need no external tool.
 
-use super::content::member_bytes;
+use super::content::{jpeg_like_bytes, member_bytes};
 use serde::{Deserialize, Serialize};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, SourceReader};
 use std::fs::File;
@@ -31,6 +31,9 @@ pub struct SolidParams {
     pub seed: u64,
     /// Content freshness, 0..=256; see [`member_bytes`].
     pub freshness: u16,
+    /// Use [`jpeg_like_bytes`] instead of `freshness`: noise that LZMA2 codes rather than stores.
+    #[serde(default)]
+    pub skewed: bool,
     /// Solid block structure.
     pub blocks: Blocks,
 }
@@ -38,6 +41,20 @@ pub struct SolidParams {
 /// The archive path of member `n`: a directory entry's worth of structure.
 pub fn member_name(n: u32) -> String {
     format!("p/{n:05}.jpg")
+}
+
+/// The bytes of member `n`.
+pub fn member_content(params: &SolidParams, n: u32) -> Vec<u8> {
+    if params.skewed {
+        jpeg_like_bytes(params.seed, u64::from(n), params.member_len)
+    } else {
+        member_bytes(
+            params.seed,
+            u64::from(n),
+            params.member_len,
+            params.freshness,
+        )
+    }
 }
 
 /// The command-line 7-Zip found on this machine.
@@ -95,12 +112,7 @@ pub fn build_with_tool(
     let members = work.join("p");
     std::fs::create_dir_all(&members)?;
     for n in 0..params.members {
-        let data = member_bytes(
-            params.seed,
-            u64::from(n),
-            params.member_len,
-            params.freshness,
-        );
+        let data = member_content(params, n);
         std::fs::write(work.join(member_name(n)), data)?;
     }
     if out.exists() {
@@ -132,14 +144,7 @@ pub fn build_with_tool(
 /// Any IO or encoder error.
 pub fn build_in_process(out: &Path, params: &SolidParams) -> io::Result<()> {
     let mut writer = ArchiveWriter::new(File::create(out)?).map_err(io::Error::other)?;
-    let data = |n: u32| {
-        member_bytes(
-            params.seed,
-            u64::from(n),
-            params.member_len,
-            params.freshness,
-        )
-    };
+    let data = |n: u32| member_content(params, n);
     match params.blocks {
         Blocks::None => {
             for n in 0..params.members {
@@ -223,6 +228,7 @@ mod tests {
                 member_len: 20_000,
                 seed: 5,
                 freshness: 128,
+                skewed: false,
                 blocks,
             };
             let path = dir.path().join(format!("{blocks:?}.7z"));
@@ -253,6 +259,7 @@ mod tests {
             member_len: 30_000,
             seed: 9,
             freshness: 200,
+            skewed: false,
             blocks: Blocks::Whole,
         };
         let path = dir.path().join("cli.7z");
@@ -284,6 +291,7 @@ mod tests {
             member_len: 1_000,
             seed: 3,
             freshness: 256,
+            skewed: false,
             blocks: Blocks::Whole,
         };
         let relative = PathBuf::from("lt-spike-c-relative-output-test.7z");
@@ -307,6 +315,7 @@ mod tests {
             member_len: 10,
             seed: 1,
             freshness: 0,
+            skewed: false,
             blocks: Blocks::None,
         };
         let work = dir.path().join("work");

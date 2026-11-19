@@ -57,6 +57,19 @@ pub fn member_bytes(seed: u64, ordinal: u64, len: usize, freshness: u16) -> Vec<
     out
 }
 
+/// Noise that LZMA2 still codes rather than stores: the low bit of every other
+/// byte is cleared, which leaves about 7.5 bits of entropy per byte, the 5 to
+/// 7 percent saving a JPEG shows under a general-purpose compressor. Pure
+/// noise is stored raw by LZMA2 and decodes at memory speed, which no real
+/// archive of photographs does.
+pub fn jpeg_like_bytes(seed: u64, ordinal: u64, len: usize) -> Vec<u8> {
+    let mut bytes = member_bytes(seed, ordinal, len, 256);
+    for byte in bytes.iter_mut().step_by(2) {
+        *byte &= 0xFE;
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +109,22 @@ mod tests {
         assert_ne!(a, member_bytes(2, 0, 10_000, 128));
         assert_eq!(a.len(), 10_000);
         assert!(member_bytes(1, 0, 0, 128).is_empty());
+    }
+
+    #[test]
+    fn jpeg_like_bytes_clear_one_bit_in_every_other_byte_and_stay_reproducible() {
+        let bytes = jpeg_like_bytes(5, 2, 4096);
+        assert_eq!(bytes, jpeg_like_bytes(5, 2, 4096));
+        assert!(bytes.iter().step_by(2).all(|byte| byte & 1 == 0));
+        let noise = member_bytes(5, 2, 4096, 256);
+        assert!(
+            bytes
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .zip(noise.iter().skip(1).step_by(2))
+                .all(|(a, b)| a == b)
+        );
     }
 
     #[test]

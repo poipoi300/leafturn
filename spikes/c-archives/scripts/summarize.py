@@ -225,8 +225,8 @@ def section_nested(groups):
         ok = results(runs)
         if not ok:
             continue
-        rows.append([args[1], ok[0]["member"], ok[0]["mode"], fmt(mib(ok[0]["member_stored_bytes"]), 1), fmt(med([r["total_ms"] for r in ok]), 1), fmt(mib(med([r["outer_bytes_read_total"] for r in ok])), 1), fmt(mib(med([r["peak_growth_kib"] for r in ok]) * 1024), 1)])
-    return table(["backend", "member", "mode", "stored MiB", "total ms", "outer MiB read", "peak growth MiB"], rows)
+        rows.append([args[1], ok[0]["member"], ok[0]["mode"], f"{int(args[4]) / 10:g}%", fmt(mib(ok[0]["member_stored_bytes"]), 1), fmt(med([r["total_ms"] for r in ok]), 1), fmt(mib(med([r["outer_bytes_read_total"] for r in ok])), 1), fmt(mib(med([r["peak_growth_kib"] for r in ok]) * 1024), 1)])
+    return table(["backend", "member", "mode", "depth", "stored MiB", "total ms", "outer MiB read", "peak growth MiB"], rows)
 
 
 def main(paths):

@@ -28,6 +28,7 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
         }
     }
     for fixture in [
+        "solid-128m-jpeglike",
         "solid-1g",
         "solid-1g-blocks",
         "solid-1g-highratio",
@@ -55,6 +56,27 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
             runs.push(inv(&["solid", backend, fixture, "950"]));
         }
     }
+    if with_libarchive {
+        for fixture in ["solid-1g", "solid-1g-blocks"] {
+            for depth in ["250", "950"] {
+                runs.push(inv(&["solid", "libarchive-skip", fixture, depth]));
+            }
+        }
+        runs.push(inv(&[
+            "solid",
+            "libarchive-skip",
+            "solid-1g-highratio",
+            "950",
+        ]));
+    }
+    for backend in seven_backends
+        .iter()
+        .copied()
+        .chain(["sevenz-rust2-t2"])
+        .chain(with_libarchive.then_some("libarchive-skip"))
+    {
+        runs.push(inv(&["solid", backend, "solid-128m-jpeglike", "950"]));
+    }
     for backend in ["sevenz-rust2-t2", "sevenz-rust2-t4"] {
         runs.push(inv(&["solid", backend, "solid-1g", "950"]));
         runs.push(inv(&["solid", backend, "solid-128m-noise", "950"]));
@@ -69,9 +91,14 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
         .into_iter()
         .chain(with_libarchive.then_some("libarchive-cp932"))
         .chain(with_libarchive.then_some("libarchive-8k"))
+        .chain(with_libarchive.then_some("libarchive-skip"))
         .collect();
     for backend in &cancelling {
-        for (fixture, delay) in [("solid-1g", "300"), ("solid-1g-highratio", "40")] {
+        for (fixture, delay) in [
+            ("solid-1g", "300"),
+            ("solid-1g", "2500"),
+            ("solid-1g-highratio", "40"),
+        ] {
             for via in ["both", "source"] {
                 runs.push(inv(&["cancel", backend, fixture, "950", delay, via]));
             }
@@ -83,7 +110,7 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
             backend,
             "zip-4gib-offsets",
             "0",
-            "200",
+            "5",
             "source",
         ]));
     }
