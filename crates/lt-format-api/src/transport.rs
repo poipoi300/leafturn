@@ -62,16 +62,16 @@ impl Channel {
         if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
             return Err(WireError::Descriptors("control buffer too small"));
         }
-        let mut sent = rustix::net::sendmsg(
-            &self.stream,
-            &[IoSlice::new(&frame)],
-            &mut control,
-            SendFlags::NOSIGNAL,
-        )
-        .map_err(|error| timeout_or_io(error.into()))?;
+        let mut sent = retry(|| {
+            rustix::net::sendmsg(
+                &self.stream,
+                &[IoSlice::new(&frame)],
+                &mut control,
+                SendFlags::NOSIGNAL,
+            )
+        })?;
         while sent < frame.len() {
-            sent += rustix::net::send(&self.stream, &frame[sent..], SendFlags::NOSIGNAL)
-                .map_err(|error| timeout_or_io(error.into()))?;
+            sent += retry(|| rustix::net::send(&self.stream, &frame[sent..], SendFlags::NOSIGNAL))?;
         }
         Ok(())
     }
@@ -94,13 +94,14 @@ impl Channel {
             self.arm(deadline)?;
             let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
             let mut control = RecvAncillaryBuffer::new(&mut space);
-            let received = rustix::net::recvmsg(
-                &self.stream,
-                &mut [IoSliceMut::new(&mut header[filled..])],
-                &mut control,
-                RecvFlags::CMSG_CLOEXEC,
-            )
-            .map_err(|error| timeout_or_io(error.into()))?;
+            let received = retry(|| {
+                rustix::net::recvmsg(
+                    &self.stream,
+                    &mut [IoSliceMut::new(&mut header[filled..])],
+                    &mut control,
+                    RecvFlags::CMSG_CLOEXEC,
+                )
+            })?;
             if received.flags.contains(rustix::net::ReturnFlags::CTRUNC) {
                 return Err(WireError::Descriptors("control data truncated"));
             }
@@ -149,6 +150,18 @@ impl Channel {
 impl AsFd for Channel {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.stream.as_fd()
+    }
+}
+
+/// Runs a socket call again when a signal interrupts it before any data
+/// moved; `SO_RCVTIMEO` makes the kernel report EINTR even for handlers
+/// installed with `SA_RESTART`.
+fn retry<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> Result<T, WireError> {
+    loop {
+        match call() {
+            Err(rustix::io::Errno::INTR) => {}
+            result => return result.map_err(|error| timeout_or_io(error.into())),
+        }
     }
 }
 
@@ -255,6 +268,32 @@ mod tests {
         assert!(matches!(
             Channel::new(b).recv::<HostMessage>(None),
             Err(WireError::Closed)
+        ));
+    }
+
+    #[test]
+    fn interrupted_calls_are_retried_and_other_errors_mapped() {
+        let mut calls = 0;
+        let result = retry(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(rustix::io::Errno::INTR)
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result.unwrap(), 3);
+        assert!(matches!(
+            retry::<()>(|| Err(rustix::io::Errno::AGAIN)),
+            Err(WireError::Timeout)
+        ));
+        assert!(matches!(
+            retry::<()>(|| Err(rustix::io::Errno::CONNRESET)),
+            Err(WireError::Closed)
+        ));
+        assert!(matches!(
+            retry::<()>(|| Err(rustix::io::Errno::BADF)),
+            Err(WireError::Io(_))
         ));
     }
 
