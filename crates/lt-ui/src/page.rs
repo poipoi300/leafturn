@@ -1,0 +1,688 @@
+//! The page element: paints a frame plan of gutter sprites through GPUI's
+//! sprite atlas.
+//!
+//! GPUI uploads a whole `RenderImage` the first time a window paints its id,
+//! so the element keeps one immutable sprite per tile, admits new uploads
+//! under a per-frame byte cap, tracks what each window's atlas holds and
+//! drops evicted sprites itself. Viewport clipping uses content masks, never
+//! the paint bounds, so GPUI's rounded sub-rectangle path is never taken.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    App, AppContext as _, Bounds, ContentMask, Context, Corners, Element, ElementId, Entity,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels, Render,
+    RenderImage, Rgba, Style, Styled as _, Window, div, point, px, relative,
+};
+use lt_core::frame::{FramePlan, Layer, PlanOptions, View, plan_frame};
+use lt_core::geom::{Affine, Point, Rect};
+use lt_core::pyramid::TileKey;
+use lt_core::residency::{Residency, UploadMeter};
+use lt_raster::source::SpriteSource;
+
+/// Where the page sits in a viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    /// The source point shown at the viewport centre, in level-0 pixels.
+    pub center: Point,
+    /// Device pixels per level-0 pixel.
+    pub device_per_source: f64,
+}
+
+impl Camera {
+    /// The view for a device-pixel viewport.
+    #[must_use]
+    pub fn view(&self, viewport: Rect) -> View {
+        let middle = viewport.center();
+        View {
+            source_to_device: Affine::translate(-self.center.x, -self.center.y)
+                .then(Affine::scale(
+                    self.device_per_source,
+                    self.device_per_source,
+                ))
+                .then(Affine::translate(middle.x, middle.y)),
+            viewport,
+        }
+    }
+}
+
+/// Budgets and presentation knobs for one page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSettings {
+    /// Decoded sprites kept on the CPU, in bytes.
+    pub cpu_bytes: u64,
+    /// Sprites kept in each window's atlas, in bytes.
+    pub atlas_bytes: u64,
+    /// New atlas uploads per window per frame, in bytes.
+    pub upload_bytes_per_frame: u64,
+    /// Sprite jobs running at once.
+    pub max_in_flight: usize,
+    /// Level-selection hysteresis.
+    pub hysteresis: f64,
+    /// Frame planning knobs.
+    pub plan: PlanOptions,
+    /// Quantise zoom and pan so tile edges land on device pixels; see
+    /// [`View::snapped_to_tiles`].
+    pub snap_to_tiles: bool,
+}
+
+impl Default for PageSettings {
+    fn default() -> Self {
+        Self {
+            cpu_bytes: 224 << 20,
+            atlas_bytes: 256 << 20,
+            upload_bytes_per_frame: 8 << 20,
+            max_in_flight: 4,
+            hysteresis: 0.15,
+            plan: PlanOptions::default(),
+            snap_to_tiles: true,
+        }
+    }
+}
+
+/// A finished sprite job.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteTiming {
+    /// The tile produced.
+    pub key: TileKey,
+    /// Time from the job's start to the sprite being cached.
+    pub total: Duration,
+    /// Time spent producing the sprite on the worker.
+    pub produce: Duration,
+}
+
+/// The decoded sprites of one page, shared by every window showing it.
+pub struct PageModel {
+    source: Arc<dyn SpriteSource>,
+    settings: PageSettings,
+    sprites: HashMap<TileKey, Arc<RenderImage>>,
+    cache: Residency<TileKey>,
+    in_flight: HashSet<TileKey>,
+    demand: HashMap<u64, Vec<TileKey>>,
+    timings: Vec<SpriteTiming>,
+}
+
+impl PageModel {
+    /// Creates a model with nothing decoded.
+    #[must_use]
+    pub fn new(source: Arc<dyn SpriteSource>, settings: PageSettings) -> Self {
+        Self {
+            source,
+            settings,
+            sprites: HashMap::new(),
+            cache: Residency::new(settings.cpu_bytes),
+            in_flight: HashSet::new(),
+            demand: HashMap::new(),
+            timings: Vec::new(),
+        }
+    }
+
+    /// The sprite source.
+    #[must_use]
+    pub fn source(&self) -> &Arc<dyn SpriteSource> {
+        &self.source
+    }
+
+    /// The page's settings.
+    #[must_use]
+    pub const fn settings(&self) -> PageSettings {
+        self.settings
+    }
+
+    /// The cached sprite of a tile.
+    #[must_use]
+    pub fn sprite(&self, key: TileKey) -> Option<&Arc<RenderImage>> {
+        self.sprites.get(&key)
+    }
+
+    /// Bytes of decoded sprites held by the cache.
+    #[must_use]
+    pub const fn cached_bytes(&self) -> u64 {
+        self.cache.used_bytes()
+    }
+
+    /// Sprite jobs currently running.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Takes the timings of jobs finished since the last call.
+    pub fn take_timings(&mut self) -> Vec<SpriteTiming> {
+        std::mem::take(&mut self.timings)
+    }
+
+    /// Replaces one window's wanted tiles, most urgent first, and starts jobs.
+    pub fn set_demand(&mut self, window: u64, wanted: Vec<TileKey>, cx: &mut Context<Self>) {
+        self.demand.insert(window, wanted);
+        self.schedule(cx);
+    }
+
+    /// Forgets a window's demand.
+    pub fn release_window(&mut self, window: u64) {
+        self.demand.remove(&window);
+    }
+
+    fn schedule(&mut self, cx: &mut Context<Self>) {
+        // Interleave the windows' lists by rank so one window cannot starve
+        // another; each key runs once whoever wants it.
+        let mut windows: Vec<_> = self.demand.keys().copied().collect();
+        windows.sort_unstable();
+        let longest = self.demand.values().map(Vec::len).max().unwrap_or(0);
+        let mut queued = HashSet::new();
+        for rank in 0..longest {
+            for window in &windows {
+                if self.in_flight.len() >= self.settings.max_in_flight {
+                    return;
+                }
+                let Some(&key) = self.demand[window].get(rank) else {
+                    continue;
+                };
+                if self.sprites.contains_key(&key)
+                    || self.in_flight.contains(&key)
+                    || !queued.insert(key)
+                {
+                    continue;
+                }
+                self.start(key, cx);
+            }
+        }
+    }
+
+    fn start(&mut self, key: TileKey, cx: &mut Context<Self>) {
+        let source = self.source.clone();
+        let started = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let (image, produce) = cx
+                .background_spawn(async move {
+                    let begun = Instant::now();
+                    let sprite = source.sprite(key);
+                    let produce = begun.elapsed();
+                    (Arc::new(render_image(sprite)), produce)
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                model.finish(
+                    key,
+                    image,
+                    SpriteTiming {
+                        key,
+                        total: started.elapsed(),
+                        produce,
+                    },
+                );
+                model.schedule(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        self.in_flight.insert(key);
+    }
+
+    fn finish(&mut self, key: TileKey, image: Arc<RenderImage>, timing: SpriteTiming) {
+        self.in_flight.remove(&key);
+        let bytes = image_bytes(&image);
+        self.cache.begin_frame();
+        self.cache.insert(key, bytes);
+        self.sprites.insert(key, image);
+        for evicted in self.cache.reclaim() {
+            self.sprites.remove(&evicted);
+        }
+        self.timings.push(timing);
+    }
+
+    /// Marks tiles as used so the cache keeps them.
+    pub fn touch(&mut self, keys: impl IntoIterator<Item = TileKey>) {
+        self.cache.begin_frame();
+        for key in keys {
+            self.cache.touch(&key);
+        }
+    }
+}
+
+/// Wraps BGRA sprite bytes as a GPUI image without copying them.
+#[must_use]
+pub fn render_image(sprite: lt_raster::image::Bgra8Image) -> RenderImage {
+    let (width, height) = (sprite.width(), sprite.height());
+    let buffer = image::RgbaImage::from_raw(width, height, sprite.into_raw())
+        .expect("sprite bytes match its size");
+    RenderImage::new([image::Frame::new(buffer)])
+}
+
+fn image_bytes(image: &RenderImage) -> u64 {
+    image.as_bytes(0).map_or(0, |bytes| bytes.len() as u64)
+}
+
+/// What one window's atlas holds for one page, and its per-frame counters.
+pub struct AtlasState {
+    window: u64,
+    images: HashMap<TileKey, Arc<RenderImage>>,
+    residency: Residency<TileKey>,
+    meter: UploadMeter,
+    level: Option<u8>,
+    exposed: HashMap<TileKey, Instant>,
+    opened: Instant,
+    first_preview: Option<Duration>,
+    first_complete: Option<Duration>,
+    frames: Vec<FrameReport>,
+    latencies: Vec<Duration>,
+}
+
+impl AtlasState {
+    /// Creates the state of one window; `window` keys its demand in the model.
+    #[must_use]
+    pub fn new(window: u64, settings: PageSettings) -> Self {
+        Self {
+            window,
+            images: HashMap::new(),
+            residency: Residency::new(settings.atlas_bytes),
+            meter: UploadMeter::new(settings.upload_bytes_per_frame),
+            level: None,
+            exposed: HashMap::new(),
+            opened: Instant::now(),
+            first_preview: None,
+            first_complete: None,
+            frames: Vec::new(),
+            latencies: Vec::new(),
+        }
+    }
+
+    /// Restarts the open clock, as when a new page is shown.
+    pub fn reopen(&mut self) {
+        self.opened = Instant::now();
+        self.first_preview = None;
+        self.first_complete = None;
+        self.exposed.clear();
+    }
+
+    /// Time from open to the first frame with every visible tile covered by
+    /// detail or a fallback.
+    #[must_use]
+    pub const fn first_preview(&self) -> Option<Duration> {
+        self.first_preview
+    }
+
+    /// Time from open to the first frame with all visible detail drawn.
+    #[must_use]
+    pub const fn first_complete(&self) -> Option<Duration> {
+        self.first_complete
+    }
+
+    /// Bytes this window's atlas holds for the page.
+    #[must_use]
+    pub const fn atlas_bytes(&self) -> u64 {
+        self.residency.used_bytes()
+    }
+
+    /// Takes the frame reports gathered since the last call.
+    pub fn take_frames(&mut self) -> Vec<FrameReport> {
+        std::mem::take(&mut self.frames)
+    }
+
+    /// Takes the exposure-to-detail latencies gathered since the last call.
+    pub fn take_latencies(&mut self) -> Vec<Duration> {
+        std::mem::take(&mut self.latencies)
+    }
+}
+
+/// What one paint of the page did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameReport {
+    /// When the paint started.
+    pub at: Instant,
+    /// CPU time spent planning and painting the page.
+    pub paint: Duration,
+    /// Selected detail level.
+    pub level: u8,
+    /// Sprites painted.
+    pub draws: usize,
+    /// New atlas uploads.
+    pub uploads: u32,
+    /// Bytes of new atlas uploads.
+    pub upload_bytes: u64,
+    /// Uploads refused by the per-frame cap.
+    pub deferred: u32,
+    /// Sprites dropped from the atlas.
+    pub evicted: usize,
+    /// Visible detail tiles not drawn at the selected level.
+    pub missing_detail: usize,
+    /// Visible detail tiles with nothing drawn at all.
+    pub uncovered_detail: usize,
+    /// Atlas bytes after the frame.
+    pub atlas_bytes: u64,
+}
+
+/// Paints one page through a window's atlas.
+pub struct PageElement {
+    model: Entity<PageModel>,
+    atlas: Rc<RefCell<AtlasState>>,
+    camera: Camera,
+}
+
+impl PageElement {
+    /// Creates the element for one frame.
+    #[must_use]
+    pub const fn new(
+        model: Entity<PageModel>,
+        atlas: Rc<RefCell<AtlasState>>,
+        camera: Camera,
+    ) -> Self {
+        Self {
+            model,
+            atlas,
+            camera,
+        }
+    }
+}
+
+impl IntoElement for PageElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for PageElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let started = Instant::now();
+        let scale = f64::from(window.scale_factor());
+        let viewport = device_rect(bounds, scale);
+        let view = self.camera.view(viewport);
+        let mut atlas = self.atlas.borrow_mut();
+        let state = &mut *atlas;
+        let model = self.model.read(cx);
+        let settings = model.settings();
+        let pyramid = model.source().pyramid().clone();
+        let level =
+            pyramid.select_level(view.source_per_device(), state.level, settings.hysteresis);
+        let view = if settings.snap_to_tiles {
+            view.snapped_to_tiles(&pyramid, level)
+                .expect("the page camera never rotates")
+        } else {
+            view
+        };
+        state.level = Some(level);
+        state.residency.begin_frame();
+        state.meter.begin_frame();
+
+        // Pass 1 assumes every cached sprite is drawable, to rank uploads.
+        let cached = |key: TileKey| state.images.contains_key(&key) || model.sprite(key).is_some();
+        let optimistic = plan_frame(&pyramid, &view, level, settings.plan, cached)
+            .expect("the page camera never rotates");
+        let mut admitted = HashMap::new();
+        for draw in upload_order(&optimistic, viewport) {
+            if state.images.contains_key(&draw) || admitted.contains_key(&draw) {
+                continue;
+            }
+            let image = model
+                .sprite(draw)
+                .expect("pass 1 drew only cached sprites")
+                .clone();
+            if state.meter.admit(image_bytes(&image)) {
+                admitted.insert(draw, image);
+            }
+        }
+
+        // Pass 2 plans with what is in the atlas or admitted this frame.
+        let drawable =
+            |key: TileKey| state.images.contains_key(&key) || admitted.contains_key(&key);
+        let plan = plan_frame(&pyramid, &view, level, settings.plan, drawable)
+            .expect("the page camera never rotates");
+        let mut uploads = 0;
+        let mut upload_bytes = 0;
+        let mut used = Vec::with_capacity(plan.draws.len());
+        for draw in &plan.draws {
+            let image = if let Some(image) = state.images.get(&draw.key) {
+                state.residency.touch(&draw.key);
+                image.clone()
+            } else {
+                let image = admitted
+                    .remove(&draw.key)
+                    .expect("pass 2 drew only drawable sprites");
+                let bytes = image_bytes(&image);
+                state.residency.insert(draw.key, bytes);
+                state.images.insert(draw.key, image.clone());
+                uploads += 1;
+                upload_bytes += bytes;
+                image
+            };
+            used.push(draw.key);
+            let mask = ContentMask {
+                bounds: logical_bounds(draw.clip.intersect(&viewport), scale),
+            };
+            window.with_content_mask(Some(mask), |window| {
+                window
+                    .paint_image(
+                        logical_bounds(draw.interior, scale),
+                        logical_bounds(draw.sprite, scale),
+                        Corners::default(),
+                        image,
+                        0,
+                        false,
+                    )
+                    .expect("frame 0 of a sprite exists");
+            });
+        }
+        let mut evicted = 0;
+        for key in state.residency.reclaim() {
+            let image = state
+                .images
+                .remove(&key)
+                .expect("residency mirrors the image map");
+            window
+                .drop_image(image)
+                .expect("dropping an atlas image cannot fail");
+            evicted += 1;
+        }
+        let now = Instant::now();
+        track_exposure(state, &plan, now);
+        if state.first_preview.is_none() && plan.uncovered_detail == 0 {
+            state.first_preview = Some(now - state.opened);
+        }
+        if state.first_complete.is_none() && plan.is_complete() {
+            state.first_complete = Some(now - state.opened);
+        }
+        state.frames.push(FrameReport {
+            at: started,
+            paint: started.elapsed(),
+            level,
+            draws: plan.draws.len(),
+            uploads,
+            upload_bytes,
+            deferred: state.meter.deferred(),
+            evicted,
+            missing_detail: plan.missing_detail,
+            uncovered_detail: plan.uncovered_detail,
+            atlas_bytes: state.residency.used_bytes(),
+        });
+        let window_id = state.window;
+        let wanted = plan.wanted.clone();
+        let needs_frame = state.meter.deferred() > 0;
+        drop(atlas);
+        self.model.update(cx, |model, cx| {
+            model.touch(used);
+            model.set_demand(window_id, wanted, cx);
+        });
+        if needs_frame {
+            window.request_animation_frame();
+        }
+    }
+}
+
+/// Upload priority: fallbacks first (cheap coverage), then detail from the
+/// viewport centre out.
+fn upload_order(plan: &FramePlan, viewport: Rect) -> Vec<TileKey> {
+    let centre = viewport.center();
+    let mut detail: Vec<_> = plan
+        .draws
+        .iter()
+        .filter(|d| d.layer == Layer::Detail)
+        .collect();
+    detail.sort_by(|a, b| {
+        let da =
+            (a.interior.center().x - centre.x).powi(2) + (a.interior.center().y - centre.y).powi(2);
+        let db =
+            (b.interior.center().x - centre.x).powi(2) + (b.interior.center().y - centre.y).powi(2);
+        da.total_cmp(&db).then(a.key.cmp(&b.key))
+    });
+    plan.draws
+        .iter()
+        .filter(|d| d.layer == Layer::Fallback)
+        .chain(detail)
+        .map(|d| d.key)
+        .collect()
+}
+
+fn track_exposure(state: &mut AtlasState, plan: &FramePlan, now: Instant) {
+    let drawn: HashSet<TileKey> = plan
+        .draws
+        .iter()
+        .filter(|d| d.layer == Layer::Detail)
+        .map(|d| d.key)
+        .collect();
+    for key in &drawn {
+        if let Some(since) = state.exposed.remove(key) {
+            state.latencies.push(now - since);
+        }
+    }
+    let missing: HashSet<TileKey> = plan
+        .wanted
+        .iter()
+        .copied()
+        .filter(|key| key.level == plan.level)
+        .take(plan.missing_detail)
+        .collect();
+    // A tile that left the viewport before arriving is no longer exposed.
+    state.exposed.retain(|key, _| missing.contains(key));
+    for key in missing {
+        state.exposed.entry(key).or_insert(now);
+    }
+}
+
+fn device_rect(bounds: Bounds<Pixels>, scale: f64) -> Rect {
+    let to_device = |v: Pixels| f64::from(f32::from(v)) * scale;
+    Rect::new(
+        to_device(bounds.origin.x),
+        to_device(bounds.origin.y),
+        to_device(bounds.origin.x + bounds.size.width),
+        to_device(bounds.origin.y + bounds.size.height),
+    )
+    .round_edges()
+}
+
+#[allow(clippy::cast_possible_truncation)] // GPUI positions are f32 logical pixels.
+fn logical_bounds(rect: Rect, scale: f64) -> Bounds<Pixels> {
+    let to_logical = |v: f64| px((v / scale) as f32);
+    Bounds::from_corners(
+        point(to_logical(rect.min.x), to_logical(rect.min.y)),
+        point(to_logical(rect.max.x), to_logical(rect.max.y)),
+    )
+}
+
+/// A window's view of one page over a solid background.
+pub struct PageView {
+    model: Entity<PageModel>,
+    atlas: Rc<RefCell<AtlasState>>,
+    camera: Camera,
+    background: Rgba,
+}
+
+impl PageView {
+    /// Creates a view that repaints whenever the model gains sprites.
+    pub fn new(
+        model: Entity<PageModel>,
+        window: u64,
+        camera: Camera,
+        background: Rgba,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        let settings = model.read(cx).settings();
+        Self {
+            model,
+            atlas: Rc::new(RefCell::new(AtlasState::new(window, settings))),
+            camera,
+            background,
+        }
+    }
+
+    /// The window's atlas state, for reading its reports.
+    #[must_use]
+    pub fn atlas(&self) -> Rc<RefCell<AtlasState>> {
+        self.atlas.clone()
+    }
+
+    /// The current camera.
+    #[must_use]
+    pub const fn camera(&self) -> Camera {
+        self.camera
+    }
+
+    /// Moves the camera; the caller notifies the view.
+    pub fn set_camera(&mut self, camera: Camera) {
+        self.camera = camera;
+    }
+}
+
+impl Render for PageView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(self.background)
+            .child(PageElement::new(
+                self.model.clone(),
+                self.atlas.clone(),
+                self.camera,
+            ))
+    }
+}

@@ -9,9 +9,13 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+# Kit ships breaking releases weekly; upgrade the whole GPUI family together.
+gpui-kit = { version = "=0.10.0", features = ["profiler"] }
+image = { version = "0.25", default-features = false }
 # A version beside the path keeps cargo-deny's wildcard ban satisfied.
 lt-core = { path = "crates/lt-core", version = "0.1.0" }
 lt-provider-zip = { path = "providers/zip", version = "0.1.0" }
+lt-raster = { path = "crates/lt-raster", version = "0.1.0" }
 lt-source = { path = "crates/lt-source", version = "0.1.0" }
 
 [workspace.lints.rust]

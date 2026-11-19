@@ -7,3 +7,13 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+image.workspace = true
+lt-core.workspace = true
+lt-raster.workspace = true
+
+[dev-dependencies]
+# Headless windows and the wgpu readback renderer for pixel tests.
+gpui-kit = { workspace = true, features = ["test-support"] }
