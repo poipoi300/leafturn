@@ -332,7 +332,7 @@ row cites it.
         "book": "{fixtures}\\zip\\wide-insert-12.zip",
         "page_count": 12,
         "view": [
-          { "index": 4, "path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png", "raw_path": "005.png", "width": 1600, "height": 1200 }
+          { "index": 4, "path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png", "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png", "width": 1600, "height": 1200 }
         ],
         "setting": {
           "ViewPageSize": 1,
@@ -375,9 +375,13 @@ Field rules:
   that state, which is an observation too. `error` holds a script exception text.
 - The **settle condition** is fixed per schema version: `nv.Book.Wait()` then 200 ms (a step may
   raise the pad with `settle_ms`). A trace does not describe it per step.
-- `observe.view[].index` is 0-based in the current page order; `raw_path` is the entry name with
-  its archive path, the value NeeView stores as the resume page. The fixture page ID, the half,
-  rotation and flip come from `decoded.json`, keyed by shot name.
+- `observe.view[].index` is 0-based in the current page order. `raw_path` is `Page.EntryFullName`:
+  the book path joined with the entry name (`NeeView/Page/Page.cs:87`,
+  `NeeView/Script/PageAccessor.cs:25`). NeeView stores only the book-relative entry name
+  (`Page.EntryName`) as the resume page (`NeeView/Book/Book.cs:262`), so a replay compares resume
+  positions on `raw_path` with the `book` value and its separator removed, never on `raw_path`
+  itself. The fixture page ID, the half, rotation and flip come from `decoded.json`, keyed by
+  shot name.
 - `titles` are the model's own page number, part and scale; a replay may assert on them once the
   first capture shows they agree with the pixels.
 - Paths are stored with `{fixtures}`, `{profile}` and `{out}` placeholders. `initial/` and

@@ -50,10 +50,10 @@ deliverables of the spike brief:
 | 3. Real 46.3 backup imported | 0 | none | no backup written by NeeView was available | every value accounted for | **Fail (blocked):** replaced by criterion 6 on derived fixtures |
 | 4. Event script through the broker | 0 | none | not attempted: `lt-script` has no host. Script files are listed, their header bindings parsed, and `Script_*` bindings imported | one `On*` script executes | **Fail (not attempted)** |
 | 5a. Ledger generation, Linux | 1 | `cargo run -p xtask -- ledger generate` then `ledger check` | 1,308 rows written; regeneration is byte-identical to the checked-in ledger and schema | reproduces the checked-in files | **Pass** |
-| 5b. Ledger rules in CI, all lanes | 1 | `cargo nextest run -p xtask` (70 tests; none needs `ref/`) | checked-in ledger satisfies every rule: unique IDs, one owner that is a workspace crate, known lanes, tests-or-pending with the milestone bound, every test ID resolves | 0 violations | **Pass** |
-| 6a. Import of derived fixtures, Linux | 1 | `cargo nextest run -p lt-settings` (75 tests); `cargo run -p xtask -- import-dry-run crates/lt-settings/tests/fixtures/neeview-46.3` | 46.3 fixture: 6 files, 14 locations, 6 books, 0 conflicts, 1 value not staged (search history); legacy fixture: 5 files, 4 values reported, 2 notes | every fixture value staged or reported | **Pass** |
+| 5b. Ledger rules in CI, all lanes | 1 | `cargo nextest run -p xtask` (71 tests; none needs `ref/`) | checked-in ledger satisfies every rule: unique IDs, one owner that is a workspace crate, known lanes, tests-or-pending with the milestone bound, every test ID resolves | 0 violations | **Pass** |
+| 6a. Import of derived fixtures, Linux | 1 | `cargo nextest run -p lt-settings` (83 tests); `cargo run -p xtask -- import-dry-run crates/lt-settings/tests/fixtures/neeview-46.3` | 46.3 fixture: 6 files, 14 locations, 6 books, 0 conflicts, 1 value not staged (search history); legacy fixture: 5 files, 4 values reported, 2 notes | every fixture value staged or reported | **Pass** |
 | 6b. Idempotent apply | 1 | tests `applying_the_same_import_twice_duplicates_nothing`, `merging_the_same_batch_twice_changes_nothing`, `a_later_backup_updates_what_moved_and_a_new_mapping_resolves_in_place` | second apply: 0 inserted, 0 updated, staged profile equal before and after; the same data as a backup ZIP has the same fingerprint; a later backup updates 1 book and 1 location, 0 conflicts | second apply is a no-op | **Pass** |
-| Gates, Linux | 1 | `uv run --locked pre-commit run --all-files`, `cargo nextest run --workspace`, `cargo deny check`, `bash tools/rust_coverage_gate.sh` | commit hooks pass; 156 Rust tests pass; deny: advisories, bans, licenses, sources ok; changed-line coverage 98% | all green, coverage ≥ 90% | **Pass** |
+| Gates, Linux | 1 | `uv run --locked pre-commit run --all-files`, `cargo nextest run --workspace`, `cargo deny check`, `bash tools/rust_coverage_gate.sh` | commit hooks pass; 166 Rust tests pass; deny: advisories, bans, licenses, sources ok; changed-line coverage 98% | all green, coverage ≥ 90% | **Pass** |
 
 ### Measured: the ledger
 
@@ -88,8 +88,13 @@ deliverables of the spike brief:
 - Commands: 97 of 224 take a parameter (30 parameter types); 12 are in 6 pairs; 20 share
   another command's parameter; 52 have a default binding (48 shortcut, 3 touch, 12 mouse
   gesture). Input scheme B overrides 5 shortcuts and C overrides 6.
-- Defaults: of the 633 leaf properties, 516 resolved to a literal default, 47 have no
-  initialiser, and 70 keep the upstream expression (sizes, colours, computed values).
+- Defaults: of the 633 leaf properties, 522 resolved to a literal default (constants and
+  string concatenations are followed), 40 have no initialiser, and 71 keep the upstream
+  expression (sizes, colours, computed values). Every command parameter property has a resolved
+  default; generation fails otherwise, because the importer rebuilds sparse parameters from them.
+- Retired settings: of the 53 retired properties 46.3 still reads, 8 have a setter that hands
+  the value to a successor unchanged (typo aliases such as `WindowTittle`); the generator
+  records that from the setter body, and only those are forwarded automatically.
 
 ### Measured: the importer
 
@@ -99,11 +104,14 @@ deliverables of the spike brief:
   headers are parsed for default bindings.
 - Version steps implemented from `UserSettingValidator.cs`: 38, 39, 40, 40.3, 40.5, 41, 42.0.6,
   43, 45, and the 46.0 alpha 1, 2 and 5 blocks, except the parts listed under follow-ups.
-- Tests: 156 in the workspace (`lt-core` 5, `lt-catalog` 6, `lt-settings` 75, `xtask` 70).
+- Hostile input: a save file is limited to 256 MiB and a profile to 512 MiB and 100,000
+  entries, counted after decompression; nesting is limited to 128 levels in both JSON readers;
+  values of the wrong shape are reported, never indexed into.
+- Tests: 165 added (`lt-core` 5, `lt-catalog` 6, `lt-settings` 83, `xtask` 71).
   The push gate (`tools/rust_coverage_gate.sh`, changed lines against `origin/main`) reports
-  98%: 9,261 lines, 99 missed. `lt-core` and `lt-catalog` are at 100%; the lowest files are
+  98%: 9,363 lines, 105 missed. `lt-core` and `lt-catalog` are at 100%; the lowest files are
   `xtask/src/main.rs` (the 10-line binary entry point, 0%) and
-  `crates/lt-settings/src/neeview/source.rs` (94.7%, file-system error branches).
+  `crates/lt-settings/src/neeview/source.rs` (95.8%, file-system error branches).
 - Dry run of the 46.3 fixture with one mapping rule (`--map 'D:\Manga=/srv/manga'`):
 
 ```text
@@ -305,12 +313,11 @@ These are estimates from the counts above, not measurements.
 | Maintainer | Export one real 46.3 backup (consented, redacted) and run `cargo run -p xtask -- import-dry-run` on it. | Every value is staged or explained; the fixture `Format` build number and any shape the derived fixtures got wrong are corrected. Criterion 3 re-scored. |
 | `lt-catalog` | Turn the identity items of the decision into the SQLite schema: `book`, `history`, `bookmark`, tree row IDs with import keys, location resolution state, merge inside one transaction with rollback records. | The in-memory `Library` is replaced and the idempotency tests run against the database. |
 | `lt-settings` | Leafturn's own settings schema with a mapping from each `cfg.*` row; staged values that have no Leafturn meaning (Windows paths, Susie, WIC) become explicit declines. | The dry run's "staged" count splits into mapped and declined, with no silent third group. |
-| `lt-settings` | Conversions not implemented: panel layout renames, drag-action parameter changes, the pre-46 effect layers, pre-39 font sizes, external-app placeholders, pre-44 bookmark re-sort. Each is reported today when its input is present. | Each has a step and a test, or a written decline in its ledger row. |
+| `lt-settings` | Conversions not implemented: panel layout renames, drag-action parameter changes, the pre-46 effect layers, pre-39 font sizes, external-app placeholders, pre-44 bookmark re-sort, and 43 of the 45 retired settings whose setter converts or drops the value (`Book.BookThumbnailFileName`, `Bookshelf.ExcludePattern`, `SlideShow.IsSlideShowByLoop` and others; `System.IsNaturalSortEnabled` and `Panels.IsVisibleItemsCount` are done). Each is reported today when its input is present. | Each has a step and a test, or a written decline in its ledger row. |
 | `lt-settings` | Stage the context menu, search histories and Susie plugin list (reported as "not staged"). | They have records or written declines. |
 | `lt-command` | Command ID type carrying base, clone number and script reference; table mapping every `cmd.*` and `cmdalias.*` row to a Leafturn ID. | A test fails when an upstream name has no mapping (PLAN §8.3). |
 | `lt-script` | Smallest `nv` broker that can run one event script, then the sample-script conformance list. | Criterion 4 re-scored. |
 | Coordinator | Correct PLAN: clone names are `Name:N` (§3, §8.3); `Pagemark.json` is a pre-39 file 46.3 cannot read (§9); backups are `.nvzip`; history is saved newest first. | PLAN and the seed inventory agree with the ledger. |
-| `xtask` | Carry the `Alternative` of a script-facing retired property over to its JSON-facing twin (`IsHiddenFileVisibled`), so typo aliases forward automatically. | The schema's obsolete entries with a JSON name have their successor. |
 
 **Repeat on a Kit upgrade:** nothing. This spike does not touch GPUI Kit. **Repeat when the
 parity target moves off 46.3:** `ledger generate` against the new tag (the diff of the ledger is
