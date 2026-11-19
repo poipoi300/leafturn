@@ -1,0 +1,248 @@
+/// Leafturn format-provider contract (PLAN §6). Draft for spike D: the
+/// package version is the ABI and stays unfrozen until the RFC in PLAN §11.
+///
+/// `lt-format-api` mirrors every type and function here as Rust; its drift
+/// test parses this file and fails when the two disagree.
+package lt:format@1.0.0;
+
+/// Plain data shared by every interface.
+interface types {
+    /// What a provider presents once opened.
+    enum media-class {
+        still,
+        animated-raster,
+        archive,
+        document,
+        video,
+        audio,
+        model3d,
+    }
+
+    /// How the scheduler may reach members or pages after open.
+    enum access-class {
+        random,
+        forward,
+        solid-group,
+    }
+
+    /// Probe verdict. Score 0 means "not mine".
+    record probe-result {
+        score: u8,
+        media: media-class,
+        access: access-class,
+    }
+
+    /// Static identity reported by `provider.info`.
+    record provider-info {
+        /// Reverse-DNS provider ID; the final selection tie-break.
+        id: string,
+        version: string,
+        media: list<media-class>,
+        /// Lower-case extensions without the dot; hints only, never trusted.
+        extensions: list<string>,
+    }
+
+    enum pixel-format {
+        rgba8,
+        bgra8,
+        gray8,
+        rgba16,
+    }
+
+    enum alpha-mode {
+        opaque,
+        straight,
+        premultiplied,
+    }
+
+    /// The output a provider declares before writing any pixel.
+    record frame-shape {
+        width: u32,
+        height: u32,
+        format: pixel-format,
+        alpha: alpha-mode,
+    }
+
+    enum disposal {
+        none,
+        background,
+        previous,
+    }
+
+    /// One animated-raster frame. The host clock advances frames.
+    record frame-timing {
+        delay-ms: u32,
+        disposal: disposal,
+    }
+
+    flags decode-modes {
+        full,
+        scaled,
+        region,
+    }
+
+    record description {
+        width: u32,
+        height: u32,
+        format: pixel-format,
+        alpha: alpha-mode,
+        /// Empty for a still; one entry per frame for animated raster.
+        frames: list<frame-timing>,
+        /// Zero unless the media class is `document`.
+        page-count: u32,
+        /// EXIF orientation 1..=8, or 0 when absent.
+        orientation: u8,
+        icc-profile: option<list<u8>>,
+        modes: decode-modes,
+        /// Peak bytes the provider needs beyond its output, for reservations.
+        peak-working-set: u64,
+    }
+
+    record region {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    }
+
+    variant decode-target {
+        full,
+        /// Longest output edge, at most this many pixels.
+        scaled(u32),
+        region(region),
+    }
+
+    record decode-request {
+        /// Frame index for animated raster, page index for documents.
+        index: u32,
+        target: decode-target,
+    }
+
+    enum entry-kind {
+        file,
+        directory,
+    }
+
+    record entry {
+        /// Opaque member token; meaningful only to the session that listed it.
+        token: u64,
+        /// Raw name bytes as stored; displayed names are labels only.
+        raw-name: list<u8>,
+        encoding-hint: option<string>,
+        kind: entry-kind,
+        size: option<u64>,
+        packed-size: option<u64>,
+        access: access-class,
+    }
+
+    record list-page {
+        entries: list<entry>,
+        /// Cursor for the next page, absent at the end.
+        next: option<u64>,
+    }
+
+    /// Which budget a call exceeded.
+    enum limit {
+        deadline,
+        memory,
+        output-bytes,
+        read-bytes,
+        entries,
+    }
+
+    /// Typed failures. `unsupported` lets the host try the next candidate;
+    /// every other error stops selection for that source.
+    variant provider-error {
+        unsupported,
+        truncated,
+        password-required,
+        corrupt(string),
+        limit-exceeded(limit),
+        dependency-missing(string),
+        session-expired,
+        cancelled,
+        worker-gone,
+        /// The host rejected output that broke the frame-sink contract.
+        output-rejected(string),
+    }
+
+    variant read-error {
+        /// The requested length exceeds the 1 MiB per-call bound.
+        too-large,
+        /// The session's read budget is spent.
+        budget-exhausted,
+        io(string),
+        cancelled,
+    }
+}
+
+/// Host-provided input. Providers never see paths.
+interface source {
+    use types.{read-error};
+
+    resource byte-source {
+        /// Total length when the host knows it.
+        len: func() -> option<u64>;
+        /// Reads up to `len` bytes at `offset`; `len` must be at most 1 MiB.
+        /// A short or empty result means end of input.
+        read-at: func(offset: u64, len: u32) -> result<list<u8>, read-error>;
+    }
+}
+
+/// Host-owned output: reserve, write rows, commit.
+interface output {
+    use types.{frame-shape, provider-error};
+
+    resource frame-sink {
+        /// Declares the output once per decode. The host checks it against
+        /// the request and the output budget before reserving memory.
+        reserve: func(shape: frame-shape) -> result<_, provider-error>;
+        /// Writes whole, tightly packed rows starting at `first-row`.
+        write-rows: func(first-row: u32, pixels: list<u8>) -> result<_, provider-error>;
+        /// Seals the frame. Every row must have been written.
+        commit: func() -> result<_, provider-error>;
+    }
+}
+
+/// Rate-limited diagnostics.
+interface log {
+    enum level {
+        error,
+        warn,
+        info,
+        debug,
+    }
+
+    log: func(level: level, message: string);
+}
+
+/// The provider's exports.
+interface provider {
+    use types.{
+        provider-info, probe-result, description, decode-request, list-page,
+        provider-error,
+    };
+    use source.{byte-source};
+    use output.{frame-sink};
+
+    info: func() -> provider-info;
+
+    /// Pure: no imports may fire. `head` holds at most 64 KiB.
+    probe: func(head: list<u8>, name-hint: option<string>) -> probe-result;
+
+    /// Takes ownership of the source for the session's lifetime.
+    open: func(source: byte-source) -> result<session, provider-error>;
+
+    /// Dropping the session closes it.
+    resource session {
+        describe: func() -> result<description, provider-error>;
+        decode: func(request: decode-request, sink: borrow<frame-sink>) -> result<_, provider-error>;
+        /// Containers and documents only; other media return `unsupported`.
+        %list: func(cursor: u64, limit: u32) -> result<list-page, provider-error>;
+    }
+}
+
+world format-provider {
+    import log;
+    export provider;
+}

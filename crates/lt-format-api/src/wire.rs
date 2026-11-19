@@ -1,0 +1,283 @@
+//! The native-worker protocol: the WIT calls as length-delimited, versioned
+//! messages.
+//!
+//! A frame is a little-endian `u32` payload length, a little-endian `u16`
+//! protocol version, then a postcard payload. Descriptors (the output arena
+//! and each opened source) travel as `SCM_RIGHTS` on the frame that names
+//! them; see [`crate::transport`].
+//!
+//! Pixels never cross the socket. The host maps a sealed shared-memory arena
+//! into the worker at hello; [`WorkerMessage::WriteRows`] names rows the
+//! worker already placed there at their tightly packed offsets, and the host
+//! copies them through its [`crate::FrameSink`] checks.
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::types::{
+    DecodeRequest, Description, FrameShape, Level, ListPage, ProbeResult, ProviderError,
+    ProviderInfo,
+};
+
+/// Bumped on any incompatible message change.
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Bytes before the payload.
+pub const HEADER_BYTES: usize = 6;
+
+/// The largest payload either side accepts.
+pub const MAX_PAYLOAD_BYTES: u32 = 4 << 20;
+
+/// Host-to-worker messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostMessage {
+    /// First message; carries the output arena descriptor.
+    Hello {
+        /// The host's protocol version.
+        protocol: u16,
+        /// Bytes in the output arena.
+        arena_bytes: u64,
+        /// Whether the worker must confine itself before serving.
+        confine: bool,
+    },
+    /// `provider.probe`.
+    Probe {
+        /// At most 64 KiB of head bytes.
+        head: Vec<u8>,
+        /// The source's display name, if any.
+        name_hint: Option<String>,
+    },
+    /// `provider.open`; carries the source descriptor.
+    Open {
+        /// Host-chosen session number.
+        session: u32,
+        /// Source length when known.
+        len: Option<u64>,
+    },
+    /// `session.describe`.
+    Describe {
+        /// Target session.
+        session: u32,
+    },
+    /// `session.decode`; the worker answers with sink calls, then
+    /// [`WorkerMessage::Decoded`].
+    Decode {
+        /// Target session.
+        session: u32,
+        /// The request.
+        request: DecodeRequest,
+    },
+    /// `session.list`.
+    List {
+        /// Target session.
+        session: u32,
+        /// Listing cursor.
+        cursor: u64,
+        /// Maximum entries.
+        limit: u32,
+    },
+    /// Drop of `session`.
+    Close {
+        /// Target session.
+        session: u32,
+    },
+    /// The result of the worker's last sink call.
+    SinkReply(Result<(), ProviderError>),
+}
+
+/// What the worker achieved when asked to confine itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confinement {
+    /// `PR_SET_NO_NEW_PRIVS` is set.
+    pub no_new_privs: bool,
+    /// The Landlock ABI enforced, 0 when Landlock is unavailable.
+    pub landlock_abi: u8,
+    /// A seccomp filter is installed.
+    pub seccomp: bool,
+}
+
+/// Worker-to-host messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkerMessage {
+    /// Reply to [`HostMessage::Hello`].
+    HelloAck {
+        /// The worker's protocol version.
+        protocol: u16,
+        /// The served provider.
+        info: ProviderInfo,
+        /// What confinement is in force.
+        confinement: Confinement,
+    },
+    /// Reply to [`HostMessage::Probe`].
+    Probed(ProbeResult),
+    /// Reply to [`HostMessage::Open`].
+    Opened(Result<(), ProviderError>),
+    /// Reply to [`HostMessage::Describe`].
+    Described(Result<Description, ProviderError>),
+    /// `frame-sink.reserve`.
+    Reserve(FrameShape),
+    /// `frame-sink.write-rows` for rows already in the arena.
+    WriteRows {
+        /// First row written.
+        first_row: u32,
+        /// Number of rows.
+        rows: u32,
+    },
+    /// `frame-sink.commit`.
+    Commit,
+    /// End of a decode.
+    Decoded(Result<(), ProviderError>),
+    /// Reply to [`HostMessage::List`].
+    Listed(Result<ListPage, ProviderError>),
+    /// `log.log`; may arrive before any reply.
+    Log {
+        /// Severity.
+        level: Level,
+        /// The line.
+        message: String,
+    },
+}
+
+/// Protocol failures. Any of these ends the connection.
+#[derive(Debug, thiserror::Error)]
+pub enum WireError {
+    /// The peer closed the connection.
+    #[error("peer closed the connection")]
+    Closed,
+    /// No complete message arrived before the deadline.
+    #[error("deadline passed")]
+    Timeout,
+    /// The peer speaks another protocol version.
+    #[error("protocol version {0}, expected {PROTOCOL_VERSION}")]
+    Version(u16),
+    /// The announced payload exceeds [`MAX_PAYLOAD_BYTES`].
+    #[error("payload of {0} bytes exceeds the limit")]
+    TooLarge(u64),
+    /// The payload does not decode as the expected message.
+    #[error("malformed payload: {0}")]
+    Codec(#[from] postcard::Error),
+    /// Descriptors were truncated or arrived where none were expected.
+    #[error("descriptor transfer failed: {0}")]
+    Descriptors(&'static str),
+    /// The socket failed.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Serialises `message` into one frame.
+///
+/// # Errors
+///
+/// [`WireError::TooLarge`] when the payload exceeds the limit.
+pub fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, WireError> {
+    let mut frame = vec![0; HEADER_BYTES];
+    frame = postcard::to_extend(message, frame)?;
+    let payload = frame.len() - HEADER_BYTES;
+    let length = u32::try_from(payload)
+        .ok()
+        .filter(|&length| length <= MAX_PAYLOAD_BYTES)
+        .ok_or(WireError::TooLarge(payload as u64))?;
+    frame[..4].copy_from_slice(&length.to_le_bytes());
+    frame[4..HEADER_BYTES].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+    Ok(frame)
+}
+
+/// Validates a header and returns the payload length.
+///
+/// # Errors
+///
+/// [`WireError::Version`] or [`WireError::TooLarge`].
+pub fn payload_len(header: [u8; HEADER_BYTES]) -> Result<usize, WireError> {
+    let [a, b, c, d, e, f] = header;
+    let version = u16::from_le_bytes([e, f]);
+    if version != PROTOCOL_VERSION {
+        return Err(WireError::Version(version));
+    }
+    let length = u32::from_le_bytes([a, b, c, d]);
+    if length > MAX_PAYLOAD_BYTES {
+        return Err(WireError::TooLarge(u64::from(length)));
+    }
+    Ok(length as usize)
+}
+
+/// Decodes a payload, rejecting trailing bytes.
+///
+/// # Errors
+///
+/// [`WireError::Codec`] for a malformed payload.
+pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T, WireError> {
+    let (message, rest) = postcard::take_from_bytes(payload)?;
+    if rest.is_empty() {
+        Ok(message)
+    } else {
+        Err(WireError::Codec(postcard::Error::DeserializeBadEncoding))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{AlphaMode, PixelFormat};
+
+    fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(message: &T) {
+        let frame = encode(message).unwrap();
+        let length = payload_len(frame[..HEADER_BYTES].try_into().unwrap()).unwrap();
+        assert_eq!(length, frame.len() - HEADER_BYTES);
+        assert_eq!(&decode::<T>(&frame[HEADER_BYTES..]).unwrap(), message);
+    }
+
+    #[test]
+    fn every_message_kind_round_trips() {
+        round_trip(&HostMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            arena_bytes: 1 << 30,
+            confine: true,
+        });
+        round_trip(&HostMessage::Probe {
+            head: vec![1, 2, 3],
+            name_hint: Some("a.heic".into()),
+        });
+        round_trip(&HostMessage::SinkReply(Err(ProviderError::OutputRejected(
+            "bad".into(),
+        ))));
+        round_trip(&WorkerMessage::Reserve(FrameShape {
+            width: 512,
+            height: 512,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Opaque,
+        }));
+        round_trip(&WorkerMessage::Log {
+            level: Level::Warn,
+            message: "hi".into(),
+        });
+    }
+
+    #[test]
+    fn foreign_versions_and_oversized_payloads_are_refused() {
+        let mut frame = encode(&HostMessage::Close { session: 1 }).unwrap();
+        frame[4] = 9;
+        let header = frame[..HEADER_BYTES].try_into().unwrap();
+        assert!(matches!(payload_len(header), Err(WireError::Version(9))));
+        let mut header = [0xff; HEADER_BYTES];
+        header[4..].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        assert!(matches!(payload_len(header), Err(WireError::TooLarge(_))));
+        let huge = HostMessage::Probe {
+            head: vec![0; MAX_PAYLOAD_BYTES as usize],
+            name_hint: None,
+        };
+        assert!(matches!(encode(&huge), Err(WireError::TooLarge(_))));
+    }
+
+    #[test]
+    fn trailing_or_malformed_payloads_are_refused() {
+        let mut frame = encode(&HostMessage::Close { session: 1 }).unwrap();
+        frame.push(0);
+        assert!(matches!(
+            decode::<HostMessage>(&frame[HEADER_BYTES..]),
+            Err(WireError::Codec(_))
+        ));
+        assert!(matches!(
+            decode::<HostMessage>(&[200]),
+            Err(WireError::Codec(_))
+        ));
+    }
+}

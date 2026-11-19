@@ -1,0 +1,274 @@
+//! One side of a worker connection over a Unix stream socket, with
+//! descriptors attached as `SCM_RIGHTS` to the first byte of a frame.
+
+use std::io::{IoSlice, IoSliceMut, Read};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::time::Instant;
+
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags,
+};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::wire::{HEADER_BYTES, WireError, decode, encode, payload_len};
+
+/// Descriptors one frame may carry.
+pub const MAX_FDS: usize = 2;
+
+/// A framed, descriptor-capable connection.
+#[derive(Debug)]
+pub struct Channel {
+    stream: UnixStream,
+}
+
+impl Channel {
+    /// Wraps a connected stream socket.
+    #[must_use]
+    pub const fn new(stream: UnixStream) -> Self {
+        Self { stream }
+    }
+
+    /// The underlying socket.
+    #[must_use]
+    pub const fn stream(&self) -> &UnixStream {
+        &self.stream
+    }
+
+    /// Sends one frame with up to [`MAX_FDS`] descriptors.
+    ///
+    /// # Errors
+    ///
+    /// Encoding or socket failures.
+    pub fn send<T: Serialize>(&self, message: &T, fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
+        if fds.len() > MAX_FDS {
+            return Err(WireError::Descriptors("too many descriptors for one frame"));
+        }
+        let frame = encode(message)?;
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
+            return Err(WireError::Descriptors("control buffer too small"));
+        }
+        let mut sent = rustix::net::sendmsg(
+            &self.stream,
+            &[IoSlice::new(&frame)],
+            &mut control,
+            SendFlags::NOSIGNAL,
+        )
+        .map_err(std::io::Error::from)?;
+        while sent < frame.len() {
+            sent += rustix::net::send(&self.stream, &frame[sent..], SendFlags::NOSIGNAL)
+                .map_err(std::io::Error::from)?;
+        }
+        Ok(())
+    }
+
+    /// Receives one frame and any descriptors attached to it, waiting until
+    /// `deadline` at the latest.
+    ///
+    /// # Errors
+    ///
+    /// [`WireError::Timeout`] after the deadline, [`WireError::Closed`] at
+    /// end of stream, and protocol or socket failures.
+    pub fn recv<T: DeserializeOwned>(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<(T, Vec<OwnedFd>), WireError> {
+        let mut header = [0; HEADER_BYTES];
+        let mut fds = Vec::new();
+        let mut filled = 0;
+        while filled < HEADER_BYTES {
+            self.arm(deadline)?;
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let received = rustix::net::recvmsg(
+                &self.stream,
+                &mut [IoSliceMut::new(&mut header[filled..])],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            )
+            .map_err(|error| timeout_or_io(error.into()))?;
+            if received.flags.contains(rustix::net::ReturnFlags::CTRUNC) {
+                return Err(WireError::Descriptors("control data truncated"));
+            }
+            for message in control.drain() {
+                if let RecvAncillaryMessage::ScmRights(rights) = message {
+                    fds.extend(rights);
+                }
+            }
+            if received.bytes == 0 {
+                return Err(WireError::Closed);
+            }
+            filled += received.bytes;
+        }
+        let mut payload = vec![0; payload_len(header)?];
+        let mut filled = 0;
+        while filled < payload.len() {
+            self.arm(deadline)?;
+            match (&self.stream).read(&mut payload[filled..]) {
+                Ok(0) => return Err(WireError::Closed),
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(timeout_or_io(error)),
+            }
+        }
+        Ok((decode(&payload)?, fds))
+    }
+
+    fn arm(&self, deadline: Option<Instant>) -> Result<(), WireError> {
+        let timeout = match deadline {
+            None => None,
+            Some(deadline) => Some(
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or(WireError::Timeout)?,
+            ),
+        };
+        self.stream.set_read_timeout(timeout)?;
+        Ok(())
+    }
+}
+
+impl AsFd for Channel {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+fn timeout_or_io(error: std::io::Error) -> WireError {
+    match error.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => WireError::Timeout,
+        _ => WireError::Io(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Seek, Write};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::wire::{HostMessage, PROTOCOL_VERSION};
+
+    fn pair() -> (Channel, Channel) {
+        let (a, b) = UnixStream::pair().unwrap();
+        (Channel::new(a), Channel::new(b))
+    }
+
+    #[test]
+    fn descriptors_arrive_with_their_frame() {
+        let (host, worker) = pair();
+        let mut file = tempfile();
+        file.write_all(b"shared").unwrap();
+        host.send(
+            &HostMessage::Open {
+                session: 3,
+                len: Some(6),
+            },
+            &[file.as_fd()],
+        )
+        .unwrap();
+        host.send(&HostMessage::Close { session: 3 }, &[]).unwrap();
+        let (open, fds) = worker.recv::<HostMessage>(None).unwrap();
+        assert_eq!(
+            open,
+            HostMessage::Open {
+                session: 3,
+                len: Some(6)
+            }
+        );
+        assert_eq!(fds.len(), 1);
+        let mut received = std::fs::File::from(fds.into_iter().next().unwrap());
+        received.rewind().unwrap();
+        let mut text = String::new();
+        received.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "shared");
+        let (close, fds) = worker.recv::<HostMessage>(None).unwrap();
+        assert_eq!(close, HostMessage::Close { session: 3 });
+        assert!(fds.is_empty());
+    }
+
+    #[test]
+    fn large_frames_cross_in_pieces() {
+        let (host, worker) = pair();
+        let head = vec![9; 3 << 20];
+        let message = HostMessage::Probe {
+            head,
+            name_hint: None,
+        };
+        let sender = std::thread::spawn(move || host.send(&message, &[]).map(|()| message));
+        let (received, _) = worker.recv::<HostMessage>(None).unwrap();
+        assert_eq!(received, sender.join().unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_silent_peer_times_out_and_a_closed_peer_is_reported() {
+        let (host, worker) = pair();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert!(matches!(
+            worker.recv::<HostMessage>(Some(deadline)),
+            Err(WireError::Timeout)
+        ));
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        assert!(matches!(
+            worker.recv::<HostMessage>(Some(past)),
+            Err(WireError::Timeout)
+        ));
+        drop(host);
+        assert!(matches!(
+            worker.recv::<HostMessage>(None),
+            Err(WireError::Closed)
+        ));
+    }
+
+    #[test]
+    fn a_frame_cut_mid_payload_is_reported_closed() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let frame = encode(&HostMessage::Probe {
+            head: vec![1; 64],
+            name_hint: None,
+        })
+        .unwrap();
+        (&a).write_all(&frame[..20]).unwrap();
+        drop(a);
+        assert!(matches!(
+            Channel::new(b).recv::<HostMessage>(None),
+            Err(WireError::Closed)
+        ));
+    }
+
+    #[test]
+    fn a_wrong_version_is_refused() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut frame = encode(&HostMessage::Close { session: 0 }).unwrap();
+        frame[4..6].copy_from_slice(&(PROTOCOL_VERSION + 1).to_le_bytes());
+        (&a).write_all(&frame).unwrap();
+        assert!(matches!(
+            Channel::new(b).recv::<HostMessage>(None),
+            Err(WireError::Version(_))
+        ));
+    }
+
+    #[test]
+    fn too_many_descriptors_are_refused_before_sending() {
+        let (host, _worker) = pair();
+        let file = tempfile();
+        let fds = [file.as_fd(), file.as_fd(), file.as_fd()];
+        assert!(matches!(
+            host.send(&HostMessage::Close { session: 0 }, &fds),
+            Err(WireError::Descriptors(_))
+        ));
+        assert_eq!(host.as_fd().as_raw_fd(), host.stream().as_raw_fd());
+    }
+
+    fn tempfile() -> std::fs::File {
+        tempfile::tempfile().unwrap()
+    }
+}
