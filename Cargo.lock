@@ -4547,6 +4547,9 @@ dependencies = [
 [[package]]
 name = "lt-raster"
 version = "0.1.0"
+dependencies = [
+ "lt-core",
+]
 
 [[package]]
 name = "lt-sched"
