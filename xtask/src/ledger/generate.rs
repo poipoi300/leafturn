@@ -1090,7 +1090,7 @@ pub(crate) mod tests {
         assert_eq!(schema["config"][3]["enum"], "PageMode");
         assert_eq!(
             schema["config"][14]["obsolete"],
-            json!({ "alternative": "Title", "since": 39 })
+            json!({ "alternative": "Title", "since": 39, "forwards_to": "Title" })
         );
         assert_eq!(
             schema["commands"][0],

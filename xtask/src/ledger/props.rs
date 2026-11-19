@@ -49,6 +49,10 @@ pub struct Obsolete {
     pub alternative: Option<String>,
     /// Upstream major version that deprecated the member.
     pub since: Option<i64>,
+    /// The member this one's setter assigns its value to unchanged. Set only
+    /// for such plain forwards: a setter that converts or ignores the value
+    /// has none, whatever replacement upstream names.
+    pub forwards_to: Option<String>,
 }
 
 /// One JSON-visible property.
@@ -233,7 +237,20 @@ pub fn properties(
             if !visible {
                 continue;
             }
-            let property = property(tree, enums, part.source, &members, member)?;
+            let mut property = property(tree, enums, part.source, &members, member)?;
+            // Upstream retires a property for scripts and keeps a second,
+            // JSON-only property under the same JSON name to read old files.
+            // Only the script-facing one says what replaced it, so the JSON
+            // one inherits that.
+            let hidden_twin = found
+                .iter()
+                .find(|existing| {
+                    existing.name == property.name && existing.json == JsonAccess::None
+                })
+                .and_then(|existing| existing.obsolete.clone());
+            if let Some(twin) = hidden_twin {
+                inherit_replacement(&mut property.obsolete, &twin);
+            }
             found.retain(|existing: &Property| {
                 existing.name != property.name || existing.json != JsonAccess::None
             });
@@ -241,7 +258,11 @@ pub fn properties(
                 .iter()
                 .position(|existing| existing.name == property.name);
             match clash {
-                Some(_) if property.json == JsonAccess::None => {}
+                Some(index) if property.json == JsonAccess::None => {
+                    if let Some(twin) = &property.obsolete {
+                        inherit_replacement(&mut found[index].obsolete, twin);
+                    }
+                }
                 Some(index) if member.has("override") || member.has("new") => {
                     found[index] = property
                 }
@@ -257,6 +278,14 @@ pub fn properties(
         }
     }
     Ok(found)
+}
+
+/// Gives a retired JSON-only property the replacement its script-facing twin names.
+fn inherit_replacement(own: &mut Option<Obsolete>, twin: &Obsolete) {
+    if let Some(own) = own.as_mut().filter(|own| own.alternative.is_none()) {
+        own.alternative.clone_from(&twin.alternative);
+        own.since = own.since.or(twin.since);
+    }
 }
 
 fn property(
@@ -281,14 +310,17 @@ fn property(
     });
     let init = match (&member.init, backing, getter.is_empty()) {
         (Some(init), _, _) => Some(init.clone()),
-        (None, Some(field), _) => field.init.clone(),
+        (None, Some(field), _) => field
+            .init
+            .clone()
+            .or_else(|| coalesced(source, getter.clone())),
         (None, None, true) => None,
         (None, None, false) => Some(getter_expression(source, getter)),
     };
     let init = init.map(|init| dereference(source, members, init));
     let members_of = enum_name.as_ref().and_then(|name| enums.get(name));
     let default = match &init {
-        Some(init) => literal(source, init.clone(), kind, members_of),
+        Some(init) => evaluate(tree, source, members, init.clone(), kind, members_of, 0)?,
         None => zero(kind, members_of),
     };
     let json_name = match member.attr("JsonPropertyName") {
@@ -306,7 +338,13 @@ fn property(
         default,
         default_expr: init.map(|init| source.slice(init)),
         json: json_access(source, member.attr("JsonIgnore")),
-        obsolete: obsolete(source, &member.attrs),
+        obsolete: obsolete(source, &member.attrs).map(|retired| Obsolete {
+            forwards_to: member
+                .setter
+                .clone()
+                .and_then(|setter| forward_target(source, setter)),
+            ..retired
+        }),
         source: source.path.clone(),
     })
 }
@@ -347,6 +385,99 @@ fn dereference(source: &Source, members: &[Member], mut init: Range<usize>) -> R
     init
 }
 
+/// How many constant names [`evaluate`] follows before giving up on a cycle.
+const CONSTANT_DEPTH: u8 = 4;
+
+/// Evaluates an initialiser: a literal, a `+` chain of strings, or the name of
+/// a constant, of this class or qualified as `Type.Member`, followed to that
+/// member's own initialiser. `None` when it is none of those.
+fn evaluate(
+    tree: &SourceTree,
+    source: &Source,
+    members: &[Member],
+    init: Range<usize>,
+    kind: Kind,
+    enum_members: Option<&Vec<EnumMember>>,
+    depth: u8,
+) -> Result<Option<Value>, ScanError> {
+    if let Some(value) = literal(source, init.clone(), kind, enum_members) {
+        return Ok(Some(value));
+    }
+    if depth == CONSTANT_DEPTH {
+        return Ok(None);
+    }
+    let named = |members: &[Member], name: &str| {
+        members
+            .iter()
+            .find(|member| member.name == name)
+            .and_then(|member| member.init.clone())
+    };
+    if init.len() == 1 && source.is_ident(init.start) {
+        return match named(members, source.text_of(init.start)) {
+            Some(next) => evaluate(tree, source, members, next, kind, enum_members, depth + 1),
+            None => Ok(None),
+        };
+    }
+    let qualified = init.len() == 3
+        && source.is_ident(init.start)
+        && source.is(init.start + 1, ".")
+        && source.is_ident(init.start + 2);
+    if qualified {
+        for part in class_parts(tree, source.text_of(init.start))? {
+            let owner = part.members()?;
+            if let Some(next) = named(&owner, source.text_of(init.start + 2)) {
+                return evaluate(
+                    tree,
+                    part.source,
+                    &owner,
+                    next,
+                    kind,
+                    enum_members,
+                    depth + 1,
+                );
+            }
+        }
+        return Ok(None);
+    }
+    let plain_chain = kind == Kind::String
+        && init.clone().any(|index| source.is(index, "+"))
+        && !init.clone().any(|index| source.is(index, "("));
+    if !plain_chain {
+        return Ok(None);
+    }
+    let mut joined = String::new();
+    let mut start = init.start;
+    for end in init
+        .clone()
+        .filter(|&index| source.is(index, "+"))
+        .chain([init.end])
+    {
+        let operand = evaluate(
+            tree,
+            source,
+            members,
+            start..end,
+            kind,
+            enum_members,
+            depth + 1,
+        )?;
+        let Some(Value::String(text)) = operand else {
+            return Ok(None);
+        };
+        joined.push_str(&text);
+        start = end + 1;
+    }
+    Ok(Some(Value::String(joined)))
+}
+
+/// The fallback of a getter written `field ?? fallback`: what the property
+/// reads as while its backing field has no initialiser.
+fn coalesced(source: &Source, getter: Range<usize>) -> Option<Range<usize>> {
+    let expression = getter_expression(source, getter);
+    let operator = expression.clone().find(|&index| source.is(index, "??"))?;
+    Some(operator + 1..expression.end)
+}
+
 fn getter_expression(source: &Source, getter: Range<usize>) -> Range<usize> {
     let start = if source.is(getter.start, "return") {
         getter.start + 1
@@ -384,6 +515,7 @@ pub fn obsolete(source: &Source, attrs: &[Attr]) -> Option<Obsolete> {
         return Some(Obsolete {
             alternative: None,
             since: None,
+            forwards_to: None,
         });
     };
     let args = decl::split_commas(source, alternative.args.clone());
@@ -396,7 +528,22 @@ pub fn obsolete(source: &Source, attrs: &[Attr]) -> Option<Obsolete> {
     Some(Obsolete {
         alternative: target,
         since,
+        forwards_to: None,
     })
+}
+
+/// The member a setter assigns its value to unchanged: `X = value;`, with
+/// an optional `this.`, a null guard around it or a `?? new()` fallback.
+/// `None` for a setter that converts, ignores or does more than that.
+fn forward_target(source: &Source, setter: Range<usize>) -> Option<String> {
+    let mut assignments = setter.clone().filter(|&index| source.is(index, "="));
+    let (assign, None) = (assignments.next()?, assignments.next()) else {
+        return None;
+    };
+    let unchanged = source.is(assign + 1, "value")
+        && (assign + 2 == setter.end || source.is(assign + 2, ";") || source.is(assign + 2, "??"));
+    (unchanged && assign > setter.start && source.is_ident(assign - 1))
+        .then(|| source.text_of(assign - 1).to_owned())
 }
 
 /// A string literal or the last identifier of a `nameof(...)` argument.
@@ -488,6 +635,7 @@ mod tests {
     const CLASSES: &str = r#"
         enum Mode { Off, On }
         [Flags] enum Bits { None = 0, A = 1 }
+        class Elsewhere { public const string Pattern = "{Page}"; public const string Loop = Elsewhere.Loop; }
         class Base : ObservableObject { public int Shared { get; set; } = 7; public virtual string Tag { get; set; } = "base"; }
         class Leaf : Base, IThing {
             public static string Label { get; set; } = "x";
@@ -509,6 +657,15 @@ mod tests {
             public string Empty { get; set; } = string.Empty;
             public string Computed { get; set; } = Path.Combine("a", "b");
             public const string DefaultFormat = "{Name}";
+            private string? _folder;
+            public string Folder { get => _folder ?? ""; set => _folder = value; }
+            private string _borrowed = Elsewhere.Pattern;
+            public string Borrowed { get { return _borrowed; } set { _borrowed = value; } }
+            private string _quoted = "\"" + DefaultFormat + "\"";
+            public string Quoted { get { return _quoted; } set { _quoted = value; } }
+            public string Looping { get; set; } = Elsewhere.Loop;
+            public string Stranger { get; set; } = Nowhere.Value;
+            public string Called { get; set; } = "a" + Path.Combine("b", "c");
             public static Strings DefaultStrings { get; } = new Strings(".zip");
             private static string Alias => DefaultFormat;
             private string _format = Alias;
@@ -534,6 +691,14 @@ mod tests {
             [Obsolete, Alternative("nv.Config.X", 42, Level.Warning, IsFullName = true)] public Mode Old { get => default; set { } }
             [Obsolete("no used"), Alternative(null, 46)] public bool Dead { get => false; set { } }
             [Obsolete] public int Bare { get; set; }
+            [Obsolete] public Nested? Netsed { get { return Nested; } set { if (value is not null) this.Nested = value; } }
+            [Obsolete] public Strings Strigns { get => Strings; set => Strings = value ?? new(); }
+            [Obsolete] public string Pattern { get => ""; set { Format = string.IsNullOrEmpty(value) ? "" : $"^{value}$"; } }
+            [Obsolete] public bool Twice { get => false; set { Flag = value; Ratio = 2; } }
+            [Obsolete("Typo"), Alternative(nameof(Flag), 41)] [JsonIgnore] public bool Falg { get { return Flag; } set { Flag = value; } }
+            [Obsolete("Typo json interface")] [JsonPropertyName("Falg"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Falg_Typo { get { return default; } set { Flag = value; } }
+            [Obsolete("json interface")] [JsonPropertyName("Wdith"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public int Wdith_Legacy { get { return default; } set { } }
+            [Obsolete("Typo"), Alternative(nameof(Width), 40)] [JsonIgnore] public int Wdith { get { return Width; } set { } }
         }
         class Nested { public int Depth { get; set; } = 2; }
         class Strings : List<string> { }
@@ -555,9 +720,11 @@ mod tests {
             names,
             [
                 "Shared", "Tag", "Ratio", "Mode", "Bits", "Fallback", "Flag", "Sound", "Negative",
-                "Hex", "Whole", "Suffixed", "Empty", "Computed", "Format", "Copied", "Width",
-                "Size", "Items", "Nested", "Strings", "Custom", "Gone", "Legacy", "Kept", "Name",
-                "Folders", "Ratoi", "Old", "Dead", "Bare"
+                "Hex", "Whole", "Suffixed", "Empty", "Computed", "Folder", "Borrowed", "Quoted",
+                "Looping", "Stranger", "Called", "Format", "Copied", "Width", "Size", "Items",
+                "Nested", "Strings", "Custom", "Gone", "Legacy", "Kept", "Name", "Folders",
+                "Ratoi", "Old", "Dead", "Bare", "Netsed", "Strigns", "Pattern", "Twice", "Falg",
+                "Wdith"
             ]
         );
         assert_eq!(enums.keys().collect::<Vec<_>>(), ["Bits", "Mode"]);
@@ -623,6 +790,30 @@ mod tests {
     }
 
     #[test]
+    fn defaults_follow_constants_string_chains_and_coalescing_getters() {
+        let (found, _) = extract();
+        let default = |name: &str| {
+            let property = found.iter().find(|p| p.name == name).unwrap();
+            (property.default.clone(), property.default_expr.clone())
+        };
+        assert_eq!(
+            default("Folder"),
+            (Some(Value::from("")), Some("\"\"".to_owned()))
+        );
+        assert_eq!(
+            default("Borrowed"),
+            (
+                Some(Value::from("{Page}")),
+                Some("Elsewhere.Pattern".to_owned())
+            )
+        );
+        assert_eq!(default("Quoted").0, Some(Value::from("\"{Name}\"")));
+        assert_eq!(default("Looping").0, None, "a constant naming itself");
+        assert_eq!(default("Stranger").0, None, "a type outside the tree");
+        assert_eq!(default("Called").0, None, "a chain with a call in it");
+    }
+
+    #[test]
     fn kinds_separate_bags_from_collections_and_custom_serialisers() {
         let (found, _) = extract();
         let kind = |name: &str| found.iter().find(|p| p.name == name).unwrap().kind;
@@ -650,30 +841,64 @@ mod tests {
             get("Ratoi").obsolete,
             Some(Obsolete {
                 alternative: Some("Ratio".to_owned()),
-                since: Some(39)
+                since: Some(39),
+                forwards_to: None
             })
         );
         assert_eq!(
             get("Old").obsolete,
             Some(Obsolete {
                 alternative: Some("nv.Config.X".to_owned()),
-                since: Some(42)
+                since: Some(42),
+                forwards_to: None
             })
         );
         assert_eq!(
             get("Dead").obsolete,
             Some(Obsolete {
                 alternative: None,
-                since: Some(46)
+                since: Some(46),
+                forwards_to: None
             })
         );
         assert_eq!(
             get("Bare").obsolete,
             Some(Obsolete {
                 alternative: None,
-                since: None
+                since: None,
+                forwards_to: None
             })
         );
+        for (name, alternative, since, forwards_to) in [
+            ("Falg", "Flag", 41, Some("Flag")),
+            ("Wdith", "Width", 40, None),
+        ] {
+            assert_eq!(
+                (get(name).json, get(name).obsolete.clone()),
+                (
+                    JsonAccess::Rw,
+                    Some(Obsolete {
+                        alternative: Some(alternative.to_owned()),
+                        since: Some(since),
+                        forwards_to: forwards_to.map(str::to_owned)
+                    })
+                ),
+                "the JSON twin inherits the replacement, whichever is declared first"
+            );
+        }
+        let forwards = |name: &str| get(name).obsolete.clone().unwrap().forwards_to;
+        assert_eq!(
+            forwards("Netsed").as_deref(),
+            Some("Nested"),
+            "a guarded assignment"
+        );
+        assert_eq!(
+            forwards("Strigns").as_deref(),
+            Some("Strings"),
+            "a fallback for null"
+        );
+        assert_eq!(forwards("Pattern"), None, "the setter converts the value");
+        assert_eq!(forwards("Twice"), None, "the setter does more than forward");
         assert_eq!(get("Shared").obsolete, None);
         assert_eq!(get("Shared").source, "NeeView/Leaf.cs");
     }

@@ -95,6 +95,8 @@ pub struct Member {
     pub getter: Option<Range<usize>>,
     /// Whether a property has a `set` or `init` accessor without an access modifier.
     pub public_setter: bool,
+    /// Tokens of the setter body or expression.
+    pub setter: Option<Range<usize>>,
     /// Tokens of a field or property initialiser.
     pub init: Option<Range<usize>>,
 }
@@ -342,6 +344,7 @@ fn member(
         body: None,
         getter: None,
         public_setter: false,
+        setter: None,
         init: None,
     };
     let expression_end = |from: usize| {
@@ -470,7 +473,10 @@ fn accessors(source: &Source, member: &mut Member) -> Result<(), ScanError> {
         };
         match accessor.as_str() {
             "get" => member.getter = Some(range),
-            "set" | "init" => member.public_setter = !restricted,
+            "set" | "init" => {
+                member.public_setter = !restricted;
+                member.setter = Some(range);
+            }
             "add" | "remove" => {}
             _ => return Err(source.error(index, &format!("unknown accessor `{accessor}`"))),
         }

@@ -8,7 +8,7 @@ use crate::csharp::lexer::Source;
 use crate::csharp::{ScanError, SourceTree};
 
 use super::inventory::literal_constant;
-use super::props::{self, Enums, Property};
+use super::props::{self, Enums, JsonAccess, Kind, Property};
 
 /// File that registers the built-in commands.
 pub const COMMAND_TABLE: &str = "NeeView/Command/CommandTable.cs";
@@ -461,9 +461,24 @@ fn parameters(tree: &SourceTree, enums: &mut Enums) -> Result<Vec<(String, Param
         let class = source.text_of(index + 2).to_owned();
         let key = class.strip_suffix(&postfix).unwrap_or(&class).to_owned();
         let declared = tree.require(&class)?;
+        let properties = props::properties(tree, enums, &class)?;
+        // The importer rebuilds a sparse parameter from these defaults, so a
+        // value-typed property without one would be imported as null.
+        let unresolved = properties.iter().find(|property| {
+            property.default.is_none()
+                && !property.nullable
+                && property.json != JsonAccess::None
+                && !matches!(property.kind, Kind::Object | Kind::Opaque)
+        });
+        if let Some(property) = unresolved {
+            return Err(missing(
+                &format!("a resolvable default for `{class}.{}`", property.name),
+                &declared[0].source.path,
+            ));
+        }
         let parameter = Parameter {
             source: declared[0].source.path.clone(),
-            properties: props::properties(tree, enums, &class)?,
+            properties,
             class,
         };
         found.push((key, parameter));
@@ -990,6 +1005,12 @@ pub(crate) mod tests {
                 "typeof",
                 "kindof",
                 "typeof(...) entries",
+            ),
+            (
+                COMMAND_PARAMETERS,
+                "private int _size = 10;",
+                "private int _size = Sizes.Default();",
+                "a resolvable default for `StepCommandParameter.Size`",
             ),
             (
                 SETTING_VALIDATOR,

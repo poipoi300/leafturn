@@ -133,7 +133,7 @@ group = "File"
 mouse_gesture = ""
 name = "OpenExternalApp"
 parameter = "OpenExternalApp"
-parameter_defaults = { ArchivePolicy = "SendExtractFile", MultiPagePolicy = "Once" }
+parameter_defaults = { ArchivePolicy = "SendExtractFile", MultiPagePolicy = "Once", Parameter = "\"{File}\"" }
 shortcut = ""
 show_message = false
 touch = ""
@@ -347,7 +347,7 @@ group = "File"
 mouse_gesture = ""
 name = "ExportImage"
 parameter = "ExportImage"
-parameter_defaults = { FileFormat = "Jpeg", HasBackground = false, IsDotKeep = false, IsOriginalSize = true, IsShowToast = true, Mode = "Original", OverwriteMode = "Confirm", QualityLevel = 80 }
+parameter_defaults = { ExportFolder = "", FileFormat = "Jpeg", FileNameFormat0 = "{Name}", FileNameFormat1 = "{Name}", FileNameFormat2 = "", HasBackground = false, IsDotKeep = false, IsOriginalSize = true, IsShowToast = true, Mode = "Original", OverwriteMode = "Confirm", QualityLevel = 80 }
 shortcut = "Shift+Ctrl+S"
 show_message = true
 touch = ""
@@ -5136,7 +5136,7 @@ group = "Other"
 mouse_gesture = ""
 name = "ExportBackup"
 parameter = "ExportBackup"
-parameter_defaults = {}
+parameter_defaults = { FileName = "" }
 shortcut = ""
 show_message = false
 touch = ""
@@ -5160,7 +5160,7 @@ group = "Other"
 mouse_gesture = ""
 name = "ImportBackup"
 parameter = "ImportBackup"
-parameter_defaults = { Bookmark = "Undefined", History = "Undefined", Playlists = "Undefined", Scripts = "Undefined", Themes = "Undefined", UserSetting = "Import" }
+parameter_defaults = { Bookmark = "Undefined", FileName = "", History = "Undefined", Playlists = "Undefined", Scripts = "Undefined", Themes = "Undefined", UserSetting = "Import" }
 shortcut = ""
 show_message = false
 touch = ""
@@ -5808,10 +5808,11 @@ source = "NeeView/Config/SystemConfig.cs"
 tier = "P1"
 owner = "lt-platform"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.System.Language` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`."
+expected = "`Config.System.Language` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `CultureInfo.CurrentCulture.Name`."
 tests = []
 
 [rows.defaults]
+default_expr = "CultureInfo.CurrentCulture.Name"
 type = "string"
 
 [rows.status]
@@ -6397,12 +6398,14 @@ source = "NeeView/Config/SystemConfig.cs"
 tier = "P1"
 owner = "lt-platform"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.System.IsHiddenFileVisibled` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.System.IsHiddenFileVisibled` is an obsolete key that import still accepts and maps to `IsHiddenFileVisible`."
 tests = []
 
 [rows.defaults]
+alternative = "IsHiddenFileVisible"
 default = false
 obsolete = true
+since = 41
 type = "bool"
 
 [rows.status]
@@ -6417,12 +6420,14 @@ source = "NeeView/Config/SystemConfig.cs"
 tier = "P1"
 owner = "lt-platform"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.System.IsOpenbookAtCurrentPlace` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.System.IsOpenbookAtCurrentPlace` is an obsolete key that import still accepts and maps to `IsOpenBookAtCurrentPlace`."
 tests = []
 
 [rows.defaults]
+alternative = "IsOpenBookAtCurrentPlace"
 default = false
 obsolete = true
+since = 41
 type = "bool"
 
 [rows.status]
@@ -6437,13 +6442,15 @@ source = "NeeView/Config/SystemConfig.cs"
 tier = "P1"
 owner = "lt-platform"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.System.DestinationFodlerCollection` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.System.DestinationFodlerCollection` is an obsolete key that import still accepts and maps to `DestinationFolderCollection`."
 tests = []
 
 [rows.defaults]
+alternative = "DestinationFolderCollection"
 default_expr = "default"
 nullable = true
 obsolete = true
+since = 41
 type = "DestinationFolderCollection"
 
 [rows.status]
@@ -9383,10 +9390,11 @@ source = "NeeView/Config/WindowTitleConfig.cs"
 tier = "P2"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.WindowTitle.WindowTitleFormat1` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`."
+expected = "`Config.WindowTitle.WindowTitleFormat1` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `{Book} ({Page}{Part: (#)} / {PageMax}) - {EntryPath:/ > }`."
 tests = []
 
 [rows.defaults]
+default = "{Book} ({Page}{Part: (#)} / {PageMax}) - {EntryPath:/ > }"
 type = "string"
 
 [rows.status]
@@ -9400,10 +9408,11 @@ source = "NeeView/Config/WindowTitleConfig.cs"
 tier = "P2"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.WindowTitle.WindowTitleFormat2` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`."
+expected = "`Config.WindowTitle.WindowTitleFormat2` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `{Book} ({Page}{Part: (#)} / {PageMax}) - {EntryPathL:/ > } | {NameR}`."
 tests = []
 
 [rows.defaults]
+default = "{Book} ({Page}{Part: (#)} / {PageMax}) - {EntryPathL:/ > } | {NameR}"
 type = "string"
 
 [rows.status]
@@ -9417,10 +9426,11 @@ source = "NeeView/Config/WindowTitleConfig.cs"
 tier = "P2"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.WindowTitle.WindowTitleFormatMedia` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`."
+expected = "`Config.WindowTitle.WindowTitleFormatMedia` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `{Book}`."
 tests = []
 
 [rows.defaults]
+default = "{Book}"
 type = "string"
 
 [rows.status]
@@ -9452,10 +9462,11 @@ source = "NeeView/Config/PageTitleConfig.cs"
 tier = "P2"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.PageTitle.PageTitleFormat1` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`."
+expected = "`Config.PageTitle.PageTitleFormat1` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `{Name}`."
 tests = []
 
 [rows.defaults]
+default = "{Name}"
 type = "string"
 
 [rows.status]
@@ -9469,10 +9480,11 @@ source = "NeeView/Config/PageTitleConfig.cs"
 tier = "P2"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.PageTitle.PageTitleFormat2` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`."
+expected = "`Config.PageTitle.PageTitleFormat2` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `{NameL} | {NameR}`."
 tests = []
 
 [rows.defaults]
+default = "{NameL} | {NameR}"
 type = "string"
 
 [rows.status]
@@ -9486,10 +9498,11 @@ source = "NeeView/Config/PageTitleConfig.cs"
 tier = "P2"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.PageTitle.PageTitleFormatMedia` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`."
+expected = "`Config.PageTitle.PageTitleFormatMedia` (string) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default ` `."
 tests = []
 
 [rows.defaults]
+default = " "
 type = "string"
 
 [rows.status]
@@ -9677,12 +9690,14 @@ source = "NeeView/Config/AutoHideConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.AutoHide.AutoHideConfrictTopMargin` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.AutoHide.AutoHideConfrictTopMargin` is an obsolete key that import still accepts and maps to `AutoHideConflictTopMargin`."
 tests = []
 
 [rows.defaults]
+alternative = "AutoHideConflictTopMargin"
 default = "Allow"
 obsolete = true
+since = 41
 type = "AutoHideConflictMode"
 
 [rows.status]
@@ -9697,12 +9712,14 @@ source = "NeeView/Config/AutoHideConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.AutoHide.AutoHideConfrictBottomMargin` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.AutoHide.AutoHideConfrictBottomMargin` is an obsolete key that import still accepts and maps to `AutoHideConflictBottomMargin`."
 tests = []
 
 [rows.defaults]
+alternative = "AutoHideConflictBottomMargin"
 default = "Allow"
 obsolete = true
+since = 41
 type = "AutoHideConflictMode"
 
 [rows.status]
@@ -12101,12 +12118,14 @@ source = "NeeView/Config/PanelsConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Panels.IsHidePanel` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.Panels.IsHidePanel` is an obsolete key that import still accepts and maps to `IsHideLeftPanel, IsHideRightPanel`."
 tests = []
 
 [rows.defaults]
+alternative = "IsHideLeftPanel, IsHideRightPanel"
 default = false
 obsolete = true
+since = 44
 type = "bool"
 
 [rows.status]
@@ -12121,12 +12140,14 @@ source = "NeeView/Config/PanelsConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Panels.IsHidePanelInAutoHideMode` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.Panels.IsHidePanelInAutoHideMode` is an obsolete key that import still accepts and maps to `IsHideLeftPanelInAutoHideMode, IsHideRightPanelInAutoHideMode`."
 tests = []
 
 [rows.defaults]
+alternative = "IsHideLeftPanelInAutoHideMode, IsHideRightPanelInAutoHideMode"
 default = false
 obsolete = true
+since = 44
 type = "bool"
 
 [rows.status]
@@ -13688,9 +13709,11 @@ expected = "`Config.ImageEffect.EffectType` is a legacy key: read from older Use
 tests = []
 
 [rows.defaults]
+alternative = "nv.ImageEffect"
 default = "None"
 json = "read"
 obsolete = true
+since = 46
 type = "EffectType"
 
 [rows.status]
@@ -15156,6 +15179,7 @@ tests = []
 [rows.defaults]
 default = "Center"
 obsolete = true
+since = 42
 type = "ViewOrigin"
 
 [rows.status]
@@ -15191,12 +15215,14 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.MainViewMergin` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.View.MainViewMergin` is an obsolete key that import still accepts and maps to `MainViewMargin`."
 tests = []
 
 [rows.defaults]
+alternative = "MainViewMargin"
 default = 0.0
 obsolete = true
+since = 40
 type = "double"
 
 [rows.status]
