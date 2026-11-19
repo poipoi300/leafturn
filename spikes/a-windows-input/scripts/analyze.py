@@ -7,7 +7,7 @@
                                                       first event at or after a wall-clock time
     analyze.py last EVENTS KIND [PATH]                print the newest event or a field of it
     analyze.py field PATH < json                      print one field of a JSON document
-    analyze.py crisp EVENTS SHOT SCALE [NAME]             device-pixel purity of the checkerboard
+    analyze.py crisp EVENTS SHOT SCALE [NAME]         compare the checkerboard with the painted pattern
     analyze.py crop SHOT X Y W H OUT                  save a crop, enlarged 4x with nearest-neighbour
 """
 
@@ -16,6 +16,12 @@ from __future__ import annotations
 import json
 import sys
 import time
+
+# Logical size of one checkerboard cell and the rows of cells compared. Lower
+# rows can be overlapped by the next widget when the window is short.
+CELL = 4
+ROWS_COMPARED = 24
+COLUMNS = 64
 
 
 def load(path: str) -> list[dict]:
@@ -43,50 +49,80 @@ def dig(value, path: str):
     return value
 
 
+def newest_process(events: list[dict]) -> list[dict]:
+    """The events of the newest probe process; a restart appends to the same log."""
+    starts = [index for index, event in enumerate(events) if event["kind"] == "app.start"]
+    return events[starts[-1] :] if starts else events
+
+
+def expected_pattern(width: int, height: int, cell: int):
+    """The painted checkerboard as RGB: black where cell row plus column is even."""
+    import numpy as np
+
+    rows, columns = np.indices((height, width))
+    dark = ((rows // cell + columns // cell) % 2) == 0
+    return np.where(dark[..., None], 0, 255).astype(np.uint8).repeat(3, axis=2)
+
+
+def compare_crop(pixels, scale: float, origin: tuple[float, float]) -> dict:
+    """Compare an RGB screenshot with the pattern painted at a logical origin."""
+    import numpy as np
+
+    x0, y0 = round(origin[0] * scale), round(origin[1] * scale)
+    width, height = round(CELL * COLUMNS * scale), round(CELL * ROWS_COMPARED * scale)
+    region = pixels[y0 : y0 + height, x0 : x0 + width, :3]
+    if region.shape != (height, width, 3):
+        return {"scale": scale, "error": f"crop is {region.shape}, expected {(height, width, 3)}"}
+    expected = expected_pattern(width, height, round(CELL * scale))
+    differs = (region != expected).any(axis=2)
+    pure = np.isin(region, (0, 255)).all(axis=2)
+    return {
+        "scale": scale,
+        "crop_px": [x0, y0, width, height],
+        "pattern_mismatches": int(differs.sum()),
+        "non_pure_pixels": int((~pure).sum()),
+        "total_pixels": int(differs.size),
+    }
+
+
 def crisp(events_path: str, shot: str, scale: float, name: str = "aligned") -> dict:
+    """Is the painted checkerboard exactly black and white, cell for cell?"""
     import numpy as np
     from PIL import Image
 
-    events = load(events_path)
-    # A restarted probe appends to the same log; only the newest process counts.
-    starts = [index for index, event in enumerate(events) if event["kind"] == "app.start"]
-    events = events[starts[-1] :] if starts else events
     painted = [
         event["data"]
-        for event in of_kind(events, "pattern.painted")
+        for event in of_kind(newest_process(load(events_path)), "pattern.painted")
         if abs(event["data"]["scale"] - scale) < 1e-6 and event["data"].get("name") == name
     ]
     if not painted:
         return {"scale": scale, "error": "no pattern.painted event at this scale"}
-    pattern = painted[-1]
-    pixels = np.asarray(Image.open(shot).convert("L")).astype(int)
-    x0 = round(pattern["x"] * scale)
-    y0 = round(pattern["y"] * scale)
-    width = round(pattern["w"] * scale)
-    # The first 24 rows of cells: lower rows can be overlapped by the next widget.
-    height = round(96 * scale)
-    region = pixels[y0 : y0 + height, x0 : x0 + width]
-    cell = round(4 * scale)
-    expected_shape = (height, width)
-    if region.shape != expected_shape:
-        return {"scale": scale, "error": f"crop is {region.shape}, expected {expected_shape}"}
-    # The painted pattern: black where the cell row plus column is even.
-    rows, columns = np.indices(region.shape)
-    expected = ((rows // cell + columns // cell) % 2) == 0
-    mismatches = int(((region < 128) != expected).sum())
-    non_pure = int(((region >= 16) & (region <= 239)).sum())
-    black = float((region < 16).mean())
-    return {
-        "name": name,
-        "scale": scale,
-        "image": list(Image.open(shot).size),
-        "crop_px": [x0, y0, width, height],
-        "non_pure_pixels": non_pure,
-        "pattern_mismatches": mismatches,
-        "total_pixels": int(region.size),
-        "pure_fraction": round(1 - non_pure / region.size, 5),
-        "black_fraction": round(black, 5),
-    }
+    image = Image.open(shot).convert("RGB")
+    result = compare_crop(np.asarray(image), scale, (painted[-1]["x"], painted[-1]["y"]))
+    return {"name": name, "image": list(image.size), **result}
+
+
+def wait(path: str, kind: str, minimum: int, timeout: float) -> dict | None:
+    deadline = time.monotonic() + timeout
+    while True:
+        found = of_kind(load(path), kind)
+        if len(found) >= minimum:
+            return found[-1]
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def after(path: str, kind: str, since: int, timeout: float, wanted: list[tuple[str, str]]) -> dict | None:
+    deadline = time.monotonic() + timeout
+    while True:
+        for event in of_kind(load(path), kind):
+            matches = all(json.dumps(dig(event, key)) == json.dumps(json.loads(value)) for key, value in wanted)
+            if event["wall_ms"] >= since and matches:
+                return event
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.03)
 
 
 def main(argv: list[str]) -> int:
@@ -94,28 +130,17 @@ def main(argv: list[str]) -> int:
     if command == "count":
         print(len(of_kind(load(args[0]), args[1])))
     elif command == "wait":
-        path, kind, minimum = args[0], args[1], int(args[2])
-        deadline = time.monotonic() + float(args[3] if len(args) > 3 else 10)
-        while time.monotonic() < deadline:
-            found = of_kind(load(path), kind)
-            if len(found) >= minimum:
-                print(json.dumps(found[-1], ensure_ascii=False))
-                return 0
-            time.sleep(0.05)
-        print(f"timed out waiting for {minimum} x {kind}", file=sys.stderr)
-        return 1
+        found = wait(args[0], args[1], int(args[2]), float(args[3]) if len(args) > 3 else 10)
+        if found is None:
+            print(f"timed out waiting for {args[2]} x {args[1]}", file=sys.stderr)
+            return 1
+        print(json.dumps(found, ensure_ascii=False))
     elif command == "after":
-        path, kind, since, timeout = args[0], args[1], int(args[2]), float(args[3])
-        wanted = [pair.split("=", 1) for pair in args[4:]]
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            for event in of_kind(load(path), kind):
-                matches = all(json.dumps(dig(event, key)) == json.dumps(json.loads(value)) for key, value in wanted)
-                if event["wall_ms"] >= since and matches:
-                    print(json.dumps(event))
-                    return 0
-            time.sleep(0.03)
-        return 1
+        wanted = [tuple(pair.split("=", 1)) for pair in args[4:]]
+        found = after(args[0], args[1], int(args[2]), float(args[3]), wanted)
+        if found is None:
+            return 1
+        print(json.dumps(found, ensure_ascii=False))
     elif command == "last":
         found = of_kind(load(args[0]), args[1])
         if not found:
@@ -124,7 +149,7 @@ def main(argv: list[str]) -> int:
     elif command == "field":
         print(json.dumps(dig(json.load(sys.stdin), args[0])))
     elif command == "crisp":
-        print(json.dumps(crisp(args[0], args[1], float(args[2]), *(args[3:4]))))
+        print(json.dumps(crisp(args[0], args[1], float(args[2]), *args[3:4])))
     elif command == "crop":
         from PIL import Image
 
