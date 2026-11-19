@@ -1,0 +1,7 @@
+{"lane": "wayland", "id": "startup.backend", "status": "pass", "measured": "compositor=Wayland displays=1", "detail": ""}
+{"lane": "wayland", "id": "startup.window", "status": "pass", "measured": "{\"name\":\"spike-a main\",\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"focused\":true}", "detail": ""}
+{"lane": "wayland", "id": "a11y.atspi_tree", "status": "pass", "measured": "1 app(s), 24 nodes; viewport node: role=image name='page 1 of 3, sample.cbz'", "detail": ""}
+{"lane": "wayland", "id": "a11y.buttons_named", "status": "fail", "measured": "7 of 11 buttons have no accessible name (Kit dock zoom and menu icon buttons)", "detail": ""}
+{"lane": "wayland", "id": "a11y.tree_after_partial_redraw", "status": "fail", "measured": "nodes 24 -> 19; 5 named node(s) lost; viewport 'page 1 of 3, sample.cbz' -> 'none' after typing in one field", "detail": ""}
+{"lane": "wayland", "id": "scale.transitions", "status": "pass", "measured": "GPUI scale followed 1 -> 1.25 -> 1.5 -> 2 -> 1 and both checkerboards matched the painted cell pattern pixel for pixel, with 0 grey pixels; details in scale-detail.txt", "detail": ""}
+{"lane": "wayland", "id": "scale.focus", "status": "pass", "measured": "focus before=\"dock.right\" after=\"dock.right\"", "detail": ""}

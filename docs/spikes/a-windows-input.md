@@ -83,7 +83,7 @@ stream of each lane is `events.jsonl` beside them.
 | Key chords normalised (`Ctrl+Shift+Right`, `F6`) | 1 each | `keys.chords` | identical strings on both backends | equal | pass / pass |
 | `F6` ring against real focus | 1 each | `keys.f6_focus_routing` | ring region equals the region holding GPUI focus at each of 4 steps | equal | pass / pass |
 | Typed text; `Ctrl+a` types nothing | 1 each | `keys.text_entry` | field holds `abc` | `abc` | pass / pass |
-| Scale 1 → 1.25 → 1.5 → 2 → 1, Wayland | 1 | `scale.transitions` | GPUI scale 1.0, 1.25, 1.5, 2.0, 1.0; logical size = device size / scale; checkerboard at an aligned and a 1-logical-px-offset origin: **0 grey pixels of 32 768 – 131 072** at every scale | equals; 0 grey | pass |
+| Scale 1 → 1.25 → 1.5 → 2 → 1, Wayland | 1 | `scale.transitions` | GPUI scale 1.0, 1.25, 1.5, 2.0, 1.0; logical size = device size / scale; checkerboard at an aligned and a 1-logical-px-offset origin: **0 grey pixels and 0 cell mismatches against the painted pattern** over the first 24 cell rows at every scale (final analyzer, re-run in `evidence/wayland/scale-rerun/`; the full-lane run used a weaker predicate) | equals; 0 grey | pass |
 | Scale, X11 (under Xwayland) | 1 | `scale.transitions` | GPUI scale stays **1.0**; sway upscales the surface; the checkerboard is not found at the new scales | follows | **fail** |
 | Focus across scale changes | 1 each | `scale.focus` | focus region unchanged | unchanged | pass / pass |
 | Clipboard text out (`wl-paste`) | 1 each | `clipboard.write_text` | `日本語 clipboard ✓` exact | exact | pass / pass |
@@ -226,6 +226,8 @@ needs on Linux; accessibility and real-IME gaps are the open release blockers.
 | Packaging | bit-reproducible build | two clean builds hash equal |
 | Layout | tab drag-out gesture | dropping a tab outside the window opens a floating window |
 | X11 | runtime scale updates; XDND drop test | scale changes follow `Xft.dpi` |
+| Probe | refresh the F6 ring when Kit selects another tab; open the sample file with no-follow, non-blocking flags | selecting a tab moves the F6 target; no race on a hostile fixtures directory |
+| Gates | decide whether manual-evidence Python under `spikes/` joins the 90 % Python gate (today only `tools/` is measured) | coordinator decision |
 
 **Repeat on every Kit upgrade:** all lane scenarios, the X11 XIM stand-in, the AT-SPI tree and
 unnamed-control counts, and the two clean builds.
