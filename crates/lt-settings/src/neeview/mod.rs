@@ -153,10 +153,7 @@ impl ImportPlan {
             bindings_changed += put(&mut profile.keymap.drag_actions, name, action);
         }
         for script in &self.keymap.scripts {
-            if !profile.keymap.scripts.contains(script) {
-                profile.keymap.scripts.push(script.clone());
-                bindings_changed += 1;
-            }
+            bindings_changed += usize::from(profile.keymap.scripts.insert(script.clone()));
         }
         for theme in &self.themes {
             bindings_changed += usize::from(profile.themes.insert(theme.clone()));
@@ -245,9 +242,21 @@ pub fn dry_run(
                 .ok_or(FormatError::Missing)
                 .map_err(format_error(USER_SETTING))?;
             migrate::migrate(root, &format, schema, &mut stage.report);
-            let settings = match root.get("Config").and_then(Value::as_object) {
-                Some(config) => settings::read_config(config, schema, &mut stage.report),
-                None => StagedSettings::default(),
+            let settings = match root.get("Config") {
+                Some(Value::Object(config)) => {
+                    settings::read_config(config, schema, &mut stage.report)
+                }
+                None | Some(Value::Null) => StagedSettings::default(),
+                Some(other) => {
+                    let expected = "an object";
+                    stage.report.unmapped(
+                        USER_SETTING,
+                        "Config",
+                        other,
+                        report::Why::WrongType { expected },
+                    );
+                    StagedSettings::default()
+                }
             };
             let keymap =
                 commands::read_keymap(root, &settings, &scripts, schema, &mut stage.report);
@@ -330,8 +339,8 @@ pub fn dry_run(
     report.count("themes", themes.len());
     report.count("locations", records.locations.len());
     if let Some(probe) = probe {
-        for (key, resolution) in &records.locations {
-            if let Resolution::Mapped(native) = resolution
+        for (key, located) in &records.locations {
+            if let Resolution::Mapped(native) = &located.resolution
                 && paths::locate(probe, native, map.style()) == Found::Missing
             {
                 report.missing.push(format!("{} -> {native}", key.0));

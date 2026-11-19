@@ -7,7 +7,7 @@
 //! clone `Name:N` (`CommandNameSource`), or `Script_<file>` for a script whose
 //! default bindings come from its header comments (`ScriptCommandSource`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
@@ -74,7 +74,7 @@ pub struct StagedCommand {
 }
 
 /// A script file found in the profile.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Script {
     /// File name without extension.
     pub name: String,
@@ -85,13 +85,15 @@ pub struct Script {
 /// The profile's command bindings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StagedKeymap {
-    /// Commands that differ from the preset defaults, and every clone and
-    /// script command the profile mentions.
+    /// Commands that differ from the preset defaults, every clone, and every
+    /// script command. A script's own command is staged even when the
+    /// profile says nothing about it: its bindings come from the script's
+    /// header, and NeeView omits an unchanged command from the file.
     pub commands: BTreeMap<String, StagedCommand>,
     /// Drag actions the profile changed, as upstream wrote them.
     pub drag_actions: BTreeMap<String, Value>,
     /// Scripts in the profile. They stay disabled until the user reviews them.
-    pub scripts: Vec<Script>,
+    pub scripts: BTreeSet<Script>,
 }
 
 /// Default bindings a script declares in its leading `//` comment block.
@@ -362,7 +364,11 @@ impl Resolver<'_> {
             report.unmapped(USER_SETTING, at, value, Why::ParameterMismatch);
             return;
         };
-        let known = &self.schema.parameters[&discriminator].properties;
+        let Some(known) = self.schema.parameters.get(&discriminator) else {
+            report.unmapped(USER_SETTING, at, value, Why::ParameterMismatch);
+            return;
+        };
+        let known = &known.properties;
         for (name, property_value) in properties {
             let Some(property) = known.iter().find(|property| property.name == *name) else {
                 report.unmapped(
@@ -384,6 +390,24 @@ impl Resolver<'_> {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A top-level table of the document. Absent or null is empty; anything but
+/// an object is reported, since NeeView would refuse the file.
+fn section<'v>(
+    document: &'v Map<String, Value>,
+    name: &str,
+    report: &mut Report,
+) -> Option<&'v Map<String, Value>> {
+    match document.get(name) {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(table)) => Some(table),
+        Some(other) => {
+            let expected = "an object";
+            report.unmapped(USER_SETTING, name, other, Why::WrongType { expected });
+            None
         }
     }
 }
@@ -417,17 +441,23 @@ pub(crate) fn read_keymap(
             .collect(),
         ..StagedKeymap::default()
     };
-    for (name, memento) in document
-        .get("Commands")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
+    for name in scripts.keys() {
+        let command = format!("{SCRIPT_PREFIX}{name}");
+        if let Some((origin, binding, _, _)) = resolver.base(&command) {
+            keymap
+                .commands
+                .insert(command, StagedCommand { origin, binding });
+        }
+    }
+    for (name, memento) in section(document, "Commands", report).into_iter().flatten() {
         let at = format!("Commands.{name}");
-        let (Some((origin, default, parameter_type, own_parameter)), Some(memento)) =
-            (resolver.base(name), memento.as_object())
-        else {
+        let Some((origin, default, parameter_type, own_parameter)) = resolver.base(name) else {
             report.unmapped(USER_SETTING, at, memento, Why::UnknownCommand);
+            continue;
+        };
+        let Some(memento) = memento.as_object() else {
+            let expected = "an object";
+            report.unmapped(USER_SETTING, at, memento, Why::WrongType { expected });
             continue;
         };
         let mut binding = default.clone();
@@ -480,9 +510,7 @@ pub(crate) fn read_keymap(
     report.count("scripts (disabled until reviewed)", keymap.scripts.len());
     report_gesture_conflicts(&resolver.defaults, &keymap, report);
 
-    for (name, action) in document
-        .get("DragActions")
-        .and_then(Value::as_object)
+    for (name, action) in section(document, "DragActions", report)
         .into_iter()
         .flatten()
     {
@@ -754,7 +782,7 @@ mod tests {
         );
         assert!(keymap.commands["Script_OnBookLoaded"].binding.show_message);
         assert_eq!(
-            keymap.scripts,
+            Vec::from_iter(keymap.scripts.iter().cloned()),
             [
                 Script {
                     name: "OnBookLoaded".into(),
@@ -801,7 +829,12 @@ mod tests {
                 ("Commands.Imaginary", Why::UnknownCommand),
                 ("Commands.NextPage:x", Why::UnknownCommand),
                 ("Commands.A:1:2", Why::UnknownCommand),
-                ("Commands.CutFile", Why::UnknownCommand),
+                (
+                    "Commands.CutFile",
+                    Why::WrongType {
+                        expected: "an object"
+                    }
+                ),
                 ("Commands.NextPage.Parameter", Why::SharedParameter),
                 ("Commands.PrevPage.Parameter", Why::ParameterMismatch),
                 (
@@ -880,6 +913,25 @@ mod tests {
                     "bound to ToggleFullScreen, ToggleFullDesktop"
                 ),
                 ("touch TouchL1", "bound to NextPage, ToggleFullDesktop"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tables_of_the_wrong_type_are_reported() {
+        let (keymap, report) = read(json!({ "Commands": [1], "DragActions": "x" }), &[], &[]);
+        assert!(keymap.commands.is_empty() && keymap.drag_actions.is_empty());
+        let found: Vec<_> = report
+            .unmapped
+            .iter()
+            .map(|unmapped| (unmapped.at.as_str(), unmapped.why.clone()))
+            .collect();
+        let expected = "an object";
+        assert_eq!(
+            found,
+            [
+                ("Commands", Why::WrongType { expected }),
+                ("DragActions", Why::WrongType { expected }),
             ]
         );
     }

@@ -105,18 +105,23 @@ impl Document<'_> {
             .unwrap_or(Value::Null)
     }
 
+    /// Sets a config value, creating missing sections. A section the file
+    /// gives as something other than an object is left alone; the schema
+    /// check reports it.
     fn set_config(&mut self, path: &str, value: Value) {
-        let mut object = self.root.entry("Config").or_insert_with(|| json!({}));
         let (parents, name) = path
             .rsplit_once('.')
             .map_or(("", path), |(parents, name)| (parents, name));
+        let mut object = self.root.entry("Config").or_insert_with(|| json!({}));
         for parent in parents.split('.').filter(|parent| !parent.is_empty()) {
-            if !object.get(parent).is_some_and(Value::is_object) {
-                object[parent] = json!({});
-            }
-            object = &mut object[parent];
+            let Some(section) = object.as_object_mut() else {
+                return;
+            };
+            object = section.entry(parent).or_insert_with(|| json!({}));
         }
-        object[name] = value;
+        if let Some(section) = object.as_object_mut() {
+            section.insert(name.to_owned(), value);
+        }
     }
 
     fn take_config(&mut self, path: &str) -> Option<Value> {
@@ -244,37 +249,54 @@ impl Document<'_> {
     }
 }
 
-/// Folds every retired property that forwards to a successor of the same
-/// type into that successor, whatever the file's version: `WindowTittle`
-/// into `WindowTitle`, for instance. Upstream's forwarding setters run as the
-/// file is read, so when both spellings are present the later one in the
-/// file replaces the earlier one whole.
+/// Retired boolean properties whose setter picks a member of the successor's
+/// enumeration: (retired, successor, member for `true`, member for `false`).
+/// `SystemConfig.IsNaturalSortEnabled` in `NeeView/Config/SystemConfig.cs`.
+const CONVERTING_FORWARDS: [(&str, &str, &str, &str); 1] = [(
+    "System.IsNaturalSortEnabled",
+    "System.StringComparerType",
+    "Natural",
+    "Native",
+)];
+
+/// Folds every retired property whose setter hands its value on unchanged
+/// into the successor, whatever the file's version: `WindowTittle` into
+/// `WindowTitle`, for instance. Those setters run as the file is read, so
+/// when both spellings are present the later one in the file replaces the
+/// earlier one whole. A retired property whose setter converts the value is
+/// folded only when its conversion is listed in [`CONVERTING_FORWARDS`];
+/// every other one stays in the document and is reported by the schema check.
 fn fold_aliases(document: &mut Document<'_>, report: &mut Report) {
     let schema = document.schema;
-    for (path, property) in &schema.config {
-        let Some(alternative) = property
-            .obsolete
-            .as_ref()
-            .and_then(|obsolete| obsolete.alternative.as_ref())
-        else {
-            continue;
+    let plain = schema.config.iter().filter_map(|(path, property)| {
+        let target = property.obsolete.as_ref()?.forwards_to.as_ref()?;
+        let successor = match path.rsplit_once('.') {
+            Some((parents, _)) => format!("{parents}.{target}"),
+            None => target.clone(),
         };
-        let (parents, name) = path
-            .rsplit_once('.')
-            .map_or(("", path.as_str()), |(parents, name)| (parents, name));
-        let successor = if parents.is_empty() {
-            alternative.clone()
-        } else {
-            format!("{parents}.{alternative}")
-        };
+        // A JSON-only twin may name the script-facing property it shares its
+        // JSON name with; that one converts, so it is not a forward.
         let forwards = property.json != JsonAccess::None
-            && schema
-                .config
-                .get(&successor)
-                .is_some_and(|successor| successor.value.kind == property.value.kind);
-        if !forwards {
-            continue;
-        }
+            && successor != *path
+            && schema.config.contains_key(&successor);
+        forwards.then_some((path.clone(), successor, None))
+    });
+    let converting = CONVERTING_FORWARDS
+        .iter()
+        .map(|&(retired, successor, on, off)| {
+            (retired.to_owned(), successor.to_owned(), Some((on, off)))
+        });
+    let forwards: Vec<_> = plain.chain(converting).collect();
+
+    for (retired_path, successor_path, members) in forwards {
+        let (parents, name) = retired_path
+            .rsplit_once('.')
+            .map_or(("", retired_path.as_str()), |(parents, name)| {
+                (parents, name)
+            });
+        let successor = successor_path
+            .rsplit_once('.')
+            .map_or(successor_path.as_str(), |(_, name)| name);
         let Some(parent) = parents
             .split('.')
             .filter(|parent| !parent.is_empty())
@@ -287,25 +309,29 @@ fn fold_aliases(document: &mut Document<'_>, report: &mut Report) {
             continue;
         };
         let position = |key: &str| parent.keys().position(|candidate| candidate == key);
-        let (Some(retired_at), successor_at) = (position(name), position(alternative)) else {
+        let (Some(retired_at), successor_at) = (position(name), position(successor)) else {
             continue;
         };
-        let Some(retired) = parent.shift_remove(name) else {
+        let forwarded = match (members, parent.get(name)) {
+            (None, Some(value)) => value.clone(),
+            (Some((on, off)), Some(Value::Bool(flag))) => Value::from(if *flag { on } else { off }),
+            // Not a boolean: upstream would refuse the file; the reader reports it.
+            _ => continue,
+        };
+        parent.shift_remove(name);
+        let Some(current) = parent.get(successor) else {
+            parent.insert(successor.to_owned(), forwarded);
             continue;
         };
-        let Some(current) = parent.get(alternative.as_str()) else {
-            parent.insert(alternative.clone(), retired);
-            continue;
-        };
-        if *current != retired {
+        if *current != forwarded {
             report.conflict(
                 USER_SETTING,
-                format!("Config.{successor}"),
+                format!("Config.{successor_path}"),
                 format!("also written as {name}; the one later in the file is kept, as NeeView reads in file order"),
             );
         }
         if successor_at.is_some_and(|successor_at| retired_at > successor_at) {
-            parent.insert(alternative.clone(), retired);
+            parent.insert(successor.to_owned(), forwarded);
         }
     }
 }
@@ -347,6 +373,7 @@ pub(crate) fn migrate(
         let floating_unbound = document
             .commands()
             .and_then(|commands| commands.get("ToggleMainViewFloating"))
+            .filter(|memento| memento.is_object())
             .is_some_and(|memento| {
                 memento
                     .get("ShortCutKey")
@@ -359,8 +386,9 @@ pub(crate) fn migrate(
             && let Some(memento) = document
                 .commands()
                 .and_then(|commands| commands.get_mut("ToggleMainViewFloating"))
+                .and_then(Value::as_object_mut)
         {
-            memento["ShortCutKey"] = Value::from("F12");
+            memento.insert("ShortCutKey".to_owned(), Value::from("F12"));
         }
     }
     if format.before(40, 3, 0)
@@ -385,9 +413,13 @@ pub(crate) fn migrate(
             for name in ["TogglePageMode", "TogglePageModeReverse"] {
                 if let Some(memento) = commands
                     .get_mut(name)
+                    .and_then(Value::as_object_mut)
                     .filter(|memento| memento.get("Parameter").is_none_or(Value::is_null))
                 {
-                    memento["Parameter"] = json!({ "$type": "TogglePageMode", "IsLoop": false });
+                    memento.insert(
+                        "Parameter".to_owned(),
+                        json!({ "$type": "TogglePageMode", "IsLoop": false }),
+                    );
                 }
             }
         }
@@ -395,7 +427,11 @@ pub(crate) fn migrate(
     if format.before(41, 0, 0) {
         document.add_new_command("ToggleAutoScroll");
     }
-    if format.before(42, 0, 6) {
+    // The copy policies lived on the `CopyFile` parameter. Upstream copies
+    // both whenever that parameter is present, so a policy the old file
+    // omitted arrives as the enumeration's first member, not as the 46.3
+    // default.
+    if format.before(42, 0, 6) && document.parameter_properties("CopyFile").is_some() {
         for (legacy, target) in [
             ("ArchivePolicy", "System.ArchiveCopyPolicy"),
             ("TextCopyPolicy", "System.TextCopyPolicy"),
@@ -403,7 +439,13 @@ pub(crate) fn migrate(
             let moved = document
                 .parameter_properties("CopyFile")
                 .and_then(|properties| properties.shift_remove(legacy));
-            if let Some(policy) = moved {
+            let first_member = schema
+                .config
+                .get(target)
+                .and_then(|property| property.value.enumeration.as_deref())
+                .and_then(|enumeration| schema.enum_zero(enumeration))
+                .map(Value::from);
+            if let Some(policy) = moved.or(first_member) {
                 document.set_config(target, policy);
             }
         }
@@ -828,7 +870,7 @@ mod tests {
         );
         assert_eq!(report.conflicts.len(), 2);
 
-        // A successor of another type is not a forward; the value stays for the reader to report.
+        // A setter that does not hand the value on is not a forward; the value stays for the reader to report.
         let mismatched = fold(
             json!({ "Config": { "View": { "IsLimitMove": false } } }),
             &mut report,
@@ -839,5 +881,70 @@ mod tests {
         );
         let absent_parent = fold(json!({ "Config": { "View": 3 } }), &mut report);
         assert_eq!(absent_parent["Config"]["View"], json!(3));
+    }
+
+    #[test]
+    fn copy_policies_an_old_file_omitted_arrive_as_the_first_enumeration_member() {
+        let typed = migrated(
+            "41.3.0",
+            json!({ "Commands": { "CopyFile": { "Parameter": { "$type": "CopyFile", "TextCopyPolicy": "OriginalPath" } } } }),
+        );
+        assert_eq!(typed["Config"]["System"]["ArchiveCopyPolicy"], "None");
+        assert_eq!(typed["Config"]["System"]["TextCopyPolicy"], "OriginalPath");
+
+        let without_parameter = migrated("41.3.0", json!({ "Commands": { "CopyFile": {} } }));
+        assert_eq!(without_parameter["Config"].get("System"), None);
+    }
+
+    #[test]
+    fn forwarding_setters_run_for_typo_and_converting_properties() {
+        let document = migrated(
+            "46.3.0",
+            json!({ "Config": { "System": {
+                "IsHiddenFileVisibled": true,
+                "IsNaturalSortEnabled": true
+            }}}),
+        );
+        assert_eq!(
+            document["Config"]["System"],
+            json!({ "IsHiddenFileVisible": true, "StringComparerType": "Natural" })
+        );
+        let plain = migrated(
+            "46.3.0",
+            json!({ "Config": { "System": { "IsNaturalSortEnabled": false } } }),
+        );
+        assert_eq!(plain["Config"]["System"]["StringComparerType"], "Native");
+        // The JSON twin of a converting property names that property itself.
+        let own_name = migrated(
+            "46.3.0",
+            json!({ "Config": { "View": { "ViewOrigin": "Center" } } }),
+        );
+        assert_eq!(
+            own_name["Config"]["View"],
+            json!({ "ViewOrigin": "Center" })
+        );
+        let odd = migrated(
+            "46.3.0",
+            json!({ "Config": { "System": { "IsNaturalSortEnabled": "yes" } } }),
+        );
+        assert_eq!(
+            odd["Config"]["System"],
+            json!({ "IsNaturalSortEnabled": "yes" })
+        );
+    }
+
+    #[test]
+    fn values_of_the_wrong_shape_are_left_for_the_reader_instead_of_panicking() {
+        let document = json!({
+            "Config": { "Command": 7, "Book": [], "Window": null, "Slider": "x", "Panels": { "IsVisibleItemsCount": true, "ThumbnailItemProfile": 3 }, "Bookshelf": 1 },
+            "Commands": { "ToggleMainViewFloating": 5, "TogglePageMode": "x", "TogglePageModeReverse": [], "CopyFile": { "Parameter": 9 } }
+        });
+        for version in ["37.0.0", "39.5.0", "40.2.0", "44.1.0", "46.0.4100"] {
+            let migrated = migrated(version, document.clone());
+            assert_eq!(migrated["Config"]["Command"], 7, "{version}");
+            assert_eq!(migrated["Config"]["Bookshelf"], 1, "{version}");
+        }
+        let scalar_config = migrated("39.5.0", json!({ "Config": 3, "Commands": 4 }));
+        assert_eq!(scalar_config, json!({ "Config": 3, "Commands": 4 }));
     }
 }

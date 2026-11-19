@@ -202,6 +202,34 @@
         "name": "Off",
         "value": 2
       }
+    ],
+    "TextCopyPolicy": [
+      {
+        "name": "None",
+        "value": 0
+      },
+      {
+        "name": "CopyFilePath",
+        "value": 1
+      },
+      {
+        "name": "OriginalPath",
+        "value": 2
+      }
+    ],
+    "StringComparerType": [
+      {
+        "name": "Ascii",
+        "value": 0
+      },
+      {
+        "name": "Native",
+        "value": 1
+      },
+      {
+        "name": "Natural",
+        "value": 2
+      }
     ]
   },
   "config": [
@@ -237,6 +265,69 @@
       "default_expr": null,
       "json": "rw",
       "obsolete": null
+    },
+    {
+      "path": "System.TextCopyPolicy",
+      "type": "TextCopyPolicy",
+      "kind": "enum",
+      "enum": "TextCopyPolicy",
+      "nullable": false,
+      "default": "None",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.StringComparerType",
+      "type": "StringComparerType",
+      "kind": "enum",
+      "enum": "StringComparerType",
+      "nullable": false,
+      "default": "Native",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.IsNaturalSortEnabled",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": "StringComparerType",
+        "since": 44,
+        "forwards_to": null
+      }
+    },
+    {
+      "path": "System.IsHiddenFileVisible",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.IsHiddenFileVisibled",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": "IsHiddenFileVisible",
+        "since": 41,
+        "forwards_to": "IsHiddenFileVisible"
+      }
     },
     {
       "path": "Performance",
@@ -502,7 +593,8 @@
       "json": "rw",
       "obsolete": {
         "alternative": null,
-        "since": 45
+        "since": 45,
+        "forwards_to": null
       }
     },
     {
@@ -539,6 +631,21 @@
       "obsolete": null
     },
     {
+      "path": "View.ViewOrigin",
+      "type": "string",
+      "kind": "string",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": null,
+        "since": 42,
+        "forwards_to": "ViewOrigin"
+      }
+    },
+    {
       "path": "View.IsLimitMove",
       "type": "bool",
       "kind": "bool",
@@ -549,7 +656,8 @@
       "json": "read",
       "obsolete": {
         "alternative": "MovementConstraint",
-        "since": 46
+        "since": 46,
+        "forwards_to": null
       }
     },
     {
@@ -563,7 +671,8 @@
       "json": "read",
       "obsolete": {
         "alternative": "MovementConstraint",
-        "since": 46
+        "since": 46,
+        "forwards_to": null
       }
     },
     {
@@ -1116,7 +1225,8 @@
       "json": "none",
       "obsolete": {
         "alternative": "Playlist",
-        "since": 39
+        "since": 39,
+        "forwards_to": null
       }
     },
     {
@@ -1130,7 +1240,8 @@
       "json": "none",
       "obsolete": {
         "alternative": null,
-        "since": 46
+        "since": 46,
+        "forwards_to": null
       }
     },
     {
@@ -1155,7 +1266,8 @@
       "json": "rw",
       "obsolete": {
         "alternative": "WindowTitle",
-        "since": 39
+        "since": 39,
+        "forwards_to": "WindowTitle"
       }
     }
   ],

@@ -47,6 +47,9 @@ pub struct Obsolete {
     pub alternative: Option<String>,
     /// The major version that retired it, when upstream records one.
     pub since: Option<u32>,
+    /// The sibling its setter assigns the value to unchanged. Absent when
+    /// the setter converts or ignores the value.
+    pub forwards_to: Option<String>,
 }
 
 /// Type and default of a value.

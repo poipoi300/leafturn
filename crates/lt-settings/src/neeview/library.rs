@@ -14,8 +14,8 @@
 use std::collections::BTreeMap;
 
 use lt_catalog::library::{
-    BookRecord, Bookmark, BookmarkFolder, FolderPath, FolderState, LocatorKey, PlaylistItem,
-    QuickAccess, Records, Resolution, Timestamp, TreeLeafId,
+    BookRecord, Bookmark, BookmarkFolder, FolderPath, FolderState, Located, LocatorKey,
+    PlaylistItem, QuickAccess, Records, Resolution, Timestamp, TreeLeafId,
 };
 use lt_core::book_setting::BookSetting;
 use serde_json::{Map, Value};
@@ -68,9 +68,11 @@ impl<'a> Stage<'a> {
                 Root::None => self.report.unresolvable.push(location.key.0.clone()),
             }
         }
-        self.records
-            .locations
-            .insert(location.key.clone(), resolution);
+        let located = Located {
+            original: raw.to_owned(),
+            resolution,
+        };
+        self.records.locations.insert(location.key.clone(), located);
         Some(location)
     }
 }
@@ -79,17 +81,39 @@ fn text<'v>(object: &'v Map<String, Value>, name: &str) -> Option<&'v str> {
     object.get(name).and_then(Value::as_str)
 }
 
+/// The objects of the list `parent[name]`, with their indexes. `at` is the
+/// list's path in the file. A list of the wrong type, and each element that
+/// is not an object, is reported instead of skipped.
 fn objects<'v>(
     parent: &'v Map<String, Value>,
     name: &str,
-) -> impl Iterator<Item = (usize, &'v Map<String, Value>)> {
-    parent
-        .get(name)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(index, value)| Some((index, value.as_object()?)))
+    file: &str,
+    at: &str,
+    report: &mut Report,
+) -> Vec<(usize, &'v Map<String, Value>)> {
+    let elements = match parent.get(name) {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(elements)) => elements,
+        Some(other) => {
+            report.unmapped(file, at, other, Why::WrongType { expected: "a list" });
+            return Vec::new();
+        }
+    };
+    let mut found = Vec::with_capacity(elements.len());
+    for (index, element) in elements.iter().enumerate() {
+        match element.as_object() {
+            Some(object) => found.push((index, object)),
+            None => report.unmapped(
+                file,
+                format!("{at}[{index}]"),
+                element,
+                Why::WrongType {
+                    expected: "an object",
+                },
+            ),
+        }
+    }
+    found
 }
 
 /// Reads an optional date property: absent is `default(DateTime)`, a date
@@ -118,7 +142,7 @@ fn legacy_books(
 ) -> BTreeMap<LocatorKey, Memory> {
     let mut books = BTreeMap::new();
     let mut kept_wide_off = 0;
-    for (index, book) in objects(document, "Books") {
+    for (index, book) in objects(document, "Books", file, "Books", &mut stage.report) {
         let at = format!("Books[{index}]");
         let Some(location) = text(book, "Path").and_then(|path| stage.locate(path)) else {
             stage
@@ -175,7 +199,7 @@ pub(crate) fn read_history(
     let legacy = legacy_books(root, &format, HISTORY, stage);
 
     let mut staged = 0;
-    for (index, item) in objects(root, "Items") {
+    for (index, item) in objects(root, "Items", HISTORY, "Items", &mut stage.report) {
         let at = format!("Items[{index}]");
         let Some(location) = text(item, "Path").and_then(|path| stage.locate(path)) else {
             stage
@@ -286,8 +310,9 @@ fn read_bookmark_children(
     walk: &mut BookmarkWalk<'_>,
     stage: &mut Stage<'_>,
 ) {
-    for (index, node) in objects(parent, "Children") {
-        let at = format!("{at}.Children[{index}]");
+    let list = format!("{at}.Children");
+    for (index, node) in objects(parent, "Children", BOOKMARK, &list, &mut stage.report) {
+        let at = format!("{list}[{index}]");
         let mut entry_time = instant(node, "EntryTime", BOOKMARK, &at, &mut stage.report);
 
         if node.get("Children").is_some_and(Value::is_array) {
@@ -295,9 +320,14 @@ fn read_bookmark_children(
             path.push(text(node, "Name").unwrap_or_default().to_owned());
             let color = text(node, "Color").map(str::to_owned);
             if walk.folder_times_from_children {
-                entry_time = objects(node, "Children")
-                    .filter(|(_, child)| !child.get("Children").is_some_and(Value::is_array))
-                    .filter_map(|(_, child)| text(child, "EntryTime").and_then(parse_instant))
+                entry_time = node
+                    .get("Children")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_object)
+                    .filter(|child| !child.get("Children").is_some_and(Value::is_array))
+                    .filter_map(|child| text(child, "EntryTime").and_then(parse_instant))
                     .max();
             }
             if stage
@@ -400,7 +430,7 @@ pub(crate) fn read_folders(document: &Value, stage: &mut Stage<'_>) -> Result<()
     let Some(root) = document.as_object() else {
         return Err(FormatError::Missing);
     };
-    for (index, unit) in objects(root, "Folders") {
+    for (index, unit) in objects(root, "Folders", FOLDERS, "Folders", &mut stage.report) {
         let place = text(unit, "Place").unwrap_or_default();
         let parameter = unit.get("Parameter").and_then(Value::as_object);
         let thumbnails = unit.get("Thumbs").and_then(Value::as_object);
@@ -507,7 +537,7 @@ fn read_quick_access_children(
     occurrences: &mut BTreeMap<(FolderPath, LocatorKey), usize>,
     stage: &mut Stage<'_>,
 ) {
-    for (index, node) in objects(parent, list) {
+    for (index, node) in objects(parent, list, file, at, &mut stage.report) {
         let at = format!("{at}[{index}]");
         if node.get("Children").is_some_and(Value::is_array) {
             let mut path = folder.to_vec();
@@ -580,11 +610,16 @@ pub(crate) fn read_playlist(
             "{file}: format {format} is newer than 2.0.1; read as 2.0.1"
         ));
     }
-    let entries = document
-        .get("Items")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let entries = match document.get("Items") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(entries)) => entries.as_slice(),
+        Some(other) => {
+            stage
+                .report
+                .unmapped(&file, "Items", other, Why::WrongType { expected: "a list" });
+            &[]
+        }
+    };
     let mut items = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let (path, name, unlinked) = match entry {
@@ -643,8 +678,9 @@ fn read_pagemark_node(
     stage: &mut Stage<'_>,
 ) {
     if node.get("Children").is_some_and(Value::is_array) {
-        for (index, child) in objects(node, "Children") {
-            read_pagemark_node(child, &format!("{at}.Children[{index}]"), items, stage);
+        let list = format!("{at}.Children");
+        for (index, child) in objects(node, "Children", PAGEMARK, &list, &mut stage.report) {
+            read_pagemark_node(child, &format!("{list}[{index}]"), items, stage);
         }
         return;
     }

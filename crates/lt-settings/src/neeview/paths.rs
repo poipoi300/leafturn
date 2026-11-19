@@ -257,9 +257,17 @@ impl PathMap {
             })?;
         let prefix = location.path.trim_end_matches('\\').to_lowercase();
         let separator = self.style.separator();
-        let target = match to.trim_end_matches(separator) {
-            "" => separator.to_string(),
-            target => target.to_owned(),
+        // A root keeps its separator: `/` and `C:\` are absolute, while `C:`
+        // would mean the current directory of that drive.
+        let trimmed = to.trim_end_matches(separator);
+        let bare_drive = self.style == PathStyle::Windows
+            && trimmed.len() == 2
+            && trimmed.ends_with(':')
+            && trimmed.starts_with(|letter: char| letter.is_ascii_alphabetic());
+        let target = if trimmed.is_empty() || bare_drive {
+            format!("{trimmed}{separator}")
+        } else {
+            trimmed.to_owned()
         };
         if self.rules.insert(prefix, target).is_some() {
             return Err(PathMapError::Duplicate {
@@ -472,7 +480,14 @@ mod tests {
     fn windows_targets_join_with_backslashes() {
         let mut map = PathMap::new(PathStyle::Windows);
         map.add(r"D:\Manga", r"E:\Library\").unwrap();
+        map.add(r"F:\", r"C:\").unwrap();
         assert_eq!(map.style(), PathStyle::Windows);
+        let resolve = |raw: &str| map.resolve(&Location::parse(raw).unwrap());
+        assert_eq!(resolve(r"F:\"), Resolution::Mapped(r"C:\".into()));
+        assert_eq!(
+            resolve(r"F:\a\b.zip"),
+            Resolution::Mapped(r"C:\a\b.zip".into())
+        );
         assert_eq!(
             map.resolve(&Location::parse(r"D:\Manga\a.zip").unwrap()),
             Resolution::Mapped(r"E:\Library\a.zip".into())

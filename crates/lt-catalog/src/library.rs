@@ -31,6 +31,15 @@ pub enum Resolution {
     Virtual,
 }
 
+/// A location as it was written, and where it points now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Located {
+    /// The location exactly as its origin spelled it, kept for relinking.
+    pub original: String,
+    /// Where it points on this machine.
+    pub resolution: Resolution,
+}
+
 /// What is remembered about one book.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BookRecord {
@@ -118,8 +127,8 @@ pub struct PlaylistItem {
 /// Records of one kind, keyed by identity.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Records {
-    /// Native location of every key used below.
-    pub locations: BTreeMap<LocatorKey, Resolution>,
+    /// Original spelling and native location of every key used below.
+    pub locations: BTreeMap<LocatorKey, Located>,
     /// Per-book memory, shared by history and bookmarks.
     pub books: BTreeMap<LocatorKey, BookRecord>,
     /// Bookmark folders by their full path.
@@ -229,7 +238,8 @@ impl Library {
     /// - a book read more recently replaces an older memory; an older one is
     ///   stale; the same instant with different contents is a conflict;
     /// - a location replaces an unresolved one, and a new mapping replaces an
-    ///   old mapping; an unresolved incoming location never clears a mapping;
+    ///   old mapping; an unresolved incoming location never clears a mapping,
+    ///   and a second spelling of a known location does not replace the first;
     /// - playlist entries are matched by target and occurrence, new ones are
     ///   appended in order;
     /// - everything else is inserted when absent and conflicts when different.
@@ -241,12 +251,19 @@ impl Library {
         };
         let records = &mut next.records;
 
+        // The spelling first recorded stays; only the resolution is merged.
+        let mut locations = incoming.locations;
+        for (key, located) in &mut locations {
+            if let Some(known) = records.locations.get(key) {
+                located.original.clone_from(&known.original);
+            }
+        }
         merge_table(
             RecordKind::Location,
             &mut records.locations,
-            incoming.locations,
+            locations,
             &mut report,
-            |_, new| match new {
+            |_, new| match new.resolution {
                 Resolution::Unresolved => Verdict::Stale,
                 Resolution::Mapped(_) | Resolution::Virtual => Verdict::Replace,
             },
@@ -356,13 +373,22 @@ fn merge_playlist(
     report: &mut MergeReport,
 ) {
     let tally = report.tallies.entry(RecordKind::PlaylistItem).or_default();
+    // Positions of each target among the entries present before this merge,
+    // so matching the n-th occurrence does not rescan the playlist.
+    let mut positions: BTreeMap<LocatorKey, Vec<usize>> = BTreeMap::new();
+    for (index, entry) in existing.iter().enumerate() {
+        positions
+            .entry(entry.target.clone())
+            .or_default()
+            .push(index);
+    }
     let mut seen: BTreeMap<LocatorKey, usize> = BTreeMap::new();
     for item in incoming {
         let occurrence = seen.entry(item.target.clone()).or_default();
-        let matched = existing
-            .iter()
-            .filter(|candidate| candidate.target == item.target)
-            .nth(*occurrence);
+        let matched = positions
+            .get(&item.target)
+            .and_then(|indexes| indexes.get(*occurrence))
+            .map(|&index| &existing[index]);
         *occurrence += 1;
         match matched {
             None => {
@@ -408,15 +434,23 @@ mod tests {
         }
     }
 
+    fn located(original: &str, resolution: Resolution) -> Located {
+        Located {
+            original: original.to_owned(),
+            resolution,
+        }
+    }
+
     fn fingerprint(text: &str) -> SourceFingerprint {
         SourceFingerprint(text.to_owned())
     }
 
     fn batch() -> Records {
         let mut records = Records::default();
-        records
-            .locations
-            .insert(key(r"D:\a.zip"), Resolution::Mapped("/mnt/d/a.zip".into()));
+        records.locations.insert(
+            key(r"D:\a.zip"),
+            located(r"d:\a.zip", Resolution::Mapped("/mnt/d/a.zip".into())),
+        );
         records
             .books
             .insert(key(r"D:\a.zip"), book("003.jpg", Some(10)));
@@ -542,20 +576,27 @@ mod tests {
         let mut unresolved = Records::default();
         unresolved
             .locations
-            .insert(key("a"), Resolution::Unresolved);
+            .insert(key("a"), located("A", Resolution::Unresolved));
         library.merge(fingerprint("s1"), unresolved.clone());
 
         let mut mapped = Records::default();
         mapped
             .locations
-            .insert(key("a"), Resolution::Mapped("/mnt/a".into()));
-        let report = library.merge(fingerprint("s1"), mapped);
+            .insert(key("a"), located("a", Resolution::Mapped("/mnt/a".into())));
+        let report = library.merge(fingerprint("s1"), mapped.clone());
         assert_eq!(report.tallies[&RecordKind::Location].updated, 1);
+        assert_eq!(
+            library.records.locations[&key("a")],
+            located("A", Resolution::Mapped("/mnt/a".into())),
+            "the first spelling is kept for relinking"
+        );
 
         let report = library.merge(fingerprint("s1"), unresolved);
         assert_eq!(report.tallies[&RecordKind::Location].stale, 1);
+        let report = library.merge(fingerprint("s1"), mapped);
+        assert_eq!(report.tallies[&RecordKind::Location].unchanged, 1);
         assert_eq!(
-            library.records.locations[&key("a")],
+            library.records.locations[&key("a")].resolution,
             Resolution::Mapped("/mnt/a".into())
         );
     }

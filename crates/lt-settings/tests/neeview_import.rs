@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
-use lt_catalog::library::{LocatorKey, RecordKind, Resolution, Timestamp, TreeLeafId};
+use lt_catalog::library::{Located, LocatorKey, RecordKind, Resolution, Timestamp, TreeLeafId};
 use lt_core::book_setting::{
     AutoRotate, BookSetting, PageMode, PageSelectMode, PageSortMode, ReadOrder, SelectMode,
 };
@@ -168,7 +168,7 @@ fn unmapped_drives_and_shares_are_listed_once_per_root() {
     );
     assert!(plan.report.unresolvable.is_empty());
     assert_eq!(
-        plan.records.locations[&key("bookmark:Manga")],
+        plan.records.locations[&key("bookmark:Manga")].resolution,
         Resolution::Virtual
     );
     assert!(
@@ -212,19 +212,23 @@ fn mapping_rules_resolve_locations_and_a_probe_finds_what_is_missing() {
 
     let locations = &plan.records.locations;
     assert_eq!(
-        locations[&key(r"D:\Manga\Vol 02.zip\012.jpg")],
+        locations[&key(r"D:\Manga\Vol 02.zip\012.jpg")].resolution,
         Resolution::Mapped("/srv/manga/Vol 02.zip/012.jpg".into())
     );
     assert_eq!(
         locations[&key(r"\\nas\comics\シリーズ\第01巻.zip")],
-        Resolution::Mapped("/net/comics/シリーズ/第01巻.zip".into())
+        Located {
+            original: r"\\NAS\Comics\シリーズ\第01巻.zip".into(),
+            resolution: Resolution::Mapped("/net/comics/シリーズ/第01巻.zip".into()),
+        },
+        "the spelling in the file is kept beside the normalised key"
     );
     assert_eq!(
-        locations[&key(r"D:\Scans?search=cover")],
+        locations[&key(r"D:\Scans?search=cover")].resolution,
         Resolution::Mapped("/mnt/d/Scans".into())
     );
     assert_eq!(
-        locations[&key(r"E:\Downloads\loose.zip")],
+        locations[&key(r"E:\Downloads\loose.zip")].resolution,
         Resolution::Unresolved
     );
 
@@ -447,7 +451,7 @@ fn bindings_resolve_against_the_profiles_presets_clones_and_scripts() {
     assert!(commands["Script_OnBookLoaded"].binding.show_message);
 
     assert_eq!(
-        plan.keymap.scripts,
+        Vec::from_iter(plan.keymap.scripts.iter().cloned()),
         [
             Script {
                 name: "OnBookLoaded".into(),
@@ -561,7 +565,7 @@ fn a_later_backup_updates_what_moved_and_a_new_mapping_resolves_in_place() {
         "040.jpg"
     );
     assert_eq!(
-        profile.library.records.locations[&key(r"E:\Downloads\loose.zip")],
+        profile.library.records.locations[&key(r"E:\Downloads\loose.zip")].resolution,
         Resolution::Mapped("/mnt/e/Downloads/loose.zip".into())
     );
     assert_eq!(profile.library.sources.len(), 2);
@@ -893,20 +897,84 @@ fn hand_edited_json_and_moved_save_files_are_noted() {
 }
 
 #[test]
-fn a_profile_without_user_settings_still_lists_its_scripts() {
+fn a_script_bound_only_by_its_header_is_staged_without_user_settings() {
     let profile = Profile::from_files([(
         "Scripts\\Volume.nvjs".to_owned(),
         b"// @shortcutkey F1".to_vec(),
     )]);
     let plan = dry_run(&profile, &mini_schema(), &no_map(), None).unwrap();
     assert_eq!(
-        plan.keymap.scripts,
+        Vec::from_iter(plan.keymap.scripts.iter().cloned()),
         [Script {
             name: "Volume".into(),
             event: false
         }]
     );
-    assert!(plan.settings.values.is_empty() && plan.keymap.commands.is_empty());
+    assert!(plan.settings.values.is_empty());
+    let staged = &plan.keymap.commands["Script_Volume"];
+    assert_eq!(
+        staged.origin,
+        Origin::Script {
+            script: "Volume".into(),
+            number: 0
+        }
+    );
+    assert_eq!(staged.binding.shortcut, "F1");
+}
+
+#[test]
+fn malformed_tables_and_lists_are_reported_not_skipped() {
+    let setting = json!({ "Format": "NeeView/39.5.0", "Config": 7, "Commands": "x" });
+    let history = json!({ "Format": "NeeView.History/38.3.0", "Items": [42, { "Path": "D:\\a.zip" }], "Books": "none" });
+    let bookmark = json!({ "Format": "NeeView.Bookmark/46.3.0", "Nodes": { "Children": { "Path": "D:\\a.zip" } } });
+    let folders = json!({ "Format": "NeeView.Folders/46.3.0", "Folders": [null] });
+    let playlist = json!({ "Format": "NeeView.Playlist/2.0.1", "Items": {} });
+    let profile = Profile::from_files([
+        (
+            "UserSetting.json".to_owned(),
+            setting.to_string().into_bytes(),
+        ),
+        ("History.json".to_owned(), history.to_string().into_bytes()),
+        (
+            "Bookmark.json".to_owned(),
+            bookmark.to_string().into_bytes(),
+        ),
+        ("Foldres.json".to_owned(), folders.to_string().into_bytes()),
+        (
+            "Playlists\\Default.nvpls".to_owned(),
+            playlist.to_string().into_bytes(),
+        ),
+    ]);
+    let plan = dry_run(&profile, &mini_schema(), &no_map(), None).unwrap();
+    let found: Vec<_> = plan
+        .report
+        .unmapped
+        .iter()
+        .map(|unmapped| {
+            (
+                unmapped.file.as_str(),
+                unmapped.at.as_str(),
+                unmapped.why.clone(),
+            )
+        })
+        .collect();
+    let object = Why::WrongType {
+        expected: "an object",
+    };
+    let list = Why::WrongType { expected: "a list" };
+    assert_eq!(
+        found,
+        [
+            ("UserSetting.json", "Config", object.clone()),
+            ("UserSetting.json", "Commands", object.clone()),
+            ("History.json", "Books", list.clone()),
+            ("History.json", "Items[0]", object.clone()),
+            ("Foldres.json", "Folders[0]", object),
+            ("Bookmark.json", "Nodes.Children", list.clone()),
+            ("Playlists/Default.nvpls", "Items", list),
+        ]
+    );
+    assert_eq!(plan.report.counts["history entries"], 1);
 }
 
 #[test]
