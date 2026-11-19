@@ -50,7 +50,7 @@ const FOLDERS_READ: [(&str, &str); 3] = [
 struct Limits {
     /// A backup archive as stored. The ZIP reader keeps the ZIP64 end
     /// record's extensible data in memory, and that record lies inside the
-    /// archive, so this also bounds what opening one allocates.
+    /// archive, so this bounds what opening one allocates.
     archive_bytes: u64,
     /// Largest single save file.
     file_bytes: u64,
@@ -237,8 +237,14 @@ impl Profile {
         }
         // The iterable reader takes the entry count from the end record and
         // parses one central-directory header at a time, so the cap applies
-        // before anything is indexed and repeated names each count.
-        let mut archive = ZipIterable::try_new(reader, zip::read::Config::default())?;
+        // before anything is indexed and repeated names each count. NeeView
+        // writes a backup with nothing before it; saying so keeps the reader
+        // from searching the archive for where one might start, a search
+        // that remembers every signature it passes.
+        let at_start = zip::read::Config {
+            archive_offset: zip::read::ArchiveOffset::Known(0),
+        };
+        let mut archive = ZipIterable::try_new(reader, at_start)?;
         if archive.len() > limits.entries {
             return Err(SourceError::TooManyEntries);
         }
@@ -482,6 +488,24 @@ mod tests {
         assert_eq!(
             SourceError::ArchiveTooLarge.to_string(),
             "the backup archive is larger than 268435456 bytes"
+        );
+    }
+
+    #[test]
+    fn a_backup_that_does_not_start_at_the_first_byte_is_refused() {
+        // Looking for where a shifted archive starts would mean scanning it.
+        let archive = backup(&[("History.json", b"12")]).into_inner();
+        let mut shifted = vec![0; 64];
+        shifted.extend(&archive);
+        assert!(matches!(
+            Profile::from_zip(Cursor::new(shifted)),
+            Err(SourceError::Zip(_))
+        ));
+        assert_eq!(
+            Profile::from_zip(Cursor::new(archive))
+                .unwrap()
+                .file(HISTORY),
+            Some(&b"12"[..])
         );
     }
 
