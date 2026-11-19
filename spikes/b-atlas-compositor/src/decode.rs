@@ -176,6 +176,32 @@ mod tests {
     }
 }
 
+/// Decode times of one whole grainy page of `width × height` at `quality`,
+/// decoded `repeats` times, plus its encoded size. A plain JPEG page must be
+/// decoded whole before any of its tiles exists.
+#[must_use]
+pub fn measure_page(width: u32, height: u32, quality: u8, repeats: u32) -> (Vec<Duration>, usize) {
+    let mut rgb = Vec::with_capacity(lt_raster::image::byte_len(width, height) / 4 * 3);
+    for y in 0..height {
+        for x in 0..width {
+            let [b, g, r, _] = Pattern::Scene.sample(x, y, width, height);
+            for channel in [r, g, b] {
+                let value = (i16::from(channel) + grain(x, y)).clamp(0, 255);
+                rgb.push(u8::try_from(value).expect("clamped to u8"));
+            }
+        }
+    }
+    let jpeg = encode_jpeg(width, height, &rgb, quality);
+    let times = (0..repeats)
+        .map(|_| {
+            let started = Instant::now();
+            std::hint::black_box(decode_bgra(&jpeg));
+            started.elapsed()
+        })
+        .collect();
+    (times, jpeg.len())
+}
+
 /// Writes decode-time summaries for smooth and grainy sprites at `quality`.
 ///
 /// # Errors
@@ -203,6 +229,31 @@ pub fn report(
     Ok(())
 }
 
+/// Writes the whole-page decode summary of a `width × height` page.
+///
+/// # Errors
+///
+/// Fails when the output cannot be written.
+pub fn report_page(
+    out: &mut dyn std::io::Write,
+    width: u32,
+    height: u32,
+    quality: u8,
+    repeats: u32,
+) -> std::io::Result<()> {
+    let (times, bytes) = measure_page(width, height, quality, repeats);
+    let line = serde_json::json!({
+        "content": "GrainPage",
+        "width": width,
+        "height": height,
+        "quality": quality,
+        "jpeg_bytes": bytes,
+        "decode_ms": crate::bench::summary(times.iter().map(|t| t.as_secs_f64() * 1e3).collect()),
+    });
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
 #[cfg(test)]
 mod report_tests {
     use lt_core::pyramid::TileGrid;
@@ -223,5 +274,17 @@ mod report_tests {
         let text = String::from_utf8(out).expect("utf-8");
         assert_eq!(text.lines().count(), 2);
         assert!(text.contains("\"Grain\"") && text.contains("\"decode_ms\""));
+    }
+
+    #[test]
+    fn whole_pages_report_their_size_and_decode_times() {
+        let mut out = Vec::new();
+        report_page(&mut out, 300, 200, 90, 2).expect("writes to memory");
+        let line: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(
+            (line["width"].as_u64(), line["decode_ms"]["n"].as_u64()),
+            (Some(300), Some(2))
+        );
+        assert!(line["jpeg_bytes"].as_u64() > Some(0));
     }
 }
