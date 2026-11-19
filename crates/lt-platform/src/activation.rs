@@ -62,7 +62,8 @@ pub fn parse_activation(text: &str) -> Result<PathBuf, ActivationError> {
 }
 
 /// The scheme of `text` when it is written as a URI: `name://…`, or `file:`
-/// followed by an absolute path (`file:/tmp/a`).
+/// followed by a slash (`file:/tmp/a`). `file:notes.cbz` has no slash, so it
+/// stays a literal relative file name.
 ///
 /// A Windows drive path such as `C:\a` has a single-letter prefix and no
 /// slashes after the colon, so it is not mistaken for a scheme.
@@ -73,7 +74,10 @@ fn uri_scheme(text: &str) -> Option<&str> {
         && scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    (valid && (rest.starts_with("//") || scheme.eq_ignore_ascii_case("file"))).then_some(scheme)
+    (valid
+        && (rest.starts_with("//")
+            || (rest.starts_with('/') && scheme.eq_ignore_ascii_case("file"))))
+    .then_some(scheme)
 }
 
 /// An ordered, duplicate-free batch of activated paths.
@@ -229,6 +233,14 @@ mod tests {
         assert_eq!(
             parse_activation(uri),
             Ok(PathBuf::from(absolute("/books/a b.cbz")))
+        );
+    }
+
+    #[test]
+    fn a_literal_name_that_starts_with_file_colon_stays_a_file_name() {
+        assert_eq!(
+            parse_activation("file:notes.cbz"),
+            Ok(PathBuf::from("file:notes.cbz"))
         );
     }
 
