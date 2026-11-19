@@ -1,5 +1,7 @@
 use crate::builder::{MemberSpec, SparseMemory, Storage, Zip64, ZipBuilder, crc32_of_zeros};
-use crate::{DEFAULT_INDEX_BUDGET, EntryIter, Method, ZipError, ZipIndex, locate_directory};
+use crate::{
+    DEFAULT_INDEX_BUDGET, EntryIter, Method, NameEncoding, ZipError, ZipIndex, locate_directory,
+};
 use lt_source::{ByteSource, CancelToken, CancellableSource};
 use std::io::{Cursor, Read};
 
@@ -55,8 +57,8 @@ fn entries_come_back_in_archive_order_not_sorted_order() {
     assert_eq!(index.len(), 3);
     assert!(!index.is_empty());
     assert!(index.get(3).is_none());
-    assert!(index.get(2).unwrap().is_directory());
-    assert!(!index.get(0).unwrap().is_directory());
+    assert!(index.get(2).unwrap().is_directory(NameEncoding::Utf8));
+    assert!(!index.get(0).unwrap().is_directory(NameEncoding::Utf8));
 }
 
 #[test]
@@ -283,11 +285,15 @@ fn bytes_that_are_not_a_zip_are_reported_as_such() {
 }
 
 #[test]
-fn every_truncation_of_an_archive_fails_cleanly() {
+fn every_truncation_of_an_archive_is_reported_as_truncated_once_it_looks_like_a_zip() {
     let bytes = sample();
     for cut in 0..bytes.len() {
-        let result = ZipIndex::open(&bytes[..cut], DEFAULT_INDEX_BUDGET);
-        assert!(result.is_err(), "prefix of {cut} bytes opened");
+        let error = ZipIndex::open(&bytes[..cut], DEFAULT_INDEX_BUDGET).unwrap_err();
+        if cut < 4 {
+            assert!(matches!(error, ZipError::NotZip), "{cut}: {error}");
+        } else {
+            assert!(matches!(error, ZipError::Truncated(_)), "{cut}: {error}");
+        }
     }
 }
 
@@ -582,4 +588,172 @@ fn entries_needing_wide_values_keep_them_beside_narrow_neighbours() {
         .collect();
     assert_eq!(wide_offsets, [false, false, true, true]);
     assert_eq!(read_member(&index, &memory, 3), b"hi");
+}
+
+/// Offset of the first member's data in an archive built by `build`.
+fn first_data(name_len: usize) -> usize {
+    30 + name_len
+}
+
+#[test]
+fn a_damaged_deflate_stream_is_corrupt_not_an_unclassified_io_error() {
+    let mut bytes = build(&[(deflated(b"a.bin"), &[7_u8; 4096])]);
+    let at = first_data(5);
+    bytes[at..at + 8].fill(0xFF);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let error = index
+        .open_member(&bytes, 0)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(
+        ZipError::from_member_io(error),
+        ZipError::Corrupt(_)
+    ));
+}
+
+#[test]
+fn a_member_that_cannot_be_read_from_the_source_keeps_its_io_cause() {
+    struct Failing(Vec<u8>);
+    impl ByteSource for Failing {
+        fn len(&self) -> Option<u64> {
+            ByteSource::len(&self.0)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset >= first_data(5) as u64 {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            self.0.read_at(offset, buf)
+        }
+    }
+    let bytes = build(&[(deflated(b"a.bin"), &[7_u8; 4096])]);
+    let source = Failing(bytes.clone());
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let error = index
+        .open_member(&source, 0)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(
+        ZipError::from_member_io(error),
+        ZipError::Io(inner) if inner.raw_os_error() == Some(5)
+    ));
+}
+
+#[test]
+fn reading_exactly_the_declared_size_reports_a_wrong_checksum() {
+    for member in [spec(b"a.bin"), deflated(b"a.bin")] {
+        let mut bytes = build(&[(member, &[9_u8; 64])]);
+        let at = first_data(5);
+        bytes[at + 1] ^= 1;
+        let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+        let mut reader = index.open_member(&bytes, 0).unwrap();
+        let mut exact = [0_u8; 64];
+        let error = reader.read_exact(&mut exact).unwrap_err();
+        assert!(
+            matches!(ZipError::from_member_io(error), ZipError::Corrupt(_)),
+            "{member:?}"
+        );
+    }
+}
+
+#[test]
+fn a_member_that_failed_verification_keeps_failing_instead_of_ending_cleanly() {
+    let mut bytes = build(&[(spec(b"a.bin"), b"payload")]);
+    bytes[first_data(5)] ^= 1;
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let mut reader = index.open_member(&bytes, 0).unwrap();
+    let mut buf = [0_u8; 16];
+    for _ in 0..3 {
+        assert!(reader.read(&mut buf).is_err());
+    }
+}
+
+#[test]
+fn a_local_header_with_a_different_method_is_corrupt() {
+    let mut bytes = build(&[(spec(b"a.bin"), b"payload")]);
+    bytes[8] = 8;
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert!(matches!(
+        index.locate_member(&bytes, 0).unwrap_err(),
+        ZipError::Corrupt("local and central methods differ")
+    ));
+}
+
+#[test]
+fn a_header_offset_past_the_end_of_an_intact_archive_is_corrupt_not_truncated() {
+    let mut bytes = build(&[(spec(b"a"), b"abc")]);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let directory = usize::try_from(location.offset).unwrap();
+    bytes[directory + 42..directory + 46].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert!(matches!(
+        index.locate_member(&bytes, 0).unwrap_err(),
+        ZipError::Corrupt(_)
+    ));
+}
+
+#[test]
+fn a_directory_too_small_for_its_entries_is_corrupt_not_truncated() {
+    let mut bytes = sample();
+    let eocd = bytes.len() - 22;
+    // Three entries need more than the 3 * 46 bytes claimed, so the last one runs past the directory.
+    bytes[eocd + 12..eocd + 16].copy_from_slice(&138_u32.to_le_bytes());
+    let error = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap_err();
+    assert!(matches!(error, ZipError::Corrupt(_)), "{error}");
+}
+
+#[test]
+fn a_count_smaller_than_the_directory_does_not_hide_entries() {
+    let mut bytes = sample();
+    let eocd = bytes.len() - 22;
+    bytes[eocd + 8..eocd + 10].copy_from_slice(&2_u16.to_le_bytes());
+    bytes[eocd + 10..eocd + 12].copy_from_slice(&2_u16.to_le_bytes());
+    let error = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap_err();
+    assert!(matches!(error, ZipError::Corrupt(_)), "{error}");
+}
+
+#[test]
+fn zip64_records_that_disagree_about_the_count_are_corrupt() {
+    let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+    zip.add(spec(b"a"), b"1").unwrap();
+    let mut bytes = zip.finish(b"", Zip64::Always).unwrap().into_inner();
+    let record = bytes.len() - 22 - 20 - 56;
+    bytes[record + 24..record + 32].copy_from_slice(&2_u64.to_le_bytes());
+    let error = locate_directory(bytes.as_slice()).unwrap_err();
+    assert!(matches!(error, ZipError::Corrupt(_)), "{error}");
+}
+
+#[test]
+fn directory_markers_are_decided_on_the_decoded_name() {
+    let shift_jis = NameEncoding::Legacy(encoding_rs::SHIFT_JIS);
+    // 一覧表 ends in 表, whose Shift_JIS trail byte is 0x5C: a backslash to a byte scanner.
+    let table: &[u8] = &[0x88, 0xEA, 0x97, 0x97, 0x95, 0x5C];
+    let folder: &[u8] = &[0x95, 0x5C, b'/'];
+    let bytes = build(&[
+        (spec(table), b"1"),
+        (spec(folder), b""),
+        (spec(b"dir\\"), b""),
+    ]);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert!(!index.get(0).unwrap().is_directory(shift_jis));
+    assert!(index.get(1).unwrap().is_directory(shift_jis));
+    assert!(index.get(2).unwrap().is_directory(shift_jis));
+}
+
+#[test]
+fn a_sparse_buffer_refuses_to_overwrite_what_it_holds() {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut memory = SparseMemory::default();
+    memory.write_all(b"abcdef").unwrap();
+    memory.seek(SeekFrom::Start(2)).unwrap();
+    let error = memory.write(b"X").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    memory.seek(SeekFrom::Start(10)).unwrap();
+    memory.write_all(b"tail").unwrap();
+    memory.seek(SeekFrom::Start(6)).unwrap();
+    memory.write_all(b"gh").unwrap();
+    memory.seek(SeekFrom::Start(8)).unwrap();
+    assert!(memory.write(b"ijkl").is_err());
+    assert_eq!(memory.write(b"ij").unwrap(), 2);
 }

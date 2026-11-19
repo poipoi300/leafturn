@@ -1,7 +1,7 @@
 //! `lt-provider-zip`: the in-house central-directory index.
 
 use super::{Backend, BackendError, EntryRow, OpenInfo, Opened, Sink, io_error, pump};
-use lt_provider_zip::{ZipError, ZipIndex};
+use lt_provider_zip::{NameEncoding, NamePolicy, ZipError, ZipIndex};
 use lt_source::ByteSource;
 use std::sync::Arc;
 
@@ -10,6 +10,8 @@ use std::sync::Arc;
 pub struct OwnZip {
     /// Resident bytes the index may use.
     pub budget: usize,
+    /// How unflagged names are decoded when deciding which entries are directories.
+    pub names: NamePolicy,
 }
 
 impl Backend for OwnZip {
@@ -19,7 +21,12 @@ impl Backend for OwnZip {
 
     fn open(&self, source: Arc<dyn ByteSource>) -> Result<Box<dyn Opened>, BackendError> {
         let index = ZipIndex::open(&source, self.budget).map_err(map_error)?;
-        Ok(Box::new(OpenedZip { source, index }))
+        let encoding = self.names.resolve_index(&index);
+        Ok(Box::new(OpenedZip {
+            source,
+            index,
+            encoding,
+        }))
     }
 }
 
@@ -38,6 +45,7 @@ fn map_error(error: ZipError) -> BackendError {
 struct OpenedZip {
     source: Arc<dyn ByteSource>,
     index: ZipIndex,
+    encoding: NameEncoding,
 }
 
 impl Opened for OpenedZip {
@@ -51,7 +59,7 @@ impl Opened for OpenedZip {
             ordinal,
             name: view.entry.name.to_vec(),
             size: view.entry.uncompressed_size,
-            is_dir: view.is_directory(),
+            is_dir: view.is_directory(self.encoding),
         })
     }
 
@@ -104,6 +112,7 @@ mod tests {
     fn backend() -> OwnZip {
         OwnZip {
             budget: DEFAULT_INDEX_BUDGET,
+            names: NamePolicy::Utf8,
         }
     }
 
@@ -149,7 +158,10 @@ mod tests {
             backend().open(junk),
             Err(BackendError::Unsupported(_))
         ));
-        let tight = OwnZip { budget: 8 };
+        let tight = OwnZip {
+            budget: 8,
+            names: NamePolicy::Utf8,
+        };
         assert!(matches!(tight.open(archive()), Err(BackendError::Limit(_))));
         assert_eq!(backend().id(), "own-zip");
     }

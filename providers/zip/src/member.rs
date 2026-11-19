@@ -67,6 +67,18 @@ impl ZipIndex {
         if method == Method::Stored && entry.compressed_size != entry.uncompressed_size {
             return Err(ZipError::Corrupt("stored member sizes differ"));
         }
+        let length = source
+            .len()
+            .ok_or_else(|| ZipError::Unsupported("ZIP needs a source of known length".into()))?;
+        if entry
+            .header_offset
+            .checked_add(LOCAL_FIXED_LEN as u64)
+            .is_none_or(|end| end > length)
+        {
+            return Err(ZipError::Corrupt(
+                "local file header lies past the end of the archive",
+            ));
+        }
         let mut header = [0_u8; LOCAL_FIXED_LEN];
         read_exact_at(source, entry.header_offset, &mut header)
             .map_err(|error| ZipError::from_io(error, "local file header"))?;
@@ -78,18 +90,19 @@ impl ZipIndex {
         }
         let name_len = u64::from(u16::from_le_bytes([header[26], header[27]]));
         let extra_len = u64::from(u16::from_le_bytes([header[28], header[29]]));
-        let data_offset = entry.header_offset + LOCAL_FIXED_LEN as u64 + name_len + extra_len;
-        let length = source
-            .len()
-            .ok_or_else(|| ZipError::Unsupported("ZIP needs a source of known length".into()))?;
-        if data_offset
-            .checked_add(entry.compressed_size)
-            .is_none_or(|end| end > length)
-        {
+        let data_end = entry
+            .header_offset
+            .checked_add(LOCAL_FIXED_LEN as u64 + name_len + extra_len)
+            .and_then(|data_offset| {
+                data_offset
+                    .checked_add(entry.compressed_size)
+                    .map(|end| (data_offset, end))
+            });
+        let Some((data_offset, _)) = data_end.filter(|&(_, end)| end <= length) else {
             return Err(ZipError::Corrupt(
                 "member data lies past the end of the archive",
             ));
-        }
+        };
         Ok(MemberLocation {
             data_offset,
             compressed_size: entry.compressed_size,
@@ -101,9 +114,11 @@ impl ZipIndex {
     /// Opens entry `ordinal` as a reader of its uncompressed bytes.
     ///
     /// The reader refuses to produce more than the directory's uncompressed
-    /// size and, at the end of the stream, checks the size and CRC-32. A
-    /// consumer that stops early has not verified the member. Failures
-    /// surface as `io::Error`; [`ZipError::from_member_io`] recovers the cause.
+    /// size and checks the CRC-32 as soon as that many bytes have been read,
+    /// then checks that the stream ends there. A consumer that stops before
+    /// the declared size has not verified the member. Failures surface as
+    /// `io::Error` and repeat on every later read;
+    /// [`ZipError::from_member_io`] recovers the cause.
     ///
     /// # Errors
     ///
@@ -139,7 +154,7 @@ impl ZipIndex {
             produced: 0,
             expected_size: location.uncompressed_size,
             expected_crc: crc32,
-            finished: false,
+            state: State::Reading,
         })
     }
 }
@@ -149,6 +164,17 @@ enum Body<'s, S: ?Sized> {
     Deflate(DeflateDecoder<BufReader<ReadAtCursor<Window<&'s S>>>>),
 }
 
+/// Where a [`MemberReader`] is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Reading,
+    /// The stream ended and its size and checksum matched.
+    Done,
+    /// A read failed; every later read fails too, so a caller that ignores an
+    /// error cannot mistake the rest of a damaged member for a clean end.
+    Failed,
+}
+
 /// The uncompressed bytes of one member, verified as they are read.
 pub struct MemberReader<'s, S: ?Sized> {
     body: Body<'s, S>,
@@ -156,49 +182,81 @@ pub struct MemberReader<'s, S: ?Sized> {
     produced: u64,
     expected_size: u64,
     expected_crc: u32,
-    finished: bool,
+    state: State,
 }
 
 impl<S: ByteSource + ?Sized> MemberReader<'_, S> {
-    /// Checks the totals once the stream has ended.
-    fn verify(&mut self) -> Result<(), ZipError> {
-        self.finished = true;
-        if self.produced != self.expected_size {
-            return Err(ZipError::Corrupt(
-                "member is shorter than its directory entry says",
-            ));
-        }
-        if self.hasher.clone().finalize() != self.expected_crc {
-            return Err(ZipError::Corrupt("member CRC-32 does not match"));
-        }
-        Ok(())
+    fn checksum_matches(&self) -> bool {
+        self.hasher.clone().finalize() == self.expected_crc
     }
-}
 
-impl<S: ByteSource + ?Sized> Read for MemberReader<'_, S> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.finished {
-            return Ok(0);
-        }
+    /// One read, without the state bookkeeping of [`Read::read`].
+    fn step(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // One byte beyond the declared size is enough to notice an overrun.
         let allowed = self.expected_size - self.produced;
         let want =
             usize::try_from(allowed.saturating_add(1)).map_or(buf.len(), |a| a.min(buf.len()));
         let count = match &mut self.body {
             Body::Stored(reader) => reader.read(&mut buf[..want])?,
-            Body::Deflate(reader) => reader.read(&mut buf[..want])?,
+            Body::Deflate(reader) => reader.read(&mut buf[..want]).map_err(decoder_error)?,
         };
         if count == 0 {
-            self.verify()?;
+            if self.produced != self.expected_size {
+                return Err(
+                    ZipError::Corrupt("member is shorter than its directory entry says").into(),
+                );
+            }
+            if !self.checksum_matches() {
+                return Err(ZipError::Corrupt("member CRC-32 does not match").into());
+            }
+            self.state = State::Done;
             return Ok(0);
         }
         self.hasher.update(&buf[..count]);
         self.produced += count as u64;
         if self.produced > self.expected_size {
-            self.finished = true;
             return Err(ZipError::Corrupt("member is longer than its directory entry says").into());
         }
+        // The checksum is decided the moment the declared size is reached, so a
+        // caller that reads exactly that many bytes is told about damage.
+        if self.produced == self.expected_size && !self.checksum_matches() {
+            return Err(ZipError::Corrupt("member CRC-32 does not match").into());
+        }
         Ok(count)
+    }
+}
+
+/// A deflate decoder reports damaged data as `InvalidInput` or `InvalidData`;
+/// anything else comes from the byte source and passes through unchanged.
+fn decoder_error(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+            if error.get_ref().is_none_or(|inner| !inner.is::<ZipError>()) =>
+        {
+            ZipError::Corrupt("deflate stream is damaged").into()
+        }
+        _ => error,
+    }
+}
+
+impl<S: ByteSource + ?Sized> Read for MemberReader<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.state {
+            State::Done => return Ok(0),
+            State::Failed => {
+                return Err(ZipError::Corrupt(
+                    "an earlier read of this member failed verification",
+                )
+                .into());
+            }
+            State::Reading if buf.is_empty() => return Ok(0),
+            State::Reading => {}
+        }
+        let result = self.step(buf);
+        if result.is_err() {
+            self.state = State::Failed;
+        }
+        result
     }
 }
 

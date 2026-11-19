@@ -412,6 +412,18 @@ impl Write for SparseMemory {
         if buf.is_empty() {
             return Ok(0);
         }
+        let end = self.position + buf.len() as u64;
+        let overlaps = self
+            .extents
+            .range(..end)
+            .next_back()
+            .is_some_and(|(start, bytes)| start + bytes.len() as u64 > self.position);
+        if overlaps {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a sparse buffer takes appends and writes into holes, not overwrites",
+            ));
+        }
         let continues = self
             .extents
             .range(..=self.position)

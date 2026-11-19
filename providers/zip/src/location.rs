@@ -25,6 +25,18 @@ pub struct DirectoryLocation {
     pub zip64: bool,
 }
 
+/// What to call a source with no end record: a truncated archive if it begins
+/// the way every ZIP does, otherwise something that is not a ZIP.
+fn missing_end_record<S: ByteSource + ?Sized>(source: &S) -> ZipError {
+    let mut start = [0_u8; 4];
+    match read_exact_at(source, 0, &mut start) {
+        Ok(()) if start == *b"PK\x03\x04" => ZipError::Truncated(
+            "end of central directory is missing from a file that starts like a ZIP",
+        ),
+        _ => ZipError::NotZip,
+    }
+}
+
 pub(crate) fn le16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
@@ -43,7 +55,9 @@ pub(crate) fn le64(bytes: &[u8], at: usize) -> u64 {
 ///
 /// # Errors
 ///
-/// [`ZipError::NotZip`] without an end record, [`ZipError::Unsupported`] for
+/// [`ZipError::NotZip`] without an end record, or [`ZipError::Truncated`] when
+/// the source starts with a local file header but has none,
+/// [`ZipError::Unsupported`] for
 /// multi-disk archives, [`ZipError::Corrupt`] when the records contradict each
 /// other or the source length, and [`ZipError::Truncated`] when a ZIP64 record
 /// is cut short.
@@ -54,7 +68,7 @@ pub fn locate_directory<S: ByteSource + ?Sized>(source: &S) -> Result<DirectoryL
         ));
     };
     if len < EOCD_LEN as u64 {
-        return Err(ZipError::NotZip);
+        return Err(missing_end_record(source));
     }
     let window_len = len.min((EOCD_LEN + MAX_COMMENT) as u64);
     let window_start = len - window_len;
@@ -70,7 +84,7 @@ pub fn locate_directory<S: ByteSource + ?Sized>(source: &S) -> Result<DirectoryL
             && at + EOCD_LEN + usize::from(le16(&window, at + 20)) <= window.len()
     });
     let Some(at) = found else {
-        return Err(ZipError::NotZip);
+        return Err(missing_end_record(source));
     };
     let record_start = window_start + at as u64;
 
@@ -166,7 +180,9 @@ fn read_zip64<S: ByteSource + ?Sized>(
     let on_disk = le64(&record, 24);
     let total = le64(&record, 32);
     if on_disk != total {
-        return Err(ZipError::Unsupported("multi-disk archive".into()));
+        return Err(ZipError::Corrupt(
+            "ZIP64 end record disagrees about the entry count",
+        ));
     }
     Ok(Some(Located {
         location: DirectoryLocation {

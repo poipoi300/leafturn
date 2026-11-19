@@ -29,7 +29,12 @@ pub fn ids() -> Vec<&'static str> {
 /// The backend named `id`, with the settings used throughout the report.
 pub fn backend(id: &str) -> Option<Box<dyn Backend>> {
     Some(match id {
-        "own-zip" => Box::new(OwnZip { budget: 512 << 20 }),
+        "own-zip" => Box::new(OwnZip {
+            budget: 512 << 20,
+            names: lt_provider_zip::NamePolicy::Auto {
+                fallback: encoding_rs::SHIFT_JIS,
+            },
+        }),
         "zip-crate" => Box::new(ZipCrate),
         "sevenz-rust2" => Box::new(SevenzRust {
             threads: 1,

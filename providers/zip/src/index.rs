@@ -1,6 +1,7 @@
 use crate::directory::{EntryIter, RawEntry};
 use crate::error::ZipError;
-use crate::location::locate_directory;
+use crate::location::{MIN_ENTRY_LEN, locate_directory};
+use crate::name::{NameEncoding, decode_name};
 use lt_source::ByteSource;
 use std::mem::size_of;
 
@@ -45,6 +46,58 @@ pub struct ZipIndex {
     flags: Vec<u16>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::{MemberSpec, SparseMemory, Zip64, ZipBuilder, crc32_of_zeros};
+
+    /// An archive of `narrow` ordinary entries, then `wide` holes whose size needs the 64-bit table
+    /// (ordinary entries placed after a hole would need it too, for their offsets).
+    fn mixed(wide: u32, narrow: u32) -> (SparseMemory, usize) {
+        const HOLE: u64 = (4 << 30) + 1;
+        let mut zip = ZipBuilder::new(SparseMemory::default());
+        let mut name_bytes = 0;
+        for n in 0..narrow {
+            let name = format!("n{n}");
+            name_bytes += name.len();
+            zip.add(MemberSpec::stored(name.as_bytes()), b"x").unwrap();
+        }
+        for n in 0..wide {
+            let name = format!("w{n}");
+            name_bytes += name.len();
+            zip.add_hole(
+                MemberSpec::stored(name.as_bytes()),
+                HOLE,
+                crc32_of_zeros(HOLE),
+            )
+            .unwrap();
+        }
+        (zip.finish(b"", Zip64::Auto).unwrap(), name_bytes)
+    }
+
+    #[test]
+    fn the_finished_index_fits_the_smallest_budget_that_admits_it_and_that_budget_is_enough() {
+        let (memory, names) = mixed(40, 100);
+        let exact = names + 140 * ROW_BYTES + 40 * size_of::<Wide>();
+        let index = ZipIndex::open(&memory, exact).unwrap();
+        assert!(
+            index.resident_bytes() <= exact,
+            "{} > {exact}",
+            index.resident_bytes()
+        );
+        let refused = ZipIndex::open(&memory, exact - 1).unwrap_err();
+        assert!(matches!(refused, ZipError::LimitExceeded(_)), "{refused}");
+    }
+
+    #[test]
+    fn the_wide_table_is_charged_for_the_row_about_to_be_added() {
+        let (memory, names) = mixed(3, 0);
+        let without_last_row = names + 3 * ROW_BYTES + 2 * size_of::<Wide>();
+        let refused = ZipIndex::open(&memory, without_last_row).unwrap_err();
+        assert!(matches!(refused, ZipError::LimitExceeded(_)), "{refused}");
+    }
+}
+
 impl std::fmt::Debug for ZipIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZipIndex")
@@ -75,18 +128,35 @@ impl EntryView<'_> {
         self.entry.flags & 1 != 0
     }
 
-    /// Whether the entry is a directory marker: a name ending in a separator, as NeeView decides.
-    pub fn is_directory(&self) -> bool {
+    /// Whether the entry is a directory marker: a decoded name ending in `/`
+    /// or `\`, as NeeView decides. The decoded name matters: in Shift_JIS,
+    /// Big5 and GBK the byte `0x5C` also ends many ordinary characters.
+    pub fn is_directory(&self, encoding: NameEncoding) -> bool {
         matches!(self.entry.name.last(), Some(b'/' | b'\\'))
+            && decode_name(self.entry.name, self.name_is_utf8(), encoding).ends_with(['/', '\\'])
     }
+}
+
+/// The offset and sizes as 32-bit columns, or `None` when one does not fit
+/// (or collides with the [`WIDE`] marker) and the entry belongs in the wide table.
+fn narrow_values(entry: &RawEntry<'_>) -> Option<(u32, u32, u32)> {
+    let narrow = |value: u64| u32::try_from(value).ok().filter(|&value| value != WIDE);
+    Some((
+        narrow(entry.header_offset)?,
+        narrow(entry.compressed_size)?,
+        narrow(entry.uncompressed_size)?,
+    ))
 }
 
 impl ZipIndex {
     /// Reads the whole central directory of `source` into columns.
     ///
-    /// The index never exceeds `budget` bytes: when the next entry would
-    /// cross it the build stops with [`ZipError::LimitExceeded`], and the
-    /// caller can stream the directory with [`EntryIter`] instead.
+    /// The finished index never exceeds `budget` bytes ([`Self::resident_bytes`]):
+    /// when the next entry would cross it the build stops with
+    /// [`ZipError::LimitExceeded`], and the caller can stream the directory
+    /// with [`EntryIter`] instead. Names are reserved once at their largest
+    /// possible size within the budget, so they are never copied by growth;
+    /// the rare table of 64-bit values may briefly hold twice its size.
     ///
     /// # Errors
     ///
@@ -100,8 +170,16 @@ impl ZipIndex {
                 "{announced} entries need more than the {budget}-byte index budget"
             )));
         }
+        // The directory cannot hold more name bytes than its size less the
+        // fixed part of each entry.
+        let names_bound = location
+            .size
+            .saturating_sub(location.entry_count.saturating_mul(MIN_ENTRY_LEN as u64));
+        let names_room = budget.saturating_sub(announced * ROW_BYTES);
         let mut index = Self {
-            names: Vec::new(),
+            names: Vec::with_capacity(
+                usize::try_from(names_bound).map_or(names_room, |bound| bound.min(names_room)),
+            ),
             name_ends: Vec::with_capacity(announced),
             header_offsets: Vec::with_capacity(announced),
             compressed_sizes: Vec::with_capacity(announced),
@@ -114,10 +192,11 @@ impl ZipIndex {
         };
         let mut entries = EntryIter::new(source, location)?;
         while let Some(entry) = entries.next_entry()? {
+            let wide_after = index.wide.len() + usize::from(narrow_values(&entry).is_none());
             let resident = index.names.len()
                 + entry.name.len()
                 + announced * ROW_BYTES
-                + index.wide.len() * size_of::<Wide>();
+                + wide_after * size_of::<Wide>();
             if resident > budget {
                 return Err(ZipError::LimitExceeded(format!(
                     "names and rows need more than the {budget}-byte index budget"
@@ -126,6 +205,7 @@ impl ZipIndex {
             index.push(&entry)?;
         }
         index.names.shrink_to_fit();
+        index.wide.shrink_to_fit();
         Ok(index)
     }
 
@@ -136,18 +216,13 @@ impl ZipIndex {
         let ordinal = u32::try_from(self.name_ends.len())
             .map_err(|_| ZipError::LimitExceeded("more than 2^32 entries".into()))?;
         self.name_ends.push(end);
-        let narrow = |value: u64| u32::try_from(value).ok().filter(|&value| value != WIDE);
-        match (
-            narrow(entry.header_offset),
-            narrow(entry.compressed_size),
-            narrow(entry.uncompressed_size),
-        ) {
-            (Some(offset), Some(compressed), Some(uncompressed)) => {
+        match narrow_values(entry) {
+            Some((offset, compressed, uncompressed)) => {
                 self.header_offsets.push(offset);
                 self.compressed_sizes.push(compressed);
                 self.uncompressed_sizes.push(uncompressed);
             }
-            _ => {
+            None => {
                 self.header_offsets.push(WIDE);
                 self.compressed_sizes.push(WIDE);
                 self.uncompressed_sizes.push(WIDE);

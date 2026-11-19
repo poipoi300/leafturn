@@ -61,17 +61,19 @@ impl ZipError {
     }
 
     /// Recovers the ZIP error a [`crate::MemberReader`] wrapped in an `io::Error`.
+    ///
+    /// An error that did not come from the reader's own checks, such as a
+    /// failure of the source, keeps its kind and OS code: it is classified as
+    /// [`Self::from_io`] would.
     pub fn from_member_io(error: io::Error) -> Self {
-        if is_cancelled(&error) {
-            return Self::Cancelled;
+        let wrapped = error.get_ref().is_some_and(|inner| inner.is::<Self>());
+        if !wrapped {
+            return Self::from_io(error, "member data");
         }
-        match error.into_inner() {
-            Some(inner) => match inner.downcast::<Self>() {
-                Ok(zip) => *zip,
-                Err(other) => Self::Io(io::Error::other(other)),
-            },
-            None => Self::Io(io::ErrorKind::Other.into()),
-        }
+        let inner = error.into_inner().expect("a wrapped error has a payload");
+        *inner
+            .downcast::<Self>()
+            .expect("the payload was checked to be a ZipError")
     }
 }
 
@@ -119,13 +121,17 @@ mod tests {
         let plain = io::Error::from(io::ErrorKind::TimedOut);
         let back: io::Error = ZipError::Io(plain).into();
         assert_eq!(back.kind(), io::ErrorKind::TimedOut);
+        let foreign = ZipError::from_member_io(io::Error::other("foreign"));
+        assert!(matches!(&foreign, ZipError::Io(inner) if inner.to_string() == "foreign"));
+        let denied = ZipError::from_member_io(io::ErrorKind::PermissionDenied.into());
+        assert!(
+            matches!(&denied, ZipError::Io(inner) if inner.kind() == io::ErrorKind::PermissionDenied)
+        );
+        let os = ZipError::from_member_io(io::Error::from_raw_os_error(5));
+        assert!(matches!(&os, ZipError::Io(inner) if inner.raw_os_error() == Some(5)));
         assert!(matches!(
-            ZipError::from_member_io(io::Error::other("foreign")),
-            ZipError::Io(_)
-        ));
-        assert!(matches!(
-            ZipError::from_member_io(io::ErrorKind::Other.into()),
-            ZipError::Io(_)
+            ZipError::from_member_io(io::ErrorKind::UnexpectedEof.into()),
+            ZipError::Truncated("member data")
         ));
     }
 
