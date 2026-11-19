@@ -1,0 +1,495 @@
+use std::fs::File;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use memmap2::{MmapOptions, MmapRaw};
+
+use super::message::AudioFormat;
+
+/// Cache-line separated cursors, then the data.
+const WRITE_AT: usize = 0;
+const READ_AT: usize = 64;
+const DATA_AT: usize = 128;
+
+/// Bytes of a record header: generation, frames, pts.
+const RECORD_HEADER: usize = 16;
+
+/// Records and the data region are multiples of this, so a header never
+/// straddles the end of the ring.
+const ALIGN: usize = 16;
+
+/// Marks a record that only skips to the end of the ring.
+const PAD: u32 = u32::MAX;
+
+/// The ring cannot take the chunk now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RingFull {
+    /// Wait for the reader and retry.
+    #[error("the ring has no room yet")]
+    Wait,
+    /// The chunk can never fit this ring.
+    #[error("the chunk is larger than the ring allows")]
+    TooLarge,
+    /// The chunk is empty or not a whole number of sample frames.
+    #[error("the chunk is not a whole number of sample frames")]
+    Misaligned,
+}
+
+const fn align_up(value: usize) -> usize {
+    value.div_ceil(ALIGN) * ALIGN
+}
+
+/// Where a monotonic cursor sits in a ring of `capacity` bytes.
+fn position(cursor: u64, capacity: usize) -> usize {
+    usize::try_from(cursor % capacity as u64).expect("a remainder below the capacity fits usize")
+}
+
+/// A single-producer single-consumer ring of PCM records in shared memory.
+///
+/// Each record is a header (`generation: u32`, `frames: u32`, `pts_us: i64`)
+/// and `frames` interleaved sample frames, padded to 16 bytes, and never wraps
+/// the end: a short pad record skips it. The writer publishes with a release
+/// store of its cursor and the reader consumes with a release store of its
+/// own, so neither side takes a lock.
+#[derive(Clone, Debug)]
+pub struct PcmRing {
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    map: MmapRaw,
+    format: AudioFormat,
+    /// Bytes of the data region.
+    capacity: usize,
+}
+
+impl Shared {
+    fn cursor(&self, at: usize) -> &AtomicU64 {
+        // SAFETY: `at` is a cache-line offset inside the mapping, which is
+        // page aligned and at least `DATA_AT` bytes, and only this module
+        // accesses those eight bytes, always atomically.
+        unsafe { AtomicU64::from_ptr(self.map.as_mut_ptr().add(at).cast::<u64>()) }
+    }
+
+    fn data(&self) -> *mut u8 {
+        // SAFETY: the mapping holds `DATA_AT + capacity` bytes.
+        unsafe { self.map.as_mut_ptr().add(DATA_AT) }
+    }
+}
+
+impl PcmRing {
+    /// Creates a sealed memfd ring of `capacity` data bytes (rounded up to
+    /// 16) and maps it.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a capacity under 64 KiB or a format with no
+    /// channels, and `memfd_create`, `ftruncate` or `mmap` failures.
+    #[cfg(target_os = "linux")]
+    pub fn create(format: AudioFormat, capacity: usize) -> io::Result<(OwnedFd, Self)> {
+        use rustix::fs::{MemfdFlags, SealFlags};
+        let capacity = Self::checked_capacity(format, capacity)?;
+        let fd = rustix::fs::memfd_create(
+            "lt-stream-pcm",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )?;
+        rustix::fs::ftruncate(&fd, (DATA_AT + capacity) as u64)?;
+        rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
+        let ring = Self::map(&fd, format, capacity)?;
+        Ok((fd, ring))
+    }
+
+    fn checked_capacity(format: AudioFormat, capacity: usize) -> io::Result<usize> {
+        if format.channels == 0 || format.sample_rate == 0 || capacity < (64 << 10) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a PCM ring needs a format and at least 64 KiB",
+            ));
+        }
+        Ok(align_up(capacity))
+    }
+
+    /// Maps a descriptor received from the peer.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a capacity or format [`Self::create`] would
+    /// refuse, or a descriptor smaller than the ring, and `mmap` failures.
+    pub fn map(fd: &OwnedFd, format: AudioFormat, capacity: usize) -> io::Result<Self> {
+        let capacity = Self::checked_capacity(format, capacity)?;
+        let file = File::from(fd.try_clone()?);
+        let total = DATA_AT + capacity;
+        if file.metadata()?.len() < total as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PCM ring descriptor is smaller than its capacity",
+            ));
+        }
+        let map = MmapOptions::new().len(total).map_raw(&file)?;
+        Ok(Self {
+            shared: Arc::new(Shared {
+                map,
+                format,
+                capacity,
+            }),
+        })
+    }
+
+    /// The sample format.
+    #[must_use]
+    pub fn format(&self) -> AudioFormat {
+        self.shared.format
+    }
+
+    /// Bytes of the data region.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.shared.capacity
+    }
+
+    /// Bytes written and not yet consumed, pads included.
+    #[must_use]
+    pub fn unread_bytes(&self) -> usize {
+        let write = self.shared.cursor(WRITE_AT).load(Ordering::Acquire);
+        let read = self.shared.cursor(READ_AT).load(Ordering::Acquire);
+        usize::try_from(write.wrapping_sub(read)).unwrap_or(usize::MAX)
+    }
+
+    /// The producing end. One writer per ring, by protocol.
+    #[must_use]
+    pub fn writer(&self, fill_limit: usize) -> PcmWriter {
+        PcmWriter {
+            shared: Arc::clone(&self.shared),
+            limit: fill_limit.clamp(ALIGN, self.shared.capacity),
+        }
+    }
+
+    /// The consuming end. One reader per ring, by protocol.
+    #[must_use]
+    pub fn reader(&self) -> PcmReader {
+        PcmReader {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+/// Appends records.
+#[derive(Debug)]
+pub struct PcmWriter {
+    shared: Arc<Shared>,
+    /// Unread bytes above which the writer waits, so a deep ring does not
+    /// mean deep latency.
+    limit: usize,
+}
+
+impl PcmWriter {
+    /// Appends one record of whole sample frames.
+    ///
+    /// # Errors
+    ///
+    /// [`RingFull::Wait`] when the reader has not freed enough room yet,
+    /// [`RingFull::TooLarge`] when the record could never fit and
+    /// [`RingFull::Misaligned`] for an empty or fractional chunk.
+    pub fn try_write(
+        &mut self,
+        generation: u32,
+        pts_us: i64,
+        samples: &[u8],
+    ) -> Result<(), RingFull> {
+        let per_frame = self.shared.format.bytes_per_frame() as usize;
+        if samples.is_empty() || !samples.len().is_multiple_of(per_frame) {
+            return Err(RingFull::Misaligned);
+        }
+        let frames = u32::try_from(samples.len() / per_frame)
+            .ok()
+            .filter(|frames| *frames != PAD)
+            .ok_or(RingFull::TooLarge)?;
+        let record = RECORD_HEADER + align_up(samples.len());
+        let capacity = self.shared.capacity;
+        if record > self.limit / 2 {
+            return Err(RingFull::TooLarge);
+        }
+        let write = self.shared.cursor(WRITE_AT).load(Ordering::Relaxed);
+        let read = self.shared.cursor(READ_AT).load(Ordering::Acquire);
+        let unread = usize::try_from(write - read).unwrap_or(usize::MAX);
+        let at = position(write, capacity);
+        let to_end = capacity - at;
+        let pad = if record > to_end { to_end } else { 0 };
+        if unread + pad + record > self.limit {
+            return Err(RingFull::Wait);
+        }
+        let data = self.shared.data();
+        let mut start = at;
+        if pad > 0 {
+            self.put_header(start, 0, PAD, 0);
+            start = 0;
+        }
+        self.put_header(start, generation, frames, pts_us);
+        // SAFETY: `start + record <= capacity`; the reader does not touch
+        // bytes beyond the published write cursor.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                samples.as_ptr(),
+                data.add(start + RECORD_HEADER),
+                samples.len(),
+            );
+        }
+        self.shared
+            .cursor(WRITE_AT)
+            .store(write + (pad + record) as u64, Ordering::Release);
+        Ok(())
+    }
+
+    fn put_header(&self, at: usize, generation: u32, frames: u32, pts_us: i64) {
+        let mut header = [0_u8; RECORD_HEADER];
+        header[..4].copy_from_slice(&generation.to_le_bytes());
+        header[4..8].copy_from_slice(&frames.to_le_bytes());
+        header[8..].copy_from_slice(&pts_us.to_le_bytes());
+        // SAFETY: `at + RECORD_HEADER <= capacity` by the callers' checks.
+        unsafe { std::ptr::copy_nonoverlapping(header.as_ptr(), self.shared.data().add(at), 16) };
+    }
+}
+
+/// One record read from the ring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PcmChunk {
+    /// The generation that produced it.
+    pub generation: u32,
+    /// Media time of its first sample frame.
+    pub pts_us: i64,
+    /// Sample frames in `data`.
+    pub frames: u32,
+}
+
+/// Consumes records.
+#[derive(Debug)]
+pub struct PcmReader {
+    shared: Arc<Shared>,
+}
+
+impl PcmReader {
+    /// Reads the next record into `out` (replacing its contents), or `None`
+    /// when the ring is empty.
+    pub fn read(&mut self, out: &mut Vec<u8>) -> Option<PcmChunk> {
+        let capacity = self.shared.capacity;
+        let per_frame = self.shared.format.bytes_per_frame() as usize;
+        loop {
+            let write = self.shared.cursor(WRITE_AT).load(Ordering::Acquire);
+            let read = self.shared.cursor(READ_AT).load(Ordering::Relaxed);
+            if write == read {
+                return None;
+            }
+            let at = position(read, capacity);
+            let mut header = [0_u8; RECORD_HEADER];
+            // SAFETY: the writer published at least a header at `at`, and
+            // `at + RECORD_HEADER <= capacity`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.shared.data().add(at), header.as_mut_ptr(), 16);
+            }
+            let generation = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+            let frames = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+            let mut pts = [0_u8; 8];
+            pts.copy_from_slice(&header[8..]);
+            if frames == PAD {
+                self.shared
+                    .cursor(READ_AT)
+                    .store(read + (capacity - at) as u64, Ordering::Release);
+                continue;
+            }
+            let bytes = frames as usize * per_frame;
+            // A record the writer got wrong must not read outside the ring.
+            if at + RECORD_HEADER + bytes > capacity {
+                self.shared.cursor(READ_AT).store(write, Ordering::Release);
+                return None;
+            }
+            out.clear();
+            out.resize(bytes, 0);
+            // SAFETY: bounds checked just above; the record is published.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.shared.data().add(at + RECORD_HEADER),
+                    out.as_mut_ptr(),
+                    bytes,
+                );
+            }
+            self.shared.cursor(READ_AT).store(
+                read + (RECORD_HEADER + align_up(bytes)) as u64,
+                Ordering::Release,
+            );
+            return Some(PcmChunk {
+                generation,
+                pts_us: i64::from_le_bytes(pts),
+                frames,
+            });
+        }
+    }
+
+    /// Drops everything written so far; used when a seek makes it stale.
+    pub fn discard(&mut self) {
+        let write = self.shared.cursor(WRITE_AT).load(Ordering::Acquire);
+        self.shared.cursor(READ_AT).store(write, Ordering::Release);
+    }
+
+    /// Bytes written and not yet consumed, pads included.
+    #[must_use]
+    pub fn unread_bytes(&self) -> usize {
+        let write = self.shared.cursor(WRITE_AT).load(Ordering::Acquire);
+        let read = self.shared.cursor(READ_AT).load(Ordering::Acquire);
+        usize::try_from(write.wrapping_sub(read)).unwrap_or(usize::MAX)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    const FORMAT: AudioFormat = AudioFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+
+    fn ring() -> (OwnedFd, PcmRing) {
+        PcmRing::create(FORMAT, 64 << 10).unwrap()
+    }
+
+    fn samples(frames: usize, seed: u8) -> Vec<u8> {
+        (0..frames * 4)
+            .map(|i| seed.wrapping_add(u8::try_from(i % 251).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn records_come_out_in_order_with_their_timing() {
+        let (_fd, ring) = ring();
+        let mut writer = ring.writer(usize::MAX);
+        let mut reader = ring.reader();
+        writer.try_write(1, 100, &samples(480, 1)).unwrap();
+        writer.try_write(1, 10_100, &samples(480, 2)).unwrap();
+        let mut out = Vec::new();
+        let first = reader.read(&mut out).unwrap();
+        assert_eq!(
+            first,
+            PcmChunk {
+                generation: 1,
+                pts_us: 100,
+                frames: 480
+            }
+        );
+        assert_eq!(out, samples(480, 1));
+        assert_eq!(reader.read(&mut out).unwrap().pts_us, 10_100);
+        assert_eq!(out, samples(480, 2));
+        assert!(reader.read(&mut out).is_none());
+        assert_eq!(ring.unread_bytes(), 0);
+        assert_eq!(ring.format(), FORMAT);
+    }
+
+    #[test]
+    fn records_wrap_through_a_pad_and_keep_their_bytes() {
+        let (_fd, ring) = ring();
+        let mut writer = ring.writer(usize::MAX);
+        let mut reader = ring.reader();
+        let mut out = Vec::new();
+        // 3000 frames is 12 KB; seven of them wrap a 64 KiB ring.
+        for round in 0_u8..40 {
+            writer
+                .try_write(round.into(), i64::from(round), &samples(3000, round))
+                .unwrap();
+            let chunk = reader.read(&mut out).unwrap();
+            assert_eq!(chunk.generation, u32::from(round));
+            assert_eq!(out, samples(3000, round), "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_full_ring_asks_the_writer_to_wait_until_the_reader_catches_up() {
+        let (_fd, ring) = ring();
+        let mut writer = ring.writer(20 << 10);
+        let mut reader = ring.reader();
+        let chunk = samples(1000, 0);
+        let mut written = 0;
+        while writer.try_write(0, 0, &chunk).is_ok() {
+            written += 1;
+        }
+        assert!(written >= 4, "{written}");
+        assert_eq!(writer.try_write(0, 0, &chunk), Err(RingFull::Wait));
+        assert!(reader.unread_bytes() > 16 << 10);
+        let mut out = Vec::new();
+        reader.read(&mut out).unwrap();
+        writer.try_write(0, 0, &chunk).unwrap();
+    }
+
+    #[test]
+    fn discard_drops_what_is_queued_and_later_records_still_arrive() {
+        let (_fd, ring) = ring();
+        let mut writer = ring.writer(usize::MAX);
+        let mut reader = ring.reader();
+        writer.try_write(1, 0, &samples(100, 1)).unwrap();
+        writer.try_write(1, 0, &samples(100, 1)).unwrap();
+        reader.discard();
+        let mut out = Vec::new();
+        assert!(reader.read(&mut out).is_none());
+        writer.try_write(2, 5, &samples(100, 9)).unwrap();
+        assert_eq!(reader.read(&mut out).unwrap().generation, 2);
+    }
+
+    #[test]
+    fn empty_fractional_and_oversized_chunks_are_refused() {
+        let (_fd, ring) = ring();
+        let mut writer = ring.writer(usize::MAX);
+        assert_eq!(writer.try_write(0, 0, &[]), Err(RingFull::Misaligned));
+        assert_eq!(
+            writer.try_write(0, 0, &[1, 2, 3]),
+            Err(RingFull::Misaligned)
+        );
+        assert_eq!(
+            writer.try_write(0, 0, &samples(9000, 0)),
+            Err(RingFull::TooLarge)
+        );
+    }
+
+    #[test]
+    fn a_second_mapping_shares_the_ring() {
+        let (fd, ring) = ring();
+        let peer = PcmRing::map(&fd, FORMAT, ring.capacity()).unwrap();
+        ring.writer(usize::MAX)
+            .try_write(7, 3, &samples(10, 4))
+            .unwrap();
+        let mut out = Vec::new();
+        assert_eq!(peer.reader().read(&mut out).unwrap().generation, 7);
+    }
+
+    #[test]
+    fn bad_formats_capacities_and_descriptors_are_refused() {
+        let silent = AudioFormat {
+            sample_rate: 48_000,
+            channels: 0,
+        };
+        assert!(PcmRing::create(silent, 64 << 10).is_err());
+        assert!(PcmRing::create(FORMAT, 100).is_err());
+        let small = rustix::fs::memfd_create("small", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        rustix::fs::ftruncate(&small, 100).unwrap();
+        assert!(PcmRing::map(&small, FORMAT, 64 << 10).is_err());
+    }
+
+    #[test]
+    fn a_corrupt_record_length_is_dropped_instead_of_read_out_of_bounds() {
+        let (_fd, ring) = ring();
+        let mut writer = ring.writer(usize::MAX);
+        writer.try_write(0, 0, &samples(10, 0)).unwrap();
+        // Overwrite the frame count with one that runs past the ring.
+        // SAFETY: the test owns both ends of the ring.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                0xffff_u32.to_le_bytes().as_ptr(),
+                ring.shared.data().add(4),
+                4,
+            );
+        }
+        let mut out = Vec::new();
+        assert!(ring.reader().read(&mut out).is_none());
+        assert_eq!(ring.unread_bytes(), 0);
+    }
+}

@@ -1,0 +1,318 @@
+use serde::{Deserialize, Serialize};
+
+use crate::types::ProviderError;
+
+/// Which media library a worker drives. The host picks it at start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BackendKind {
+    /// Generated frames and tones; no codec library. Tests and baselines.
+    Synthetic,
+    /// libavformat, libavcodec, libswscale and libswresample, driven directly.
+    Ffmpeg,
+    /// A GStreamer pipeline ending in `appsink`s.
+    Gstreamer,
+    /// libmpv's software render API.
+    Mpv,
+}
+
+/// What a track carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrackKind {
+    /// Pictures.
+    Video,
+    /// Sound.
+    Audio,
+    /// Text cues; the host paints them.
+    Subtitle,
+}
+
+/// One selectable stream of the container.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackInfo {
+    /// What the track carries.
+    pub kind: TrackKind,
+    /// Stable within the session, unique across kinds.
+    pub id: u32,
+    /// Codec name as the backend reports it.
+    pub codec: String,
+    /// BCP 47 or ISO 639 tag from the container.
+    pub language: Option<String>,
+    /// Title from the container.
+    pub title: Option<String>,
+    /// The container marks it as the default of its kind.
+    pub default: bool,
+}
+
+/// What `Open` learned about the source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaInfo {
+    /// Container name as the backend reports it.
+    pub container: String,
+    /// Length of the media, when the container says.
+    pub duration_us: Option<i64>,
+    /// Coded picture width of the default video track, 0 without video.
+    pub width: u32,
+    /// Coded picture height of the default video track, 0 without video.
+    pub height: u32,
+    /// Nominal frame rate times 1000, 0 when unknown or without video.
+    pub frame_rate_milli: u32,
+    /// Whether `Seek` can land anywhere.
+    pub seekable: bool,
+    /// Every track, in container order.
+    pub tracks: Vec<TrackInfo>,
+}
+
+/// Interleaved signed 16-bit little-endian samples; the only format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFormat {
+    /// Frames per second.
+    pub sample_rate: u32,
+    /// Interleaved channels.
+    pub channels: u16,
+}
+
+impl AudioFormat {
+    /// Bytes in one sample frame (all channels).
+    #[must_use]
+    pub const fn bytes_per_frame(self) -> u32 {
+        2 * self.channels as u32
+    }
+}
+
+/// What the host asks of a bound stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamCaps {
+    /// Frames fit inside this box; the worker scales down and keeps aspect.
+    pub max_width: u32,
+    /// See `max_width`.
+    pub max_height: u32,
+    /// The host shows at most this many frames per second; 0 means no cap.
+    /// A worker may skip decoding frames it would be asked to drop.
+    pub max_fps: u32,
+    /// Audio the host will play, or `None` to mute (the worker skips audio).
+    pub audio: Option<AudioFormat>,
+}
+
+/// How a seek lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeekMode {
+    /// The first frame is the one that covers the target time.
+    Exact,
+    /// The first frame may be the keyframe before the target.
+    Keyframe,
+}
+
+/// Host-to-worker messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamHost {
+    /// First message.
+    Hello {
+        /// The host's [`super::STREAM_PROTOCOL`].
+        protocol: u16,
+        /// The backend the worker must drive.
+        backend: BackendKind,
+    },
+    /// Names the source; carries one descriptor, read positionally.
+    Open {
+        /// First byte of the media in the descriptor.
+        offset: u64,
+        /// Bytes of media from `offset`.
+        len: u64,
+        /// The source's file name, for container detection only.
+        name_hint: Option<String>,
+    },
+    /// Carries the frame arena and the PCM ring descriptors, in that order.
+    Bind(StreamCaps),
+    /// Starts or resumes decoding ahead of the host's clock.
+    Play,
+    /// Stops decoding ahead; frames already queued stay valid.
+    Pause,
+    /// Flushes and restarts at `pts_us` under a new generation.
+    Seek {
+        /// Strictly greater than every earlier generation.
+        generation: u32,
+        /// Target media time.
+        pts_us: i64,
+        /// How the first frame is chosen.
+        mode: SeekMode,
+    },
+    /// Playback speed times 1000, in `500..=2000`.
+    SetRate {
+        /// 1000 is normal speed.
+        milli: u32,
+    },
+    /// Selects a track of the track's kind; `None` turns the kind off.
+    /// Restarts the stream like a seek to the current position.
+    SelectTrack {
+        /// Strictly greater than every earlier generation.
+        generation: u32,
+        /// Kind to change.
+        kind: TrackKind,
+        /// Track id, or `None` to disable the kind.
+        id: Option<u32>,
+        /// Where decoding restarts.
+        pts_us: i64,
+    },
+    /// The host is done with `slot`; the worker may write it again.
+    Release {
+        /// Arena slot.
+        slot: u32,
+    },
+    /// Requests a [`StreamWorker::Stats`] reply.
+    StatsRequest,
+}
+
+/// The arena the worker may write, as `Bind` was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundInfo {
+    /// Slots the worker owns at the start.
+    pub slots: u32,
+    /// Bytes between the rows of a frame in the arena.
+    pub row_stride: u32,
+}
+
+/// Where a ready frame sits in the arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameMeta {
+    /// The `Seek` or `SelectTrack` generation that produced it.
+    pub generation: u32,
+    /// Arena slot, owned by the host from now on.
+    pub slot: u32,
+    /// Presentation time.
+    pub pts_us: i64,
+    /// How long the frame stays, when the backend knows.
+    pub duration_us: i64,
+    /// Picture width in pixels, within the bound box.
+    pub width: u32,
+    /// Picture height in pixels, within the bound box.
+    pub height: u32,
+}
+
+/// Counters a worker keeps for the host's diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamStats {
+    /// Pictures decoded.
+    pub decoded: u64,
+    /// Pictures the backend discarded before delivery.
+    pub skipped: u64,
+    /// Frames sent with `FrameReady`.
+    pub delivered: u64,
+    /// Times the worker waited for a free slot.
+    pub slot_waits: u64,
+}
+
+/// Worker-to-host messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamWorker {
+    /// Reply to `Hello`.
+    HelloAck {
+        /// The worker's protocol.
+        protocol: u16,
+        /// The backend it drives.
+        backend: BackendKind,
+        /// The library's own version string.
+        library: String,
+    },
+    /// Reply to `Open`.
+    Opened(Result<MediaInfo, ProviderError>),
+    /// Reply to `Bind`.
+    Bound(Result<BoundInfo, ProviderError>),
+    /// A decoded frame in a slot the host now owns.
+    FrameReady(FrameMeta),
+    /// The worker flushed for `generation`: nothing older follows.
+    Flushed {
+        /// The generation of the seek or track change.
+        generation: u32,
+    },
+    /// A text cue.
+    Subtitle {
+        /// The generation that produced it.
+        generation: u32,
+        /// First media time shown.
+        start_us: i64,
+        /// Media time it disappears.
+        end_us: i64,
+        /// Plain text, markup removed.
+        text: String,
+    },
+    /// The last frame and the last audio of `generation` have been sent.
+    Ended {
+        /// The generation that ended.
+        generation: u32,
+    },
+    /// An error the stream cannot continue after.
+    Failed(ProviderError),
+    /// Reply to `StatsRequest`.
+    Stats(StreamStats),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{HEADER_BYTES, decode, encode};
+
+    fn round_trip<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(
+        message: &T,
+    ) {
+        let frame = encode(message).unwrap();
+        assert_eq!(&decode::<T>(&frame[HEADER_BYTES..]).unwrap(), message);
+    }
+
+    #[test]
+    fn every_stream_message_round_trips() {
+        round_trip(&StreamHost::Hello {
+            protocol: crate::stream::STREAM_PROTOCOL,
+            backend: BackendKind::Mpv,
+        });
+        round_trip(&StreamHost::Open {
+            offset: 7,
+            len: 9,
+            name_hint: Some("a.mkv".into()),
+        });
+        round_trip(&StreamHost::Bind(StreamCaps {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            audio: Some(AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+        }));
+        round_trip(&StreamHost::Seek {
+            generation: 3,
+            pts_us: -1,
+            mode: SeekMode::Exact,
+        });
+        round_trip(&StreamHost::SelectTrack {
+            generation: 4,
+            kind: TrackKind::Audio,
+            id: None,
+            pts_us: 5,
+        });
+        round_trip(&StreamWorker::FrameReady(FrameMeta {
+            generation: 1,
+            slot: 2,
+            pts_us: 33_333,
+            duration_us: 33_333,
+            width: 1920,
+            height: 1080,
+        }));
+        round_trip(&StreamWorker::Subtitle {
+            generation: 1,
+            start_us: 0,
+            end_us: 10,
+            text: "日本語".into(),
+        });
+        round_trip(&StreamWorker::Opened(Err(ProviderError::Unsupported)));
+        round_trip(&StreamWorker::Stats(StreamStats::default()));
+    }
+
+    #[test]
+    fn a_stereo_sample_frame_is_four_bytes() {
+        let format = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        assert_eq!(format.bytes_per_frame(), 4);
+    }
+}

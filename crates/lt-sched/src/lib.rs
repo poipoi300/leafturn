@@ -1,5 +1,9 @@
 //! Deadline queues, subscriber coalescing and byte leases with a replayable clock.
 //! May use lt-core and headless scheduling primitives.
+//!
+//! [`media`] holds the host-owned media clock and the due-frame scheduler.
+
+pub mod media;
 
 /// The pending demand for a serial worker. New requests replace pending
 /// work, without interrupting the operation already in progress.
