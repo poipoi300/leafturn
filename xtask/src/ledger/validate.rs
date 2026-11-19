@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use syn::visit::{self, Visit};
 
 use super::model::{Ledger, PLATFORMS, Row, Tier};
 
@@ -64,6 +65,14 @@ pub enum WorkspaceError {
         path: String,
         /// Underlying error.
         source: toml::de::Error,
+    },
+    /// A member crate's source file is not valid Rust.
+    #[error("{path}: {source}")]
+    Rust {
+        /// The source file.
+        path: String,
+        /// Underlying error.
+        source: syn::Error,
     },
     /// The root manifest has no `[workspace]` table or a member has no `[package]`.
     #[error("{path}: missing `[{table}]`")]
@@ -147,11 +156,14 @@ impl Workspace {
         })
     }
 
-    fn rust_sources(&self, name: &str) -> Result<Option<String>, WorkspaceError> {
+    /// Names of the test functions a member crate declares: every `fn` under
+    /// a `#[test]` attribute in a `.rs` file of the crate, found by parsing
+    /// the files, so a name in a comment or string is not a test.
+    fn test_names(&self, name: &str) -> Result<Option<BTreeSet<String>>, WorkspaceError> {
         let Some(directory) = self.crates.get(name) else {
             return Ok(None);
         };
-        let mut text = String::new();
+        let mut tests = TestNames::default();
         let mut pending = vec![directory.clone()];
         while let Some(current) = pending.pop() {
             let io = |source| WorkspaceError::Io {
@@ -163,12 +175,37 @@ impl Workspace {
                 if path.is_dir() && path.file_name().is_some_and(|name| name != "target") {
                     pending.push(path);
                 } else if path.extension().is_some_and(|extension| extension == "rs") {
-                    text.push_str(&read(&path)?);
-                    text.push('\n');
+                    let file =
+                        syn::parse_file(&read(&path)?).map_err(|source| WorkspaceError::Rust {
+                            path: path.display().to_string(),
+                            source,
+                        })?;
+                    tests.visit_file(&file);
                 }
             }
         }
-        Ok(Some(text))
+        Ok(Some(tests.0))
+    }
+}
+
+/// Collects the names of functions carrying a `test` attribute, at any
+/// module depth. `#[test]` and attribute paths ending in `test` both count.
+#[derive(Default)]
+struct TestNames(BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for TestNames {
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        let is_test = item.attrs.iter().any(|attribute| {
+            attribute
+                .path()
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "test")
+        });
+        if is_test {
+            self.0.insert(item.sig.ident.to_string());
+        }
+        visit::visit_item_fn(self, item);
     }
 }
 
@@ -182,7 +219,7 @@ pub fn validate(ledger_text: &str, workspace: &Workspace) -> Result<Vec<String>,
     };
     let mut violations = Vec::new();
     let mut ids = BTreeSet::new();
-    let mut sources: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut tests: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
     for row in &ledger.rows {
         let mut fail = |message: String| violations.push(format!("{}: {message}", row.id));
         if !ids.insert(row.id.as_str()) {
@@ -236,7 +273,7 @@ pub fn validate(ledger_text: &str, workspace: &Workspace) -> Result<Vec<String>,
             fail(message);
         }
         for test in &row.tests {
-            if let Some(message) = unresolved(test, workspace, &mut sources)? {
+            if let Some(message) = unresolved(test, workspace, &mut tests)? {
                 fail(message);
             }
         }
@@ -294,7 +331,7 @@ fn evidence_violations(row: &Row, milestones: &[Milestone]) -> Vec<String> {
 fn unresolved(
     test: &str,
     workspace: &Workspace,
-    sources: &mut BTreeMap<String, Option<String>>,
+    tests: &mut BTreeMap<String, Option<BTreeSet<String>>>,
 ) -> Result<Option<String>, WorkspaceError> {
     if let Some(trace) = test.strip_prefix("replay:") {
         let plain = !trace.is_empty()
@@ -318,38 +355,18 @@ fn unresolved(
             "`{test}` is neither `test:<crate>::<fn>` nor `replay:<trace>`"
         )));
     };
-    if !sources.contains_key(name) {
-        sources.insert(name.to_owned(), workspace.rust_sources(name)?);
+    if !tests.contains_key(name) {
+        tests.insert(name.to_owned(), workspace.test_names(name)?);
     }
-    Ok(match &sources[name] {
+    Ok(match &tests[name] {
         None => Some(format!(
             "`{test}` names `{name}`, which is not a workspace crate"
         )),
-        Some(text) if !declares_test(text, function) => Some(format!(
-            "`{test}` does not resolve: no `#[test] fn {function}(` in `{name}`"
+        Some(declared) if !declared.contains(function) => Some(format!(
+            "`{test}` does not resolve: no `#[test] fn {function}` in `{name}`"
         )),
         Some(_) => None,
     })
-}
-
-/// Whether `text` declares `function` as a test: a `fn` item under a
-/// `#[test]` attribute, with only further attributes or comments between them.
-/// A production function of that name, or the name in a comment or string,
-/// is not evidence.
-fn declares_test(text: &str, function: &str) -> bool {
-    let declaration = format!("fn {function}(");
-    let mut under_test_attribute = false;
-    for line in text.lines().map(str::trim) {
-        if line == "#[test]" {
-            under_test_attribute = true;
-        } else if !(line.starts_with("#[") || line.starts_with("//")) {
-            if under_test_attribute && line.starts_with(&declaration) {
-                return true;
-            }
-            under_test_attribute = false;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -390,7 +407,7 @@ pub(crate) mod tests {
         .unwrap();
         fs::write(
             root.join("crates/lt-core/src/deep/mod.rs"),
-            "#[test]\n#[ignore]\n// slow\nfn next_turns() {}\nfn mix() {}\n// #[test]\n// fn quoted() {}\n#[test]\nfn other() {}\nfn after_other() {}\nconst S: &str = \"fn in_string() {}\";\n",
+            "#[test]\n#[ignore]\n// slow\nfn next_turns() {}\nfn mix() {}\n// #[test]\n// fn quoted() {}\n#[test]\nfn other() {}\nfn after_other() {}\nconst S: &str = \"fn in_string() {}\";\nconst R: &str = r#\"\n#[test]\nfn in_raw_string() {}\n\"#;\nmod tests {\n    #[tokio::test]\n    async fn nested() {}\n}\n",
         )
         .unwrap();
         fs::write(
@@ -573,6 +590,8 @@ pub(crate) mod tests {
             "test:lt-core::quoted",
             "test:lt-core::after_other",
             "test:lt-core::in_string",
+            "test:lt-core::in_raw_string",
+            "test:lt-core::nested",
             "test:lt-core::missing",
             "test:lt-core::built_only",
             "test:lt-ui::x",
@@ -586,12 +605,13 @@ pub(crate) mod tests {
         assert_eq!(
             violations(&fixture, &[row]),
             [
-                "api.a: `test:lt-core::mix` does not resolve: no `#[test] fn mix(` in `lt-core`",
-                "api.a: `test:lt-core::quoted` does not resolve: no `#[test] fn quoted(` in `lt-core`",
-                "api.a: `test:lt-core::after_other` does not resolve: no `#[test] fn after_other(` in `lt-core`",
-                "api.a: `test:lt-core::in_string` does not resolve: no `#[test] fn in_string(` in `lt-core`",
-                "api.a: `test:lt-core::missing` does not resolve: no `#[test] fn missing(` in `lt-core`",
-                "api.a: `test:lt-core::built_only` does not resolve: no `#[test] fn built_only(` in `lt-core`",
+                "api.a: `test:lt-core::mix` does not resolve: no `#[test] fn mix` in `lt-core`",
+                "api.a: `test:lt-core::quoted` does not resolve: no `#[test] fn quoted` in `lt-core`",
+                "api.a: `test:lt-core::after_other` does not resolve: no `#[test] fn after_other` in `lt-core`",
+                "api.a: `test:lt-core::in_string` does not resolve: no `#[test] fn in_string` in `lt-core`",
+                "api.a: `test:lt-core::in_raw_string` does not resolve: no `#[test] fn in_raw_string` in `lt-core`",
+                "api.a: `test:lt-core::missing` does not resolve: no `#[test] fn missing` in `lt-core`",
+                "api.a: `test:lt-core::built_only` does not resolve: no `#[test] fn built_only` in `lt-core`",
                 "api.a: `test:lt-ui::x` names `lt-ui`, which is not a workspace crate",
                 "api.a: `replay:absent` does not resolve to oracle/traces/absent/trace.json",
                 "api.a: `replay:../odd-spread` does not resolve to oracle/traces/../odd-spread/trace.json",
@@ -599,6 +619,20 @@ pub(crate) mod tests {
                 "api.a: `test:lt-core` is neither `test:<crate>::<fn>` nor `replay:<trace>`",
             ]
         );
+    }
+
+    #[test]
+    fn a_crate_source_that_is_not_rust_fails_resolution_by_name() {
+        let fixture = fixture("unparsable");
+        fs::write(
+            fixture.workspace.root.join("crates/lt-core/src/broken.rs"),
+            "fn {",
+        )
+        .unwrap();
+        let mut row = row("api.a", Tier::P2);
+        row.tests = vec!["test:lt-core::next_turns".to_owned()];
+        let error = validate(&model::render("", &[row]), &fixture.workspace).unwrap_err();
+        assert!(error.to_string().contains("broken.rs: "), "{error}");
     }
 
     #[test]
