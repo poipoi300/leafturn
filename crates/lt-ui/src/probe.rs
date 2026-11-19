@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::profiler::{FrameEvent, FrameTimingCollector};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Corners, Entity, IntoElement, ParentElement as _,
-    Render, RenderImage, Rgba, Styled as _, TitlebarOptions, Window, WindowBounds, WindowHandle,
+    App, AppContext, Bounds, Context, Corners, Entity, IntoElement, ParentElement as _, Render,
+    RenderImage, Rgba, Styled as _, TitlebarOptions, Window, WindowBounds, WindowHandle,
     WindowOptions, canvas, div, point, px, size,
 };
 use lt_core::geom::{Affine, Point, Rect};
@@ -246,7 +246,7 @@ pub fn fit(pyramid: &Pyramid, viewport: Rect) -> Camera {
 #[must_use]
 pub fn churn_camera(pyramid: &Pyramid, viewport: Rect, t: f64, index: usize) -> Camera {
     use std::f64::consts::TAU;
-    let phase = f64::from(u32::try_from(index).unwrap_or(u32::MAX)) * 1.7;
+    let phase = f64::from(u32::try_from(index).expect("window index fits u32")) * 1.7;
     let low = fit(pyramid, viewport).device_per_source.ln();
     let high = 1.5f64.ln();
     let sweep = 0.5 - 0.5 * (TAU * t / 23.0 + phase).cos();
@@ -306,11 +306,14 @@ struct RotateSource {
     sprites: HashMap<TileKey, Bgra8Image>,
 }
 
-/// One probe window.
+/// One probe window. Churn and pan windows share one page model, so one
+/// sprite job serves every window and one CPU cache budget covers them; the
+/// first window's record carries that model's sprite timings.
 pub struct ProbeView {
     index: usize,
     scenario: Scenario,
     started: Instant,
+    shared: Option<Entity<PageModel>>,
     page: Option<PageState>,
     rotate: Option<RotateState>,
     camera: Camera,
@@ -335,12 +338,14 @@ impl ProbeView {
         config: &ProbeConfig,
         viewport: Rect,
         log: Rc<RefCell<WindowLog>>,
+        shared: Option<Entity<PageModel>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self {
             index,
             scenario: config.scenario,
             started: Instant::now(),
+            shared,
             page: None,
             rotate: None,
             camera: fit(&huge_page(), viewport),
@@ -365,22 +370,24 @@ impl ProbeView {
 
     fn open_page(&mut self, cx: &mut Context<Self>) {
         let opened = self.page.as_ref().map_or(0, |p| p.opened + 1);
-        let pattern = Pattern::Scene;
-        let source: Arc<dyn SpriteSource> = Arc::new(TestCard::new(
-            self.pyramid(),
-            pattern,
-            self.config.sprite_work,
-        ));
         let settings = self.config.settings;
-        let model = cx.new(|_| PageModel::new(source, settings));
+        let model = self.shared.clone().unwrap_or_else(|| {
+            let source = TestCard::new(self.pyramid(), Pattern::Scene, self.config.sprite_work);
+            recording_model(Arc::new(source), settings, cx)
+        });
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
-        let window = u64::try_from(self.index).unwrap_or(u64::MAX);
+        let mut atlas = AtlasState::new(self.window_key(), settings);
+        atlas.record();
         self.page = Some(PageState {
             model,
-            atlas: Rc::new(RefCell::new(AtlasState::new(window, settings))),
+            atlas: Rc::new(RefCell::new(atlas)),
             opened,
             complete_frames: 0,
         });
+    }
+
+    fn window_key(&self) -> u64 {
+        u64::try_from(self.index).expect("window index fits u64")
     }
 
     fn rotate_state(&self, viewport: Rect, preview: f64) -> RotateState {
@@ -415,6 +422,7 @@ impl ProbeView {
             Scenario::Pan => pan_camera(&pyramid, viewport, t, 1500.0),
             _ => fit(&pyramid, viewport),
         };
+        let key = self.window_key();
         let Some(page) = &mut self.page else {
             return;
         };
@@ -436,9 +444,7 @@ impl ProbeView {
         self.log.borrow_mut().opens.push((preview, complete));
         let atlas = page.atlas.clone();
         atlas.borrow_mut().release(window);
-        page.model.update(cx, |model, _| {
-            model.release_window(u64::try_from(self.index).unwrap_or(u64::MAX))
-        });
+        page.model.update(cx, |model, _| model.release_window(key));
         self.open_page(cx);
     }
 
@@ -505,6 +511,19 @@ impl ProbeView {
             log.latencies.extend(atlas.take_latencies());
         }
     }
+}
+
+/// A page model that keeps its sprite timings for the recorder.
+fn recording_model(
+    source: Arc<dyn SpriteSource>,
+    settings: PageSettings,
+    cx: &mut impl AppContext,
+) -> Entity<PageModel> {
+    cx.new(|_| {
+        let mut model = PageModel::new(source, settings);
+        model.record_timings();
+        model
+    })
 }
 
 /// Composites one rotate frame at `scale` of the viewport resolution.
@@ -613,6 +632,10 @@ impl Probe {
     ) -> gpui_kit::Result<Self> {
         let _ = gpui_kit::profiler::set_trace_enabled(true);
         let (width, height) = config.window_size;
+        let shared = matches!(config.scenario, Scenario::Churn | Scenario::Pan).then(|| {
+            let source = TestCard::new(huge_page(), Pattern::Scene, config.sprite_work);
+            recording_model(Arc::new(source), config.settings, cx)
+        });
         let mut windows = Vec::new();
         for index in 0..config.windows {
             let log = Rc::new(RefCell::new(WindowLog::default()));
@@ -631,10 +654,11 @@ impl Probe {
             };
             let view_log = log.clone();
             let config = config.clone();
+            let shared = shared.clone();
             let handle = cx.open_window(options, move |window, cx| {
                 let scale = f64::from(window.scale_factor());
                 let viewport = Rect::from_size(f64::from(width) * scale, f64::from(height) * scale);
-                cx.new(|cx| ProbeView::new(index, &config, viewport, view_log, cx))
+                cx.new(|cx| ProbeView::new(index, &config, viewport, view_log, shared, cx))
             })?;
             windows.push((handle, log));
         }

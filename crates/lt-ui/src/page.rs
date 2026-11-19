@@ -103,7 +103,8 @@ pub struct PageModel {
     cache: Residency<TileKey>,
     in_flight: HashSet<TileKey>,
     demand: HashMap<u64, Vec<TileKey>>,
-    timings: Vec<SpriteTiming>,
+    /// Finished sprite jobs, kept only while a caller records them.
+    timings: Option<Vec<SpriteTiming>>,
 }
 
 impl PageModel {
@@ -117,8 +118,14 @@ impl PageModel {
             cache: Residency::new(settings.cpu_bytes),
             in_flight: HashSet::new(),
             demand: HashMap::new(),
-            timings: Vec::new(),
+            timings: None,
         }
+    }
+
+    /// Starts keeping a timing for every finished sprite job, for probes and
+    /// tests; drain them with [`Self::take_timings`].
+    pub fn record_timings(&mut self) {
+        self.timings.get_or_insert_with(Vec::new);
     }
 
     /// The sprite source.
@@ -153,7 +160,7 @@ impl PageModel {
 
     /// Takes the timings of jobs finished since the last call.
     pub fn take_timings(&mut self) -> Vec<SpriteTiming> {
-        std::mem::take(&mut self.timings)
+        std::mem::take(self.timings.as_mut().expect("record_timings was called"))
     }
 
     /// Replaces one window's wanted tiles, most urgent first, and starts jobs.
@@ -233,7 +240,9 @@ impl PageModel {
         for evicted in self.cache.reclaim() {
             self.sprites.remove(&evicted);
         }
-        self.timings.push(timing);
+        if let Some(timings) = &mut self.timings {
+            timings.push(timing);
+        }
     }
 
     /// Marks tiles as used so the cache keeps them, together with the
@@ -260,7 +269,7 @@ pub fn render_image(sprite: lt_raster::image::Bgra8Image) -> RenderImage {
 }
 
 fn image_bytes(image: &RenderImage) -> u64 {
-    image.as_bytes(0).map_or(0, |bytes| bytes.len() as u64)
+    image.as_bytes(0).expect("sprites have one frame").len() as u64
 }
 
 /// What one window's atlas holds for one page, and its per-frame counters.
@@ -270,12 +279,19 @@ pub struct AtlasState {
     residency: Residency<TileKey>,
     meter: UploadMeter,
     level: Option<u8>,
-    exposed: HashMap<TileKey, Instant>,
     opened: Instant,
     first_preview: Option<Duration>,
     first_complete: Option<Duration>,
+    /// Per-frame measurements, kept only while a caller records them.
+    recording: Option<Recording>,
+}
+
+/// What a recording window keeps until it is drained.
+#[derive(Default)]
+struct Recording {
     frames: Vec<FrameReport>,
     latencies: Vec<Duration>,
+    exposed: HashMap<TileKey, Instant>,
 }
 
 impl AtlasState {
@@ -288,13 +304,18 @@ impl AtlasState {
             residency: Residency::new(settings.atlas_bytes),
             meter: UploadMeter::new(settings.upload_bytes_per_frame),
             level: None,
-            exposed: HashMap::new(),
             opened: Instant::now(),
             first_preview: None,
             first_complete: None,
-            frames: Vec::new(),
-            latencies: Vec::new(),
+            recording: None,
         }
+    }
+
+    /// Starts keeping a report per frame and the exposure latency of every
+    /// detail tile, for probes and tests; drain them with
+    /// [`Self::take_frames`] and [`Self::take_latencies`].
+    pub fn record(&mut self) {
+        self.recording.get_or_insert_with(Recording::default);
     }
 
     /// Drops every sprite this state put in the window's atlas, as when the
@@ -313,7 +334,9 @@ impl AtlasState {
         self.opened = Instant::now();
         self.first_preview = None;
         self.first_complete = None;
-        self.exposed.clear();
+        if let Some(recording) = &mut self.recording {
+            recording.exposed.clear();
+        }
     }
 
     /// Time from open to the first frame with every visible tile covered by
@@ -337,12 +360,18 @@ impl AtlasState {
 
     /// Takes the frame reports gathered since the last call.
     pub fn take_frames(&mut self) -> Vec<FrameReport> {
-        std::mem::take(&mut self.frames)
+        std::mem::take(&mut self.recording.as_mut().expect("record was called").frames)
     }
 
     /// Takes the exposure-to-detail latencies gathered since the last call.
     pub fn take_latencies(&mut self) -> Vec<Duration> {
-        std::mem::take(&mut self.latencies)
+        std::mem::take(
+            &mut self
+                .recording
+                .as_mut()
+                .expect("record was called")
+                .latencies,
+        )
     }
 }
 
@@ -557,14 +586,16 @@ impl Element for PageElement {
             evicted += 1;
         }
         let now = Instant::now();
-        track_exposure(state, &plan, now);
+        if let Some(recording) = &mut state.recording {
+            track_exposure(recording, &plan, now);
+        }
         if state.first_preview.is_none() && plan.uncovered_detail == 0 {
             state.first_preview = Some(now - state.opened);
         }
         if state.first_complete.is_none() && plan.is_complete() {
             state.first_complete = Some(now - state.opened);
         }
-        state.frames.push(FrameReport {
+        let report = FrameReport {
             at: started,
             paint: started.elapsed(),
             level,
@@ -576,7 +607,10 @@ impl Element for PageElement {
             missing_detail: plan.missing.len(),
             uncovered_detail: plan.uncovered_detail,
             atlas_bytes: state.residency.used_bytes(),
-        });
+        };
+        if let Some(recording) = &mut state.recording {
+            recording.frames.push(report);
+        }
         let window_id = state.window;
         let wanted = plan.wanted.clone();
         let needs_frame = state.meter.deferred() > 0;
@@ -624,7 +658,7 @@ fn upload_groups(plan: &FramePlan, viewport: Rect) -> Vec<Vec<TileKey>> {
         .collect()
 }
 
-fn track_exposure(state: &mut AtlasState, plan: &FramePlan, now: Instant) {
+fn track_exposure(recording: &mut Recording, plan: &FramePlan, now: Instant) {
     let drawn: HashSet<TileKey> = plan
         .draws
         .iter()
@@ -632,15 +666,15 @@ fn track_exposure(state: &mut AtlasState, plan: &FramePlan, now: Instant) {
         .map(|d| d.key)
         .collect();
     for key in &drawn {
-        if let Some(since) = state.exposed.remove(key) {
-            state.latencies.push(now - since);
+        if let Some(since) = recording.exposed.remove(key) {
+            recording.latencies.push(now - since);
         }
     }
     let missing: HashSet<TileKey> = plan.missing.iter().copied().collect();
     // A tile that left the viewport before arriving is no longer exposed.
-    state.exposed.retain(|key, _| missing.contains(key));
+    recording.exposed.retain(|key, _| missing.contains(key));
     for key in missing {
-        state.exposed.entry(key).or_insert(now);
+        recording.exposed.entry(key).or_insert(now);
     }
 }
 

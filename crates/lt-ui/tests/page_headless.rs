@@ -25,13 +25,31 @@ fn open(
 ) -> (WindowHandle<PageView>, gpui_kit::Entity<PageModel>) {
     let pyramid = Pyramid::new(24_000, 16_000, TileGrid::DEFAULT);
     let source = Arc::new(TestCard::new(pyramid, Pattern::Scene, Duration::ZERO));
-    let model = cx.new(|_| PageModel::new(source, settings));
+    let model = cx.new(|_| {
+        let mut model = PageModel::new(source, settings);
+        model.record_timings();
+        model
+    });
+    let window = open_on(cx, &model, 0, camera);
+    (window, model)
+}
+
+/// Opens a recording window on an existing model.
+fn open_on(
+    cx: &mut HeadlessAppContext,
+    model: &gpui_kit::Entity<PageModel>,
+    key: u64,
+    camera: Camera,
+) -> WindowHandle<PageView> {
     let window = cx
         .open_window(size(px(1280.0), px(720.0)), |_, cx| {
-            cx.new(|cx| PageView::new(model.clone(), 0, camera, MAGENTA, cx))
+            cx.new(|cx| PageView::new(model.clone(), key, camera, MAGENTA, cx))
         })
         .expect("headless window opens");
-    (window, model)
+    window
+        .read_with(cx, |view, _| view.atlas().borrow_mut().record())
+        .expect("window is open");
+    window
 }
 
 /// Draws one frame, then lets sprite jobs finish.
@@ -194,4 +212,77 @@ fn an_unchanged_view_uploads_nothing() {
     assert_eq!(model.read_with(&cx, |m, _| m.in_flight()), 0);
     let timings = model.update(&mut cx, |m, _| m.take_timings());
     assert!(timings.iter().all(|t| t.produce <= t.total));
+}
+
+#[test]
+fn windows_sharing_a_model_run_each_sprite_job_once_within_the_job_cap() {
+    let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+    let settings = PageSettings::default();
+    let (first, model) = open(&mut cx, settings, centre_camera(0.4));
+    // The second window overlaps the first, so both want some tiles.
+    let second = open_on(
+        &mut cx,
+        &model,
+        1,
+        Camera {
+            center: Point::new(13_000.0, 8_500.0),
+            device_per_source: 0.4,
+        },
+    );
+    let mut most_in_flight = 0;
+    for _ in 0..60 {
+        for window in [first, second] {
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .expect("window is open");
+            most_in_flight = most_in_flight.max(model.read_with(&cx, |m, _| m.in_flight()));
+        }
+        cx.run_until_parked();
+    }
+    assert!(most_in_flight <= settings.max_in_flight);
+    let timings = model.update(&mut cx, |m, _| m.take_timings());
+    let mut keys: Vec<_> = timings.iter().map(|t| t.key).collect();
+    let jobs = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(
+        keys.len(),
+        jobs,
+        "a tile wanted by both windows was produced twice"
+    );
+    for window in [first, second] {
+        let last = frames(&mut cx, window)
+            .last()
+            .copied()
+            .expect("frames painted");
+        assert_eq!(last.missing_detail, 0, "both windows complete");
+    }
+
+    // Released demand starts no further jobs: only those already running
+    // finish.
+    second
+        .update(&mut cx, |view, _, cx| {
+            view.set_camera(Camera {
+                center: Point::new(2_000.0, 2_000.0),
+                device_per_source: 1.0,
+            });
+            cx.notify();
+        })
+        .expect("window is open");
+    cx.update_window(second.into(), |_, window, cx| window.draw(cx).clear(cx))
+        .expect("window is open");
+    let running = model.read_with(&cx, |m, _| m.in_flight());
+    assert!(running > 0, "the move must leave work outstanding");
+    // Closed windows never paint again, so nothing re-registers their demand.
+    for window in [first, second] {
+        cx.update_window(window.into(), |_, window, _| window.remove_window())
+            .expect("window is open");
+    }
+    model.update(&mut cx, |m, _| {
+        m.release_window(0);
+        m.release_window(1);
+    });
+    cx.run_until_parked();
+    let finished = model.update(&mut cx, |m, _| m.take_timings()).len();
+    assert_eq!(finished, running, "only the jobs already running finished");
+    assert_eq!(model.read_with(&cx, |m, _| m.in_flight()), 0);
 }
