@@ -192,7 +192,9 @@ Orca, NVDA and VoiceOver runs were not possible; the manual plan is below.
 bounds for scripts. `gpui_kit::open_window` wraps the view in a `Root`. Two `xim` versions coexist
 in the lockfile (`zed-xim 0.4.0-zed` for GPUI, `xim 0.6.0` for the stand-in server); the old
 versions' `server` feature does not compile against `xim-parser 0.2.2`, so a fake XIM server needs
-the newer crate.
+the newer crate. The stand-in server first exited on an unclean client disconnect, which made the
+X11 IME check fail in one of four full lane runs; it now logs the error and keeps serving, and the
+check passes with a fresh server per scenario.
 
 ## Decision
 

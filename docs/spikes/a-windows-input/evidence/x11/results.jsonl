@@ -6,7 +6,7 @@
 {"lane": "x11", "id": "reveal.top.show", "status": "pass", "measured": "visible 1 ms after the pointer-move command was sent (driver latency included)", "detail": ""}
 {"lane": "x11", "id": "reveal.top.hide_delay", "status": "pass", "measured": "hidden 1002 ms after the pointer left (config 1000 ms)", "detail": ""}
 {"lane": "x11", "id": "reveal.focus_lock", "status": "pass", "measured": "right panel still visible 2.2 s after the pointer left, text input focused", "detail": ""}
-{"lane": "x11", "id": "reveal.focus_release", "status": "pass", "measured": "hidden 1113 ms after focus left the panel", "detail": ""}
+{"lane": "x11", "id": "reveal.focus_release", "status": "pass", "measured": "hidden 1118 ms after focus left the panel", "detail": ""}
 {"lane": "x11", "id": "keys.chords", "status": "pass", "measured": "chords seen: Ctrl+Shift+Right F6 ", "detail": ""}
 {"lane": "x11", "id": "keys.f6_focus_routing", "status": "pass", "measured": "ring order dock.right content dock.left dock.right equals real GPUI focus at every step", "detail": ""}
 {"lane": "x11", "id": "keys.text_entry", "status": "pass", "measured": "field holds 'abc'; Ctrl+a typed nothing", "detail": ""}
