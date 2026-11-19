@@ -4,98 +4,98 @@
   {
    "fixture": "solid-1g.7z",
    "case": "farthest alone",
-   "wall_s": 0.867501353030093,
+   "wall_s": 0.8642163340118714,
    "exit": 0,
    "bytes_out": 2621440,
-   "max_rss_kib": 1384096
+   "max_rss_kib": 1380908
   },
   {
    "fixture": "solid-1g.7z",
    "case": "ten nearby, one call",
-   "wall_s": 0.8826628720271401,
+   "wall_s": 0.877652566996403,
    "exit": 0,
    "bytes_out": 26214400,
-   "max_rss_kib": 1384344
+   "max_rss_kib": 1381072
   },
   {
    "fixture": "solid-1g.7z",
    "case": "list",
-   "wall_s": 0.0030985589837655425,
+   "wall_s": 0.0033387839794158936,
    "exit": 0,
    "bytes_out": 27393,
-   "max_rss_kib": 12204
+   "max_rss_kib": 12396
   },
   {
    "fixture": "solid-1g-blocks.7z",
    "case": "farthest alone",
-   "wall_s": 0.21316480898531154,
+   "wall_s": 0.19861099205445498,
    "exit": 0,
    "bytes_out": 2621440,
-   "max_rss_kib": 59836
+   "max_rss_kib": 56704
   },
   {
    "fixture": "solid-1g-blocks.7z",
    "case": "ten nearby, one call",
-   "wall_s": 0.22471933998167515,
+   "wall_s": 0.20719127397751436,
    "exit": 0,
    "bytes_out": 26214400,
-   "max_rss_kib": 60068
+   "max_rss_kib": 56528
   },
   {
    "fixture": "solid-1g-blocks.7z",
    "case": "list",
-   "wall_s": 0.002870819007512182,
+   "wall_s": 0.003021023003384471,
    "exit": 0,
    "bytes_out": 27408,
-   "max_rss_kib": 11944
+   "max_rss_kib": 12512
   },
   {
    "fixture": "solid-128m-noise.7z",
    "case": "farthest alone",
-   "wall_s": 0.06898277200525627,
+   "wall_s": 0.07049919001292437,
    "exit": 0,
    "bytes_out": 2621440,
-   "max_rss_kib": 262916
+   "max_rss_kib": 257888
   },
   {
    "fixture": "solid-128m-noise.7z",
    "case": "ten nearby, one call",
-   "wall_s": 0.07784583198372275,
+   "wall_s": 0.0799644070211798,
    "exit": 0,
    "bytes_out": 26214400,
-   "max_rss_kib": 263136
+   "max_rss_kib": 257856
   },
   {
    "fixture": "solid-128m-noise.7z",
    "case": "list",
-   "wall_s": 0.0023139080149121583,
+   "wall_s": 0.002650138980243355,
    "exit": 0,
    "bytes_out": 4137,
-   "max_rss_kib": 12628
+   "max_rss_kib": 12680
   },
   {
    "fixture": "solid-128m-jpeglike.7z",
    "case": "farthest alone",
-   "wall_s": 1.9554165749577805,
+   "wall_s": 1.8999622580013238,
    "exit": 0,
    "bytes_out": 2621440,
-   "max_rss_kib": 261372
+   "max_rss_kib": 256380
   },
   {
    "fixture": "solid-128m-jpeglike.7z",
    "case": "ten nearby, one call",
-   "wall_s": 1.9473200150532648,
+   "wall_s": 1.9113636779948138,
    "exit": 0,
    "bytes_out": 26214400,
-   "max_rss_kib": 261360
+   "max_rss_kib": 256204
   },
   {
    "fixture": "solid-128m-jpeglike.7z",
    "case": "list",
-   "wall_s": 0.0027350930031389,
+   "wall_s": 0.0028481040499173105,
    "exit": 0,
    "bytes_out": 4143,
-   "max_rss_kib": 12244
+   "max_rss_kib": 12524
   }
  ],
  "rar_test": [

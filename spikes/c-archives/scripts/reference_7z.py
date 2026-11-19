@@ -15,10 +15,10 @@ import subprocess
 import sys
 
 FIXTURES = [
-    ("solid-1g.7z", 389),
-    ("solid-1g-blocks.7z", 389),
-    ("solid-128m-noise.7z", 49),
-    ("solid-128m-jpeglike.7z", 49),
+    ("solid-1g.7z", 388),
+    ("solid-1g-blocks.7z", 388),
+    ("solid-128m-noise.7z", 48),
+    ("solid-128m-jpeglike.7z", 48),
 ]
 # One child per measurement so ru_maxrss covers only it.
 CHILD = (
