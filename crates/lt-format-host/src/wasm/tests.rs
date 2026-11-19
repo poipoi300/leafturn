@@ -100,5 +100,23 @@ fn guest_logs_are_bounded_per_call_and_in_total() {
         state.logs.back().unwrap().1.starts_with("9:49:"),
         "each call keeps its first lines, newest last"
     );
-    assert!(state.sink().is_err(), "no sink outside decode");
+}
+
+#[test]
+fn the_frame_sink_is_unreachable_outside_decode() {
+    let mut state = State {
+        table: ResourceTable::new(),
+        limiter: GuestLimiter {
+            limits: GuestLimits::default(),
+            peak_memory: 0,
+        },
+        sink: SinkSlot(None),
+        imports: 0,
+        logs: std::collections::VecDeque::new(),
+        logs_this_call: 0,
+    };
+    assert!(matches!(
+        state.sink(),
+        Err(wit::ProviderError::OutputRejected(_))
+    ));
 }

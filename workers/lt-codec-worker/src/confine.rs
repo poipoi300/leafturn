@@ -189,18 +189,9 @@ mod tests {
             // SAFETY: a raw fork that is refused never returns in a child.
             let fork = unsafe { libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0) };
             let fork = (fork, std::io::Error::last_os_error().raw_os_error());
-            // SAFETY: signal 0 only checks permission; nothing is delivered.
-            let parent = unsafe { libc::getppid() };
-            let foreign = unsafe { libc::syscall(libc::SYS_tgkill, parent, parent, 0) };
-            let foreign = (foreign, std::io::Error::last_os_error().raw_os_error());
             // SAFETY: an integer argument; refused before it takes effect.
             let dumpable = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1) };
             let dumpable = (dumpable, std::io::Error::last_os_error().raw_os_error());
-            assert_eq!(
-                foreign,
-                (-1, Some(libc::EPERM)),
-                "tgkill outside this process is refused"
-            );
             assert_eq!(
                 dumpable,
                 (-1, Some(libc::EPERM)),
@@ -253,22 +244,36 @@ mod tests {
     }
 
     #[test]
-    fn without_landlock_seccomp_refuses_openat_itself() {
+    fn seccomp_alone_refuses_openat_and_foreign_signals() {
         let file = tempfile();
-        let open = std::thread::spawn(move || {
+        // Read before confining: getppid is not on the allow-list.
+        // SAFETY: getppid has no preconditions.
+        let parent = unsafe { libc::getppid() };
+        let (open, foreign) = std::thread::spawn(move || {
             // SAFETY: integer arguments only.
             assert_eq!(
                 unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
                 0
             );
             seccompiler::apply_filter(&allow_list(std::process::id(), false).unwrap()).unwrap();
-            std::fs::File::open(file.path())
+            let open = std::fs::File::open(file.path())
                 .map(drop)
-                .map_err(|error| error.raw_os_error())
+                .map_err(|error| error.raw_os_error());
+            // SAFETY: signal 0 only checks permission; nothing is delivered.
+            let foreign = unsafe { libc::syscall(libc::SYS_tgkill, parent, parent, 0) };
+            (
+                open,
+                (foreign, std::io::Error::last_os_error().raw_os_error()),
+            )
         })
         .join()
         .unwrap();
         assert_eq!(open, Err(Some(libc::EPERM)));
+        assert_eq!(
+            foreign,
+            (-1, Some(libc::EPERM)),
+            "seccomp alone refuses tgkill outside this process"
+        );
     }
 
     #[test]
