@@ -8,6 +8,7 @@
     analyze.py last EVENTS KIND [PATH]                print the newest event or a field of it
     analyze.py field PATH < json                      print one field of a JSON document
     analyze.py crisp EVENTS SHOT SCALE [NAME]         compare the checkerboard with the painted pattern
+    analyze.py scale-verdict STEPS.jsonl              judge the five scale steps the lane recorded
     analyze.py crop SHOT X Y W H OUT                  save a crop, enlarged 4x with nearest-neighbour
 """
 
@@ -102,6 +103,34 @@ def crisp(events_path: str, shot: str, scale: float, name: str = "aligned") -> d
     return {"name": name, "image": list(image.size), **result}
 
 
+EXPECTED_SCALES = [1.0, 1.25, 1.5, 2.0, 1.0]
+
+
+def scale_verdict(records: list[dict]) -> dict:
+    """Judge the lane's scale steps: all five happened, each with its own
+    capture, GPUI reporting the scale, and both patterns exactly right."""
+    problems = []
+    scales = [record.get("scale") for record in records]
+    if scales != EXPECTED_SCALES:
+        problems.append(f"steps were {scales}, expected {EXPECTED_SCALES}")
+    files = [record.get("file") for record in records]
+    if len(set(files)) != len(files):
+        problems.append("two steps share one capture file")
+    for index, record in enumerate(records, start=1):
+        if not record.get("capture"):
+            problems.append(f"step {index}: the capture failed")
+        gpui = record.get("gpui")
+        if gpui is None or abs(gpui - record.get("scale", 0)) > 0.001:
+            problems.append(f"step {index}: GPUI reported scale {gpui}")
+        for key in ("aligned", "offset"):
+            result = record.get(key) or {"error": "no result"}
+            if "error" in result:
+                problems.append(f"step {index} {key}: {result['error']}")
+            elif result.get("pattern_mismatches") != 0 or result.get("non_pure_pixels") != 0:
+                problems.append(f"step {index} {key}: {result.get('pattern_mismatches')} cells differ")
+    return {"ok": not problems, "problems": problems}
+
+
 def wait(path: str, kind: str, minimum: int, timeout: float) -> dict | None:
     deadline = time.monotonic() + timeout
     while True:
@@ -150,6 +179,10 @@ def main(argv: list[str]) -> int:
         print(json.dumps(dig(json.load(sys.stdin), args[0])))
     elif command == "crisp":
         print(json.dumps(crisp(args[0], args[1], float(args[2]), *args[3:4])))
+    elif command == "scale-verdict":
+        verdict = scale_verdict(load(args[0]))
+        print(json.dumps(verdict, ensure_ascii=False))
+        return 0 if verdict["ok"] else 1
     elif command == "crop":
         from PIL import Image
 

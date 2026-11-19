@@ -136,30 +136,36 @@ s_keys() {
 }
 
 s_scale() {
-  local scale ok=1 detail="" aligned offset got logical focus_before focus_after
+  local scale step=0 aligned offset got capture file focus_before focus_after verdict
+  local steps="$LANE_DIR/scale-steps.jsonl"
   ctl snapshot
   focus_before=$($A last "$(EV)" snapshot data.actual_focus)
   for scale in 1 1.25 1.5 2 1; do
+    step=$((step + 1))
     swaymsg "output HEADLESS-1 scale $scale" >/dev/null
     sleep 1.5
     ctl snapshot
-    got=$($A last "$(EV)" snapshot data.info.scale)
-    logical=$($A last "$(EV)" snapshot data.info.bounds)
-    shot "scale-$scale"
-    aligned=$($A crisp "$(EV)" "$LANE_DIR/scale-$scale.png" "$scale" aligned)
-    offset=$($A crisp "$(EV)" "$LANE_DIR/scale-$scale.png" "$scale" offset)
-    detail+="scale=$scale gpui=$got logical=$logical crisp=$aligned offset_crisp=$offset; "
-    [[ $(jq -n --argjson a "$got" --argjson b "$scale" '($a-$b)|fabs < 0.001') == true ]] || ok=0
-    # Both patterns must be a real checkerboard (about half black) with no grey.
-    for result in "$aligned" "$offset"; do
-      jq -e '(.error|not) and .non_pure_pixels == 0 and .pattern_mismatches == 0 and .black_fraction > 0.45 and .black_fraction < 0.55' <<<"$result" >/dev/null || ok=0
-    done
+    got=$($A last "$(EV)" snapshot data.info.scale) || got=null
+    # Each step keeps its own capture; analyze.py scale-verdict rejects a failed one.
+    file="$LANE_DIR/scale-$step-$scale.png"
+    capture=false
+    if grim "$file" && [[ -s $file ]]; then
+      capture=true
+      aligned=$($A crisp "$(EV)" "$file" "$scale" aligned)
+      offset=$($A crisp "$(EV)" "$file" "$scale" offset)
+    else
+      aligned='{"error": "no capture"}'
+      offset='{"error": "no capture"}'
+    fi
+    jq -n -c --argjson scale "$scale" --argjson gpui "${got:-null}" --arg file "$file" \
+      --argjson capture "$capture" --argjson aligned "$aligned" --argjson offset "$offset" \
+      '{scale: $scale, gpui: $gpui, file: $file, capture: $capture, aligned: $aligned, offset: $offset}' >>"$steps"
   done
   focus_after=$($A last "$(EV)" snapshot data.actual_focus)
-  echo "$detail" >"$LANE_DIR/scale-detail.txt"
+  verdict=$($A scale-verdict "$steps") && local ok=1 || local ok=0
   [[ $ok == 1 ]] &&
-    check scale.transitions pass "GPUI scale followed 1 -> 1.25 -> 1.5 -> 2 -> 1 and both checkerboards matched the painted cell pattern pixel for pixel, with 0 grey pixels; details in scale-detail.txt" ||
-    check scale.transitions fail "scale or pixel check failed on some step; see scale-detail.txt"
+    check scale.transitions pass "GPUI scale followed 1 -> 1.25 -> 1.5 -> 2 -> 1 and both checkerboards matched the painted black and white cells pixel for pixel (RGB); per-step records in scale-steps.jsonl" ||
+    check scale.transitions fail "$verdict"
   [[ -n $focus_before && $focus_before != null && $focus_before == "$focus_after" ]] &&
     check scale.focus pass "focus before=$focus_before after=$focus_after" ||
     check scale.focus fail "focus before=$focus_before after=$focus_after"

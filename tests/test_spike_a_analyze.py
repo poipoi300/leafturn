@@ -175,3 +175,55 @@ def test_the_command_line_runs_the_pixel_comparison(tmp_path, capsys):
     write_events(events, [event("pattern.painted", name="offset", x=268.0, y=64.0, w=256, h=128, scale=1.0)])
     assert run_cli("crisp", str(events), str(shot), "1.0", "offset") == 0
     assert json.loads(capsys.readouterr().out)["pattern_mismatches"] == 0
+
+
+def good_step(scale, index):
+    exact = {"scale": scale, "pattern_mismatches": 0, "non_pure_pixels": 0}
+    return {"scale": scale, "gpui": scale, "file": f"scale-{index}-{scale}.png", "capture": True,
+            "aligned": exact, "offset": exact}
+
+
+def good_steps():
+    return [good_step(scale, index) for index, scale in enumerate(an.EXPECTED_SCALES, start=1)]
+
+
+def test_five_exact_steps_with_their_own_captures_pass():
+    assert an.scale_verdict(good_steps()) == {"ok": True, "problems": []}
+
+
+def test_a_failed_final_capture_fails_the_verdict():
+    steps = good_steps()
+    steps[4]["capture"] = False
+    steps[4]["aligned"] = steps[4]["offset"] = {"error": "no capture"}
+    verdict = an.scale_verdict(steps)
+    assert not verdict["ok"]
+    assert any("step 5: the capture failed" in problem for problem in verdict["problems"])
+
+
+def test_the_two_one_x_steps_must_not_share_a_capture_file():
+    steps = good_steps()
+    steps[4]["file"] = steps[0]["file"]
+    assert "two steps share one capture file" in an.scale_verdict(steps)["problems"]
+
+
+def test_missing_steps_a_wrong_gpui_scale_and_mismatched_cells_are_each_reported():
+    steps = good_steps()[:4]
+    assert not an.scale_verdict(steps)["ok"]
+    steps = good_steps()
+    steps[1]["gpui"] = 1.0
+    steps[2]["aligned"] = {"scale": 1.5, "pattern_mismatches": 7, "non_pure_pixels": 0}
+    steps[3]["offset"] = None
+    problems = " | ".join(an.scale_verdict(steps)["problems"])
+    assert "GPUI reported scale 1.0" in problems
+    assert "7 cells differ" in problems
+    assert "no result" in problems
+
+
+def test_the_command_line_exits_non_zero_when_the_scale_verdict_fails(tmp_path, capsys):
+    steps = tmp_path / "steps.jsonl"
+    write_lines = lambda rows: steps.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    write_lines(good_steps())
+    assert run_cli("scale-verdict", str(steps)) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    write_lines(good_steps()[:3])
+    assert run_cli("scale-verdict", str(steps)) == 1
