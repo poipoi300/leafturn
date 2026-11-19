@@ -114,6 +114,7 @@ dependencies = [
 name = "conformance"
 version = "0.1.0"
 dependencies = [
+ "lt-codec-worker",
  "lt-fault",
  "lt-format-api",
  "lt-format-host",
@@ -849,7 +850,9 @@ dependencies = [
 name = "lt-format-host"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "lt-format-api",
+ "memmap2",
  "rustix",
  "sha2 0.11.1",
  "tempfile",

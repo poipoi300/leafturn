@@ -8,6 +8,12 @@ publish.workspace = true
 [dependencies]
 png = "0.18.1"
 
+# The worker binaries in src/bin.
+[target.'cfg(target_os = "linux")'.dependencies]
+lt-codec-worker = { path = "../../workers/lt-codec-worker", version = "0.1.0" }
+lt-fault = { path = "../lt-fault", version = "0.1.0" }
+lt-png = { path = "../lt-png", version = "0.1.0" }
+
 [build-dependencies]
 wit-component = "0.263.0"
 
@@ -16,8 +22,8 @@ workspace = true
 
 [dev-dependencies]
 lt-fault = { path = "../lt-fault", version = "0.1.0" }
+lt-png = { path = "../lt-png", version = "0.1.0" }
 lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
 lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0" }
-lt-png = { path = "../lt-png", version = "0.1.0" }
 tempfile = "3.27.0"
 wasmtime = { version = "50.0.2", default-features = false, features = ["wat"] }

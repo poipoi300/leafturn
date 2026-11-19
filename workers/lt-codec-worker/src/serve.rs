@@ -8,14 +8,14 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 use lt_format_api::transport::Channel;
-use lt_format_api::wire::{Confinement, HostMessage, PROTOCOL_VERSION, WireError, WorkerMessage};
+use lt_format_api::wire::{
+    Confinement, HostMessage, PROTOCOL_VERSION, WORKER_FD, WORKER_FD_ENV, WireError, WorkerMessage,
+};
 use lt_format_api::{
     ByteSource, FormatProvider, FrameShape, FrameSink, MAX_READ_BYTES, ProviderError, ReadError,
     Session,
 };
 use memmap2::MmapMut;
-
-use crate::{WORKER_FD, WORKER_FD_ENV};
 
 /// A source the host passed as a read-only descriptor.
 struct FdSource {

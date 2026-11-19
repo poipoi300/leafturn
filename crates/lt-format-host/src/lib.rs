@@ -6,5 +6,7 @@ mod deadline;
 pub mod registry;
 pub mod source;
 pub mod wasm;
+#[cfg(target_os = "linux")]
+pub mod worker;
 
 pub use deadline::CallDeadlines;

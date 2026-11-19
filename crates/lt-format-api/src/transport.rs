@@ -65,10 +65,10 @@ impl Channel {
             &mut control,
             SendFlags::NOSIGNAL,
         )
-        .map_err(std::io::Error::from)?;
+        .map_err(|error| timeout_or_io(error.into()))?;
         while sent < frame.len() {
             sent += rustix::net::send(&self.stream, &frame[sent..], SendFlags::NOSIGNAL)
-                .map_err(std::io::Error::from)?;
+                .map_err(|error| timeout_or_io(error.into()))?;
         }
         Ok(())
     }
@@ -152,6 +152,7 @@ impl AsFd for Channel {
 fn timeout_or_io(error: std::io::Error) -> WireError {
     match error.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => WireError::Timeout,
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => WireError::Closed,
         _ => WireError::Io(error),
     }
 }

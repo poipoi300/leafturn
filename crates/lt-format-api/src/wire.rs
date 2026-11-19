@@ -18,6 +18,12 @@ use crate::types::{
     ProviderInfo,
 };
 
+/// The descriptor number a supervisor places the connection on.
+pub const WORKER_FD: i32 = 3;
+
+/// The environment variable that announces [`WORKER_FD`] to the worker.
+pub const WORKER_FD_ENV: &str = "LT_WORKER_FD";
+
 /// Bumped on any incompatible message change.
 pub const PROTOCOL_VERSION: u16 = 1;
 

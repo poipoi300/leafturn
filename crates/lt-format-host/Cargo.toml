@@ -11,8 +11,10 @@ sha2 = "0.11.1"
 thiserror = "2.0.21"
 wasmtime = { version = "50.0.2", default-features = false, features = ["anyhow", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["fs", "mm", "process", "std"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+memmap2 = "0.9.12"
+rustix = { version = "1.1.6", features = ["fs", "std"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
