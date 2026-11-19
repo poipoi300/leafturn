@@ -324,6 +324,21 @@ impl Output {
         }
     }
 
+    /// Reports the playback position of a worker-master stream, unless
+    /// `generation` is stale.
+    pub fn clock(&self, generation: u32, media_us: i64) {
+        let channel = lock(&self.inner.send);
+        if generation == self.generation() {
+            self.send(
+                &channel,
+                &StreamWorker::Clock {
+                    generation,
+                    media_us,
+                },
+            );
+        }
+    }
+
     /// Reports the end of `generation`, unless it is stale.
     pub fn ended(&self, generation: u32) {
         let channel = lock(&self.inner.send);
