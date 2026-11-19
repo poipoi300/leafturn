@@ -134,6 +134,7 @@ impl ReaderView {
     /// Replace the focus regions F6 cycles. Each is a name, its binding
     /// scopes, and the handle to focus.
     pub fn set_regions(&mut self, regions: Vec<(String, Vec<String>, FocusHandle)>) {
+        let current = self.ring.current().cloned();
         let mut specs = Vec::new();
         self.handles.clear();
         self.ring_names.clear();
@@ -150,6 +151,11 @@ impl ReaderView {
             self.handles.insert(name, handle);
         }
         self.ring = FocusRing::new(specs).expect("region names are unique by construction");
+        // A rebuild (a dock resize, a tab change) must not move the ring away
+        // from the region that still holds focus.
+        if let Some(current) = current {
+            let _ = self.ring.focus(&current);
+        }
     }
 
     /// The region whose handle actually holds GPUI focus, as opposed to the one

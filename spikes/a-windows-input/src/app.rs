@@ -1615,6 +1615,48 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn resizing_a_dock_keeps_the_ring_on_the_focused_region(cx: &mut TestAppContext) {
+        let (probe, _) = setup(cx);
+        open_classic(cx, &probe);
+        let (handle, view) = reader(cx, &probe);
+        cx.update_window(handle, |_, window, cx| {
+            window.activate_window();
+            view.update(cx, |view, cx| view.cycle_focus(window, cx));
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| view.read(cx).focused_region()),
+            Some("dock.left".into())
+        );
+        let area = cx.read(|cx| probe.read(cx).area(&window_id("main")).unwrap().clone());
+        cx.update_window(handle, |_, window, cx| {
+            area.update(cx, |area, cx| {
+                area.set_dock_size(
+                    gpui_kit::component::dock::DockPlacement::Left,
+                    px(333.0),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        draw_all(cx, &probe);
+        assert_eq!(
+            cx.read(|cx| view.read(cx).focused_region()),
+            Some("dock.left".into()),
+            "the rebuilt ring must stay on the region that holds focus"
+        );
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.cycle_focus(window, cx));
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| view.read(cx).focused_region()),
+            Some("dock.right".into())
+        );
+    }
+
+    #[gpui_kit::test]
     fn each_reader_cycles_focus_only_through_its_own_panels(cx: &mut TestAppContext) {
         let (probe, _) = setup(cx);
         open_classic(cx, &probe);
@@ -2063,10 +2105,17 @@ mod tests {
         let link = dir.join("link.cbz");
         if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
             // Creating a symlink needs a privilege some accounts lack.
-            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{error}"
+            );
             return;
         }
-        assert!(open_regular_file(&link).is_err(), "the link must not be followed");
+        assert!(
+            open_regular_file(&link).is_err(),
+            "the link must not be followed"
+        );
         assert!(write_sample(&link).is_err());
     }
 
