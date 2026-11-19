@@ -162,6 +162,19 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
     for backend in ["own-zip", "zip-crate"] {
         runs.push(inv(&["nested", backend, "2", "window", "900"]));
     }
+    if with_libarchive {
+        // A RAR 5 sample stored in a ZIP (made by scripts/make_extra_fixtures.py).
+        for mode in ["window", "spool"] {
+            runs.push(inv(&[
+                "nested",
+                "libarchive-cp932",
+                "1",
+                mode,
+                "500",
+                "nested-rar.zip",
+            ]));
+        }
+    }
 
     // Natural sort of every name.
     runs.push(inv(&["sort", "zip-10k"]));
@@ -298,6 +311,19 @@ mod tests {
                 .all(|run| !run.iter().any(|part| part.starts_with("libarchive")))
         );
         assert!(with.len() > without.len());
+    }
+
+    #[test]
+    fn a_zip_holding_a_rar_is_read_through_libarchive_by_window_and_by_spool() {
+        let rar_rows = |with| {
+            plan(with)
+                .into_iter()
+                .filter(|run| run.last().map(String::as_str) == Some("nested-rar.zip"))
+                .map(|run| run[3].clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(rar_rows(false).is_empty());
+        assert_eq!(rar_rows(true), ["window", "spool"]);
     }
 
     #[test]
