@@ -94,14 +94,17 @@ impl Channel {
             self.arm(deadline)?;
             let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
             let mut control = RecvAncillaryBuffer::new(&mut space);
-            let received = retry(|| {
-                rustix::net::recvmsg(
-                    &self.stream,
-                    &mut [IoSliceMut::new(&mut header[filled..])],
-                    &mut control,
-                    RecvFlags::CMSG_CLOEXEC,
-                )
-            })?;
+            // An interrupted receive goes back through `arm`, so the
+            // remaining time shrinks instead of restarting with each signal.
+            let received = match rustix::net::recvmsg(
+                &self.stream,
+                &mut [IoSliceMut::new(&mut header[filled..])],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            ) {
+                Err(rustix::io::Errno::INTR) => continue,
+                other => other.map_err(|error| timeout_or_io(error.into()))?,
+            };
             if received.flags.contains(rustix::net::ReturnFlags::CTRUNC) {
                 return Err(WireError::Descriptors("control data truncated"));
             }
@@ -153,9 +156,8 @@ impl AsFd for Channel {
     }
 }
 
-/// Runs a socket call again when a signal interrupts it before any data
-/// moved; `SO_RCVTIMEO` makes the kernel report EINTR even for handlers
-/// installed with `SA_RESTART`.
+/// Runs a send again when a signal interrupts it before any data moved.
+/// Receives retry through `Channel::arm` instead, to keep their deadline.
 fn retry<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> Result<T, WireError> {
     loop {
         match call() {
@@ -295,6 +297,42 @@ mod tests {
             retry::<()>(|| Err(rustix::io::Errno::BADF)),
             Err(WireError::Io(_))
         ));
+    }
+
+    #[test]
+    fn signals_do_not_extend_a_receive_deadline() {
+        extern "C" fn ignore(_: libc::c_int) {}
+        // SAFETY: installs a no-op handler; SA_RESTART is what makes the
+        // kernel's EINTR on a timed socket receive surprising.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let (_host, worker) = pair();
+        let started = Instant::now();
+        let receiver = std::thread::spawn(move || {
+            worker
+                .recv::<HostMessage>(Some(Instant::now() + Duration::from_millis(200)))
+                .map(drop)
+        });
+        let thread = std::os::unix::thread::JoinHandleExt::as_pthread_t(&receiver);
+        while !receiver.is_finished() && started.elapsed() < Duration::from_secs(2) {
+            // SAFETY: the thread is alive until `is_finished`; a late signal
+            // to an exiting thread is harmless with the handler installed.
+            unsafe { libc::pthread_kill(thread, libc::SIGUSR1) };
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(receiver.join().unwrap(), Err(WireError::Timeout)));
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

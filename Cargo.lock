@@ -899,6 +899,7 @@ name = "lt-format-api"
 version = "0.1.0"
 dependencies = [
  "heck",
+ "libc",
  "postcard",
  "rustix",
  "serde",
