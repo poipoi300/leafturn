@@ -372,10 +372,19 @@ impl Shared {
         // A seek's first frame is only known to be new once the events that
         // queued before it have been applied.
         self.drain_events();
+        if !player.render.next_frame_is_new() {
+            consume();
+            return;
+        }
         let Some(generation) = self.accepting() else {
             consume();
             return;
         };
+        // libmpv does not say which timestamp a rendered frame has. Its
+        // position read before the render call is the frame's timestamp to
+        // within a millisecond while playing (measured over 232 frames); read
+        // after a blocking render it has already moved on by one frame.
+        let position = self.position_us();
         let Ok(slot) = self.output.acquire_slot(generation) else {
             consume();
             return;
@@ -383,13 +392,9 @@ impl Shared {
         let (width, height) = self.frame_size();
         let stride = self.stride;
         let first = lock(&self.seeks).take_first_frame();
-        // libmpv does not say which timestamp a rendered frame has. Its
-        // position read before the render call is the frame's timestamp to
-        // within a millisecond while playing (measured over 232 frames); read
-        // after a blocking render it has already moved on by one frame.
-        let position = self.position_us();
         // The first frame after a seek is shown at once; the rest wait for
         // the moment mpv would display them, which is what paces the stream.
+        let needs_signature = lock(&self.seeks).needs_signature();
         let rendered = self.output.write_slot(slot, |bytes| {
             player
                 .render
@@ -398,11 +403,22 @@ impl Shared {
                     for row in bytes.chunks_mut(stride).take(height as usize) {
                         fit::force_opaque(&mut row[..width as usize * 4]);
                     }
+                    needs_signature.then(|| fit::signature(bytes, stride, width, height))
                 })
         });
-        if let Err(error) = rendered {
+        let signature = match rendered {
+            Ok(signature) => signature,
+            Err(error) => {
+                self.output.abandon_slot(slot);
+                self.output.fail(ProviderError::Corrupt(error.to_string()));
+                return;
+            }
+        };
+        // A frame shown again as playback resumes is not sent twice.
+        if let Some(signature) = signature
+            && lock(&self.seeks).is_replay(signature)
+        {
             self.output.abandon_slot(slot);
-            self.output.fail(ProviderError::Corrupt(error.to_string()));
             return;
         }
         // The first frame of an exact seek is labelled with its target; the
@@ -536,6 +552,7 @@ impl Backend for Mpv {
     fn play(&mut self) {
         if let Some(run) = &self.run {
             run.shared.playing.store(true, Ordering::Release);
+            lock(&run.shared.seeks).watch_for_replays();
             // A refusal means the player is already shutting down.
             let _ = run.shared.handle().set_property("pause", "no");
         }

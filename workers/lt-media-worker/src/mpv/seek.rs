@@ -9,6 +9,9 @@
 
 use lt_format_api::stream::SeekMode;
 
+/// Frames checked for a replay after a start, a seek or a resume.
+const WATCHED: u8 = 3;
+
 /// A seek or track change waiting for its turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -39,6 +42,11 @@ pub struct Seeks {
     eof: bool,
     /// The generation `Ended` was already sent for.
     ended: Option<u32>,
+    /// The signature of the last frame sent, while replays are being watched
+    /// for.
+    last_signature: Option<u64>,
+    /// How many more frames are checked against the one before for a replay.
+    watching: u8,
 }
 
 impl Seeks {
@@ -50,6 +58,7 @@ impl Seeks {
         Self {
             accepted: Some(0),
             first_frame: Some(Some(0)),
+            watching: WATCHED,
             ..Self::default()
         }
     }
@@ -85,6 +94,8 @@ impl Seeks {
             self.first_frame = Some((request.mode == SeekMode::Exact).then_some(request.pts_us));
             self.last_label = None;
             self.eof = false;
+            self.last_signature = None;
+            self.watch_for_replays();
         }
     }
 
@@ -97,6 +108,8 @@ impl Seeks {
             self.accepted = Some(request.generation);
             self.first_frame = Some(None);
             self.last_label = None;
+            self.last_signature = None;
+            self.watch_for_replays();
         }
     }
 
@@ -125,6 +138,30 @@ impl Seeks {
             .map_or(shown_at, |last| shown_at.max(last + 1));
         self.last_label = Some(label);
         label
+    }
+
+    /// Starts checking the next few frames for a replay of the one before,
+    /// as playback resumes.
+    pub const fn watch_for_replays(&mut self) {
+        self.watching = WATCHED;
+    }
+
+    /// Whether the next frame needs a signature for [`Self::is_replay`].
+    #[must_use]
+    pub const fn needs_signature(&self) -> bool {
+        self.watching > 0
+    }
+
+    /// Whether the frame with `signature` is mpv showing the previous frame
+    /// again, as it does when playback resumes. libmpv announces it like a new
+    /// frame, and sending it would show one picture twice. Only the first
+    /// frames after a start, seek or resume are checked, so a still scene is
+    /// not thinned out in steady playback.
+    pub fn is_replay(&mut self, signature: u64) -> bool {
+        self.watching = self.watching.saturating_sub(1);
+        let replay = self.last_signature == Some(signature);
+        self.last_signature = Some(signature);
+        replay
     }
 
     /// mpv reached the end of the file.
@@ -237,6 +274,29 @@ mod tests {
         seeks.on_seek_started();
         let first = seeks.take_first_frame();
         assert_eq!(seeks.label(first, Some(7_067_000)), 7_000_000);
+    }
+
+    #[test]
+    fn a_picture_shown_again_in_the_first_frames_is_a_replay() {
+        let mut seeks = Seeks::starting();
+        // The paused first frame, then mpv announcing it again on resume.
+        assert!(seeks.needs_signature());
+        assert!(!seeks.is_replay(7));
+        assert!(seeks.is_replay(7));
+        assert!(!seeks.is_replay(8));
+        // Three frames have been checked: steady playback hashes nothing.
+        assert!(!seeks.needs_signature());
+        // A resume starts watching again and remembers the picture on show.
+        seeks.watch_for_replays();
+        assert!(seeks.needs_signature());
+        assert!(seeks.is_replay(8));
+        // A seek forgets it: the same picture after a seek is a new frame.
+        seeks.watch_for_replays();
+        seeks.request(request(1, 0, SeekMode::Exact));
+        seeks.next_to_send().unwrap();
+        seeks.on_seek_started();
+        assert!(seeks.needs_signature());
+        assert!(!seeks.is_replay(8));
     }
 
     #[test]

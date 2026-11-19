@@ -409,6 +409,32 @@ impl RenderContext {
         unsafe { sys::mpv_render_context_update(self.raw.as_ptr()) }
     }
 
+    /// Whether the frame `update` announced is a new picture, as opposed to
+    /// a redraw or a repeat of the one before. Under load libmpv asks for
+    /// redraws between pictures, and sending one would show a picture twice.
+    /// A context that cannot say counts every frame as new.
+    #[must_use]
+    pub fn next_frame_is_new(&self) -> bool {
+        let mut info = sys::mpv_render_frame_info {
+            flags: 0,
+            target_time: 0,
+        };
+        let param = sys::mpv_render_param {
+            type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_NEXT_FRAME_INFO,
+            data: ptr::from_mut(&mut info).cast::<c_void>(),
+        };
+        // SAFETY: valid context and a parameter pointing at a live struct of
+        // the type this parameter fills.
+        if unsafe { sys::mpv_render_context_get_info(self.raw.as_ptr(), param) } < 0 {
+            return true;
+        }
+        let not_new = u64::from(
+            sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REDRAW
+                | sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REPEAT,
+        );
+        info.flags & not_new == 0
+    }
+
     /// Renders the current frame as `bgr0` into `target`, `width` by
     /// `height` pixels with `stride` bytes per row, or consumes it without
     /// drawing when `target` is `None`. With `block_until_due` the call

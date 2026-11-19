@@ -46,6 +46,23 @@ pub fn force_opaque(row: &mut [u8]) {
     }
 }
 
+/// A cheap signature of a picture: a hash of every eighth row. Two renders of
+/// the same frame match; two different frames do not, short of a static scene,
+/// where sending either is the same picture anyway.
+#[must_use]
+pub fn signature(pixels: &[u8], stride: usize, width: u32, height: u32) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    for row in pixels
+        .chunks(stride.max(1))
+        .take(height as usize)
+        .step_by(8)
+    {
+        hasher.write(&row[..(width as usize * 4).min(row.len())]);
+    }
+    hasher.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +90,23 @@ mod tests {
         assert_eq!(fit(10_000, 1, 100, 100), (100, 1));
         assert_eq!(fit(0, 0, 100, 100), (1, 1));
         assert_eq!(fit(500, 500, 0, 0), (1, 1));
+    }
+
+    #[test]
+    fn a_signature_tells_pictures_apart_and_ignores_row_padding() {
+        let picture = |fill: u8, pad: u8| {
+            let mut bytes = vec![pad; 64 * 20];
+            for row in bytes.chunks_mut(64) {
+                row[..32].fill(fill);
+            }
+            bytes
+        };
+        let base = signature(&picture(1, 0), 64, 8, 20);
+        assert_eq!(base, signature(&picture(1, 9), 64, 8, 20));
+        assert_ne!(base, signature(&picture(2, 0), 64, 8, 20));
+        // A buffer shorter than its stride is hashed as far as it goes.
+        assert_eq!(signature(&[1, 2], 64, 8, 20), signature(&[1, 2], 64, 8, 20));
+        assert_ne!(signature(&[1, 2], 64, 8, 20), signature(&[1, 3], 64, 8, 20));
     }
 
     #[test]
