@@ -3,58 +3,73 @@
 ## Question
 
 Can GPUI Kit 0.10.0 (`gpui-pre =0.3.12`) draw a fast, correct, huge-image reader
-through its stock sprite atlas, and where it cannot, which rung of the escape ladder
-(PLAN §5.2) is needed? This is the plan's highest-ranked risk (PLAN §14 #1). The
-decision informs whether still images ship on rung 1, which modes need rungs 2–3,
-whether rung 4 (an upstreamable external-frame primitive, 8 engineer-week cap) is
-required, and whether the stack decision must reopen.
+through its stock sprite atlas? Where it cannot, which rung of the escape ladder
+(PLAN §5.2) is needed? This is the plan's highest-ranked risk (PLAN §14 #1). The answer
+decides four things:
 
-The first-week CBZ/CBR kill test belongs to spike A and spike C; this spike draws
-procedural and JPEG-cost-equivalent tiles, not archive members.
+- whether still images ship on rung 1;
+- which modes need rungs 2 and 3;
+- whether rung 4, an upstreamable external-frame primitive with an 8 engineer-week cap, is
+  required;
+- whether the stack decision must reopen.
+
+**First-week CBZ/CBR result:** none from this spike. The template asks spikes A and B for
+it, but no archive provider existed on this branch. This spike draws procedural tiles at
+a measured JPEG decode cost. The CBZ/CBR-on-Wayland kill test is owed by the first branch
+that has both spike A's windowing and spike C's providers (spike C has merged).
 
 ## Setup
 
 | Item | Value |
 | --- | --- |
-| Leafturn | branch `spike/b-atlas-compositor`; probe and harness binaries built from the commit "Add the spike B real-window suite" |
-| Stack | GPUI Kit 0.10.0, `gpui-pre` 0.3.12, `wgpu` 30.0.1 (GPUI's Linux renderer and `lt-fx`), Rust 1.100.0, release profile |
+| Leafturn | branch `spike/b-atlas-compositor`; probe and harness built at `e8c316f`; verification churns at `6780839` (pre-push hashes) |
+| Stack | GPUI Kit 0.10.0; `gpui-pre` 0.3.12; `wgpu` 30.0.1 (GPUI's Linux renderer and `lt-fx`); Rust 1.100.0; release profile |
 | OS | Arch Linux, kernel 7.3.4-zen2 |
-| Window system | headless sway 1.12 (wlroots, `gles2` renderer), two 2560×1440@60 Hz outputs; X11 lane through sway's own Xwayland 24.1.15; Wayland 1.26.0 |
+| Window system | headless sway 1.12 (wlroots `gles2` renderer), two outputs at 2560×1440@60 Hz or 3840×2160@60 Hz. X11 lane: sway's own Xwayland 24.1.15. Wayland 1.26.0 |
 | CPU | AMD Ryzen 9 9950X3D, 16 cores / 32 threads, up to 5.76 GHz |
 | GPU A (reference-like) | AMD Radeon 610M iGPU (RDNA2, 2 CUs), Mesa 26.2.7 RADV, `/dev/dri/renderD129`, PCI `0x13c0` |
 | GPU B (upper bound) | NVIDIA GeForce RTX 5090, driver 620.70.06, `/dev/dri/renderD128`, PCI `0x2b85` |
 | RAM | 92 GiB |
-| Storage | not exercised: tiles are procedural; decode cost is injected (below) |
+| Storage | not exercised: tiles are procedural, with an injected decode cost (below) |
 | CPU budget | the GPUI probe runs under `taskset -c 0-3,16-19` (4 cores, 8 threads), approximating PLAN §12's 4-core reference. Single-thread speed is still roughly twice a Ryzen 5 5600G's. |
-| Machine load | shared with other agents' builds; 1-, 5- and 15-minute load averages are logged every 5 s next to each run (`loadavg.txt`) |
+| Machine load | 1-minute load average during the measurement suite: median 2.0, p95 4.2, max 9.2 on 32 threads (`data/loadavg.txt.gz`) |
 
 Each GPU lane runs sway and the probe on the same GPU, so presentation never crosses
-devices. The Radeon 610M is weaker than a Ryzen 5 5600G's Vega 7 iGPU, which makes it a
+devices. The Radeon 610M is weaker than a 5600G's Vega 7 iGPU, which makes it a
 conservative stand-in for the integrated reference GPU.
 
 **Isolation.** Every window ran in a private headless sway started by
-`spikes/b-atlas-compositor/scripts/headless-session.sh`. That script uses a private
-`XDG_RUNTIME_DIR` (mode 700), unsets all inherited display variables, verifies the
-probe's `/proc/<pid>/environ` and that its windows appear in that sway's own tree, and
-tears everything down afterwards. Nothing appeared on the user's screens, and no audio
-was played.
+`spikes/b-atlas-compositor/scripts/headless-session.sh`:
+
+- a private `XDG_RUNTIME_DIR` with mode 700;
+- the command starts from an empty environment plus an allow-list (no inherited display,
+  session bus or X authority);
+- the probe's `/proc/<pid>/environ` and its window's presence in that sway's own tree are
+  verified before any capture;
+- everything is torn down afterwards.
+
+Nothing appeared on the user's screens, and no audio was played.
 
 ### Fixtures and workload
 
-- **Huge page:** a 24,000 × 16,000 pyramid (7 levels, 48 × 32 tiles at level 0) of
-  `TestCard`'s `Scene` pattern: smooth ramps, a 32 px and a 256 px grid and an XOR texture.
+- **Huge page:** a 24,000 × 16,000 pyramid of `TestCard`'s `Scene` pattern (smooth ramps,
+  a 32 px and a 256 px grid, an XOR texture). It has 7 levels and 48 × 32 tiles at
+  level 0.
 - **16 MP pages:** a 4896 × 3264 pyramid, a common 3:2 camera size.
-- **Tiles:** 510 px interiors with a 1 px gutter. Each sprite is exactly 512² BGRA (1 MiB),
-  four to a GPUI 1024² atlas page.
-- **Decode cost:** JPEG q90 decode of a 512² sprite carrying photo-like grain (148 kB per
-  sprite) measures 1.40 ms p50 and 1.55 ms p95 per sprite on one core at load 6
+- **Seam page:** a 2263 × 1627 1 px checkerboard, deliberately not a whole number of tiles.
+- **Tiles:** 510 px interiors with a 1 px gutter. Every sprite, partial edge tiles
+  included, is exactly 512² BGRA (1 MiB), four to a GPUI 1024² atlas page.
+- **Decode cost:** JPEG q90 decode of a 512² sprite with photo-like grain (148 kB per
+  sprite) measures 1.40 / 1.55 ms p50 / p95 on one core at load 6
   (`decode-cost-load6.jsonl`), or 2.01 / 2.41 ms at load 25 (`decode-cost-load25.jsonl`).
-  The probe adds `--sprite-work-us 1500` of busy CPU to its own ~2 ms procedural
-  generation, so each sprite costs about 3.5 ms. That approximates a reference-CPU JPEG
-  tile decode, which is assumed to be about 2× slower than this core.
-- **Budgets:** the defaults of `PageSettings`: 224 MiB CPU sprite cache, 256 MiB atlas per
-  window, an 8 MiB/frame upload cap, four sprite jobs in flight, 0.15 level hysteresis, and
-  previews two levels above detail.
+  The probe spins `--sprite-work-us 1500` after generating each sprite procedurally, so the
+  costs add. Each sprite measured 6.4–6.9 ms p95 per second in the churns. That is above
+  the reference-CPU JPEG decode, assumed at about 3 ms (twice this core), so latency
+  results are conservative.
+- **Budgets:** the defaults of `PageSettings`: one 224 MiB CPU sprite cache and four sprite
+  jobs per page, shared by every window showing it; 256 MiB of atlas per window; an
+  8 MiB/frame upload cap; 0.15 level hysteresis; previews two levels above detail; the top
+  level always requested first.
 
 ## Pass criteria
 
@@ -63,352 +78,415 @@ From PLAN §13 (spike B row) and §12, fixed before the runs:
 | # | Criterion | Threshold, statistic |
 | --- | --- | --- |
 | C1 | 24k × 16k tiled page, first preview | ≤ 1 s from open to every visible tile covered |
-| C2 | 24k × 16k, newly exposed tile | p95 ≤ 150 ms from exposure to detail drawn |
-| C3 | Interactive pan and zoom on a huge page | p95 CPU frame work ≤ 8 ms (≤ 4 ms stretch); ≥ 99% of present intervals ≤ 2 refresh periods |
+| C2 | 24k × 16k, newly exposed tile | p95 ≤ 150 ms from exposure to detail on screen |
+| C3 | interactive pan and zoom on a huge page | p95 CPU frame work ≤ 8 ms (≤ 4 ms stretch); ≥ 99% of present intervals ≤ 2 refresh periods |
 | C4 | 16 MP pages | first readable page (≥ 1024 px long edge) p95 ≤ 350 ms; first full viewport ≤ 600 ms |
-| C5 | 10-minute tile churn across two 2560×1440 windows | GPU and process memory plateau: no growth over the second half of the run |
-| C6 | Seams | an alternating 1 px grid shows no crack or seam at 125%, 150% and non-integer zoom |
-| C7 | Nearest-neighbour | exact at fractional zoom |
-| C8 | Drag-rotate through rung 2 | interactive at preview resolution (≥ 99% of frames within 2 refresh periods, compose p95 ≤ 33 ms), refined ≤ 250 ms after rest |
-| C9 | Rung 3 | an offscreen wgpu pass with readback at 1440p ≤ 4 ms |
-| C10 | All four lanes | Wayland, X11, macOS and Windows |
+| C5 | 10-minute tile churn across two windows | GPU and process memory plateau: no growth over the second half |
+| C6 | seams | an alternating 1 px grid shows no crack or seam at 125%, 150% and non-integer zoom |
+| C7 | nearest-neighbour | exact at fractional zoom |
+| C8 | drag-rotate via rung 2 | ≥ 99% of present intervals within 2 refresh periods while dragging; compose p95 ≤ 33 ms; refined ≤ 250 ms after rest |
+| C9 | rung 3 | an offscreen wgpu pass with readback at 1440p ≤ 4 ms |
+| C10 | all four lanes | Wayland, X11, macOS and Windows |
 
-**If it fails** (PLAN §13): ship stock atlas modes for early milestones and spend up to
-8 engineer-weeks on rung 4. If that also fails, reopen the stack or scope decision
+**Deviations, recorded before running:**
+
+- PLAN §13 asks for the churn across two 4K windows, while the spike brief said two
+  2560×1440 windows. Both were run.
+- PLAN §12's C3 names a 32k² page; the brief named 24k × 16k. Frame work depends on the
+  visible tiles, not on the page's total size, because planning enumerates only the
+  tiles covering the viewport. So the smaller page does not flatter C3.
+
+**If it fails** (PLAN §13): ship the stock atlas modes for early milestones and spend up
+to 8 engineer-weeks on rung 4. If that also fails, reopen the stack or scope decision
 before any parity UI work. The time box is 3–4 engineer-weeks.
 
 "CPU frame work" is GPUI's `Window::draw` (layout, prepaint and paint) plus its present
 (scene submission, including the atlas `write_texture` of new sprites). Both come from
-GPUI's own profiler (`FrameTimingCollector`) in the same process.
+GPUI's own profiler (`FrameTimingCollector`) in the same process. Tile latencies are
+measured to the paint that draws the detail; presentation adds at most one refresh
+period (16.7 ms), which the C2 verdict includes.
 
 ## What the pinned stack does (read in its source)
 
-These facts set the design and are verified in `gpui-pre` 0.3.12, `gpui-pre-wgpu`,
-`gpui-pre-apple` and `gpui-pre-windows`:
+Verified in `gpui-pre` 0.3.12, `gpui-pre-wgpu`, `gpui-pre-apple` and `gpui-pre-windows`:
 
-- `Window::paint_image` uploads the whole `RenderImage` on the first paint of its id in a
-  window. The wgpu atlas copies the bytes twice on the UI thread: `to_vec` in paint, then
-  `write_texture` before the frame. Uploads are per window: two windows upload the same
-  tile twice.
-- **A `RenderImage` keeps its CPU bytes after upload.** `drop_image` needs the `Arc`, so
-  every sprite resident in an atlas also costs the same bytes of RSS.
+- `Window::paint_image` uploads the whole `RenderImage` the first time a window paints
+  its id. The wgpu atlas copies the bytes twice on the UI thread: `to_vec` in paint, then
+  `write_texture` before the frame. Uploads are per window, so two windows upload the
+  same tile twice.
+- **A `RenderImage` keeps its CPU bytes after upload,** and `drop_image` needs the `Arc`.
+  Every sprite resident in an atlas therefore also costs its bytes of RSS.
 - Atlas pages are at least 1024² on wgpu, Metal and DirectX alike. A 514² sprite (512 +
-  2 px gutter) would take a whole page; a 512² sprite packs four per page.
-- All three backends sample the atlas with a linear sampler, one mip level and no clamp to
-  the sprite rectangle. Magnified edges therefore read the neighbouring allocation unless
+  2 px gutter) would take a whole page; a 512² sprite packs four to a page.
+- All three backends sample the atlas with a linear sampler, a single mip level and no
+  clamp to the sprite rectangle. Magnified edges read the neighbouring allocation unless
   the sprite carries a gutter.
 - The wgpu atlas format is `Bgra8Unorm`, not sRGB, so GPU filtering mixes encoded values.
   The CPU reference filters in linear light.
-- `paint_image` rounds both the destination (by edge) and, when the paint bounds clip the
-  image, the atlas sub-rectangle (to whole texels). Content masks are rounded outward and
-  clip in the shader. The page element clips with content masks only.
+- `paint_image` rounds the destination by edge, and rounds the atlas sub-rectangle to
+  whole texels whenever the paint bounds differ from the image bounds. Content masks are
+  floored and ceiled in f32, which can grow a mask by a pixel at some scales (110% and
+  175% measured). An empty content mask uploads a sprite and draws nothing.
 - Inactive windows are limited to about 30 fps by default (`inactive_frame_interval`), and
-  the profiler reports animation intervals only for the active window. The probe disables
-  the limit (the atlas worst case) and measures present-to-present intervals itself.
+  the profiler reports animation intervals only for the active window. The probe turns
+  the limit off (the atlas worst case) and measures present-to-present intervals itself.
 
 ## What was built
 
-- `lt-core`: pyramid geometry with exact 2^k level scales, level selection with
-  hysteresis, the frame plan, byte-budgeted LRU residency and the per-frame upload meter.
-  The frame plan draws detail tiles, clips resident finer-then-coarser fallbacks to each
-  gap, and orders requests previews first, then centre-out, then prefetch.
-  `View::snapped_to_tiles` quantises zoom so a tile span is a whole number of device
-  pixels (steps ≤ 1/255 of the zoom) and rounds the pan.
-- `lt-raster`: BGRA buffers, exact sRGB coding, a linear-light 2× downsample, gutter
-  sprites, a procedural test card and the CPU reference compositor (rung 2). The
-  compositor takes any affine map, does exact nearest or premultiplied linear-light
-  bilinear sampling, splits work into threaded bands and reads straight from the gutter
-  sprites.
-- `lt-fx`: an offscreen wgpu pass (rung 3) with sRGB textures, a three-buffer readback
-  ring and timestamp queries.
-- `lt-ui`: `PageElement`, which does stable sprite ids, upload admission under the cap,
-  planning with only drawable sprites, content-mask clipping, per-window atlas residency
-  and explicit `drop_image`. Also `PageModel` (four sprite jobs on GPUI's background
-  executor, one job per tile for every window) and the `probe` scenarios. `lt-app` gains
-  the thin `lt-render-probe` binary. Only UI crates may reach GPUI, so the probe cannot
-  live in `spikes/`.
-- `spikes/b-atlas-compositor`: `memwatch`, `decode-cost`, `rung2`, `rung3` and
-  `summarize`, plus `scripts/headless-session.sh` and `scripts/run-suite.sh`.
+- `lt-core`: pyramid geometry with exact 2^k level scales and whole-span tile footprints;
+  level selection with hysteresis; the frame plan; byte-budgeted LRU residency; and the
+  per-frame upload meter.
+  - The plan draws detail tiles. Each gap gets resident finer-then-coarser fallbacks,
+    clipped to it, and names the gap they stand in for. Requests go top tile, previews,
+    centre-out detail, then prefetch.
+  - `View::snapped_to_tiles` quantises zoom so a tile span is a whole number of device
+    pixels (steps ≤ 1/255 of the zoom) and rounds the pan.
+- `lt-raster`: BGRA buffers; exact sRGB coding; a linear-light 2× downsample; whole-span
+  gutter sprites; a procedural test card whose injected cost adds to generation.
+  - The CPU reference compositor (rung 2): any affine map, exact nearest or premultiplied
+    linear-light bilinear, threaded bands, reading straight from the sprites.
+- `lt-fx`: an offscreen wgpu pass (rung 3) that filters exactly like the reference. It has
+  four premultiplied taps, composites over a premultiplied background, uses a
+  three-buffer readback ring with distinct refusals, and records timestamp queries.
+- `lt-ui`: `PageElement` and its model.
+  - The element: stable sprite ids; upload admission under the cap, with fallback ranges
+    admitted whole; planning with only drawable sprites; inset content masks; per-window
+    atlas residency with a resident top tile; explicit `drop_image`; opt-in recording.
+  - `PageModel`: four sprite jobs on GPUI's background executor, one job per tile for
+    every window.
+  - The `probe` scenarios. `lt-app` gains the thin `lt-render-probe` binary; only UI
+    crates may reach GPUI, so the probe cannot live in `spikes/`.
+- `spikes/b-atlas-compositor`: `memwatch`, `decode-cost`, `rung2`, `rung3`, `summarize`
+  and `seams-live`, plus `scripts/headless-session.sh` and `scripts/run-suite.sh`.
 
 ## Results
 
-Raw data is in [`b-atlas-compositor/`](b-atlas-compositor/): the benchmark and seam
-records, `summary.jsonl`, and under `data/` the gzipped per-second probe records and
-memwatch samples of every run, plus load averages. The probe records
-percentiles within each one-second window. Where a run-level percentile cannot be merged
-exactly, the table reports the median and worst seconds, or an exact upper bound.
+Raw data sits beside this report in [`b-atlas-compositor/`](b-atlas-compositor/):
 
-**Measured** means measured in this setup. **Assumed** marks every number that depends
-on an assumption about other hardware.
+- the benchmark and seam records, and `summary.jsonl` from `summarize`;
+- under `data/`, the gzipped per-second probe records (with raw exposure samples),
+  memwatch samples and load averages of every run;
+- the live seam captures.
+
+Where per-second percentiles cannot be merged, the table gives the median and worst
+seconds; exposure-latency percentiles are exact. **Measured** means measured in this
+setup; **assumed** marks every number that depends on other hardware.
 
 ### Seams and nearest-neighbour (C6, C7)
 
 `crates/lt-ui/tests/seams.rs` draws every case twice through GPUI's real wgpu renderer
-and reads both back pixel for pixel: once as tiles, once as one unsplit `RenderImage`
-with the same transform. Any difference is therefore an artefact of tiling. The window
-scale factor is 2.0 (the headless platform's fixed value); device magnifications cover
-the 125%, 150% and non-integer cases. The seam band is the two pixels at each tile edge.
+and reads both back pixel for pixel.
 
-| Variant (both GPUs, both patterns, zooms 0.6, 0.8, 1.0, 1.25, 1.37, 1.5, 2.0) | Seam max | Interior max | Cracks |
+- **Tiled:** the 2263 × 1627 page through the page element.
+- **Unsplit:** the same level texels as one image, padded like the sprites, with the same
+  transform and the same clip.
+
+Every difference is therefore an artefact of tiling. Image edges and partial tiles are
+included, and zooms 0.4 and 0.3 draw level 1. The seam band is the two pixels at each
+tile edge. The headless window's scale factor is fixed at 2.0.
+
+| Variant (both GPUs, both patterns, zooms 0.3–2.0) | Seam max | Interior max | Cracks |
 | --- | --- | --- | --- |
-| **510 + 1 px gutter, snapped view (shipped)** | **2** (RTX 5090), **1** (610M) | 2 | **0** |
-| 510 + 1 gutter, unsnapped | 102 at 1.25, 93 at 1.37 | 108 | 0 |
-| 512, no gutter, snapped | 60 at 2.0, 59 at 1.37, 46 at 1.25 | 2 | 0 |
-| 512, no gutter, unsnapped | 179 | 237 | 0 |
+| **510 + 1 px gutter, snapped view (shipped)** | **2** (RTX 5090), **1** (610M) | **2** | **0** |
+| 510 + 1 gutter, unsnapped | 110 at 1.37 | 120 | 0 |
+| 512, no gutter, snapped | 72 at 1.5 | 2 | 0 |
+| 512, no gutter, unsnapped | 170 | 255 | 0 |
 
-Values are 8-bit codes on a 1 px checkerboard and the smooth scene
-(`seams-0x2b85.jsonl`, `seams-0x13c0.jsonl`, 56 configurations each).
+Values are 8-bit codes (`seams-0x2b85.jsonl`, `seams-0x13c0.jsonl`, 72 configurations
+each). The test now asserts the shipped row stays within 3 codes everywhere.
 
-- Without the snap, each tile's content shifts by up to half a device pixel wherever a
-  tile spans a fractional number of pixels (1.25×, 1.37×). That breaks tile interiors
-  too, not just seams.
-- Without the gutter, magnified edges blend in whichever sprite sits next to it in the
+- **Without the snap**, each tile's content shifts by up to half a device pixel wherever a
+  tile spans a fractional number of pixels.
+- **Without the gutter**, magnified edges blend in whichever sprite sits next to it in the
   atlas.
-- Live sway outputs at 125% and 150% (fractional-scale protocol, AMD) showed zero
-  background pixels inside the page in their captures.
+- **Before the whole-span fix** (review R3), partial edge tiles were stretched even in
+  snapped views. The test now covers them.
 
-Nearest-neighbour at 1.37× through the CPU compositor, drawn 1:1, reads back
+**Live, at real output scales.** The probe's `seams` scenario draws the tiled page in one
+window and the unsplit reference in the other, on a headless sway output at 125% or 150%
+(the fractional-scale path). `seams-live` then compares the `grim` captures
+(`seams-live.jsonl`):
+
+| Output scale, zoom (level) | GPU | Seam max | Interior max | Cracks | Pixels |
+| --- | --- | --- | --- | --- | --- |
+| 125%, 1.37 (L0) | 610M | 1 | 2 | 0 | 3,686,400 |
+| 125%, 1.37 (L0) | RTX 5090 | 2 | 2 | 0 | 3,686,400 |
+| 150%, 1.37 (L0) | 610M | 1 | 2 | 0 | 3,684,960 |
+| 125%, 0.4 (L1) | 610M | 0 | 0 | 0 | 589,155 |
+| 150%, 0.4 (L1) | 610M | 0 | 0 | 0 | 589,155 |
+
+Under X11, sway scales Xwayland clients from 1×, so fractional seams are only a Wayland
+question.
+
+**Nearest-neighbour.** At 1.37× through the CPU compositor, drawn 1:1, the readback is
 **bit-identical** (0 of 921,600 pixels differ). The stock atlas cannot do nearest at all,
 because its only sampler is linear.
 
-**C6 pass, C7 pass via rung 2 (measured, Linux wgpu).**
+**C6 pass, C7 pass via rung 2 (measured, Linux wgpu, both GPUs).**
 
 ### Rung 2: CPU compositor drag-rotate (C8)
 
-Headless benchmark: 24k × 16k page fitted to 2560×1440, turning 1.5° per frame, bilinear
-in linear light, 120 frames per row (`rung2.jsonl`).
+Headless benchmark: the 24k × 16k page fitted to 2560×1440, turning 1.5° per frame,
+bilinear in linear light, 120 frames per configuration (`rung2.jsonl`).
 
 | Output | Level | 4 threads p50 / p95 / max (ms) | 32 threads p50 / p95 (ms) |
 | --- | --- | --- | --- |
-| 2560×1440 (refine) | 3 | 49.1 / 55.3 / 58.2 | 12.7 / 14.8 |
-| 1280×720 (preview ½) | 4 | 12.2 / 13.7 / 16.0 | 3.1 / 3.6 |
-| 854×480 (preview ⅓) | 5 | 5.4 / 6.1 / 6.7 | 1.5 / 1.9 |
+| 2560×1440 (refine) | 3 | 47.2 / 51.4 / 52.7 | 9.6 / 11.2 |
+| 1280×720 (preview ½) | 4 | 11.8 / 13.1 / 13.6 | 2.6 / 2.9 |
+| 854×480 (preview ⅓) | 5 | 5.2 / 5.9 / 6.5 | 1.2 / 1.5 |
 
-In a real window (`rotate-half-amd`, Wayland, AMD, 4 compositor threads, probe pinned to
+In a real window (`rotate-half-amd`: Wayland, AMD, 4 compositor threads, probe pinned to
 4 cores):
 
-- About 60 composites per second during the drag; per-second compose p95 was 14.5–18.5 ms
-  in drag seconds.
-- 0 of 3,398 present intervals exceeded two refresh periods; the worst interval was
-  28.8 ms.
-- Refine after rest: p50 56.6 ms, max 104.6 ms (11 rests).
-- Painting each new 3.5 MiB frame: paint p95 0.07 ms, present p95 0.28 ms (median
-  seconds).
+- about 62 composites per second while dragging;
+- per-second compose p95 of 15.6 ms median and 17.4 ms worst over 48 drag seconds;
+- 0 of 3,420 present intervals over 2 refresh periods (worst 22.1 ms);
+- refine after rest: 60.0 ms p50 and 60.7 ms max (11 rests);
+- painting each new 3.5 MiB frame: present p95 0.26 ms median, 0.30 ms worst.
 
-At ⅓ scale, refine max was 57.8 ms and compose p95 7.5 ms.
+At ⅓ scale, compose p95 was 7.3 ms (median second) and refine 60.5 ms max.
 
-**C8 pass at ½ preview on this CPU (measured).** Assumed for the reference 4-core CPU at
-about half the single-thread speed: preview compose ≈ 28 ms, which still lands within two
-refresh periods; refine ≈ 110–210 ms, under 250 ms. The ⅓ preview leaves margin.
+**C8 pass at ½ preview (measured).** Assumed for a reference 4-core CPU at about half the
+single-thread speed: preview compose ≈ 31–35 ms, which is at the 2-period edge, so the ⅓
+preview is the reference fallback; refine ≈ 120 ms, under 250 ms.
 
 ### Rung 3: offscreen wgpu pass with readback (C9)
 
-Same workload; 120 frames after a warm-up; latency is from submission until the pixels are
-in CPU memory (`rung3-*.jsonl`).
+Same workload; 120 frames after a warm-up. Latency runs from submission until the pixels
+are in CPU memory (`rung3-*.jsonl`).
 
 | Adapter | Output | GPU pass p95 | Pass + readback p50 / p95 / max | Pipelined interval p95 |
 | --- | --- | --- | --- | --- |
-| RTX 5090 (Vulkan) | 2560×1440 | 0.01 ms | 0.82 / **0.96** / 1.06 ms | 0.97 ms |
-| Radeon 610M (RADV) | 2560×1440 | 0.63 ms | 1.85 / **2.50** / 3.42 ms | 1.61 ms |
-| RTX 5090 | 1280×720 | 0.004 ms | 0.25 / 0.33 ms | 0.31 ms |
-| Radeon 610M | 1280×720 | 0.15 ms | 0.44 / 0.56 ms | 0.41 ms |
+| RTX 5090 (Vulkan) | 2560×1440 | 0.01 ms | 0.77 / **0.88** / 0.99 ms | 0.67 ms |
+| Radeon 610M (RADV) | 2560×1440 | 1.05 ms | 2.23 / **2.50** / 3.78 ms | 1.84 ms |
+| RTX 5090 | 1280×720 | 0.004 ms | 0.24 / 0.27 ms | 0.20 ms |
+| Radeon 610M | 1280×720 | 0.27 ms | 0.56 / 0.76 ms | 0.45 ms |
 
-Output agrees with the CPU reference to within 3 codes on more than 99.5% of pixels.
-Nearest disagrees only where f32 and f64 split a boundary (`crates/lt-fx/tests`).
+Output matches the CPU reference within 3 codes on more than 99.5% of pixels, for opaque
+and translucent sources over a translucent background (`crates/lt-fx/tests`). The only
+other differences are where f32 and f64 disagree on an edge pixel.
 
-**C9 pass on both GPUs (measured).** The readback then re-enters GPUI as a new
-`RenderImage`: 14 MiB per 1440p frame, more than the 8 MiB upload cap. A full-resolution
-rung-3 frame therefore takes two frames to appear unless that path gets its own allowance.
+**C9 pass on both GPUs (measured).** A readback re-enters GPUI as a new `RenderImage`:
+14 MiB per 1440p frame, more than the 8 MiB upload cap. A full-resolution rung-3 frame
+therefore takes two frames to appear unless that path gets its own allowance.
 
 ### Huge and 16 MP pages (C1, C2, C4)
 
-Cold opens repeat for the run's whole duration: each one gets a new model, an empty CPU
-cache and an empty atlas, at fit-to-window (`open-*`). Each sprite costs about 3.5 ms: the
-test card's ~2 ms plus 1.5 ms of injected work, the measured p95 JPEG q90 decode of a
-grainy 512² sprite on this CPU.
+Cold opens repeat for the run's duration: each one gets a new model, an empty CPU cache
+and an empty atlas, at fit-to-window (`data/open-*`). The latency columns show p50 / p95 /
+max.
 
-| Scenario | Opens | First preview p50 / p95 / max | First full viewport p50 / p95 / max |
+| Scenario | Opens | First preview (ms) | First full viewport (ms) |
 | --- | --- | --- | --- |
-| 24k × 16k, AMD | 389 | 17 / **49** / 65 ms | 65 / 88 / 132 ms |
-| 24k × 16k, NVIDIA | 266 | 17 / 49 / 65 ms | 65 / 65 / 67 ms |
-| 16 MP, AMD | 446 | 33 / 34 / 49 ms | 33 / **67** / 118 ms |
-| 16 MP, NVIDIA | 302 | 33 / 33 / 37 ms | 33 / 50 / 83 ms |
+| 24k × 16k, 610M | 399 | 16 / **17** / 21 | 64 / **65** / 68 |
+| 24k × 16k, RTX 5090 | 264 | 17 / 17 / 22 | 65 / 65 / 69 |
+| 16 MP, 610M | 430 | 16 / 16 / 22 | 48 / **49** / 53 |
+| 16 MP, RTX 5090 | 284 | 17 / 17 / 21 | 49 / 49 / 65 |
 
-Newly exposed tiles during the two-window churn (8,347–8,370 tiles per 10-minute run):
+Newly exposed tiles during the two-window churns, measured exactly from the raw samples,
+to paint:
 
-- Per-second p95 had a median of 48–49 ms; the 95th percentile of per-second p95s was
-  113–117 ms.
-- At most 1.4% (AMD Wayland), 0.3% (NVIDIA) and 2.5% (X11) of tiles took longer than
-  150 ms. That is an exact upper bound: it counts every tile in any second whose maximum
-  exceeded 150 ms.
-- In the 1,500 px/s pan at 100%, prefetch kept ahead: 8 of 3,728 frames had any missing
-  detail.
+| Churn | Exposed tiles | p50 | p95 | max |
+| --- | --- | --- | --- | --- |
+| 2560×1440, Wayland, 610M (30 min) | 25,385 | 33 ms | **97 ms** | 169 ms |
+| 2560×1440, Wayland, RTX 5090 | 8,345 | 34 ms | **98 ms** | 130 ms |
+| 2560×1440, X11, 610M | 8,334 | 35 ms | **101 ms** | 150 ms |
+| **3840×2160, Wayland, 610M** | 14,788 | 49 ms | **177 ms** | 273 ms |
 
-- **C1 pass (measured)** for a pyramidal tiled source. **C2 pass (measured).**
-- **C4:** the atlas path itself passes, at 67 ms p95 to the full viewport (measured). But
-  an ordinary 16 MP JPEG must decode whole before any tile exists. That takes 147 ms p50
-  and 160 ms max on this core, at load 25, for a grainy 4896×3264 q90 page
-  (`decode-cost-load25.jsonl`), so
-  the full viewport arrives around 230 ms here (measured components).
-  - Assumed at the reference CPU's ~2× decode time: about 390 ms. That passes "first full
-    viewport ≤ 600 ms" but misses "first readable ≤ 350 ms".
-  - The preview level here is 612 px, below §12's 1024 px "readable", so the readable view
-    arrives with full detail.
+In the serpentine pan at 100% and 1,500 px/s, prefetch stayed ahead: no frame in 90 s had
+missing detail.
+
+- **C1 pass (measured)** for a pyramidal tiled source.
+- **C2 pass at 2560×1440** (≤ 118 ms including the frame to present). **C2 fails at two
+  4K windows:** p95 177 ms to paint.
+  - The 4K churn deferred about 25,600 uploads, against about 8,800 at 1440p. The 8 MiB
+    cap and the four shared sprite jobs both saturate.
+  - PLAN §5.1 already anticipates adapting the cap ("start at 8 MiB and 2 ms, then
+    adapt"). That adaptation, and a per-display-size decode allowance, are follow-ups.
+- **C4:** the atlas path passes, with the full viewport at 49 ms p95 (measured). But an
+  ordinary 16 MP JPEG must decode whole before any tile exists: a grainy 4896×3264 q90
+  page takes 147 ms p50 and 160 ms max on this core, at load 25.
+  - Here the full viewport arrives around 200 ms (measured components).
+  - Assumed for the reference CPU's roughly 2× decode time: about 350 ms. That passes
+    "full viewport ≤ 600 ms" and sits at the 350 ms "readable" line.
+  - The preview here (the top level, then level 3 at 612 px) is below §12's 1024 px
+    "readable", so the readable view arrives with full detail.
   - Decode-time scaling or region decode (spike C), or a preview one level finer, is
-    needed. The atlas is not the bottleneck.
+    needed for margin. The atlas is not the bottleneck.
 
 ### CPU frame work and pacing (C3)
 
-From the three 10-minute two-window churns (`Window::draw` and present from GPUI's
-profiler; 1,190 window-seconds each after a 5 s warm-up):
+GPUI's profiler, per window-second, after a 5 s warm-up:
 
-| Lane | Draw p95, median / worst second | Draw max, worst | Present p95, worst second | Seconds with draw + present p95 > 8 ms | Intervals > 2 refresh periods |
-| --- | --- | --- | --- | --- | --- |
-| Wayland, 610M | 0.11 / 4.50 ms | 15.3 ms | 3.9 ms | 0 | 1 of 73,850 |
-| Wayland, RTX 5090 | 0.11 / 3.20 ms | 11.4 ms | 5.3 ms | 0 | 4 of 73,323 |
-| X11 (Xwayland), 610M | 0.11 / 4.46 ms | 10.7 ms | 4.0 ms | 1 | 1 of 71,369 |
+| Churn | Window-seconds | Draw p95, median / worst second | Draw max, worst | Present p95, worst | Seconds with draw + present p95 > 8 ms | Intervals > 2 refresh periods |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2560, Wayland, 610M (30 min) | 3,590 | 0.10 / 3.68 ms | 11.3 ms | 3.1 ms | 0 | 2 of 223,093 |
+| 2560, Wayland, RTX 5090 | 1,190 | 0.11 / 1.34 ms | 2.0 ms | 0.8 ms | 0 | 0 of 73,418 |
+| 2560, X11, 610M | 1,190 | 0.11 / 7.33 ms | 10.6 ms | 3.9 ms | 1 | 0 of 71,363 |
+| 3840, Wayland, 610M | 1,190 | 0.14 / 1.68 ms | 3.0 ms | 0.8 ms | 0 | 0 of 73,983 |
 
-Each churn uploaded about 24 GiB: roughly 24,600 sprites, at most 8.0 MiB in any frame.
-The cap deferred about 11,900 uploads and residency evicted about 24,300 sprites. Each
-window's atlas peaked at its 256 MiB budget.
+Each 10-minute 1440p churn uploaded about 24 GiB in roughly 24,800 sprites, never more
+than 8.0 MiB in a frame. Every window's atlas peaked at its 256 MiB budget.
 
-**C3 pass, including the 4 ms stretch in every second's median and in all but a few
-worst seconds (measured).**
+**Holes.** In the suite runs, background showed through 0.56–0.68% of frames. In those
+frames a gap had no drawable stand-in, and the probe records them as uncovered frames.
+Pinning the top tile in each window's atlas removed them. Two verification churns on the
+final build (`data/verify-churn-*`: 10 minutes each, AMD Wayland, 1440p and 4K) drew
+**0 uncovered frames in 74,000 and 74,045**. Exposure p95 (97 ms and 177 ms), pacing (0
+late intervals) and GPU memory (flat) matched the suite.
 
-### Ten-minute churn memory (C5)
+**C3 pass (measured).** Every second's median meets the 4 ms stretch. On the AMD lanes, 6
+and 9 seconds out of 3,590 and 1,190 exceeded 4 ms for draw plus present.
+
+### Memory under churn (C5)
 
 memwatch sampled every 5 s: resident amdgpu VRAM plus GTT from DRM fdinfo; NVIDIA
 per-process graphics memory from `nvidia-smi`.
 
-| Lane | GPU memory, minute 1 → minutes 2–10 | GPU slope, second half | RSS band after minute 1 | RSS slope, second half |
+| Churn | GPU memory: first minute → rest | GPU slope, second half | RSS: first → last minute (peak) | RSS slope, second half |
 | --- | --- | --- | --- | --- |
-| Wayland, 610M | 846 → **922 MiB flat** | 0 MiB/min | minute means 841–868, peak 884 MiB | +4.3 MiB/min |
-| Wayland, RTX 5090 | 804 → **884 MiB flat** | 0 MiB/min | minute means 781–814, peak 866 MiB | +4.9 MiB/min |
-| X11, 610M | 809 → **884 MiB flat** | 0 MiB/min | minute means 769–843, peak 859 MiB | +1.7 MiB/min |
+| 2560, Wayland, 610M, 30 min | 842 → 922 MiB (922–930 after minute 3) | 0 MiB/min | 698 → 807 MiB (824) | +0.8 MiB/min |
+| 2560, Wayland, RTX 5090 | 799 → 884 MiB (peak 892) | 0 MiB/min | 707 → 814 MiB (841) | +3.8 MiB/min |
+| 2560, X11, 610M | 804 → 888 MiB | 0 MiB/min | 690 → 781 MiB (798) | +2.5 MiB/min |
+| 3840, Wayland, 610M | 1,235 → 1,252 MiB (peak 1,315) | 0 MiB/min | 719 → 802 MiB (815) | +1.4 MiB/min |
 
-To separate drift from a leak, a 30-minute run on the AMD Wayland lane
-(`data/churn-30min-wayland-amd`) used the same settings:
+- **GPU memory plateaus** within the first minutes on every lane and stays within a few
+  MiB thereafter.
+  - The driver total (0.9 GiB for two 1440p windows, 1.25 GiB at 4K) is far above the
+    2 × 256 MiB of sprites the page tracks. The rest is swapchains, partially filled 1024²
+    atlas pages and driver allocations: the gap PLAN §4.4 said needs separate
+    measurement.
+- **RSS stays bounded but drifts.** In the 30-minute run it stayed within 764–824 MiB
+  after minute 3, with 3-minute means rising from 787 to 813 MiB. The slope is
+  +0.6–0.8 MiB/min from minute 10 on.
+  - GPUI's frame-timing ring buffer, enabled for the probe, grows to its 16 MiB cap over
+    this time and explains part of it.
+  - RSS sits near §12's 900 MiB process gate because atlas-resident sprites are also
+    held in RAM.
 
-- Resident GPU memory stayed at exactly 922 MiB from minute 3 to minute 30.
-- RSS stayed between 754 and 849 MiB; its 3-minute means went from 775 MiB (minutes 3–6) to
-  809 MiB (minutes 27–30).
-- The RSS slope over minutes 10–30 is +0.8 MiB/min, and +1.1 MiB/min over minutes 15–30:
-  about 34 MiB in 24 minutes.
-
-GPUI's frame-timing ring buffer, enabled for the probe, grows to its 16 MiB cap over this
-time and accounts for at most half of that. The rest is unexplained, plausibly allocator
-fragmentation from about 2.4 sprite-sized allocations per frame.
-
-GPU memory plateaus within the first minute and stays flat to the byte. The driver total
-(about 0.9 GiB) is larger than the 2 × 256 MiB of sprites the page tracks. The difference
-is swapchains, partially filled 1024² atlas pages and driver allocations: the gap PLAN §4.4
-said needs measuring separately.
-
-RSS sits at about 0.8–0.87 GiB because atlas-resident sprites are also held in RAM (see
-above). That is near §12's 900 MiB process gate, from one 24k × 16k page in two windows
-alone.
-
-**C5: GPU memory plateaus (measured).** RSS stays bounded within a 95 MiB band over 30 minutes
-but drifts by about 1 MiB/min; that is not yet shown to be a plateau (follow-up below).
+**C5: GPU memory plateaus, at 1440p and at 4K (measured). RSS is bounded over 30 minutes
+but not shown to be flat** (follow-up).
 
 ### All lanes (C10)
 
 Linux Wayland and Linux X11 (via Xwayland) were measured on two GPUs. macOS and Windows
-were not run: no hardware was available here. The design below covers them. CI builds the
-probe on both through the existing portable job once this branch is on a pull request.
+were not run: no hardware was available here. The design below covers them.
+
+- **Windows:** `cargo check --locked --target x86_64-pc-windows-msvc --all-targets` passes
+  locally for lt-app, lt-ui, lt-fx and the harness.
+- **macOS:** the same check stops in GPUI's own `gpui-pre-apple` build script, which needs
+  the Apple SDK to stitch its Metal shaders. Only the macOS runner can build it.
+- CI's portable job builds and tests both platforms on the pull request.
 
 ## Decision
 
 | # | Criterion | Outcome |
 | --- | --- | --- |
-| C1 | 24k × 16k first preview ≤ 1 s | **Pass** on Linux (p95 49 ms, pyramidal source) |
-| C2 | newly exposed tile p95 ≤ 150 ms | **Pass** on Linux (≤ 2.5% of tiles over 150 ms) |
-| C3 | CPU frame work p95 ≤ 8 ms; ≥ 99% of intervals within 2 periods | **Pass** on Linux (≥ 99.99%) |
-| C4 | 16 MP pages | **Pass** for the atlas path; the reference-machine "readable ≤ 350 ms" depends on decode (spike C) |
-| C5 | 10-minute churn plateaus | **Pass** for GPU memory (flat to the byte over 30 min); RSS bounded but drifting about 1 MiB/min, not yet closed |
-| C6 | seams at 125%, 150% and non-integer zoom | **Pass**, provided views are snapped and sprites carry a gutter |
+| C1 | first preview ≤ 1 s | **Pass** on Linux (p95 17 ms, pyramidal source) |
+| C2 | newly exposed tile p95 ≤ 150 ms | **Pass** at 2560×1440 (97–101 ms to paint); **fail** at two 4K windows (177 ms) |
+| C3 | CPU frame work p95 ≤ 8 ms; ≥ 99% of intervals within 2 periods | **Pass** (≥ 99.999%) |
+| C4 | 16 MP pages | **Pass** for the atlas path (49 ms); the reference-CPU "readable ≤ 350 ms" depends on decode (spike C) |
+| C5 | churn plateau | **Pass** for GPU memory at 1440p and 4K; RSS bounded, about 1 MiB/min drift not yet closed |
+| C6 | seams at 125%, 150% and non-integer zoom | **Pass**, headless and live, provided views are snapped and sprites carry a gutter |
 | C7 | exact nearest-neighbour | **Pass via rung 2**; impossible on the stock atlas |
-| C8 | drag-rotate interactive via rung 2 | **Pass** at ½ preview on this CPU; the ⅓ preview is the reference-CPU fallback |
-| C9 | offscreen wgpu pass ≤ 4 ms at 1440p | **Pass** (0.96 ms RTX 5090, 2.50 ms Radeon 610M, p95) |
-| C10 | four lanes | **Inconclusive**: Wayland and X11 measured; macOS and Windows not run |
+| C8 | drag-rotate via rung 2 | **Pass** at ½ preview on this CPU; ⅓ preview is the reference-CPU fallback |
+| C9 | offscreen pass ≤ 4 ms at 1440p | **Pass** (p95 0.88 ms RTX 5090, 2.50 ms Radeon 610M) |
+| C10 | four lanes | **Inconclusive:** Wayland and X11 measured; macOS and Windows not run |
 
-What ships where:
+**Rung 1, the stock atlas, ships** still images, axis-aligned pan and zoom, and spreads
+(two placements in one plan, unmeasured as such). Each condition below is measured
+above; dropping either of the first two produces visible seams:
 
-- **Rung 1, the stock atlas, ships** still images, axis-aligned pan and zoom, and spreads,
-  under four conditions:
-  - 512² sprites (510 px interiors plus a 1 px gutter);
-  - exact power-of-two levels with views snapped to the tile grid;
-  - content-mask clipping;
-  - app-owned per-window residency with explicit `drop_image`, under an 8 MiB per-frame
-    upload cap.
+- 512² whole-span sprites (510 px interiors plus a 1 px gutter);
+- power-of-two levels, with views snapped to the tile grid;
+- inset content masks;
+- an always-resident top tile;
+- app-owned per-window residency with explicit `drop_image`, under an upload cap.
 
-  Each condition is measured above; dropping either of the first two produces visible
-  seams.
-- **Rung 2, the CPU compositor in `lt-raster`, is required** for:
-  - free rotation: a ½ or ⅓ preview while dragging, refined at rest;
-  - exact nearest at fractional zoom, presented 1:1;
-  - final sampling filtered in linear light, which the gamma-space atlas cannot do;
-  - export and print.
-- **Rung 3 is viable** as the accelerator for effects and 3D, and as an alternative for
-  rotation on machines with a GPU. Its pass meets the 4 ms gate with room to spare.
-  Sustained full-resolution results still pay a full upload through the atlas each frame.
-- **Rung 4 is not required for still images.** Nothing in spike B's scope needed an
-  external-frame primitive. It stays reserved for sustained video, 4K and smooth animated
-  full-resolution transforms (spike E). Under PLAN §13 none of its 8 weeks is spent now.
-- **The stack decision does not reopen.** The stock paths meet the still-image budgets on
-  Linux with margin. The open risk moves to macOS and Windows, whose renderers (Metal,
-  DirectX 11) are separate code. The snapping and clipping they need is shared in GPUI's
-  `window.rs`.
-- **GPU budget (PLAN §4.4 asked spike B to decide):**
-  - 256 MiB of tracked sprites, shared across windows, as the default; 96 MiB in the
-    low-memory profile.
-  - The driver adds about 0.35 GiB per two windows on top of the tracked sprites, and
-    every resident sprite also costs the same RSS. So 256 MiB per window, as measured
-    here, is the upper end.
+At two 4K windows the fixed 8 MiB cap and four sprite jobs miss the exposure budget. The
+mechanism is sound; the cap needs the adaptation PLAN §5.1 already plans.
 
-Phase 1 may build the page element on rung 1 with rung 2 behind it.
+**Rung 2, the CPU compositor in `lt-raster`, is required** for:
+
+- free rotation: a ½ or ⅓ preview while dragging, refined at rest;
+- exact nearest at fractional zoom, presented 1:1;
+- final sampling filtered in linear light, which the gamma-space atlas cannot do;
+- export and print.
+
+**Rung 3 is viable** as the accelerator for effects and 3D, and as an alternative for
+rotation on machines with a GPU. It agrees with rung 2 within filter precision, including
+alpha. Sustained full-resolution results still pay an upload through the atlas each
+frame.
+
+**Rung 4 is not required for still images.** Nothing in spike B's scope needed an
+external-frame primitive. It stays reserved for sustained video, 4K and smooth animated
+full-resolution transforms (spike E). None of its 8 weeks is spent now.
+
+**The stack decision does not reopen.** The stock paths meet the still-image budgets on
+Linux at 1440p with margin. The open risks are:
+
+- macOS and Windows, whose renderers (Metal, DirectX 11) are separate code. The snapping
+  and clipping they need is in GPUI's shared `window.rs`; their atlas pages and samplers
+  match wgpu.
+- Upload pacing at 4K.
+
+**GPU budget (PLAN §4.4 asked spike B to decide):**
+
+- default: 256 MiB of tracked sprites, shared across windows;
+- low-memory profile: 96 MiB;
+- the driver adds about 0.35 GiB for two windows on top of the tracked sprites, and every
+  resident sprite also costs its bytes of RSS, so 256 MiB per window, as measured here,
+  is the upper end.
+
+Phase 1 may build the page element on rung 1, with rung 2 behind it.
 
 ## Measurement still owed on macOS and Windows
 
-Run the same probe and scenarios: `lt-render-probe` has no platform code. Use the
-reference machines from PLAN §12: an Apple M1 with 16 GiB, and a Windows machine with a
-4-core CPU and integrated GPU (Ryzen 5 5600G class).
+Run the same probe and scenarios: `lt-render-probe` has no platform code. Use PLAN §12's
+reference machines: an Apple M1 with 16 GiB, and a Windows machine with a 4-core CPU and
+integrated GPU (Ryzen 5 5600G class).
 
 1. **Seams.** Enable `crates/lt-ui/tests/seams.rs` on macOS: GPUI's headless renderer
    there is Metal (`MetalHeadlessRenderer`), so the same tiled-versus-unsplit comparison
-   runs as-is. Windows has no headless renderer in `gpui-pre` 0.3.12. Use a real window
-   and capture it with Windows.Graphics.Capture, or upstream a DirectX headless renderer.
-2. **Memory.** Replace memwatch's Linux sources: on macOS, `footprint` or
-   `proc_pid_rusage` for RSS and `MTLDevice.currentAllocatedSize` logged by the probe; on
-   Windows, the `\GPU Process Memory(pid_*)\Dedicated Usage` and `Shared Usage` counters
-   and the working set.
-3. **Isolation.** On macOS use a dedicated user session or a VM display, never the
-   user's desktop. On Windows use a VM or a second desktop.
+   runs as is. Windows has no headless renderer in `gpui-pre` 0.3.12. Run the probe's
+   `seams` scenario in a real window and capture it with Windows.Graphics.Capture, or
+   upstream a DirectX headless renderer.
+2. **Memory.** Replace memwatch's Linux sources:
+   - macOS: `footprint` or `proc_pid_rusage` for RSS, and `MTLDevice.currentAllocatedSize`
+     logged by the probe;
+   - Windows: the `\GPU Process Memory(pid_*)\Dedicated Usage` and `Shared Usage` counters
+     and the working set.
+3. **Isolation.** macOS: a dedicated user session or a VM display, never the user's
+   desktop. Windows: a VM or a second desktop.
 4. **Backend-specific questions.**
    - The Metal and DirectX atlases also use 1024² pages and linear samplers (verified in
-     source), so the gutter and snap carry over. Upload paths (`replaceRegion`,
+     source), so the gutter and the snap carry over. Upload paths (`replaceRegion`,
      `UpdateSubresource`) and atlas texture formats differ and must be timed.
-   - On Windows, check DPI changes mid-drag (PLAN §10); they re-snap every tile.
-5. **Pass rule.** The same criteria C1–C9. Record hardware, driver and OS build as in the
-   setup table.
+   - Windows: test DPI changes mid-drag (PLAN §10), which re-snap every tile.
+5. **Pass rule.** The same criteria C1–C9, recording hardware, driver and OS build as in
+   the setup table.
 
 ## Follow-ups
 
 | Item | Owner | Close when |
 | --- | --- | --- |
 | Run the probe suite on macOS (M1) and Windows (4-core iGPU) | platform owners | C1–C9 measured on both; this report gains two lanes |
-| Build the probe on macOS and Windows in CI | this PR | the portable job is green once the branch is on a pull request |
-| RSS doubles atlas-resident sprites, because `RenderImage` keeps its bytes | renderer owner | an upstream GPUI API that uploads from a callback or releases CPU bytes, or the budget split recorded in §4.4 |
-| The atlas filters in gamma space (`Bgra8Unorm`) | renderer owner | rung-2 refine is the quality path; or upstream an sRGB atlas format option |
+| Exposure p95 at two 4K windows (177 ms) | renderer owner | an adaptive upload cap and decode allowance meet 150 ms at 4K in `churn-4k` |
+| RSS drifts about 1 MiB/min during churn | renderer owner | a 60-minute churn with GPUI tracing off shows a flat RSS, or a heap profile finds the source |
+| RSS duplicates atlas-resident sprites, because `RenderImage` keeps its bytes | renderer owner | an upstream GPUI API that uploads from a callback or releases CPU bytes, or the budget split recorded in §4.4 |
+| The atlas filters in gamma space (`Bgra8Unorm`) | renderer owner | rung-2 refine is the quality path; or upstream an sRGB atlas option |
 | 16 MP "readable ≤ 350 ms" on the reference CPU | spike C | scaled or region JPEG decode measured; or a preview level ≥ 1024 px |
-| Full-resolution rung-3 or rung-2 frames exceed the 8 MiB upload cap | renderer owner | a separate allowance for compositor frames measured at 1440p |
+| Full-resolution rung-2 or rung-3 frames exceed the 8 MiB upload cap | renderer owner | a separate allowance for compositor frames, measured at 1440p |
 | GPUI throttles inactive windows to 30 fps by default | UI owner | decide per window kind; the probe runs with the limit off |
-| RSS drifts about 1 MiB/min during churn | renderer owner | a 60-minute churn with GPUI tracing off shows a flat RSS, or the source is found with a heap profiler |
-| Rerun on every Kit upgrade (PLAN §13) | release owner | `run-suite.sh` and the seam test pass on the new pin |
+| CBZ/CBR on screen on Wayland in week one (template kill test) | Phase 1 owner | a CBZ and a CBR page drawn through this page element from spike C's providers |
+| Rerun on every Kit upgrade (PLAN §13) | release owner | `run-suite.sh`, the seam test and the mask characterisation test pass on the new pin |
 
-Repeat on a Kit upgrade: the seam test, the four churn and open scenarios on both GPUs,
-and the source facts listed above (atlas page size, sampler, `paint_image` rounding,
-`RenderImage` byte retention).
+Repeat on a Kit upgrade:
+
+- the seam test and `seams-live`;
+- the churn and open scenarios on both GPUs;
+- the source facts above: atlas page size, sampler, `paint_image` and content-mask
+  rounding, `RenderImage` byte retention, and empty-mask uploads.
 
 ## Reproduce
 
@@ -419,9 +497,10 @@ target/release/decode-cost decode-cost.jsonl
 target/release/rung2 rung2.jsonl
 target/release/rung3 rung3.jsonl 13c0
 spikes/b-atlas-compositor/scripts/run-suite.sh target/release runs/spike-b/suite 1500
-target/release/summarize runs/spike-b/suite/* > summary.jsonl
+target/release/summarize runs/spike-b/suite/churn-* runs/spike-b/suite/open-* runs/spike-b/suite/pan-* runs/spike-b/suite/rotate-* > summary.jsonl
+target/release/seams-live runs/spike-b/suite/seams-* > seams-live.jsonl
 ```
 
 `run-suite.sh` expects sway, grim, swaymsg, Xwayland and taskset, and two render nodes;
-edit `amd` and `nvidia` at its top for other machines. Keep its output directory off a
+edit `amd` and `nvidia` at its top for other machines. Keep its output off a
 quota-limited tmpfs.
