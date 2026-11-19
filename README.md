@@ -4,7 +4,7 @@ A planned cross-platform (Linux Wayland/X11, macOS, Windows) image, comic and bo
 aims for workflow parity with [NeeView](https://github.com/neelabo/NeeView) 46.3, written in Rust
 on [GPUI Kit](https://github.com/longbridge/gpui-kit). "Leafturn" is a working name.
 
-**Status: planning only. Nothing is built yet.**
+**Status:** The Rust workspace and quality gates are in place. Phase 0 spikes are next.
 
 - [PLAN.md](PLAN.md): the master plan (architecture, rendering, plugins, UX and theming, import,
   packaging, performance budgets, roadmap, risks).
@@ -16,3 +16,22 @@ on [GPUI Kit](https://github.com/longbridge/gpui-kit). "Leafturn" is a working n
 
 Leafturn is an independent project, compatible with and inspired by NeeView. It is not affiliated
 with or endorsed by NeeView's author.
+
+## Setup
+
+Install rustup, uv and Bash (Git Bash works on Windows). From the repository root:
+
+```sh
+rustup component add llvm-tools-preview
+cargo install --locked cargo-nextest --version 0.9.151
+cargo install --locked cargo-llvm-cov --version 0.9.1
+cargo install --locked cargo-deny --version 0.21.0
+uv sync --locked --group dev
+uv run --locked pre-commit install --install-hooks -t pre-commit -t pre-push
+cargo build --locked --workspace
+cargo nextest run --locked --workspace
+```
+
+The workspace pins Rust 1.100.0. See [AGENTS.md](AGENTS.md) for gate commands,
+[the parity ledger](ledger/README.md) for row ownership and verification, and
+[the spike report template](docs/spikes/README.md) for Phase 0 measurements.
