@@ -1045,6 +1045,52 @@ pub fn apply_reader(
 
 const SAMPLE_BYTES: &[u8] = b"PK probe sample";
 
+/// A fresh, private (mode 0700 on Unix) directory under the temp dir, created
+/// exclusively under a random name, for the fixtures of one probe process.
+pub fn private_fixture_dir() -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    for _ in 0..16 {
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let dir = std::env::temp_dir().join(format!("spike-a-{random:016x}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no unused private fixture directory name found",
+    ))
+}
+
+/// Open an existing file for reading without following a symlink and without
+/// blocking on a FIFO, then judge the *opened* file: the check and the open
+/// cannot be separated by a swap of the path.
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = options.open(path)?;
+    if file.metadata()?.file_type().is_file() {
+        Ok(file)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} is not a regular file", path.display()),
+        ))
+    }
+}
+
 /// Create the drag-out sample file. An existing file is accepted only when it
 /// is this probe's own earlier sample; anything else is never overwritten.
 pub fn write_sample(path: &Path) -> std::io::Result<()> {
@@ -1065,12 +1111,9 @@ pub fn write_sample(path: &Path) -> std::io::Result<()> {
                     format!("{} exists and is not a probe sample", path.display()),
                 )
             };
-            // Never open a FIFO or follow a symlink: look at the entry itself.
-            if !std::fs::symlink_metadata(path)?.file_type().is_file() {
-                return Err(foreign());
-            }
             let mut found = Vec::new();
-            std::fs::File::open(path)?
+            open_regular_file(path)
+                .map_err(|_| foreign())?
                 .take(SAMPLE_BYTES.len() as u64 + 1)
                 .read_to_end(&mut found)?;
             if found == SAMPLE_BYTES {
@@ -1129,13 +1172,14 @@ pub fn forward_control_lines(path: PathBuf, tx: UnboundedSender<String>) {
 
 /// Start the probe: open the layout, process activations, listen for commands.
 pub fn start(args: crate::args::Args, events: EventLog, cx: &mut App) {
-    let fixtures = args
+    let sample = match args
         .fixtures
         .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("spike-a-{}", std::process::id())));
-    let sample = fixtures.join("sample.cbz");
-    let sample = match write_sample(&sample) {
-        Ok(()) => Some(sample),
+        .map_or_else(private_fixture_dir, Ok)
+        .map(|fixtures| fixtures.join("sample.cbz"))
+        .and_then(|sample| write_sample(&sample).map(|()| sample))
+    {
+        Ok(sample) => Some(sample),
         Err(error) => {
             events.emit("fixtures.failed", json!({ "error": error.to_string() }));
             None
@@ -1540,6 +1584,29 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn selecting_a_tab_directly_in_kit_retargets_f6(cx: &mut TestAppContext) {
+        let (probe, _) = setup(cx);
+        open_classic(cx, &probe);
+        let (handle, view) = reader(cx, &probe);
+        let (area, page_list) = cx.read(|cx| {
+            let probe = probe.read(cx);
+            let area = probe.area(&window_id("main")).unwrap().clone();
+            (area, probe.panel(&id("page-list")).unwrap().clone())
+        });
+        let before = cx.read(|cx| view.read(cx).region_handle("dock.left").unwrap());
+        let wanted = cx.read(|cx| page_list.read(cx).focus_handle(cx));
+        assert_ne!(before, wanted, "Bookshelf is shown first");
+        cx.update_window(handle, |_, window, cx| {
+            let panel = gpui_kit::component::dock::PanelId::from(page_list.entity_id());
+            area.update(cx, |area, cx| area.select_panel(panel, window, cx));
+        })
+        .unwrap();
+        draw_all(cx, &probe);
+        let after = cx.read(|cx| view.read(cx).region_handle("dock.left").unwrap());
+        assert_eq!(after, wanted);
+    }
+
+    #[gpui_kit::test]
     fn each_reader_cycles_focus_only_through_its_own_panels(cx: &mut TestAppContext) {
         let (probe, _) = setup(cx);
         open_classic(cx, &probe);
@@ -1583,29 +1650,6 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-    #[gpui_kit::test]
-    fn selecting_a_tab_directly_in_kit_retargets_f6(cx: &mut TestAppContext) {
-        let (probe, _) = setup(cx);
-        open_classic(cx, &probe);
-        let (handle, view) = reader(cx, &probe);
-        let (area, page_list) = cx.read(|cx| {
-            let probe = probe.read(cx);
-            let area = probe.area(&window_id("main")).unwrap().clone();
-            (area, probe.panel(&id("page-list")).unwrap().clone())
-        });
-        let before = cx.read(|cx| view.read(cx).region_handle("dock.left").unwrap());
-        let wanted = cx.read(|cx| page_list.read(cx).focus_handle(cx));
-        assert_ne!(before, wanted, "Bookshelf is shown first");
-        cx.update_window(handle, |_, window, cx| {
-            let panel = gpui_kit::component::dock::PanelId::from(page_list.entity_id());
-            area.update(cx, |area, cx| area.select_panel(panel, window, cx));
-        })
-        .unwrap();
-        draw_all(cx, &probe);
-        let after = cx.read(|cx| view.read(cx).region_handle("dock.left").unwrap());
-        assert_eq!(after, wanted);
-    }
-
         std::fs::write(&path, ghost).unwrap();
         run(cx, &probe, Command::RestoreLayout(path));
         let plans = events.events_of("layout.restore.plan");
@@ -1969,6 +2013,60 @@ mod tests {
         padded.extend_from_slice(b" and more");
         std::fs::write(&longer, padded).unwrap();
         assert!(write_sample(&longer).is_err());
+    }
+
+    #[test]
+    fn each_default_fixture_dir_is_new_and_private() {
+        let first = private_fixture_dir().unwrap();
+        let second = private_fixture_dir().unwrap();
+        assert_ne!(first, second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [&first, &second] {
+                assert_eq!(
+                    std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+        std::fs::remove_dir(first).unwrap();
+        std::fs::remove_dir(second).unwrap();
+    }
+
+    #[test]
+    fn the_opened_file_is_what_gets_judged_a_directory_is_not_a_sample() {
+        let dir = temp_file("opened-judged");
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = open_regular_file(&dir).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(open_regular_file(&dir.join("absent")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_refused_at_open_time_and_a_fifo_never_blocks_the_open() {
+        let dir = temp_file("nofollow");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.cbz");
+        write_sample(&target).unwrap();
+        let link = dir.join("link.cbz");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            open_regular_file(&link).is_err(),
+            "O_NOFOLLOW must fail on the link itself"
+        );
+        let fifo = dir.join("fifo.cbz");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let error = open_regular_file(&fifo).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     }
 
     #[cfg(unix)]

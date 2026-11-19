@@ -7323,6 +7323,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "gpui-kit",
+ "libc",
  "lt-input",
  "lt-layout",
  "lt-platform",
