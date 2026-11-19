@@ -17,8 +17,14 @@ Wayland, X11, macOS and Windows before Phase 1 implements the reading MVP.
   binary. See [the spike template](docs/spikes/README.md).
 - `workers/lt-codec-worker` holds the worker-side library. `xtask` holds
   developer tooling. Their executable interfaces arrive with the first users.
-- `ledger/` defines the parity row contract. `docs/spikes/` holds measurement
-  reports. PLAN §§11–13 govern provenance, release gates and performance budgets.
+- `ledger/` defines the parity row contract. `ledger/neeview-46.3.toml` and
+  `crates/lt-settings/data/neeview-46.3-schema.json` are generated from the
+  NeeView source; edit `ledger/seed-46.3.toml` or the generator in `xtask`,
+  never the generated files. `docs/spikes/` holds measurement reports.
+  PLAN §§11–13 govern provenance, release gates and performance budgets.
+- `oracle/` holds the capture tooling, cases and traces for the Windows
+  reference runs described in `docs/oracle/`. `NOTICE` credits upstream;
+  extend it when translating more NeeView material.
 - `tests/` exercises build policy. Product tests live beside their Rust units
   or in the owning crate's `tests/`. Keep GUI and audio tests isolated.
 
@@ -35,6 +41,10 @@ both lockfiles. See the README setup section for dependencies and hook installat
 | Check crate boundaries | `uv run --locked pytest -q tests/test_dependencies.py` |
 | Run Rust tests | `cargo nextest run --locked --workspace` |
 | Audit dependencies | `cargo deny check` |
+| Regenerate the ledger | `scripts/fetch-neeview-ref.sh && cargo run -p xtask -- ledger generate` |
+| Check ledger rules | `cargo run -p xtask -- ledger validate` |
+| Check ledger tests against the harness | `bash tools/ledger_tests_gate.sh` |
+| Dry-run a NeeView import | `cargo run -p xtask -- import-dry-run <profile dir or backup> [--map 'D:\=/mnt/d']` |
 | Run commit gates | `uv run --locked pre-commit run --all-files` |
 | Run push gates | `uv run --locked pre-commit run --hook-stage pre-push --all-files` |
 
@@ -42,7 +52,8 @@ both lockfiles. See the README setup section for dependencies and hook installat
 
 The dashboard's `forge.project.toml` checks are the gate registry. Each entry
 invokes a named hook at its declared stage. The hook owns the command. Linux CI
-runs the commit stage, audit and nextest on every push and PR. PRs and pushes to
+runs the commit stage, audit and nextest on every push and PR. Every lane also
+holds the ledger's test IDs to the tests its own harness lists. PRs and pushes to
 main combine Linux, macOS and Windows coverage. A main push compares its two tips. `tests/test_registry.py` compares the registry, hook stages
 and executable workflow steps. Change these together.
 

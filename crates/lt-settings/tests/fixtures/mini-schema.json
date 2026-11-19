@@ -1,0 +1,1734 @@
+{
+  "source": {
+    "repository": "hand-written test double",
+    "commit": "none",
+    "version": "46.3"
+  },
+  "enums": {
+    "PageMode": [
+      {
+        "name": "SinglePage",
+        "value": 0
+      },
+      {
+        "name": "WidePage",
+        "value": 1
+      }
+    ],
+    "PageReadOrder": [
+      {
+        "name": "RightToLeft",
+        "value": 0
+      },
+      {
+        "name": "LeftToRight",
+        "value": 1
+      }
+    ],
+    "PageSortMode": [
+      {
+        "name": "FileName",
+        "value": 0
+      },
+      {
+        "name": "FileNameDescending",
+        "value": 1
+      },
+      {
+        "name": "FileType",
+        "value": 2
+      },
+      {
+        "name": "FileTypeDescending",
+        "value": 3
+      },
+      {
+        "name": "TimeStamp",
+        "value": 4
+      },
+      {
+        "name": "TimeStampDescending",
+        "value": 5
+      },
+      {
+        "name": "Size",
+        "value": 6
+      },
+      {
+        "name": "SizeDescending",
+        "value": 7
+      },
+      {
+        "name": "Entry",
+        "value": 8
+      },
+      {
+        "name": "EntryDescending",
+        "value": 9
+      },
+      {
+        "name": "Random",
+        "value": 10
+      }
+    ],
+    "AutoRotateType": [
+      {
+        "name": "None",
+        "value": 0
+      },
+      {
+        "name": "Left",
+        "value": 1
+      },
+      {
+        "name": "Right",
+        "value": 2
+      },
+      {
+        "name": "ForcedLeft",
+        "value": 3
+      },
+      {
+        "name": "ForcedRight",
+        "value": 4
+      }
+    ],
+    "BookSettingSelectMode": [
+      {
+        "name": "Default",
+        "value": 0
+      },
+      {
+        "name": "Continue",
+        "value": 1
+      },
+      {
+        "name": "RestoreOrDefault",
+        "value": 2
+      },
+      {
+        "name": "RestoreOrContinue",
+        "value": 3
+      },
+      {
+        "name": "RestoreOrDefaultReset",
+        "value": 4
+      }
+    ],
+    "BookSettingPageSelectMode": [
+      {
+        "name": "Default",
+        "value": 0
+      },
+      {
+        "name": "RestoreOrDefault",
+        "value": 1
+      },
+      {
+        "name": "RestoreOrDefaultReset",
+        "value": 2
+      }
+    ],
+    "InputScheme": [
+      {
+        "name": "TypeA",
+        "value": 0
+      },
+      {
+        "name": "TypeB",
+        "value": 1
+      },
+      {
+        "name": "TypeC",
+        "value": 2
+      }
+    ],
+    "MovementConstraint": [
+      {
+        "name": "None",
+        "value": 0
+      },
+      {
+        "name": "LimitToScreen",
+        "value": 1
+      },
+      {
+        "name": "LockUntilResized",
+        "value": 2
+      }
+    ],
+    "ArchivePolicy": [
+      {
+        "name": "None",
+        "value": 0
+      },
+      {
+        "name": "SendArchiveFile",
+        "value": 1
+      },
+      {
+        "name": "SendArchivePath",
+        "value": 2
+      },
+      {
+        "name": "SendExtractFile",
+        "value": 3
+      }
+    ],
+    "MultiPagePolicy": [
+      {
+        "name": "Once",
+        "value": 0
+      },
+      {
+        "name": "AllLeftToRight",
+        "value": 1
+      },
+      {
+        "name": "AllRightToLeft",
+        "value": 2
+      }
+    ],
+    "ToggleMode": [
+      {
+        "name": "Toggle",
+        "value": 0
+      },
+      {
+        "name": "On",
+        "value": 1
+      },
+      {
+        "name": "Off",
+        "value": 2
+      }
+    ],
+    "TextCopyPolicy": [
+      {
+        "name": "None",
+        "value": 0
+      },
+      {
+        "name": "CopyFilePath",
+        "value": 1
+      },
+      {
+        "name": "OriginalPath",
+        "value": 2
+      }
+    ],
+    "StringComparerType": [
+      {
+        "name": "Ascii",
+        "value": 0
+      },
+      {
+        "name": "Native",
+        "value": 1
+      },
+      {
+        "name": "Natural",
+        "value": 2
+      }
+    ]
+  },
+  "config": [
+    {
+      "path": "System",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.Language",
+      "type": "string",
+      "kind": "string",
+      "enum": null,
+      "nullable": false,
+      "default": "en",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.DestinationFolderCollection",
+      "type": "opaque",
+      "kind": "opaque",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.DestinationFodlerCollection",
+      "type": "opaque",
+      "kind": "opaque",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": "DestinationFolderCollection",
+        "since": 41,
+        "forwards_to": "DestinationFolderCollection",
+        "forwards_null": "default"
+      }
+    },
+    {
+      "path": "System.ArchiveCopyPolicy",
+      "type": "ArchivePolicy",
+      "kind": "enum",
+      "enum": "ArchivePolicy",
+      "nullable": false,
+      "default": "SendExtractFile",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.TextCopyPolicy",
+      "type": "TextCopyPolicy",
+      "kind": "enum",
+      "enum": "TextCopyPolicy",
+      "nullable": false,
+      "default": "None",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.StringComparerType",
+      "type": "StringComparerType",
+      "kind": "enum",
+      "enum": "StringComparerType",
+      "nullable": false,
+      "default": "Native",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.IsNaturalSortEnabled",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": "StringComparerType",
+        "since": 44,
+        "forwards_to": null,
+        "forwards_null": null
+      }
+    },
+    {
+      "path": "System.IsHiddenFileVisible",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.IsHiddenFileVisibled",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": "IsHiddenFileVisible",
+        "since": 41,
+        "forwards_to": "IsHiddenFileVisible",
+        "forwards_null": "assign"
+      }
+    },
+    {
+      "path": "Performance",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Performance.CacheMemorySize",
+      "type": "int",
+      "kind": "int",
+      "enum": null,
+      "nullable": false,
+      "default": 200,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "History",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "History.LimitSize",
+      "type": "int",
+      "kind": "int",
+      "enum": null,
+      "nullable": false,
+      "default": -1,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "History.IsVisibleItemsCount",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Bookshelf",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Bookshelf.IsVisibleItemsCount",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Bookmark",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Bookmark.IsVisibleItemsCount",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "PageList",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "PageList.IsVisibleItemsCount",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Playlist",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Playlist.CurrentPlaylist",
+      "type": "string",
+      "kind": "string",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Window",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Window.IsAutoHideInFullScreen",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": true,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Window.IsAutoHideInFullDesktop",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": true,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "WindowTitle",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "WindowTitle.WindowTitleFormat1",
+      "type": "string",
+      "kind": "string",
+      "enum": null,
+      "nullable": false,
+      "default": "{Book}",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Slider",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Slider.IsHidePageSliderInAutoHideMode",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": true,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "FilmStrip",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "FilmStrip.IsHideFilmStripInAutoHideMode",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": true,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Panels",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Panels.IsVisibleItemsCount",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": null,
+        "since": 45,
+        "forwards_to": null,
+        "forwards_null": null
+      }
+    },
+    {
+      "path": "Panels.Layout",
+      "type": "opaque",
+      "kind": "opaque",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "View",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "View.MovementConstraint",
+      "type": "MovementConstraint",
+      "kind": "enum",
+      "enum": "MovementConstraint",
+      "nullable": false,
+      "default": "LimitToScreen",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "View.ViewOrigin",
+      "type": "string",
+      "kind": "string",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": null,
+        "since": 42,
+        "forwards_to": "ViewOrigin",
+        "forwards_null": "assign"
+      }
+    },
+    {
+      "path": "View.IsLimitMove",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": true,
+      "default_expr": null,
+      "json": "read",
+      "obsolete": {
+        "alternative": "MovementConstraint",
+        "since": 46,
+        "forwards_to": null,
+        "forwards_null": null
+      }
+    },
+    {
+      "path": "View.IsMoveLockStart",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "read",
+      "obsolete": {
+        "alternative": "MovementConstraint",
+        "since": 46,
+        "forwards_to": null,
+        "forwards_null": null
+      }
+    },
+    {
+      "path": "Book",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Book.WideRatio",
+      "type": "double",
+      "kind": "double",
+      "enum": null,
+      "nullable": false,
+      "default": 1.0,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Book.ExcludeRegexes",
+      "type": "opaque",
+      "kind": "opaque",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Book.IsInsertDummyPage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Book.IsInsertDummyFirstPage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Book.IsInsertDummyLastPage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": true,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Book.TerminalSound",
+      "type": "string",
+      "kind": "string",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Book.TerminalSuond",
+      "type": "string",
+      "kind": "string",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": "TerminalSound",
+        "since": 40,
+        "forwards_to": "TerminalSound",
+        "forwards_null": "assign"
+      }
+    },
+    {
+      "path": "BookSetting",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.PageMode",
+      "type": "PageMode",
+      "kind": "enum",
+      "enum": "PageMode",
+      "nullable": false,
+      "default": "SinglePage",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.BookReadOrder",
+      "type": "PageReadOrder",
+      "kind": "enum",
+      "enum": "PageReadOrder",
+      "nullable": false,
+      "default": "RightToLeft",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.IsSupportedDividePage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.IsSupportedSingleFirstPage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.IsSupportedSingleLastPage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.IsSupportedWidePage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": true,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.IsRecursiveFolder",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.SortMode",
+      "type": "PageSortMode",
+      "kind": "enum",
+      "enum": "PageSortMode",
+      "nullable": false,
+      "default": "Entry",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.AutoRotate",
+      "type": "AutoRotateType",
+      "kind": "enum",
+      "enum": "AutoRotateType",
+      "nullable": false,
+      "default": "None",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.BaseScale",
+      "type": "double",
+      "kind": "double",
+      "enum": null,
+      "nullable": false,
+      "default": 1.0,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSetting.EffectProfileId",
+      "type": "int",
+      "kind": "int",
+      "enum": null,
+      "nullable": false,
+      "default": 0,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.PageMode",
+      "type": "PageMode",
+      "kind": "enum",
+      "enum": "PageMode",
+      "nullable": false,
+      "default": "SinglePage",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.BookReadOrder",
+      "type": "PageReadOrder",
+      "kind": "enum",
+      "enum": "PageReadOrder",
+      "nullable": false,
+      "default": "RightToLeft",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.IsSupportedDividePage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.IsSupportedSingleFirstPage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.IsSupportedSingleLastPage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.IsSupportedWidePage",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": true,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.IsRecursiveFolder",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.SortMode",
+      "type": "PageSortMode",
+      "kind": "enum",
+      "enum": "PageSortMode",
+      "nullable": false,
+      "default": "Entry",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.AutoRotate",
+      "type": "AutoRotateType",
+      "kind": "enum",
+      "enum": "AutoRotateType",
+      "nullable": false,
+      "default": "None",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.BaseScale",
+      "type": "double",
+      "kind": "double",
+      "enum": null,
+      "nullable": false,
+      "default": 1.0,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingDefault.EffectProfileId",
+      "type": "int",
+      "kind": "int",
+      "enum": null,
+      "nullable": false,
+      "default": 0,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.Page",
+      "type": "BookSettingPageSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingPageSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.PageMode",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.BookReadOrder",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.IsSupportedDividePage",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.IsSupportedSingleFirstPage",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.IsSupportedSingleLastPage",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.IsSupportedWidePage",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.IsRecursiveFolder",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.SortMode",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.AutoRotate",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrContinue",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.BaseScale",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "RestoreOrDefault",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "BookSettingPolicy.EffectProfileId",
+      "type": "BookSettingSelectMode",
+      "kind": "enum",
+      "enum": "BookSettingSelectMode",
+      "nullable": false,
+      "default": "Continue",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Command",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Command.PresetInputScheme",
+      "type": "InputScheme",
+      "kind": "enum",
+      "enum": "InputScheme",
+      "nullable": false,
+      "default": "TypeA",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Command.PresetPageReadOrder",
+      "type": "PageReadOrder",
+      "kind": "enum",
+      "enum": "PageReadOrder",
+      "nullable": false,
+      "default": "RightToLeft",
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Command.IsReversePageMoveWheel",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Command.IsReversePageMoveHorizontalWheel",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": true,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "Pagemark",
+      "type": "string",
+      "kind": "string",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "none",
+      "obsolete": {
+        "alternative": "Playlist",
+        "since": 39,
+        "forwards_to": null,
+        "forwards_null": null
+      }
+    },
+    {
+      "path": "Control",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "none",
+      "obsolete": {
+        "alternative": null,
+        "since": 46,
+        "forwards_to": null,
+        "forwards_null": null
+      }
+    },
+    {
+      "path": "Control.IsSelected",
+      "type": "bool",
+      "kind": "bool",
+      "enum": null,
+      "nullable": false,
+      "default": false,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "WindowTittle",
+      "type": "object",
+      "kind": "object",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": "WindowTitle",
+        "since": 39,
+        "forwards_to": "WindowTitle",
+        "forwards_null": "keep"
+      }
+    }
+  ],
+  "commands": [
+    {
+      "name": "NextPage",
+      "group": "Test",
+      "shortcut": "Left,LeftClick",
+      "touch": "TouchL1,TouchL2",
+      "mouse_gesture": "L",
+      "show_message": false,
+      "pair_partner": "PrevPage",
+      "share": "PrevPage",
+      "parameter": "Reversible",
+      "obsolete": false
+    },
+    {
+      "name": "PrevPage",
+      "group": "Test",
+      "shortcut": "Right,RightClick",
+      "touch": "TouchR1,TouchR2",
+      "mouse_gesture": "R",
+      "show_message": false,
+      "pair_partner": "NextPage",
+      "share": null,
+      "parameter": "Reversible",
+      "obsolete": false
+    },
+    {
+      "name": "NextScrollPage",
+      "group": "Test",
+      "shortcut": "WheelDown",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": "PrevScrollPage",
+      "share": "PrevScrollPage",
+      "parameter": "ScrollPage",
+      "obsolete": false
+    },
+    {
+      "name": "PrevScrollPage",
+      "group": "Test",
+      "shortcut": "WheelUp",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": "NextScrollPage",
+      "share": null,
+      "parameter": "ScrollPage",
+      "obsolete": false
+    },
+    {
+      "name": "ViewScrollUp",
+      "group": "Test",
+      "shortcut": "",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": null,
+      "share": null,
+      "parameter": "ViewScroll",
+      "obsolete": false
+    },
+    {
+      "name": "ViewScrollDown",
+      "group": "Test",
+      "shortcut": "",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": null,
+      "share": "ViewScrollUp",
+      "parameter": "ViewScroll",
+      "obsolete": false
+    },
+    {
+      "name": "OpenContextMenu",
+      "group": "Test",
+      "shortcut": "",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": null,
+      "share": null,
+      "parameter": null,
+      "obsolete": false
+    },
+    {
+      "name": "ToggleMainViewFloating",
+      "group": "Test",
+      "shortcut": "F12",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": null,
+      "share": null,
+      "parameter": null,
+      "obsolete": false
+    },
+    {
+      "name": "TogglePageMode",
+      "group": "Test",
+      "shortcut": "",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": true,
+      "pair_partner": null,
+      "share": null,
+      "parameter": "TogglePageMode",
+      "obsolete": false
+    },
+    {
+      "name": "TogglePageModeReverse",
+      "group": "Test",
+      "shortcut": "",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": true,
+      "pair_partner": null,
+      "share": "TogglePageMode",
+      "parameter": "TogglePageMode",
+      "obsolete": false
+    },
+    {
+      "name": "ToggleAutoScroll",
+      "group": "Test",
+      "shortcut": "MiddleClick",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": null,
+      "share": null,
+      "parameter": "Toggle",
+      "obsolete": false
+    },
+    {
+      "name": "ToggleFullScreen",
+      "group": "Test",
+      "shortcut": "F11",
+      "touch": "",
+      "mouse_gesture": "U",
+      "show_message": false,
+      "pair_partner": null,
+      "share": null,
+      "parameter": "Toggle",
+      "obsolete": false
+    },
+    {
+      "name": "ToggleFullDesktop",
+      "group": "Test",
+      "shortcut": "Shift+F11",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": null,
+      "share": null,
+      "parameter": "Toggle",
+      "obsolete": false
+    },
+    {
+      "name": "CutFile",
+      "group": "Test",
+      "shortcut": "Ctrl+X",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": true,
+      "pair_partner": null,
+      "share": null,
+      "parameter": "CopyFile",
+      "obsolete": false
+    },
+    {
+      "name": "CopyFile",
+      "group": "Test",
+      "shortcut": "Ctrl+C",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": true,
+      "pair_partner": null,
+      "share": null,
+      "parameter": "CopyFile",
+      "obsolete": false
+    },
+    {
+      "name": "CopyToFolderAs",
+      "group": "Test",
+      "shortcut": "",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": true,
+      "pair_partner": null,
+      "share": null,
+      "parameter": "CopyToFolderAs",
+      "obsolete": false
+    },
+    {
+      "name": "ToggleVisibleFilmStrip",
+      "group": "Test",
+      "shortcut": "",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": null,
+      "share": null,
+      "parameter": null,
+      "obsolete": false
+    },
+    {
+      "name": "ToggleVisiblePlaylist",
+      "group": "Test",
+      "shortcut": "",
+      "touch": "",
+      "mouse_gesture": "",
+      "show_message": false,
+      "pair_partner": null,
+      "share": null,
+      "parameter": null,
+      "obsolete": false
+    }
+  ],
+  "parameters": {
+    "Reversible": {
+      "class": "ReversibleCommandParameter",
+      "properties": [
+        {
+          "name": "IsReverse",
+          "type": "bool",
+          "kind": "bool",
+          "enum": null,
+          "nullable": false,
+          "default": true,
+          "default_expr": null
+        }
+      ]
+    },
+    "ScrollPage": {
+      "class": "ScrollPageCommandParameter",
+      "properties": [
+        {
+          "name": "IsReverse",
+          "type": "bool",
+          "kind": "bool",
+          "enum": null,
+          "nullable": false,
+          "default": true,
+          "default_expr": null
+        },
+        {
+          "name": "Scroll",
+          "type": "double",
+          "kind": "double",
+          "enum": null,
+          "nullable": false,
+          "default": 0.75,
+          "default_expr": null
+        }
+      ]
+    },
+    "ViewScroll": {
+      "class": "ViewScrollCommandParameter",
+      "properties": [
+        {
+          "name": "Scroll",
+          "type": "double",
+          "kind": "double",
+          "enum": null,
+          "nullable": false,
+          "default": 0.25,
+          "default_expr": null
+        }
+      ]
+    },
+    "TogglePageMode": {
+      "class": "TogglePageModeCommandParameter",
+      "properties": [
+        {
+          "name": "IsLoop",
+          "type": "bool",
+          "kind": "bool",
+          "enum": null,
+          "nullable": false,
+          "default": true,
+          "default_expr": null
+        }
+      ]
+    },
+    "Toggle": {
+      "class": "ToggleCommandParameter",
+      "properties": [
+        {
+          "name": "ToggleMode",
+          "type": "ToggleMode",
+          "kind": "enum",
+          "enum": "ToggleMode",
+          "nullable": false,
+          "default": "Toggle",
+          "default_expr": null
+        }
+      ]
+    },
+    "CopyFile": {
+      "class": "CopyFileCommandParameter",
+      "properties": [
+        {
+          "name": "MultiPagePolicy",
+          "type": "MultiPagePolicy",
+          "kind": "enum",
+          "enum": "MultiPagePolicy",
+          "nullable": false,
+          "default": "Once",
+          "default_expr": null
+        }
+      ]
+    },
+    "CopyToFolderAs": {
+      "class": "CopyToFolderAsCommandParameter",
+      "properties": [
+        {
+          "name": "MultiPagePolicy",
+          "type": "MultiPagePolicy",
+          "kind": "enum",
+          "enum": "MultiPagePolicy",
+          "nullable": false,
+          "default": "Once",
+          "default_expr": null
+        },
+        {
+          "name": "Index",
+          "type": "int",
+          "kind": "int",
+          "enum": null,
+          "nullable": false,
+          "default": 0,
+          "default_expr": null
+        }
+      ]
+    },
+    "Script": {
+      "class": "ScriptCommandParameter",
+      "properties": [
+        {
+          "name": "Argument",
+          "type": "string",
+          "kind": "string",
+          "enum": null,
+          "nullable": true,
+          "default": null,
+          "default_expr": null
+        },
+        {
+          "name": "IsChecked",
+          "type": "bool",
+          "kind": "bool",
+          "enum": null,
+          "nullable": false,
+          "default": false,
+          "default_expr": null
+        }
+      ]
+    }
+  },
+  "input_schemes": {
+    "TypeB": {
+      "NextScrollPage": "",
+      "PrevScrollPage": "",
+      "NextPage": "Left,WheelDown",
+      "PrevPage": "Right,WheelUp",
+      "OpenContextMenu": "RightClick"
+    },
+    "TypeC": {
+      "NextScrollPage": "",
+      "PrevScrollPage": "",
+      "NextPage": "Left,LeftClick",
+      "PrevPage": "Right,RightClick",
+      "ViewScrollUp": "WheelUp",
+      "ViewScrollDown": "WheelDown"
+    }
+  },
+  "command_aliases": [
+    {
+      "from": "AutoScrollOn",
+      "to": "ToggleAutoScroll",
+      "since": 46
+    },
+    {
+      "from": "ToggleVisibleThumbnailList",
+      "to": "ToggleVisibleFilmStrip",
+      "since": 46
+    },
+    {
+      "from": "ToggleVisiblePagemarkList",
+      "to": "ToggleVisiblePlaylist",
+      "since": 39
+    },
+    {
+      "from": "ToggleVisibleTitleBar",
+      "to": null,
+      "since": 39
+    }
+  ],
+  "drag_actions": [
+    {
+      "name": "Move",
+      "default_key": "LeftButton"
+    },
+    {
+      "name": "Gesture",
+      "default_key": "RightButton"
+    }
+  ]
+}

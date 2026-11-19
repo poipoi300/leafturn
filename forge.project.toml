@@ -181,6 +181,12 @@ stage = "push"
 argv = ["uv", "run", "--locked", "pre-commit", "run", "cargo-deny", "--hook-stage", "pre-push", "--all-files"]
 
 [[checks]]
+id = "ledger-tests-registered"
+label = "Hold ledger test IDs to the tests nextest lists"
+stage = "push"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "ledger-tests-registered", "--hook-stage", "pre-push", "--all-files"]
+
+[[checks]]
 id = "tests-and-diff-coverage"
 label = "Run nextest and enforce changed-line coverage"
 stage = "push"

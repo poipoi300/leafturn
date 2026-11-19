@@ -1,0 +1,938 @@
+# Seed for ledger/neeview-46.3.toml: tiers, owners and evidence.
+#
+# `cargo run -p xtask -- ledger generate` extracts the rows from the NeeView
+# 46.3 source and joins this file onto them. Tiers and owners come from
+# docs/council/grok-parity.md §2. Where §2 tiers a whole section or group, one
+# rule covers it; the explicit lists in §2 are `ids` rules.
+#
+# Rule precedence is by selector, not by position: `ids` beats `group`, which
+# beats the longest matching `prefix`. Each field (tier, owner, platforms,
+# expected, note, tests, status flags) comes from the most specific rule that
+# sets it. Generation fails when a row gets no tier or owner, when a rule or a
+# listed id matches no row, and when two equally specific rules disagree on a
+# tier or an owner.
+#
+# §2 names owners by its own crate sketch. They map onto the workspace crates:
+#
+#   nv-core      lt-core
+#   nv-archive   lt-format-host (FolderArchive: lt-source)
+#   nv-decode    lt-format-host
+#   nv-render    lt-core for the view transform (stretch, scale, rotate, flip,
+#                scroll, loupe); lt-raster for effects, resize filter, trim,
+#                custom size, dot-keep and grid; lt-ui for background and navigator
+#   nv-session   lt-catalog
+#   nv-command   lt-command (mouse gestures, touch, drag recognisers and the
+#                Mouse/Touch settings: lt-input)
+#   nv-script    lt-script
+#   nv-settings  lt-settings
+#   nv-ui        lt-ui (Panels, AutoHide, MenuBar, Slider and FilmStrip layout
+#                settings: lt-layout; Theme and Fonts: lt-theme)
+#   nv-plugin    lt-format-host
+#   nv-platform  lt-platform (command-line options: lt-app, which PLAN §4.1
+#                gives the CLI and single-instance IPC)
+#
+# To record evidence for a row, add an `ids` rule with `tests` and the status
+# flags it has earned. A row with tests drops its `pending` milestone.
+
+[pending]
+P0 = "phase-1"
+P1 = "phase-2"
+
+# --- rows per enum member -------------------------------------------------
+
+[[enum_rows]]
+namespace = "mode"
+enum = "PageMode"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "PageReadOrder"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "PageFrameOrientation"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "PageSortMode"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "AutoRotateType"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "PageStretchMode"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "BackgroundType"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "PageEndAction"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "ArchiveEntryCollectionMode"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "PageType"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "BookSettingSelectMode"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "BookSettingPageSelectMode"
+qualified = true
+
+[[enum_rows]]
+namespace = "mode"
+enum = "FolderOrder"
+qualified = true
+
+[[enum_rows]]
+namespace = "archive"
+enum = "ArchiveType"
+skip = ["None"]
+
+[[enum_rows]]
+namespace = "effect"
+enum = "EffectType"
+skip = ["None"]
+
+# --- surfaces that are not side panels (§2.4) -----------------------------
+
+[[extra_rows]]
+id = "panel.FilmStrip"
+source = "NeeView/Config/FilmStripConfig.cs"
+expected = "A strip of neighbouring page thumbnails along the main view that follows the current page and opens the page that is clicked."
+[extra_rows.defaults]
+side_panel = false
+
+[[extra_rows]]
+id = "panel.AddressBar"
+source = "NeeView/AddressBar/AddressBar.cs"
+expected = "The address bar shows the open book as a breadcrumb, accepts a typed path or query scheme and offers the book history and bookmark buttons."
+[extra_rows.defaults]
+side_panel = false
+
+[[extra_rows]]
+id = "panel.PageSlider"
+source = "NeeView/Config/SliderConfig.cs"
+expected = "The page slider scrubs through the open book and shows the page number according to its index layout."
+[extra_rows.defaults]
+side_panel = false
+
+[[extra_rows]]
+id = "panel.MenuBar"
+source = "NeeView/Config/MenuBarConfig.cs"
+expected = "The menu bar and the side bar of panel icons can be shown, hidden or auto-hidden independently of the panels."
+[extra_rows.defaults]
+side_panel = false
+
+# --- commands (§2.2): group defaults ---------------------------------------
+
+[[rules]]
+group = "None"
+tier = "P0"
+owner = "lt-command"
+expected = "The unbound slot: its command name is the empty string, it cannot execute, and binding editors use it as the empty target."
+
+[[rules]]
+group = "File"
+tier = "P2"
+owner = "lt-platform"
+
+[[rules]]
+group = "BookMove"
+tier = "P1"
+owner = "lt-core"
+
+[[rules]]
+group = "BookOrder"
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+group = "PageOrder"
+tier = "P1"
+owner = "lt-core"
+
+[[rules]]
+group = "PageSetting"
+tier = "P1"
+owner = "lt-core"
+
+[[rules]]
+group = "Move"
+tier = "P1"
+owner = "lt-core"
+
+[[rules]]
+group = "ViewManipulation"
+tier = "P2"
+owner = "lt-core"
+
+[[rules]]
+group = "ImageScale"
+tier = "P1"
+owner = "lt-core"
+
+[[rules]]
+group = "Effect"
+tier = "P2"
+owner = "lt-raster"
+
+[[rules]]
+group = "FilmStrip"
+tier = "P1"
+owner = "lt-ui"
+
+[[rules]]
+group = "Video"
+tier = "P1"
+owner = "lt-format-host"
+
+[[rules]]
+group = "Playlist"
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+group = "Bookmark"
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+group = "Panel"
+tier = "P1"
+owner = "lt-ui"
+
+[[rules]]
+group = "Window"
+tier = "P2"
+owner = "lt-ui"
+
+[[rules]]
+group = "Script"
+tier = "P2"
+owner = "lt-script"
+
+[[rules]]
+group = "Other"
+tier = "P2"
+owner = "lt-ui"
+
+# --- commands: the explicit lists ------------------------------------------
+
+[[rules]]
+ids = [
+    "cmd.NextBook", "cmd.PrevBook", "cmd.MoveToParentBook",
+    "cmd.SetSortModeEntry", "cmd.SetSortModeFileName", "cmd.ToggleSortMode",
+    "cmd.SetPageModeOne", "cmd.SetPageModeTwo", "cmd.TogglePageMode",
+    "cmd.SetBookReadOrderLeft", "cmd.SetBookReadOrderRight", "cmd.ToggleBookReadOrder",
+    "cmd.ToggleIsSupportedWidePage", "cmd.ToggleIsSupportedDividePage",
+    "cmd.NextPage", "cmd.PrevPage", "cmd.FirstPage", "cmd.LastPage",
+    "cmd.NextScrollPage", "cmd.PrevScrollPage", "cmd.NextOnePage", "cmd.PrevOnePage",
+    "cmd.ViewScrollUp", "cmd.ViewScrollDown", "cmd.ViewScrollLeft", "cmd.ViewScrollRight",
+    "cmd.ViewScaleUp", "cmd.ViewScaleDown", "cmd.ViewReset", "cmd.ViewScaleStretch",
+    "cmd.SetStretchModeNone", "cmd.SetStretchModeUniform", "cmd.ToggleStretchMode",
+    "cmd.ToggleBookmark",
+]
+tier = "P0"
+
+[[rules]]
+ids = [
+    "cmd.LoadAs", "cmd.ReLoad", "cmd.Unload", "cmd.OpenExplorer", "cmd.CopyFile", "cmd.DeleteFile",
+    "cmd.ViewRotateLeft", "cmd.ViewRotateRight", "cmd.ToggleViewFlipHorizontal", "cmd.ToggleViewFlipVertical",
+    "cmd.ViewBaseScaleUp", "cmd.ViewBaseScaleDown", "cmd.ViewScrollNTypeUp", "cmd.ViewScrollNTypeDown",
+    "cmd.ToggleSlideShow", "cmd.ToggleIsLoupe", "cmd.LoupeOn", "cmd.LoupeOff", "cmd.LoupeScaleUp", "cmd.LoupeScaleDown",
+    "cmd.ToggleFullScreen", "cmd.SetFullScreen", "cmd.CancelFullScreen", "cmd.ToggleWindowMaximize",
+    "cmd.ToggleVisibleAddressBar", "cmd.ToggleVisiblePageSlider", "cmd.ToggleVisibleSideBar", "cmd.ToggleHideMenu",
+    "cmd.ToggleHidePanel", "cmd.ToggleHideLeftPanel", "cmd.ToggleHideRightPanel", "cmd.ShowHiddenPanels",
+]
+tier = "P1"
+
+[[rules]]
+ids = ["cmd.ToggleBookLock", "cmd.ToggleIsPanorama", "cmd.NextPlaylistItemInBook", "cmd.PrevPlaylistItemInBook"]
+tier = "P2"
+
+[[rules]]
+ids = [
+    "cmd.ToggleBackground", "cmd.SetBackgroundBlack", "cmd.SetBackgroundWhite", "cmd.SetBackgroundAuto",
+    "cmd.SetBackgroundCheck", "cmd.SetBackgroundCheckDark", "cmd.SetBackgroundCustom",
+]
+tier = "P1"
+owner = "lt-ui"
+
+[[rules]]
+ids = ["cmd.ClearHistory", "cmd.ClearHistoryInPlace", "cmd.RemoveUnlinkedHistory"]
+owner = "lt-catalog"
+
+[[rules]]
+ids = ["cmd.NextBookHistory", "cmd.PrevBookHistory", "cmd.NextHistory", "cmd.PrevHistory"]
+owner = "lt-catalog"
+
+[[rules]]
+ids = ["cmd.CloseApplication"]
+tier = "P1"
+owner = "lt-app"
+
+[[rules]]
+ids = ["cmd.SaveSetting"]
+tier = "P1"
+owner = "lt-settings"
+
+[[rules]]
+ids = ["cmd.OpenOptionsWindow"]
+tier = "P1"
+
+[[rules]]
+ids = ["cmd.ReloadSetting", "cmd.ExportBackup", "cmd.ImportBackup"]
+owner = "lt-settings"
+
+[[rules]]
+ids = ["cmd.OpenConsole"]
+owner = "lt-script"
+
+[[rules]]
+ids = ["cmd.OpenScriptsFolder", "cmd.OpenSettingFilesFolder", "cmd.TogglePermitFile"]
+owner = "lt-platform"
+
+[[rules]]
+ids = ["cmd.Print"]
+tier = "P3"
+note = "Printing goes through each platform's print dialog or portal; the WPF print model is not ported."
+
+[[rules]]
+ids = ["cmd.FocusNextApp", "cmd.FocusPrevApp"]
+tier = "P3"
+owner = "lt-platform"
+platforms = ["windows"]
+note = "Walks the Windows top-level window order; declined on other platforms, where the compositor owns window switching."
+
+[[rules]]
+ids = ["cmd.TouchEmulate"]
+tier = "P3"
+owner = "lt-input"
+note = "Emulates a touch at the cursor for WPF touch handling; superseded by tap zones that pointer input already reaches."
+
+# --- commands: patterns, aliases and presets -------------------------------
+
+[[rules]]
+prefix = "cmd.{Name}"
+tier = "P2"
+owner = "lt-command"
+
+[[rules]]
+prefix = "cmd.Script_"
+tier = "P2"
+owner = "lt-script"
+
+[[rules]]
+ids = ["cmd.Script_{FileName}"]
+owner = "lt-command"
+
+[[rules]]
+prefix = "cmdalias."
+tier = "P1"
+owner = "lt-command"
+
+[[rules]]
+prefix = "cmdpreset."
+tier = "P1"
+owner = "lt-command"
+
+# --- settings (§2.3): one rule per section, then field exceptions ----------
+
+[[rules]]
+prefix = "cfg.System."
+tier = "P1"
+owner = "lt-platform"
+
+[[rules]]
+prefix = "cfg.StartUp."
+tier = "P1"
+owner = "lt-ui"
+
+[[rules]]
+ids = ["cfg.StartUp.IsMultiBootEnabled"]
+tier = "P2"
+
+[[rules]]
+prefix = "cfg.Performance."
+tier = "P0"
+owner = "lt-core"
+
+[[rules]]
+ids = ["cfg.Performance.MaximumSize", "cfg.Performance.IsLimitSourceSize"]
+owner = "lt-format-host"
+
+[[rules]]
+prefix = "cfg.Image."
+tier = "P1"
+owner = "lt-format-host"
+
+[[rules]]
+prefix = "cfg.Image.Standard."
+tier = "P0"
+
+[[rules]]
+ids = ["cfg.Image.Standard.UseWicInformation"]
+tier = "P3"
+platforms = ["windows"]
+note = "WIC is Windows only; other platforms always use Leafturn's own header sniffer."
+
+[[rules]]
+ids = ["cfg.Image.Standard.IsAllFileSupported"]
+tier = "P2"
+
+[[rules]]
+prefix = "cfg.Archive."
+tier = "P1"
+owner = "lt-format-host"
+
+[[rules]]
+prefix = "cfg.Archive.Zip."
+tier = "P0"
+
+[[rules]]
+ids = ["cfg.Archive.SevenZip.X86DllPath", "cfg.Archive.SevenZip.X64DllPath", "cfg.Archive.Media.IsLibVlcEnabled", "cfg.Archive.Media.LibVlcPath"]
+tier = "P3"
+platforms = ["windows"]
+note = "Selects a native library by path; the formats stay P1 through bundled providers and the path is imported but unused."
+
+[[rules]]
+prefix = "cfg.Susie."
+tier = "P3"
+owner = "lt-format-host"
+platforms = ["windows"]
+note = "Susie plugins are 32-bit Windows DLLs; other platforms import the value and decline the feature."
+
+[[rules]]
+prefix = "cfg.History."
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+prefix = "cfg.PageViewRecorder."
+tier = "P2"
+owner = "lt-catalog"
+
+[[rules]]
+prefix = "cfg.Bookmark."
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+prefix = "cfg.Playlist."
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+prefix = "cfg.Window."
+tier = "P1"
+owner = "lt-ui"
+
+[[rules]]
+prefix = "cfg.Theme."
+tier = "P1"
+owner = "lt-theme"
+
+[[rules]]
+prefix = "cfg.Fonts."
+tier = "P1"
+owner = "lt-theme"
+
+[[rules]]
+prefix = "cfg.Background."
+tier = "P1"
+owner = "lt-ui"
+
+[[rules]]
+prefix = "cfg.WindowTitle."
+tier = "P2"
+owner = "lt-ui"
+
+[[rules]]
+prefix = "cfg.PageTitle."
+tier = "P2"
+owner = "lt-ui"
+
+[[rules]]
+prefix = "cfg.AutoHide."
+tier = "P1"
+owner = "lt-layout"
+
+[[rules]]
+prefix = "cfg.Notice."
+tier = "P2"
+owner = "lt-ui"
+
+[[rules]]
+prefix = "cfg.MenuBar."
+tier = "P1"
+owner = "lt-layout"
+
+[[rules]]
+prefix = "cfg.Slider."
+tier = "P1"
+owner = "lt-layout"
+
+[[rules]]
+prefix = "cfg.FilmStrip."
+tier = "P1"
+owner = "lt-layout"
+
+[[rules]]
+prefix = "cfg.MainView."
+tier = "P2"
+owner = "lt-ui"
+
+[[rules]]
+prefix = "cfg.Panels."
+tier = "P1"
+owner = "lt-layout"
+
+[[rules]]
+prefix = "cfg.Bookshelf."
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+prefix = "cfg.Information."
+tier = "P1"
+owner = "lt-ui"
+
+[[rules]]
+prefix = "cfg.Navigator."
+tier = "P2"
+owner = "lt-ui"
+
+[[rules]]
+prefix = "cfg.PageList."
+tier = "P1"
+owner = "lt-ui"
+
+[[rules]]
+prefix = "cfg.Thumbnail."
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+prefix = "cfg.SlideShow."
+tier = "P1"
+owner = "lt-core"
+
+[[rules]]
+prefix = "cfg.EffectProfiles."
+tier = "P2"
+owner = "lt-raster"
+
+[[rules]]
+prefix = "cfg.Image"
+tier = "P2"
+owner = "lt-raster"
+
+[[rules]]
+prefix = "cfg.View."
+tier = "P0"
+owner = "lt-core"
+
+[[rules]]
+prefix = "cfg.Mouse."
+tier = "P1"
+owner = "lt-input"
+
+[[rules]]
+prefix = "cfg.Touch."
+tier = "P2"
+owner = "lt-input"
+
+[[rules]]
+prefix = "cfg.Loupe."
+tier = "P2"
+owner = "lt-core"
+
+[[rules]]
+prefix = "cfg.Book."
+tier = "P1"
+owner = "lt-core"
+
+[[rules]]
+ids = ["cfg.Book.WideRatio", "cfg.Book.ExcludeRegexes"]
+tier = "P0"
+
+[[rules]]
+ids = ["cfg.Book.IsPanorama"]
+tier = "P2"
+
+[[rules]]
+ids = ["cfg.Book.BookThumbnailRegex", "cfg.Book.BookThumbnailDepth", "cfg.Book.BookThumbnailFileName"]
+owner = "lt-catalog"
+
+[[rules]]
+prefix = "cfg.Book.Export"
+tier = "P2"
+owner = "lt-raster"
+
+[[rules]]
+prefix = "cfg.BookSetting."
+tier = "P0"
+owner = "lt-core"
+
+[[rules]]
+ids = ["cfg.BookSetting.EffectProfileId", "cfg.BookSettingDefault.EffectProfileId"]
+tier = "P2"
+
+[[rules]]
+prefix = "cfg.BookSettingDefault."
+tier = "P0"
+owner = "lt-core"
+
+[[rules]]
+prefix = "cfg.BookSettingPolicy."
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+prefix = "cfg.Command."
+tier = "P0"
+owner = "lt-command"
+
+[[rules]]
+prefix = "cfg.Script."
+tier = "P2"
+owner = "lt-script"
+
+[[rules]]
+ids = ["cfg.Script.IsSQLiteEnabled"]
+tier = "P3"
+note = "Exposes arbitrary SQL to scripts; stays off unless the user grants it, and the upstream database layout is not reproduced."
+
+[[rules]]
+ids = ["cfg.Print"]
+tier = "P3"
+owner = "lt-platform"
+note = "The saved WPF print model is carried as opaque data; printing uses each platform's dialog."
+
+[[rules]]
+ids = ["cfg.Pagemark", "cfg.Control", "cfg.WindowTittle"]
+tier = "P1"
+owner = "lt-settings"
+
+# --- modes (§2.1) ----------------------------------------------------------
+
+[[rules]]
+prefix = "mode."
+tier = "P1"
+owner = "lt-core"
+
+[[rules]]
+prefix = "mode.PageMode."
+tier = "P0"
+
+[[rules]]
+prefix = "mode.PageReadOrder."
+tier = "P0"
+
+[[rules]]
+prefix = "mode.PageType."
+tier = "P0"
+
+[[rules]]
+ids = [
+    "mode.PageSortMode.Entry", "mode.PageSortMode.FileName",
+    "mode.PageStretchMode.None", "mode.PageStretchMode.Uniform",
+    "mode.BackgroundType.Black", "mode.BackgroundType.White",
+]
+tier = "P0"
+
+[[rules]]
+prefix = "mode.BackgroundType."
+owner = "lt-ui"
+
+[[rules]]
+prefix = "mode.ArchiveEntryCollectionMode."
+owner = "lt-format-host"
+
+[[rules]]
+prefix = "mode.BookSetting"
+owner = "lt-catalog"
+
+[[rules]]
+prefix = "mode.FolderOrder."
+owner = "lt-catalog"
+
+# --- panels (§2.4), archives (§2.5), effects and drag actions (§2.6) -------
+
+[[rules]]
+prefix = "panel."
+tier = "P1"
+owner = "lt-ui"
+
+[[rules]]
+ids = ["panel.NavigatePanel", "panel.ImageEffectPanel"]
+tier = "P2"
+
+[[rules]]
+prefix = "archive."
+tier = "P1"
+owner = "lt-format-host"
+
+[[rules]]
+ids = ["archive.FolderArchive"]
+tier = "P0"
+owner = "lt-source"
+
+[[rules]]
+ids = ["archive.ZipArchive"]
+tier = "P0"
+
+[[rules]]
+ids = ["archive.PlaylistArchive"]
+owner = "lt-catalog"
+
+[[rules]]
+ids = ["archive.SusieArchive"]
+tier = "P3"
+platforms = ["windows"]
+note = "Opens whatever a user's .spi plugins handle, through the out-of-process Windows host only."
+
+[[rules]]
+prefix = "effect."
+tier = "P2"
+owner = "lt-raster"
+
+[[rules]]
+prefix = "drag."
+tier = "P2"
+owner = "lt-input"
+
+[[rules]]
+ids = ["drag.Move", "drag.Scale", "drag.Gesture"]
+tier = "P1"
+
+# --- script API (§2.8) and the Susie contract (§2.7) -----------------------
+
+[[rules]]
+prefix = "api."
+tier = "P2"
+owner = "lt-script"
+
+[[rules]]
+prefix = "api.SusiePlugin"
+tier = "P3"
+platforms = ["windows"]
+note = "Reflects Windows Susie plugins; other platforms expose empty collections."
+
+[[rules]]
+ids = ["api.nv.SusiePluginCollection"]
+tier = "P3"
+note = "Present on every platform so scripts load; the collections are empty where Susie is unavailable."
+
+[[rules]]
+prefix = "api.Debug."
+tier = "P3"
+note = "Reachable only in upstream debug builds, where `nv.Debug` is registered; not offered."
+
+[[rules]]
+prefix = "susie."
+tier = "P3"
+owner = "lt-format-host"
+platforms = ["windows"]
+note = "Windows only, behind the opt-in bridge; configuration dialogs need a Win32 window handle."
+
+# --- save files (§2.9) and command line (§2.10) ----------------------------
+
+[[rules]]
+prefix = "file."
+tier = "P1"
+owner = "lt-catalog"
+
+[[rules]]
+ids = ["file.UserSetting.json"]
+tier = "P0"
+owner = "lt-settings"
+
+[[rules]]
+ids = ["file.Pagemark.json"]
+tier = "P2"
+
+[[rules]]
+ids = ["file.Themes/*.json"]
+owner = "lt-theme"
+
+[[rules]]
+ids = ["file.Scripts/*.nvjs"]
+tier = "P2"
+owner = "lt-script"
+
+[[rules]]
+ids = ["file.Cache.db"]
+expected = "The thumbnail cache is never imported: cached pixels are rebuilt from the books, and a purge of Leafturn's cache never touches library state."
+
+[[rules]]
+prefix = "cli."
+tier = "P1"
+owner = "lt-app"
+
+[[rules]]
+ids = ["cli.tray", "cli.wait"]
+tier = "P2"
+
+[[rules]]
+ids = ["cli.clear-registry"]
+tier = "P3"
+platforms = ["windows"]
+note = "Removes Explorer shell registrations; other platforms have no registry and decline the option."
+
+[[rules]]
+ids = ["cli.protocol"]
+tier = "P2"
+note = "Registration of the URL scheme is per platform; the argument form is accepted everywhere."
+
+# --- evidence -------------------------------------------------------------
+# `input_accepted` here means the NeeView importer reads the file, setting or
+# binding and stages it. No row claims `behaviour_matches`: every test below
+# runs on fixtures derived from the upstream source, not on NeeView output
+# (crates/lt-settings/tests/fixtures/README.md, docs/spikes/f-ledger-import.md).
+
+[[rules]]
+ids = ["file.UserSetting.json"]
+tests = [
+    "test:lt-settings::current_profile_stages_every_file_with_nothing_lost_but_the_search_history",
+    "test:lt-settings::legacy_profile_is_brought_up_to_46_3",
+]
+input_accepted = true
+
+[[rules]]
+ids = ["file.History.json"]
+tests = [
+    "test:lt-settings::history_records_carry_per_book_settings_and_instants",
+    "test:lt-settings::legacy_library_files_are_converted_through_their_retired_members",
+]
+input_accepted = true
+
+[[rules]]
+ids = [
+    "file.Bookmark.json",
+    "file.Foldres.json",
+    "file.QuicAccess.json",
+    "file.Playlists/*.nvpls",
+    "file.Playlists/Default.nvpls",
+]
+tests = [
+    "test:lt-settings::trees_keep_position_names_and_repeated_targets",
+    "test:lt-settings::applying_the_same_import_twice_duplicates_nothing",
+]
+input_accepted = true
+
+[[rules]]
+ids = ["file.Pagemark.json", "file.Playlists/Pagemark.nvpls"]
+tests = ["test:lt-settings::legacy_library_files_are_converted_through_their_retired_members"]
+input_accepted = true
+
+[[rules]]
+ids = ["file.Scripts/*.nvjs"]
+tests = ["test:lt-settings::script_headers_supply_default_bindings"]
+
+[[rules]]
+ids = [
+    "cmdpreset.InputScheme.TypeA",
+    "cmdpreset.InputScheme.TypeB",
+    "cmdpreset.InputScheme.TypeC",
+    "cmdpreset.PageReadOrder.LeftToRight",
+]
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
+input_accepted = true
+
+# Only the retired names a test feeds through the importer.
+[[rules]]
+ids = [
+    "cmdalias.AutoScrollOn",
+    "cmdalias.ToggleVisiblePagemarkList",
+    "cmdalias.NextPagemark",
+    "cmdalias.TogglePermitFileCommand",
+]
+tests = ["test:lt-settings::retired_command_names_are_renamed_and_clones_keep_their_number"]
+input_accepted = true
+
+[[rules]]
+ids = ["cmdalias.ToggleVisibleTitleBar"]
+tests = ["test:lt-settings::legacy_profile_is_brought_up_to_46_3"]
+input_accepted = true
+
+[[rules]]
+ids = ["cmd.{Name}:{N}"]
+tests = ["test:lt-settings::clones_start_without_gestures_and_keep_their_own_parameter"]
+input_accepted = true
+
+[[rules]]
+ids = [
+    "cmd.Script_{FileName}",
+    "cmd.Script_OnStartup",
+    "cmd.Script_OnBookLoaded",
+    "cmd.Script_OnPageChanged",
+    "cmd.Script_OnPageEnd",
+    "cmd.Script_OnWindowStateChanged",
+]
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
+input_accepted = true
+
+[[rules]]
+ids = [
+    "cfg.BookSettingPolicy.Page",
+    "cfg.BookSettingPolicy.PageMode",
+    "cfg.BookSettingPolicy.BookReadOrder",
+    "cfg.BookSettingPolicy.IsSupportedDividePage",
+    "cfg.BookSettingPolicy.IsSupportedSingleFirstPage",
+    "cfg.BookSettingPolicy.IsSupportedSingleLastPage",
+    "cfg.BookSettingPolicy.IsSupportedWidePage",
+    "cfg.BookSettingPolicy.IsRecursiveFolder",
+    "cfg.BookSettingPolicy.SortMode",
+    "cfg.BookSettingPolicy.AutoRotate",
+    "cfg.BookSettingPolicy.BaseScale",
+    "cfg.BookSettingPolicy.EffectProfileId",
+]
+tests = [
+    "test:lt-core::each_field_follows_its_own_mode",
+    "test:lt-settings::settings_and_policy_are_typed_from_the_profile",
+]
+input_accepted = true
+
+[[rules]]
+ids = [
+    "mode.BookSettingSelectMode.Default",
+    "mode.BookSettingSelectMode.Continue",
+    "mode.BookSettingSelectMode.RestoreOrDefault",
+    "mode.BookSettingSelectMode.RestoreOrContinue",
+    "mode.BookSettingSelectMode.RestoreOrDefaultReset",
+]
+tests = [
+    "test:lt-core::each_field_follows_its_own_mode",
+    "test:lt-core::upstream_default_policy_restores_everything_but_the_effect_profile",
+]
+
+[[rules]]
+ids = [
+    "mode.BookSettingPageSelectMode.Default",
+    "mode.BookSettingPageSelectMode.RestoreOrDefault",
+    "mode.BookSettingPageSelectMode.RestoreOrDefaultReset",
+]
+tests = ["test:lt-core::page_policy_resumes_unless_reset_finds_the_last_frame"]

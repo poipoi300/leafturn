@@ -1,0 +1,23 @@
+{
+  "id": "divide-reverse-mid-page-rtl",
+  "title": "Single-page mode with divide on: which half shows after reversing direction on the first half of a wide page (right-to-left)",
+  "layer": "command",
+  "books": ["wide-insert-12.zip"],
+  "setup": [
+    { "do": "config", "path": "BookSettingDefault.PageMode", "value": "SinglePage" },
+    { "do": "config", "path": "BookSettingDefault.BookReadOrder", "value": "RightToLeft" },
+    { "do": "config", "path": "BookSettingDefault.IsSupportedDividePage", "value": true }
+  ],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\wide-insert-12.zip"] },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "NextPage" },
+    { "do": "command", "name": "PrevPage" },
+    { "do": "command", "name": "PrevPage" }
+  ]
+}

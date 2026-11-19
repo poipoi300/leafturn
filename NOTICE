@@ -1,0 +1,47 @@
+Leafturn
+========
+
+Leafturn is an independent project, compatible with and inspired by NeeView. It is not
+affiliated with or endorsed by NeeView's author.
+
+Material derived from NeeView
+-----------------------------
+
+Source: https://github.com/neelabo/NeeView, release 46.3,
+commit 686a43362dc4b3c9f2ea014240dbba2d0e9fbcaa. The legacy page-mark file layout was read from
+release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
+
+- `ledger/neeview-46.3.toml` and `crates/lt-settings/data/neeview-46.3-schema.json` are generated
+  from that source: command, setting, panel, script-member and file names, default values and
+  bindings, and upstream file paths.
+- `crates/lt-core/src/book_setting.rs` translates the per-field book setting policy
+  (`NeeView/BookSetting/BookSettingPolicyConfigExtensions.cs`, `NeeView/Book/Book.cs`).
+- `crates/lt-settings/src/neeview/` reimplements the save-file readers and version migrations
+  (`NeeView/SaveData/`, `NeeView/Config/`, `NeeView/Book/BookMemento.cs`, `NeeView/Playlist/`,
+  `NeeView/Command/`); each module names the upstream files it follows.
+
+No NeeView source file, translation, theme, icon or binary is included in this repository.
+
+NeeView is distributed under the following licence:
+
+MIT License
+
+Copyright (c) 2016-2026 Ito Mitsuhiro (nee)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

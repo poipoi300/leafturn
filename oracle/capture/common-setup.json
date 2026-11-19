@@ -1,0 +1,14 @@
+{
+  "comment": "UNTESTED: written from NeeView 46.3 source, never executed. Steps every case runs before and after its own. Parity-defining defaults (Book, BookSetting, BookSettingPolicy, Command) are deliberately left alone.",
+  "setup": [
+    { "do": "window", "width": 1280, "height": 800 },
+    { "do": "config", "path": "View.ScrollDuration", "value": 0 },
+    { "do": "config", "path": "View.PageMoveDuration", "value": 0 },
+    { "do": "config", "path": "WindowTitle.WindowTitleFormat1", "value": "LT1|{Page}|{Part}|{EntryPath}|{PageMax}|{ViewScale:0.0000}" },
+    { "do": "config", "path": "WindowTitle.WindowTitleFormat2", "value": "LT2|{PageL}|{PartL}|{EntryPathL}|{PageR}|{PartR}|{EntryPathR}|{PageMax}|{ViewScale:0.0000}" }
+  ],
+  "finish": [
+    { "do": "command", "name": "SaveSetting" },
+    { "do": "command", "name": "ExportBackup", "patch": { "FileName": "{out}\\backup.nvzip" } }
+  ]
+}

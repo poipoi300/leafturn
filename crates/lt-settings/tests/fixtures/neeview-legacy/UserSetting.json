@@ -1,0 +1,56 @@
+{
+  "Format": "NeeView/38.3.0",
+  "Config": {
+    "System": {
+      "Language": "Japanese"
+    },
+    "BookSetting": {
+      "SortMode": "FileName"
+    },
+    "Command": {
+      "IsReversePageMoveWheel": true
+    },
+    "Panels": {
+      "IsVisibleItemsCount": true
+    },
+    "WindowTittle": {
+      "WindowTitleFormat1": "$Book ($Page / $PageMax)"
+    },
+    "Pagemark": "unused",
+    "Mystery": {
+      "Flag": true
+    }
+  },
+  "Commands": {
+    "ToggleVisiblePagemarkList": {
+      "ShortCutKey": "Ctrl+Alt+M",
+      "TouchGesture": "",
+      "MouseGesture": "",
+      "IsShowMessage": false
+    },
+    "ToggleVisibleTitleBar": {
+      "ShortCutKey": "",
+      "TouchGesture": "",
+      "MouseGesture": "",
+      "IsShowMessage": false
+    },
+    "ToggleMainViewFloating": {
+      "ShortCutKey": "",
+      "TouchGesture": "",
+      "MouseGesture": "",
+      "IsShowMessage": false
+    },
+    "PrevPage": {
+      "ShortCutKey": "Right,RightClick",
+      "TouchGesture": "TouchR1,TouchR2",
+      "MouseGesture": "R",
+      "IsShowMessage": false,
+      "Parameter": {
+        "Type": "ReversibleCommandParameter",
+        "Value": {
+          "IsReverse": false
+        }
+      }
+    }
+  }
+}

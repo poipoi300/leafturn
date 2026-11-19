@@ -112,6 +112,25 @@ def test_all_native_reports_feed_the_diff_gate():
     assert download["with"] == {"pattern": "lcov-*", "path": "target/coverage"}
 
 
+def test_every_lane_holds_the_ledger_to_the_tests_nextest_lists():
+    # What registers a test differs by platform, so each lane asks its own harness.
+    config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
+    hook, = (h for repo in config["repos"] for h in repo["hooks"] if h["id"] == "ledger-tests-registered")
+    assert hook["entry"] == "bash tools/ledger_tests_gate.sh"
+    script = (ROOT / "tools/ledger_tests_gate.sh").read_text()
+    listed = "cargo nextest list --locked --workspace --message-format json > target/nextest-list.json"
+    checked = "cargo run --locked --quiet -p xtask -- ledger registered target/nextest-list.json"
+    assert script.index(listed) < script.index(checked)
+    assert "set -euo pipefail" in script
+    jobs = load_ci()["jobs"]
+    registered = " ".join(
+        next(c for c in tomllib.loads((ROOT / "forge.project.toml").read_text())["checks"] if c["id"] == hook["id"])["argv"]
+    )
+    for job, command in [(jobs["linux"], registered), (jobs["portable"], hook["entry"])]:
+        step, = (s for s in job["steps"] if s.get("run") == command)
+        assert "if" not in step
+
+
 def test_main_push_coverage_compares_the_two_pushed_trees():
     workflow = load_ci()
     # Consecutive main pushes have different before SHAs; each diff needs its own run.

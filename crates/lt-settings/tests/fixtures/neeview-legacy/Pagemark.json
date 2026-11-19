@@ -1,0 +1,33 @@
+{
+  "Format": "NeeView.Pagemark/38.0.0",
+  "Nodes": {
+    "Path": null,
+    "EntryName": null,
+    "DispName": null,
+    "IsExpanded": false,
+    "Children": [
+      {
+        "Path": "D:\\Manga\\Vol 01.zip",
+        "EntryName": null,
+        "DispName": null,
+        "IsExpanded": true,
+        "Children": [
+          {
+            "Path": "D:\\Manga\\Vol 01.zip",
+            "EntryName": "005.jpg",
+            "DispName": "the reveal",
+            "IsExpanded": false,
+            "Children": null
+          },
+          {
+            "Path": "D:\\Manga\\Vol 01.zip",
+            "EntryName": "ch2\\001.jpg",
+            "DispName": null,
+            "IsExpanded": false,
+            "Children": null
+          }
+        ]
+      }
+    ]
+  }
+}

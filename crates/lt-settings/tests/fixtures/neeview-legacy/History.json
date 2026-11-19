@@ -1,0 +1,50 @@
+{
+  "Format": "NeeView.History/38.3.0",
+  "Items": [
+    {
+      "Path": "D:\\Manga\\Vol 01.zip",
+      "LastAccessTime": "2021-03-02T21:00:00.0000000+09:00"
+    },
+    {
+      "Path": "D:\\Lists\\reading.nvpls",
+      "LastAccessTime": "2021-03-01T20:00:00.0000000+09:00"
+    },
+    {
+      "Path": "D:\\Manga\\Unsettled.zip",
+      "LastAccessTime": "2021-02-27T18:30:00.0000000+09:00"
+    }
+  ],
+  "Books": [
+    {
+      "Path": "D:\\Manga\\Vol 01.zip",
+      "Page": "030.jpg",
+      "PageMode": "WidePage",
+      "BookReadOrder": "RightToLeft",
+      "IsSupportedDividePage": false,
+      "IsSupportedSingleFirstPage": true,
+      "IsSupportedSingleLastPage": false,
+      "IsSupportedWidePage": false,
+      "IsRecursiveFolder": false,
+      "SortMode": "FileName",
+      "AutoRotate": "None",
+      "BaseScale": 1
+    },
+    {
+      "Path": "D:\\Lists\\reading.nvpls",
+      "Page": "D:\\Manga\\Vol 01.zip\\001.jpg",
+      "PageMode": "SinglePage",
+      "BookReadOrder": "RightToLeft",
+      "IsSupportedWidePage": true,
+      "IsRecursiveFolder": true,
+      "SortMode": "Entry"
+    }
+  ],
+  "SearchHistory": [
+    "vol"
+  ],
+  "Folders": {
+    "D:\\Manga": {
+      "FolderOrder": "TimeStamp"
+    }
+  }
+}
