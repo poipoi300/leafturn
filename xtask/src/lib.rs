@@ -1,2 +1,334 @@
 //! Developer tooling for code generation, locale conversion, packaging and test fixtures.
 //! May use headless format and model crates. Product crates must not depend on xtask.
+
+pub mod csharp;
+pub mod ledger;
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use ledger::generate::{
+    self, GenerateError, LEDGER_PATH, Outputs, Reference, SCHEMA_PATH, SEED_PATH,
+};
+use ledger::validate::{self, Workspace, WorkspaceError};
+
+/// How to invoke the tasks.
+pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|validate> [--ref <NeeView checkout>]
+
+  ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
+  ledger check      regenerate in memory and fail if the checked-in files differ
+  ledger validate   check the checked-in ledger against the rules in ledger/README.md
+
+The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
+
+/// A task that did not complete.
+#[derive(Debug, thiserror::Error)]
+pub enum TaskError {
+    /// The arguments name no task.
+    #[error("{0}\n\n{USAGE}")]
+    Usage(String),
+    /// A workspace file could not be read or written.
+    #[error("{path}: {source}")]
+    Io {
+        /// The file.
+        path: String,
+        /// Underlying error.
+        source: std::io::Error,
+    },
+    /// The ledger could not be generated.
+    #[error(transparent)]
+    Generate(#[from] GenerateError),
+    /// The workspace facts could not be read.
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+    /// The ledger breaks its rules.
+    #[error("{} ledger rule violation(s):\n{}", .0.len(), .0.join("\n"))]
+    Invalid(Vec<String>),
+    /// Checked-in files differ from what the generator produces.
+    #[error("generated files are stale; run `cargo run -p xtask -- ledger generate`:\n{}", .0.join("\n"))]
+    Stale(Vec<String>),
+}
+
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> TaskError + '_ {
+    move |source| TaskError::Io {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+fn read(path: &Path) -> Result<String, TaskError> {
+    fs::read_to_string(path).map_err(io(path))
+}
+
+fn valid(ledger: &str, root: &Path) -> Result<(), TaskError> {
+    let violations = validate::validate(ledger, &Workspace::load(root)?)?;
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(TaskError::Invalid(violations))
+    }
+}
+
+fn regenerate(root: &Path, reference: &Path) -> Result<Outputs, TaskError> {
+    let reference = Reference::load(reference).map_err(GenerateError::from)?;
+    let outputs = generate::generate(&reference, &read(&root.join(SEED_PATH))?)?;
+    valid(&outputs.ledger, root)?;
+    Ok(outputs)
+}
+
+/// The first line at which a checked-in file differs from its generated form.
+/// Line endings are not compared, so a CRLF checkout is not drift.
+fn drift(path: &str, generated: &str, checked_in: &str) -> Option<String> {
+    let mut theirs = checked_in.lines();
+    for (index, ours) in generated.lines().enumerate() {
+        if theirs.next() != Some(ours) {
+            return Some(format!("{path}: line {} differs or is missing", index + 1));
+        }
+    }
+    theirs
+        .next()
+        .map(|_| format!("{path}: has lines the generator does not produce"))
+}
+
+/// Runs the task named by `args` against the workspace at `root`, reporting to `out`.
+pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), TaskError> {
+    let mut reference = root.join("ref/NeeView");
+    let mut words = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--ref" {
+            let value = rest
+                .next()
+                .ok_or_else(|| TaskError::Usage("`--ref` needs a path".to_owned()))?;
+            reference = PathBuf::from(value);
+        } else {
+            words.push(arg.as_str());
+        }
+    }
+    let report = |out: &mut dyn Write, line: String| {
+        writeln!(out, "{line}").map_err(io(Path::new("<output>")))
+    };
+    match words.as_slice() {
+        ["ledger", "generate"] => {
+            let outputs = regenerate(root, &reference)?;
+            for (path, text) in [
+                (LEDGER_PATH, &outputs.ledger),
+                (SCHEMA_PATH, &outputs.schema),
+            ] {
+                let path = root.join(path);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).map_err(io(parent))?;
+                }
+                fs::write(&path, text).map_err(io(&path))?;
+            }
+            report(
+                out,
+                format!(
+                    "wrote {LEDGER_PATH} ({} rows) and {SCHEMA_PATH}",
+                    outputs.ledger.matches("[[rows]]").count()
+                ),
+            )
+        }
+        ["ledger", "check"] => {
+            let outputs = regenerate(root, &reference)?;
+            let files = [
+                (LEDGER_PATH, &outputs.ledger),
+                (SCHEMA_PATH, &outputs.schema),
+            ];
+            let mut stale = Vec::new();
+            for (path, generated) in files {
+                stale.extend(drift(path, generated, &read(&root.join(path))?));
+            }
+            if !stale.is_empty() {
+                return Err(TaskError::Stale(stale));
+            }
+            report(
+                out,
+                format!(
+                    "{LEDGER_PATH} and {SCHEMA_PATH} match the reference checkout and the seed"
+                ),
+            )
+        }
+        ["ledger", "validate"] => {
+            valid(&read(&root.join(LEDGER_PATH))?, root)?;
+            report(out, format!("{LEDGER_PATH} satisfies the ledger rules"))
+        }
+        [] => Err(TaskError::Usage("no task given".to_owned())),
+        other => Err(TaskError::Usage(format!(
+            "unknown task `{}`",
+            other.join(" ")
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::generate::tests::{ENGLISH, SEED, reference_files};
+    use crate::ledger::validate::tests::fixture;
+
+    fn workspace(name: &str) -> (crate::ledger::validate::tests::Fixture, PathBuf) {
+        let fixture = fixture(name);
+        let root = fixture.workspace.root.clone();
+        fs::create_dir_all(root.join("crates/lt-settings")).unwrap();
+        fs::write(
+            root.join("crates/lt-settings/Cargo.toml"),
+            "[package]\nname = \"lt-settings\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("ledger")).unwrap();
+        fs::write(root.join(SEED_PATH), SEED).unwrap();
+        let reference = root.join("ref/NeeView");
+        for (path, text) in reference_files() {
+            let path = reference.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        fs::create_dir_all(reference.join("NeeView/Languages")).unwrap();
+        fs::write(reference.join("NeeView/Languages/en.restext"), ENGLISH).unwrap();
+        fs::write(
+            reference.join("NeeView/Languages/shared.restext"),
+            "NoneCommand=@Word.None\n",
+        )
+        .unwrap();
+        fs::write(reference.join("LICENSE.md"), "Copyright (c) Someone\n").unwrap();
+        (fixture, root)
+    }
+
+    fn task(root: &Path, words: &[&str]) -> Result<String, String> {
+        let args: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        let mut out = Vec::new();
+        run(&args, root, &mut out)
+            .map(|()| String::from_utf8(out).unwrap())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn generate_writes_files_that_check_and_validate_accept() {
+        let (_fixture, root) = workspace("run-generate");
+        let wrote = task(&root, &["ledger", "generate"]).unwrap();
+        assert!(
+            wrote.starts_with("wrote ledger/neeview-46.3.toml (")
+                && wrote.contains("rows) and crates/lt-settings/data/"),
+            "{wrote}"
+        );
+        assert!(root.join(SCHEMA_PATH).is_file());
+        assert!(
+            task(&root, &["ledger", "check"])
+                .unwrap()
+                .contains("match the reference checkout")
+        );
+        assert!(
+            task(&root, &["ledger", "validate"])
+                .unwrap()
+                .contains("satisfies the ledger rules")
+        );
+        let explicit = root.join("ref/NeeView").display().to_string();
+        assert!(task(&root, &["ledger", "check", "--ref", &explicit]).is_ok());
+    }
+
+    #[test]
+    fn check_reports_drift_but_ignores_line_endings() {
+        let (_fixture, root) = workspace("run-check");
+        task(&root, &["ledger", "generate"]).unwrap();
+        let ledger = fs::read_to_string(root.join(LEDGER_PATH)).unwrap();
+        fs::write(root.join(LEDGER_PATH), ledger.replace('\n', "\r\n")).unwrap();
+        assert!(task(&root, &["ledger", "check"]).is_ok());
+        fs::write(
+            root.join(LEDGER_PATH),
+            ledger.replacen("tier = \"P0\"", "tier = \"P3\"", 1),
+        )
+        .unwrap();
+        let stale = task(&root, &["ledger", "check"]).unwrap_err();
+        assert!(
+            stale.contains("generated files are stale")
+                && stale.contains("ledger/neeview-46.3.toml: line "),
+            "{stale}"
+        );
+        fs::write(root.join(LEDGER_PATH), format!("{ledger}\n# extra\n")).unwrap();
+        assert!(
+            task(&root, &["ledger", "check"])
+                .unwrap_err()
+                .contains("has lines the generator does not produce")
+        );
+        fs::write(root.join(LEDGER_PATH), ledger.lines().next().unwrap()).unwrap();
+        assert!(
+            task(&root, &["ledger", "check"])
+                .unwrap_err()
+                .contains("line 2 differs or is missing")
+        );
+    }
+
+    #[test]
+    fn rule_violations_and_missing_inputs_fail_the_task() {
+        let (_fixture, root) = workspace("run-errors");
+        assert!(
+            task(&root, &["ledger", "validate"])
+                .unwrap_err()
+                .contains("neeview-46.3.toml: ")
+        );
+        task(&root, &["ledger", "generate"]).unwrap();
+        let ledger = fs::read_to_string(root.join(LEDGER_PATH)).unwrap();
+        fs::write(
+            root.join(LEDGER_PATH),
+            ledger.replace("pending = \"phase-1\"\n", ""),
+        )
+        .unwrap();
+        let invalid = task(&root, &["ledger", "validate"]).unwrap_err();
+        assert!(
+            invalid.contains(
+                "ledger rule violation(s):\ncmd.Go: P0 row needs a test id or `status.pending`"
+            ),
+            "{invalid}"
+        );
+        fs::write(
+            root.join(SEED_PATH),
+            SEED.replace("owner = \"lt-core\"", "owner = \"nv-core\""),
+        )
+        .unwrap();
+        assert!(
+            task(&root, &["ledger", "generate"])
+                .unwrap_err()
+                .contains("owner `nv-core` is not a workspace crate")
+        );
+        fs::remove_file(root.join(SEED_PATH)).unwrap();
+        assert!(
+            task(&root, &["ledger", "generate"])
+                .unwrap_err()
+                .contains("seed-46.3.toml: ")
+        );
+        let absent = root.join("absent").display().to_string();
+        assert!(
+            task(&root, &["ledger", "check", "--ref", &absent])
+                .unwrap_err()
+                .contains("absent")
+        );
+        fs::remove_file(root.join("forge.project.toml")).unwrap();
+        assert!(
+            task(&root, &["ledger", "validate"])
+                .unwrap_err()
+                .contains("forge.project.toml: ")
+        );
+    }
+
+    #[test]
+    fn unknown_tasks_print_usage() {
+        let root = Path::new(".");
+        assert!(
+            task(root, &[])
+                .unwrap_err()
+                .starts_with("no task given\n\nusage: cargo run -p xtask")
+        );
+        assert!(
+            task(root, &["ledger", "frobnicate"])
+                .unwrap_err()
+                .starts_with("unknown task `ledger frobnicate`")
+        );
+        assert!(
+            task(root, &["ledger", "check", "--ref"])
+                .unwrap_err()
+                .starts_with("`--ref` needs a path")
+        );
+    }
+}

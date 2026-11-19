@@ -15,14 +15,15 @@ procedure are in [PLAN §3](../PLAN.md#3-parity-what-it-means-and-how-its-tracke
 | `owner` | Exactly one workspace crate name as a string. That crate owns the acceptance result across applicable platforms. |
 | `platforms` | Array drawn from `wayland`, `x11`, `macos`, `windows`. State the reason for a platform equivalent or decline in `expected`. |
 | `expected` | Observable result given the initial state and action. Include the relevant page IDs, settings change, output or equivalent action. |
-| `tests` | Stable test or replay IDs. P0 and P1 rows require at least one. The ID must resolve to the test that demonstrates the expectation. |
-| `status` | Table recording the three outcomes below independently. An unmeasured outcome stays false or empty. |
+| `tests` | Stable test or replay IDs. P0 and P1 rows require at least one, or a `pending` milestone. The ID must resolve to the test that demonstrates the expectation. |
+| `status` | Table recording the three outcomes below independently, plus `pending` for a P0 or P1 row that has no test yet. An unmeasured outcome stays false or empty. |
 
 ```toml
 [rows.status]
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
+pending = "phase-1"
 ```
 
 Set `input_accepted` when the command, setting or file is accepted by the relevant
@@ -30,3 +31,56 @@ entry point. Set `behaviour_matches` when a test demonstrates the expected resul
 Append a platform to `verified_on_platform` only after a passing run on that lane,
 with a trace or test result that can be inspected. Update the row in the same PR
 as a change to parity behaviour.
+
+## Tests or pending
+
+A test ID has one of two forms, and CI resolves both:
+
+- `test:<crate>::<function>` names a test function in a workspace crate. It
+  resolves when a `.rs` file of that crate contains `fn <function>(`.
+- `replay:<trace>` names an oracle trace. It resolves when
+  `oracle/traces/<trace>/trace.json` exists.
+
+A P0 or P1 row without a test must say when it gets one: `status.pending` names a
+milestone ID from `[[v1.milestones]]` in [forge.project.toml](../forge.project.toml).
+Pending is bounded three ways:
+
+- The milestone must exist and have `done = false`. Marking a milestone done fails
+  CI for every row still pending on it, so the row gets its test or is re-planned
+  in the same change.
+- A P0 row may be pending on `phase-1` or an earlier milestone, and a P1 row on
+  `phase-2` or earlier. Roadmap order is the order of the milestones in the file.
+- A row with tests carries no `pending`, and `behaviour_matches` or a non-empty
+  `verified_on_platform` requires a test ID on any tier.
+
+P2 and P3 rows need neither tests nor `pending` until their phase begins.
+
+Evidence is recorded in the seed by exact row ID. A seed rule that sets `tests`,
+`behaviour_matches` or `verified_on_platform` must select with `ids`, never with
+`prefix` or `group`, so a test is never credited to a row it does not exercise.
+
+## Generating and checking
+
+The ledger is generated. `scripts/fetch-neeview-ref.sh` checks out the pinned
+upstream commit into `ref/`, and
+
+```sh
+cargo run -p xtask -- ledger generate
+```
+
+extracts the rows and joins [seed-46.3.toml](seed-46.3.toml) onto them. Edit the
+seed to change a tier, an owner, a platform note or the evidence for a row; edit
+the generator in `xtask/src/ledger/` to change what is extracted. The same run
+writes `crates/lt-settings/data/neeview-46.3-schema.json`, the settings and
+command schema that the NeeView importer reads.
+
+| Command | Needs `ref/` | Checks |
+| --- | --- | --- |
+| `cargo run -p xtask -- ledger validate` | no | The rules above, on the checked-in ledger. `cargo nextest` runs the same check in CI. |
+| `cargo run -p xtask -- ledger check` | yes | The checked-in ledger and schema equal what the generator produces. Run it before committing a seed or generator change. |
+
+ID namespaces: `cmd` (commands, the clone and script patterns and the script
+events), `cmdalias` (retired command names), `cmdpreset` (input-scheme and
+read-order binding presets), `cfg` (the `Config` tree by JSON path), `mode` (enum
+values that select a reading mode), `archive`, `effect`, `panel`, `drag`, `api`
+(script members; `nv` is the host object), `susie`, `file` and `cli`.
