@@ -4833,6 +4833,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "media-fixtures"
+version = "0.1.0"
+dependencies = [
+ "lt-format-api",
+ "tempfile",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
