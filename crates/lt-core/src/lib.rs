@@ -1,5 +1,6 @@
-//! Book and page tables, ordering, spread and viewport geometry, command reduction and resource demand.
-//! Keep this crate dependency-free until a pure data or maths dependency is reviewed.
+//! Pure reader model for books, page ordering, layout maths and command reduction.
+//! Must not depend on IO, UI, codecs or unapproved external crates.
 
 pub mod archive_name;
+pub mod book_setting;
 pub mod natural;
