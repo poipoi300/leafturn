@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use lt_catalog::library::SourceFingerprint;
@@ -45,9 +45,13 @@ const FOLDERS_READ: [(&str, &str); 3] = [
     ("Scripts", ".nvjs"),
 ];
 /// What one profile may hold in memory. A backup is compressed, so its size
-/// on disk says nothing about either number.
+/// on disk says nothing about what its save files expand to.
 #[derive(Clone, Copy, Debug)]
 struct Limits {
+    /// A backup archive as stored. The ZIP reader keeps the ZIP64 end
+    /// record's extensible data in memory, and that record lies inside the
+    /// archive, so this also bounds what opening one allocates.
+    archive_bytes: u64,
     /// Largest single save file.
     file_bytes: u64,
     /// All save files together.
@@ -57,6 +61,7 @@ struct Limits {
 }
 
 const LIMITS: Limits = Limits {
+    archive_bytes: 256 * 1024 * 1024,
     file_bytes: 256 * 1024 * 1024,
     total_bytes: 512 * 1024 * 1024,
     entries: 100_000,
@@ -76,6 +81,9 @@ pub enum SourceError {
     /// The backup is not a readable ZIP.
     #[error("cannot read backup archive: {0}")]
     Zip(#[from] zip::result::ZipError),
+    /// The backup archive itself exceeds the limit on what is opened.
+    #[error("the backup archive is larger than {} bytes", LIMITS.archive_bytes)]
+    ArchiveTooLarge,
     /// A save file exceeds the in-memory limit.
     #[error("{name} is larger than {} bytes", LIMITS.file_bytes)]
     TooLarge {
@@ -218,7 +226,15 @@ impl Profile {
         Self::from_zip_within(reader, LIMITS)
     }
 
-    fn from_zip_within(reader: impl Read + Seek, limits: Limits) -> Result<Self, SourceError> {
+    fn from_zip_within(mut reader: impl Read + Seek, limits: Limits) -> Result<Self, SourceError> {
+        // Checked before the archive is parsed: locating the central
+        // directory allocates the ZIP64 extensible data sector whole.
+        let length = reader
+            .seek(SeekFrom::End(0))
+            .map_err(zip::result::ZipError::Io)?;
+        if length > limits.archive_bytes {
+            return Err(SourceError::ArchiveTooLarge);
+        }
         // The iterable reader takes the entry count from the end record and
         // parses one central-directory header at a time, so the cap applies
         // before anything is indexed and repeated names each count.
@@ -384,6 +400,7 @@ mod tests {
     }
 
     const SMALL: Limits = Limits {
+        archive_bytes: 1024,
         file_bytes: 4,
         total_bytes: 6,
         entries: 3,
@@ -425,6 +442,46 @@ mod tests {
         assert_eq!(
             SourceError::TotalTooLarge.to_string(),
             "the save files together are larger than 536870912 bytes"
+        );
+    }
+
+    #[test]
+    fn an_archive_over_its_size_limit_is_refused_before_it_is_parsed() {
+        let with_sector = |length: usize| {
+            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            writer
+                .start_file("History.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"12").unwrap();
+            writer.set_raw_zip64_extensible_data_sector(vec![0; length].into_boxed_slice());
+            writer.finish().unwrap()
+        };
+        let small = with_sector(64);
+        assert!(small.get_ref().len() <= 1024);
+        assert_eq!(
+            Profile::from_zip_within(small, SMALL)
+                .unwrap()
+                .file(HISTORY),
+            Some(&b"12"[..])
+        );
+
+        let padded = with_sector(1024);
+        assert!(matches!(
+            Profile::from_zip_within(padded, SMALL),
+            Err(SourceError::ArchiveTooLarge)
+        ));
+        // The limit is on the bytes given, whatever they are.
+        assert!(matches!(
+            Profile::from_zip_within(Cursor::new(vec![0; 1025]), SMALL),
+            Err(SourceError::ArchiveTooLarge)
+        ));
+        assert!(matches!(
+            Profile::from_zip_within(Cursor::new(vec![0; 1024]), SMALL),
+            Err(SourceError::Zip(_))
+        ));
+        assert_eq!(
+            SourceError::ArchiveTooLarge.to_string(),
+            "the backup archive is larger than 268435456 bytes"
         );
     }
 
