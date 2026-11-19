@@ -93,7 +93,7 @@ marked.
 | PNG 512², Wasm in a worker | 500 | 2207 / 2218 / 2217 | 3129 / 3082 / 3122 | 619 / 622 / 624 | **896 / 800 / 921** | 2000 | pass |
 | HEIC 512², libheif worker vs libheif in-process | 100 | 21959 / 21812 / 22257 | 23197 / 23191 / 23298 | 107 / 121 / 102 | **1061 / 1434 / 1070** | 2000 | pass |
 
-The null tile isolates the crossing: host-owned memory, four 256 KiB
+The null tile isolates the crossing: host-owned memory, eight 128 KiB
 `write-rows` calls, validation and one copy into the caller's frame. The PNG
 rows add the codec running slower as Wasm. Open plus describe, at p50: Wasm
 12–13 µs, worker 91–120 µs including the spool of a 0.6 MB source.
@@ -149,10 +149,16 @@ straight to the descriptor and are not metered on the host.
 
 Behaviour pinned by tests (CI, not timed):
 
-- **Invalid output:** bad stride, wrong dimensions, wrong format, oversize,
-  rows past the end, missing commit and output above the arena all return
-  `output-rejected` or `limit-exceeded(output-bytes)`. This holds for both Wasm
-  and worker, and the provider keeps serving.
+- **Invalid output:** bad stride, wrong dimensions, oversize, rows past the
+  end and missing commit return `output-rejected`, and output above the arena
+  returns `limit-exceeded(output-bytes)`. This holds for both Wasm and worker,
+  and the provider keeps serving. A format other than the described one is
+  rejected by the shared `FrameBuf` (unit-tested, not driven through an
+  executor).
+- **Untrusted metadata:** a listing page above its limit returns
+  `limit-exceeded(entries)`, a cursor that does not advance and an orientation
+  outside 0..=8 return `output-rejected`. These checks run at the Wasm and
+  worker boundary.
 - **Poisoning:** three poisons disable a Wasm provider for the session.
 - **Worker failures:** four failures disable a worker. Restarts follow 100 ms,
   400 ms and 1.6 s by default.
@@ -174,9 +180,18 @@ Behaviour pinned by tests (CI, not timed):
 The worker sets no-new-privs. It enforces Landlock ABI 9 with every filesystem
 and network right handled, no path or port rules, and the abstract-socket and
 signal scopes. A seccomp allow-list returns `EPERM` for everything else:
-`socket`, `connect`, `execve`, `clone` without `CLONE_THREAD`. `clone3` answers
-`ENOSYS`, so libc falls back to `clone`. Workers are non-dumpable and start with
-`RLIMIT_CORE=0`, `PR_SET_PDEATHSIG` and an `RLIMIT_AS` cap.
+`socket`, `connect`, `execve`, `kill`, `clone` without `CLONE_THREAD`,
+`tgkill` outside the worker's own process, and `prctl` other than
+`PR_SET_NAME`. `openat` is allowed only when Landlock is enforced. `clone3`
+answers `ENOSYS`, so libc falls back to `clone`. Workers are non-dumpable and
+start with `RLIMIT_CORE=0`, `PR_SET_PDEATHSIG` and an `RLIMIT_AS` cap. They are
+forked from one process-lifetime spawner thread, because the death signal
+follows the forking thread.
+
+A spec that requires confinement (the default) refuses a worker unless
+`/proc/<pid>/status` shows no-new-privs and seccomp mode 2 and the worker
+reports a Landlock ABI. A worker that can only offer process isolation must
+be started with `confine: false`, explicitly.
 
 Measured in tests: `open` of a readable file gets `EACCES`, TCP connect gets
 `EPERM`, spawning a process fails, raw fork gets `EPERM`, and threads and held
@@ -188,10 +203,12 @@ Known gaps, measured:
 - **Path metadata stays visible.** `stat` of any path succeeds, because Landlock
   does not govern it and glibc's `fstat` is `newfstatat`. Contents stay
   unreadable.
-- **Wasm in a worker runs unconfined today.** Wasmtime starts its compile and
+- **Wasm in a worker cannot confine today.** Wasmtime starts its compile and
   epoch threads before the hello, and the worker confines only while
-  single-threaded. `RLIMIT_AS` would also stop instantiation, because Wasmtime
-  reserves gigabytes of address space per memory.
+  single-threaded, so the host refuses it under the default spec. The harness
+  measures it with `confine: false`. `RLIMIT_AS` would also stop
+  instantiation, because Wasmtime reserves gigabytes of address space per
+  memory.
 
 macOS (Seatbelt or an XPC helper, `shm_open` arena, `SO_NOSIGPIPE`) and Windows
 (restricted token, Job Object, `DuplicateHandle`) are design-only. The worker
