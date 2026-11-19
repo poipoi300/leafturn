@@ -40,37 +40,44 @@ fn main() {
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     let target_dir = out.join("guests");
-    let mut cargo = Command::new(env::var_os("CARGO").expect("set by cargo"));
-    cargo
-        .current_dir(&workspace)
-        .args([
-            "build",
-            "--locked",
-            "--release",
-            "--target",
-            TARGET,
-            "--target-dir",
-        ])
-        .arg(&target_dir);
     for guest in GUESTS {
-        cargo.args(["-p", guest]);
-    }
-    for name in HOST_ONLY {
-        cargo.env_remove(name);
-    }
-    for (name, _) in env::vars_os() {
-        if name
-            .to_str()
-            .is_some_and(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
-        {
+        // The guests are rlibs so a native workspace build never links them;
+        // only this wasm32 build asks for the cdylib a component needs.
+        let mut cargo = Command::new(env::var_os("CARGO").expect("set by cargo"));
+        cargo
+            .current_dir(&workspace)
+            .args([
+                "rustc",
+                "--locked",
+                "--release",
+                "--crate-type",
+                "cdylib",
+                "--target",
+                TARGET,
+                "-p",
+                guest,
+            ])
+            .arg("--target-dir")
+            .arg(&target_dir);
+        for name in HOST_ONLY {
             cargo.env_remove(name);
         }
+        for (name, _) in env::vars_os() {
+            if name.to_str().is_some_and(host_only) {
+                cargo.env_remove(name);
+            }
+        }
+        // cargo-llvm-cov instruments through its own rustc wrapper; a guest
+        // build must not run through it.
+        if env::var_os("__CARGO_LLVM_COV_RUSTC_WRAPPER").is_some() {
+            cargo.env_remove("RUSTC_WRAPPER");
+        }
+        let status = cargo.status().expect("cargo runs");
+        assert!(
+            status.success(),
+            "building {guest} failed; is the {TARGET} target installed?"
+        );
     }
-    let status = cargo.status().expect("cargo runs");
-    assert!(
-        status.success(),
-        "building the Wasm guests failed; is the {TARGET} target installed?"
-    );
     for guest in GUESTS {
         let name = guest.replace('-', "_");
         let core = target_dir
@@ -79,6 +86,12 @@ fn main() {
             .join(format!("{name}.wasm"));
         componentize(&core, &out.join(format!("{name}.component.wasm")));
     }
+}
+
+/// Per-target rustflags and cargo-llvm-cov's wrapper settings.
+fn host_only(name: &str) -> bool {
+    (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+        || name.starts_with("__CARGO_LLVM_COV")
 }
 
 fn componentize(core: &Path, component: &Path) {
