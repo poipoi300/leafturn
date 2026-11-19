@@ -337,8 +337,8 @@ What the table says:
 - **Single-thread decode rate depends entirely on the data.** Compressible content (2.6:1):
   125 MiB/s (`sevenz-rust2`, 970 MiB in 7.8 s), 174 MiB/s (libarchive drain), 181 MiB/s (skip).
   Literal-coded content that compresses 1 %, as a JPEG does: **43 MiB/s** (`sevenz-rust2`, 122 MiB in
-  2.82 s), 60 MiB/s (libarchive, 2.05 s), and the 7-Zip command line takes 1.90 s for a 125 MiB prefix
-  of the same archive. Pure noise is stored raw by LZMA2 and decodes at 2.7 GB/s or more, which says
+  2.82 s), 60 MiB/s (libarchive, 2.05 s), and the 7-Zip command line takes 1.90 s for the same 122 MiB prefix.
+  Pure noise is stored raw by LZMA2 and decodes at 2.7 GB/s or more, which says
   nothing about photographs. A 1 GiB archive of JPEG-like members therefore needs roughly 17–24 s to
   reach its last member (**extrapolated** from the 122 MiB prefix; decode is linear).
 - **Threads buy speed on archives that 7-Zip wrote with its default multithreaded LZMA2, at a large
