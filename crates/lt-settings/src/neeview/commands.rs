@@ -521,8 +521,9 @@ const DRAG_PARAMETER_SUFFIX: &str = "DragActionParameter";
 /// `DragActionMemento` has a `MouseButton` read with `GetString` and a
 /// `Parameter` read by `JsonDragActionParameterConverter`: an object whose
 /// first member is `$type` with a known name, or the older `Type` with a
-/// class name followed by a `Value` object. Null means "not set" for the
-/// memento and for either member; other members are skipped.
+/// class name or null, then a `Value` object, then nothing. Null means
+/// "not set" for the memento and for either member; other members of the
+/// memento are skipped.
 fn drag_action_fault(action: &Value) -> Option<(String, &Value, &'static str)> {
     let memento = match action {
         Value::Null => return None,
@@ -552,17 +553,23 @@ fn drag_action_fault(action: &Value) -> Option<(String, &Value, &'static str)> {
             };
             (members, Some(class))
         }
-        Some((tag, Value::String(name))) if tag == "Type" => {
-            let Some((value, Value::Object(properties))) = members.next() else {
-                return Some((at, parameter, "a `Value` object after `Type`"));
+        Some((tag, name @ (Value::String(_) | Value::Null))) if tag == "Type" => {
+            let value = "only a `Value` object after `Type`";
+            let (Some((member, Value::Object(properties))), None) =
+                (members.next(), members.next())
+            else {
+                return Some((at, parameter, value));
             };
-            if value != "Value" {
-                return Some((at, parameter, "a `Value` object after `Type`"));
+            if member != "Value" {
+                return Some((at, parameter, value));
             }
-            // An unknown legacy class is skipped upstream, value and all.
-            let class = DRAG_PARAMETERS
-                .iter()
-                .find(|(known, _)| name.strip_suffix(DRAG_PARAMETER_SUFFIX) == Some(known));
+            // An unknown legacy class, null among them, is skipped upstream,
+            // value and all.
+            let class = DRAG_PARAMETERS.iter().find(|(known, _)| {
+                name.as_str()
+                    .and_then(|name| name.strip_suffix(DRAG_PARAMETER_SUFFIX))
+                    == Some(known)
+            });
             (properties.iter(), class)
         }
         _ => return Some((at, parameter, tagged)),
@@ -904,11 +911,12 @@ mod tests {
             json!({ "Parameter": { "Type": "MoveDragActionParameter", "Value": { "IsInertiaEnabled": true } } }),
             // An unknown class in the old form is skipped, value and all.
             json!({ "Parameter": { "Type": "GoneDragActionParameter", "Value": { "IsInertiaEnabled": 7 } } }),
+            json!({ "Parameter": { "Type": null, "Value": { "IsInertiaEnabled": 7 } } }),
         ] {
             assert_eq!(drag_action_fault(&accepted), None, "{accepted}");
         }
         let tagged = "an object that starts with `$type` or `Type`";
-        let value = "a `Value` object after `Type`";
+        let value = "only a `Value` object after `Type`";
         for (refused, at, expected) in [
             (json!(7), "", "an object"),
             (json!({ "MouseButton": 7 }), ".MouseButton", "a string"),
@@ -949,6 +957,21 @@ mod tests {
                 json!({ "Parameter": { "Type": "MoveDragActionParameter", "Body": {} } }),
                 ".Parameter",
                 value,
+            ),
+            (
+                json!({ "Parameter": { "Type": "MoveDragActionParameter", "Value": {}, "Extra": 1 } }),
+                ".Parameter",
+                value,
+            ),
+            (
+                json!({ "Parameter": { "Type": 5, "Value": {} } }),
+                ".Parameter",
+                tagged,
+            ),
+            (
+                json!({ "Parameter": { "$type": null } }),
+                ".Parameter",
+                tagged,
             ),
             (
                 json!({ "Parameter": { "Type": "SensitiveDragActionParameter", "Value": { "Sensitivity": false } } }),
