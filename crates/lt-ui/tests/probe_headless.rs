@@ -12,7 +12,7 @@ use gpui_kit::{AnyWindowHandle, HeadlessAppContext, NoopTextSystem};
 use lt_core::geom::Rect;
 use lt_ui::probe::{
     Probe, ProbeConfig, Scenario, Summary, churn_camera, drag_angle, fit, huge_page, pan_camera,
-    sixteen_mp_page,
+    seam_page, seam_reference, seam_scene, sixteen_mp_page,
 };
 
 #[derive(Clone, Default)]
@@ -45,7 +45,7 @@ fn args(text: &str) -> Vec<String> {
 
 fn small(scenario: &str) -> ProbeConfig {
     ProbeConfig::parse(args(&format!(
-        "--scenario {scenario} --windows 1 --width 200 --height 120 --seconds 1"
+        "--scenario {scenario} --windows 2 --width 200 --height 120 --seconds 1"
     )))
     .expect("valid flags")
 }
@@ -90,6 +90,8 @@ fn flags_override_defaults_and_reject_mistakes() {
         "--threads 0",
         "--atlas-mib 1.5",
         "--preview 0.5",
+        "--zoom 1.25",
+        "--scenario seams --windows 1",
         "--colour red",
     ] {
         assert!(ProbeConfig::parse(args(bad)).is_err(), "{bad} was accepted");
@@ -144,11 +146,10 @@ fn camera_paths_stay_on_the_page() {
 
 #[test]
 fn every_scenario_draws_and_records_one_line_per_window_per_second() {
-    for scenario in ["churn", "pan", "open-pages", "open-huge", "rotate"] {
+    for scenario in ["churn", "pan", "open-pages", "open-huge", "rotate", "seams"] {
         let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
         let sink = Shared::default();
-        let mut config = small(scenario);
-        config.windows = 2;
+        let config = small(scenario);
         let mut probe = cx
             .update(|cx| Probe::open(&config, Box::new(sink.clone()), cx))
             .expect("windows open");
@@ -163,7 +164,10 @@ fn every_scenario_draws_and_records_one_line_per_window_per_second() {
                 record["draw_ms"]["n"].as_u64() > Some(0),
                 "{scenario}: {record}"
             );
-            if scenario != "rotate" {
+            // Rotate windows and the unsplit seams window draw no page.
+            let draws_page =
+                scenario != "rotate" && !(scenario == "seams" && record["window"] == 1);
+            if draws_page {
                 assert!(
                     record["page_frames"].as_u64() > Some(0),
                     "{scenario}: {record}"
@@ -190,6 +194,15 @@ fn every_scenario_draws_and_records_one_line_per_window_per_second() {
                     .any(|r| !r["opens"].as_array().expect("opens").is_empty()),
                 "{scenario} never finished an open"
             );
+        }
+        if scenario == "seams" {
+            assert!(records[0]["seam_scene"].is_object());
+            assert_eq!(
+                records[0]["seam_scene"], records[1]["seam_scene"],
+                "both windows draw one scene"
+            );
+        } else {
+            assert!(records.iter().all(|r| r["seam_scene"].is_null()));
         }
         if scenario == "rotate" {
             assert!(
@@ -238,4 +251,33 @@ fn the_pan_sweeps_every_row_at_constant_speed() {
     // 16000 px of page in 1440 px rows: ten rows, then back to the top once.
     assert!(rows.len() > 10, "the pan visited {} heights", rows.len());
     assert_eq!(jumps, 1, "only the return to the top row jumps");
+}
+
+#[test]
+fn the_seam_scene_snaps_and_pads_its_reference_to_whole_tiles() {
+    let viewport = Rect::from_size(2560.0, 1440.0);
+    let page = seam_page();
+    assert!(
+        !page.width().is_multiple_of(510) && !page.height().is_multiple_of(510),
+        "the page has partial tiles"
+    );
+    for (zoom, level) in [(1.37, 0), (0.4, 1)] {
+        let scene = seam_scene(viewport, zoom, 0.15);
+        assert_eq!(scene.level, level);
+        let m = scene.view.source_to_device;
+        let span = 510.0 * page.level_scale(level) * m.a;
+        assert!((span - span.round()).abs() < 1e-9 && (m.e - m.e.round()).abs() < 1e-9);
+        assert!(scene.clip.min.x >= 0.0 && scene.clip.max.x <= 2560.0);
+        assert!(scene.dest.min.x <= scene.clip.min.x && scene.dest.max.x >= scene.clip.max.x);
+        let reference = seam_reference(level);
+        let dims = page.level(level);
+        assert_eq!(
+            (reference.width(), reference.height()),
+            (dims.cols * 510, dims.rows * 510)
+        );
+    }
+    assert_eq!(
+        ProbeConfig::parse(args("--scenario seams --zoom 1.25 --windows 2")).map(|c| c.scenario),
+        Ok(Scenario::Seams { zoom: 1.25 })
+    );
 }

@@ -690,7 +690,7 @@ fn device_rect(bounds: Bounds<Pixels>, scale: f64) -> Rect {
 }
 
 #[allow(clippy::cast_possible_truncation)] // GPUI positions are f32 logical pixels.
-fn logical_bounds(rect: Rect, scale: f64) -> Bounds<Pixels> {
+pub(crate) fn logical_bounds(rect: Rect, scale: f64) -> Bounds<Pixels> {
     let to_logical = |v: f64| px((v / scale) as f32);
     Bounds::from_corners(
         point(to_logical(rect.min.x), to_logical(rect.min.y)),
@@ -707,7 +707,7 @@ const MASK_INSET: f64 = 1.0 / 64.0;
 
 /// Logical bounds of a device-pixel mask that GPUI rounds back to exactly
 /// `rect`.
-fn mask_bounds(rect: Rect, scale: f64) -> Bounds<Pixels> {
+pub(crate) fn mask_bounds(rect: Rect, scale: f64) -> Bounds<Pixels> {
     logical_bounds(rect.inflate(-MASK_INSET), scale)
 }
 

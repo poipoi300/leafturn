@@ -16,10 +16,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::profiler::{FrameEvent, FrameTimingCollector};
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Corners, Entity, IntoElement, ParentElement as _, Render,
-    RenderImage, Rgba, Styled as _, TitlebarOptions, Window, WindowBounds, WindowHandle,
-    WindowOptions, canvas, div, point, px, size,
+    App, AppContext, Bounds, ContentMask, Context, Corners, Entity, IntoElement,
+    ParentElement as _, Render, RenderImage, Rgba, Styled as _, TitlebarOptions, Window,
+    WindowBounds, WindowHandle, WindowOptions, canvas, div, point, px, size,
 };
+use lt_core::frame::View;
 use lt_core::geom::{Affine, Point, Rect};
 use lt_core::pyramid::{Pyramid, TileGrid, TileKey};
 use lt_raster::compose::{Composition, Filter, SpriteLevel, compose};
@@ -27,7 +28,8 @@ use lt_raster::image::Bgra8Image;
 use lt_raster::source::{Pattern, SpriteSource, TestCard};
 
 use crate::page::{
-    AtlasState, Camera, FrameReport, PageElement, PageModel, PageSettings, render_image,
+    AtlasState, Camera, FrameReport, PageElement, PageModel, PageSettings, logical_bounds,
+    mask_bounds, render_image,
 };
 
 const BACKGROUND: Rgba = Rgba {
@@ -53,6 +55,13 @@ pub enum Scenario {
     Rotate {
         /// Preview resolution as a fraction of the viewport.
         preview: f64,
+    },
+    /// The live seam check: window 0 tiles a 1 px checkerboard page, window 1
+    /// draws the same level texels as one unsplit image with the same snapped
+    /// view and clip, for comparing captures at a real output scale.
+    Seams {
+        /// Device pixels per page pixel.
+        zoom: f64,
     },
 }
 
@@ -123,12 +132,17 @@ impl ProbeConfig {
                         "open-pages" => Scenario::OpenPages,
                         "pan" => Scenario::Pan,
                         "rotate" => Scenario::Rotate { preview: 0.5 },
+                        "seams" => Scenario::Seams { zoom: 1.37 },
                         other => return Err(format!("unknown scenario {other}")),
                     }
                 }
                 "--preview" => match &mut config.scenario {
                     Scenario::Rotate { preview } => *preview = number(&value)?,
                     _ => return Err("--preview applies to --scenario rotate".into()),
+                },
+                "--zoom" => match &mut config.scenario {
+                    Scenario::Seams { zoom } => *zoom = number(&value)?,
+                    _ => return Err("--zoom applies to --scenario seams".into()),
                 },
                 "--seconds" => config.seconds = number(&value)?,
                 "--windows" => {
@@ -154,6 +168,9 @@ impl ProbeConfig {
         }
         if config.windows == 0 || config.seconds <= 0.0 {
             return Err("need at least one window and a positive duration".into());
+        }
+        if matches!(config.scenario, Scenario::Seams { .. }) && config.windows != 2 {
+            return Err("the seams scenario compares exactly two windows".into());
         }
         Ok(config)
     }
@@ -300,6 +317,103 @@ pub fn drag_angle(t: f64) -> (f64, bool) {
     (degrees.to_radians(), dragging)
 }
 
+/// The seams scenario's page: a 1 px checkerboard that is not a whole
+/// number of tiles, so partial tiles and their overhang are on screen.
+#[must_use]
+pub fn seam_page() -> Pyramid {
+    let interior = TileGrid::DEFAULT.interior();
+    Pyramid::new(interior * 4 + 223, interior * 3 + 97, TileGrid::DEFAULT)
+}
+
+/// The seams scenario's camera: centred off the pixel grid.
+#[must_use]
+pub fn seam_camera(zoom: f64) -> Camera {
+    let page = seam_page();
+    Camera {
+        center: Point::new(
+            f64::from(page.width()) / 2.0 + 0.3,
+            f64::from(page.height()) / 2.0 + 0.7,
+        ),
+        device_per_source: zoom,
+    }
+}
+
+/// What both seams windows draw: the snapped view, its level, the device
+/// clip of the page and the device rectangle of the padded reference image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeamScene {
+    /// The snapped source-to-device view.
+    pub view: View,
+    /// The level drawn.
+    pub level: u8,
+    /// The page's device clip within the viewport.
+    pub clip: Rect,
+    /// Where the padded reference image goes.
+    pub dest: Rect,
+}
+
+impl SeamScene {
+    fn json(&self) -> String {
+        let m = self.view.source_to_device;
+        let page = seam_page();
+        let dims = page.level(self.level);
+        format!(
+            "{{\"a\":{},\"d\":{},\"e\":{},\"f\":{},\"level\":{},\"span\":{},\"cols\":{},\"rows\":{},\"clip\":[{},{},{},{}]}}",
+            m.a,
+            m.d,
+            m.e,
+            m.f,
+            self.level,
+            f64::from(page.grid().interior()) * page.level_scale(self.level),
+            dims.cols,
+            dims.rows,
+            self.clip.min.x,
+            self.clip.min.y,
+            self.clip.max.x,
+            self.clip.max.y
+        )
+    }
+}
+
+/// The seam scene for a device viewport, chosen the way the page element
+/// chooses its first frame.
+#[must_use]
+pub fn seam_scene(viewport: Rect, zoom: f64, hysteresis: f64) -> SeamScene {
+    let page = seam_page();
+    let unsnapped = seam_camera(zoom).view(viewport);
+    let level = page.select_level(unsnapped.source_per_device(), None, hysteresis);
+    let view = unsnapped
+        .snapped_to_tiles(&page, level)
+        .expect("the seam camera never rotates");
+    let dims = page.level(level);
+    let span = f64::from(page.grid().interior()) * page.level_scale(level);
+    let padded = Rect::from_size(f64::from(dims.cols) * span, f64::from(dims.rows) * span);
+    SeamScene {
+        view,
+        level,
+        clip: view
+            .source_to_device
+            .map_rect_bounds(&page.bounds())
+            .round_edges()
+            .intersect(&viewport),
+        dest: view.source_to_device.map_rect_bounds(&padded),
+    }
+}
+
+/// The seam page's `level` texels padded to whole tiles by repeating the
+/// level edge, exactly as the sprites hold them.
+#[must_use]
+pub fn seam_reference(level: u8) -> Bgra8Image {
+    let page = seam_page();
+    let card = TestCard::new(page.clone(), Pattern::Checker1px, Duration::ZERO);
+    let dims = page.level(level);
+    let interior = page.grid().interior();
+    Bgra8Image::from_fn(dims.cols * interior, dims.rows * interior, |x, y| {
+        let (sx, sy) = card.source_pixel(level, x.min(dims.width - 1), y.min(dims.height - 1));
+        Pattern::Checker1px.sample(sx, sy, page.width(), page.height())
+    })
+}
+
 struct PageState {
     model: Entity<PageModel>,
     atlas: Rc<RefCell<AtlasState>>,
@@ -332,6 +446,8 @@ pub struct ProbeView {
     started: Instant,
     shared: Option<Entity<PageModel>>,
     page: Option<PageState>,
+    /// The unsplit image the second seams window draws.
+    reference: Option<Arc<RenderImage>>,
     rotate: Option<RotateState>,
     camera: Camera,
     log: Rc<RefCell<WindowLog>>,
@@ -347,6 +463,8 @@ pub struct WindowLog {
     compose: Vec<Duration>,
     refine: Vec<Duration>,
     upload_paint: Vec<Duration>,
+    /// The seam scene this window drew, as JSON.
+    scene: Option<String>,
 }
 
 impl ProbeView {
@@ -364,6 +482,7 @@ impl ProbeView {
             started: Instant::now(),
             shared,
             page: None,
+            reference: None,
             rotate: None,
             camera: fit(&huge_page(), viewport),
             log,
@@ -381,7 +500,15 @@ impl ProbeView {
     fn pyramid(&self) -> Pyramid {
         match self.scenario {
             Scenario::OpenPages => sixteen_mp_page(),
+            Scenario::Seams { .. } => seam_page(),
             _ => huge_page(),
+        }
+    }
+
+    fn pattern(&self) -> Pattern {
+        match self.scenario {
+            Scenario::Seams { .. } => Pattern::Checker1px,
+            _ => Pattern::Scene,
         }
     }
 
@@ -389,7 +516,7 @@ impl ProbeView {
         let opened = self.page.as_ref().map_or(0, |p| p.opened + 1);
         let settings = self.config.settings;
         let model = self.shared.clone().unwrap_or_else(|| {
-            let source = TestCard::new(self.pyramid(), Pattern::Scene, self.config.sprite_work);
+            let source = TestCard::new(self.pyramid(), self.pattern(), self.config.sprite_work);
             recording_model(Arc::new(source), settings, cx)
         });
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
@@ -437,6 +564,7 @@ impl ProbeView {
         self.camera = match self.scenario {
             Scenario::Churn => churn_camera(&pyramid, viewport, t, self.index),
             Scenario::Pan => pan_camera(&pyramid, viewport, t, 1500.0),
+            Scenario::Seams { zoom } => seam_camera(zoom),
             _ => fit(&pyramid, viewport),
         };
         let key = self.window_key();
@@ -614,6 +742,34 @@ impl Render for ProbeView {
                 )
                 .size_full(),
             );
+        }
+        if let Scenario::Seams { zoom } = self.scenario {
+            let scene = seam_scene(viewport, zoom, self.config.settings.hysteresis);
+            self.log.borrow_mut().scene = Some(scene.json());
+            if self.index == 1 {
+                let image = self
+                    .reference
+                    .get_or_insert_with(|| Arc::new(render_image(seam_reference(scene.level))))
+                    .clone();
+                return div().size_full().bg(BACKGROUND).child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, (), window, _| {
+                            let scale = f64::from(window.scale_factor());
+                            let mask = ContentMask {
+                                bounds: mask_bounds(scene.clip, scale),
+                            };
+                            window.with_content_mask(Some(mask), |window| {
+                                let dest = logical_bounds(scene.dest, scale);
+                                window
+                                    .paint_image(dest, dest, Corners::default(), image, 0, false)
+                                    .expect("frame 0 exists");
+                            });
+                        },
+                    )
+                    .size_full(),
+                );
+            }
         }
         self.step_page(viewport, window, cx);
         let page = self.page.as_ref().expect("page scenarios hold a page");
@@ -795,7 +951,7 @@ impl Probe {
                     "\"interval_ms\":{},\"refresh_ms\":{:.3},\"late_intervals\":{},\"uploads\":{},\"upload_mib\":{:.3},",
                     "\"max_upload_mib_per_frame\":{:.3},\"deferred\":{},\"evicted\":{},\"draws\":{},\"missing_frames\":{},",
                     "\"uncovered_frames\":{},\"level\":{},\"atlas_mib\":{:.3},\"cache_mib\":{:.3},\"in_flight\":{},",
-                    "\"exposure_ms\":{},\"exposure_raw_ms\":[{}],\"sprite_ms\":{},\"opens\":[{}],\"compose_ms\":{},\"refine_ms\":{},\"upload_paint_ms\":{}}}"
+                    "\"exposure_ms\":{},\"exposure_raw_ms\":[{}],\"sprite_ms\":{},\"opens\":[{}],\"compose_ms\":{},\"refine_ms\":{},\"upload_paint_ms\":{},\"seam_scene\":{}}}"
                 ),
                 self.second,
                 index,
@@ -837,6 +993,7 @@ impl Probe {
                 Summary::of(log.compose.drain(..).map(millis).collect()).json(),
                 Summary::of(log.refine.drain(..).map(millis).collect()).json(),
                 Summary::of(log.upload_paint.drain(..).map(millis).collect()).json(),
+                log.scene.as_deref().unwrap_or("null"),
             );
             writeln!(self.sink, "{line}")?;
         }

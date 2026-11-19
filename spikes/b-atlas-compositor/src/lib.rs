@@ -7,3 +7,4 @@ pub mod bench;
 pub mod decode;
 pub mod procmem;
 pub mod rotate;
+pub mod seams_live;
