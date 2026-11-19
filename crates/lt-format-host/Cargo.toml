@@ -8,6 +8,9 @@ publish.workspace = true
 [features]
 default = ["wasm"]
 wasm = ["dep:wasmtime"]
+# A PulseAudio (and PipeWire's pulse server) output for streams, always to a
+# named sink. Needs libpulse at build and run time.
+pulse = ["dep:libpulse-binding", "dep:libpulse-simple-binding"]
 
 [dependencies]
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
@@ -21,6 +24,8 @@ wasmtime = { version = "50.0.2", optional = true, default-features = false, feat
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
+libpulse-binding = { version = "2.29.0", optional = true }
+libpulse-simple-binding = { version = "2.29.0", optional = true }
 memmap2 = "0.9.12"
 rustix = { version = "1.1.6", features = ["event", "fs", "process", "std", "time"] }
 

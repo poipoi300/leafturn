@@ -36,6 +36,9 @@ use lt_sched::media::{
 
 use crate::worker::ChildProcess;
 
+#[cfg(feature = "pulse")]
+pub mod pulse;
+
 /// Bytes of the shared PCM ring: five seconds of 48 kHz stereo.
 const RING_BYTES: usize = 1 << 20;
 
@@ -653,16 +656,28 @@ impl MediaSession {
         let (ours, theirs) = UnixStream::pair()?;
         let child = ChildProcess::spawn(&spec.program, &theirs, spec.memory_bytes, &spec.cpus)?;
         drop(theirs);
-        Self::attach(spec, ours, Some(child), source, caps, sink)
+        Self::attach_child(spec, ours, Some(child), source, caps, sink)
     }
 
-    /// Runs the handshake over an existing connection to a worker; `child`
-    /// is stopped on any failure and when the session closes.
+    /// Runs the handshake over an existing connection to a worker that the
+    /// caller supervises, such as one on another thread in a test.
     ///
     /// # Errors
     ///
     /// Protocol and worker failures.
-    pub(crate) fn attach(
+    pub fn attach(
+        spec: &StreamSpec,
+        ours: UnixStream,
+        source: &StreamSource,
+        caps: StreamCaps,
+        sink: Option<Box<dyn PcmSink>>,
+    ) -> Result<Self, StreamError> {
+        Self::attach_child(spec, ours, None, source, caps, sink)
+    }
+
+    /// [`MediaSession::attach`] for a worker process this crate started;
+    /// `child` is stopped on any failure and when the session closes.
+    fn attach_child(
         spec: &StreamSpec,
         ours: UnixStream,
         child: Option<ChildProcess>,
@@ -1343,7 +1358,7 @@ mod tests {
             script(Fake { channel, arena });
         });
         let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
-        let session = MediaSession::attach(&spec, ours, None, &source(), caps(), None).unwrap();
+        let session = MediaSession::attach(&spec, ours, &source(), caps(), None).unwrap();
         (session, worker)
     }
 
@@ -1497,7 +1512,7 @@ mod tests {
             channel.send(&early, &[]).unwrap();
         });
         let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
-        let started = MediaSession::attach(&spec, ours, None, &source(), caps(), None);
+        let started = MediaSession::attach(&spec, ours, &source(), caps(), None);
         assert!(matches!(
             started,
             Err(StreamError::Wire(WireError::Protocol(_), _))
@@ -1528,7 +1543,7 @@ mod tests {
                 }
             });
             let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
-            let started = MediaSession::attach(&spec, ours, None, &source(), caps(), None);
+            let started = MediaSession::attach(&spec, ours, &source(), caps(), None);
             let expected = if refuse_open {
                 ProviderError::Unsupported
             } else {
@@ -1586,7 +1601,7 @@ mod tests {
         let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Mpv);
         let mut caps = caps();
         caps.clock = ClockMaster::Worker;
-        let session = MediaSession::attach(&spec, ours, None, &source(), caps, None).unwrap();
+        let session = MediaSession::attach(&spec, ours, &source(), caps, None).unwrap();
         session.play().unwrap();
         // Not running until the worker reports.
         assert_eq!(session.clock_us(), 0);
