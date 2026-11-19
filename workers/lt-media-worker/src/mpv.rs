@@ -24,6 +24,31 @@
 //! seek is in flight are consumed without drawing, so a picture from before
 //! the seek can never carry a newer generation.
 //!
+//! # Frame timestamps
+//!
+//! The render API does not report a frame's timestamp. The position read just
+//! before the render call equals it to within a millisecond while playing and
+//! can be one frame early for the first two frames after a start or seek; the
+//! first frame of an exact seek is labelled with the target instead. Read
+//! after a blocking render, the position is a frame too late.
+//!
+//! # Why not host-owned audio
+//!
+//! Spike E tried to make mpv yield PCM to the host ring, so the host could
+//! own the clock. `ao=pcm` with `ao-pcm-file` on a pipe, `ao-pcm-waveheader=no`
+//! and the global `untimed` option does make mpv pull-driven: a 10 s clip
+//! played in 10.0 s, 5.0 s and 16.0 s against a consumer reading 1x, 2x and
+//! 0.6x real time, with `avsync` steady at about -30 ms. Three problems stop it
+//! short of the contract, so it is not implemented:
+//!
+//! - the pipe carries no markers, so after a seek the stale PCM cannot be told
+//!   from new PCM better than one pipe buffer (at least 4 KiB, about 21 ms,
+//!   and 64 KiB by default);
+//! - frame timestamps are known only to within a frame at seeks (above), and
+//!   any error there is a direct A/V offset once the host clock rules;
+//! - without `untimed` the pcm output runs against mpv's own timer, which
+//!   drifts from the device clock the host plays to.
+//!
 //! # Unsupported
 //!
 //! `max_fps` is not applied: mpv decides which frames to render and the host
@@ -358,6 +383,11 @@ impl Shared {
         let (width, height) = self.frame_size();
         let stride = self.stride;
         let first = lock(&self.seeks).take_first_frame();
+        // libmpv does not say which timestamp a rendered frame has. Its
+        // position read before the render call is the frame's timestamp to
+        // within a millisecond while playing (measured over 232 frames); read
+        // after a blocking render it has already moved on by one frame.
+        let position = self.position_us();
         // The first frame after a seek is shown at once; the rest wait for
         // the moment mpv would display them, which is what paces the stream.
         let rendered = self.output.write_slot(slot, |bytes| {
@@ -375,11 +405,9 @@ impl Shared {
             self.output.fail(ProviderError::Corrupt(error.to_string()));
             return;
         }
-        // libmpv does not say which timestamp a rendered frame has, and its
-        // position can run a frame or two ahead of the picture. The label is
-        // therefore the time mpv displays the frame at, which is what the
-        // host's clock follows.
-        let pts_us = lock(&self.seeks).label(first, self.position_us());
+        // The first frame of an exact seek is labelled with its target; the
+        // first frames after a start or a seek can read one frame early.
+        let pts_us = lock(&self.seeks).label(first, position);
         self.output.count(1, 0);
         self.output.frame_ready(FrameMeta {
             generation,
