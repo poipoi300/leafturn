@@ -34,6 +34,8 @@ jobs:
       - name: Run workspace tests on branch and tag pushes
         if: github.event_name == 'push' && github.ref != 'refs/heads/main'
         run: cargo nextest run --locked --workspace
+      - name: Hold ledger test IDs to the tests nextest lists
+        run: uv run --locked pre-commit run ledger-tests-registered --hook-stage pre-push --all-files
       - name: Install LLVM coverage tools
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         run: rustup component add llvm-tools-preview
@@ -70,6 +72,9 @@ jobs:
         with:
           tool: cargo-nextest@0.9.151,cargo-llvm-cov@0.9.1
       - run: bash tools/collect_rust_coverage.sh
+        shell: bash
+      - name: Hold ledger test IDs to the tests nextest lists
+        run: bash tools/ledger_tests_gate.sh
         shell: bash
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

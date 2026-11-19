@@ -45,9 +45,13 @@ A test ID has one of two forms, and CI resolves both:
   `#[ignore]`d, and neither it, a module above it, nor the top of a file on
   the way may carry `cfg_attr` or any `cfg` other than `cfg(test)`. A
   production function, a comment or string with that name, a file no target
-  includes, and a test only some lanes compile do not count. The check reads
-  source and does not run the harness, so a test a macro generates does not
-  resolve either.
+  includes, and a test only some lanes compile do not count. This check reads
+  source and runs inside the test suite, so a test a macro generates does not
+  resolve. A second check asks the harness: on every lane, CI lists the tests
+  with `cargo nextest list` and `cargo run -p xtask -- ledger registered`
+  fails for a cited test that is not in the list, is ignored or is filtered
+  out (`bash tools/ledger_tests_gate.sh`). That one catches what source cannot
+  show, such as an attribute macro that removes a test.
 - `replay:<trace>` names an oracle trace. It resolves when
   `oracle/traces/<trace>/trace.json` exists.
 

@@ -12,15 +12,18 @@ use std::path::{Path, PathBuf};
 use ledger::generate::{
     self, GenerateError, LEDGER_PATH, Outputs, Reference, SCHEMA_PATH, SEED_PATH,
 };
+use ledger::registered;
 use ledger::validate::{self, Workspace, WorkspaceError};
 
 /// How to invoke the tasks.
 pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|validate> [--ref <NeeView checkout>]
+       cargo run -p xtask -- ledger registered <nextest list>
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
 
   ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
   ledger check      regenerate in memory and fail if the checked-in files differ
   ledger validate   check the checked-in ledger against the rules in ledger/README.md
+  ledger registered check the ledger's test IDs against `cargo nextest list --message-format json`
   import-dry-run    stage a NeeView profile or backup and print what an import would do
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
@@ -51,6 +54,9 @@ pub enum TaskError {
     /// Checked-in files differ from what the generator produces.
     #[error("generated files are stale; run `cargo run -p xtask -- ledger generate`:\n{}", .0.join("\n"))]
     Stale(Vec<String>),
+    /// The test list or the ledger could not be read.
+    #[error(transparent)]
+    Registered(#[from] registered::RegisteredError),
     /// The import dry run failed.
     #[error(transparent)]
     Import(#[from] import::ImportCliError),
@@ -165,6 +171,17 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
             valid(&read(&root.join(LEDGER_PATH))?, root)?;
             report(out, format!("{LEDGER_PATH} satisfies the ledger rules"))
         }
+        ["ledger", "registered", listing] => {
+            let ledger = read(&root.join(LEDGER_PATH))?;
+            let missing = registered::unregistered(&ledger, &read(&root.join(listing))?)?;
+            if !missing.is_empty() {
+                return Err(TaskError::Invalid(missing));
+            }
+            report(
+                out,
+                format!("every Rust test {LEDGER_PATH} cites is one {listing} runs"),
+            )
+        }
         [] => Err(TaskError::Usage("no task given".to_owned())),
         other => Err(TaskError::Usage(format!(
             "unknown task `{}`",
@@ -269,6 +286,48 @@ mod tests {
             task(&root, &["ledger", "check"])
                 .unwrap_err()
                 .contains("line 2 differs or is missing")
+        );
+    }
+
+    #[test]
+    fn registered_holds_cited_tests_to_a_nextest_list() {
+        use crate::ledger::model::{self, Tier, tests::row};
+
+        let (_fixture, root) = workspace("run-registered");
+        let mut cited = row("cmd.Next", Tier::P0);
+        cited.tests = vec!["test:lt-core::next_turns".to_owned()];
+        fs::write(root.join(LEDGER_PATH), model::render("", &[cited])).unwrap();
+        let listing = |testcases: &str| {
+            let text = format!(
+                r#"{{ "rust-suites": {{ "lt-core": {{ "package-name": "lt-core", "testcases": {{ {testcases} }} }} }} }}"#
+            );
+            fs::write(root.join("list.json"), text).unwrap();
+            task(&root, &["ledger", "registered", "list.json"])
+        };
+        assert_eq!(
+            listing(
+                r#""deep::next_turns": { "ignored": false, "filter-match": { "status": "matches" } }"#
+            )
+            .unwrap(),
+            "every Rust test ledger/neeview-46.3.toml cites is one list.json runs\n"
+        );
+        let unregistered = listing("").unwrap_err();
+        assert!(
+            unregistered.contains(
+                "cmd.Next: `test:lt-core::next_turns` is not a test the harness registers"
+            ),
+            "{unregistered}"
+        );
+        fs::write(root.join("list.json"), "not json").unwrap();
+        assert!(
+            task(&root, &["ledger", "registered", "list.json"])
+                .unwrap_err()
+                .starts_with("not a nextest test list: ")
+        );
+        assert!(
+            task(&root, &["ledger", "registered", "absent.json"])
+                .unwrap_err()
+                .contains("absent.json: ")
         );
     }
 

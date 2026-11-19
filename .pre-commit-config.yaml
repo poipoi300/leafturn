@@ -100,6 +100,13 @@ repos:
         stages: [pre-push]
         pass_filenames: false
         always_run: true
+      - id: ledger-tests-registered
+        name: Hold ledger test IDs to the tests nextest lists
+        entry: bash tools/ledger_tests_gate.sh
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
       - id: tests-and-diff-coverage
         name: Run nextest and enforce changed-line coverage
         entry: bash tools/rust_coverage_gate.sh

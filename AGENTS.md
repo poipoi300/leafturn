@@ -43,6 +43,7 @@ both lockfiles. See the README setup section for dependencies and hook installat
 | Audit dependencies | `cargo deny check` |
 | Regenerate the ledger | `scripts/fetch-neeview-ref.sh && cargo run -p xtask -- ledger generate` |
 | Check ledger rules | `cargo run -p xtask -- ledger validate` |
+| Check ledger tests against the harness | `bash tools/ledger_tests_gate.sh` |
 | Dry-run a NeeView import | `cargo run -p xtask -- import-dry-run <profile dir or backup> [--map 'D:\=/mnt/d']` |
 | Run commit gates | `uv run --locked pre-commit run --all-files` |
 | Run push gates | `uv run --locked pre-commit run --hook-stage pre-push --all-files` |
@@ -51,7 +52,8 @@ both lockfiles. See the README setup section for dependencies and hook installat
 
 The dashboard's `forge.project.toml` checks are the gate registry. Each entry
 invokes a named hook at its declared stage. The hook owns the command. Linux CI
-runs the commit stage, audit and nextest on every push and PR. PRs and pushes to
+runs the commit stage, audit and nextest on every push and PR. Every lane also
+holds the ledger's test IDs to the tests its own harness lists. PRs and pushes to
 main combine Linux, macOS and Windows coverage. A main push compares its two tips. `tests/test_registry.py` compares the registry, hook stages
 and executable workflow steps. Change these together.
 
