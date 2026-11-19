@@ -202,8 +202,8 @@ mod tests {
     }
 }
 
-/// The probe's window background, which a crack exposes.
-pub const PROBE_BACKGROUND: [u8; 3] = [31, 31, 33];
+/// The seams scenario's magenta background, which a crack exposes.
+pub const SEAM_BACKGROUND: [u8; 3] = [255, 0, 255];
 
 /// Compares every capture pair of a seams run directory: each
 /// `shot-*-HEADLESS-1.png` (tiles) with its `HEADLESS-2` partner (unsplit),
@@ -243,7 +243,7 @@ pub fn analyze_run(dir: &std::path::Path) -> Result<Vec<Value>, String> {
                     .map(|i| i.into_rgba8())
                     .map_err(|e| format!("{}: {e}", p.display()))
             };
-            let mut report = compare(&load(path)?, &load(&partner)?, &scene, PROBE_BACKGROUND);
+            let mut report = compare(&load(path)?, &load(&partner)?, &scene, SEAM_BACKGROUND);
             report["capture"] = json!(path.file_name().map(|n| n.to_string_lossy().into_owned()));
             Ok(report)
         })

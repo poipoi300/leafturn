@@ -38,6 +38,14 @@ const BACKGROUND: Rgba = Rgba {
     b: 0.13,
     a: 1.0,
 };
+/// The seams scenario's background: no checkerboard blend comes near it, so
+/// any capture pixel of this colour inside the page is a crack.
+pub const SEAM_BACKGROUND: Rgba = Rgba {
+    r: 1.0,
+    g: 0.0,
+    b: 1.0,
+    a: 1.0,
+};
 
 /// What the probe exercises.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -751,7 +759,7 @@ impl Render for ProbeView {
                     .reference
                     .get_or_insert_with(|| Arc::new(render_image(seam_reference(scene.level))))
                     .clone();
-                return div().size_full().bg(BACKGROUND).child(
+                return div().size_full().bg(SEAM_BACKGROUND).child(
                     canvas(
                         |_, _, _| (),
                         move |_, (), window, _| {
@@ -773,7 +781,12 @@ impl Render for ProbeView {
         }
         self.step_page(viewport, window, cx);
         let page = self.page.as_ref().expect("page scenarios hold a page");
-        div().size_full().bg(BACKGROUND).child(PageElement::new(
+        let background = if matches!(self.scenario, Scenario::Seams { .. }) {
+            SEAM_BACKGROUND
+        } else {
+            BACKGROUND
+        };
+        div().size_full().bg(background).child(PageElement::new(
             page.model.clone(),
             page.atlas.clone(),
             self.camera,
