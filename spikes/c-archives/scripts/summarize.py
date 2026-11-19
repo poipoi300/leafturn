@@ -7,6 +7,8 @@ earlier file is not read from a later one. Repetitions of the same invocation
 are collapsed to their median, with the minimum and maximum shown for timings.
 """
 
+import contextlib
+import io
 import json
 import statistics
 import sys
@@ -241,7 +243,7 @@ def section_nested(groups):
     return table(["backend", "member", "mode", "depth", "stored MiB", "total ms", "outer MiB read", "peak growth MiB"], rows)
 
 
-def main(paths):
+def render(paths):
     environment, groups = load(paths)
     print("## Environment\n")
     print("```json\n" + json.dumps(environment, indent=2) + "\n```\n")
@@ -267,6 +269,14 @@ def main(paths):
             print(f"## {args[0]} {' '.join(args[1:])}\n")
             for r in results(runs):
                 print("```json\n" + json.dumps(r, indent=1, ensure_ascii=False) + "\n```\n")
+
+
+def main(paths):
+    """Print the report tables, ending in exactly one newline (the repository's hygiene hook)."""
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        render(paths)
+    sys.stdout.write(buffer.getvalue().rstrip("\n") + "\n")
     return 0
 
 
