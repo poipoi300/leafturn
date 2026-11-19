@@ -1,0 +1,42 @@
+{
+  "Format": "NeeView.Bookmark/46.3.0",
+  "Nodes": {
+    "Children": [
+      {
+        "Name": "Manga",
+        "Color": "#FFFF8800",
+        "EntryTime": "2026-08-10T12:00:00.0000000+09:00",
+        "Children": [
+          {
+            "Path": "D:\\Manga\\Vol 02.zip",
+            "Page": "012.jpg",
+            "Props": "WidePage IsWide Sort=Entry"
+          },
+          {
+            "Name": "First volume",
+            "Path": "D:\\Manga\\Vol 01.zip",
+            "Page": "030.jpg",
+            "Props": "WidePage IsWide Sort=Entry"
+          },
+          {
+            "Name": "Later",
+            "EntryTime": "2026-08-11T09:30:00.0000000+09:00",
+            "Children": [
+              {
+                "Path": "D:\\Manga\\Vol 02.zip",
+                "Page": "012.jpg",
+                "Props": "WidePage IsWide Sort=Entry"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "Path": "F:\\Removed\\gone.cbz",
+        "Page": "",
+        "Props": "IsWide",
+        "Invalid": true
+      }
+    ]
+  }
+}

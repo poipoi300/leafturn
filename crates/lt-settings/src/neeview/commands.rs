@@ -1,0 +1,915 @@
+//! The `Commands` and `DragActions` tables of `UserSetting.json`.
+//!
+//! NeeView stores each command as a difference from its default
+//! (`CommandElement.CreateMemento(trim)` in `NeeView/Command/CommandElement.cs`),
+//! where the defaults depend on the input-scheme and read-order presets
+//! (`CommandTable.CreateDefaultMemento`). A name can be a built-in command, a
+//! clone `Name:N` (`CommandNameSource`), or `Script_<file>` for a script whose
+//! default bindings come from its header comments (`ScriptCommandSource`).
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+
+use super::report::{Report, Why};
+use super::schema::Schema;
+use super::settings::{StagedSettings, check};
+use super::source::USER_SETTING;
+
+/// Prefix of script command names (`ScriptCommand.Prefix`).
+pub const SCRIPT_PREFIX: &str = "Script_";
+/// File names upstream runs on events rather than on demand.
+pub const EVENT_SCRIPTS: [&str; 5] = [
+    "OnStartup",
+    "OnBookLoaded",
+    "OnPageChanged",
+    "OnPageEnd",
+    "OnWindowStateChanged",
+];
+const SCRIPT_PARAMETER: &str = "Script";
+
+/// Everything bound to one command.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Binding {
+    /// Key and mouse-button shortcuts, comma-separated.
+    pub shortcut: String,
+    /// Touch areas, comma-separated.
+    pub touch: String,
+    /// Mouse gesture, a string of `U`, `D`, `L`, `R` and `C`.
+    pub mouse_gesture: String,
+    /// Whether running the command shows a message.
+    pub show_message: bool,
+    /// The command's parameter with every property present, tagged `$type`.
+    pub parameter: Option<Value>,
+}
+
+/// What a command name refers to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A built-in command.
+    BuiltIn,
+    /// The `number`th clone of a built-in command.
+    Clone {
+        /// The cloned command.
+        source: String,
+        /// Clone number, from 1.
+        number: u32,
+    },
+    /// A script in the profile's `Scripts` folder, or a clone of one.
+    Script {
+        /// File name without extension.
+        script: String,
+        /// Clone number; 0 for the script's own command.
+        number: u32,
+    },
+}
+
+/// A command whose binding the profile set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedCommand {
+    /// What the name refers to.
+    pub origin: Origin,
+    /// The full binding after applying the profile's difference.
+    pub binding: Binding,
+}
+
+/// A script file found in the profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Script {
+    /// File name without extension.
+    pub name: String,
+    /// Runs on an event instead of on demand.
+    pub event: bool,
+}
+
+/// The profile's command bindings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StagedKeymap {
+    /// Commands that differ from the preset defaults, and every clone and
+    /// script command the profile mentions.
+    pub commands: BTreeMap<String, StagedCommand>,
+    /// Drag actions the profile changed, as upstream wrote them.
+    pub drag_actions: BTreeMap<String, Value>,
+    /// Scripts in the profile. They stay disabled until the user reviews them.
+    pub scripts: Vec<Script>,
+}
+
+/// Default bindings a script declares in its leading `//` comment block.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScriptHeader {
+    shortcut: String,
+    mouse_gesture: String,
+    touch: String,
+    arguments: String,
+}
+
+/// Parses `// @shortcutkey Ctrl+1` style lines as `ScriptCommandSource.Create`
+/// does: tags are case-insensitive, and reading stops at the first code line
+/// after a comment.
+pub(crate) fn parse_script_header(source: &str) -> ScriptHeader {
+    let (mut shortcuts, mut gestures, mut touches, mut arguments) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut in_comment = false;
+    for line in source.lines() {
+        let Some(comment) = line.trim_start().strip_prefix("//") else {
+            if in_comment && !line.trim().is_empty() {
+                break;
+            }
+            continue;
+        };
+        in_comment = true;
+        let Some(tagged) = comment
+            .trim_start_matches('/')
+            .trim_start()
+            .strip_prefix('@')
+        else {
+            continue;
+        };
+        let tag_end = tagged
+            .find(|character: char| !(character.is_alphanumeric() || character == '_'))
+            .unwrap_or(tagged.len());
+        let value = tagged[tag_end..].trim();
+        if value.is_empty() {
+            continue;
+        }
+        match tagged[..tag_end].to_lowercase().as_str() {
+            "shortcutkey" => shortcuts.push(value),
+            "mousegesture" => gestures.push(value),
+            "touchgesture" => touches.push(value),
+            "args" => arguments.push(value),
+            _ => {}
+        }
+    }
+    ScriptHeader {
+        shortcut: shortcuts.join(","),
+        mouse_gesture: gestures.concat(),
+        touch: touches.join(","),
+        arguments: arguments.join(" "),
+    }
+}
+
+/// A parameter type's defaults as a `$type`-tagged object.
+pub(crate) fn default_parameter(schema: &Schema, discriminator: &str) -> Option<Value> {
+    let parameter = schema.parameters.get(discriminator)?;
+    let mut object = Map::new();
+    object.insert("$type".to_owned(), Value::from(discriminator));
+    for property in &parameter.properties {
+        object.insert(property.name.clone(), property.value.default.clone());
+    }
+    Some(Value::Object(object))
+}
+
+fn swap_wheel(shortcut: &str) -> String {
+    shortcut
+        .replace("WheelUp", "\u{0}")
+        .replace("WheelDown", "WheelUp")
+        .replace('\u{0}', "WheelDown")
+}
+
+/// The default binding of every built-in command under the given presets.
+pub(crate) fn preset_defaults(
+    schema: &Schema,
+    input_scheme: &str,
+    left_to_right: bool,
+) -> BTreeMap<String, Binding> {
+    let overrides = schema.input_schemes.get(input_scheme);
+    let mut defaults: BTreeMap<String, Binding> = schema
+        .commands
+        .values()
+        .map(|command| {
+            let shortcut = overrides
+                .and_then(|overrides| overrides.get(&command.name))
+                .unwrap_or(&command.shortcut);
+            let binding = Binding {
+                shortcut: shortcut.clone(),
+                touch: command.touch.clone(),
+                mouse_gesture: command.mouse_gesture.clone(),
+                show_message: command.show_message,
+                // A command that shares another's parameter holds none itself.
+                parameter: command
+                    .parameter
+                    .as_deref()
+                    .filter(|_| command.share.is_none())
+                    .and_then(|parameter| default_parameter(schema, parameter)),
+            };
+            (command.name.clone(), binding)
+        })
+        .collect();
+    if !left_to_right {
+        return defaults;
+    }
+    // Paired page-move commands trade shortcuts and gestures, and wheel
+    // directions flip with them.
+    for command in schema.commands.values() {
+        let Some(partner) = command
+            .pair_partner
+            .as_ref()
+            .filter(|partner| command.name < **partner)
+        else {
+            continue;
+        };
+        let (Some(first), Some(second)) = (
+            defaults.get(&command.name).cloned(),
+            defaults.get(partner).cloned(),
+        ) else {
+            continue;
+        };
+        if let Some(binding) = defaults.get_mut(&command.name) {
+            binding.shortcut = swap_wheel(&second.shortcut);
+            binding.mouse_gesture = second.mouse_gesture;
+        }
+        if let Some(binding) = defaults.get_mut(partner) {
+            binding.shortcut = swap_wheel(&first.shortcut);
+            binding.mouse_gesture = first.mouse_gesture;
+        }
+    }
+    defaults
+}
+
+/// Splits `Name:N` into name and clone number, as `CommandNameSource.Parse`.
+pub(crate) fn split_clone(name: &str) -> Option<(&str, u32)> {
+    let mut tokens = name.split(':');
+    match (tokens.next(), tokens.next(), tokens.next()) {
+        (Some(base), Some(number), None) => Some((base, number.parse().ok()?)),
+        _ => Some((name, 0)),
+    }
+}
+
+struct Resolver<'a> {
+    schema: &'a Schema,
+    defaults: BTreeMap<String, Binding>,
+    scripts: &'a BTreeMap<String, ScriptHeader>,
+}
+
+impl Resolver<'_> {
+    /// The binding a name has before the profile's difference, the parameter
+    /// type it takes, and whether that parameter is its own to set.
+    fn base(&self, name: &str) -> Option<(Origin, Binding, Option<&str>, bool)> {
+        let (base, number) = split_clone(name)?;
+        let cleared = |binding: &Binding| Binding {
+            shortcut: String::new(),
+            touch: String::new(),
+            mouse_gesture: String::new(),
+            ..binding.clone()
+        };
+        if let Some(command) = self.schema.commands.get(base) {
+            let default = self.defaults.get(base)?;
+            let parameter = command.parameter.as_deref();
+            return Some(match number {
+                0 => (
+                    Origin::BuiltIn,
+                    default.clone(),
+                    parameter,
+                    command.share.is_none(),
+                ),
+                // A clone is a fresh instance: it never shares, so it starts
+                // from the type's default parameter and may set its own.
+                number => (
+                    Origin::Clone {
+                        source: base.to_owned(),
+                        number,
+                    },
+                    Binding {
+                        parameter: parameter
+                            .and_then(|parameter| default_parameter(self.schema, parameter)),
+                        ..cleared(default)
+                    },
+                    parameter,
+                    true,
+                ),
+            });
+        }
+        let script = base.strip_prefix(SCRIPT_PREFIX)?;
+        let header = self.scripts.get(script)?;
+        let mut parameter = default_parameter(self.schema, SCRIPT_PARAMETER)?;
+        if !header.arguments.is_empty() {
+            parameter["Argument"] = Value::from(header.arguments.as_str());
+        }
+        let binding = Binding {
+            shortcut: header.shortcut.clone(),
+            touch: header.touch.clone(),
+            mouse_gesture: header.mouse_gesture.clone(),
+            show_message: false,
+            parameter: Some(parameter),
+        };
+        let binding = if number == 0 {
+            binding
+        } else {
+            cleared(&binding)
+        };
+        Some((
+            Origin::Script {
+                script: script.to_owned(),
+                number,
+            },
+            binding,
+            Some(SCRIPT_PARAMETER),
+            true,
+        ))
+    }
+
+    /// Normalises both parameter spellings to `(discriminator, properties)`:
+    /// `{"$type": "Reversible", …}` and the pre-46
+    /// `{"Type": "ReversibleCommandParameter", "Value": {…}}`.
+    fn parameter_parts<'v>(
+        &self,
+        value: &'v Value,
+    ) -> Option<(String, Vec<(&'v String, &'v Value)>)> {
+        let object = value.as_object()?;
+        if let Some(discriminator) = object.get("$type").and_then(Value::as_str) {
+            return Some((
+                discriminator.to_owned(),
+                object.iter().filter(|(name, _)| *name != "$type").collect(),
+            ));
+        }
+        let class = match object.get("Type").and_then(Value::as_str)? {
+            // Misspelt by NeeView 41.
+            "MovePlaylsitItemInBookCommandParameter" => "MovePlaylistItemInBookCommandParameter",
+            class => class,
+        };
+        let discriminator = self
+            .schema
+            .parameters
+            .iter()
+            .find(|(_, parameter)| parameter.class == class)?
+            .0
+            .clone();
+        Some((
+            discriminator,
+            object.get("Value")?.as_object()?.iter().collect(),
+        ))
+    }
+
+    fn apply_parameter(
+        &self,
+        binding: &mut Binding,
+        expected: Option<&str>,
+        own: bool,
+        value: &Value,
+        at: &str,
+        report: &mut Report,
+    ) {
+        if !own {
+            report.unmapped(USER_SETTING, at, value, Why::SharedParameter);
+            return;
+        }
+        let parts = self
+            .parameter_parts(value)
+            .filter(|(discriminator, _)| Some(discriminator.as_str()) == expected);
+        let (Some((discriminator, properties)), Some(Value::Object(resolved))) =
+            (parts, binding.parameter.as_mut())
+        else {
+            report.unmapped(USER_SETTING, at, value, Why::ParameterMismatch);
+            return;
+        };
+        let known = &self.schema.parameters[&discriminator].properties;
+        for (name, property_value) in properties {
+            let Some(property) = known.iter().find(|property| property.name == *name) else {
+                report.unmapped(
+                    USER_SETTING,
+                    format!("{at}.{name}"),
+                    property_value,
+                    Why::UnknownKey,
+                );
+                continue;
+            };
+            match check(property_value, &property.value, self.schema) {
+                Ok(()) => {
+                    resolved.insert(name.clone(), property_value.clone());
+                }
+                Err((why, fallback)) => {
+                    report.unmapped(USER_SETTING, format!("{at}.{name}"), property_value, why);
+                    if let Some(fallback) = fallback {
+                        resolved.insert(name.clone(), fallback);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reads `Commands` and `DragActions`.
+pub(crate) fn read_keymap(
+    document: &Map<String, Value>,
+    settings: &StagedSettings,
+    scripts: &BTreeMap<String, ScriptHeader>,
+    schema: &Schema,
+    report: &mut Report,
+) -> StagedKeymap {
+    let preset = |path: &str| settings.values.get(path).and_then(Value::as_str);
+    let resolver = Resolver {
+        schema,
+        defaults: preset_defaults(
+            schema,
+            preset("Command.PresetInputScheme").unwrap_or("TypeA"),
+            preset("Command.PresetPageReadOrder") == Some("LeftToRight"),
+        ),
+        scripts,
+    };
+
+    let mut keymap = StagedKeymap {
+        scripts: scripts
+            .keys()
+            .map(|name| Script {
+                name: name.clone(),
+                event: EVENT_SCRIPTS.contains(&name.as_str()),
+            })
+            .collect(),
+        ..StagedKeymap::default()
+    };
+    for (name, memento) in document
+        .get("Commands")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let at = format!("Commands.{name}");
+        let (Some((origin, default, parameter_type, own_parameter)), Some(memento)) =
+            (resolver.base(name), memento.as_object())
+        else {
+            report.unmapped(USER_SETTING, at, memento, Why::UnknownCommand);
+            continue;
+        };
+        let mut binding = default.clone();
+        for (field, value) in memento {
+            let at = format!("{at}.{field}");
+            let gesture = |target: &mut String, report: &mut Report| match value.as_str() {
+                Some(text) => *target = text.to_owned(),
+                None => report.unmapped(
+                    USER_SETTING,
+                    &at,
+                    value,
+                    Why::WrongType {
+                        expected: "a string",
+                    },
+                ),
+            };
+            match field.as_str() {
+                "ShortCutKey" => gesture(&mut binding.shortcut, report),
+                "TouchGesture" => gesture(&mut binding.touch, report),
+                "MouseGesture" => gesture(&mut binding.mouse_gesture, report),
+                "IsShowMessage" => match value.as_bool() {
+                    Some(show) => binding.show_message = show,
+                    None => report.unmapped(
+                        USER_SETTING,
+                        &at,
+                        value,
+                        Why::WrongType {
+                            expected: "a boolean",
+                        },
+                    ),
+                },
+                "Parameter" => resolver.apply_parameter(
+                    &mut binding,
+                    parameter_type,
+                    own_parameter,
+                    value,
+                    &at,
+                    report,
+                ),
+                _ => report.unmapped(USER_SETTING, &at, value, Why::UnknownKey),
+            }
+        }
+        if origin != Origin::BuiltIn || binding != default {
+            keymap
+                .commands
+                .insert(name.clone(), StagedCommand { origin, binding });
+        }
+    }
+    report.count("command bindings changed", keymap.commands.len());
+    report.count("scripts (disabled until reviewed)", keymap.scripts.len());
+    report_gesture_conflicts(&resolver.defaults, &keymap, report);
+
+    for (name, action) in document
+        .get("DragActions")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if schema.drag_actions.contains(name) {
+            keymap.drag_actions.insert(name.clone(), action.clone());
+        } else {
+            report.unmapped(
+                USER_SETTING,
+                format!("DragActions.{name}"),
+                action,
+                Why::UnknownKey,
+            );
+        }
+    }
+    report.count("drag actions changed", keymap.drag_actions.len());
+    for (name, why) in [
+        ("ContextMenu", Why::NotStaged),
+        ("SusiePlugins", Why::NotStaged),
+    ] {
+        if let Some(value) = document.get(name).filter(|value| !value.is_null()) {
+            report.unmapped(
+                USER_SETTING,
+                name,
+                &json!(format!("{} bytes of JSON", value.to_string().len())),
+                why,
+            );
+        }
+    }
+    keymap
+}
+
+/// Reports every key, touch area or mouse gesture that two commands claim,
+/// when the profile set at least one of the two.
+fn report_gesture_conflicts(
+    defaults: &BTreeMap<String, Binding>,
+    keymap: &StagedKeymap,
+    report: &mut Report,
+) {
+    let mut claims: BTreeMap<(&'static str, &str), Vec<&str>> = BTreeMap::new();
+    let effective = defaults
+        .iter()
+        .filter(|(name, _)| !keymap.commands.contains_key(*name))
+        .chain(
+            keymap
+                .commands
+                .iter()
+                .map(|(name, staged)| (name, &staged.binding)),
+        );
+    for (name, binding) in effective {
+        let tokens = binding
+            .shortcut
+            .split(',')
+            .map(|token| ("shortcut", token))
+            .chain(binding.touch.split(',').map(|token| ("touch", token)))
+            .chain(std::iter::once((
+                "mouse gesture",
+                binding.mouse_gesture.as_str(),
+            )));
+        for (kind, token) in tokens.filter(|(_, token)| !token.is_empty()) {
+            claims.entry((kind, token)).or_default().push(name);
+        }
+    }
+    for ((kind, token), commands) in claims {
+        if commands.len() > 1
+            && commands
+                .iter()
+                .any(|name| keymap.commands.contains_key(*name))
+        {
+            report.conflict(
+                USER_SETTING,
+                format!("{kind} {token}"),
+                format!("bound to {}", commands.join(", ")),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neeview::schema::testing::mini;
+
+    fn read(
+        document: Value,
+        settings: &[(&str, &str)],
+        scripts: &[(&str, &str)],
+    ) -> (StagedKeymap, Report) {
+        let mut report = Report::default();
+        let settings = StagedSettings {
+            values: settings
+                .iter()
+                .map(|&(path, value)| (path.to_owned(), Value::from(value)))
+                .collect(),
+        };
+        let scripts = scripts
+            .iter()
+            .map(|&(name, source)| (name.to_owned(), parse_script_header(source)))
+            .collect();
+        let keymap = read_keymap(
+            document.as_object().unwrap(),
+            &settings,
+            &scripts,
+            &mini(),
+            &mut report,
+        );
+        (keymap, report)
+    }
+
+    #[test]
+    fn script_headers_supply_default_bindings() {
+        let header = parse_script_header(
+            "let ignored = 1\n\n// @name Volume up\n/// @ShortCutKey Ctrl+Up\n// @shortcutkey Ctrl+Shift+Up\n// @mousegesture U\n// @mousegesture R\n// @touchgesture TouchCenter\n// @args 10\n// @args fast\n// @description ignored\n// @args\n// plain comment\n\nnv.ShowMessage('x')\n// @shortcutkey F1\n",
+        );
+        assert_eq!(
+            header,
+            ScriptHeader {
+                shortcut: "Ctrl+Up,Ctrl+Shift+Up".into(),
+                mouse_gesture: "UR".into(),
+                touch: "TouchCenter".into(),
+                arguments: "10 fast".into(),
+            }
+        );
+        assert_eq!(
+            parse_script_header("nv.ShowMessage('no header')"),
+            ScriptHeader::default()
+        );
+    }
+
+    #[test]
+    fn input_scheme_and_read_order_presets_change_the_defaults() {
+        let schema = mini();
+        let standard = preset_defaults(&schema, "TypeA", false);
+        assert_eq!(standard["NextPage"].shortcut, "Left,LeftClick");
+        assert_eq!(
+            standard["PrevPage"].parameter,
+            Some(json!({"$type": "Reversible", "IsReverse": true}))
+        );
+        assert_eq!(
+            standard["NextPage"].parameter, None,
+            "shares PrevPage's parameter"
+        );
+        assert_eq!(standard["OpenContextMenu"].parameter, None);
+
+        let wheel = preset_defaults(&schema, "TypeB", false);
+        assert_eq!(wheel["NextPage"].shortcut, "Left,WheelDown");
+        assert_eq!(wheel["NextScrollPage"].shortcut, "");
+        assert_eq!(wheel["OpenContextMenu"].shortcut, "RightClick");
+
+        let mirrored = preset_defaults(&schema, "TypeB", true);
+        assert_eq!(mirrored["NextPage"].shortcut, "Right,WheelDown");
+        assert_eq!(mirrored["PrevPage"].shortcut, "Left,WheelUp");
+        assert_eq!(mirrored["NextPage"].mouse_gesture, "R");
+        assert_eq!(mirrored["PrevPage"].mouse_gesture, "L");
+        assert_eq!(mirrored["NextPage"].touch, "TouchL1,TouchL2");
+    }
+
+    #[test]
+    fn a_difference_is_applied_over_the_preset_default() {
+        let (keymap, report) = read(
+            json!({ "Commands": {
+                "NextPage": { "ShortCutKey": "Space" },
+                "PrevPage": { "ShortCutKey": "Right,WheelUp" },
+                "ToggleFullScreen": { "MouseGesture": "UD", "TouchGesture": "TouchCenter", "IsShowMessage": true,
+                                      "Parameter": { "$type": "Toggle", "ToggleMode": "On" } }
+            }}),
+            &[("Command.PresetInputScheme", "TypeB")],
+            &[],
+        );
+        assert_eq!(keymap.commands["NextPage"].binding.shortcut, "Space");
+        assert_eq!(keymap.commands["NextPage"].binding.touch, "TouchL1,TouchL2");
+        assert!(
+            !keymap.commands.contains_key("PrevPage"),
+            "equal to the TypeB default"
+        );
+        let fullscreen = &keymap.commands["ToggleFullScreen"];
+        assert_eq!(fullscreen.origin, Origin::BuiltIn);
+        assert_eq!(
+            fullscreen.binding,
+            Binding {
+                shortcut: "F11".into(),
+                touch: "TouchCenter".into(),
+                mouse_gesture: "UD".into(),
+                show_message: true,
+                parameter: Some(json!({"$type": "Toggle", "ToggleMode": "On"})),
+            }
+        );
+        assert!(report.unmapped.is_empty());
+        assert_eq!(report.counts["command bindings changed"], 2);
+    }
+
+    #[test]
+    fn clones_start_without_gestures_and_keep_their_own_parameter() {
+        let (keymap, report) = read(
+            json!({ "Commands": {
+                "CopyToFolderAs:1": { "ShortCutKey": "Ctrl+1", "Parameter": { "$type": "CopyToFolderAs", "Index": 1 } },
+                "CopyToFolderAs:2": {},
+                "ToggleFullScreen:3": {},
+                "NextPage:1": { "Parameter": { "$type": "Reversible", "IsReverse": false } }
+            }}),
+            &[],
+            &[],
+        );
+        let first = &keymap.commands["CopyToFolderAs:1"];
+        assert_eq!(
+            first.origin,
+            Origin::Clone {
+                source: "CopyToFolderAs".into(),
+                number: 1
+            }
+        );
+        assert_eq!(first.binding.shortcut, "Ctrl+1");
+        assert!(first.binding.show_message);
+        assert_eq!(
+            first.binding.parameter,
+            Some(json!({"$type": "CopyToFolderAs", "MultiPagePolicy": "Once", "Index": 1}))
+        );
+        assert_eq!(keymap.commands["CopyToFolderAs:2"].binding.shortcut, "");
+        assert_eq!(
+            keymap.commands["NextPage:1"].binding.parameter,
+            Some(json!({"$type": "Reversible", "IsReverse": false})),
+            "a clone of a sharing command has a parameter of its own"
+        );
+        assert_eq!(
+            keymap.commands["ToggleFullScreen:3"].binding.mouse_gesture,
+            ""
+        );
+        assert!(report.unmapped.is_empty() && report.conflicts.is_empty());
+    }
+
+    #[test]
+    fn script_commands_resolve_against_the_script_file() {
+        let (keymap, report) = read(
+            json!({ "Commands": {
+                "Script_Volume": { "MouseGesture": "D" },
+                "Script_Volume:1": { "Parameter": { "$type": "Script", "Argument": "-10" } },
+                "Script_OnBookLoaded": { "IsShowMessage": true },
+                "Script_Gone": { "ShortCutKey": "F9" }
+            }}),
+            &[],
+            &[
+                ("Volume", "// @shortcutkey Ctrl+Up\n// @args 10"),
+                ("OnBookLoaded", "nv.ShowMessage('x')"),
+            ],
+        );
+        let own = &keymap.commands["Script_Volume"];
+        assert_eq!(
+            own.origin,
+            Origin::Script {
+                script: "Volume".into(),
+                number: 0
+            }
+        );
+        assert_eq!(
+            (
+                own.binding.shortcut.as_str(),
+                own.binding.mouse_gesture.as_str()
+            ),
+            ("Ctrl+Up", "D")
+        );
+        assert_eq!(
+            own.binding.parameter,
+            Some(json!({"$type": "Script", "Argument": "10", "IsChecked": false}))
+        );
+        let clone = &keymap.commands["Script_Volume:1"];
+        assert_eq!(clone.binding.shortcut, "");
+        assert_eq!(
+            clone.binding.parameter,
+            Some(json!({"$type": "Script", "Argument": "-10", "IsChecked": false}))
+        );
+        assert!(keymap.commands["Script_OnBookLoaded"].binding.show_message);
+        assert_eq!(
+            keymap.scripts,
+            [
+                Script {
+                    name: "OnBookLoaded".into(),
+                    event: true
+                },
+                Script {
+                    name: "Volume".into(),
+                    event: false
+                }
+            ]
+        );
+        assert_eq!(report.unmapped.len(), 1);
+        assert_eq!(
+            (report.unmapped[0].at.as_str(), &report.unmapped[0].why),
+            ("Commands.Script_Gone", &Why::UnknownCommand)
+        );
+    }
+
+    #[test]
+    fn unusable_entries_are_reported_and_leave_defaults_alone() {
+        let (keymap, report) = read(
+            json!({ "Commands": {
+                "Imaginary": { "ShortCutKey": "F1" },
+                "NextPage:x": {},
+                "A:1:2": {},
+                "CutFile": 4,
+                "NextPage": { "Parameter": { "$type": "Reversible", "IsReverse": false } },
+                "PrevPage": { "Parameter": { "$type": "Toggle" }, "ShortCutKey": 5, "IsShowMessage": "yes", "Colour": "red" },
+                "ToggleFullScreen": { "Parameter": { "$type": "Toggle", "ToggleMode": "Sideways", "Speed": 2 } },
+                "ToggleAutoScroll": { "Parameter": { "Type": "ToggleCommandParameter", "Value": { "ToggleMode": 1 } } },
+                "CopyFile": { "Parameter": "none" }
+            }}),
+            &[],
+            &[],
+        );
+        let found: Vec<_> = report
+            .unmapped
+            .iter()
+            .map(|unmapped| (unmapped.at.as_str(), unmapped.why.clone()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("Commands.Imaginary", Why::UnknownCommand),
+                ("Commands.NextPage:x", Why::UnknownCommand),
+                ("Commands.A:1:2", Why::UnknownCommand),
+                ("Commands.CutFile", Why::UnknownCommand),
+                ("Commands.NextPage.Parameter", Why::SharedParameter),
+                ("Commands.PrevPage.Parameter", Why::ParameterMismatch),
+                (
+                    "Commands.PrevPage.ShortCutKey",
+                    Why::WrongType {
+                        expected: "a string"
+                    }
+                ),
+                (
+                    "Commands.PrevPage.IsShowMessage",
+                    Why::WrongType {
+                        expected: "a boolean"
+                    }
+                ),
+                ("Commands.PrevPage.Colour", Why::UnknownKey),
+                (
+                    "Commands.ToggleFullScreen.Parameter.ToggleMode",
+                    Why::UnknownEnumValue {
+                        fallback: "Toggle".into()
+                    }
+                ),
+                ("Commands.ToggleFullScreen.Parameter.Speed", Why::UnknownKey),
+                (
+                    "Commands.ToggleAutoScroll.Parameter.ToggleMode",
+                    Why::WrongType {
+                        expected: "an enumeration member name"
+                    }
+                ),
+                ("Commands.CopyFile.Parameter", Why::ParameterMismatch),
+            ]
+        );
+        assert!(keymap.commands.is_empty());
+    }
+
+    #[test]
+    fn legacy_type_value_parameters_are_read() {
+        let (keymap, report) = read(
+            json!({ "Commands": {
+                "PrevPage": { "Parameter": { "Type": "ReversibleCommandParameter", "Value": { "IsReverse": false } } },
+                "CopyFile": { "Parameter": { "Type": "NoSuchCommandParameter", "Value": {} } }
+            }}),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            keymap.commands["PrevPage"].binding.parameter,
+            Some(json!({"$type": "Reversible", "IsReverse": false}))
+        );
+        assert_eq!(report.unmapped.len(), 1);
+        assert_eq!(report.unmapped[0].why, Why::ParameterMismatch);
+    }
+
+    #[test]
+    fn a_gesture_claimed_twice_is_a_conflict_only_when_the_profile_caused_it() {
+        let (_, report) = read(
+            json!({ "Commands": {
+                "ToggleFullDesktop": { "ShortCutKey": "F11,Shift+F11", "MouseGesture": "U", "TouchGesture": "TouchL1" }
+            }}),
+            &[],
+            &[],
+        );
+        let conflicts: Vec<_> = report
+            .conflicts
+            .iter()
+            .map(|conflict| (conflict.at.as_str(), conflict.detail.as_str()))
+            .collect();
+        assert_eq!(
+            conflicts,
+            [
+                (
+                    "mouse gesture U",
+                    "bound to ToggleFullScreen, ToggleFullDesktop"
+                ),
+                (
+                    "shortcut F11",
+                    "bound to ToggleFullScreen, ToggleFullDesktop"
+                ),
+                ("touch TouchL1", "bound to NextPage, ToggleFullDesktop"),
+            ]
+        );
+    }
+
+    #[test]
+    fn drag_actions_and_untranslated_tables_are_accounted_for() {
+        let (keymap, report) = read(
+            json!({
+                "DragActions": { "Move": { "MouseButton": "MiddleButton" }, "Teleport": {} },
+                "ContextMenu": { "Children": [] },
+                "SusiePlugins": null
+            }),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            keymap.drag_actions["Move"],
+            json!({ "MouseButton": "MiddleButton" })
+        );
+        let found: Vec<_> = report
+            .unmapped
+            .iter()
+            .map(|unmapped| (unmapped.at.as_str(), unmapped.why.clone()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("DragActions.Teleport", Why::UnknownKey),
+                ("ContextMenu", Why::NotStaged)
+            ]
+        );
+    }
+}

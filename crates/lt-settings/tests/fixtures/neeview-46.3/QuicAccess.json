@@ -1,0 +1,20 @@
+{
+  "Format": "NeeView.QuickAccess/46.3.0",
+  "Items": [
+    {
+      "Path": "D:\\Manga"
+    },
+    {
+      "Name": "Pinned",
+      "Children": [
+        {
+          "Name": "NAS",
+          "Path": "\\\\NAS\\Comics"
+        },
+        {
+          "Path": "D:\\Scans?search=cover"
+        }
+      ]
+    }
+  ]
+}

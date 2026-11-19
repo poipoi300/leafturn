@@ -1,0 +1,27 @@
+{
+  "Format": "NeeView.Folders/46.3.0",
+  "Folders": [
+    {
+      "Place": "D:\\Manga",
+      "Parameter": {
+        "FolderOrder": "TimeStampDescending"
+      }
+    },
+    {
+      "Place": "D:\\Scans",
+      "Parameter": {
+        "IsFolderRecursive": true
+      },
+      "Thumbs": {
+        "Art Book": "plates\\cover.png"
+      }
+    },
+    {
+      "Place": "bookmark:Manga",
+      "Parameter": {
+        "FolderOrder": "Random",
+        "Seed": 48213377
+      }
+    }
+  ]
+}

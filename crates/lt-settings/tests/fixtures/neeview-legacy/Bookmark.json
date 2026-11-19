@@ -1,0 +1,36 @@
+{
+  "Format": "NeeView.Bookmark/38.3.0",
+  "Nodes": {
+    "Children": [
+      {
+        "Name": "Manga",
+        "Children": [
+          {
+            "Path": "D:\\Manga\\Vol 01.zip",
+            "EntryTime": "2021-01-05T10:00:00.0000000+09:00"
+          },
+          {
+            "Path": "D:\\Manga\\Vol 03.zip",
+            "EntryTime": "2021-02-01T10:00:00.0000000+09:00"
+          }
+        ]
+      }
+    ]
+  },
+  "Books": [
+    {
+      "Path": "D:\\Manga\\Vol 03.zip",
+      "Page": "002.jpg",
+      "PageMode": "SinglePage",
+      "IsSupportedWidePage": true,
+      "SortMode": "FileName"
+    }
+  ],
+  "QuickAccess": {
+    "Items": [
+      {
+        "Path": "D:\\Manga"
+      }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+// @name Volume step
+// @description Changes the media volume by the argument, in percent.
+// @shortcutkey Ctrl+Up
+// @args 10
+
+const step = Number(nv.Args[0]) / 100
+nv.Config.Archive.Media.Volume = Math.min(1, Math.max(0, nv.Config.Archive.Media.Volume + step))

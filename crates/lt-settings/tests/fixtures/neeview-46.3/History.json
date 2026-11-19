@@ -1,0 +1,32 @@
+{
+  "Format": "NeeView.History/46.3.0",
+  "Items": [
+    {
+      "Path": "D:\\Manga\\Vol 02.zip",
+      "LastAccessTime": "2026-08-14T22:31:07.4120000+09:00",
+      "Page": "012.jpg",
+      "Props": "WidePage IsWide Sort=Entry"
+    },
+    {
+      "Path": "\\\\NAS\\Comics\\シリーズ\\第01巻.zip",
+      "LastAccessTime": "2026-08-13T08:02:55.0010000+09:00",
+      "Page": "ch1\\004.jpg",
+      "Props": "WidePage LeftToRight IsSingleFirst IsWide Sort=Random Rot=Left Base=1.25 Seed=1836214 Fx=2"
+    },
+    {
+      "Path": "D:\\Scans\\Art Book",
+      "LastAccessTime": "2026-08-01T19:45:00.0000000+09:00",
+      "Page": "plates\\p07.png",
+      "Props": "IsDivide IsWide IsRecursive Sort=TimeStampDescending"
+    },
+    {
+      "Path": "E:\\Downloads\\loose.zip",
+      "LastAccessTime": "2026-07-30T10:00:00.5000000+09:00",
+      "Page": "",
+      "Props": "IsWide"
+    }
+  ],
+  "BookshelfSearchHistory": [
+    "vol"
+  ]
+}

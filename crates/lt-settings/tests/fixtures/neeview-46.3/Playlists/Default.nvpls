@@ -1,0 +1,19 @@
+{
+  "Format": "NeeView.Playlist/2.0.1",
+  "Items": [
+    {
+      "Path": "D:\\Manga\\Vol 02.zip\\012.jpg"
+    },
+    {
+      "Path": "D:\\Manga\\Vol 02.zip\\013.jpg",
+      "Name": "favourite spread"
+    },
+    {
+      "Path": "D:\\Manga\\Vol 02.zip\\012.jpg"
+    },
+    {
+      "Path": "F:\\Removed\\gone.cbz\\001.png",
+      "Invalid": true
+    }
+  ]
+}

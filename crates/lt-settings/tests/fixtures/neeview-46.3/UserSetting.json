@@ -1,0 +1,82 @@
+{
+  "Format": "NeeView/46.3.0",
+  "Config": {
+    "System": {
+      "Language": "ja"
+    },
+    "Performance": {
+      "CacheMemorySize": 400,
+      "PreLoadSize": 8
+    },
+    "History": {
+      "LimitSize": 2000
+    },
+    "Book": {
+      "WideRatio": 1.2,
+      "PageEndAction": "NextBook"
+    },
+    "BookSetting": {
+      "PageMode": "WidePage",
+      "SortMode": "FileName"
+    },
+    "BookSettingDefault": {
+      "PageMode": "WidePage",
+      "IsSupportedSingleFirstPage": true
+    },
+    "BookSettingPolicy": {
+      "Page": "RestoreOrDefaultReset",
+      "BookReadOrder": "Continue",
+      "BaseScale": "RestoreOrContinue"
+    },
+    "Command": {
+      "PresetInputScheme": "TypeB",
+      "PresetPageReadOrder": "LeftToRight"
+    },
+    "Script": {
+      "IsScriptFolderEnabled": true
+    }
+  },
+  "DragActions": {
+    "Gesture": {
+      "MouseButton": "MiddleButton"
+    }
+  },
+  "Commands": {
+    "NextPage": {
+      "ShortCutKey": "Right,WheelDown,Space"
+    },
+    "ToggleFullScreen": {
+      "MouseGesture": "DUD"
+    },
+    "JumpPage": {
+      "ShortCutKey": "Ctrl+G"
+    },
+    "CopyToFolderAs:1": {
+      "ShortCutKey": "Ctrl+Alt+1",
+      "Parameter": {
+        "$type": "CopyToFolderAs",
+        "Index": 1
+      }
+    },
+    "CopyToFolderAs:2": {
+      "ShortCutKey": "Ctrl+Alt+2",
+      "Parameter": {
+        "$type": "CopyToFolderAs",
+        "Index": 2
+      }
+    },
+    "Script_Volume": {
+      "MouseGesture": "DU"
+    },
+    "Script_Volume:1": {
+      "ShortCutKey": "Ctrl+Down",
+      "Parameter": {
+        "$type": "Script",
+        "Argument": "-10"
+      }
+    },
+    "Script_OnBookLoaded": {
+      "IsShowMessage": true
+    }
+  }
+}
