@@ -80,8 +80,12 @@ impl View {
 /// Why a draw is in the plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
-    /// A resident tile of another level standing in for missing detail.
-    Fallback,
+    /// A resident tile of another level standing in for the missing detail
+    /// tile `stands_in_for`.
+    Fallback {
+        /// The visible detail tile this draw covers for.
+        stands_in_for: TileKey,
+    },
     /// A resident tile of the selected level.
     Detail,
 }
@@ -128,13 +132,15 @@ pub struct FramePlan {
     pub level: u8,
     /// Draws in paint order: fallbacks first, then detail.
     pub draws: Vec<TileDraw>,
-    /// Tiles to fetch, most urgent first: previews for uncovered areas,
+    /// Tiles to fetch, most urgent first: the top level, which keeps a
+    /// coarse underlay available everywhere, previews for uncovered areas,
     /// visible detail nearest the viewport centre, then prefetch.
     pub wanted: Vec<TileKey>,
     /// Detail tiles intersecting the viewport.
     pub visible_detail: usize,
-    /// Visible detail tiles not yet resident.
-    pub missing_detail: usize,
+    /// Visible detail tiles not yet resident, nearest the viewport centre
+    /// first.
+    pub missing: Vec<TileKey>,
     /// Visible detail tiles with neither detail nor a fallback.
     pub uncovered_detail: usize,
 }
@@ -143,7 +149,7 @@ impl FramePlan {
     /// Whether every visible detail tile is drawn at the selected level.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.missing_detail == 0
+        self.missing.is_empty()
     }
 }
 
@@ -206,18 +212,18 @@ pub fn plan_frame(
         }
         missing.push(key);
         let clip = device_rect(key).intersect(&view.viewport);
+        let layer = Layer::Fallback { stands_in_for: key };
         match fallback_for(pyramid, key, &is_resident) {
             Some(range) => fallbacks.extend(
                 range
                     .iter()
-                    .map(|ancestor| draw(pyramid, &map, ancestor, Layer::Fallback, clip)),
+                    .map(|ancestor| draw(pyramid, &map, ancestor, layer, clip)),
             ),
             None => {
                 uncovered.insert(key);
             }
         }
     }
-    plan.missing_detail = missing.len();
     plan.uncovered_detail = uncovered.len();
     plan.draws.splice(0..0, fallbacks);
 
@@ -254,9 +260,17 @@ pub fn plan_frame(
         .collect();
     by_distance(&mut prefetch);
 
-    plan.wanted = previews;
-    plan.wanted.extend(missing);
-    plan.wanted.extend(prefetch);
+    let top = pyramid.tiles_covering(pyramid.top_level(), &pyramid.bounds());
+    let mut seen = BTreeSet::new();
+    plan.wanted = top
+        .iter()
+        .filter(|&key| !is_resident(key))
+        .chain(previews)
+        .chain(missing.iter().copied())
+        .chain(prefetch)
+        .filter(|&key| seen.insert(key))
+        .collect();
+    plan.missing = missing;
     Ok(plan)
 }
 
@@ -409,10 +423,10 @@ mod tests {
         };
         let plan = plan_frame(&pyramid, &view, 0, PlanOptions::default(), |key| key != gap)
             .expect("axis aligned");
-        assert_eq!(plan.missing_detail, 1);
+        assert_eq!(plan.missing, [gap]);
         assert_eq!(plan.uncovered_detail, 0);
         let fallback = plan.draws.first().expect("fallback first");
-        assert_eq!(fallback.layer, Layer::Fallback);
+        assert_eq!(fallback.layer, Layer::Fallback { stands_in_for: gap });
         assert_eq!(
             fallback.key,
             TileKey {
@@ -440,7 +454,7 @@ mod tests {
         assert_eq!(plan.uncovered_detail, 0);
         let first = plan.draws.first().expect("draws");
         assert_eq!(first.key.level, 0);
-        assert_eq!(first.layer, Layer::Fallback);
+        assert!(matches!(first.layer, Layer::Fallback { .. }));
     }
 
     #[test]
@@ -452,18 +466,29 @@ mod tests {
         let plan = plan_frame(&pyramid, &view, level, PlanOptions::default(), |_| false)
             .expect("axis aligned");
         assert_eq!(plan.uncovered_detail, plan.visible_detail);
-        let previews: Vec<_> = plan.wanted.iter().take_while(|k| k.level == 3).collect();
-        assert!(!previews.is_empty());
-        let detail: Vec<_> = plan.wanted[previews.len()..]
+        // The single top-level tile comes first, so a coarse underlay is
+        // always on its way.
+        assert_eq!(
+            plan.wanted[0],
+            TileKey {
+                level: 6,
+                col: 0,
+                row: 0
+            }
+        );
+        let previews: Vec<_> = plan.wanted[1..]
             .iter()
-            .take(plan.missing_detail)
+            .take_while(|k| k.level == 3)
             .collect();
+        assert!(!previews.is_empty());
+        let detail = &plan.wanted[1 + previews.len()..1 + previews.len() + plan.missing.len()];
+        assert_eq!(detail, plan.missing.as_slice());
         assert!(detail.iter().all(|k| k.level == 1));
         let centre = view.viewport.center();
-        let distance = |k: &&TileKey| {
+        let distance = |k: &TileKey| {
             let r = view
                 .source_to_device
-                .map_rect_bounds(&pyramid.tile_source_rect(**k))
+                .map_rect_bounds(&pyramid.tile_source_rect(*k))
                 .round_edges();
             distance_squared(r.center(), centre)
         };
@@ -472,7 +497,7 @@ mod tests {
                 .windows(2)
                 .all(|w| distance(&w[0]) <= distance(&w[1]))
         );
-        let prefetch = &plan.wanted[previews.len() + plan.missing_detail..];
+        let prefetch = &plan.wanted[1 + previews.len() + plan.missing.len()..];
         assert!(!prefetch.is_empty());
         assert!(prefetch.iter().all(|k| k.level == 1));
         let unique: HashSet<_> = plan.wanted.iter().collect();
@@ -629,5 +654,25 @@ mod tests {
                 .iter()
                 .all(|d| d.clip.max.x <= image.max.x && d.clip.max.y <= image.max.y)
         );
+    }
+
+    #[test]
+    fn the_resident_top_tile_covers_every_gap_at_any_zoom() {
+        let pyramid = Pyramid::new(24_000, 16_000, TileGrid::DEFAULT);
+        let top = TileKey {
+            level: pyramid.top_level(),
+            col: 0,
+            row: 0,
+        };
+        for scale in [0.09, 0.3, 1.0, 2.5] {
+            let view = fit_view(&pyramid, scale, (-1000.0, -700.0));
+            let level = pyramid.select_level(view.source_per_device(), None, 0.0);
+            let plan = plan_frame(&pyramid, &view, level, PlanOptions::default(), |key| {
+                key == top
+            })
+            .expect("axis aligned");
+            assert_eq!(plan.uncovered_detail, 0, "a gap at {scale}");
+            assert!(!plan.wanted.contains(&top));
+        }
     }
 }

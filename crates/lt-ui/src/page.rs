@@ -236,10 +236,15 @@ impl PageModel {
         self.timings.push(timing);
     }
 
-    /// Marks tiles as used so the cache keeps them.
+    /// Marks tiles as used so the cache keeps them, together with the
+    /// top-level tile.
     pub fn touch(&mut self, keys: impl IntoIterator<Item = TileKey>) {
         self.cache.begin_frame();
-        for key in keys {
+        let pyramid = self.source.pyramid();
+        // The top level is one tile that can stand in anywhere; keeping it
+        // means a gap never shows the background once the page has loaded.
+        let top = pyramid.tiles_covering(pyramid.top_level(), &pyramid.bounds());
+        for key in keys.into_iter().chain(top.iter()) {
             self.cache.touch(&key);
         }
     }
@@ -471,16 +476,32 @@ impl Element for PageElement {
         let optimistic = plan_frame(&pyramid, &view, level, settings.plan, cached)
             .expect("the page camera never rotates");
         let mut admitted = HashMap::new();
-        for draw in upload_order(&optimistic, viewport) {
-            if state.images.contains_key(&draw) || admitted.contains_key(&draw) {
+        for group in upload_groups(&optimistic, viewport) {
+            // A fallback range draws only when all of it is drawable, so it is
+            // admitted whole or not at all.
+            let fresh: Vec<_> = group
+                .into_iter()
+                .filter(|key| !state.images.contains_key(key) && !admitted.contains_key(key))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|key| {
+                    (
+                        key,
+                        model
+                            .sprite(key)
+                            .expect("pass 1 drew only cached sprites")
+                            .clone(),
+                    )
+                })
+                .collect();
+            if fresh.is_empty() {
                 continue;
             }
-            let image = model
-                .sprite(draw)
-                .expect("pass 1 drew only cached sprites")
-                .clone();
-            if state.meter.admit(image_bytes(&image)) {
-                admitted.insert(draw, image);
+            if state
+                .meter
+                .admit(fresh.iter().map(|(_, image)| image_bytes(image)).sum())
+            {
+                admitted.extend(fresh);
             }
         }
 
@@ -552,7 +573,7 @@ impl Element for PageElement {
             upload_bytes,
             deferred: state.meter.deferred(),
             evicted,
-            missing_detail: plan.missing_detail,
+            missing_detail: plan.missing.len(),
             uncovered_detail: plan.uncovered_detail,
             atlas_bytes: state.residency.used_bytes(),
         });
@@ -570,10 +591,20 @@ impl Element for PageElement {
     }
 }
 
-/// Upload priority: fallbacks first (cheap coverage), then detail from the
-/// viewport centre out.
-fn upload_order(plan: &FramePlan, viewport: Rect) -> Vec<TileKey> {
+/// Upload groups in priority order: each gap's fallback range first (cheap
+/// coverage, admitted as a unit), then single detail tiles from the viewport
+/// centre out.
+fn upload_groups(plan: &FramePlan, viewport: Rect) -> Vec<Vec<TileKey>> {
     let centre = viewport.center();
+    let mut fallbacks: Vec<(TileKey, Vec<TileKey>)> = Vec::new();
+    for draw in &plan.draws {
+        if let Layer::Fallback { stands_in_for } = draw.layer {
+            match fallbacks.last_mut() {
+                Some((gap, range)) if *gap == stands_in_for => range.push(draw.key),
+                _ => fallbacks.push((stands_in_for, vec![draw.key])),
+            }
+        }
+    }
     let mut detail: Vec<_> = plan
         .draws
         .iter()
@@ -586,11 +617,10 @@ fn upload_order(plan: &FramePlan, viewport: Rect) -> Vec<TileKey> {
             (b.interior.center().x - centre.x).powi(2) + (b.interior.center().y - centre.y).powi(2);
         da.total_cmp(&db).then(a.key.cmp(&b.key))
     });
-    plan.draws
-        .iter()
-        .filter(|d| d.layer == Layer::Fallback)
-        .chain(detail)
-        .map(|d| d.key)
+    fallbacks
+        .into_iter()
+        .map(|(_, range)| range)
+        .chain(detail.into_iter().map(|d| vec![d.key]))
         .collect()
 }
 
@@ -606,13 +636,7 @@ fn track_exposure(state: &mut AtlasState, plan: &FramePlan, now: Instant) {
             state.latencies.push(now - since);
         }
     }
-    let missing: HashSet<TileKey> = plan
-        .wanted
-        .iter()
-        .copied()
-        .filter(|key| key.level == plan.level)
-        .take(plan.missing_detail)
-        .collect();
+    let missing: HashSet<TileKey> = plan.missing.iter().copied().collect();
     // A tile that left the viewport before arriving is no longer exposed.
     state.exposed.retain(|key, _| missing.contains(key));
     for key in missing {
@@ -741,6 +765,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fallback_ranges_upload_as_groups_before_centre_out_detail() {
+        use lt_core::frame::TileDraw;
+        let key = |level, col, row| TileKey { level, col, row };
+        let at = |x: f64| Rect::new(x, 0.0, x + 10.0, 10.0);
+        let fallback = |k, gap, x| TileDraw {
+            key: k,
+            layer: Layer::Fallback { stands_in_for: gap },
+            interior: at(x),
+            sprite: at(x),
+            clip: at(x),
+        };
+        let detail = |k, x| TileDraw {
+            key: k,
+            layer: Layer::Detail,
+            interior: at(x),
+            sprite: at(x),
+            clip: at(x),
+        };
+        let plan = FramePlan {
+            draws: vec![
+                fallback(key(0, 0, 0), key(1, 0, 0), 0.0),
+                fallback(key(0, 1, 0), key(1, 0, 0), 0.0),
+                fallback(key(2, 0, 0), key(1, 1, 0), 10.0),
+                detail(key(1, 5, 0), 90.0),
+                detail(key(1, 2, 0), 40.0),
+            ],
+            ..FramePlan::default()
+        };
+        let groups = upload_groups(&plan, Rect::new(0.0, 0.0, 100.0, 10.0));
+        assert_eq!(
+            groups,
+            [
+                vec![key(0, 0, 0), key(0, 1, 0)],
+                vec![key(2, 0, 0)],
+                vec![key(1, 2, 0)],
+                vec![key(1, 5, 0)],
+            ]
+        );
     }
 
     #[test]
