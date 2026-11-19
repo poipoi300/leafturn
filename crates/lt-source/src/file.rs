@@ -1,0 +1,140 @@
+use crate::byte_source::{ByteSource, MAX_READ_AT, SeekClass};
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("FileSource needs positional reads, which this platform does not provide");
+
+/// A local file read through positional IO.
+///
+/// The length is the one seen at open time. Reads never touch a shared cursor,
+/// so any number of threads may read one `FileSource` at once.
+#[derive(Debug)]
+pub struct FileSource {
+    file: File,
+    len: u64,
+}
+
+impl FileSource {
+    /// Opens `path` for reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from opening the file or reading its metadata.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Wraps an already open file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from reading the file's metadata.
+    pub fn from_file(file: File) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+}
+
+impl ByteSource for FileSource {
+    fn len(&self) -> Option<u64> {
+        Some(self.len)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let bounded = buf.len().min(MAX_READ_AT);
+        positional_read(&self.file, offset, &mut buf[..bounded])
+    }
+
+    fn seek_class(&self) -> SeekClass {
+        SeekClass::Random
+    }
+}
+
+#[cfg(unix)]
+fn positional_read(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn positional_read(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn scratch_file(contents: &[u8]) -> (tempfile_guard::Guard, FileSource) {
+        let guard = tempfile_guard::Guard::new();
+        let mut file = File::create(guard.path()).unwrap();
+        file.write_all(contents).unwrap();
+        drop(file);
+        let source = FileSource::open(guard.path()).unwrap();
+        (guard, source)
+    }
+
+    /// A per-test file under the target directory, removed on drop.
+    mod tempfile_guard {
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        pub struct Guard(PathBuf);
+
+        impl Guard {
+            pub fn new() -> Self {
+                let unique = NEXT.fetch_add(1, Ordering::SeqCst);
+                let name = format!("lt-source-test-{}-{unique}", std::process::id());
+                Self(std::env::temp_dir().join(name))
+            }
+
+            pub fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn file_source_reports_length_and_reads_at_offsets() {
+        let (_guard, source) = scratch_file(b"0123456789");
+        assert_eq!(source.len(), Some(10));
+        let mut buf = [0_u8; 4];
+        assert_eq!(source.read_at(6, &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"6789");
+        assert_eq!(source.read_at(10, &mut buf).unwrap(), 0);
+        assert_eq!(source.seek_class(), SeekClass::Random);
+    }
+
+    #[test]
+    fn file_source_reads_do_not_depend_on_call_order() {
+        let (_guard, source) = scratch_file(b"abcdefghij");
+        let mut late = [0_u8; 2];
+        let mut early = [0_u8; 2];
+        source.read_at(8, &mut late).unwrap();
+        source.read_at(0, &mut early).unwrap();
+        assert_eq!((&late, &early), (b"ij", b"ab"));
+    }
+
+    #[test]
+    fn file_source_bounds_one_call_to_the_read_limit() {
+        let (_guard, source) = scratch_file(&vec![5_u8; MAX_READ_AT + 100]);
+        let mut buf = vec![0_u8; MAX_READ_AT + 100];
+        assert_eq!(source.read_at(0, &mut buf).unwrap(), MAX_READ_AT);
+    }
+
+    #[test]
+    fn opening_a_missing_file_fails() {
+        let error = FileSource::open("/nonexistent/lt-source-missing").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+}
