@@ -1,0 +1,63 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.8"
+          enable-cache: true
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        with:
+          tool: cargo-nextest@0.9.151,cargo-deny@0.21.0
+      - run: uv sync --locked --group dev
+      - name: Check hygiene, cargo fmt, cargo clippy and workspace policies
+        run: uv run --locked pre-commit run --hook-stage pre-commit --all-files
+      - name: Audit dependencies
+        run: uv run --locked pre-commit run cargo-deny --hook-stage pre-push --all-files
+      - name: Run workspace tests on pushes
+        if: github.event_name == 'push'
+        run: cargo nextest run --locked --workspace
+      - name: Install LLVM coverage tools
+        if: github.event_name == 'pull_request'
+        run: rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        if: github.event_name == 'pull_request'
+        with:
+          tool: cargo-llvm-cov@0.9.1
+      - name: Run nextest under coverage and check changed lines with diff-cover
+        if: github.event_name == 'pull_request'
+        env:
+          DIFF_COVER_COMPARE_BRANCH: ${{ github.event.pull_request.base.sha }}
+        run: uv run --locked pre-commit run tests-and-diff-coverage --hook-stage pre-push --all-files
+
+  portable:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked --workspace
+      - run: cargo test --locked --workspace

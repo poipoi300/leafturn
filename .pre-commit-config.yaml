@@ -1,0 +1,109 @@
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  # Repo hygiene: trivial, dependency-free checks (see tools/repo_hygiene.py
+  # for what each one does).
+  - repo: local
+    hooks:
+      - id: trailing-whitespace
+        name: trailing whitespace
+        entry: uv run python tools/repo_hygiene.py trailing-whitespace
+        language: system
+        types: [text]
+        exclude: '\.(md|txt)$'  # keep hard line breaks in prose
+
+      - id: end-of-file-fixer
+        name: end of file fixer
+        entry: uv run python tools/repo_hygiene.py end-of-file-fixer
+        language: system
+        types: [text]
+
+      - id: check-merge-conflict
+        name: check for merge conflict markers
+        entry: uv run python tools/repo_hygiene.py check-merge-conflict
+        language: system
+        types: [text]
+
+      - id: check-case-conflict
+        name: check for case-insensitive filename collisions
+        entry: uv run python tools/repo_hygiene.py check-case-conflict
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: check-added-large-files
+        name: check for added large files (>2MB)
+        entry: uv run python tools/repo_hygiene.py --max-kb=2048 check-added-large-files
+        language: system
+
+      - id: check-yaml
+        name: check yaml syntax
+        entry: uv run python tools/repo_hygiene.py check-yaml
+        language: system
+        types: [yaml]
+
+      - id: check-toml
+        name: check toml syntax
+        entry: uv run python tools/repo_hygiene.py check-toml
+        language: system
+        types: [toml]
+
+      - id: check-json
+        name: check json syntax
+        entry: uv run python tools/repo_hygiene.py check-json
+        language: system
+        types: [json]
+
+      - id: debug-statements
+        name: check for debug statements
+        entry: uv run python tools/repo_hygiene.py debug-statements
+        language: system
+        types: [python]
+
+      - id: detect-private-key
+        name: detect private keys
+        entry: uv run python tools/repo_hygiene.py detect-private-key
+        language: system
+        types: [text]
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: Check Rust formatting
+        entry: cargo fmt --all --check
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: cargo-clippy
+        name: Lint all workspace targets
+        entry: cargo clippy --locked --workspace --all-targets -- -D warnings
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: dependency-boundaries
+        name: Check workspace dependency boundaries
+        entry: uv run --locked pytest -q tests/test_dependencies.py
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: gate-registry
+        name: Check hooks against the registry and CI
+        entry: uv run --locked pytest -q tests/test_registry.py
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: cargo-deny
+        name: Audit dependency policy
+        entry: cargo deny check
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+      - id: tests-and-diff-coverage
+        name: Run nextest and enforce changed-line coverage
+        entry: bash tools/rust_coverage_gate.sh
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
