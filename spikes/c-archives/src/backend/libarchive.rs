@@ -6,6 +6,11 @@
 //! reach its end header. The functions below are the reader subset of
 //! `archive.h` 3.x, declared as the header declares them.
 
+#[cfg(not(target_os = "linux"))]
+compile_error!(
+    "the libarchive feature assumes glibc's LC_CTYPE value and a 32-bit mode_t: build it on Linux"
+);
+
 use super::{Backend, BackendError, CHUNK, EntryRow, OpenInfo, Opened, Sink};
 use lt_source::{ByteSource, is_cancelled};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -154,14 +159,14 @@ unsafe extern "C" fn seek_callback(
 }
 
 /// One libarchive read handle and the client state its callbacks use.
+///
+/// The client is owned through a raw pointer, not a `Box`, because libarchive
+/// keeps that pointer and calls back through it for as long as the handle
+/// lives; a `Box` that is moved or reborrowed meanwhile would alias it.
 struct Reader {
     raw: *mut Archive,
-    client: Box<Client>,
+    client: *mut Client,
 }
-
-// SAFETY: a `Reader` is only used by one thread at a time; libarchive handles
-// are not tied to the creating thread.
-unsafe impl Send for Reader {}
 
 impl Reader {
     fn open(
@@ -175,46 +180,56 @@ impl Reader {
         if raw.is_null() {
             return Err(BackendError::Other("archive_read_new failed".into()));
         }
-        let mut client = Box::new(Client {
+        let client = Box::into_raw(Box::new(Client {
             source: Arc::clone(source),
             position: 0,
             buffer: vec![0; block],
             failure: None,
-        });
-        let mut reader = Self {
-            raw,
-            client: Box::new(Client {
-                source: Arc::clone(source),
-                position: 0,
-                buffer: Vec::new(),
-                failure: None,
-            }),
+        }));
+        // From here `Drop` frees the archive and then the client.
+        let mut reader = Self { raw, client };
+        // SAFETY: `raw` is a live handle and `client` stays valid until `Drop`.
+        let setup = unsafe {
+            [
+                archive_read_support_format_all(raw),
+                archive_read_set_read_callback(raw, read_callback),
+                archive_read_set_seek_callback(raw, seek_callback),
+                archive_read_set_skip_callback(raw, skip_callback),
+                archive_read_set_callback_data(raw, client.cast()),
+            ]
         };
-        std::mem::swap(&mut reader.client, &mut client);
-        let data: *mut Client = &mut *reader.client;
-        // SAFETY: `raw` is a live handle; `data` outlives it because `Reader`
-        // frees the archive before dropping the client.
-        let status = unsafe {
-            archive_read_support_format_all(raw);
-            archive_read_set_read_callback(raw, read_callback);
-            archive_read_set_seek_callback(raw, seek_callback);
-            archive_read_set_skip_callback(raw, skip_callback);
-            archive_read_set_callback_data(raw, data.cast());
-            if let Some(charset) = charset {
-                let options = CString::new(format!("hdrcharset={charset}"))
-                    .map_err(|error| BackendError::Other(error.to_string()))?;
-                archive_read_set_options(raw, options.as_ptr());
+        if let Some(status) = setup.into_iter().find(|&status| status != ARCHIVE_OK) {
+            return Err(BackendError::Other(format!(
+                "libarchive refused its setup (status {status})"
+            )));
+        }
+        if let Some(charset) = charset {
+            let options = CString::new(format!("hdrcharset={charset}"))
+                .map_err(|error| BackendError::Other(error.to_string()))?;
+            // SAFETY: `raw` is live; libarchive copies the option string.
+            let status = unsafe { archive_read_set_options(raw, options.as_ptr()) };
+            if status != ARCHIVE_OK {
+                return Err(BackendError::Unsupported(format!(
+                    "libarchive does not accept hdrcharset={charset} (status {status})"
+                )));
             }
-            archive_read_open1(raw)
-        };
+        }
+        // SAFETY: `raw` is live and fully configured.
+        let status = unsafe { archive_read_open1(raw) };
         if status != ARCHIVE_OK {
             return Err(reader.error());
         }
         Ok(reader)
     }
 
+    /// The failure the source reported during a callback, if any.
+    fn failure(&self) -> Option<&io::Error> {
+        // SAFETY: `client` is valid until `Drop`, and libarchive is not running a callback now.
+        unsafe { (*self.client).failure.as_ref() }
+    }
+
     fn error(&mut self) -> BackendError {
-        if self.client.failure.as_ref().is_some_and(is_cancelled) {
+        if self.failure().is_some_and(is_cancelled) {
             return BackendError::Cancelled;
         }
         // SAFETY: `raw` is live; the returned string is owned by libarchive.
@@ -234,8 +249,8 @@ impl Reader {
             || lower.contains("not supported")
         {
             BackendError::Unsupported(text)
-        } else if self.client.failure.is_some() {
-            BackendError::Other(format!("{text} (source: {:?})", self.client.failure))
+        } else if let Some(failure) = self.failure() {
+            BackendError::Other(format!("{text} (source: {failure:?})"))
         } else {
             BackendError::Corrupt(text)
         }
@@ -283,8 +298,12 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        // SAFETY: `raw` is live and freed exactly once, before `client`.
-        unsafe { archive_read_free(self.raw) };
+        // SAFETY: `raw` is live and freed exactly once, before `client`, which
+        // came from `Box::into_raw` and is reclaimed exactly once.
+        unsafe {
+            archive_read_free(self.raw);
+            drop(Box::from_raw(self.client));
+        }
     }
 }
 
@@ -318,6 +337,9 @@ pub struct Libarchive {
     pub header_charset: Option<&'static str>,
     /// Bytes requested from the source per read callback.
     pub read_block: usize,
+    /// List entries without keeping them and hold the reader open, so that the
+    /// process's memory then shows libarchive's own index and not this adapter's rows.
+    pub index_only: bool,
     /// Skip unrequested members with `archive_read_data_skip` instead of
     /// decoding and discarding them in chunks. Skipping lets libarchive jump
     /// over whole 7z blocks, but a skip cannot report progress or be cancelled
@@ -333,17 +355,23 @@ impl Backend for Libarchive {
     fn open(&self, source: Arc<dyn ByteSource>) -> Result<Box<dyn Opened>, BackendError> {
         let mut reader = Reader::open(&source, self.header_charset, self.read_block)?;
         let mut rows = Vec::new();
+        let mut count = 0_usize;
         while let Some(entry) = reader.next()? {
-            let ordinal = u32::try_from(rows.len())
-                .map_err(|_| BackendError::Limit("too many entries".into()))?;
-            rows.push(entry_row(entry, ordinal));
+            let ordinal =
+                u32::try_from(count).map_err(|_| BackendError::Limit("too many entries".into()))?;
+            if !self.index_only {
+                rows.push(entry_row(entry, ordinal));
+            }
+            count += 1;
         }
         let format = reader.format();
         Ok(Box::new(OpenedLibarchive {
             settings: *self,
             source,
             rows,
+            count,
             format,
+            _held: self.index_only.then_some(reader),
         }))
     }
 }
@@ -352,12 +380,15 @@ struct OpenedLibarchive {
     settings: Libarchive,
     source: Arc<dyn ByteSource>,
     rows: Vec<EntryRow>,
+    count: usize,
     format: String,
+    /// The finished listing's reader, kept alive in `index_only` mode.
+    _held: Option<Reader>,
 }
 
 impl Opened for OpenedLibarchive {
     fn len(&self) -> usize {
-        self.rows.len()
+        self.count
     }
 
     fn entry(&mut self, ordinal: u32) -> Option<EntryRow> {
@@ -410,7 +441,9 @@ impl Opened for OpenedLibarchive {
             }
             ordinal += 1;
         }
-        Ok(())
+        Err(BackendError::Corrupt(format!(
+            "the archive ends before member {last}"
+        )))
     }
 }
 
@@ -429,6 +462,7 @@ mod tests {
         Libarchive {
             header_charset: None,
             read_block: 64 * 1024,
+            index_only: false,
             skip_unwanted: false,
         }
     }
@@ -480,6 +514,7 @@ mod tests {
         let with = Libarchive {
             header_charset: Some("CP932"),
             read_block: 4096,
+            index_only: false,
             skip_unwanted: false,
         };
         let mut opened = with.open(source).unwrap();
@@ -505,5 +540,29 @@ mod tests {
         let junk: Arc<dyn ByteSource> = Arc::new(vec![5_u8; 200]);
         assert!(backend().open(junk).is_err());
         assert_eq!(backend().id(), "libarchive");
+    }
+
+    #[test]
+    fn index_only_listing_counts_entries_without_keeping_them_and_a_missing_member_is_an_error() {
+        let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+        zip.add(MemberSpec::stored(b"a"), b"alpha").unwrap();
+        zip.add(MemberSpec::stored(b"b"), b"bravo").unwrap();
+        let source: Arc<dyn ByteSource> =
+            Arc::new(zip.finish(b"", Zip64::Auto).unwrap().into_inner());
+        let counting = Libarchive {
+            index_only: true,
+            ..backend()
+        };
+        let mut opened = counting.open(source.clone()).unwrap();
+        assert_eq!(opened.len(), 2);
+        assert!(opened.entry(0).is_none());
+        let mut sink = Collect::new();
+        opened.extract(&[1], &mut sink).unwrap();
+        assert_eq!(sink.bytes_of(1), b"bravo");
+        let mut listing = backend().open(source).unwrap();
+        assert!(matches!(
+            listing.extract(&[7], &mut Collect::new()),
+            Err(BackendError::Corrupt(_))
+        ));
     }
 }

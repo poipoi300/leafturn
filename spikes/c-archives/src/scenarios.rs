@@ -156,15 +156,15 @@ fn timed_extract(
     probe: &Probe<FileSource>,
     token: &CancelToken,
     wanted: &[u32],
-) -> (Run, Measure) {
+) -> Result<(Run, Measure)> {
     let mut sink = Measure::new(token);
+    reset_peak().map_err(|error| format!("cannot reset peak memory: {error}"))?;
+    let cpu_before = cpu_seconds().map_err(|error| format!("cannot read CPU time: {error}"))?;
     probe.restart();
-    let _ = reset_peak();
-    let cpu_before = cpu_seconds().unwrap_or(0.0);
     sink.started = Instant::now();
     let result = opened.extract(wanted, &mut sink);
     let elapsed = sink.started.elapsed();
-    let cpu = cpu_seconds().unwrap_or(0.0) - cpu_before;
+    let cpu = cpu_seconds().map_err(|error| format!("cannot read CPU time: {error}"))? - cpu_before;
     let traffic = probe.traffic();
     let end = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
     let mut events: Vec<u64> = probe.events().iter().map(|event| event.micros).collect();
@@ -174,7 +174,9 @@ fn timed_extract(
     let run = Run {
         wall_ms: millis(elapsed),
         cpu_s: cpu,
-        peak_rss_kib: memory().map_or(0, |sample| sample.peak_rss_kib),
+        peak_rss_kib: memory()
+            .map_err(|error| format!("cannot read memory: {error}"))?
+            .peak_rss_kib,
         source_bytes: traffic.bytes,
         source_calls: traffic.calls,
         out_bytes: sink.out_bytes,
@@ -183,7 +185,38 @@ fn timed_extract(
         max_progress_gap_ms: gap,
         result,
     };
-    (run, sink)
+    Ok((run, sink))
+}
+
+/// A second instance of the archive that supplies entry facts (sizes, names).
+///
+/// Some adapters read from the source when asked for an entry, which would
+/// leave that read out of the instance being measured and make a lazily
+/// cached header look free.
+fn unmeasured_listing(backend: &dyn Backend, fixture: &Path) -> Result<Box<dyn Opened>> {
+    let file =
+        FileSource::open(fixture).map_err(|error| format!("{}: {error}", fixture.display()))?;
+    backend
+        .open(Arc::new(file))
+        .map_err(|error| error.to_string())
+}
+
+/// Keeps the bytes of one member, to compare them with what was written.
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+}
+
+impl Sink for Capture {
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    fn data(&mut self, _ordinal: u32, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    fn discarded(&mut self, _ordinal: u32, _bytes: u64) {}
 }
 
 /// Non-directory ordinals in archive order.
@@ -272,6 +305,7 @@ fn random_member(backend: &str, fixture: &Path, count: usize) -> Result<Value> {
     let token = CancelToken::new();
     let (probe, source) = open_source(fixture, &token)?;
     let mut opened = backend.open(source).map_err(|error| error.to_string())?;
+    let mut facts = unmeasured_listing(backend.as_ref(), fixture)?;
     let total = u32::try_from(opened.len()).map_err(|_| "too many entries".to_owned())?;
     let mut rng = SplitMix64::new(0xA11CE);
     let mut latencies = Vec::new();
@@ -281,14 +315,14 @@ fn random_member(backend: &str, fixture: &Path, count: usize) -> Result<Value> {
     while latencies.len() < count {
         let ordinal =
             u32::try_from(rng.next_u64() % u64::from(total)).map_err(|error| error.to_string())?;
-        let Some(row) = opened.entry(ordinal) else {
+        let Some(row) = facts.entry(ordinal) else {
             return Err(format!("no entry {ordinal}"));
         };
         if row.is_dir {
             skipped_directories += 1;
             continue;
         }
-        let (run, sink) = timed_extract(opened.as_mut(), &probe, &token, &[ordinal]);
+        let (run, sink) = timed_extract(opened.as_mut(), &probe, &token, &[ordinal])?;
         run.result.map_err(|error| error.to_string())?;
         latencies.push(run.wall_ms);
         overheads.push(run.source_bytes as f64);
@@ -329,9 +363,9 @@ fn solid(backend: &str, fixture: &Path, depth_permille: usize, naive: bool) -> R
         .filter_map(|&o| opened.entry(o))
         .map(|row| row.size)
         .sum();
-    let (alone, _) = timed_extract(opened.as_mut(), &probe, &token, &[far]);
-    let (batch, _) = timed_extract(opened.as_mut(), &probe, &token, &ten);
-    let (again, _) = timed_extract(opened.as_mut(), &probe, &token, &[far]);
+    let (alone, _) = timed_extract(opened.as_mut(), &probe, &token, &[far])?;
+    let (batch, _) = timed_extract(opened.as_mut(), &probe, &token, &ten)?;
+    let (again, _) = timed_extract(opened.as_mut(), &probe, &token, &[far])?;
     let mut out = json!({
         "members": members.len(),
         "depth_permille": depth_permille,
@@ -342,14 +376,15 @@ fn solid(backend: &str, fixture: &Path, depth_permille: usize, naive: bool) -> R
         "alone": alone.to_json(),
         "ten_one_pass": batch.to_json(),
         "alone_again": again.to_json(),
-        "ratio_ten_over_alone": batch.wall_ms / alone.wall_ms,
+        "ratio_ten_over_alone": batch.wall_ms / alone.wall_ms.min(again.wall_ms),
+        "ratio_ten_over_first_alone": batch.wall_ms / alone.wall_ms,
         "alone_correct": alone.out_bytes == expected_far && alone.result.is_ok(),
         "ten_correct": batch.out_bytes == expected_ten && batch.result.is_ok(),
     });
     if naive {
         let mut total = 0.0;
         for &ordinal in &ten {
-            let (run, _) = timed_extract(opened.as_mut(), &probe, &token, &[ordinal]);
+            let (run, _) = timed_extract(opened.as_mut(), &probe, &token, &[ordinal])?;
             total += run.wall_ms;
         }
         out["ten_independent_ms"] = json!(total);
@@ -453,9 +488,10 @@ fn expected_names(fixture_id: &str) -> Result<Vec<(Vec<u8>, String)>> {
 /// Entry order, names and duplicate identity against a names fixture.
 fn names_check(backend: &str, fixture_id: &str, fixture: &Path) -> Result<Value> {
     let expected = expected_names(fixture_id)?;
+    let is_own_zip = backend == "own-zip";
     let backend = backend_named(backend)?;
     let token = CancelToken::new();
-    let (probe, source) = open_source(fixture, &token)?;
+    let (_, source) = open_source(fixture, &token)?;
     let mut opened = backend.open(source).map_err(|error| error.to_string())?;
     let rows: Vec<EntryRow> = (0..crate::ordinal(opened.len()))
         .filter_map(|n| opened.entry(n))
@@ -489,15 +525,9 @@ fn names_check(backend: &str, fixture_id: &str, fixture: &Path) -> Result<Value>
         .map(|row| row.ordinal)
         .collect();
     for &ordinal in &wanted {
-        let (run, sink) = timed_extract(opened.as_mut(), &probe, &token, &[ordinal]);
-        let mut body = Vec::new();
-        for (member, bytes) in &sink.per_member {
-            if *member == ordinal {
-                body.push(*bytes);
-            }
-        }
-        let want = case_body(ordinal as usize);
-        if run.result.is_ok() && sink.out_bytes == want.len() as u64 {
+        let mut capture = Capture::default();
+        let extracted = opened.extract(&[ordinal], &mut capture);
+        if extracted.is_ok() && capture.bytes == case_body(ordinal as usize) {
             bodies_ok += 1;
         }
     }
@@ -507,12 +537,13 @@ fn names_check(backend: &str, fixture_id: &str, fixture: &Path) -> Result<Value>
         "ordinals_ascending": ordinals_ascending,
         "raw_bytes_match": raw_matches,
         "label_utf8_match": label_matches,
-        "member_sizes_ok": bodies_ok,
+        "member_bodies_ok": bodies_ok,
         "members_checked": wanted.len(),
         "mismatches": mismatches,
         "format": opened.info().format,
     });
-    if fixture_id.starts_with("names-")
+    if is_own_zip
+        && fixture_id.starts_with("names-")
         && fixture_id != "names-7z"
         && fixture_id != "names-duplicates"
     {
@@ -622,12 +653,13 @@ fn tail_members(backend: &str, fixture: &Path, count: usize) -> Result<Value> {
     let token = CancelToken::new();
     let (probe, source) = open_source(fixture, &token)?;
     let mut opened = backend.open(source).map_err(|error| error.to_string())?;
-    let members = member_ordinals(opened.as_mut());
+    let mut facts = unmeasured_listing(backend.as_ref(), fixture)?;
+    let members = member_ordinals(facts.as_mut());
     let tail = &members[members.len().saturating_sub(count)..];
     let mut runs = Vec::new();
     for &ordinal in tail {
-        let expected = opened.entry(ordinal).map_or(0, |row| row.size);
-        let (run, _) = timed_extract(opened.as_mut(), &probe, &token, &[ordinal]);
+        let expected = facts.entry(ordinal).map_or(0, |row| row.size);
+        let (run, _) = timed_extract(opened.as_mut(), &probe, &token, &[ordinal])?;
         runs.push(json!({
             "ordinal": ordinal,
             "expected_bytes": expected,
@@ -855,6 +887,8 @@ mod tests {
         run(&args, store).unwrap_or_else(|error| panic!("{args:?}: {error}"))
     }
 
+    // Reads /proc for memory and CPU, which only Linux has.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_scenarios_run_end_to_end_at_tiny_scale() {
         let (_dir, store) = tiny_store();
@@ -906,6 +940,8 @@ mod tests {
         assert!(source_only["ack_ms"].as_f64().unwrap() >= 0.0);
     }
 
+    // Reads /proc for memory and CPU, which only Linux has.
+    #[cfg(target_os = "linux")]
     #[test]
     fn names_order_and_damage_scenarios_report_per_backend_findings() {
         let (_dir, store) = tiny_store();
@@ -918,7 +954,7 @@ mod tests {
             let own = go(&store, &["names", "own-zip", fixture]);
             assert_eq!(own["ordinals_ascending"], true, "{fixture}");
             assert_eq!(own["raw_bytes_match"], own["expected_entries"], "{fixture}");
-            assert_eq!(own["member_sizes_ok"], own["members_checked"], "{fixture}");
+            assert_eq!(own["member_bodies_ok"], own["members_checked"], "{fixture}");
             if fixture != "names-duplicates" {
                 assert_eq!(
                     own["policy_auto_labels_match"], own["expected_entries"],
@@ -953,6 +989,8 @@ mod tests {
         }
     }
 
+    // Reads /proc for memory and CPU, which only Linux has.
+    #[cfg(target_os = "linux")]
     #[test]
     fn nested_and_sort_scenarios_measure_window_against_spool() {
         let (_dir, store) = tiny_store();

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Spacing below which successive read events are folded into one.
+/// Reads closer together than this to the last recorded event are counted but not recorded.
 const EVENT_SPACING: Duration = Duration::from_millis(1);
 
 /// One observation: cumulative source bytes at a time since the probe started.
@@ -87,16 +87,17 @@ impl<S: ByteSource> ByteSource for Probe<S> {
         let elapsed = self.started.lock().expect("probe clock").elapsed();
         let mut events = self.events.lock().expect("probe events");
         let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        let fold = events.last().is_some_and(|last| {
-            elapsed.saturating_sub(Duration::from_micros(last.micros)) < EVENT_SPACING
+        // Keep the first read of a burst; a read within the spacing of the last
+        // recorded one is counted in the totals but not recorded.
+        let due = events.last().is_none_or(|last| {
+            elapsed.saturating_sub(Duration::from_micros(last.micros)) >= EVENT_SPACING
         });
-        if fold {
-            events.pop();
+        if due {
+            events.push(ReadEvent {
+                micros,
+                bytes: total,
+            });
         }
-        events.push(ReadEvent {
-            micros,
-            bytes: total,
-        });
         Ok(count)
     }
 
@@ -147,20 +148,28 @@ mod tests {
     }
 
     #[test]
-    fn closely_spaced_reads_fold_into_one_event_with_the_latest_total() {
-        let probe = Probe::new(vec![0_u8; 1000], CancelToken::new());
+    fn a_dense_burst_of_reads_is_recorded_at_most_once_per_millisecond_at_the_burst_start() {
+        let probe = Probe::new(vec![0_u8; 1 << 20], CancelToken::new());
         let mut buf = [0_u8; 10];
-        for offset in 0..5 {
-            probe.read_at(offset * 10, &mut buf).unwrap();
+        let started = Instant::now();
+        let mut reads = 0_u64;
+        while started.elapsed() < Duration::from_millis(40) {
+            probe.read_at(reads * 10 % 1000, &mut buf).unwrap();
+            reads += 1;
         }
         let events = probe.events();
-        assert!(!events.is_empty() && events.len() <= 5);
-        assert_eq!(events.last().unwrap().bytes, 50);
+        assert_eq!(probe.traffic().calls, reads);
+        assert!(events.len() > 10, "{} events", events.len());
+        assert!(events.len() as u64 <= reads);
         assert!(
             events
                 .windows(2)
-                .all(|pair| pair[0].micros <= pair[1].micros)
+                .all(|pair| pair[1].micros - pair[0].micros >= 1000)
         );
+        // The first recorded read is the first read, not the last one of the burst.
+        assert!(events[0].micros < 5_000, "{:?}", events[0]);
+        let latest = events.last().unwrap();
+        assert!(latest.micros > 30_000 && latest.bytes <= reads * 10);
     }
 
     #[test]

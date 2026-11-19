@@ -104,24 +104,13 @@ pub fn driver_main(args: Vec<String>) -> ExitCode {
         Err(error) => return fail(&format!("{out}: {error}")),
     };
     let with_libarchive = cfg!(feature = "libarchive");
-    let damaged: Vec<String> = std::fs::read_dir(store.path("damaged"))
-        .map(|entries| {
-            let mut names: Vec<String> = entries
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                .collect();
-            names.sort();
-            names
-        })
-        .unwrap_or_default();
-    let rar: Vec<String> = std::fs::read_dir(store.path("rar"))
-        .map(|entries| {
-            let mut names: Vec<String> = entries
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                .collect();
-            names.sort();
-            names
-        })
-        .unwrap_or_default();
+    let listed = |name: &str| list_names(&store.path(name));
+    let (damaged, rar) = match (listed("damaged"), listed("rar")) {
+        (Ok(damaged), Ok(rar)) => (damaged, rar),
+        (Err(error), _) | (_, Err(error)) => {
+            return fail(&format!("cannot list fixtures: {error}"));
+        }
+    };
     let mut runs = matrix::plan(with_libarchive);
     runs.extend(matrix::damaged_plan(&damaged, with_libarchive));
     runs.extend(matrix::foreign_plan(&rar, with_libarchive));
@@ -148,6 +137,28 @@ pub fn driver_main(args: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The sorted file names in `dir`; a directory that does not exist is empty
+/// (the RAR samples are optional), any other failure is an error.
+fn list_names(dir: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        names.push(name.into_string().map_err(|name| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{name:?} is not valid UTF-8"),
+            )
+        })?);
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Keeps the invocations whose joined arguments contain any of the
 /// comma-separated alternatives in `filter`.
 pub fn select(runs: Vec<Invocation>, filter: Option<&str>) -> Vec<Invocation> {
@@ -170,7 +181,7 @@ pub fn child_command(bench: &Path, fixtures: &Path, run: &Invocation) -> Command
         command
             .arg("-c")
             .arg(format!(
-                "ulimit -v {CHILD_ADDRESS_SPACE_KIB} 2>/dev/null; exec \"$0\" \"$@\""
+                "ulimit -v {CHILD_ADDRESS_SPACE_KIB} || {{ echo 'cannot set the address-space limit' >&2; exit 125; }}; exec \"$0\" \"$@\""
             ))
             .arg(bench)
             .arg(fixtures)
@@ -272,6 +283,8 @@ mod tests {
         assert_eq!(driver_main(args(&["only-one"])), ExitCode::from(2));
     }
 
+    // Reads /proc for memory and CPU, which only Linux has.
+    #[cfg(target_os = "linux")]
     #[test]
     fn tiny_fixtures_generate_and_the_bench_prints_a_scenario_result() {
         let dir = ScratchDir::new("cli");

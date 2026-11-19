@@ -38,6 +38,11 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
             runs.push(inv(&["index", backend, fixture]));
         }
     }
+    if with_libarchive {
+        for fixture in ["zip-10k", "zip-1m"] {
+            runs.push(inv(&["index", "libarchive-index", fixture]));
+        }
+    }
     runs.push(inv(&["first-rows", "zip-1m", "100"]));
     runs.push(inv(&["first-rows", "zip-10k", "100"]));
 

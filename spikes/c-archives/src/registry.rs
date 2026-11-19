@@ -21,6 +21,7 @@ pub fn ids() -> Vec<&'static str> {
             "libarchive-cp932",
             "libarchive-8k",
             "libarchive-skip",
+            "libarchive-index",
         ]);
     }
     ids
@@ -56,25 +57,36 @@ pub fn backend(id: &str) -> Option<Box<dyn Backend>> {
         "libarchive" => Box::new(crate::backend::libarchive::Libarchive {
             header_charset: None,
             read_block: 64 * 1024,
+            index_only: false,
             skip_unwanted: false,
         }),
         #[cfg(feature = "libarchive")]
         "libarchive-cp932" => Box::new(crate::backend::libarchive::Libarchive {
             header_charset: Some("CP932"),
             read_block: 64 * 1024,
+            index_only: false,
             skip_unwanted: false,
         }),
         #[cfg(feature = "libarchive")]
         "libarchive-8k" => Box::new(crate::backend::libarchive::Libarchive {
             header_charset: Some("CP932"),
             read_block: 8 * 1024,
+            index_only: false,
             skip_unwanted: false,
         }),
         #[cfg(feature = "libarchive")]
         "libarchive-skip" => Box::new(crate::backend::libarchive::Libarchive {
             header_charset: Some("CP932"),
             read_block: 64 * 1024,
+            index_only: false,
             skip_unwanted: true,
+        }),
+        #[cfg(feature = "libarchive")]
+        "libarchive-index" => Box::new(crate::backend::libarchive::Libarchive {
+            header_charset: Some("CP932"),
+            read_block: 64 * 1024,
+            index_only: true,
+            skip_unwanted: false,
         }),
         _ => return None,
     })

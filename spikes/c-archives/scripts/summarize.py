@@ -2,8 +2,9 @@
 
     python3 -I summarize.py results.jsonl [results2.jsonl ...]
 
-Reads only the files named. Repetitions of the same invocation are collapsed
-to their median, with the minimum and maximum shown for timings.
+Reads only the files named, most preferred first: an invocation present in an
+earlier file is not read from a later one. Repetitions of the same invocation
+are collapsed to their median, with the minimum and maximum shown for timings.
 """
 
 import json
@@ -13,8 +14,15 @@ from collections import defaultdict
 
 
 def load(paths):
+    """Read result files in order of preference.
+
+    The first file that contains an invocation supplies every repetition of it;
+    later files are ignored for that invocation, so a re-run replaces the
+    earlier measurement instead of being averaged with it.
+    """
     environment = None
     groups = defaultdict(list)
+    owner = {}
     for path in paths:
         with open(path, encoding="utf-8") as handle:
             for line in handle:
@@ -22,7 +30,9 @@ def load(paths):
                 if row.get("event") == "environment":
                     environment = environment or row["environment"]
                 elif row.get("event") == "run":
-                    groups[tuple(row["args"])].append(row)
+                    key = tuple(row["args"])
+                    if owner.setdefault(key, path) == path:
+                        groups[key].append(row)
     return environment, groups
 
 
@@ -133,7 +143,7 @@ def section_solid(groups):
                     fmt(r["ratio_ten_over_alone"], 3),
                     fmt(r.get("ratio_independent_over_alone"), 1),
                     f"{r['alone_correct'] and r['ten_correct']}",
-                    fmt(mib(alone["discarded_bytes"]), 0),
+                    "–" if args[1] == "libarchive-skip" else fmt(mib(alone["discarded_bytes"]), 0),
                     fmt(mib(alone["source_bytes"]), 0),
                     fmt(mib(alone["peak_rss_kib"] * 1024), 0),
                     fmt(alone["cpu_s"], 1),
@@ -142,7 +152,7 @@ def section_solid(groups):
                 ]
             )
     return table(
-        ["backend", "fixture", "depth", "farthest alone ms", "ten nearby ms", "ten / alone", "ten independent / alone", "bytes correct", "MiB decoded and dropped", "MiB source read", "peak RSS MiB", "CPU s", "first progress ms", "max gap ms"],
+        ["backend", "fixture", "depth", "farthest alone ms", "ten nearby ms", "ten / faster alone", "ten independent / alone", "bytes correct", "MiB decoded and dropped", "MiB source read", "peak RSS MiB", "CPU s", "first progress ms", "max gap ms"],
         rows,
     )
 
@@ -167,8 +177,8 @@ def section_names(groups):
         if args[0] != "names":
             continue
         for r in results(runs)[:1]:
-            rows.append([args[1], args[2], f"{r['entries']}/{r['expected_entries']}", r["ordinals_ascending"], f"{r['raw_bytes_match']}", f"{r['label_utf8_match']}", f"{r['member_sizes_ok']}/{r['members_checked']}", r.get("policy_auto_labels_match", "–"), len(r["mismatches"])])
-    return table(["backend", "fixture", "entries", "ordinals ascending", "raw bytes match", "UTF-8 label match", "member size ok", "Auto policy label match", "shown mismatches"], rows)
+            rows.append([args[1], args[2], f"{r['entries']}/{r['expected_entries']}", r["ordinals_ascending"], f"{r['raw_bytes_match']}", f"{r['label_utf8_match']}", f"{r['member_bodies_ok']}/{r['members_checked']}", r.get("policy_auto_labels_match", "–"), len(r["mismatches"])])
+    return table(["backend", "fixture", "entries", "ordinals ascending", "raw bytes match", "UTF-8 label match", "member bodies ok", "Auto policy label match (own-zip only)", "shown mismatches"], rows)
 
 
 def section_mismatches(groups):
@@ -207,6 +217,8 @@ def section_damaged(groups):
             verdict = r["detail"]["category"]
         elif r["verdict"] == "opened-and-read":
             verdict = "read" + ("+CAP" if r["detail"]["output_cap_hit"] else "")
+            if r["detail"]["entries"] == 0:
+                verdict = "read (0 entries)"
         else:
             verdict = r["verdict"].upper()
         by_file[args[2]][args[1]] = (verdict, r.get("elapsed_ms"), r.get("peak_growth_kib"), r.get("bytes_read"))
