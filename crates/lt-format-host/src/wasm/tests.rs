@@ -17,13 +17,25 @@ fn versions_parse_only_as_interface_at_semver() {
 }
 
 #[test]
-fn deadlines_round_up_to_whole_ticks_plus_one() {
-    assert_eq!(ticks(Duration::ZERO), 1);
-    assert_eq!(ticks(Duration::from_millis(1)), 2);
-    assert_eq!(ticks(Duration::from_millis(10)), 2);
-    assert_eq!(ticks(Duration::from_millis(11)), 3);
-    assert_eq!(ticks(Duration::from_secs(15)), 1501);
-    assert_eq!(ticks(Duration::MAX), u64::MAX);
+fn guests_stop_only_once_the_wall_clock_deadline_passes() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(5);
+    assert!(matches!(
+        on_epoch(Some(later), now),
+        UpdateDeadline::Continue(1)
+    ));
+    assert!(matches!(
+        on_epoch(Some(now), now),
+        UpdateDeadline::Interrupt
+    ));
+    assert!(matches!(
+        on_epoch(Some(now), later),
+        UpdateDeadline::Interrupt
+    ));
+    assert!(
+        matches!(on_epoch(None, now), UpdateDeadline::Interrupt),
+        "no call, no running guest"
+    );
 }
 
 #[test]
@@ -77,6 +89,7 @@ fn guest_logs_are_bounded_per_call_and_in_total() {
         imports: 0,
         logs: std::collections::VecDeque::new(),
         logs_this_call: 0,
+        deadline: None,
     };
     for call in 0..10 {
         state.logs_this_call = 0;
@@ -114,6 +127,7 @@ fn the_frame_sink_is_unreachable_outside_decode() {
         imports: 0,
         logs: std::collections::VecDeque::new(),
         logs_this_call: 0,
+        deadline: None,
     };
     assert!(matches!(
         state.sink(),

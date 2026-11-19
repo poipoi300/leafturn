@@ -147,6 +147,15 @@ straight to the descriptor and are not metered on the host.
 | Worker crash (`abort`) → next probe on a new worker, zero backoff | 3.0 / 3.0 / 2.9 ms | 3.2 / 3.4 / 3.5 ms | pass |
 | Confined worker start (spawn, hello, confine) | 2.7 / 2.9 / 2.8 ms | 3.5 / 4.1 / 3.8 ms | — |
 
+These Wasm cutoffs were measured when a deadline was a count of 10 ms epoch
+ticks (deadline/10 + 1). On the macOS CI runner under coverage the ticker's
+10 ms sleeps stretched about threefold, and a 200 ms deadline cut off after
+663 ms. The epoch now only schedules a check: each tick compares a
+wall-clock deadline and either traps or runs one more tick. A cutoff can no
+longer land early, and it lands within one actual tick after the deadline
+however slowly the ticker runs. On an idle Linux machine the bound is the
+same 10 ms or so, so the table above still bounds it.
+
 Behaviour pinned by tests (CI, not timed):
 
 - **Invalid output:** bad stride, wrong dimensions, oversize, rows past the

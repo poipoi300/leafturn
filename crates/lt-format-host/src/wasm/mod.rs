@@ -22,7 +22,7 @@ use lt_format_api::{
 };
 use sha2::{Digest, Sha256};
 use wasmtime::component::{Component, HasSelf, Linker, Resource, ResourceAny, ResourceTable};
-use wasmtime::{Config, Engine, OptLevel, ResourceLimiter, Store, Trap};
+use wasmtime::{Config, Engine, OptLevel, ResourceLimiter, Store, Trap, UpdateDeadline};
 
 use crate::deadline::CallDeadlines;
 
@@ -39,7 +39,8 @@ mod bindings {
 
 use bindings::lt::format::{log, output, source, types as wit};
 
-/// The epoch interval; deadlines are rounded up to whole ticks.
+/// The epoch interval: how often a running guest checks its wall-clock
+/// deadline.
 pub const EPOCH_TICK: Duration = Duration::from_millis(10);
 
 /// The only interfaces a provider component may import.
@@ -321,7 +322,14 @@ impl WasmRuntime {
             let io = |error: std::io::Error| LoadError::Compile(error.to_string());
             let mut partial = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
             std::io::Write::write_all(&mut partial, &artifact).map_err(io)?;
-            partial.persist(&path).map_err(|error| io(error.error))?;
+            // A concurrent load may have placed the same artifact first, and
+            // Windows cannot replace a file another loader has mapped; the
+            // existing copy is identical, so it stays.
+            match partial.persist_noclobber(&path) {
+                Ok(_) => {}
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(io(error.error)),
+            }
         }
         // SAFETY: the file is named by the SHA-256 of the component it was
         // compiled from and the engine compatibility hash, and lives in the
@@ -468,6 +476,20 @@ pub struct State {
     imports: u64,
     logs: std::collections::VecDeque<(Level, String)>,
     logs_this_call: usize,
+    /// When the guest call in flight must stop.
+    deadline: Option<Instant>,
+}
+
+/// What a guest whose epoch deadline fired does next: stop once the
+/// wall-clock deadline has passed, otherwise run one more tick. Ticks only
+/// schedule the check, so a slow or coalesced ticker never stretches a
+/// deadline beyond one late tick, and a cutoff never lands early. Guest code
+/// running outside a host call has no deadline and is stopped.
+fn on_epoch(deadline: Option<Instant>, now: Instant) -> UpdateDeadline {
+    match deadline {
+        Some(deadline) if now < deadline => UpdateDeadline::Continue(1),
+        _ => UpdateDeadline::Interrupt,
+    }
 }
 
 impl State {
@@ -612,11 +634,14 @@ impl Instance {
                 imports: 0,
                 logs: std::collections::VecDeque::new(),
                 logs_this_call: 0,
+                deadline: Some(Instant::now() + self.config.deadlines.open),
             };
             let mut store = Store::new(&self.runtime.engine, state);
             store.limiter(|state| &mut state.limiter);
-            store.epoch_deadline_trap();
-            store.set_epoch_deadline(ticks(self.config.deadlines.open));
+            store.epoch_deadline_callback(|state| {
+                Ok(on_epoch(state.data().deadline, Instant::now()))
+            });
+            store.set_epoch_deadline(1);
             let bindings = {
                 let _active = ActiveCall::new(&self.runtime.ticker);
                 bindings::FormatProvider::instantiate(&mut store, &self.component, &self.linker)
@@ -643,13 +668,15 @@ impl Instance {
     ) -> Result<R, ProviderError> {
         let runtime = Arc::clone(&self.runtime);
         let live = self.live()?;
-        live.store.set_epoch_deadline(ticks(deadline));
+        live.store.data_mut().deadline = Some(Instant::now() + deadline);
+        live.store.set_epoch_deadline(1);
         live.store.data_mut().logs_this_call = 0;
         let imports_before = live.store.data().imports;
         let result = {
             let _active = ActiveCall::new(&runtime.ticker);
             call(live)
         };
+        live.store.data_mut().deadline = None;
         let (imports, peak_memory) = (
             live.store.data().imports,
             live.store.data().limiter.peak_memory,
@@ -670,15 +697,6 @@ impl Instance {
             Err(ProviderError::SessionExpired)
         }
     }
-}
-
-/// Epoch ticks for `deadline`. The ticker may be part-way through a tick
-/// when a call starts, so one extra tick keeps a cutoff from ever landing
-/// before the deadline; it lands at most two ticks after.
-fn ticks(deadline: Duration) -> u64 {
-    let tick = EPOCH_TICK.as_nanos();
-    u64::try_from(deadline.as_nanos().div_ceil(tick))
-        .map_or(u64::MAX, |ticks| ticks.saturating_add(1))
 }
 
 fn classify(error: &wasmtime::Error) -> ProviderError {
