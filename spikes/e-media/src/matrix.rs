@@ -35,8 +35,9 @@ pub struct Cell {
     pub tracks: (usize, usize, usize),
     /// Codecs of the first video and audio track.
     pub codecs: (String, String),
-    /// Whether an exact seek to 2 s showed frame 60 first.
-    pub exact_seek: Option<bool>,
+    /// The counter of the first picture after an exact seek to the middle of
+    /// frame 60 (2.0167 s at 30 fps); 60 is exact.
+    pub seek_landed: Option<u32>,
 }
 
 fn failed(container: Container, error: impl ToString, open_ms: f64) -> Cell {
@@ -51,7 +52,7 @@ fn failed(container: Container, error: impl ToString, open_ms: f64) -> Cell {
         audio_ms: 0.0,
         tracks: (0, 0, 0),
         codecs: (String::new(), String::new()),
-        exact_seek: None,
+        seek_landed: None,
     }
 }
 
@@ -102,7 +103,7 @@ pub fn probe_container(
             count(TrackKind::Subtitle),
         ),
         codecs: (codec(TrackKind::Video), codec(TrackKind::Audio)),
-        exact_seek: None,
+        seek_landed: None,
     };
     if let Err(error) = session.play() {
         cell.error = Some(error.to_string());
@@ -131,17 +132,18 @@ pub fn probe_container(
         cell.error = Some(error.to_string());
         return cell;
     }
-    if session.seek(2_000_000, SeekMode::Exact).is_ok() {
+    if session
+        .seek(crate::seek::mid_frame_us(60, 30), SeekMode::Exact)
+        .is_ok()
+    {
         let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until {
             if let Some(lease) = session.next_frame() {
-                cell.exact_seek = Some(
-                    pattern::frame_index(
-                        lease.pixels(),
-                        lease.stride(),
-                        lease.width(),
-                        lease.height(),
-                    ) == Some(60),
+                cell.seek_landed = pattern::frame_index(
+                    lease.pixels(),
+                    lease.stride(),
+                    lease.width(),
+                    lease.height(),
                 );
                 break;
             }
@@ -159,7 +161,7 @@ fn mark(ok: bool) -> &'static str {
 #[must_use]
 pub fn markdown(backend: &str, cells: &[Cell]) -> String {
     let mut table = String::from(
-        "| Backend | Container | Opens | Codecs (video / audio) | Open ms | First frame ms | In order | Audio ms (1.2 s) | V/A/S tracks | Exact seek |\n|---|---|---|---|---|---|---|---|---|---|\n",
+        "| Backend | Container | Opens | Codecs (video / audio) | Open ms | First frame ms | In order | Audio ms (1.2 s) | V/A/S tracks | Exact seek to frame 60 |\n|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for cell in cells {
         let detail = cell
@@ -179,7 +181,11 @@ pub fn markdown(backend: &str, cells: &[Cell]) -> String {
             cell.tracks.0,
             cell.tracks.1,
             cell.tracks.2,
-            cell.exact_seek.map_or("-", |ok| if ok { "yes" } else { "**no**" }),
+            match cell.seek_landed {
+                Some(60) => "yes".to_owned(),
+                Some(other) => format!("**no** (landed on {other})"),
+                None => "-".to_owned(),
+            },
         ));
     }
     table
@@ -221,7 +227,7 @@ mod tests {
         assert!(cell.opened, "{cell:?}");
         assert!(cell.in_order && cell.frames >= 10, "{cell:?}");
         assert!(cell.first_frame_ms.is_some());
-        assert_eq!(cell.exact_seek, Some(true));
+        assert_eq!(cell.seek_landed, Some(60));
         assert_eq!(cell.audio_ms, 0.0);
         let table = markdown("scripted", &[cell]);
         assert!(table.contains("| scripted | Mp4 | yes |"), "{table}");

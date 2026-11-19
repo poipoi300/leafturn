@@ -119,6 +119,10 @@ pub struct Clip {
     pub gop: u32,
     /// Constant rate factor for H.264; ignored by the other encoders.
     pub crf: u32,
+    /// Strength of temporal noise added under the counter. Zero is the clean
+    /// test card, which decodes unrealistically fast; 15 or more gives
+    /// bitrates and decode costs closer to real footage.
+    pub noise: u32,
 }
 
 impl Clip {
@@ -135,14 +139,20 @@ impl Clip {
             subtitles: false,
             gop: 30,
             crf: 26,
+            noise: 0,
         }
     }
 
     /// The file name [`Clip::generate`] writes.
     #[must_use]
     pub fn file_name(&self) -> String {
+        let noise = if self.noise > 0 {
+            format!("-n{}", self.noise)
+        } else {
+            String::new()
+        };
         format!(
-            "{}x{}-{}fps-{}s-a{}{}-g{}.{}",
+            "{}x{}-{}fps-{}s-a{}{}-g{}{noise}.{}",
             self.width,
             self.height,
             self.fps,
@@ -227,9 +237,17 @@ impl Clip {
         if with_subs {
             push(&["-map", &format!("{subtitle_input}:s")]);
         }
+        let noise = if self.noise > 0 {
+            format!("noise=alls={}:allf=t,", self.noise)
+        } else {
+            String::new()
+        };
         push(&[
             "-vf",
-            &pattern::lavfi_filters(self.width, self.height, self.fps),
+            &format!(
+                "{noise}{}",
+                pattern::lavfi_filters(self.width, self.height, self.fps)
+            ),
         ]);
         push(self.container.video_codec());
         push(&["-g", &self.gop.to_string(), "-bf", "0"]);
@@ -302,6 +320,17 @@ mod tests {
         let mut clip = Clip::new(Container::Mkv);
         clip.subtitles = true;
         assert_eq!(clip.file_name(), "640x360-30fps-4s-a1-sub-g30.mkv");
+    }
+
+    #[test]
+    fn noise_is_added_under_the_counter_and_named_in_the_file() {
+        let mut clip = Clip::new(Container::Mp4);
+        assert!(!args(&clip).iter().any(|arg| arg.starts_with("noise=")));
+        clip.noise = 15;
+        let args = args(&clip);
+        let chain = args.iter().find(|arg| arg.starts_with("noise=")).unwrap();
+        assert!(chain.starts_with("noise=alls=15:allf=t,drawbox"));
+        assert!(clip.file_name().contains("-n15."));
     }
 
     #[test]

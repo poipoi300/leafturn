@@ -96,6 +96,66 @@ pub fn record(at_s: f64, samples: &[ProcessSample]) -> serde_json::Value {
     })
 }
 
+/// What a memwatch file adds up to: CPU cores used (CPU seconds over elapsed
+/// seconds, from the first to the last record) and peak resident MiB, in total
+/// and per executable name.
+///
+/// # Errors
+///
+/// A message naming the first line that is not a memwatch record.
+pub fn summarize_memwatch(text: &str) -> Result<serde_json::Value, String> {
+    use std::collections::BTreeMap;
+    let mut records = Vec::new();
+    for (index, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        let value: serde_json::Value =
+            serde_json::from_str(line).map_err(|error| format!("line {}: {error}", index + 1))?;
+        if value["t"].as_f64().is_none() {
+            return Err(format!("line {}: not a memwatch record", index + 1));
+        }
+        records.push(value);
+    }
+    let (Some(first), Some(last)) = (records.first(), records.last()) else {
+        return Ok(serde_json::json!({"records": 0}));
+    };
+    let elapsed = last["t"].as_f64().unwrap_or(0.0) - first["t"].as_f64().unwrap_or(0.0);
+    let cores = |from: f64, to: f64| {
+        if elapsed > 0.0 {
+            (to - from) / elapsed
+        } else {
+            0.0
+        }
+    };
+    let total = |record: &serde_json::Value| record["cpu_s"].as_f64().unwrap_or(0.0);
+    let mut per_process: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
+    for (position, record) in records.iter().enumerate() {
+        for process in record["processes"].as_array().into_iter().flatten() {
+            let name = process["name"].as_str().unwrap_or("?").to_owned();
+            let (cpu, rss) = (
+                process["cpu_s"].as_f64().unwrap_or(0.0),
+                process["rss_mib"].as_f64().unwrap_or(0.0),
+            );
+            let entry = per_process.entry(name).or_insert((cpu, cpu, 0.0));
+            if position > 0 {
+                entry.1 = cpu;
+            }
+            entry.2 = entry.2.max(rss);
+        }
+    }
+    Ok(serde_json::json!({
+        "records": records.len(),
+        "seconds": elapsed,
+        "cpu_cores": cores(total(first), total(last)),
+        "peak_rss_mib": records.iter().map(|r| r["rss_mib"].as_f64().unwrap_or(0.0)).fold(0.0, f64::max),
+        "processes": per_process.into_iter().map(|(name, (first_cpu, last_cpu, rss))| {
+            serde_json::json!({"name": name, "cpu_cores": cores(first_cpu, last_cpu), "peak_rss_mib": rss})
+        }).collect::<Vec<_>>(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::{Command, Stdio};
@@ -111,6 +171,38 @@ mod tests {
         assert_eq!(parse_stat("1 (x) S 1"), None);
         assert_eq!(parse_statm("100 25 3 1 0 20 0"), Some(25));
         assert_eq!(parse_statm("100"), None);
+    }
+
+    #[test]
+    fn a_memwatch_file_becomes_cores_and_peak_memory_per_process() {
+        let line = |t: f64, probe: f64, worker: f64, rss: f64| {
+            serde_json::json!({"t": t, "cpu_s": probe + worker, "rss_mib": rss, "processes": [
+                {"pid": 1, "name": "probe", "cpu_s": probe, "rss_mib": rss / 2.0},
+                {"pid": 2, "name": "worker", "cpu_s": worker, "rss_mib": rss / 2.0},
+            ]})
+            .to_string()
+        };
+        let text = [
+            line(0.0, 1.0, 2.0, 100.0),
+            line(10.0, 3.0, 7.0, 300.0),
+            line(20.0, 5.0, 12.0, 200.0),
+        ]
+        .join("\n");
+        let summary = summarize_memwatch(&text).unwrap();
+        assert_eq!(summary["records"], 3);
+        assert!((summary["cpu_cores"].as_f64().unwrap() - 0.7).abs() < 1e-9);
+        assert_eq!(summary["peak_rss_mib"], 300.0);
+        let processes = summary["processes"].as_array().unwrap();
+        assert_eq!(processes[0]["name"], "probe");
+        assert!((processes[0]["cpu_cores"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+        assert!((processes[1]["cpu_cores"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(summarize_memwatch("").unwrap()["records"], 0);
+        assert!(
+            summarize_memwatch("{}")
+                .unwrap_err()
+                .contains("not a memwatch record")
+        );
+        assert!(summarize_memwatch("nope").is_err());
     }
 
     #[test]

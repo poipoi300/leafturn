@@ -31,6 +31,13 @@ pub fn frame_at(pts_us: i64, fps: u32) -> u32 {
     index
 }
 
+/// The middle of frame `index`: a target no backend's rounding of frame
+/// start times can move into a neighbouring frame.
+#[must_use]
+pub fn mid_frame_us(index: u32, fps: u32) -> i64 {
+    (2 * i64::from(index) + 1) * 1_000_000 / (2 * i64::from(fps))
+}
+
 /// What one seek cost.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeekSample {
@@ -82,8 +89,8 @@ pub fn benchmark(
             drop(session.next_frame());
             session.wait_activity(Duration::from_millis(4));
         }
-        let frame = rng.below(span * u64::from(fps) / 1_000_000);
-        let target_us = i64::try_from(frame * 1_000_000 / u64::from(fps)).unwrap_or(0);
+        let frame = u32::try_from(rng.below(span * u64::from(fps) / 1_000_000)).unwrap_or(0);
+        let target_us = mid_frame_us(frame, fps);
         let issued = Instant::now();
         let generation = session
             .seek(target_us, SeekMode::Exact)
@@ -158,9 +165,8 @@ pub fn storm(
     let (mut violations, mut shown, mut last_frame) = (Vec::new(), 0, 0_u32);
     let mut first_after_last = None;
     for round in 0..rounds {
-        let chosen = u32::try_from(rng.below(span * u64::from(fps) / 1_000_000)).unwrap_or(0);
-        let target_us = i64::from(chosen) * 1_000_000 / i64::from(fps);
-        let frame = frame_at(target_us, fps);
+        let frame = u32::try_from(rng.below(span * u64::from(fps) / 1_000_000)).unwrap_or(0);
+        let target_us = mid_frame_us(frame, fps);
         last_frame = frame;
         first_after_last = None;
         let generation = session
@@ -201,6 +207,20 @@ pub fn storm(
 mod tests {
     use super::*;
     use crate::headless::tests::scripted_session;
+
+    #[test]
+    fn a_mid_frame_target_stays_inside_its_frame_whatever_the_rounding() {
+        for fps in [24, 30, 60] {
+            for index in [0, 1, 1289, 5850, 17_999] {
+                let target = mid_frame_us(index, fps);
+                assert_eq!(frame_at(target, fps), index, "{fps} fps frame {index}");
+                // Half a frame from either edge, far above microsecond rounding.
+                let half_frame = 1_000_000 / i64::from(fps) / 2;
+                let start = i64::from(index) * 1_000_000 / i64::from(fps);
+                assert!(target - start >= half_frame - 1);
+            }
+        }
+    }
 
     #[test]
     fn frames_are_found_by_time() {

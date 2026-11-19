@@ -227,6 +227,7 @@ fn clips_command(flags: &Flags) -> Result<serde_json::Value, String> {
     clip.audio_tracks = flags.number("audio", 1)?;
     clip.gop = flags.number("gop", 60)?;
     clip.crf = flags.number("crf", 28)?;
+    clip.noise = flags.number("noise", 0)?;
     let path = clip.generate(&dir).map_err(|error| error.to_string())?;
     Ok(json!({"clip": path, "bytes": path.metadata().map_or(0, |m| m.len())}))
 }
@@ -319,6 +320,15 @@ fn summarize_command(files: &[String]) -> Result<serde_json::Value, String> {
     Ok(all.into())
 }
 
+fn memsummary_command(files: &[String]) -> Result<serde_json::Value, String> {
+    let mut all = serde_json::Map::new();
+    for file in files {
+        let text = std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?;
+        all.insert(file.clone(), procstat::summarize_memwatch(&text)?);
+    }
+    Ok(all.into())
+}
+
 fn memwatch(args: &[String]) -> Result<serde_json::Value, String> {
     let (pid, out, every) = match args {
         [pid, out, every] => (
@@ -364,6 +374,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
         "avsync-match" => avsync_match(&flags()?)?,
         "check-audio" => check_audio(&flags()?)?,
         "summarize" => summarize_command(rest)?,
+        "memsummary" => memsummary_command(rest)?,
         "memwatch" => memwatch(rest)?,
         other => return Err(format!("unknown subcommand {other}\n{USAGE}")),
     };
@@ -371,7 +382,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
 }
 
 /// The usage text.
-pub const USAGE: &str = "usage: e-media <playback|seek|storm|matrix|clips|zip|avsync-record|avsync-match|check-audio|summarize|memwatch> [--flag value]…";
+pub const USAGE: &str = "usage: e-media <playback|seek|storm|matrix|clips|zip|avsync-record|avsync-match|check-audio|summarize|memsummary|memwatch> [--flag value]…";
 
 #[cfg(test)]
 mod tests {
