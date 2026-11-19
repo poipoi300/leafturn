@@ -91,6 +91,8 @@ pub struct StreamCaps {
     pub max_fps: u32,
     /// Audio the host will play, or `None` to mute (the worker skips audio).
     pub audio: Option<AudioFormat>,
+    /// How much audio the worker may write ahead of the host's consumption.
+    pub audio_lead_ms: u32,
 }
 
 /// How a seek lands.
@@ -277,6 +279,7 @@ mod tests {
                 sample_rate: 48_000,
                 channels: 2,
             }),
+            audio_lead_ms: 500,
         }));
         round_trip(&StreamHost::Seek {
             generation: 3,

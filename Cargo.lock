@@ -4505,6 +4505,7 @@ dependencies = [
  "lt-format-api",
  "lt-png",
  "lt-provider-zip",
+ "lt-sched",
  "lt-source",
  "memmap2",
  "rustix",
@@ -4562,6 +4563,17 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "toml 1.2.1+spec-1.1.0",
+]
+
+[[package]]
+name = "lt-media-worker"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "lt-format-api",
+ "lt-format-host",
+ "lt-source",
+ "tempfile",
 ]
 
 [[package]]

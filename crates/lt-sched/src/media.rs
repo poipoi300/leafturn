@@ -261,6 +261,12 @@ impl FrameScheduler {
         tick
     }
 
+    /// Presentation time of the oldest queued frame.
+    #[must_use]
+    pub fn next_pts_us(&self) -> Option<i64> {
+        self.queue.front().map(|frame| frame.pts_us)
+    }
+
     /// Slots still queued. Used when a stream ends or the worker dies.
     pub fn drain(&mut self) -> Vec<u32> {
         self.queue.drain(..).map(|frame| frame.slot).collect()

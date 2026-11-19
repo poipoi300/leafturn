@@ -134,24 +134,116 @@ pub struct WorkerStats {
     pub stderr_tail: String,
 }
 
-struct Process {
-    child: Child,
-    channel: Channel,
-    arena: Mmap,
+/// A started worker child with its stderr tail: the part of a worker that
+/// does not depend on which protocol it speaks.
+pub(crate) struct ChildProcess {
+    pub(crate) child: Child,
     stderr: Arc<Mutex<VecDeque<u8>>>,
     reader: Option<mpsc::Receiver<()>>,
+}
+
+struct Process {
+    process: ChildProcess,
+    channel: Channel,
+    arena: Mmap,
 }
 
 /// How long a worker may take to exit after its connection closes.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 
-impl Process {
-    /// Closes the connection and lets the worker exit on its own, killing it
-    /// if it outlives [`EXIT_GRACE`].
-    fn retire(self) {
-        // Shutting down a socket the worker already closed is not an error
-        // worth reporting; the wait below settles the process either way.
-        let _ = self.channel.stream().shutdown(std::net::Shutdown::Both);
+impl ChildProcess {
+    /// Starts `program` with `connection` on [`WORKER_FD`], no core dumps, a
+    /// parent-death signal and, when given, an address-space cap and a CPU
+    /// affinity mask.
+    pub(crate) fn spawn(
+        program: &std::path::Path,
+        connection: &UnixStream,
+        memory: Option<u64>,
+        cpus: &[usize],
+    ) -> std::io::Result<Self> {
+        let child_fd = connection.as_raw_fd();
+        let mut command = Command::new(program);
+        command
+            .env(WORKER_FD_ENV, WORKER_FD.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // Built before the fork: the closure below may only call
+        // async-signal-safe functions.
+        // SAFETY: an all-zero cpu_set_t is the empty set.
+        let mut affinity: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        for cpu in cpus {
+            // SAFETY: CPU_SET writes one bit of the set; out-of-range CPUs
+            // are ignored by the libc macro's bounds check.
+            unsafe { libc::CPU_SET(*cpu, &mut affinity) };
+        }
+        let pinned = !cpus.is_empty();
+        // SAFETY: the closure runs between fork and exec and calls only
+        // async-signal-safe functions (dup2, fcntl, prctl, setrlimit,
+        // sched_setaffinity). A worker gets no core dumps: they would delay
+        // crash detection and could hold decoded user content.
+        unsafe {
+            command.pre_exec(move || {
+                if child_fd == WORKER_FD {
+                    if libc::fcntl(WORKER_FD, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if libc::dup2(child_fd, WORKER_FD) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let no_core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(bytes) = memory {
+                    let limit = libc::rlimit {
+                        rlim_cur: bytes,
+                        rlim_max: bytes,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_AS, &raw const limit) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if pinned
+                    && libc::sched_setaffinity(
+                        0,
+                        std::mem::size_of_val(&affinity),
+                        &raw const affinity,
+                    ) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = spawn_child(command)?;
+        let stderr = Arc::new(Mutex::new(VecDeque::new()));
+        let reader = child.stderr.take().map(|pipe| {
+            let tail = Arc::clone(&stderr);
+            let (done, finished) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                drain(pipe, &tail);
+                // `stop` may have stopped waiting; nobody needs to hear this.
+                let _ = done.send(());
+            });
+            finished
+        });
+        Ok(Self {
+            child,
+            stderr,
+            reader,
+        })
+    }
+
+    /// Lets the worker exit on its own, killing it if it outlives
+    /// [`EXIT_GRACE`], and returns its stderr tail.
+    pub(crate) fn retire(self) -> String {
         // A pidfd becomes readable when the process exits; `stop` reaps it
         // or kills it if the grace period ran out.
         let pid = rustix::process::Pid::from_child(&self.child);
@@ -164,11 +256,11 @@ impl Process {
                 .expect("half a second fits a timespec");
             let _ = rustix::event::poll(&mut ready, Some(&grace));
         }
-        self.stop();
+        self.stop()
     }
 
     /// Kills the worker now and returns its stderr tail.
-    fn stop(mut self) -> String {
+    pub(crate) fn stop(mut self) -> String {
         // The child may already be gone; kill and wait both report that,
         // and either way the process is reaped below.
         let _ = self.child.kill();
@@ -181,6 +273,22 @@ impl Process {
         }
         let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
         String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<_>>()).into_owned()
+    }
+}
+
+impl Process {
+    /// Closes the connection and lets the worker exit on its own, killing it
+    /// if it outlives the grace period.
+    fn retire(self) {
+        // Shutting down a socket the worker already closed is not an error
+        // worth reporting; the wait below settles the process either way.
+        let _ = self.channel.stream().shutdown(std::net::Shutdown::Both);
+        self.process.retire();
+    }
+
+    /// Kills the worker now and returns its stderr tail.
+    fn stop(self) -> String {
+        self.process.stop()
     }
 }
 
@@ -265,68 +373,12 @@ impl Supervisor {
     fn spawn(&mut self) -> Result<(), StartError> {
         let (arena_file, arena_map) = arena(self.spec.arena_bytes)?;
         let (ours, theirs) = UnixStream::pair()?;
-        let child_fd = theirs.as_raw_fd();
-        let memory = self.spec.memory_bytes;
-        let mut command = Command::new(&self.spec.program);
-        command
-            .env(WORKER_FD_ENV, WORKER_FD.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        // SAFETY: the closure runs between fork and exec and calls only
-        // async-signal-safe functions (dup2, fcntl, prctl, setrlimit). A
-        // worker gets no core dumps: they would delay crash detection and
-        // could hold decoded user content.
-        unsafe {
-            command.pre_exec(move || {
-                if child_fd == WORKER_FD {
-                    if libc::fcntl(WORKER_FD, libc::F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                } else if libc::dup2(child_fd, WORKER_FD) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let no_core = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if let Some(bytes) = memory {
-                    let limit = libc::rlimit {
-                        rlim_cur: bytes,
-                        rlim_max: bytes,
-                    };
-                    if libc::setrlimit(libc::RLIMIT_AS, &raw const limit) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let mut child = spawn_child(command)?;
+        let child = ChildProcess::spawn(&self.spec.program, &theirs, self.spec.memory_bytes, &[])?;
         drop(theirs);
-        let stderr = Arc::new(Mutex::new(VecDeque::new()));
-        let reader = child.stderr.take().map(|pipe| {
-            let tail = Arc::clone(&stderr);
-            let (done, finished) = mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                drain(pipe, &tail);
-                // `stop` may have stopped waiting; nobody needs to hear this.
-                let _ = done.send(());
-            });
-            finished
-        });
         let process = Process {
-            child,
+            process: child,
             channel: Channel::new(ours),
             arena: arena_map,
-            stderr,
-            reader,
         };
         self.stats.spawns += 1;
         let hello = HostMessage::Hello {
@@ -368,7 +420,9 @@ impl Supervisor {
             process.stop();
             return Err(StartError::Identity(info.id, known.id.clone()));
         }
-        if self.spec.confine && !confinement_holds(&confinement, kernel_confined(&process.child)) {
+        if self.spec.confine
+            && !confinement_holds(&confinement, kernel_confined(&process.process.child))
+        {
             process.stop();
             return Err(StartError::Unconfined(confinement));
         }
@@ -617,7 +671,7 @@ impl WorkerProvider {
         lock(&self.shared)
             .process
             .as_ref()
-            .map(|process| process.child.id())
+            .map(|process| process.process.child.id())
     }
 }
 

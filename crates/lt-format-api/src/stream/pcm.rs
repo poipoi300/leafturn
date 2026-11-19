@@ -23,6 +23,9 @@ const ALIGN: usize = 16;
 /// Marks a record that only skips to the end of the ring.
 const PAD: u32 = u32::MAX;
 
+/// The smallest data region a ring may have.
+const MIN_CAPACITY: usize = 64 << 10;
+
 /// The ring cannot take the chunk now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RingFull {
@@ -91,44 +94,48 @@ impl PcmRing {
     #[cfg(target_os = "linux")]
     pub fn create(format: AudioFormat, capacity: usize) -> io::Result<(OwnedFd, Self)> {
         use rustix::fs::{MemfdFlags, SealFlags};
-        let capacity = Self::checked_capacity(format, capacity)?;
+        Self::check_format(format)?;
+        let capacity = align_up(capacity.max(MIN_CAPACITY));
         let fd = rustix::fs::memfd_create(
             "lt-stream-pcm",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
         )?;
         rustix::fs::ftruncate(&fd, (DATA_AT + capacity) as u64)?;
         rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
-        let ring = Self::map(&fd, format, capacity)?;
+        let ring = Self::map(&fd, format)?;
         Ok((fd, ring))
     }
 
-    fn checked_capacity(format: AudioFormat, capacity: usize) -> io::Result<usize> {
-        if format.channels == 0 || format.sample_rate == 0 || capacity < (64 << 10) {
+    fn check_format(format: AudioFormat) -> io::Result<()> {
+        if format.channels == 0 || format.sample_rate == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a PCM ring needs a format and at least 64 KiB",
+                "a PCM ring needs a sample rate and channels",
             ));
         }
-        Ok(align_up(capacity))
+        Ok(())
     }
 
-    /// Maps a descriptor received from the peer.
+    /// Maps a ring descriptor received from the peer; the capacity is what
+    /// the descriptor holds past the cursors.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for a capacity or format [`Self::create`] would
-    /// refuse, or a descriptor smaller than the ring, and `mmap` failures.
-    pub fn map(fd: &OwnedFd, format: AudioFormat, capacity: usize) -> io::Result<Self> {
-        let capacity = Self::checked_capacity(format, capacity)?;
+    /// `InvalidInput` for a format [`Self::create`] would refuse or a
+    /// descriptor under 64 KiB of data, and `mmap` failures.
+    pub fn map(fd: &OwnedFd, format: AudioFormat) -> io::Result<Self> {
+        Self::check_format(format)?;
         let file = File::from(fd.try_clone()?);
-        let total = DATA_AT + capacity;
-        if file.metadata()?.len() < total as u64 {
+        let total = usize::try_from(file.metadata()?.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ring too large"))?;
+        let capacity = total.saturating_sub(DATA_AT) / ALIGN * ALIGN;
+        if capacity < MIN_CAPACITY {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "PCM ring descriptor is smaller than its capacity",
+                "PCM ring descriptor holds under 64 KiB of data",
             ));
         }
-        let map = MmapOptions::new().len(total).map_raw(&file)?;
+        let map = MmapOptions::new().len(DATA_AT + capacity).map_raw(&file)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 map,
@@ -453,7 +460,7 @@ mod tests {
     #[test]
     fn a_second_mapping_shares_the_ring() {
         let (fd, ring) = ring();
-        let peer = PcmRing::map(&fd, FORMAT, ring.capacity()).unwrap();
+        let peer = PcmRing::map(&fd, FORMAT).unwrap();
         ring.writer(usize::MAX)
             .try_write(7, 3, &samples(10, 4))
             .unwrap();
@@ -468,10 +475,10 @@ mod tests {
             channels: 0,
         };
         assert!(PcmRing::create(silent, 64 << 10).is_err());
-        assert!(PcmRing::create(FORMAT, 100).is_err());
+        assert_eq!(PcmRing::create(FORMAT, 100).unwrap().1.capacity(), 64 << 10);
         let small = rustix::fs::memfd_create("small", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
         rustix::fs::ftruncate(&small, 100).unwrap();
-        assert!(PcmRing::map(&small, FORMAT, 64 << 10).is_err());
+        assert!(PcmRing::map(&small, FORMAT).is_err());
     }
 
     #[test]
