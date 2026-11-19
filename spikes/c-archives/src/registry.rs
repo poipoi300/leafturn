@@ -7,7 +7,14 @@ use crate::backend::zip_crate::ZipCrate;
 
 /// Identifiers [`backend`] accepts in this build.
 pub fn ids() -> Vec<&'static str> {
-    let mut ids = vec!["own-zip", "zip-crate", "sevenz-rust2", "sevenz-rust2-mt"];
+    let mut ids = vec![
+        "own-zip",
+        "zip-crate",
+        "sevenz-rust2",
+        "sevenz-rust2-t2",
+        "sevenz-rust2-t4",
+        "sevenz-rust2-mt",
+    ];
     if cfg!(feature = "libarchive") {
         ids.extend(["libarchive", "libarchive-cp932", "libarchive-8k"]);
     }
@@ -21,6 +28,14 @@ pub fn backend(id: &str) -> Option<Box<dyn Backend>> {
         "zip-crate" => Box::new(ZipCrate),
         "sevenz-rust2" => Box::new(SevenzRust {
             threads: 1,
+            memory_limit_kib: 1 << 20,
+        }),
+        "sevenz-rust2-t2" => Box::new(SevenzRust {
+            threads: 2,
+            memory_limit_kib: 1 << 20,
+        }),
+        "sevenz-rust2-t4" => Box::new(SevenzRust {
+            threads: 4,
             memory_limit_kib: 1 << 20,
         }),
         "sevenz-rust2-mt" => Box::new(SevenzRust {

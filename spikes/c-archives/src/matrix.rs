@@ -55,6 +55,10 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
             runs.push(inv(&["solid", backend, fixture, "950"]));
         }
     }
+    for backend in ["sevenz-rust2-t2", "sevenz-rust2-t4"] {
+        runs.push(inv(&["solid", backend, "solid-1g", "950"]));
+        runs.push(inv(&["solid", backend, "solid-128m-noise", "950"]));
+    }
     for backend in &seven_backends {
         runs.push(inv(&["solid", backend, "solid-1g-highratio", "950"]));
         runs.push(inv(&["solid", backend, "solid-128m-noise", "950", "naive"]));
