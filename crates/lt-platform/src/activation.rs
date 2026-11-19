@@ -43,6 +43,12 @@ pub fn parse_activation(text: &str) -> Result<PathBuf, ActivationError> {
     let path = match uri_scheme(text) {
         None => PathBuf::from(text),
         Some(scheme) if scheme.eq_ignore_ascii_case("file") => {
+            // The URL parser silently drops tabs and newlines; refuse them.
+            if text.chars().any(char::is_control) {
+                return Err(ActivationError::Malformed(
+                    "control character in URI".to_owned(),
+                ));
+            }
             let url =
                 Url::parse(text).map_err(|error| ActivationError::Malformed(error.to_string()))?;
             url.to_file_path().map_err(|()| ActivationError::NotLocal)?
@@ -55,7 +61,8 @@ pub fn parse_activation(text: &str) -> Result<PathBuf, ActivationError> {
     Ok(path)
 }
 
-/// The scheme of `text` when it is written as a URI (`name://…`).
+/// The scheme of `text` when it is written as a URI: `name://…`, or `file:`
+/// followed by an absolute path (`file:/tmp/a`).
 ///
 /// A Windows drive path such as `C:\a` has a single-letter prefix and no
 /// slashes after the colon, so it is not mistaken for a scheme.
@@ -66,7 +73,7 @@ fn uri_scheme(text: &str) -> Option<&str> {
         && scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    (valid && rest.starts_with("//")).then_some(scheme)
+    (valid && (rest.starts_with("//") || scheme.eq_ignore_ascii_case("file"))).then_some(scheme)
 }
 
 /// An ordered, duplicate-free batch of activated paths.
@@ -213,10 +220,44 @@ mod tests {
     }
 
     #[test]
+    fn a_file_uri_without_an_authority_is_decoded_too() {
+        let uri = if cfg!(windows) {
+            "file:/C:/books/a%20b.cbz"
+        } else {
+            "file:/books/a%20b.cbz"
+        };
+        assert_eq!(
+            parse_activation(uri),
+            Ok(PathBuf::from(absolute("/books/a b.cbz")))
+        );
+    }
+
+    #[test]
+    fn raw_control_characters_in_a_file_uri_are_refused() {
+        for control in ["\t", "\n", "\r"] {
+            let uri = file_uri(&format!("/a{control}b.cbz"));
+            assert!(matches!(
+                parse_activation(&uri),
+                Err(ActivationError::Malformed(_))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_file_uri_with_a_remote_host_is_not_local() {
         assert_eq!(
             parse_activation("file://example.com/a.cbz"),
             Err(ActivationError::NotLocal)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_uri_with_a_host_is_a_unc_path() {
+        assert_eq!(
+            parse_activation("file://server/share/a.cbz"),
+            Ok(PathBuf::from(r"\\server\share\a.cbz"))
         );
     }
 
