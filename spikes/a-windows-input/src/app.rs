@@ -1069,6 +1069,10 @@ pub fn private_fixture_dir() -> std::io::Result<PathBuf> {
     ))
 }
 
+/// `FILE_FLAG_OPEN_REPARSE_POINT` from the Win32 headers.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 /// Open an existing file for reading without following a symlink and without
 /// blocking on a FIFO, then judge the *opened* file: the check and the open
 /// cannot be separated by a swap of the path.
@@ -1080,6 +1084,10 @@ fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
         &mut options,
         libc::O_NOFOLLOW | libc::O_NONBLOCK,
     );
+    // Windows follows a link unless the reparse point itself is opened; the
+    // opened handle's metadata then reports it as a symlink, which is refused.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_OPEN_REPARSE_POINT);
     let file = options.open(path)?;
     if file.metadata()?.file_type().is_file() {
         Ok(file)
@@ -2042,6 +2050,24 @@ mod tests {
         // refuses the open itself. Either way it must be an error.
         assert!(open_regular_file(&dir).is_err());
         assert!(open_regular_file(&dir.join("absent")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_symlink_to_a_sample_is_refused_on_windows_too() {
+        let dir = temp_file("windows-link");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.cbz");
+        write_sample(&target).unwrap();
+        let link = dir.join("link.cbz");
+        if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
+            // Creating a symlink needs a privilege some accounts lack.
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+            return;
+        }
+        assert!(open_regular_file(&link).is_err(), "the link must not be followed");
+        assert!(write_sample(&link).is_err());
     }
 
     #[cfg(unix)]
