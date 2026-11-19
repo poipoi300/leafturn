@@ -27,6 +27,8 @@ pub const EVENT_SCRIPTS: [&str; 5] = [
     "OnWindowStateChanged",
 ];
 const SCRIPT_PARAMETER: &str = "Script";
+/// The property of a script command's parameter that its header sets.
+const ARGUMENT: &str = "Argument";
 
 /// Everything bound to one command.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,8 +84,10 @@ impl StagedCommand {
     /// Takes a script's new `header` binding as upstream's
     /// `ScriptCommand.UpdateDocument(false)` does when the script folder is
     /// read again: the three gestures follow the header while they are still
-    /// the ones the previous header gave, never on a clone, and the argument
-    /// follows it under the same condition. Returns whether anything changed.
+    /// the ones the previous header gave, never on a clone, and the
+    /// parameter's `Argument` follows it under the same condition, on its
+    /// own and whatever else the parameter holds. Returns whether anything
+    /// changed.
     pub(crate) fn follow_header(&mut self, header: &Binding, clone: bool) -> bool {
         let before = self.clone();
         let gestures = |binding: &Binding| {
@@ -100,9 +104,21 @@ impl StagedCommand {
                 binding.mouse_gesture.clone_from(&header.mouse_gesture);
             }
         }
-        if self.binding.parameter == self.default.parameter {
-            self.binding.parameter.clone_from(&header.parameter);
-            self.default.parameter.clone_from(&header.parameter);
+        let argument = |binding: &Binding| {
+            binding
+                .parameter
+                .as_ref()
+                .and_then(|parameter| parameter.get(ARGUMENT))
+                .cloned()
+        };
+        if argument(&self.binding) == argument(&self.default)
+            && let Some(written) = argument(header)
+        {
+            for binding in [&mut self.binding, &mut self.default] {
+                if let Some(Value::Object(parameter)) = &mut binding.parameter {
+                    parameter.insert(ARGUMENT.to_owned(), written.clone());
+                }
+            }
         }
         *self != before
     }
@@ -360,7 +376,7 @@ impl Resolver<'_> {
         let header = self.scripts.get(script)?;
         let mut parameter = default_parameter(self.schema, SCRIPT_PARAMETER)?;
         if !header.arguments.is_empty() {
-            parameter["Argument"] = Value::from(header.arguments.as_str());
+            parameter[ARGUMENT] = Value::from(header.arguments.as_str());
         }
         let binding = Binding {
             shortcut: header.shortcut.clone(),
@@ -600,14 +616,22 @@ pub(crate) fn read_keymap(
         .into_iter()
         .flatten()
     {
-        if schema.drag_actions.contains(name) {
-            keymap.drag_actions.insert(name.clone(), action.clone());
-        } else {
+        if !schema.drag_actions.contains(name) {
             report.unmapped(
                 USER_SETTING,
                 format!("DragActions.{name}"),
                 action,
                 Why::UnknownKey,
+            );
+        } else if action.is_object() || action.is_null() {
+            keymap.drag_actions.insert(name.clone(), action.clone());
+        } else {
+            let expected = "an object";
+            report.unmapped(
+                USER_SETTING,
+                format!("DragActions.{name}"),
+                action,
+                Why::WrongType { expected },
             );
         }
     }

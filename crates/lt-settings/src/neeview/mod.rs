@@ -89,16 +89,19 @@ pub struct ImportPlan {
 
 /// The tables of an [`ImportPlan`] that are the source's whole state, so that
 /// anything they leave out is at NeeView's default. They follow what
-/// `UserSettingTools.Restore` replaces when NeeView imports the file; a table
-/// that is not whole only adds to what was staged before.
+/// `UserSettingTools.Restore` replaces when NeeView imports the file. None
+/// is whole when the source has no `UserSetting.json`, or one that NeeView
+/// could not deserialise and from which nothing is staged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Whole {
-    /// Settings: the file has a `Config` object.
+    /// Settings: the file was read. Without a `Config` NeeView makes a
+    /// default one (`UserSettingValidator.Validate`) and restores from it.
     pub settings: bool,
     /// Command bindings: the file was read. NeeView restores every command,
     /// with or without a `Commands` table.
     pub commands: bool,
-    /// Drag actions: the file has a `DragActions` table.
+    /// Drag actions: the file was read and has a `DragActions` table.
+    /// NeeView leaves them alone without one.
     pub drag_actions: bool,
 }
 
@@ -166,11 +169,11 @@ impl ImportPlan {
     /// [`Library::merge`]. A table the plan holds whole (see [`Whole`])
     /// replaces what an earlier import staged: a value the source no longer
     /// sets returns to NeeView's default, as it does when NeeView loads the
-    /// file. Any other table only adds. Two cases concern scripts. Under a
-    /// whole command table, the bindings of a script the source does not
-    /// carry stay as they were, since its header was not read. And a script
-    /// header that arrives without bindings from `UserSetting.json` is taken
-    /// as NeeView takes one when it reads the script folder again
+    /// file. A table that is not whole is left alone, but for two cases
+    /// that concern scripts. Under a whole command table, the bindings of a
+    /// script the source does not carry stay as they were, since its header
+    /// was not read. And without one, a script's header is taken as NeeView
+    /// takes it when it reads the script folder again
     /// ([`StagedCommand::follow_header`]), which keeps what the user set.
     /// Scripts and themes are files and are only ever added. Applying the
     /// same plan again changes nothing.
@@ -220,24 +223,22 @@ impl ImportPlan {
         }
     }
 
-    /// Adds the plan's commands to `staged` without resetting any. A script's
-    /// own command that the plan knows only from its header updates the
-    /// script's staged commands, clones included, instead of replacing them.
+    /// Takes the plan's script headers into `staged` without resetting any
+    /// command. A plan whose command table is not whole holds nothing but
+    /// each carried script's own command, staged from its header; that
+    /// header updates the script's staged commands, clones included, and
+    /// adds the command where there is none.
     fn add_commands(&self, staged: &mut BTreeMap<String, StagedCommand>) -> usize {
+        let headers: BTreeMap<&str, (&String, &StagedCommand)> = self
+            .keymap
+            .commands
+            .iter()
+            .filter_map(|(name, command)| match &command.origin {
+                Origin::Script { script, number: 0 } => Some((script.as_str(), (name, command))),
+                _ => None,
+            })
+            .collect();
         let mut changed = 0;
-        let mut headers = BTreeMap::new();
-        for (name, command) in &self.keymap.commands {
-            match &command.origin {
-                Origin::Script { script, number: 0 } if command.binding == command.default => {
-                    headers.insert(script.as_str(), (name, command));
-                }
-                _ if staged.get(name) != Some(command) => {
-                    staged.insert(name.clone(), command.clone());
-                    changed += 1;
-                }
-                _ => {}
-            }
-        }
         for existing in staged.values_mut() {
             if let Origin::Script { script, number } = &existing.origin
                 && let Some((_, header)) = headers.get(script.as_str())
@@ -323,6 +324,15 @@ pub fn dry_run(
             ))
         })
         .collect();
+    let headers_only = |report: &mut Report| {
+        commands::read_keymap(
+            &serde_json::Map::new(),
+            &StagedSettings::default(),
+            &scripts,
+            schema,
+            report,
+        )
+    };
     let (settings, keymap, whole) = match reader.root(USER_SETTING)? {
         Some(mut document) => {
             let format =
@@ -331,6 +341,7 @@ pub fn dry_run(
                 .as_object_mut()
                 .ok_or(FormatError::Missing)
                 .map_err(format_error(USER_SETTING))?;
+            let before = stage.report.clone();
             migrate::migrate(root, &format, schema, &mut stage.report);
             let settings = match root.get("Config") {
                 Some(Value::Object(config)) => {
@@ -353,29 +364,31 @@ pub fn dry_run(
             let mistyped = stage.report.unmapped.iter().any(|unmapped| {
                 unmapped.file == USER_SETTING && matches!(unmapped.why, Why::WrongType { .. })
             });
-            let table = |name| matches!(root.get(name), Some(Value::Object(_)));
-            let whole = if mistyped {
+            if mistyped {
+                // What was read is dropped, counts included; what the file
+                // got wrong stays in the report.
+                let mut read = std::mem::replace(&mut stage.report, before);
+                let reported = stage.report.unmapped.len();
+                stage
+                    .report
+                    .unmapped
+                    .extend(read.unmapped.drain(reported..));
                 stage.report.notes.push(format!(
-                    "{USER_SETTING} holds a value of the wrong type, and NeeView loads nothing from a file it cannot deserialise; what the file does set is staged, and nothing staged earlier is reset"
+                    "{USER_SETTING} holds a value of the wrong type, and NeeView loads nothing from a file it cannot deserialise; nothing from it is staged"
                 ));
-                Whole::default()
+                let keymap = headers_only(&mut stage.report);
+                (StagedSettings::default(), keymap, Whole::default())
             } else {
-                Whole {
-                    settings: table("Config"),
+                let whole = Whole {
+                    settings: true,
                     commands: true,
-                    drag_actions: table("DragActions"),
-                }
-            };
-            (settings, keymap, whole)
+                    drag_actions: matches!(root.get("DragActions"), Some(Value::Object(_))),
+                };
+                (settings, keymap, whole)
+            }
         }
         None => {
-            let keymap = commands::read_keymap(
-                &serde_json::Map::new(),
-                &StagedSettings::default(),
-                &scripts,
-                schema,
-                &mut stage.report,
-            );
+            let keymap = headers_only(&mut stage.report);
             (StagedSettings::default(), keymap, Whole::default())
         }
     };
