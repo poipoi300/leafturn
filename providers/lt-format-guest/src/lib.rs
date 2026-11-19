@@ -165,3 +165,22 @@ macro_rules! export_provider {
         $crate::bindings::export_bindings!(LtFormatExported with_types_in $crate::bindings);
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use exports::Guest;
+    use lt_fault::{FaultProvider, Mode};
+
+    use super::*;
+
+    type Exported = Bridge<FaultProvider>;
+
+    #[test]
+    fn info_and_probe_answer_from_one_lazily_built_provider() {
+        assert_eq!(Exported::info().id, "org.leafturn.test.fault");
+        let tile = Exported::probe(Mode::Tile.source(), Some("x".into()));
+        assert_eq!(tile.score, 100);
+        assert!(matches!(tile.media, wit::MediaClass::Still));
+        assert_eq!(Exported::probe(b"nope".to_vec(), None).score, 0);
+    }
+}

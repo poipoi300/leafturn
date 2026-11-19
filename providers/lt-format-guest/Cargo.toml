@@ -11,3 +11,6 @@ wit-bindgen = { version = "0.63.0", default-features = false, features = ["bitfl
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+lt-fault = { path = "../lt-fault", version = "0.1.0" }
