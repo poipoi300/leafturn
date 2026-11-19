@@ -3,6 +3,8 @@
 
 pub mod archive_name;
 pub mod book_setting;
+pub mod frame;
 pub mod geom;
 pub mod natural;
 pub mod pyramid;
+pub mod residency;
