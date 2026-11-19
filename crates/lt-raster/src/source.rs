@@ -146,12 +146,17 @@ impl SpriteSource for TestCard {
             let (sx, sy) = self.source_pixel(key.level, x, y);
             self.pattern.sample(sx, sy, width, height)
         });
-        // The cost adds to generation, standing in for a decode on top of it.
-        let spinning = Instant::now();
-        while spinning.elapsed() < self.work {
-            std::hint::spin_loop();
-        }
+        spend(self.work, Instant::now);
         sprite
+    }
+}
+
+/// Busy-waits until `work` has passed on `clock`, measured from the clock's
+/// first reading inside the call, so the cost adds to whatever ran before.
+fn spend(work: Duration, mut clock: impl FnMut() -> Instant) {
+    let started = clock();
+    while clock().duration_since(started) < work {
+        std::hint::spin_loop();
     }
 }
 
@@ -222,35 +227,20 @@ mod tests {
     }
 
     #[test]
-    fn work_adds_to_the_generation_cost_of_each_sprite() {
-        let pyramid = Pyramid::new(2000, 2000, TileGrid::DEFAULT);
-        let key = TileKey {
-            level: 0,
-            col: 1,
-            row: 1,
-        };
-        let work = Duration::from_millis(10);
-        let median = |card: &TestCard| {
-            let mut times: Vec<_> = (0..5)
-                .map(|_| {
-                    let started = Instant::now();
-                    let _ = card.sprite(key);
-                    started.elapsed()
-                })
-                .collect();
-            times.sort_unstable();
-            times[2]
-        };
-        let plain = median(&TestCard::new(
-            pyramid.clone(),
-            Pattern::Scene,
-            Duration::ZERO,
-        ));
-        let costly = median(&TestCard::new(pyramid, Pattern::Scene, work));
-        assert!(
-            costly >= plain + work * 4 / 5,
-            "{costly:?} with work vs {plain:?} without: the cost must add, not overlap"
-        );
+    fn work_is_spent_from_its_own_start_not_from_an_earlier_reading() {
+        let epoch = Instant::now();
+        let mut readings = Vec::new();
+        // Each reading advances 3 ms; the first reading lands 100 ms after the
+        // epoch, as if generation had already taken that long.
+        let mut tick = Duration::from_millis(100);
+        spend(Duration::from_millis(10), || {
+            let now = tick;
+            tick += Duration::from_millis(3);
+            readings.push(now);
+            epoch + now
+        });
+        let millis: Vec<_> = readings.iter().map(Duration::as_millis).collect();
+        assert_eq!(millis, [100, 103, 106, 109, 112]);
     }
 
     #[test]
