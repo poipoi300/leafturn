@@ -2,6 +2,7 @@
 //! May use headless format and model crates. Product crates must not depend on xtask.
 
 pub mod csharp;
+pub mod import;
 pub mod ledger;
 
 use std::fs;
@@ -15,10 +16,12 @@ use ledger::validate::{self, Workspace, WorkspaceError};
 
 /// How to invoke the tasks.
 pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|validate> [--ref <NeeView checkout>]
+       cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
 
   ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
   ledger check      regenerate in memory and fail if the checked-in files differ
   ledger validate   check the checked-in ledger against the rules in ledger/README.md
+  import-dry-run    stage a NeeView profile or backup and print what an import would do
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
 
@@ -48,6 +51,9 @@ pub enum TaskError {
     /// Checked-in files differ from what the generator produces.
     #[error("generated files are stale; run `cargo run -p xtask -- ledger generate`:\n{}", .0.join("\n"))]
     Stale(Vec<String>),
+    /// The import dry run failed.
+    #[error(transparent)]
+    Import(#[from] import::ImportCliError),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> TaskError + '_ {
@@ -93,6 +99,11 @@ fn drift(path: &str, generated: &str, checked_in: &str) -> Option<String> {
 
 /// Runs the task named by `args` against the workspace at `root`, reporting to `out`.
 pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), TaskError> {
+    if let Some((task, rest)) = args.split_first()
+        && task == "import-dry-run"
+    {
+        return Ok(import::run(rest, out)?);
+    }
     let mut reference = root.join("ref/NeeView");
     let mut words = Vec::new();
     let mut rest = args.iter();
@@ -330,5 +341,23 @@ mod tests {
                 .unwrap_err()
                 .starts_with("`--ref` needs a path")
         );
+    }
+
+    #[test]
+    fn import_dry_run_is_dispatched_with_its_own_arguments() {
+        let root = Path::new(".");
+        assert!(
+            task(root, &["import-dry-run"])
+                .unwrap_err()
+                .starts_with("usage: import-dry-run")
+        );
+        let profile = tempfile::tempdir().unwrap();
+        fs::write(
+            profile.path().join("QuicAccess.json"),
+            r#"{ "Format": "NeeView.QuickAccess/46.3.0", "Items": [{ "Path": "D:\\Manga" }] }"#,
+        )
+        .unwrap();
+        let report = task(root, &["import-dry-run", profile.path().to_str().unwrap()]).unwrap();
+        assert!(report.contains("  quick access entries: 1"), "{report}");
     }
 }

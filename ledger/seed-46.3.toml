@@ -806,3 +806,133 @@ note = "Removes Explorer shell registrations; other platforms have no registry a
 ids = ["cli.protocol"]
 tier = "P2"
 note = "Registration of the URL scheme is per platform; the argument form is accepted everywhere."
+
+# --- evidence -------------------------------------------------------------
+# `input_accepted` here means the NeeView importer reads the file, setting or
+# binding and stages it. No row claims `behaviour_matches`: every test below
+# runs on fixtures derived from the upstream source, not on NeeView output
+# (crates/lt-settings/tests/fixtures/README.md, docs/spikes/f-ledger-import.md).
+
+[[rules]]
+ids = ["file.UserSetting.json"]
+tests = [
+    "test:lt-settings::current_profile_stages_every_file_with_nothing_lost_but_the_search_history",
+    "test:lt-settings::legacy_profile_is_brought_up_to_46_3",
+]
+input_accepted = true
+
+[[rules]]
+ids = ["file.History.json"]
+tests = [
+    "test:lt-settings::history_records_carry_per_book_settings_and_instants",
+    "test:lt-settings::legacy_library_files_are_converted_through_their_retired_members",
+]
+input_accepted = true
+
+[[rules]]
+ids = [
+    "file.Bookmark.json",
+    "file.Foldres.json",
+    "file.QuicAccess.json",
+    "file.Playlists/*.nvpls",
+    "file.Playlists/Default.nvpls",
+]
+tests = [
+    "test:lt-settings::trees_keep_position_names_and_repeated_targets",
+    "test:lt-settings::applying_the_same_import_twice_duplicates_nothing",
+]
+input_accepted = true
+
+[[rules]]
+ids = ["file.Pagemark.json", "file.Playlists/Pagemark.nvpls"]
+tests = ["test:lt-settings::legacy_library_files_are_converted_through_their_retired_members"]
+input_accepted = true
+
+[[rules]]
+ids = ["file.Scripts/*.nvjs"]
+tests = ["test:lt-settings::script_headers_supply_default_bindings"]
+
+[[rules]]
+ids = [
+    "cmdpreset.InputScheme.TypeA",
+    "cmdpreset.InputScheme.TypeB",
+    "cmdpreset.InputScheme.TypeC",
+    "cmdpreset.PageReadOrder.LeftToRight",
+]
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
+input_accepted = true
+
+# Only the retired names a test feeds through the importer.
+[[rules]]
+ids = [
+    "cmdalias.AutoScrollOn",
+    "cmdalias.ToggleVisiblePagemarkList",
+    "cmdalias.NextPagemark",
+    "cmdalias.TogglePermitFileCommand",
+]
+tests = ["test:lt-settings::retired_command_names_are_renamed_and_clones_keep_their_number"]
+input_accepted = true
+
+[[rules]]
+ids = ["cmdalias.ToggleVisibleTitleBar"]
+tests = ["test:lt-settings::legacy_profile_is_brought_up_to_46_3"]
+input_accepted = true
+
+[[rules]]
+ids = ["cmd.{Name}:{N}"]
+tests = ["test:lt-settings::clones_start_without_gestures_and_keep_their_own_parameter"]
+input_accepted = true
+
+[[rules]]
+ids = [
+    "cmd.Script_{FileName}",
+    "cmd.Script_OnStartup",
+    "cmd.Script_OnBookLoaded",
+    "cmd.Script_OnPageChanged",
+    "cmd.Script_OnPageEnd",
+    "cmd.Script_OnWindowStateChanged",
+]
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
+input_accepted = true
+
+[[rules]]
+ids = [
+    "cfg.BookSettingPolicy.Page",
+    "cfg.BookSettingPolicy.PageMode",
+    "cfg.BookSettingPolicy.BookReadOrder",
+    "cfg.BookSettingPolicy.IsSupportedDividePage",
+    "cfg.BookSettingPolicy.IsSupportedSingleFirstPage",
+    "cfg.BookSettingPolicy.IsSupportedSingleLastPage",
+    "cfg.BookSettingPolicy.IsSupportedWidePage",
+    "cfg.BookSettingPolicy.IsRecursiveFolder",
+    "cfg.BookSettingPolicy.SortMode",
+    "cfg.BookSettingPolicy.AutoRotate",
+    "cfg.BookSettingPolicy.BaseScale",
+    "cfg.BookSettingPolicy.EffectProfileId",
+]
+tests = [
+    "test:lt-core::each_field_follows_its_own_mode",
+    "test:lt-settings::settings_and_policy_are_typed_from_the_profile",
+]
+input_accepted = true
+
+[[rules]]
+ids = [
+    "mode.BookSettingSelectMode.Default",
+    "mode.BookSettingSelectMode.Continue",
+    "mode.BookSettingSelectMode.RestoreOrDefault",
+    "mode.BookSettingSelectMode.RestoreOrContinue",
+    "mode.BookSettingSelectMode.RestoreOrDefaultReset",
+]
+tests = [
+    "test:lt-core::each_field_follows_its_own_mode",
+    "test:lt-core::upstream_default_policy_restores_everything_but_the_effect_profile",
+]
+
+[[rules]]
+ids = [
+    "mode.BookSettingPageSelectMode.Default",
+    "mode.BookSettingPageSelectMode.RestoreOrDefault",
+    "mode.BookSettingPageSelectMode.RestoreOrDefaultReset",
+]
+tests = ["test:lt-core::page_policy_resumes_unless_reset_finds_the_last_frame"]

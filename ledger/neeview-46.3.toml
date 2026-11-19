@@ -5355,13 +5355,13 @@ tier = "P2"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "A clone of a cloneable command is saved as `Name:N` with its own parameter and bindings, starts with no bindings and is restored from the `Commands` map of UserSetting.json."
-tests = []
+tests = ["test:lt-settings::clones_start_without_gestures_and_keep_their_own_parameter"]
 
 [rows.defaults]
 separator = ":"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -5372,13 +5372,13 @@ tier = "P2"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Each script file in the scripts folder is the command `Script_` + its file name without extension, with default bindings and arguments read from its leading doc comments."
-tests = []
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
 
 [rows.defaults]
 prefix = "Script_"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -5389,13 +5389,13 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnStartup` is an event handler, not a cloneable command: Executed when the application is launched."
-tests = []
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
 
 [rows.defaults]
 event = "OnStartup"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -5406,13 +5406,13 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnBookLoaded` is an event handler, not a cloneable command: Executes when the book is opened."
-tests = []
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
 
 [rows.defaults]
 event = "OnBookLoaded"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -5423,13 +5423,13 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnPageChanged` is an event handler, not a cloneable command: Executes when the page view is changed."
-tests = []
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
 
 [rows.defaults]
 event = "OnPageChanged"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -5440,13 +5440,13 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnPageEnd` is an event handler, not a cloneable command: This is executed when attempting to move beyond the end of the page. The argument is 1 (last) or -1 (first)."
-tests = []
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
 
 [rows.defaults]
 event = "OnPageEnd"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -5457,13 +5457,13 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnWindowStateChanged` is an event handler, not a cloneable command: Executed when the window state is changed."
-tests = []
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
 
 [rows.defaults]
 event = "OnWindowStateChanged"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -5474,7 +5474,7 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Saved bindings and menus that name `AutoScrollOn` load as `ToggleAutoScroll`."
-tests = []
+tests = ["test:lt-settings::retired_command_names_are_renamed_and_clones_keep_their_number"]
 
 [rows.defaults]
 list = "alternativeCommands"
@@ -5483,10 +5483,9 @@ target_registered = true
 to = "ToggleAutoScroll"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmdalias.ToggleVisibleThumbnailList"
@@ -5537,17 +5536,16 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`ToggleVisibleTitleBar` was removed without a replacement; saved entries are dropped on load."
-tests = []
+tests = ["test:lt-settings::legacy_profile_is_brought_up_to_46_3"]
 
 [rows.defaults]
 list = "obsoleteCommands"
 since = 39
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmdalias.ToggleVisiblePagemarkList"
@@ -5556,7 +5554,7 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Saved bindings and menus that name `ToggleVisiblePagemarkList` load as `ToggleVisiblePlaylist`."
-tests = []
+tests = ["test:lt-settings::retired_command_names_are_renamed_and_clones_keep_their_number"]
 
 [rows.defaults]
 list = "obsoleteCommands"
@@ -5565,10 +5563,9 @@ target_registered = true
 to = "ToggleVisiblePlaylist"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmdalias.TogglePagemark"
@@ -5619,7 +5616,7 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Saved bindings and menus that name `NextPagemark` load as `NextPlaylistItem`."
-tests = []
+tests = ["test:lt-settings::retired_command_names_are_renamed_and_clones_keep_their_number"]
 
 [rows.defaults]
 list = "obsoleteCommands"
@@ -5628,10 +5625,9 @@ target_registered = true
 to = "NextPlaylistItem"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmdalias.PrevPagemarkInBook"
@@ -5682,7 +5678,7 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Saved bindings and menus that name `TogglePermitFileCommand` load as `TogglePermitFile`."
-tests = []
+tests = ["test:lt-settings::retired_command_names_are_renamed_and_clones_keep_their_number"]
 
 [rows.defaults]
 list = "RenameMap_38_0_0"
@@ -5691,10 +5687,9 @@ target_registered = true
 to = "TogglePermitFile"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmdalias.FocusPrevAppCommand"
@@ -5745,16 +5740,15 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Resetting bindings with input scheme `TypeA` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`."
-tests = []
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
 
 [rows.defaults]
 shortcuts = {}
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmdpreset.InputScheme.TypeB"
@@ -5763,16 +5757,15 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Resetting bindings with input scheme `TypeB` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`."
-tests = []
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
 
 [rows.defaults]
 shortcuts = { NextPage = "Left,WheelDown", NextScrollPage = "", OpenContextMenu = "RightClick", PrevPage = "Right,WheelUp", PrevScrollPage = "" }
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmdpreset.InputScheme.TypeC"
@@ -5781,16 +5774,15 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Resetting bindings with input scheme `TypeC` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`."
-tests = []
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
 
 [rows.defaults]
 shortcuts = { NextPage = "Left,LeftClick", NextScrollPage = "", PrevPage = "Right,RightClick", PrevScrollPage = "", ViewScrollDown = "WheelDown", ViewScrollUp = "WheelUp" }
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmdpreset.PageReadOrder.LeftToRight"
@@ -5799,17 +5791,16 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "With `Command.PresetPageReadOrder` other than RightToLeft, each command pair swaps its default shortcuts and mouse gestures, and `WheelUp` and `WheelDown` trade places inside the swapped shortcuts."
-tests = []
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
 
 [rows.defaults]
 pairs = [["PrevPage", "NextPage"], ["PrevOnePage", "NextOnePage"], ["PrevScrollPage", "NextScrollPage"], ["PrevSizePage", "NextSizePage"], ["PrevFolderPage", "NextFolderPage"], ["FirstPage", "LastPage"]]
 swapped_gestures = ["WheelUp", "WheelDown"]
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.System.Language"
@@ -17625,17 +17616,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.Page` (BookSettingPageSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingPageSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.PageMode"
@@ -17644,17 +17634,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.PageMode` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.BookReadOrder"
@@ -17663,17 +17652,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.BookReadOrder` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.IsSupportedDividePage"
@@ -17682,17 +17670,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.IsSupportedDividePage` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.IsSupportedSingleFirstPage"
@@ -17701,17 +17688,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.IsSupportedSingleFirstPage` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.IsSupportedSingleLastPage"
@@ -17720,17 +17706,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.IsSupportedSingleLastPage` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.IsSupportedWidePage"
@@ -17739,17 +17724,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.IsSupportedWidePage` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.IsRecursiveFolder"
@@ -17758,17 +17742,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.IsRecursiveFolder` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.SortMode"
@@ -17777,17 +17760,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.SortMode` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.AutoRotate"
@@ -17796,17 +17778,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.AutoRotate` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrContinue`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrContinue"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.BaseScale"
@@ -17815,17 +17796,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.BaseScale` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RestoreOrDefault`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "RestoreOrDefault"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.BookSettingPolicy.EffectProfileId"
@@ -17834,17 +17814,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingPolicy.EffectProfileId` (BookSettingSelectMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Continue`."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-settings::settings_and_policy_are_typed_from_the_profile"]
 
 [rows.defaults]
 default = "Continue"
 type = "BookSettingSelectMode"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Command.PresetInputScheme"
@@ -19038,7 +19017,7 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BookSettingSelectMode.Default` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-core::upstream_default_policy_restores_everything_but_the_effect_profile"]
 
 [rows.defaults]
 enum = "BookSettingSelectMode"
@@ -19048,7 +19027,6 @@ value = 0
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.BookSettingSelectMode.Continue"
@@ -19057,7 +19035,7 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BookSettingSelectMode.Continue` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-core::upstream_default_policy_restores_everything_but_the_effect_profile"]
 
 [rows.defaults]
 enum = "BookSettingSelectMode"
@@ -19067,7 +19045,6 @@ value = 1
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.BookSettingSelectMode.RestoreOrDefault"
@@ -19076,7 +19053,7 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BookSettingSelectMode.RestoreOrDefault` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-core::upstream_default_policy_restores_everything_but_the_effect_profile"]
 
 [rows.defaults]
 enum = "BookSettingSelectMode"
@@ -19086,7 +19063,6 @@ value = 2
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.BookSettingSelectMode.RestoreOrContinue"
@@ -19095,7 +19071,7 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BookSettingSelectMode.RestoreOrContinue` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-core::upstream_default_policy_restores_everything_but_the_effect_profile"]
 
 [rows.defaults]
 enum = "BookSettingSelectMode"
@@ -19105,7 +19081,6 @@ value = 3
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.BookSettingSelectMode.RestoreOrDefaultReset"
@@ -19114,7 +19089,7 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BookSettingSelectMode.RestoreOrDefaultReset` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::each_field_follows_its_own_mode", "test:lt-core::upstream_default_policy_restores_everything_but_the_effect_profile"]
 
 [rows.defaults]
 enum = "BookSettingSelectMode"
@@ -19124,7 +19099,6 @@ value = 4
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.BookSettingPageSelectMode.Default"
@@ -19133,7 +19107,7 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BookSettingPageSelectMode.Default` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::page_policy_resumes_unless_reset_finds_the_last_frame"]
 
 [rows.defaults]
 enum = "BookSettingPageSelectMode"
@@ -19143,7 +19117,6 @@ value = 0
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.BookSettingPageSelectMode.RestoreOrDefault"
@@ -19152,7 +19125,7 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BookSettingPageSelectMode.RestoreOrDefault` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::page_policy_resumes_unless_reset_finds_the_last_frame"]
 
 [rows.defaults]
 enum = "BookSettingPageSelectMode"
@@ -19162,7 +19135,6 @@ value = 1
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.BookSettingPageSelectMode.RestoreOrDefaultReset"
@@ -19171,7 +19143,7 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BookSettingPageSelectMode.RestoreOrDefaultReset` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::page_policy_resumes_unless_reset_finds_the_last_frame"]
 
 [rows.defaults]
 enum = "BookSettingPageSelectMode"
@@ -19181,7 +19153,6 @@ value = 2
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.FolderOrder.FileName"
@@ -25452,17 +25423,16 @@ tier = "P0"
 owner = "lt-settings"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Import reads `UserSetting.json` from a profile directory or backup ZIP without modifying the source."
-tests = []
+tests = ["test:lt-settings::current_profile_stages_every_file_with_nothing_lost_but_the_search_history", "test:lt-settings::legacy_profile_is_brought_up_to_46_3"]
 
 [rows.defaults]
 format = "NeeView"
 read_by_46_3 = true
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "file.History.json"
@@ -25471,17 +25441,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Import reads `History.json` from a profile directory or backup ZIP without modifying the source."
-tests = []
+tests = ["test:lt-settings::history_records_carry_per_book_settings_and_instants", "test:lt-settings::legacy_library_files_are_converted_through_their_retired_members"]
 
 [rows.defaults]
 format = "NeeView.History"
 read_by_46_3 = true
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "file.Bookmark.json"
@@ -25490,17 +25459,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Import reads `Bookmark.json` from a profile directory or backup ZIP without modifying the source."
-tests = []
+tests = ["test:lt-settings::trees_keep_position_names_and_repeated_targets", "test:lt-settings::applying_the_same_import_twice_duplicates_nothing"]
 
 [rows.defaults]
 format = "NeeView.Bookmark"
 read_by_46_3 = true
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "file.Pagemark.json"
@@ -25509,13 +25477,13 @@ tier = "P2"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Pagemark.json` is still named by 46.3 but no longer has a reader; import takes its format from older releases."
-tests = []
+tests = ["test:lt-settings::legacy_library_files_are_converted_through_their_retired_members"]
 
 [rows.defaults]
 read_by_46_3 = false
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -25526,17 +25494,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Import reads `Foldres.json` from a profile directory or backup ZIP without modifying the source."
-tests = []
+tests = ["test:lt-settings::trees_keep_position_names_and_repeated_targets", "test:lt-settings::applying_the_same_import_twice_duplicates_nothing"]
 
 [rows.defaults]
 format = "NeeView.Folders"
 read_by_46_3 = true
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "file.QuicAccess.json"
@@ -25545,17 +25512,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Import reads `QuicAccess.json` from a profile directory or backup ZIP without modifying the source."
-tests = []
+tests = ["test:lt-settings::trees_keep_position_names_and_repeated_targets", "test:lt-settings::applying_the_same_import_twice_duplicates_nothing"]
 
 [rows.defaults]
 format = "NeeView.QuickAccess"
 read_by_46_3 = true
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "file.Playlists/*.nvpls"
@@ -25564,17 +25530,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Import reads `Playlists/*.nvpls` from a profile directory or backup ZIP without modifying the source."
-tests = []
+tests = ["test:lt-settings::trees_keep_position_names_and_repeated_targets", "test:lt-settings::applying_the_same_import_twice_duplicates_nothing"]
 
 [rows.defaults]
 format = "NeeView.Playlist/2.0.1"
 read_by_46_3 = true
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "file.Playlists/Default.nvpls"
@@ -25583,17 +25548,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Import reads `Playlists/Default.nvpls` from a profile directory or backup ZIP without modifying the source."
-tests = []
+tests = ["test:lt-settings::trees_keep_position_names_and_repeated_targets", "test:lt-settings::applying_the_same_import_twice_duplicates_nothing"]
 
 [rows.defaults]
 format = "NeeView.Playlist/2.0.1"
 read_by_46_3 = true
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "file.Playlists/Pagemark.nvpls"
@@ -25602,17 +25566,16 @@ tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Import reads `Playlists/Pagemark.nvpls` from a profile directory or backup ZIP without modifying the source."
-tests = []
+tests = ["test:lt-settings::legacy_library_files_are_converted_through_their_retired_members"]
 
 [rows.defaults]
 format = "NeeView.Playlist/2.0.1"
 read_by_46_3 = true
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "file.Themes/*.json"
@@ -25640,7 +25603,7 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Import reads `Scripts/*.nvjs` from a profile directory or backup ZIP without modifying the source."
-tests = []
+tests = ["test:lt-settings::script_headers_supply_default_bindings"]
 
 [rows.defaults]
 read_by_46_3 = true
