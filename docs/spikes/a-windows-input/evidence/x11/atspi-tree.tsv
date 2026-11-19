@@ -1,0 +1,17 @@
+application	spike-a
+frame	spike-a main	active,enabled,focusable,focused,sensitive,showing,visible
+frame	Reader	enabled,sensitive,showing,visible
+page tab list		enabled,horizontal,sensitive,showing,visible
+page tab		enabled,focusable,selectable,selected,sensitive,showing,visible
+page tab		enabled,focusable,selectable,sensitive,showing,visible
+button	Detach	enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+button	Detach	enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+button	Detach	enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+button	Detach	enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
