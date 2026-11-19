@@ -99,7 +99,14 @@ pub fn counter(lease: &FrameLease) -> u32 {
         lease.width(),
         lease.height(),
     )
-    .expect("every fixture frame carries the counter")
+    .unwrap_or_else(|| {
+        panic!(
+            "a {}x{} fixture frame at {} us carries no counter",
+            lease.width(),
+            lease.height(),
+            lease.pts_us()
+        )
+    })
 }
 
 /// Polls like a presenter until `done` accepts a frame.
@@ -171,8 +178,37 @@ fn track_of(session: &MediaSession, kind: TrackKind, nth: usize) -> u32 {
         .id
 }
 
+/// Whether `tag` names the language, as ISO 639-2 or ISO 639-1: the track
+/// table promises "BCP 47 or ISO 639", and libraries differ in which form
+/// they read out of a container.
+fn is_language(tag: Option<&str>, iso_639_2: &str, iso_639_1: &str) -> bool {
+    tag.is_some_and(|tag| {
+        tag.eq_ignore_ascii_case(iso_639_2) || tag.eq_ignore_ascii_case(iso_639_1)
+    })
+}
+
 fn captured_len(captured: &Captured) -> usize {
     captured.lock().unwrap().len()
+}
+
+/// Whether the backend has a demuxer for `container` on this machine.
+///
+/// GStreamer's ASF demuxer lives in gst-plugins-ugly (patent and licence
+/// review), which a base/good/libav install lacks; there a missing demuxer
+/// must be reported as a typed, named dependency, not as a broken stream.
+#[cfg(feature = "gstreamer")]
+fn can_demux(under: Under, container: Container) -> bool {
+    if under.kind != BackendKind::Gstreamer || !matches!(container, Container::Asf | Container::Wmv)
+    {
+        return true;
+    }
+    gstreamer::init().expect("GStreamer starts");
+    gstreamer::ElementFactory::find("asfdemux").is_some()
+}
+
+#[cfg(not(feature = "gstreamer"))]
+fn can_demux(_under: Under, _container: Container) -> bool {
+    true
 }
 
 pub fn opens_every_container_family(under: Under) {
@@ -183,6 +219,17 @@ pub fn opens_every_container_family(under: Under) {
             clip.height = 180;
             clip.seconds = 2;
         });
+        if !can_demux(under, container) {
+            let source = StreamSource::from_path(&path).unwrap();
+            match under.start(&source, 320, 180, true) {
+                Err(StreamError::Worker(lt_format_api::ProviderError::DependencyMissing(
+                    named,
+                ))) => assert!(named.to_ascii_lowercase().contains("asf"), "{named}"),
+                Err(other) => panic!("{container:?}: {other}"),
+                Ok(_) => panic!("{container:?} opened without a demuxer"),
+            }
+            continue;
+        }
         let (session, _) = under.start_file(&path, 320, 180, true);
         let info = session.info();
         let what = format!("{container:?}: {info:?}");
@@ -312,8 +359,16 @@ pub fn audio_tracks_switch(under: Under) {
         .filter(|track| track.kind == TrackKind::Audio)
         .collect();
     assert_eq!(audio.len(), 2, "{:?}", session.info());
-    assert_eq!(audio[0].language.as_deref(), Some("eng"));
-    assert_eq!(audio[1].language.as_deref(), Some("jpn"));
+    assert!(
+        is_language(audio[0].language.as_deref(), "eng", "en"),
+        "{:?}",
+        audio[0]
+    );
+    assert!(
+        is_language(audio[1].language.as_deref(), "jpn", "ja"),
+        "{:?}",
+        audio[1]
+    );
     session.play().unwrap();
     play_for(&session, Duration::from_millis(1500));
     if under.master == ClockMaster::Host {
