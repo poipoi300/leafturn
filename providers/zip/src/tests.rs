@@ -831,6 +831,29 @@ fn a_transient_source_error_does_not_poison_a_healthy_member() {
 }
 
 #[test]
+fn a_source_error_that_carries_a_zip_error_does_not_latch_the_member() {
+    for member in [spec(b"a.bin"), deflated(b"a.bin")] {
+        let data: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
+        let bytes = build(&[(member, &data)]);
+        let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+        let source = Flaky {
+            bytes: bytes.clone(),
+            from: first_data(5) as u64,
+            failures: std::sync::Mutex::new(vec![ZipError::Cancelled.into()]),
+        };
+        let mut reader = index.open_member(&source, 0).unwrap();
+        let first = reader.read(&mut [0_u8; 4096]).unwrap_err();
+        assert!(
+            matches!(ZipError::from_member_io(first), ZipError::Cancelled),
+            "{member:?}"
+        );
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, data, "{member:?}");
+    }
+}
+
+#[test]
 fn a_source_failure_of_any_kind_keeps_its_cause_on_stored_and_deflated_members() {
     let make: [fn() -> std::io::Error; 3] = [
         || std::io::Error::from_raw_os_error(5),

@@ -117,8 +117,10 @@ impl ZipIndex {
     /// size and checks the CRC-32 as soon as that many bytes have been read,
     /// then checks that the stream ends there. A consumer that stops before
     /// the declared size has not verified the member. Failures surface as
-    /// `io::Error` and repeat on every later read;
-    /// [`ZipError::from_member_io`] recovers the cause.
+    /// `io::Error`; a verification failure repeats on every later read, while
+    /// an error of the byte source is reported for that read only and the next
+    /// read asks the source again. [`ZipError::from_member_io`] recovers the
+    /// cause.
     ///
     /// # Errors
     ///
@@ -196,8 +198,9 @@ enum State {
     Reading,
     /// The stream ended and its size and checksum matched.
     Done,
-    /// A read failed; every later read fails too, so a caller that ignores an
-    /// error cannot mistake the rest of a damaged member for a clean end.
+    /// The member failed verification; every later read fails too, so a caller
+    /// that ignores the error cannot mistake the rest of a damaged member for a
+    /// clean end.
     Failed,
 }
 
@@ -216,7 +219,17 @@ impl<S: ByteSource + ?Sized> MemberReader<'_, S> {
         self.hasher.clone().finalize() == self.expected_crc
     }
 
-    /// One read, without the state bookkeeping of [`Read::read`].
+    /// Records a verification failure, which every later read repeats.
+    fn corrupt(&mut self, what: &'static str) -> io::Error {
+        self.state = State::Failed;
+        ZipError::Corrupt(what).into()
+    }
+
+    /// One read, without the check of the state [`Read::read`] starts from.
+    ///
+    /// Only failures created here latch. An error of the byte source passes
+    /// through untouched, whatever it carries, because the source may recover
+    /// (an interrupted read) or have been cancelled.
     fn step(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // One byte beyond the declared size is enough to notice an overrun.
         let allowed = self.expected_size - self.produced;
@@ -224,16 +237,22 @@ impl<S: ByteSource + ?Sized> MemberReader<'_, S> {
             usize::try_from(allowed.saturating_add(1)).map_or(buf.len(), |a| a.min(buf.len()));
         let count = match &mut self.body {
             Body::Stored(reader) => reader.read(&mut buf[..want])?,
-            Body::Deflate(reader) => reader.read(&mut buf[..want]).map_err(decoder_error)?,
+            Body::Deflate(reader) => match reader.read(&mut buf[..want]) {
+                Ok(count) => count,
+                Err(error) => {
+                    return Err(match source_failure(error) {
+                        Ok(original) => original,
+                        Err(()) => self.corrupt("deflate stream is damaged"),
+                    });
+                }
+            },
         };
         if count == 0 {
             if self.produced != self.expected_size {
-                return Err(
-                    ZipError::Corrupt("member is shorter than its directory entry says").into(),
-                );
+                return Err(self.corrupt("member is shorter than its directory entry says"));
             }
             if !self.checksum_matches() {
-                return Err(ZipError::Corrupt("member CRC-32 does not match").into());
+                return Err(self.corrupt("member CRC-32 does not match"));
             }
             self.state = State::Done;
             return Ok(0);
@@ -241,32 +260,33 @@ impl<S: ByteSource + ?Sized> MemberReader<'_, S> {
         self.hasher.update(&buf[..count]);
         self.produced += count as u64;
         if self.produced > self.expected_size {
-            return Err(ZipError::Corrupt("member is longer than its directory entry says").into());
+            return Err(self.corrupt("member is longer than its directory entry says"));
         }
         // The checksum is decided the moment the declared size is reached, so a
         // caller that reads exactly that many bytes is told about damage.
         if self.produced == self.expected_size && !self.checksum_matches() {
-            return Err(ZipError::Corrupt("member CRC-32 does not match").into());
+            return Err(self.corrupt("member CRC-32 does not match"));
         }
         Ok(count)
     }
 }
 
-/// An error from the deflate decoder: the original error if the byte source
-/// failed underneath it, otherwise the decoder's own verdict that the stream
-/// is damaged, including a stream that ends inside the member's declared span.
-fn decoder_error(error: io::Error) -> io::Error {
+/// Splits an error from the deflate decoder: `Ok` holds the original error if
+/// the byte source failed underneath it; `Err` means the decoder's own verdict
+/// that the stream is damaged, including a stream that ends inside the
+/// member's declared span.
+fn source_failure(error: io::Error) -> Result<io::Error, ()> {
     let from_source = error
         .get_ref()
         .is_some_and(|inner| inner.is::<SourceFailure>());
     if !from_source {
-        return ZipError::Corrupt("deflate stream is damaged").into();
+        return Err(());
     }
     let payload = error.into_inner().expect("a source failure has a payload");
-    payload
+    Ok(payload
         .downcast::<SourceFailure>()
         .expect("the payload was checked to be a SourceFailure")
-        .0
+        .0)
 }
 
 impl<S: ByteSource + ?Sized> Read for MemberReader<'_, S> {
@@ -282,16 +302,7 @@ impl<S: ByteSource + ?Sized> Read for MemberReader<'_, S> {
             State::Reading if buf.is_empty() => return Ok(0),
             State::Reading => {}
         }
-        let result = self.step(buf);
-        // Only the reader's own verdicts latch. A failure of the source may be
-        // transient (an interrupted read) or a cancellation, and the next read
-        // reports the source's state afresh.
-        if let Err(error) = &result
-            && error.get_ref().is_some_and(|inner| inner.is::<ZipError>())
-        {
-            self.state = State::Failed;
-        }
-        result
+        self.step(buf)
     }
 }
 
