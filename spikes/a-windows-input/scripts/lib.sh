@@ -7,7 +7,7 @@
 # `assert_isolated` proves it from /proc before any screenshot is taken.
 
 # Nothing inherited from a real session may leak into a lane.
-unset WAYLAND_DISPLAY DISPLAY SWAYSOCK NIRI_SOCKET I3SOCK DBUS_SESSION_BUS_ADDRESS
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY SWAYSOCK NIRI_SOCKET I3SOCK DBUS_SESSION_BUS_ADDRESS
 
 SCRIPTS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$SCRIPTS/../../.." && pwd)
@@ -15,10 +15,15 @@ REPO=$(cd "$SCRIPTS/../../.." && pwd)
 # verify_private_session: refuse to continue unless every endpoint is this lane's.
 verify_private_session() {
   [[ ${XDG_RUNTIME_DIR:-} == "$LANE_DIR/session/"* ]] || { echo "runtime dir is not private" >&2; return 1; }
-  [[ -S $XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-none} ]] || { echo "no private Wayland socket" >&2; return 1; }
-  [[ ${SWAYSOCK:-} == "$XDG_RUNTIME_DIR/"* && -S ${SWAYSOCK:-/nonexistent} ]] || { echo "no private sway socket" >&2; return 1; }
-  [[ ${DBUS_SESSION_BUS_ADDRESS:-} == "unix:path=$XDG_RUNTIME_DIR/"* ]] || { echo "D-Bus is not private" >&2; return 1; }
-  [[ -z ${DISPLAY:-} ]] || { echo "DISPLAY is set" >&2; return 1; }
+  local runtime socket
+  runtime=$(realpath "$XDG_RUNTIME_DIR")
+  # Every endpoint must be a real socket that canonicalises into the runtime dir.
+  for socket in "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-none}" "${SWAYSOCK:-/nonexistent}" "$XDG_RUNTIME_DIR/bus"; do
+    [[ -S $socket && $(dirname "$(realpath "$socket")") == "$runtime" ]] ||
+      { echo "endpoint $socket is not a socket inside the private runtime dir" >&2; return 1; }
+  done
+  [[ ${DBUS_SESSION_BUS_ADDRESS:-} == "unix:path=$XDG_RUNTIME_DIR/bus" ]] || { echo "D-Bus is not private" >&2; return 1; }
+  [[ -z ${DISPLAY:-} && -z ${WAYLAND_SOCKET:-} ]] || { echo "DISPLAY or WAYLAND_SOCKET is set" >&2; return 1; }
 }
 
 # lane_up <wayland|x11> <dir> [probe args...]
@@ -26,6 +31,12 @@ lane_up() {
   LANE_BACKEND=$1
   LANE_DIR=$2
   shift 2
+  # A fresh directory only: pid files from an earlier run must never be signalled.
+  if [[ -n $(ls -A "$LANE_DIR" 2>/dev/null) ]]; then
+    echo "$LANE_DIR is not empty; use a fresh lane directory" >&2
+    LANE_DIR=/nonexistent-lane
+    return 1
+  fi
   mkdir -p "$LANE_DIR"
   export LANE_DIR LANE_BACKEND
   bash "$SCRIPTS/session.sh" up "$LANE_DIR/session" || { echo "session did not start" >&2; return 1; }
@@ -43,20 +54,24 @@ lane_up() {
   echo $! >"$LANE_DIR/driver.pid"
   for _ in $(seq 50); do grep -q ready "$LANE_DIR/driver.log" 2>/dev/null && break; sleep 0.1; done
 
-  if [[ $LANE_BACKEND == x11 ]]; then
-    # A stand-in XIM server (no fcitx5 or ibus here); see src/engine.rs.
-    (
-      unset WAYLAND_DISPLAY
-      export DISPLAY=$LEAFTURN_X_DISPLAY
-      "${XIM_BIN:-$REPO/target/release/xim-fake}" >"$LANE_DIR/xim-fake.log" 2>&1 &
-      echo $! >"$LANE_DIR/xim.pid"
-    )
-    sleep 1
-  fi
   probe_start "$@"
 }
 
+# xim_start: a fresh stand-in XIM server (no fcitx5 or ibus here); see src/engine.rs.
+xim_start() {
+  [[ -s $LANE_DIR/xim.pid ]] && kill "$(cat "$LANE_DIR/xim.pid")" 2>/dev/null || true
+  (
+    unset WAYLAND_DISPLAY
+    export DISPLAY=$LEAFTURN_X_DISPLAY
+    "${XIM_BIN:-$REPO/target/release/xim-fake}" >"$LANE_DIR/xim-fake.log" 2>&1 &
+    echo $! >"$LANE_DIR/xim.pid"
+  )
+  sleep 1
+}
+
 probe_start() {
+  local opened_before
+  opened_before=$(python3 "$SCRIPTS/analyze.py" count "$LANE_DIR/events.jsonl" window.opened)
   local binary=${PROBE_BIN:-$REPO/target/release/spike-a}
   if [[ $LANE_BACKEND == x11 ]]; then
     (
@@ -77,7 +92,8 @@ probe_start() {
       echo $! >"$LANE_DIR/probe.pid"
     )
   fi
-  wait_event window.opened 20
+  python3 "$SCRIPTS/analyze.py" wait "$LANE_DIR/events.jsonl" window.opened $((opened_before + 1)) 20 >/dev/null ||
+    { echo "the probe did not open a window" >&2; return 1; }
   sleep 1
   assert_isolated "$(cat "$LANE_DIR/probe.pid")"
 }

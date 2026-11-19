@@ -47,9 +47,13 @@ def crisp(events_path: str, shot: str, scale: float, name: str = "aligned") -> d
     import numpy as np
     from PIL import Image
 
+    events = load(events_path)
+    # A restarted probe appends to the same log; only the newest process counts.
+    starts = [index for index, event in enumerate(events) if event["kind"] == "app.start"]
+    events = events[starts[-1] :] if starts else events
     painted = [
         event["data"]
-        for event in of_kind(load(events_path), "pattern.painted")
+        for event in of_kind(events, "pattern.painted")
         if abs(event["data"]["scale"] - scale) < 1e-6 and event["data"].get("name") == name
     ]
     if not painted:
@@ -59,8 +63,13 @@ def crisp(events_path: str, shot: str, scale: float, name: str = "aligned") -> d
     x0 = round(pattern["x"] * scale)
     y0 = round(pattern["y"] * scale)
     width = round(pattern["w"] * scale)
-    height = round(pattern["h"] * scale)
+    # The first 24 rows of cells: lower rows can be overlapped by the next widget.
+    height = round(96 * scale)
     region = pixels[y0 : y0 + height, x0 : x0 + width]
+    cell = round(4 * scale)
+    dark = region < 128
+    # In a checkerboard every cell differs from its horizontal and vertical neighbour.
+    violations = int((dark[:, :-cell] == dark[:, cell:]).sum() + (dark[:-cell, :] == dark[cell:, :]).sum())
     non_pure = int(((region >= 16) & (region <= 239)).sum())
     black = float((region < 16).mean())
     return {
@@ -69,6 +78,7 @@ def crisp(events_path: str, shot: str, scale: float, name: str = "aligned") -> d
         "image": list(Image.open(shot).size),
         "crop_px": [x0, y0, width, height],
         "non_pure_pixels": non_pure,
+        "structure_violations": violations,
         "total_pixels": int(region.size),
         "pure_fraction": round(1 - non_pure / region.size, 5),
         "black_fraction": round(black, 5),
