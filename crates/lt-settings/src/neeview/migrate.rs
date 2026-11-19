@@ -372,11 +372,10 @@ fn fold_aliases(document: &mut Document<'_>, report: &mut Report) {
             );
         };
         let Some(forwarded) = forwarded else {
-            let fresh = &schema.config[&successor_path].value.default;
-            if parent
-                .get(successor)
-                .is_some_and(|current| !is_fresh(current, fresh))
-            {
+            // The successor is carried as raw JSON, so what a reset leaves
+            // cannot be compared with what the file wrote: writing it at
+            // all beside the reset is reported.
+            if successor_at.is_some() {
                 disagree();
             }
             if retired_last {
@@ -394,17 +393,6 @@ fn fold_aliases(document: &mut Document<'_>, report: &mut Report) {
         if retired_last {
             parent.insert(successor.to_owned(), forwarded);
         }
-    }
-}
-
-/// Whether `value` is what a property holds once a null forward has reset
-/// it: its default where the schema has that as a literal, and otherwise a
-/// newly constructed value, which serialises without members.
-fn is_fresh(value: &Value, default: &Value) -> bool {
-    match (default, value) {
-        (Value::Null, Value::Array(items)) => items.is_empty(),
-        (Value::Null, Value::Object(members)) => members.is_empty(),
-        (default, value) => value == default,
     }
 }
 
@@ -987,13 +975,6 @@ mod tests {
                 "also written as DestinationFodlerCollection; the one later in the file is kept, as NeeView reads in file order"
             )
         );
-        for empty in [json!([]), json!({})] {
-            let agreeing = fold(
-                json!({ "Config": { "System": { "DestinationFolderCollection": empty, "DestinationFodlerCollection": null } } }),
-                &mut report,
-            );
-            assert_eq!(agreeing["Config"]["System"], json!({}));
-        }
         let alone = fold(
             json!({ "Config": { "System": { "DestinationFodlerCollection": null } } }),
             &mut report,
@@ -1004,6 +985,13 @@ mod tests {
             4,
             "a reset of nothing is no conflict"
         );
+        // Whatever the successor holds, it does not vanish unreported.
+        let odd = fold(
+            json!({ "Config": { "System": { "DestinationFolderCollection": {}, "DestinationFodlerCollection": null } } }),
+            &mut report,
+        );
+        assert_eq!(odd["Config"]["System"], json!({}));
+        assert_eq!(report.conflicts.len(), 5);
         let passed_on = fold(
             json!({ "Config": { "Book": { "TerminalSuond": null, "TerminalSound": "a.wav" } } }),
             &mut report,
@@ -1020,7 +1008,7 @@ mod tests {
             passed_on_last["Config"]["Book"],
             json!({ "TerminalSound": null })
         );
-        assert_eq!(report.conflicts.len(), 6);
+        assert_eq!(report.conflicts.len(), 7);
 
         // A setter that does not hand the value on is not a forward; the value stays for the reader to report.
         let mismatched = fold(
@@ -1033,17 +1021,6 @@ mod tests {
         );
         let absent_parent = fold(json!({ "Config": { "View": 3 } }), &mut report);
         assert_eq!(absent_parent["Config"]["View"], json!(3));
-    }
-
-    #[test]
-    fn a_reset_value_is_the_literal_default_or_an_empty_construction() {
-        assert!(is_fresh(&json!(8), &json!(8)));
-        assert!(!is_fresh(&json!(9), &json!(8)));
-        assert!(!is_fresh(&json!([]), &json!(8)));
-        assert!(is_fresh(&json!([]), &Value::Null));
-        assert!(is_fresh(&json!({}), &Value::Null));
-        assert!(!is_fresh(&json!({ "a": 1 }), &Value::Null));
-        assert!(!is_fresh(&json!("x"), &Value::Null));
     }
 
     #[test]
