@@ -980,6 +980,36 @@ fn a_script_bound_only_by_its_header_is_staged_without_user_settings() {
 }
 
 #[test]
+fn a_utf_32_script_header_binds_its_command() {
+    let script = |mark: &[u8], unit: fn(u32) -> [u8; 4]| {
+        let mut bytes = mark.to_vec();
+        bytes.extend(
+            "// @shortcutkey Ctrl+F2\r\n"
+                .chars()
+                .flat_map(|character| unit(u32::from(character))),
+        );
+        bytes
+    };
+    let profile = Profile::from_files([
+        (
+            "Scripts\\Little.nvjs".to_owned(),
+            script(&[0xFF, 0xFE, 0x00, 0x00], u32::to_le_bytes),
+        ),
+        (
+            "Scripts\\Big.nvjs".to_owned(),
+            script(&[0x00, 0x00, 0xFE, 0xFF], u32::to_be_bytes),
+        ),
+    ]);
+    let plan = dry_run(&profile, &mini_schema(), &no_map(), None).unwrap();
+    for command in ["Script_Little", "Script_Big"] {
+        assert_eq!(
+            plan.keymap.commands[command].binding.shortcut, "Ctrl+F2",
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn malformed_tables_and_lists_are_reported_not_skipped() {
     let setting = json!({ "Format": "NeeView/39.5.0", "Config": 7, "Commands": "x" });
     let history = json!({ "Format": "NeeView.History/38.3.0", "Items": [42, { "Path": "D:\\a.zip" }], "Books": "none" });

@@ -105,23 +105,42 @@ pub(crate) struct ScriptHeader {
     arguments: String,
 }
 
-/// Decodes a script file as upstream's `StreamReader` does: a UTF-8 or
-/// UTF-16 byte-order mark selects the encoding and is not part of the text;
-/// without one the bytes are UTF-8, with invalid sequences replaced.
+/// Decodes a script file as upstream's `StreamReader` does: a UTF-8, UTF-16
+/// or UTF-32 byte-order mark selects the encoding and is not part of the
+/// text; without one the bytes are UTF-8. Invalid sequences, and a trailing
+/// partial code unit, become U+FFFD.
 pub(crate) fn decode_script(bytes: &[u8]) -> String {
-    let utf16 = |body: &[u8], unit: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = body
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| unit(pair))
-            .collect();
-        String::from_utf16_lossy(&units)
+    fn wide<const N: usize>(body: &[u8], decode: impl Fn(&[[u8; N]]) -> String) -> String {
+        let (units, partial) = body.as_chunks::<N>();
+        let mut text = decode(units);
+        if !partial.is_empty() {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+        text
+    }
+    let utf16 = |unit: fn([u8; 2]) -> u16| {
+        move |units: &[[u8; 2]]| {
+            char::decode_utf16(units.iter().map(|&pair| unit(pair)))
+                .map(|decoded| decoded.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect()
+        }
     };
+    let utf32 = |unit: fn([u8; 4]) -> u32| {
+        move |units: &[[u8; 4]]| {
+            units
+                .iter()
+                .map(|&quad| char::from_u32(unit(quad)).unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect()
+        }
+    };
+    // `FF FE 00 00` is UTF-32 before it is UTF-16 followed by U+0000, the
+    // order `StreamReader.DetectEncoding` tests them in.
     match bytes {
         [0xEF, 0xBB, 0xBF, body @ ..] => String::from_utf8_lossy(body).into_owned(),
-        [0xFF, 0xFE, body @ ..] => utf16(body, u16::from_le_bytes),
-        [0xFE, 0xFF, body @ ..] => utf16(body, u16::from_be_bytes),
+        [0xFF, 0xFE, 0x00, 0x00, body @ ..] => wide(body, utf32(u32::from_le_bytes)),
+        [0x00, 0x00, 0xFE, 0xFF, body @ ..] => wide(body, utf32(u32::from_be_bytes)),
+        [0xFF, 0xFE, body @ ..] => wide(body, utf16(u16::from_le_bytes)),
+        [0xFE, 0xFF, body @ ..] => wide(body, utf16(u16::from_be_bytes)),
         body => String::from_utf8_lossy(body).into_owned(),
     }
 }
@@ -662,10 +681,18 @@ mod tests {
 
     #[test]
     fn a_byte_order_mark_selects_the_encoding_and_does_not_hide_the_first_line() {
-        let text = "// @shortcutkey F1\n";
-        let utf16 = |unit: fn(u16) -> [u8; 2], mark: [u8; 2]| {
+        let text = "// @shortcutkey F1\n// \u{1F600}\n";
+        let utf16 = |unit: fn(u16) -> [u8; 2], mark: &[u8]| {
             let mut bytes = mark.to_vec();
             bytes.extend(text.encode_utf16().flat_map(unit));
+            bytes
+        };
+        let utf32 = |unit: fn(u32) -> [u8; 4], mark: &[u8]| {
+            let mut bytes = mark.to_vec();
+            bytes.extend(
+                text.chars()
+                    .flat_map(|character| unit(u32::from(character))),
+            );
             bytes
         };
         let mut with_mark = vec![0xEF, 0xBB, 0xBF];
@@ -673,12 +700,38 @@ mod tests {
         for bytes in [
             text.as_bytes().to_vec(),
             with_mark,
-            utf16(u16::to_le_bytes, [0xFF, 0xFE]),
-            utf16(u16::to_be_bytes, [0xFE, 0xFF]),
+            utf16(u16::to_le_bytes, &[0xFF, 0xFE]),
+            utf16(u16::to_be_bytes, &[0xFE, 0xFF]),
+            utf32(u32::to_le_bytes, &[0xFF, 0xFE, 0x00, 0x00]),
+            utf32(u32::to_be_bytes, &[0x00, 0x00, 0xFE, 0xFF]),
         ] {
-            assert_eq!(parse_script_header(&decode_script(&bytes)).shortcut, "F1");
+            let decoded = decode_script(&bytes);
+            assert_eq!(decoded, text, "{bytes:02X?}");
+            assert_eq!(parse_script_header(&decoded).shortcut, "F1");
         }
+    }
+
+    #[test]
+    fn undecodable_script_bytes_become_replacement_characters() {
         assert_eq!(decode_script(b"caf\xE9"), "caf\u{FFFD}");
+        // A lone surrogate, then a code unit cut short.
+        assert_eq!(
+            decode_script(&[0xFF, 0xFE, 0x00, 0xD8, b'a', 0x00, b'b']),
+            "\u{FFFD}a\u{FFFD}"
+        );
+        assert_eq!(decode_script(&[0xFE, 0xFF, 0x00, b'a', 0x00]), "a\u{FFFD}");
+        // A surrogate and a value past U+10FFFF are not scalar values.
+        assert_eq!(
+            decode_script(&[
+                0x00, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0xD8, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00,
+                0x00, b'a', 0x00,
+            ]),
+            "\u{FFFD}\u{FFFD}a\u{FFFD}"
+        );
+        assert_eq!(
+            decode_script(&[0xFF, 0xFE, 0x00, 0x00, b'a', 0x00, 0x00, 0x00, b'b', 0x00]),
+            "a\u{FFFD}"
+        );
     }
 
     #[test]
