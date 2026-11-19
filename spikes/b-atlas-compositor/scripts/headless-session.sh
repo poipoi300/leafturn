@@ -108,7 +108,7 @@ fi
 status=0
 wait "$app_pid" || status=$?
 app_pid=
-wait "$watch_pid" || true
+wait "$watch_pid" || { echo "memwatch failed" >&2; status=1; }
 swaymsg -t get_outputs >"$out/outputs.json" 2>/dev/null || true
 echo "command exited with $status"
 exit "$status"

@@ -4,6 +4,8 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lt_ui::probe::{Probe, ProbeConfig};
 
@@ -19,10 +21,21 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let sink = BufWriter::new(File::create(&out).expect("output file opens"));
+    let failed = Arc::new(AtomicBool::new(false));
+    let flag = failed.clone();
     gpui_kit::application().run(move |cx| {
-        Probe::run(&config, Box::new(sink), cx)
-            .expect("probe windows open")
-            .detach();
+        let probe = Probe::run(&config, Box::new(sink), cx).expect("probe windows open");
+        cx.spawn(async move |_| {
+            if let Err(error) = probe.await {
+                eprintln!("recording failed: {error}");
+                flag.store(true, Ordering::SeqCst);
+            }
+        })
+        .detach();
     });
-    ExitCode::SUCCESS
+    if failed.load(Ordering::SeqCst) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
