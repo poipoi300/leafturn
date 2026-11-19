@@ -345,6 +345,9 @@ struct State {
     /// What the worker said about each slot it delivered.
     frames: [Option<FrameMeta>; SLOTS as usize],
     playing: bool,
+    /// The host plays the worker's audio. Turning the audio track off makes
+    /// this false, and the clock then runs on host time.
+    audio_on: bool,
     /// Audio decides when the clock starts: it stays stopped until the first
     /// chunk of the generation reaches the sink.
     waiting_audio: bool,
@@ -387,8 +390,8 @@ impl Shared {
 
     /// Whether the clock starts only when audio reaches the sink or the
     /// worker reports its position.
-    fn waits_for_a_source(&self) -> bool {
-        self.has_audio || self.master == ClockMaster::Worker
+    fn waits_for_a_source(&self, state: &State) -> bool {
+        state.audio_on || self.master == ClockMaster::Worker
     }
 
     fn send(&self, message: &StreamHost) -> Result<(), StreamError> {
@@ -794,6 +797,7 @@ impl MediaSession {
                 slots: [Slot::Worker; SLOTS as usize],
                 frames: [None; SLOTS as usize],
                 playing: false,
+                audio_on: audio_active,
                 waiting_audio: audio_active,
                 anchor_on_first_frame: false,
                 cue: Vec::new(),
@@ -880,7 +884,7 @@ impl MediaSession {
             let mut state = lock(&self.shared.state);
             if !state.playing {
                 state.playing = true;
-                if self.shared.waits_for_a_source() {
+                if self.shared.waits_for_a_source(&state) {
                     state.waiting_audio = true;
                 } else {
                     state.clock.start(self.shared.mono_us());
@@ -913,7 +917,7 @@ impl MediaSession {
     ///
     /// [`StreamError::Closed`] when the worker is gone.
     pub fn seek(&self, pts_us: i64, mode: SeekMode) -> Result<u32, StreamError> {
-        self.restart(pts_us, mode, |generation| StreamHost::Seek {
+        self.restart(pts_us, mode, None, |generation| StreamHost::Seek {
             generation,
             pts_us,
             mode,
@@ -928,7 +932,9 @@ impl MediaSession {
     /// [`StreamError::Closed`] when the worker is gone.
     pub fn select_track(&self, kind: TrackKind, id: Option<u32>) -> Result<u32, StreamError> {
         let pts_us = self.clock_us();
-        self.restart(pts_us, SeekMode::Exact, |generation| {
+        // Only a stream the host plays audio for has audio to turn off or on.
+        let audio_on = (kind == TrackKind::Audio && self.shared.has_audio).then_some(id.is_some());
+        self.restart(pts_us, SeekMode::Exact, audio_on, |generation| {
             StreamHost::SelectTrack {
                 generation,
                 kind,
@@ -942,6 +948,7 @@ impl MediaSession {
         &self,
         pts_us: i64,
         mode: SeekMode,
+        audio_on: Option<bool>,
         message: impl FnOnce(u32) -> StreamHost,
     ) -> Result<u32, StreamError> {
         self.check_alive()?;
@@ -955,9 +962,17 @@ impl MediaSession {
             state.cue.clear();
             state.anchor_on_first_frame = mode == SeekMode::Keyframe;
             state.clock.set(pts_us, mono);
-            if state.playing && self.shared.waits_for_a_source() {
-                state.clock.stop(mono);
-                state.waiting_audio = true;
+            if let Some(on) = audio_on {
+                state.audio_on = on;
+            }
+            if state.playing {
+                if self.shared.waits_for_a_source(&state) {
+                    state.clock.stop(mono);
+                    state.waiting_audio = true;
+                } else {
+                    state.waiting_audio = false;
+                    state.clock.start(mono);
+                }
             }
             state.stats.seeks += 1;
             state.seeks.push(SeekRecord {
@@ -1318,7 +1333,18 @@ mod tests {
     /// Starts a session against a scripted worker that completes the
     /// handshake and then runs `script`.
     fn session_with(script: impl FnOnce(Fake) + Send + 'static) -> (MediaSession, JoinHandle<()>) {
+        scripted(info(), caps(), None, script)
+    }
+
+    /// Like [`session_with`], with the media, caps and sink the caller picks.
+    fn scripted(
+        media: MediaInfo,
+        caps: StreamCaps,
+        sink: Option<Box<dyn PcmSink>>,
+        script: impl FnOnce(Fake) + Send + 'static,
+    ) -> (MediaSession, JoinHandle<()>) {
         let (ours, theirs) = UnixStream::pair().unwrap();
+        let worker_media = media.clone();
         let worker = std::thread::spawn(move || {
             let channel = Channel::new(theirs);
             let (hello, _) = channel.recv::<StreamHost>(None).unwrap();
@@ -1339,13 +1365,14 @@ mod tests {
             assert!(matches!(open, StreamHost::Open { .. }));
             assert_eq!(fds.len(), 1);
             channel
-                .send(&StreamWorker::Opened(Ok(info())), &[])
+                .send(&StreamWorker::Opened(Ok(worker_media)), &[])
                 .unwrap();
             let (bind, mut fds) = channel.recv::<StreamHost>(None).unwrap();
             let StreamHost::Bind(caps) = bind else {
                 panic!("expected bind");
             };
-            let fd: OwnedFd = fds.pop().unwrap();
+            // The frame arena comes first; a ring may follow it.
+            let fd: OwnedFd = fds.remove(0);
             let layout = FrameLayout::new(caps.max_width, caps.max_height, SLOTS).unwrap();
             let arena = FrameArena::map(&fd, layout).unwrap();
             channel
@@ -1360,7 +1387,7 @@ mod tests {
             script(Fake { channel, arena });
         });
         let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
-        let session = MediaSession::attach(&spec, ours, &source(), caps(), None).unwrap();
+        let session = MediaSession::attach(&spec, ours, &source(), caps, sink).unwrap();
         (session, worker)
     }
 
@@ -1554,6 +1581,62 @@ mod tests {
             assert!(matches!(started, Err(StreamError::Worker(error)) if error == expected));
             worker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn turning_audio_off_lets_the_clock_run_free_and_turning_it_on_waits_again() {
+        use lt_format_api::stream::{TrackInfo, TrackKind};
+        let audio = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let mut media = info();
+        media.tracks.push(TrackInfo {
+            kind: TrackKind::Audio,
+            id: 1,
+            codec: "fake".into(),
+            language: None,
+            title: None,
+            default: true,
+        });
+        let caps = StreamCaps {
+            audio: Some(audio),
+            audio_lead_ms: 400,
+            ..caps()
+        };
+        let sink: Option<Box<dyn PcmSink>> =
+            Some(Box::new(ClockedSink::new(audio, Duration::from_millis(50))));
+        let (session, worker) = scripted(media, caps, sink, |fake| {
+            // Play, then the two track changes; the worker sends no audio.
+            assert_eq!(fake.recv(), StreamHost::Play);
+            assert!(matches!(
+                fake.recv(),
+                StreamHost::SelectTrack { id: None, .. }
+            ));
+            assert!(matches!(
+                fake.recv(),
+                StreamHost::SelectTrack { id: Some(1), .. }
+            ));
+        });
+        session.play().unwrap();
+        // Waiting for audio that has not arrived: the clock holds.
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(session.clock_us(), 0);
+        session.select_track(TrackKind::Audio, None).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            session.clock_us() >= 80_000,
+            "clock {} should run without audio",
+            session.clock_us()
+        );
+        session.select_track(TrackKind::Audio, Some(1)).unwrap();
+        let held = session.clock_us();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            session.clock_us() - held < 20_000,
+            "the clock waits for audio again"
+        );
+        worker.join().unwrap();
     }
 
     #[test]
