@@ -1,0 +1,1595 @@
+{
+  "runtime": ".NET 10.0.14",
+  "names-sjis": {
+    "utf8": [
+      {
+        "ordinal": 0,
+        "fullName": "��01��/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "��01��/002.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "��01��/010.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "��02��/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "�@�͂��߂�.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "����.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "����.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "�`�a�b�P�Q�R.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "�\\/1.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "�\\�i�^/�y��.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "�g�`�_�b�V��.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "Plain ASCII With Spaces.PNG",
+        "length": 12,
+        "isDirectory": false
+      }
+    ],
+    "cp932": [
+      {
+        "ordinal": 0,
+        "fullName": "第01巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "第01巻/002.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "第01巻/010.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "第02巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "①はじめに.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "髙橋.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "ｶﾀｶﾅ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "ＡＢＣ１２３.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "表/1.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "ソナタ/楽譜.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "波～ダッシュ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "Plain ASCII With Spaces.PNG",
+        "length": 12,
+        "isDirectory": false
+      }
+    ],
+    "auto": [
+      {
+        "ordinal": 0,
+        "fullName": "第01巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "第01巻/002.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "第01巻/010.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "第02巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "①はじめに.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "髙橋.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "ｶﾀｶﾅ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "ＡＢＣ１２３.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "表/1.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "ソナタ/楽譜.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "波～ダッシュ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "Plain ASCII With Spaces.PNG",
+        "length": 12,
+        "isDirectory": false
+      }
+    ]
+  },
+  "names-utf8": {
+    "utf8": [
+      {
+        "ordinal": 0,
+        "fullName": "第01巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "第01巻/002.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "第01巻/010.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "第02巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "①はじめに.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "髙橋.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "ｶﾀｶﾅ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "ＡＢＣ１２３.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "表/1.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "ソナタ/楽譜.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "波～ダッシュ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "Plain ASCII With Spaces.PNG",
+        "length": 12,
+        "isDirectory": false
+      }
+    ],
+    "cp932": [
+      {
+        "ordinal": 0,
+        "fullName": "第01巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "第01巻/002.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "第01巻/010.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "第02巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "①はじめに.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "髙橋.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "ｶﾀｶﾅ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "ＡＢＣ１２３.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "表/1.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "ソナタ/楽譜.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "波～ダッシュ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "Plain ASCII With Spaces.PNG",
+        "length": 12,
+        "isDirectory": false
+      }
+    ],
+    "auto": [
+      {
+        "ordinal": 0,
+        "fullName": "第01巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "第01巻/002.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "第01巻/010.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "第02巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "①はじめに.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "髙橋.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "ｶﾀｶﾅ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "ＡＢＣ１２３.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "表/1.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "ソナタ/楽譜.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "波～ダッシュ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "Plain ASCII With Spaces.PNG",
+        "length": 12,
+        "isDirectory": false
+      }
+    ]
+  },
+  "names-mixed": {
+    "utf8": [
+      {
+        "ordinal": 0,
+        "fullName": "第01巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "第01巻/002.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "第01巻/010.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "第02巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "①はじめに.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "髙橋.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "����.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "�`�a�b�P�Q�R.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "�\\/1.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "�\\�i�^/�y��.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "�g�`�_�b�V��.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "Plain ASCII With Spaces.PNG",
+        "length": 12,
+        "isDirectory": false
+      }
+    ],
+    "cp932": [
+      {
+        "ordinal": 0,
+        "fullName": "第01巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "第01巻/002.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "第01巻/010.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "第02巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "①はじめに.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "髙橋.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "ｶﾀｶﾅ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "ＡＢＣ１２３.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "表/1.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "ソナタ/楽譜.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "波～ダッシュ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "Plain ASCII With Spaces.PNG",
+        "length": 12,
+        "isDirectory": false
+      }
+    ],
+    "auto": [
+      {
+        "ordinal": 0,
+        "fullName": "第01巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "第01巻/002.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "第01巻/010.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "第02巻/001.jpg",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "①はじめに.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "髙橋.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "ｶﾀｶﾅ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "ＡＢＣ１２３.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "表/1.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "ソナタ/楽譜.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "波～ダッシュ.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "Plain ASCII With Spaces.PNG",
+        "length": 12,
+        "isDirectory": false
+      }
+    ]
+  },
+  "names-duplicates": {
+    "utf8": [
+      {
+        "ordinal": 0,
+        "fullName": "page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "dir/page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "dir\\page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "Page.PNG",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "./page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "dir//page.png",
+        "length": 12,
+        "isDirectory": false
+      }
+    ],
+    "cp932": [
+      {
+        "ordinal": 0,
+        "fullName": "page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "dir/page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "dir\\page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "Page.PNG",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "./page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "dir//page.png",
+        "length": 12,
+        "isDirectory": false
+      }
+    ],
+    "auto": [
+      {
+        "ordinal": 0,
+        "fullName": "page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "dir/page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "dir\\page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "Page.PNG",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "./page.png",
+        "length": 12,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "dir//page.png",
+        "length": 12,
+        "isDirectory": false
+      }
+    ]
+  },
+  "zip-cd-reordered": {
+    "utf8": [
+      {
+        "ordinal": 0,
+        "fullName": "vol_0000/ch_000/page_00039.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "vol_0000/ch_000/page_00038.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "vol_0000/ch_000/page_00037.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "vol_0000/ch_000/page_00036.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "vol_0000/ch_000/page_00035.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "vol_0000/ch_000/page_00034.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "vol_0000/ch_000/page_00033.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "vol_0000/ch_000/page_00032.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "vol_0000/ch_000/page_00031.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "vol_0000/ch_000/page_00030.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "vol_0000/ch_000/page_00029.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "vol_0000/ch_000/page_00028.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 12,
+        "fullName": "vol_0000/ch_000/page_00027.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 13,
+        "fullName": "vol_0000/ch_000/page_00026.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 14,
+        "fullName": "vol_0000/ch_000/page_00025.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 15,
+        "fullName": "vol_0000/ch_000/page_00024.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 16,
+        "fullName": "vol_0000/ch_000/page_00023.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 17,
+        "fullName": "vol_0000/ch_000/page_00022.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 18,
+        "fullName": "vol_0000/ch_000/page_00021.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 19,
+        "fullName": "vol_0000/ch_000/page_00020.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 20,
+        "fullName": "vol_0000/ch_000/page_00019.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 21,
+        "fullName": "vol_0000/ch_000/page_00018.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 22,
+        "fullName": "vol_0000/ch_000/page_00017.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 23,
+        "fullName": "vol_0000/ch_000/page_00016.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 24,
+        "fullName": "vol_0000/ch_000/page_00015.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 25,
+        "fullName": "vol_0000/ch_000/page_00014.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 26,
+        "fullName": "vol_0000/ch_000/page_00013.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 27,
+        "fullName": "vol_0000/ch_000/page_00012.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 28,
+        "fullName": "vol_0000/ch_000/page_00011.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 29,
+        "fullName": "vol_0000/ch_000/page_00010.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 30,
+        "fullName": "vol_0000/ch_000/page_00009.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 31,
+        "fullName": "vol_0000/ch_000/page_00008.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 32,
+        "fullName": "vol_0000/ch_000/page_00007.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 33,
+        "fullName": "vol_0000/ch_000/page_00006.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 34,
+        "fullName": "vol_0000/ch_000/page_00005.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 35,
+        "fullName": "vol_0000/ch_000/page_00004.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 36,
+        "fullName": "vol_0000/ch_000/page_00003.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 37,
+        "fullName": "vol_0000/ch_000/page_00002.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 38,
+        "fullName": "vol_0000/ch_000/page_00001.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 39,
+        "fullName": "vol_0000/ch_000/page_00000.jpg",
+        "length": 1000,
+        "isDirectory": false
+      }
+    ],
+    "cp932": [
+      {
+        "ordinal": 0,
+        "fullName": "vol_0000/ch_000/page_00039.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "vol_0000/ch_000/page_00038.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "vol_0000/ch_000/page_00037.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "vol_0000/ch_000/page_00036.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "vol_0000/ch_000/page_00035.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "vol_0000/ch_000/page_00034.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "vol_0000/ch_000/page_00033.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "vol_0000/ch_000/page_00032.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "vol_0000/ch_000/page_00031.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "vol_0000/ch_000/page_00030.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "vol_0000/ch_000/page_00029.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "vol_0000/ch_000/page_00028.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 12,
+        "fullName": "vol_0000/ch_000/page_00027.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 13,
+        "fullName": "vol_0000/ch_000/page_00026.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 14,
+        "fullName": "vol_0000/ch_000/page_00025.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 15,
+        "fullName": "vol_0000/ch_000/page_00024.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 16,
+        "fullName": "vol_0000/ch_000/page_00023.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 17,
+        "fullName": "vol_0000/ch_000/page_00022.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 18,
+        "fullName": "vol_0000/ch_000/page_00021.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 19,
+        "fullName": "vol_0000/ch_000/page_00020.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 20,
+        "fullName": "vol_0000/ch_000/page_00019.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 21,
+        "fullName": "vol_0000/ch_000/page_00018.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 22,
+        "fullName": "vol_0000/ch_000/page_00017.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 23,
+        "fullName": "vol_0000/ch_000/page_00016.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 24,
+        "fullName": "vol_0000/ch_000/page_00015.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 25,
+        "fullName": "vol_0000/ch_000/page_00014.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 26,
+        "fullName": "vol_0000/ch_000/page_00013.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 27,
+        "fullName": "vol_0000/ch_000/page_00012.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 28,
+        "fullName": "vol_0000/ch_000/page_00011.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 29,
+        "fullName": "vol_0000/ch_000/page_00010.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 30,
+        "fullName": "vol_0000/ch_000/page_00009.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 31,
+        "fullName": "vol_0000/ch_000/page_00008.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 32,
+        "fullName": "vol_0000/ch_000/page_00007.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 33,
+        "fullName": "vol_0000/ch_000/page_00006.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 34,
+        "fullName": "vol_0000/ch_000/page_00005.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 35,
+        "fullName": "vol_0000/ch_000/page_00004.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 36,
+        "fullName": "vol_0000/ch_000/page_00003.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 37,
+        "fullName": "vol_0000/ch_000/page_00002.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 38,
+        "fullName": "vol_0000/ch_000/page_00001.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 39,
+        "fullName": "vol_0000/ch_000/page_00000.jpg",
+        "length": 1000,
+        "isDirectory": false
+      }
+    ],
+    "auto": [
+      {
+        "ordinal": 0,
+        "fullName": "vol_0000/ch_000/page_00039.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 1,
+        "fullName": "vol_0000/ch_000/page_00038.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 2,
+        "fullName": "vol_0000/ch_000/page_00037.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 3,
+        "fullName": "vol_0000/ch_000/page_00036.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 4,
+        "fullName": "vol_0000/ch_000/page_00035.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 5,
+        "fullName": "vol_0000/ch_000/page_00034.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 6,
+        "fullName": "vol_0000/ch_000/page_00033.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 7,
+        "fullName": "vol_0000/ch_000/page_00032.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 8,
+        "fullName": "vol_0000/ch_000/page_00031.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 9,
+        "fullName": "vol_0000/ch_000/page_00030.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 10,
+        "fullName": "vol_0000/ch_000/page_00029.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 11,
+        "fullName": "vol_0000/ch_000/page_00028.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 12,
+        "fullName": "vol_0000/ch_000/page_00027.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 13,
+        "fullName": "vol_0000/ch_000/page_00026.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 14,
+        "fullName": "vol_0000/ch_000/page_00025.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 15,
+        "fullName": "vol_0000/ch_000/page_00024.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 16,
+        "fullName": "vol_0000/ch_000/page_00023.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 17,
+        "fullName": "vol_0000/ch_000/page_00022.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 18,
+        "fullName": "vol_0000/ch_000/page_00021.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 19,
+        "fullName": "vol_0000/ch_000/page_00020.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 20,
+        "fullName": "vol_0000/ch_000/page_00019.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 21,
+        "fullName": "vol_0000/ch_000/page_00018.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 22,
+        "fullName": "vol_0000/ch_000/page_00017.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 23,
+        "fullName": "vol_0000/ch_000/page_00016.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 24,
+        "fullName": "vol_0000/ch_000/page_00015.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 25,
+        "fullName": "vol_0000/ch_000/page_00014.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 26,
+        "fullName": "vol_0000/ch_000/page_00013.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 27,
+        "fullName": "vol_0000/ch_000/page_00012.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 28,
+        "fullName": "vol_0000/ch_000/page_00011.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 29,
+        "fullName": "vol_0000/ch_000/page_00010.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 30,
+        "fullName": "vol_0000/ch_000/page_00009.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 31,
+        "fullName": "vol_0000/ch_000/page_00008.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 32,
+        "fullName": "vol_0000/ch_000/page_00007.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 33,
+        "fullName": "vol_0000/ch_000/page_00006.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 34,
+        "fullName": "vol_0000/ch_000/page_00005.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 35,
+        "fullName": "vol_0000/ch_000/page_00004.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 36,
+        "fullName": "vol_0000/ch_000/page_00003.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 37,
+        "fullName": "vol_0000/ch_000/page_00002.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 38,
+        "fullName": "vol_0000/ch_000/page_00001.jpg",
+        "length": 1000,
+        "isDirectory": false
+      },
+      {
+        "ordinal": 39,
+        "fullName": "vol_0000/ch_000/page_00000.jpg",
+        "length": 1000,
+        "isDirectory": false
+      }
+    ]
+  },
+  "duplicates_get_entry_first_body": "member #0000",
+  "index_cost": {
+    "zip-10k": {
+      "entries": 10000,
+      "open_ms_median": 2.786,
+      "open_ms_all": [
+        2.772,
+        2.7829,
+        2.786,
+        3.2099,
+        3.855
+      ],
+      "managed_heap_growth_bytes": 7406328
+    },
+    "zip-1m": {
+      "entries": 1000000,
+      "open_ms_median": 686.0961,
+      "open_ms_all": [
+        574.1934,
+        591.1387,
+        686.0961,
+        780.9411,
+        810.1397
+      ],
+      "managed_heap_growth_bytes": 442177272
+    },
+    "zip-4gib-offsets": {
+      "entries": 5,
+      "open_ms_median": 0.05,
+      "open_ms_all": [
+        0.016,
+        0.0339,
+        0.05,
+        0.0631,
+        0.1279
+      ],
+      "managed_heap_growth_bytes": 21472
+    }
+  },
+  "open_one_member_of_1m_ms": 651.1709
+}

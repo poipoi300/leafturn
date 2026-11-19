@@ -157,8 +157,8 @@ def section_cancel(groups):
             continue
         acks = [r["ack_ms"] for r in ok]
         lo, hi = span(acks)
-        rows.append([args[1], args[2], args[5], f"{fmt(med(acks), 2)} ({fmt(lo, 2)}–{fmt(hi, 2)})", ", ".join(sorted({r["outcome"] for r in ok})), fmt(mib(med([r["out_bytes_before_stop"] + r["discarded_before_stop"] for r in ok])), 0)])
-    return table(["backend", "fixture", "stop via", "ack ms median (min–max)", "outcome", "MiB decoded before stop"], rows)
+        rows.append([args[1], args[2], f"{args[4]} ms", args[5], f"{fmt(med(acks), 2)} ({fmt(lo, 2)}–{fmt(hi, 2)})", ", ".join(sorted({r["outcome"] for r in ok})), fmt(mib(med([r["out_bytes_before_stop"] + r["discarded_before_stop"] for r in ok])), 0)])
+    return table(["backend", "fixture", "cancel after", "stop via", "ack ms median (min–max)", "outcome", "MiB decoded before stop"], rows)
 
 
 def section_names(groups):
