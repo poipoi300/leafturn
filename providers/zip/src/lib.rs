@@ -1,0 +1,31 @@
+//! ZIP and CBZ reading over a positional [`lt_source::ByteSource`].
+//!
+//! The central directory is read in bounded windows and validated against the
+//! source length. [`EntryIter`] streams entries in archive order with constant
+//! memory; [`ZipIndex`] keeps them in dense columns under an explicit byte
+//! budget. Members are located by central-directory ordinal, so duplicate
+//! names stay distinct. Stored members are read as byte spans and deflated
+//! members are streamed; both are verified against the recorded size and CRC.
+//!
+//! Names are returned as raw bytes. [`NamePolicy`] turns them into labels the
+//! way NeeView's `Local`, `UTF8` and `Auto` settings do.
+
+#[cfg(any(test, feature = "builder"))]
+pub mod builder;
+mod directory;
+mod error;
+mod index;
+mod location;
+mod member;
+mod name;
+#[cfg(test)]
+mod tests;
+
+pub use directory::{EntryIter, RawEntry};
+pub use error::ZipError;
+pub use index::{DEFAULT_INDEX_BUDGET, EntryView, ZipIndex};
+pub use location::{DirectoryLocation, locate_directory};
+pub use member::{MemberLocation, MemberReader, Method};
+pub use name::{NameEncoding, NamePolicy, decode_name};
+
+pub use encoding_rs::Encoding;

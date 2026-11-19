@@ -1,0 +1,510 @@
+use crate::builder::{MemberSpec, SparseMemory, Storage, Zip64, ZipBuilder, crc32_of_zeros};
+use crate::{DEFAULT_INDEX_BUDGET, EntryIter, Method, ZipError, ZipIndex, locate_directory};
+use lt_source::{ByteSource, CancelToken, CancellableSource};
+use std::io::{Cursor, Read};
+
+fn spec(name: &[u8]) -> MemberSpec<'_> {
+    MemberSpec::stored(name)
+}
+
+fn deflated(name: &[u8]) -> MemberSpec<'_> {
+    MemberSpec {
+        storage: Storage::Deflated,
+        ..MemberSpec::stored(name)
+    }
+}
+
+fn build(members: &[(MemberSpec<'_>, &[u8])]) -> Vec<u8> {
+    let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+    for (spec, data) in members {
+        zip.add(*spec, data).unwrap();
+    }
+    zip.finish(b"", Zip64::Auto).unwrap().into_inner()
+}
+
+fn read_member(index: &ZipIndex, source: &impl ByteSource, ordinal: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    index
+        .open_member(source, ordinal)
+        .unwrap()
+        .read_to_end(&mut data)
+        .unwrap();
+    data
+}
+
+fn sample() -> Vec<u8> {
+    build(&[
+        (spec(b"b/2.txt"), b"second"),
+        (
+            deflated(b"a/1.txt"),
+            &b"first first first first first".repeat(20),
+        ),
+        (spec(b"dir/"), b""),
+    ])
+}
+
+#[test]
+fn entries_come_back_in_archive_order_not_sorted_order() {
+    let bytes = sample();
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let names: Vec<_> = index.iter().map(|view| view.entry.name.to_vec()).collect();
+    assert_eq!(
+        names,
+        [b"b/2.txt".to_vec(), b"a/1.txt".to_vec(), b"dir/".to_vec()]
+    );
+    assert_eq!(index.len(), 3);
+    assert!(!index.is_empty());
+    assert!(index.get(3).is_none());
+    assert!(index.get(2).unwrap().is_directory());
+    assert!(!index.get(0).unwrap().is_directory());
+}
+
+#[test]
+fn stored_and_deflated_members_round_trip_with_verification() {
+    let bytes = sample();
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert_eq!(read_member(&index, &bytes, 0), b"second");
+    assert_eq!(
+        read_member(&index, &bytes, 1),
+        b"first first first first first".repeat(20)
+    );
+    assert_eq!(read_member(&index, &bytes, 2), b"");
+    assert_eq!(
+        index.locate_member(&bytes, 0).unwrap().method,
+        Method::Stored
+    );
+    assert_eq!(
+        index.locate_member(&bytes, 1).unwrap().method,
+        Method::Deflate
+    );
+}
+
+#[test]
+fn duplicate_names_keep_distinct_ordinals_and_contents() {
+    let bytes = build(&[
+        (spec(b"same.png"), b"one"),
+        (spec(b"same.png"), b"two"),
+        (spec(b"same.png"), b"three"),
+    ]);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let contents: Vec<_> = (0..3)
+        .map(|ordinal| read_member(&index, &bytes, ordinal))
+        .collect();
+    assert_eq!(
+        contents,
+        [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]
+    );
+}
+
+#[test]
+fn utf8_flag_and_raw_name_bytes_are_preserved() {
+    let sjis: &[u8] = &[0x89, 0xE6, 0x91, 0x9C, b'.', b'p', b'n', b'g'];
+    let utf8 = MemberSpec {
+        utf8_flag: true,
+        ..spec("画像.png".as_bytes())
+    };
+    let bytes = build(&[(spec(sjis), b"a"), (utf8, b"b")]);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert_eq!(index.get(0).unwrap().entry.name, sjis);
+    assert!(!index.get(0).unwrap().name_is_utf8());
+    assert!(index.get(1).unwrap().name_is_utf8());
+}
+
+#[test]
+fn data_descriptors_and_forced_zip64_records_are_read() {
+    let described = MemberSpec {
+        data_descriptor: true,
+        ..spec(b"d.bin")
+    };
+    let wide = MemberSpec {
+        zip64: Zip64::Always,
+        ..deflated(b"w.bin")
+    };
+    let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+    zip.add(described, b"described").unwrap();
+    zip.add(wide, &b"wide ".repeat(100)).unwrap();
+    let bytes = zip
+        .finish(b"a comment", Zip64::Always)
+        .unwrap()
+        .into_inner();
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    assert!(location.zip64);
+    assert_eq!(location.entry_count, 2);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert_eq!(read_member(&index, &bytes, 0), b"described");
+    assert_eq!(read_member(&index, &bytes, 1), b"wide ".repeat(100));
+}
+
+#[test]
+fn offsets_beyond_four_gibibytes_are_resolved_without_reading_the_hole() {
+    const HOLE: u64 = (4 << 30) + 1;
+    let mut zip = ZipBuilder::new(SparseMemory::default());
+    zip.add(spec(b"head.txt"), b"head").unwrap();
+    zip.add_hole(spec(b"zeros.bin"), HOLE, crc32_of_zeros(HOLE))
+        .unwrap();
+    zip.add(spec(b"tail.txt"), b"tail data").unwrap();
+    let memory = zip.finish(b"", Zip64::Auto).unwrap();
+    assert!(memory.len().unwrap() > HOLE);
+    let index = ZipIndex::open(&memory, DEFAULT_INDEX_BUDGET).unwrap();
+    assert_eq!(index.len(), 3);
+    assert!(index.get(2).unwrap().entry.header_offset > u64::from(u32::MAX));
+    assert_eq!(read_member(&index, &memory, 0), b"head");
+    assert_eq!(read_member(&index, &memory, 2), b"tail data");
+    let zeros = index.locate_member(&memory, 1).unwrap();
+    assert_eq!(zeros.uncompressed_size, HOLE);
+    let mut head = vec![0_u8; 2 << 20];
+    index
+        .open_member(&memory, 1)
+        .unwrap()
+        .read_exact(&mut head)
+        .unwrap();
+    assert!(head.iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn the_checksum_of_a_zero_hole_matches_hashing_the_zeros() {
+    for len in [0_u64, 1, 2, 3, 1000, 65_536, (1 << 20) + 7] {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&vec![0_u8; usize::try_from(len).unwrap()]);
+        assert_eq!(crc32_of_zeros(len), hasher.finalize(), "{len}");
+    }
+}
+
+#[test]
+fn a_hole_member_is_verified_when_read_to_the_end() {
+    const HOLE: u64 = 3 << 20;
+    let mut zip = ZipBuilder::new(SparseMemory::default());
+    zip.add_hole(spec(b"zeros.bin"), HOLE, crc32_of_zeros(HOLE))
+        .unwrap();
+    zip.add_hole(spec(b"wrong.bin"), HOLE, 12345).unwrap();
+    let memory = zip.finish(b"", Zip64::Auto).unwrap();
+    let index = ZipIndex::open(&memory, DEFAULT_INDEX_BUDGET).unwrap();
+    let mut total = Vec::new();
+    index
+        .open_member(&memory, 0)
+        .unwrap()
+        .read_to_end(&mut total)
+        .unwrap();
+    assert_eq!(total.len() as u64, HOLE);
+    let error = index
+        .open_member(&memory, 1)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(
+        ZipError::from_member_io(error),
+        ZipError::Corrupt(_)
+    ));
+}
+
+#[test]
+fn the_streaming_iterator_matches_the_index_and_reports_remaining() {
+    let bytes = sample();
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let mut entries = EntryIter::new(bytes.as_slice(), location).unwrap();
+    assert_eq!(entries.remaining(), 3);
+    let first = entries.next_entry().unwrap().unwrap().name.to_vec();
+    assert_eq!(first, b"b/2.txt");
+    assert_eq!(entries.remaining(), 2);
+    assert!(entries.next_entry().unwrap().is_some());
+    assert!(entries.next_entry().unwrap().is_some());
+    assert!(entries.next_entry().unwrap().is_none());
+}
+
+#[test]
+fn an_entry_larger_than_one_window_is_streamed() {
+    let long = vec![b'x'; 65_535];
+    let bytes = build(&[(spec(&long), b"big"), (spec(b"after"), b"x")]);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert_eq!(index.get(0).unwrap().entry.name.len(), 65_535);
+    assert_eq!(index.get(1).unwrap().entry.name, b"after");
+}
+
+#[test]
+fn many_entries_cross_window_boundaries_in_order() {
+    let names: Vec<Vec<u8>> = (0..5000)
+        .map(|n| format!("folder/page_{n:05}.jpg").into_bytes())
+        .collect();
+    let members: Vec<_> = names
+        .iter()
+        .map(|name| (spec(name), b"".as_slice()))
+        .collect();
+    let bytes = build(&members);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert_eq!(index.len(), 5000);
+    for (ordinal, name) in names.iter().enumerate() {
+        assert_eq!(index.get(ordinal).unwrap().entry.name, name.as_slice());
+    }
+    assert!(index.resident_bytes() < DEFAULT_INDEX_BUDGET);
+}
+
+#[test]
+fn an_index_over_budget_is_refused_not_truncated() {
+    let names: Vec<Vec<u8>> = (0..200).map(|n| format!("p{n}").into_bytes()).collect();
+    let members: Vec<_> = names
+        .iter()
+        .map(|name| (spec(name), b"".as_slice()))
+        .collect();
+    let bytes = build(&members);
+    let error = ZipIndex::open(&bytes, 100 * 40).unwrap_err();
+    assert!(matches!(error, ZipError::LimitExceeded(_)), "{error}");
+    let tight_names = ZipIndex::open(&bytes, 200 * 40 + 10).unwrap_err();
+    assert!(
+        matches!(tight_names, ZipError::LimitExceeded(_)),
+        "{tight_names}"
+    );
+}
+
+#[test]
+fn a_comment_embedding_an_end_signature_that_cannot_fit_does_not_hide_the_real_record() {
+    let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+    zip.add(spec(b"a"), b"1").unwrap();
+    let mut comment = b"PK\x05\x06".to_vec();
+    comment.extend_from_slice(&[0xFF; 18]);
+    let bytes = zip.finish(&comment, Zip64::Auto).unwrap().into_inner();
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert_eq!(index.len(), 1);
+}
+
+#[test]
+fn trailing_bytes_after_the_end_record_are_tolerated() {
+    let mut bytes = sample();
+    bytes.extend_from_slice(&[0; 7]);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert_eq!(index.len(), 3);
+}
+
+#[test]
+fn bytes_that_are_not_a_zip_are_reported_as_such() {
+    for bytes in [vec![], vec![1; 10], vec![7; 100], b"PK\x05\x06".to_vec()] {
+        let error = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap_err();
+        assert!(matches!(error, ZipError::NotZip), "{error}");
+    }
+}
+
+#[test]
+fn every_truncation_of_an_archive_fails_cleanly() {
+    let bytes = sample();
+    for cut in 0..bytes.len() {
+        let result = ZipIndex::open(&bytes[..cut], DEFAULT_INDEX_BUDGET);
+        assert!(result.is_err(), "prefix of {cut} bytes opened");
+    }
+}
+
+#[test]
+fn flipping_any_single_byte_never_panics_or_over_reads() {
+    let bytes = sample();
+    for position in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        damaged[position] ^= 0xFF;
+        let Ok(index) = ZipIndex::open(&damaged, DEFAULT_INDEX_BUDGET) else {
+            continue;
+        };
+        for ordinal in 0..index.len() {
+            let Ok(mut reader) = index.open_member(&damaged, ordinal) else {
+                continue;
+            };
+            let mut sink = Vec::new();
+            let _ = reader.read_to_end(&mut sink);
+            assert!(sink.len() <= damaged.len() * 1024);
+        }
+    }
+}
+
+#[test]
+fn a_count_that_cannot_fit_the_directory_is_corrupt() {
+    let mut bytes = sample();
+    let eocd = bytes.len() - 22;
+    bytes[eocd + 10..eocd + 12].copy_from_slice(&60_000_u16.to_le_bytes());
+    bytes[eocd + 8..eocd + 10].copy_from_slice(&60_000_u16.to_le_bytes());
+    let error = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap_err();
+    assert!(matches!(error, ZipError::Corrupt(_)), "{error}");
+}
+
+#[test]
+fn a_directory_offset_past_the_end_records_is_corrupt() {
+    let mut bytes = sample();
+    let eocd = bytes.len() - 22;
+    let past = u32::try_from(bytes.len()).unwrap();
+    bytes[eocd + 16..eocd + 20].copy_from_slice(&past.to_le_bytes());
+    let error = locate_directory(bytes.as_slice()).unwrap_err();
+    assert!(matches!(error, ZipError::Corrupt(_)), "{error}");
+}
+
+#[test]
+fn unflagged_sentinels_without_zip64_records_are_corrupt() {
+    let mut bytes = sample();
+    let eocd = bytes.len() - 22;
+    bytes[eocd + 16..eocd + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+    let error = locate_directory(bytes.as_slice()).unwrap_err();
+    assert!(matches!(error, ZipError::Corrupt(_)), "{error}");
+}
+
+#[test]
+fn multi_disk_archives_are_unsupported() {
+    let mut bytes = sample();
+    let eocd = bytes.len() - 22;
+    bytes[eocd + 4] = 1;
+    let error = locate_directory(bytes.as_slice()).unwrap_err();
+    assert!(matches!(error, ZipError::Unsupported(_)), "{error}");
+}
+
+#[test]
+fn a_zip64_locator_pointing_outside_the_archive_is_corrupt() {
+    let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+    zip.add(spec(b"a"), b"1").unwrap();
+    let mut bytes = zip.finish(b"", Zip64::Always).unwrap().into_inner();
+    let locator = bytes.len() - 22 - 20;
+    bytes[locator + 8..locator + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    let error = locate_directory(bytes.as_slice()).unwrap_err();
+    assert!(matches!(error, ZipError::Corrupt(_)), "{error}");
+    bytes[locator + 8..locator + 16].copy_from_slice(&0_u64.to_le_bytes());
+    bytes[0] = b'X';
+    assert!(matches!(
+        locate_directory(bytes.as_slice()).unwrap_err(),
+        ZipError::Corrupt(_)
+    ));
+}
+
+#[test]
+fn encrypted_and_exotic_members_are_refused_by_name() {
+    let mut bytes = build(&[(spec(b"enc"), b"x"), (spec(b"lzma"), b"y")]);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let directory = usize::try_from(location.offset).unwrap();
+    bytes[directory + 8] |= 1;
+    let second = directory + 46 + 3;
+    bytes[second + 10] = 14;
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    assert!(index.get(0).unwrap().is_encrypted());
+    assert!(matches!(
+        index.locate_member(&bytes, 0).unwrap_err(),
+        ZipError::PasswordRequired
+    ));
+    assert!(matches!(
+        index.locate_member(&bytes, 1).unwrap_err(),
+        ZipError::Unsupported(_)
+    ));
+}
+
+#[test]
+fn a_wrong_checksum_is_reported_when_the_member_is_fully_read() {
+    let mut bytes = build(&[(spec(b"a.txt"), b"payload")]);
+    let data = 30 + 5;
+    bytes[data] ^= 1;
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let error = index
+        .open_member(&bytes, 0)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(
+        ZipError::from_member_io(error),
+        ZipError::Corrupt(_)
+    ));
+}
+
+#[test]
+fn a_member_larger_than_declared_is_cut_off_with_an_error() {
+    let mut bytes = build(&[(deflated(b"a.bin"), &[7_u8; 4096])]);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let directory = usize::try_from(location.offset).unwrap();
+    bytes[directory + 24..directory + 28].copy_from_slice(&10_u32.to_le_bytes());
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let error = index
+        .open_member(&bytes, 0)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(
+        ZipError::from_member_io(error),
+        ZipError::Corrupt(_)
+    ));
+}
+
+#[test]
+fn a_member_shorter_than_declared_is_reported_at_the_end() {
+    let mut bytes = build(&[(deflated(b"a.bin"), &[7_u8; 4096])]);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let directory = usize::try_from(location.offset).unwrap();
+    bytes[directory + 24..directory + 28].copy_from_slice(&5000_u32.to_le_bytes());
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let error = index
+        .open_member(&bytes, 0)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(
+        ZipError::from_member_io(error),
+        ZipError::Corrupt(_)
+    ));
+}
+
+#[test]
+fn stored_members_with_unequal_sizes_and_local_mismatches_are_corrupt() {
+    let mut bytes = build(&[(spec(b"a"), b"abc"), (spec(b"b"), b"def")]);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let directory = usize::try_from(location.offset).unwrap();
+    bytes[directory + 20..directory + 24].copy_from_slice(&1_u32.to_le_bytes());
+    let second = directory + 46 + 1;
+    bytes[second + 42..second + 46].copy_from_slice(&0_u32.to_le_bytes());
+    bytes[0] = b'X';
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    for ordinal in 0..2 {
+        assert!(matches!(
+            index.locate_member(&bytes, ordinal).unwrap_err(),
+            ZipError::Corrupt(_)
+        ));
+    }
+}
+
+#[test]
+fn a_member_whose_data_runs_past_the_archive_is_corrupt() {
+    let mut bytes = build(&[(spec(b"a"), b"abc")]);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let directory = usize::try_from(location.offset).unwrap();
+    bytes[directory + 20..directory + 24].copy_from_slice(&u32::MAX.to_le_bytes().map(|_| 0xFE));
+    bytes[directory + 24..directory + 28].copy_from_slice(&u32::MAX.to_le_bytes().map(|_| 0xFE));
+    let error = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET)
+        .and_then(|index| index.locate_member(&bytes, 0));
+    assert!(matches!(error.unwrap_err(), ZipError::Corrupt(_)));
+}
+
+#[test]
+fn a_cancelled_source_stops_indexing_with_a_cancelled_error() {
+    let token = CancelToken::new();
+    let source = CancellableSource::new(sample(), token.clone());
+    token.cancel();
+    assert!(matches!(
+        ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).unwrap_err(),
+        ZipError::Cancelled
+    ));
+}
+
+#[test]
+fn a_source_of_unknown_length_is_unsupported() {
+    struct Stream;
+    impl ByteSource for Stream {
+        fn len(&self) -> Option<u64> {
+            None
+        }
+        fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    assert!(matches!(
+        locate_directory(&Stream).unwrap_err(),
+        ZipError::Unsupported(_)
+    ));
+}
+
+#[test]
+fn reading_into_an_empty_buffer_or_after_the_end_returns_zero() {
+    let bytes = build(&[(spec(b"a"), b"abc")]);
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let mut reader = index.open_member(&bytes, 0).unwrap();
+    assert_eq!(reader.read(&mut []).unwrap(), 0);
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).unwrap();
+    assert_eq!(reader.read(&mut [0; 4]).unwrap(), 0);
+    assert!(format!("{reader:?}").contains("MemberReader"));
+}
