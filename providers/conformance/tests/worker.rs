@@ -380,3 +380,21 @@ fn writable_source_descriptors_are_refused() {
         ))
     );
 }
+
+#[test]
+fn the_hello_runs_under_the_start_deadline_not_the_probe_deadline() {
+    let mut spec = spec(env!("CARGO_BIN_EXE_fault-worker"));
+    spec.deadlines.probe = Duration::from_nanos(1);
+    assert!(
+        WorkerProvider::start(spec.clone()).is_ok(),
+        "provider initialisation may outlast a probe"
+    );
+    spec.deadlines.start = Duration::from_nanos(1);
+    assert!(matches!(
+        WorkerProvider::start(spec),
+        Err(lt_format_host::worker::StartError::Hello(
+            lt_format_api::wire::WireError::Timeout,
+            _
+        ))
+    ));
+}

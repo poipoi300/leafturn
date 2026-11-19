@@ -326,7 +326,7 @@ impl Supervisor {
             arena_bytes: self.spec.arena_bytes,
             confine: self.spec.confine,
         };
-        let deadline = Instant::now() + self.spec.deadlines.probe;
+        let deadline = Instant::now() + self.spec.deadlines.start;
         let ack = process
             .channel
             .send(&hello, &[arena_file.as_fd()])
