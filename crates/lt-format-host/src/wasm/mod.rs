@@ -323,12 +323,12 @@ impl WasmRuntime {
             let mut partial = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
             std::io::Write::write_all(&mut partial, &artifact).map_err(io)?;
             // A concurrent load may have placed the same artifact first, and
-            // Windows cannot replace a file another loader has mapped; the
-            // existing copy is identical, so it stays.
-            match partial.persist_noclobber(&path) {
-                Ok(_) => {}
-                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(io(error.error)),
+            // Windows cannot replace a file another loader has mapped. The
+            // name fixes the content, so a copy already in place serves.
+            if let Err(error) = partial.persist(&path)
+                && !path.is_file()
+            {
+                return Err(io(error.error));
             }
         }
         // SAFETY: the file is named by the SHA-256 of the component it was
@@ -483,8 +483,8 @@ pub struct State {
 /// What a guest whose epoch deadline fired does next: stop once the
 /// wall-clock deadline has passed, otherwise run one more tick. Ticks only
 /// schedule the check, so a slow or coalesced ticker never stretches a
-/// deadline beyond one late tick, and a cutoff never lands early. Guest code
-/// running outside a host call has no deadline and is stopped.
+/// deadline beyond one late tick, and a cutoff never lands early. Every guest
+/// entry sets a deadline first, so a guest running with none is stopped.
 fn on_epoch(deadline: Option<Instant>, now: Instant) -> UpdateDeadline {
     match deadline {
         Some(deadline) if now < deadline => UpdateDeadline::Continue(1),

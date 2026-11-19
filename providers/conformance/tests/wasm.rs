@@ -302,6 +302,30 @@ fn the_compile_cache_hits_on_reload_and_misses_on_new_bytes() {
 }
 
 #[test]
+fn concurrent_uncached_loads_share_one_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = WasmRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+    let loads: Vec<_> = (0..4)
+        .map(|_| {
+            let runtime = Arc::clone(&runtime);
+            std::thread::spawn(move || {
+                runtime
+                    .load(PNG_GUEST, WasmConfig::default())
+                    .map(|wasm| wasm.info().id.clone())
+            })
+        })
+        .collect();
+    for load in loads {
+        assert_eq!(load.join().unwrap().unwrap(), "org.leafturn.png");
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "one artifact, no stray temporaries"
+    );
+}
+
+#[test]
 fn guest_limits_too_tight_for_the_component_fail_at_load() {
     let runtime = runtime();
     let mut config = WasmConfig::default();
