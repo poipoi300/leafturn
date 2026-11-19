@@ -256,6 +256,33 @@
       "obsolete": null
     },
     {
+      "path": "System.DestinationFolderCollection",
+      "type": "opaque",
+      "kind": "opaque",
+      "enum": null,
+      "nullable": false,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": null
+    },
+    {
+      "path": "System.DestinationFodlerCollection",
+      "type": "opaque",
+      "kind": "opaque",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": "DestinationFolderCollection",
+        "since": 41,
+        "forwards_to": "DestinationFolderCollection",
+        "forwards_null": "default"
+      }
+    },
+    {
       "path": "System.ArchiveCopyPolicy",
       "type": "ArchivePolicy",
       "kind": "enum",
@@ -300,7 +327,8 @@
       "obsolete": {
         "alternative": "StringComparerType",
         "since": 44,
-        "forwards_to": null
+        "forwards_to": null,
+        "forwards_null": null
       }
     },
     {
@@ -326,7 +354,8 @@
       "obsolete": {
         "alternative": "IsHiddenFileVisible",
         "since": 41,
-        "forwards_to": "IsHiddenFileVisible"
+        "forwards_to": "IsHiddenFileVisible",
+        "forwards_null": "assign"
       }
     },
     {
@@ -594,7 +623,8 @@
       "obsolete": {
         "alternative": null,
         "since": 45,
-        "forwards_to": null
+        "forwards_to": null,
+        "forwards_null": null
       }
     },
     {
@@ -642,7 +672,8 @@
       "obsolete": {
         "alternative": null,
         "since": 42,
-        "forwards_to": "ViewOrigin"
+        "forwards_to": "ViewOrigin",
+        "forwards_null": "assign"
       }
     },
     {
@@ -657,7 +688,8 @@
       "obsolete": {
         "alternative": "MovementConstraint",
         "since": 46,
-        "forwards_to": null
+        "forwards_to": null,
+        "forwards_null": null
       }
     },
     {
@@ -672,7 +704,8 @@
       "obsolete": {
         "alternative": "MovementConstraint",
         "since": 46,
-        "forwards_to": null
+        "forwards_to": null,
+        "forwards_null": null
       }
     },
     {
@@ -751,6 +784,22 @@
       "default_expr": null,
       "json": "rw",
       "obsolete": null
+    },
+    {
+      "path": "Book.TerminalSuond",
+      "type": "string",
+      "kind": "string",
+      "enum": null,
+      "nullable": true,
+      "default": null,
+      "default_expr": null,
+      "json": "rw",
+      "obsolete": {
+        "alternative": "TerminalSound",
+        "since": 40,
+        "forwards_to": "TerminalSound",
+        "forwards_null": "assign"
+      }
     },
     {
       "path": "BookSetting",
@@ -1226,7 +1275,8 @@
       "obsolete": {
         "alternative": "Playlist",
         "since": 39,
-        "forwards_to": null
+        "forwards_to": null,
+        "forwards_null": null
       }
     },
     {
@@ -1241,7 +1291,8 @@
       "obsolete": {
         "alternative": null,
         "since": 46,
-        "forwards_to": null
+        "forwards_to": null,
+        "forwards_null": null
       }
     },
     {
@@ -1267,7 +1318,8 @@
       "obsolete": {
         "alternative": "WindowTitle",
         "since": 39,
-        "forwards_to": "WindowTitle"
+        "forwards_to": "WindowTitle",
+        "forwards_null": "keep"
       }
     }
   ],

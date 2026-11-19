@@ -105,6 +105,27 @@ pub(crate) struct ScriptHeader {
     arguments: String,
 }
 
+/// Decodes a script file as upstream's `StreamReader` does: a UTF-8 or
+/// UTF-16 byte-order mark selects the encoding and is not part of the text;
+/// without one the bytes are UTF-8, with invalid sequences replaced.
+pub(crate) fn decode_script(bytes: &[u8]) -> String {
+    let utf16 = |body: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| unit(pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xEF, 0xBB, 0xBF, body @ ..] => String::from_utf8_lossy(body).into_owned(),
+        [0xFF, 0xFE, body @ ..] => utf16(body, u16::from_le_bytes),
+        [0xFE, 0xFF, body @ ..] => utf16(body, u16::from_be_bytes),
+        body => String::from_utf8_lossy(body).into_owned(),
+    }
+}
+
 /// Parses `// @shortcutkey Ctrl+1` style lines as `ScriptCommandSource.Create`
 /// does: tags are case-insensitive, and reading stops at the first code line
 /// after a comment.
@@ -506,7 +527,7 @@ pub(crate) fn read_keymap(
                 .insert(name.clone(), StagedCommand { origin, binding });
         }
     }
-    report.count("command bindings changed", keymap.commands.len());
+    report.count("command bindings staged", keymap.commands.len());
     report.count("scripts (disabled until reviewed)", keymap.scripts.len());
     report_gesture_conflicts(&resolver.defaults, &keymap, report);
 
@@ -640,6 +661,27 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_order_mark_selects_the_encoding_and_does_not_hide_the_first_line() {
+        let text = "// @shortcutkey F1\n";
+        let utf16 = |unit: fn(u16) -> [u8; 2], mark: [u8; 2]| {
+            let mut bytes = mark.to_vec();
+            bytes.extend(text.encode_utf16().flat_map(unit));
+            bytes
+        };
+        let mut with_mark = vec![0xEF, 0xBB, 0xBF];
+        with_mark.extend(text.bytes());
+        for bytes in [
+            text.as_bytes().to_vec(),
+            with_mark,
+            utf16(u16::to_le_bytes, [0xFF, 0xFE]),
+            utf16(u16::to_be_bytes, [0xFE, 0xFF]),
+        ] {
+            assert_eq!(parse_script_header(&decode_script(&bytes)).shortcut, "F1");
+        }
+        assert_eq!(decode_script(b"caf\xE9"), "caf\u{FFFD}");
+    }
+
+    #[test]
     fn input_scheme_and_read_order_presets_change_the_defaults() {
         let schema = mini();
         let standard = preset_defaults(&schema, "TypeA", false);
@@ -698,7 +740,7 @@ mod tests {
             }
         );
         assert!(report.unmapped.is_empty());
-        assert_eq!(report.counts["command bindings changed"], 2);
+        assert_eq!(report.counts["command bindings staged"], 2);
     }
 
     #[test]

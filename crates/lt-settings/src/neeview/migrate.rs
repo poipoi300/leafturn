@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::commands::{default_parameter, split_clone};
 use super::format::FormatVersion;
 use super::report::Report;
-use super::schema::{JsonAccess, Schema};
+use super::schema::{JsonAccess, NullForward, Schema};
 use super::source::USER_SETTING;
 
 const RENAMES_38: [(&str, &str); 3] = [
@@ -235,17 +235,38 @@ impl Document<'_> {
         }
     }
 
-    /// The parameter properties of a command, in either spelling.
-    fn parameter_properties(&mut self, command: &str) -> Option<&mut Map<String, Value>> {
+    /// The properties of a command's parameter when it is of the given type,
+    /// in either spelling: `{"$type": <discriminator>, …}` or the older
+    /// `{"Type": <class>, "Value": {…}}`. Upstream's steps test the type the
+    /// same way before touching the parameter.
+    fn parameter_properties(
+        &mut self,
+        command: &str,
+        discriminator: &str,
+    ) -> Option<&mut Map<String, Value>> {
+        let class = self
+            .schema
+            .parameters
+            .get(discriminator)
+            .map(|parameter| parameter.class.clone());
         let parameter = self
             .commands()?
             .get_mut(command)?
             .get_mut("Parameter")?
             .as_object_mut()?;
-        if parameter.contains_key("Value") && parameter.contains_key("Type") {
+        let tag = |name: &str| {
+            parameter
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        if let Some(found) = tag("$type") {
+            return (found == discriminator).then_some(parameter);
+        }
+        if class.is_some() && tag("Type") == class {
             return parameter.get_mut("Value")?.as_object_mut();
         }
-        Some(parameter)
+        None
     }
 }
 
@@ -259,6 +280,15 @@ const CONVERTING_FORWARDS: [(&str, &str, &str, &str); 1] = [(
     "Native",
 )];
 
+/// How a retired property's value reaches its successor.
+#[derive(Clone, Copy)]
+enum Forward {
+    /// Unchanged, with the setter's own treatment of `null`.
+    Plain(NullForward),
+    /// A boolean choosing between two members of the successor's enumeration.
+    Flag { on: &'static str, off: &'static str },
+}
+
 /// Folds every retired property whose setter hands its value on unchanged
 /// into the successor, whatever the file's version: `WindowTittle` into
 /// `WindowTitle`, for instance. Those setters run as the file is read, so
@@ -269,7 +299,8 @@ const CONVERTING_FORWARDS: [(&str, &str, &str, &str); 1] = [(
 fn fold_aliases(document: &mut Document<'_>, report: &mut Report) {
     let schema = document.schema;
     let plain = schema.config.iter().filter_map(|(path, property)| {
-        let target = property.obsolete.as_ref()?.forwards_to.as_ref()?;
+        let retired = property.obsolete.as_ref()?;
+        let (target, on_null) = (retired.forwards_to.as_ref()?, retired.forwards_null?);
         let successor = match path.rsplit_once('.') {
             Some((parents, _)) => format!("{parents}.{target}"),
             None => target.clone(),
@@ -279,16 +310,20 @@ fn fold_aliases(document: &mut Document<'_>, report: &mut Report) {
         let forwards = property.json != JsonAccess::None
             && successor != *path
             && schema.config.contains_key(&successor);
-        forwards.then_some((path.clone(), successor, None))
+        forwards.then_some((path.clone(), successor, Forward::Plain(on_null)))
     });
     let converting = CONVERTING_FORWARDS
         .iter()
         .map(|&(retired, successor, on, off)| {
-            (retired.to_owned(), successor.to_owned(), Some((on, off)))
+            (
+                retired.to_owned(),
+                successor.to_owned(),
+                Forward::Flag { on, off },
+            )
         });
     let forwards: Vec<_> = plain.chain(converting).collect();
 
-    for (retired_path, successor_path, members) in forwards {
+    for (retired_path, successor_path, forward) in forwards {
         let (parents, name) = retired_path
             .rsplit_once('.')
             .map_or(("", retired_path.as_str()), |(parents, name)| {
@@ -312,13 +347,28 @@ fn fold_aliases(document: &mut Document<'_>, report: &mut Report) {
         let (Some(retired_at), successor_at) = (position(name), position(successor)) else {
             continue;
         };
-        let forwarded = match (members, parent.get(name)) {
-            (None, Some(value)) => value.clone(),
-            (Some((on, off)), Some(Value::Bool(flag))) => Value::from(if *flag { on } else { off }),
+        // `None`: the successor falls back to its default, which in a file
+        // of differences means it is absent.
+        let forwarded = match (forward, parent.get(name)) {
+            (Forward::Plain(NullForward::Keep), Some(Value::Null)) => {
+                parent.shift_remove(name);
+                continue;
+            }
+            (Forward::Plain(NullForward::Default), Some(Value::Null)) => None,
+            (Forward::Plain(_), Some(value)) => Some(value.clone()),
+            (Forward::Flag { on, off }, Some(Value::Bool(flag))) => {
+                Some(Value::from(if *flag { on } else { off }))
+            }
             // Not a boolean: upstream would refuse the file; the reader reports it.
             _ => continue,
         };
         parent.shift_remove(name);
+        let Some(forwarded) = forwarded else {
+            if successor_at.is_some_and(|successor_at| retired_at > successor_at) {
+                parent.shift_remove(successor);
+            }
+            continue;
+        };
         let Some(current) = parent.get(successor) else {
             parent.insert(successor.to_owned(), forwarded);
             continue;
@@ -431,13 +481,17 @@ pub(crate) fn migrate(
     // both whenever that parameter is present, so a policy the old file
     // omitted arrives as the enumeration's first member, not as the 46.3
     // default.
-    if format.before(42, 0, 6) && document.parameter_properties("CopyFile").is_some() {
+    if format.before(42, 0, 6)
+        && document
+            .parameter_properties("CopyFile", "CopyFile")
+            .is_some()
+    {
         for (legacy, target) in [
             ("ArchivePolicy", "System.ArchiveCopyPolicy"),
             ("TextCopyPolicy", "System.TextCopyPolicy"),
         ] {
             let moved = document
-                .parameter_properties("CopyFile")
+                .parameter_properties("CopyFile", "CopyFile")
                 .and_then(|properties| properties.shift_remove(legacy));
             let first_member = schema
                 .config
@@ -477,7 +531,9 @@ pub(crate) fn migrate(
                     .fold(text.to_owned(), |text, (old, new)| text.replace(old, new))
             });
         }
-        if let Some(properties) = document.parameter_properties("OpenExternalApp") {
+        if let Some(properties) =
+            document.parameter_properties("OpenExternalApp", "OpenExternalApp")
+        {
             for (name, placeholders) in [
                 ("Command", &["NeeView"][..]),
                 ("Parameter", &["File", "Uri"][..]),
@@ -491,7 +547,7 @@ pub(crate) fn migrate(
             }
         }
         let export = document
-            .parameter_properties("ExportImageAs")
+            .parameter_properties("ExportImageAs", "ExportImageAs")
             .map(std::mem::take);
         if let Some(mut export) = export {
             for name in ["ExportFolder", "QualityLevel"] {
@@ -870,6 +926,47 @@ mod tests {
         );
         assert_eq!(report.conflicts.len(), 2);
 
+        // Null follows the setter: a guarded one keeps the successor, a
+        // coalescing one resets it, a bare one passes null on.
+        let kept = fold(
+            json!({ "Config": { "WindowTitle": { "WindowTitleFormat1": "new" }, "WindowTittle": null } }),
+            &mut report,
+        );
+        assert_eq!(
+            kept["Config"],
+            json!({ "WindowTitle": { "WindowTitleFormat1": "new" } })
+        );
+        let reset = fold(
+            json!({ "Config": { "System": { "DestinationFolderCollection": [1], "DestinationFodlerCollection": null } } }),
+            &mut report,
+        );
+        assert_eq!(reset["Config"]["System"], json!({}));
+        let reset_then_set = fold(
+            json!({ "Config": { "System": { "DestinationFodlerCollection": null, "DestinationFolderCollection": [1] } } }),
+            &mut report,
+        );
+        assert_eq!(
+            reset_then_set["Config"]["System"],
+            json!({ "DestinationFolderCollection": [1] })
+        );
+        let passed_on = fold(
+            json!({ "Config": { "Book": { "TerminalSuond": null, "TerminalSound": "a.wav" } } }),
+            &mut report,
+        );
+        assert_eq!(
+            passed_on["Config"]["Book"],
+            json!({ "TerminalSound": "a.wav" })
+        );
+        let passed_on_last = fold(
+            json!({ "Config": { "Book": { "TerminalSound": "a.wav", "TerminalSuond": null } } }),
+            &mut report,
+        );
+        assert_eq!(
+            passed_on_last["Config"]["Book"],
+            json!({ "TerminalSound": null })
+        );
+        assert_eq!(report.conflicts.len(), 4);
+
         // A setter that does not hand the value on is not a forward; the value stays for the reader to report.
         let mismatched = fold(
             json!({ "Config": { "View": { "IsLimitMove": false } } }),
@@ -891,6 +988,25 @@ mod tests {
         );
         assert_eq!(typed["Config"]["System"]["ArchiveCopyPolicy"], "None");
         assert_eq!(typed["Config"]["System"]["TextCopyPolicy"], "OriginalPath");
+
+        // Upstream moves the policies only out of a `CopyFile` parameter.
+        for foreign in [
+            json!({ "$type": "Reversible", "ArchivePolicy": "SendArchivePath" }),
+            json!({ "Type": "ReversibleCommandParameter", "Value": { "ArchivePolicy": "SendArchivePath" } }),
+            json!({ "ArchivePolicy": "SendArchivePath" }),
+        ] {
+            let other_type = migrated(
+                "41.3.0",
+                json!({
+                    "Config": { "System": { "ArchiveCopyPolicy": "SendArchiveFile" } },
+                    "Commands": { "CopyFile": { "Parameter": foreign } }
+                }),
+            );
+            assert_eq!(
+                other_type["Config"]["System"],
+                json!({ "ArchiveCopyPolicy": "SendArchiveFile" })
+            );
+        }
 
         let without_parameter = migrated("41.3.0", json!({ "Commands": { "CopyFile": {} } }));
         assert_eq!(without_parameter["Config"].get("System"), None);

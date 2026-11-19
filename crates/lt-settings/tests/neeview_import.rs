@@ -129,7 +129,7 @@ fn current_profile_stages_every_file_with_nothing_lost_but_the_search_history() 
         [
             ("bookmark folders", 2),
             ("bookmarks", 4),
-            ("command bindings changed", 8),
+            ("command bindings staged", 8),
             ("drag actions changed", 1),
             ("folder states", 3),
             ("history entries", 4),
@@ -815,9 +815,10 @@ fn files_that_disagree_are_reported_and_resolved_as_neeview_would() {
 }
 
 #[test]
-fn page_marks_without_a_usable_book_path_are_reported() {
+fn page_marks_keep_the_files_spelling_and_unusable_ones_are_reported() {
     let pagemark = json!({ "Format": "NeeView.Pagemark/38.0.0", "Nodes": { "Children": [
-        { "Path": "D:\\a.zip", "EntryName": "001.jpg" },
+        { "Path": "\\\\NAS\\Comics\\Album.zip\\", "EntryName": "/001.jpg" },
+        { "Path": "D:\\book.zip" },
         { "Path": "bookmark:x", "EntryName": "001.jpg" },
         { "EntryName": "orphan.jpg" }
     ]}});
@@ -826,9 +827,65 @@ fn page_marks_without_a_usable_book_path_are_reported() {
         pagemark.to_string().into_bytes(),
     )]);
     let plan = dry_run(&profile, &mini_schema(), &no_map(), None).unwrap();
-    assert_eq!(plan.records.playlists["Pagemark.nvpls"].len(), 1);
-    assert_eq!(plan.report.counts["page marks"], 1);
+    let marks: Vec<_> = plan.records.playlists["Pagemark.nvpls"]
+        .iter()
+        .map(|item| item.target.0.as_str())
+        .collect();
+    assert_eq!(marks, [r"\\nas\comics\Album.zip\001.jpg", r"D:\book.zip"]);
+    assert_eq!(
+        plan.records.locations[&key(r"\\nas\comics\Album.zip\001.jpg")].original,
+        r"\\NAS\Comics\Album.zip\001.jpg",
+        "the spelling in the file, not the normalised key"
+    );
+    assert_eq!(plan.report.counts["page marks"], 2);
     assert_eq!(plan.report.unmapped.len(), 2);
+}
+
+#[test]
+fn a_children_member_that_is_not_a_list_is_reported_in_every_tree() {
+    let bookmark = json!({ "Format": "NeeView.Bookmark/46.3.0", "Nodes": { "Children": [
+        { "Path": "D:\\a.zip", "Children": {} }
+    ]}});
+    let quick = json!({ "Format": "NeeView.QuickAccess/46.3.0", "Items": [
+        { "Path": "D:\\Manga", "Children": 3 }
+    ]});
+    let pagemark = json!({ "Format": "NeeView.Pagemark/38.0.0", "Nodes": { "Children": [
+        { "Path": "D:\\a.zip", "EntryName": "001.jpg", "Children": "none" }
+    ]}});
+    let profile = Profile::from_files([
+        (
+            "Bookmark.json".to_owned(),
+            bookmark.to_string().into_bytes(),
+        ),
+        ("QuicAccess.json".to_owned(), quick.to_string().into_bytes()),
+        (
+            "Pagemark.json".to_owned(),
+            pagemark.to_string().into_bytes(),
+        ),
+    ]);
+    let plan = dry_run(&profile, &mini_schema(), &no_map(), None).unwrap();
+    let found: Vec<_> = plan
+        .report
+        .unmapped
+        .iter()
+        .map(|unmapped| {
+            (
+                unmapped.file.as_str(),
+                unmapped.at.as_str(),
+                unmapped.why.clone(),
+            )
+        })
+        .collect();
+    let list = Why::WrongType { expected: "a list" };
+    assert_eq!(
+        found,
+        [
+            ("Bookmark.json", "Nodes.Children[0].Children", list.clone()),
+            ("QuicAccess.json", "Items[0].Children", list.clone()),
+            ("Pagemark.json", "Nodes.Children[0].Children", list),
+        ]
+    );
+    assert_eq!(plan.records.bookmarks.len(), 1);
 }
 
 #[test]

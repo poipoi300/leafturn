@@ -116,6 +116,25 @@ fn objects<'v>(
     found
 }
 
+/// Whether a tree node is a folder: upstream's nodes are folders exactly
+/// when `Children` is a list. A `Children` of any other type is reported.
+fn is_folder(node: &Map<String, Value>, file: &str, at: &str, report: &mut Report) -> bool {
+    match node.get("Children") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(_)) => true,
+        Some(other) => {
+            let expected = "a list";
+            report.unmapped(
+                file,
+                format!("{at}.Children"),
+                other,
+                Why::WrongType { expected },
+            );
+            false
+        }
+    }
+}
+
 /// Reads an optional date property: absent is `default(DateTime)`, a date
 /// without offset is reported and treated the same.
 fn instant(
@@ -315,7 +334,7 @@ fn read_bookmark_children(
         let at = format!("{list}[{index}]");
         let mut entry_time = instant(node, "EntryTime", BOOKMARK, &at, &mut stage.report);
 
-        if node.get("Children").is_some_and(Value::is_array) {
+        if is_folder(node, BOOKMARK, &at, &mut stage.report) {
             let mut path = folder.to_vec();
             path.push(text(node, "Name").unwrap_or_default().to_owned());
             let color = text(node, "Color").map(str::to_owned);
@@ -539,7 +558,7 @@ fn read_quick_access_children(
 ) {
     for (index, node) in objects(parent, list, file, at, &mut stage.report) {
         let at = format!("{at}[{index}]");
-        if node.get("Children").is_some_and(Value::is_array) {
+        if is_folder(node, file, &at, &mut stage.report) {
             let mut path = folder.to_vec();
             path.push(text(node, "Name").unwrap_or_default().to_owned());
             if stage
@@ -677,18 +696,26 @@ fn read_pagemark_node(
     items: &mut Vec<PlaylistItem>,
     stage: &mut Stage<'_>,
 ) {
-    if node.get("Children").is_some_and(Value::is_array) {
+    if is_folder(node, PAGEMARK, at, &mut stage.report) {
         let list = format!("{at}.Children");
         for (index, child) in objects(node, "Children", PAGEMARK, &list, &mut stage.report) {
             read_pagemark_node(child, &format!("{list}[{index}]"), items, stage);
         }
         return;
     }
+    // `LoosePath.Combine(Path, EntryName)`, on the spelling the file has, so
+    // that spelling is what gets recorded for relinking.
     let page = text(node, "Path")
-        .and_then(Location::parse)
-        .filter(|book| book.scheme == Scheme::File)
-        .and_then(|book| book.join(text(node, "EntryName").unwrap_or_default()))
-        .and_then(|page| stage.locate(&page.key.0));
+        .filter(|book| Location::parse(book).is_some_and(|book| book.scheme == Scheme::File))
+        .map(|book| match text(node, "EntryName").unwrap_or_default() {
+            "" => book.to_owned(),
+            entry => format!(
+                "{}\\{}",
+                book.trim_end_matches(['\\', '/']),
+                entry.trim_start_matches(['\\', '/'])
+            ),
+        })
+        .and_then(|page| stage.locate(&page));
     match page {
         Some(location) => items.push(PlaylistItem {
             target: location.key,

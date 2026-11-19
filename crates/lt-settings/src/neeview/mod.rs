@@ -229,7 +229,7 @@ pub fn dry_run(
             let stem = name.strip_suffix(SCRIPT_EXTENSION)?;
             Some((
                 stem.to_owned(),
-                commands::parse_script_header(&String::from_utf8_lossy(bytes)),
+                commands::parse_script_header(&commands::decode_script(bytes)),
             ))
         })
         .collect();

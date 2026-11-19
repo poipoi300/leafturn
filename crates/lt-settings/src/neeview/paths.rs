@@ -123,16 +123,6 @@ impl Location {
             root,
         })
     }
-
-    /// The same location with further path components appended.
-    #[must_use]
-    pub fn join(&self, member: &str) -> Option<Self> {
-        Self::parse(&format!(
-            "{}\\{}",
-            self.path.trim_end_matches('\\'),
-            member.trim_start_matches(['\\', '/'])
-        ))
-    }
 }
 
 fn normalize_file(trimmed: &str) -> (String, Root) {
@@ -434,19 +424,6 @@ mod tests {
         let relative = Location::parse(r"sub\001.jpg").unwrap();
         assert_eq!(relative.root, Root::None);
         assert_eq!(Location::parse(r"\\lonely").unwrap().root, Root::None);
-    }
-
-    #[test]
-    fn join_appends_archive_members() {
-        let book = Location::parse(r"D:\a.zip").unwrap();
-        assert_eq!(
-            book.join(r"ch1\001.jpg").unwrap().key.0,
-            r"D:\a.zip\ch1\001.jpg"
-        );
-        assert_eq!(
-            Location::parse("c:").unwrap().join("x").unwrap().key.0,
-            r"C:\x"
-        );
     }
 
     #[test]

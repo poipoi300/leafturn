@@ -40,6 +40,18 @@ pub enum JsonAccess {
     None,
 }
 
+/// What a forwarding setter does when the file gives `null`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NullForward {
+    /// The successor becomes null.
+    Assign,
+    /// The successor keeps its value.
+    Keep,
+    /// The successor becomes a fresh default.
+    Default,
+}
+
 /// A property 46.3 keeps only for old files or scripts.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Obsolete {
@@ -50,6 +62,8 @@ pub struct Obsolete {
     /// The sibling its setter assigns the value to unchanged. Absent when
     /// the setter converts or ignores the value.
     pub forwards_to: Option<String>,
+    /// What that setter does with `null`.
+    pub forwards_null: Option<NullForward>,
 }
 
 /// Type and default of a value.
