@@ -356,6 +356,14 @@ fn multi_disk_archives_are_unsupported() {
 }
 
 #[test]
+fn a_zip_with_bytes_before_it_is_refused_instead_of_misread() {
+    let mut bytes = b"MZ self-extractor stub".to_vec();
+    bytes.extend(sample());
+    let error = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap_err();
+    assert!(matches!(error, ZipError::Corrupt(_)), "{error}");
+}
+
+#[test]
 fn a_zip64_locator_pointing_outside_the_archive_is_corrupt() {
     let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
     zip.add(spec(b"a"), b"1").unwrap();
