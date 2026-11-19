@@ -5,7 +5,14 @@ all-features = true
 yanked = "deny"
 
 [licenses]
-allow = ["MIT", "Apache-2.0"]
+# 2026-11-19, gpui-kit =0.10.0, default features, all targets. The locked
+# scratch crate passed cargo-deny with the SPDX terms listed below.
+# GPL/LGPL alternatives need no exception. For MPL files, ship notices
+# and tell binary recipients where to obtain the covered source.
+allow = [
+    "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0",
+    "ISC", "MIT", "MPL-2.0", "Unicode-3.0", "Zlib",
+]
 
 [bans]
 multiple-versions = "warn"
