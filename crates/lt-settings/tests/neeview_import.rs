@@ -782,6 +782,36 @@ fn nulls_neeview_reads_as_unset_do_not_make_it_refuse_the_file() {
 }
 
 #[test]
+fn a_null_enumeration_reads_as_its_zero_member() {
+    let profile = Profile::from_files([(
+        "UserSetting.json".to_owned(),
+        br#"{ "Format": "NeeView/46.3.0",
+            "Config": { "Book": { "Orientation": null }, "History": { "LimitSize": 111 } } }"#
+            .to_vec(),
+    )]);
+    let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+    assert!(plan.whole.settings, "{:?}", plan.report.notes);
+    assert_eq!(plan.settings.values["History.LimitSize"], json!(111));
+    assert_eq!(
+        plan.settings.values["Book.Orientation"],
+        json!("Horizontal")
+    );
+    assert_eq!(
+        plan.report
+            .unmapped
+            .iter()
+            .map(|unmapped| (unmapped.at.as_str(), unmapped.why.clone()))
+            .collect::<Vec<_>>(),
+        [(
+            "Config.Book.Orientation",
+            Why::UnknownEnumValue {
+                fallback: "Horizontal".to_owned()
+            }
+        )]
+    );
+}
+
+#[test]
 fn a_script_folder_read_again_keeps_the_bindings_the_user_set() {
     let earlier = import(&[
         (

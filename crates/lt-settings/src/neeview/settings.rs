@@ -35,7 +35,10 @@ pub(crate) fn check(
         return match expected.kind {
             _ if expected.nullable => Ok(()),
             Kind::String | Kind::Object | Kind::Opaque => Err((Why::NullReference, None)),
-            Kind::Bool | Kind::Int | Kind::Double | Kind::Enum => Err((
+            // `JsonEnumFuzzyConverter` is registered for every enumeration
+            // and reads what it cannot parse, null included, as the default.
+            Kind::Enum => Err(unknown_member(expected, schema)),
+            Kind::Bool | Kind::Int | Kind::Double => Err((
                 Why::WrongType {
                     expected: "a value, not null",
                 },
@@ -58,18 +61,25 @@ pub(crate) fn check(
             if schema.enum_has(enumeration, name) {
                 return Ok(());
             }
-            let fallback = schema.enum_zero(enumeration).unwrap_or_default().to_owned();
-            Err((
-                Why::UnknownEnumValue {
-                    fallback: fallback.clone(),
-                },
-                Some(Value::from(fallback)),
-            ))
+            Err(unknown_member(expected, schema))
         }
         Kind::Bool | Kind::Int | Kind::Double | Kind::String | Kind::Object | Kind::Opaque => {
             Ok(())
         }
     }
+}
+
+/// What a value outside an enumeration is reported as and read as: the
+/// enumeration's zero member, as upstream's converter does.
+fn unknown_member(expected: &ValueType, schema: &Schema) -> (Why, Option<Value>) {
+    let enumeration = expected.enumeration.as_deref().unwrap_or_default();
+    let fallback = schema.enum_zero(enumeration).unwrap_or_default().to_owned();
+    (
+        Why::UnknownEnumValue {
+            fallback: fallback.clone(),
+        },
+        Some(Value::from(fallback)),
+    )
 }
 
 /// Reads the `Config` object. Retired properties that forward to a successor
