@@ -465,6 +465,13 @@ enum UnitClass {
     Other,
 }
 
+/// Classifies one UTF-16 unit for [`approximate_unit_collation`].
+///
+/// The alphabetic and alphanumeric tests come from the toolchain's Unicode
+/// tables, so for characters Unicode adds or reclassifies this order can move
+/// between Rust releases, unlike the frozen upper-case table. That is
+/// acceptable only while the order is an approximation awaiting the Windows
+/// oracle; the replacement must be frozen.
 fn unit_class(unit: u16) -> UnitClass {
     let Some(c) = char::from_u32(u32::from(unit)) else {
         return UnitClass::Other;

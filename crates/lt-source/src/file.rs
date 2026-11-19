@@ -76,7 +76,7 @@ mod tests {
         (guard, source)
     }
 
-    /// A per-test file under the target directory, removed on drop.
+    /// A per-test file under the system temp directory, removed on drop.
     mod tempfile_guard {
         use std::path::{Path, PathBuf};
         use std::sync::atomic::{AtomicU64, Ordering};

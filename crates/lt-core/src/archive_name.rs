@@ -248,7 +248,10 @@ fn is_reserved_device_name(component: &str) -> bool {
         .map_or(component, |(stem, _)| stem)
         .trim_end_matches(' ')
         .to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     let Some(number) = stem
@@ -597,6 +600,8 @@ mod tests {
             ("Prn", "_Prn"),
             ("aux", "_aux"),
             ("NUL", "_NUL"),
+            ("CONIN$", "_CONIN$"),
+            ("conout$.txt", "_conout$.txt"),
             ("COM1", "_COM1"),
             ("com9", "_com9"),
             ("COM0", "_COM0"),
