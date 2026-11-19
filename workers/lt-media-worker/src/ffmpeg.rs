@@ -1,49 +1,582 @@
 //! The direct FFmpeg backend: libavformat, libavcodec, libswscale and
 //! libswresample driven by the worker's own threads.
+//!
+//! One demux thread reads packets and routes them to one decoder thread per
+//! kind (video, audio, subtitle) through bounded queues. Each decoder thread
+//! converts into the host's memory through [`Output`]: pictures to BGRA in a
+//! shared-memory slot, audio to interleaved `s16` in the PCM ring, subtitles
+//! to plain-text cues.
+//!
+//! # Seeks
+//!
+//! A seek or track change is a [`Request`]. The demuxer takes only the
+//! newest one, so a storm of seeks costs one restart. It empties the queues,
+//! leaves a flush marker in each (a new *serial*) and seeks the container to
+//! the keyframe at or before the target. Decoders flush their codecs at the
+//! marker and then, for an exact seek, decode forward and discard everything
+//! that ends before the target, so the first picture delivered is the one
+//! covering it and the first audio starts at it. Every unit of output carries
+//! the generation of the request that produced it; [`Output`] drops any that
+//! is no longer current.
+//!
+//! # Queue bounds and deadlock
+//!
+//! Audio drives the host's clock, so video decoding must never wait for
+//! audio that the demuxer cannot reach. The demuxer blocks on a full queue
+//! only while that stream's decoder is itself blocked on the host. If the
+//! video queue were full while the audio queue was empty, the clock would
+//! stop and nothing could move. That cannot happen while the container
+//! interleaves its streams within the smaller queue's capacity: the video
+//! queue holds [`VIDEO_BOUNDS`] and the audio queue [`AUDIO_BOUNDS`], which
+//! at 30 fps and 21 ms audio packets cover ten seconds or more of
+//! interleave, against the tens to hundreds of milliseconds real muxers use.
+//!
+//! # Not supported
+//!
+//! Playback speed ([`Backend::set_rate`] returns `Unsupported`; it needs a
+//! time-stretching filter), selecting another video track, hardware decoding
+//! (see [`HwPolicy`]), sample aspect ratios other than square, rotation
+//! metadata and bitmap subtitles.
 
-use std::sync::Arc;
+mod audio;
+mod convert;
+mod demux;
+mod queue;
+mod subtitle;
+mod units;
+mod video;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::thread::JoinHandle;
+
+use ffmpeg_next::format::context::StreamIo;
+use ffmpeg_next::format::stream::Disposition;
+use ffmpeg_next::{Error as FfError, Packet, codec, format, media};
 use lt_format_api::ProviderError;
-use lt_format_api::stream::{MediaInfo, SeekMode, StreamCaps, TrackKind};
-use lt_source::ByteSource;
+use lt_format_api::stream::{MediaInfo, SeekMode, StreamCaps, TrackInfo, TrackKind};
+use lt_source::{ByteSource, ReadAtCursor};
 
 use crate::backend::Backend;
 use crate::output::Output;
+use queue::{BoundedQueue, Bounds};
+
+/// The video queue: ten seconds of 60 fps packets, or 32 MiB.
+pub const VIDEO_BOUNDS: Bounds = Bounds {
+    items: 600,
+    bytes: 32 << 20,
+};
+
+/// The audio queue: about ten seconds of 21 ms packets, or 8 MiB.
+pub const AUDIO_BOUNDS: Bounds = Bounds {
+    items: 512,
+    bytes: 8 << 20,
+};
+
+/// The subtitle queue. Cues are tiny and the consumer never blocks.
+const SUBTITLE_BOUNDS: Bounds = Bounds {
+    items: 256,
+    bytes: 1 << 20,
+};
+
+/// Size of the buffer FFmpeg reads the source through.
+const IO_BUFFER: usize = 64 << 10;
+
+/// Consecutive unreadable packets after which the stream is declared corrupt.
+const MAX_CONSECUTIVE_BAD_PACKETS: u32 = 64;
+
+/// How video decoding may use hardware.
+///
+/// Only [`HwPolicy::Software`] exists. A hardware policy would attach a
+/// device context and a pixel-format callback to the decoder in
+/// [`HwPolicy::configure`], download frames to system memory before
+/// conversion, and fall back to software when the device refuses a stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HwPolicy {
+    /// Decode on the CPU.
+    #[default]
+    Software,
+}
+
+impl HwPolicy {
+    /// Prepares a video decoder context before it opens: every codec thread
+    /// the machine offers, with both frame and slice parallelism.
+    fn configure(self, context: &mut codec::Context) {
+        match self {
+            Self::Software => {
+                // SAFETY: the context is allocated and not yet opened, which
+                // is when these fields may be set.
+                unsafe {
+                    let raw = context.as_mut_ptr();
+                    (*raw).thread_count = 0;
+                    (*raw).thread_type =
+                        ffmpeg_next::ffi::FF_THREAD_FRAME | ffmpeg_next::ffi::FF_THREAD_SLICE;
+                }
+            }
+        }
+    }
+}
+
+/// A stream the decoder threads can open: codec parameters and time base.
+#[derive(Clone)]
+struct Track {
+    index: usize,
+    parameters: codec::Parameters,
+    time_base: (i32, i32),
+}
+
+/// What the demuxer tells a decoder, in order with the packets.
+enum Item {
+    /// Everything before this is obsolete; a new epoch begins.
+    Flush(Flush),
+    /// One compressed packet of epoch `serial`.
+    Packet { serial: u64, packet: Packet },
+    /// The container ended in epoch `serial`.
+    Eof { serial: u64 },
+}
+
+/// The start of an epoch.
+#[derive(Clone)]
+struct Flush {
+    serial: u64,
+    generation: u32,
+    target_us: i64,
+    exact: bool,
+    /// The stream this decoder should now decode; `None` turns it off.
+    track: Option<Track>,
+}
+
+/// A restart: a seek or a track change.
+#[derive(Clone, Copy, Debug)]
+struct Request {
+    generation: u32,
+    target_us: i64,
+    exact: bool,
+    audio: Option<usize>,
+    subtitle: Option<usize>,
+}
+
+/// Tells the host a generation has ended once every consumer of the epoch
+/// has drained.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    serial: u64,
+    generation: u32,
+    left: usize,
+}
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn arm(&self, serial: u64, generation: u32, consumers: usize) {
+        *self.lock() = GateState {
+            serial,
+            generation,
+            left: consumers,
+        };
+    }
+
+    /// One consumer finished epoch `serial`; returns the generation when it
+    /// was the last.
+    fn done(&self, serial: u64) -> Option<u32> {
+        let mut state = self.lock();
+        if state.serial != serial || state.left == 0 {
+            return None;
+        }
+        state.left -= 1;
+        (state.left == 0).then_some(state.generation)
+    }
+}
+
+/// What the threads share.
+struct Shared {
+    output: Output,
+    stop: AtomicBool,
+    /// A request is waiting; blocked producers give up.
+    pending: AtomicBool,
+    request: Mutex<Option<Request>>,
+    requested: Condvar,
+    video: BoundedQueue<Item>,
+    audio: BoundedQueue<Item>,
+    subtitle: BoundedQueue<Item>,
+    gate: Gate,
+}
+
+impl Shared {
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.output.is_shutdown()
+    }
+
+    fn request(&self) -> MutexGuard<'_, Option<Request>> {
+        self.request.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces any waiting request with `request`.
+    fn post(&self, request: Request) {
+        *self.request() = Some(request);
+        self.pending.store(true, Ordering::Release);
+        self.video.wake();
+        self.audio.wake();
+        self.subtitle.wake();
+        self.requested.notify_all();
+    }
+
+    fn take_request(&self) -> Option<Request> {
+        if !self.pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = self.request();
+        self.pending.store(false, Ordering::Release);
+        slot.take()
+    }
+
+    /// Waits until a request arrives or the stream stops.
+    fn wait_for_request(&self) {
+        let mut slot = self.request();
+        while slot.is_none() && !self.stopping() {
+            slot = self
+                .requested
+                .wait_timeout(slot, std::time::Duration::from_millis(25))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn shut(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.video.close();
+        self.audio.close();
+        self.subtitle.close();
+        self.requested.notify_all();
+    }
+}
+
+/// Everything `open` learned that `bind` needs.
+struct Opened {
+    input: format::context::Input,
+    start_us: i64,
+    video: Option<VideoStream>,
+    tracks: Vec<(TrackKind, Track)>,
+    default_audio: Option<usize>,
+    seekable: bool,
+}
+
+struct VideoStream {
+    track: Track,
+    frame_rate: (i32, i32),
+}
 
 /// The FFmpeg backend.
 #[derive(Default)]
 pub struct Ffmpeg {
-    _private: (),
+    opened: Option<Opened>,
+    running: Option<Running>,
+    hw: HwPolicy,
+}
+
+struct Running {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+    /// The tracks the decoders are following.
+    audio: Option<usize>,
+    subtitle: Option<usize>,
+    kinds: Vec<(TrackKind, usize)>,
+    video_index: Option<usize>,
+    audio_enabled: bool,
+    seekable: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // A decoder blocked on a slot or on ring space wakes on the output's
+        // shutdown, not on this backend's own flag.
+        self.shared.output.shutdown();
+        self.shared.shut();
+        for thread in self.threads.drain(..) {
+            // A decoder thread that panicked has already torn the stream
+            // down through the output; there is nothing to add.
+            let _ = thread.join();
+        }
+    }
+}
+
+fn init_library() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // Failure to initialise only repeats on every later call; the first
+        // open then reports the real error.
+        let _ = ffmpeg_next::init();
+        ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
+    });
+}
+
+/// Maps a failure to open or read a container onto the provider's errors.
+fn open_error(error: FfError) -> ProviderError {
+    match error {
+        // Nothing FFmpeg recognises as media, including a file cut before
+        // its index.
+        FfError::InvalidData | FfError::DemuxerNotFound | FfError::StreamNotFound => {
+            ProviderError::Unsupported
+        }
+        FfError::Eof => ProviderError::Truncated,
+        other => ProviderError::Corrupt(other.to_string()),
+    }
+}
+
+fn kind_of(medium: media::Type) -> Option<TrackKind> {
+    match medium {
+        media::Type::Video => Some(TrackKind::Video),
+        media::Type::Audio => Some(TrackKind::Audio),
+        media::Type::Subtitle => Some(TrackKind::Subtitle),
+        _ => None,
+    }
+}
+
+impl Ffmpeg {
+    fn restart(
+        &mut self,
+        generation: u32,
+        target_us: i64,
+        exact: bool,
+    ) -> Result<(), ProviderError> {
+        let running = self.running.as_ref().ok_or(ProviderError::SessionExpired)?;
+        if !running.seekable {
+            return Err(ProviderError::Unsupported);
+        }
+        running.shared.post(Request {
+            generation,
+            target_us,
+            exact,
+            audio: running.audio,
+            subtitle: running.subtitle,
+        });
+        Ok(())
+    }
 }
 
 impl Backend for Ffmpeg {
     fn library(&self) -> String {
-        "ffmpeg (not implemented yet)".into()
+        // SAFETY: avformat_version has no preconditions.
+        let version = unsafe { ffmpeg_next::ffi::avformat_version() };
+        format!(
+            "ffmpeg libavformat {}.{}.{}",
+            version >> 16,
+            (version >> 8) & 0xff,
+            version & 0xff
+        )
     }
 
     fn open(
         &mut self,
-        _source: Arc<dyn ByteSource>,
-        _name_hint: Option<&str>,
+        source: Arc<dyn ByteSource>,
+        name_hint: Option<&str>,
     ) -> Result<MediaInfo, ProviderError> {
-        Err(ProviderError::Unsupported)
+        init_library();
+        let length = source.len();
+        let io = StreamIo::from_read_seek_with_capacity(ReadAtCursor::new(source), IO_BUFFER)
+            .map_err(open_error)?;
+        let input = format::input_from_stream(io, name_hint, None).map_err(open_error)?;
+        let mut tracks = Vec::new();
+        let mut infos = Vec::new();
+        for stream in input.streams() {
+            let parameters = stream.parameters();
+            let Some(kind) = kind_of(parameters.medium()) else {
+                continue;
+            };
+            let disposition = stream.disposition();
+            if disposition.contains(Disposition::ATTACHED_PIC) {
+                continue;
+            }
+            let time_base = stream.time_base();
+            let track = Track {
+                index: stream.index(),
+                parameters: parameters.clone(),
+                time_base: (time_base.numerator(), time_base.denominator()),
+            };
+            let metadata = stream.metadata();
+            infos.push(TrackInfo {
+                kind,
+                id: u32::try_from(stream.index()).unwrap_or(u32::MAX),
+                codec: parameters.id().name().to_owned(),
+                language: metadata.get("language").map(str::to_owned),
+                title: metadata.get("title").map(str::to_owned),
+                default: disposition.contains(Disposition::DEFAULT),
+            });
+            tracks.push((kind, track));
+        }
+        let best_video = input.streams().best(media::Type::Video);
+        let video = best_video.as_ref().and_then(|stream| {
+            tracks
+                .iter()
+                .find(|(kind, track)| *kind == TrackKind::Video && track.index == stream.index())
+                .map(|(_, track)| VideoStream {
+                    track: track.clone(),
+                    frame_rate: {
+                        let rate = stream.avg_frame_rate();
+                        (rate.numerator(), rate.denominator())
+                    },
+                })
+        });
+        let (width, height) = video.as_ref().map_or((0, 0), |video| {
+            // SAFETY: the parameters are owned by `video.track`, valid here.
+            unsafe {
+                let raw = video.track.parameters.as_ptr();
+                (
+                    u32::try_from((*raw).width).unwrap_or(0),
+                    u32::try_from((*raw).height).unwrap_or(0),
+                )
+            }
+        });
+        let best_audio = input.streams().best(media::Type::Audio);
+        let default_audio = best_audio.as_ref().map(|stream| stream.index());
+        let default_audio =
+            default_audio.filter(|index| tracks.iter().any(|(_, track)| track.index == *index));
+        // SAFETY: the format context is valid for as long as `input` is.
+        let (start_us, container_duration, seekable) = unsafe {
+            let raw = input.as_ptr();
+            let start = (*raw).start_time;
+            let seekable = !(*raw).pb.is_null() && (*(*raw).pb).seekable != 0;
+            (
+                if start == units::NO_PTS { 0 } else { start },
+                (*raw).duration,
+                seekable,
+            )
+        };
+        if tracks.is_empty() {
+            return Err(ProviderError::Unsupported);
+        }
+        let info = MediaInfo {
+            container: input.format().name().to_owned(),
+            duration_us: (container_duration != units::NO_PTS && container_duration > 0)
+                .then_some(container_duration),
+            width,
+            height,
+            frame_rate_milli: video.as_ref().map_or(0, |video| {
+                units::rate_milli(video.frame_rate.0, video.frame_rate.1)
+            }),
+            seekable: seekable && length.is_some(),
+            tracks: infos,
+        };
+        self.opened = Some(Opened {
+            input,
+            start_us,
+            video,
+            tracks,
+            default_audio,
+            seekable: info.seekable,
+        });
+        Ok(info)
     }
 
-    fn bind(&mut self, _caps: &StreamCaps, _output: Output) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported)
+    fn bind(&mut self, caps: &StreamCaps, output: Output) -> Result<(), ProviderError> {
+        let opened = self.opened.take().ok_or(ProviderError::SessionExpired)?;
+        let audio_format = caps.audio;
+        let shared = Arc::new(Shared {
+            output,
+            stop: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            request: Mutex::new(None),
+            requested: Condvar::new(),
+            video: BoundedQueue::new(VIDEO_BOUNDS),
+            audio: BoundedQueue::new(AUDIO_BOUNDS),
+            subtitle: BoundedQueue::new(SUBTITLE_BOUNDS),
+            gate: Gate::default(),
+        });
+        let layout = *shared.output.layout();
+        let audio_index = audio_format.and(opened.default_audio);
+        let kinds: Vec<(TrackKind, usize)> = opened
+            .tracks
+            .iter()
+            .map(|(kind, track)| (*kind, track.index))
+            .collect();
+        let video_index = opened.video.as_ref().map(|video| video.track.index);
+        let mut threads = Vec::new();
+        let spawn = |name: &str, body: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(body)
+                .map_err(|error| ProviderError::Corrupt(format!("thread start: {error}")))
+        };
+        if let Some(stream) = &opened.video {
+            let config = video::Config {
+                decoder: video::open(&stream.track, self.hw)?,
+                time_base: stream.track.time_base,
+                start_us: opened.start_us,
+                max_box: (layout.max_width(), layout.max_height()),
+                max_fps: caps.max_fps,
+                frame_rate: stream.frame_rate,
+            };
+            let shared = Arc::clone(&shared);
+            threads.push(spawn(
+                "lt-ffmpeg-video",
+                Box::new(move || video::run(&shared, config)),
+            )?);
+        }
+        if let Some(format) = audio_format {
+            let shared = Arc::clone(&shared);
+            let start_us = opened.start_us;
+            threads.push(spawn(
+                "lt-ffmpeg-audio",
+                Box::new(move || audio::run(&shared, format, start_us)),
+            )?);
+        }
+        {
+            let shared = Arc::clone(&shared);
+            let start_us = opened.start_us;
+            threads.push(spawn(
+                "lt-ffmpeg-subtitle",
+                Box::new(move || subtitle::run(&shared, start_us)),
+            )?);
+        }
+        let plan = demux::Plan {
+            tracks: opened
+                .tracks
+                .iter()
+                .map(|(_, track)| (track.index, track.clone()))
+                .collect(),
+            start_us: opened.start_us,
+            video_index,
+            audio_thread: audio_format.is_some(),
+        };
+        let demux_shared = Arc::clone(&shared);
+        let input = opened.input;
+        threads.push(spawn(
+            "lt-ffmpeg-demux",
+            Box::new(move || demux::run(&demux_shared, input, &plan)),
+        )?);
+        shared.post(Request {
+            generation: 0,
+            target_us: 0,
+            exact: false,
+            audio: audio_index,
+            subtitle: None,
+        });
+        self.running = Some(Running {
+            shared,
+            threads,
+            audio: audio_index,
+            subtitle: None,
+            kinds,
+            video_index,
+            audio_enabled: audio_format.is_some(),
+            seekable: opened.seekable,
+        });
+        Ok(())
     }
 
     fn play(&mut self) {}
 
     fn pause(&mut self) {}
 
-    fn seek(
-        &mut self,
-        _generation: u32,
-        _pts_us: i64,
-        _mode: SeekMode,
-    ) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported)
+    fn seek(&mut self, generation: u32, pts_us: i64, mode: SeekMode) -> Result<(), ProviderError> {
+        self.restart(generation, pts_us, mode == SeekMode::Exact)
     }
 
     fn set_rate(&mut self, _milli: u32) -> Result<(), ProviderError> {
@@ -52,11 +585,88 @@ impl Backend for Ffmpeg {
 
     fn select_track(
         &mut self,
-        _generation: u32,
-        _kind: TrackKind,
-        _id: Option<u32>,
-        _pts_us: i64,
+        generation: u32,
+        kind: TrackKind,
+        id: Option<u32>,
+        pts_us: i64,
     ) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported)
+        let running = self.running.as_mut().ok_or(ProviderError::SessionExpired)?;
+        let chosen = match id {
+            None => None,
+            Some(id) => {
+                let index = usize::try_from(id).map_err(|_| ProviderError::Unsupported)?;
+                let known = running
+                    .kinds
+                    .iter()
+                    .any(|(known_kind, known_index)| *known_kind == kind && *known_index == index);
+                if !known {
+                    return Err(ProviderError::Unsupported);
+                }
+                Some(index)
+            }
+        };
+        match kind {
+            TrackKind::Video if chosen == running.video_index => {}
+            TrackKind::Video => return Err(ProviderError::Unsupported),
+            // A muted stream has no audio thread; its choice is moot.
+            TrackKind::Audio if !running.audio_enabled => {}
+            TrackKind::Audio => running.audio = chosen,
+            TrackKind::Subtitle => running.subtitle = chosen,
+        }
+        self.restart(generation, pts_us, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_hardware_policy_is_software() {
+        assert_eq!(HwPolicy::default(), HwPolicy::Software);
+        init_library();
+        let mut context = codec::Context::new();
+        HwPolicy::Software.configure(&mut context);
+        // SAFETY: reads fields of a context this test owns.
+        let (threads, kind) = unsafe {
+            let raw = context.as_ptr();
+            ((*raw).thread_count, (*raw).thread_type)
+        };
+        assert_eq!(threads, 0);
+        assert_eq!(
+            kind,
+            ffmpeg_next::ffi::FF_THREAD_FRAME | ffmpeg_next::ffi::FF_THREAD_SLICE
+        );
+    }
+
+    #[test]
+    fn container_failures_map_onto_provider_errors() {
+        assert_eq!(open_error(FfError::InvalidData), ProviderError::Unsupported);
+        assert_eq!(open_error(FfError::Eof), ProviderError::Truncated);
+        assert!(matches!(
+            open_error(FfError::Exit),
+            ProviderError::Corrupt(_)
+        ));
+    }
+
+    #[test]
+    fn only_audio_video_and_subtitle_streams_are_tracks() {
+        assert_eq!(kind_of(media::Type::Video), Some(TrackKind::Video));
+        assert_eq!(kind_of(media::Type::Audio), Some(TrackKind::Audio));
+        assert_eq!(kind_of(media::Type::Subtitle), Some(TrackKind::Subtitle));
+        assert_eq!(kind_of(media::Type::Data), None);
+        assert_eq!(kind_of(media::Type::Attachment), None);
+    }
+
+    #[test]
+    fn the_gate_reports_the_generation_once_the_last_consumer_finishes() {
+        let gate = Gate::default();
+        gate.arm(3, 7, 2);
+        assert_eq!(gate.done(2), None, "an older epoch is ignored");
+        assert_eq!(gate.done(3), None);
+        assert_eq!(gate.done(3), Some(7));
+        assert_eq!(gate.done(3), None, "reported only once");
+        gate.arm(4, 8, 0);
+        assert_eq!(gate.done(4), None);
     }
 }
