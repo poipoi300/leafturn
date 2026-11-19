@@ -170,13 +170,25 @@ pub fn plan(with_libarchive: bool) -> Vec<Invocation> {
     runs
 }
 
-/// Foreign archives (the RAR samples) read by every backend that might try.
-pub fn foreign_plan(rar_files: &[String], with_libarchive: bool) -> Vec<Invocation> {
+/// Foreign archives (the RAR samples, encrypted archives) read by every
+/// backend that might try, chosen by extension. `dir` is the directory under
+/// the fixtures root that holds `files`.
+pub fn foreign_plan(dir: &str, files: &[String], with_libarchive: bool) -> Vec<Invocation> {
     let mut runs = Vec::new();
-    for file in rar_files.iter().filter(|file| file.ends_with(".rar")) {
-        let path = format!("rar/{file}");
-        for backend in ["sevenz-rust2", "zip-crate"]
-            .into_iter()
+    for file in files {
+        let backends: &[&str] = if file.ends_with(".rar") {
+            &["sevenz-rust2", "zip-crate"]
+        } else if file.ends_with(".zip") {
+            &["own-zip", "zip-crate"]
+        } else if file.ends_with(".7z") {
+            &["sevenz-rust2"]
+        } else {
+            continue;
+        };
+        let path = format!("{dir}/{file}");
+        for backend in backends
+            .iter()
+            .copied()
             .chain(with_libarchive.then_some("libarchive-cp932"))
         {
             runs.push(inv(&["archive", backend, &path]));
@@ -299,10 +311,10 @@ mod tests {
     }
 
     #[test]
-    fn rar_samples_are_offered_to_every_reader() {
+    fn foreign_archives_are_offered_to_every_reader_that_might_open_them() {
         let files = vec!["a.rar".to_owned(), "rar-samples.manifest.json".to_owned()];
-        assert_eq!(foreign_plan(&files, false).len(), 2);
-        let with = foreign_plan(&files, true);
+        assert_eq!(foreign_plan("rar", &files, false).len(), 2);
+        let with = foreign_plan("rar", &files, true);
         assert_eq!(with.len(), 3);
         assert!(
             with.iter()

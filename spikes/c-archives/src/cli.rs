@@ -105,15 +105,20 @@ pub fn driver_main(args: Vec<String>) -> ExitCode {
     };
     let with_libarchive = cfg!(feature = "libarchive");
     let listed = |name: &str| list_names(&store.path(name));
-    let (damaged, rar) = match (listed("damaged"), listed("rar")) {
-        (Ok(damaged), Ok(rar)) => (damaged, rar),
-        (Err(error), _) | (_, Err(error)) => {
+    let (damaged, rar, encrypted) = match (listed("damaged"), listed("rar"), listed("encrypted")) {
+        (Ok(damaged), Ok(rar), Ok(encrypted)) => (damaged, rar, encrypted),
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
             return fail(&format!("cannot list fixtures: {error}"));
         }
     };
     let mut runs = matrix::plan(with_libarchive);
     runs.extend(matrix::damaged_plan(&damaged, with_libarchive));
-    runs.extend(matrix::foreign_plan(&rar, with_libarchive));
+    runs.extend(matrix::foreign_plan("rar", &rar, with_libarchive));
+    runs.extend(matrix::foreign_plan(
+        "encrypted",
+        &encrypted,
+        with_libarchive,
+    ));
     let runs = select(runs, filter);
     let mut write = |value: &Value| -> std::io::Result<()> {
         writeln!(results, "{value}")?;
