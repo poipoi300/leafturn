@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use lt_catalog::library::SourceFingerprint;
 use sha2::{Digest, Sha256};
+use zip::unstable::read::ZipIterable;
 
 /// `Config` and the command, menu, plugin and drag-action tables.
 pub const USER_SETTING: &str = "UserSetting.json";
@@ -167,6 +168,8 @@ impl Profile {
             .iter()
             .map(|&name| (name.to_owned(), directory.join(name)))
             .collect();
+        // Every directory entry counts, including names that are skipped.
+        let mut seen = 0;
         for (folder, _) in FOLDERS_READ {
             let folder_path = directory.join(folder);
             let entries = match fs::read_dir(&folder_path) {
@@ -184,7 +187,8 @@ impl Profile {
                     path: folder_path.clone(),
                     source,
                 })?;
-                if candidates.len() >= limits.entries {
+                seen += 1;
+                if seen > limits.entries {
                     return Err(SourceError::TooManyEntries);
                 }
                 if let Some(file_name) = entry.file_name().to_str() {
@@ -215,19 +219,24 @@ impl Profile {
     }
 
     fn from_zip_within(reader: impl Read + Seek, limits: Limits) -> Result<Self, SourceError> {
-        let mut archive = zip::ZipArchive::new(reader)?;
+        // The iterable reader takes the entry count from the end record and
+        // parses one central-directory header at a time, so the cap applies
+        // before anything is indexed and repeated names each count.
+        let mut archive = ZipIterable::try_new(reader, zip::read::Config::default())?;
         if archive.len() > limits.entries {
             return Err(SourceError::TooManyEntries);
         }
+        let entries = archive.files()?;
         let mut files = BTreeMap::new();
         let mut used = 0;
-        for index in 0..archive.len() {
-            let entry = archive.by_index(index)?;
+        while let Some(entry) = entries.next() {
+            let entry = entry?;
             let name = entry.name()?.replace('\\', "/");
             if !wanted(&name) {
                 continue;
             }
-            let bytes = read_limited(&name, entry, limits, &mut used)
+            let body = entry.with_reader(entries.reader_mut(), zip::ZipReadOptions::default())?;
+            let bytes = read_limited(&name, body, limits, &mut used)
                 .map_err(zip::result::ZipError::Io)??;
             files.insert(name, bytes);
         }
@@ -407,6 +416,12 @@ mod tests {
             Profile::from_zip_within(crowded, SMALL),
             Err(SourceError::TooManyEntries)
         ));
+        // Three entries are allowed; the limit is on entries, not on distinct names.
+        let exact = backup(&[("a", b""), ("History.json", b"12"), ("c", b"")]);
+        assert_eq!(
+            Profile::from_zip_within(exact, SMALL).unwrap().files.len(),
+            1
+        );
         assert_eq!(
             SourceError::TotalTooLarge.to_string(),
             "the save files together are larger than 536870912 bytes"
@@ -425,12 +440,20 @@ mod tests {
 
         fs::write(directory.path().join(BOOKMARK), b"12").unwrap();
         fs::create_dir(directory.path().join("Scripts")).unwrap();
-        for name in ["a.nvjs", "b.nvjs", "c.nvjs"] {
+        for name in ["a.nvjs", "b.txt", "c.nvjs"] {
             fs::write(directory.path().join("Scripts").join(name), b"").unwrap();
         }
-        assert!(matches!(
-            Profile::from_directory_within(directory.path(), SMALL),
-            Err(SourceError::TooManyEntries)
-        ));
+        let within = Profile::from_directory_within(directory.path(), SMALL).unwrap();
+        assert_eq!(within.folder("Scripts").count(), 2);
+
+        fs::create_dir(directory.path().join("Themes")).unwrap();
+        fs::write(directory.path().join("Themes").join("notes.txt"), b"").unwrap();
+        assert!(
+            matches!(
+                Profile::from_directory_within(directory.path(), SMALL),
+                Err(SourceError::TooManyEntries)
+            ),
+            "skipped names count too"
+        );
     }
 }

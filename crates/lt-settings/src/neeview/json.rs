@@ -36,6 +36,8 @@ pub enum JsonError {
 /// own and recurses per level, so the same bound is applied before it runs;
 /// the importer's own walks over the parsed tree rely on it too.
 const MAX_DEPTH: usize = 128;
+/// What ends a `//` comment for the relaxed reader (JSON5 line terminators).
+const LINE_TERMINATORS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
 
 /// The deepest nesting of `[` and `{` in JSON text, ignoring brackets inside
 /// strings and comments.
@@ -61,7 +63,7 @@ fn nesting_depth(text: &str) -> usize {
                 }
             }
             '/' if characters.peek() == Some(&'/') => {
-                characters.by_ref().find(|&ch| ch == '\n');
+                characters.by_ref().find(|ch| LINE_TERMINATORS.contains(ch));
             }
             '/' if characters.peek() == Some(&'*') => {
                 characters.next();
@@ -144,6 +146,15 @@ mod tests {
             2
         );
         assert_eq!(nesting_depth("[ // [[[\n /* {{{ * / [ */ {} ]"), 2);
+        for terminator in LINE_TERMINATORS {
+            let hidden = format!("// note{terminator}{}", "[".repeat(200));
+            assert_eq!(
+                nesting_depth(&hidden),
+                200,
+                "{terminator:?} ends a line comment"
+            );
+            assert!(matches!(parse(hidden.as_bytes()), Err(JsonError::TooDeep)));
+        }
         assert_eq!(nesting_depth("]]] [ \"unterminated [["), 1);
         assert_eq!(nesting_depth("[ /* unterminated {{"), 1);
     }
