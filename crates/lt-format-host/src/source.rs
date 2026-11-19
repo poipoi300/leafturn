@@ -1,9 +1,12 @@
 //! Host byte sources and per-session read metering.
 //!
-//! `lt-source` will own positional reads, spooling and quotas (spike C). Until
-//! its byte-source type lands, [`FileSource`] and [`MemorySource`] adapt files
-//! and buffers to the provider contract; the seam is [`ByteSource`] itself,
-//! so `lt-source` only needs to implement it.
+//! `lt-source` (spike C) owns the host's positional reads, with its own
+//! `lt_source::ByteSource`: `io::Result` reads, a seek class, no descriptor.
+//! It does not implement this crate's provider-facing [`ByteSource`], whose
+//! typed `ReadError` and read-only `descriptor()` mirror the WIT. Until an
+//! adapter in this module wraps `lt_source::ByteSource` (forwarding the
+//! descriptor of `lt_source::FileSource`, which does not expose one yet),
+//! [`FileSource`] and [`MemorySource`] adapt files and buffers directly.
 
 use std::fs::File;
 use std::sync::Arc;

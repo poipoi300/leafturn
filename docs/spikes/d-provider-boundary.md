@@ -33,9 +33,16 @@ wrapped with `wit-component` 0.263. `wasm32-wasip2` was not used: its std
 imports WASI, which the host deliberately refuses to link.
 
 `lt-source` seam: spike C owns `lt-source`, so it was not touched.
-`ByteSource` in `lt-format-api` is the seam. `lt-format-host::source`
-provides `FileSource` and `MemorySource` until `lt-source` implements the
-trait, including the optional `descriptor()` that workers receive.
+`ByteSource` in `lt-format-api` is the seam, and `lt-format-host::source`
+provides `FileSource` and `MemorySource` meanwhile.
+
+Spike C has since merged its own `lt_source::ByteSource`: `io::Result`
+reads, a seek class, `Send + Sync`, no descriptor. It does **not** implement
+the provider-facing trait. Two traits are right, because one is the host IO
+layer and the other mirrors the WIT, but they need an adapter in
+`lt-format-host::source`. The adapter maps IO errors to `ReadError` and
+forwards a read-only descriptor, which `lt_source::FileSource` does not expose
+yet. That adapter is listed below as a follow-up.
 
 ## Setup
 
@@ -295,7 +302,7 @@ product code. The public plugin ABI stays unfrozen.
 | --- | --- | --- |
 | Formats | PDFium worker on a machine with PDFium (paged `list` + page `decode`), against this WIT | the worker passes `providers/conformance` and the per-tile budget |
 | Formats | animated provider (GIF/APNG frames, host clock) | a third provider shape exists, so the freeze criterion is met |
-| Plugins | `open-member` / child sources in the WIT, with spike C's `lt-source` implementing `ByteSource` | the archive conformance case pages and extracts through it |
+| Plugins | adapter from `lt_source::ByteSource` to `lt_format_api::ByteSource` in `lt-format-host::source`, with `lt_source::FileSource` exposing its descriptor; then `open-member` / child sources in the WIT | the archive conformance case pages and extracts through it |
 | Plugins | Wasm worker that confines before starting Wasmtime and caps memory with a cgroup | `confinement.seccomp` reads true for the Wasm worker in the harness |
 | Platforms | macOS worker (`shm_open`, `SO_NOSIGPIPE`, Seatbelt or XPC) and Windows (`DuplicateHandle`, Job Object, restricted token) | the worker suite runs on those CI lanes |
 | Plugins | trust levels, manifest and hash enablement (PLAN §6.3): not built in this spike | an unsigned plugin starts disabled in the registry |

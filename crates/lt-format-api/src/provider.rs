@@ -19,9 +19,10 @@ pub const MAX_PROBE_HEAD: usize = 64 << 10;
 
 /// Host-provided input with bounded positional reads.
 ///
-/// `lt-source` owns the host's real sources; until its byte-source type
-/// lands, `lt-format-host` adapts files and memory directly. A worker
-/// executor needs an OS descriptor, so sources expose one when they have it.
+/// `lt-source` owns the host's real sources behind its own IO-level trait;
+/// `lt-format-host::source` adapts sources to this provider-facing one. A
+/// worker executor needs an OS descriptor, so sources expose one when they
+/// have it.
 #[expect(
     clippy::len_without_is_empty,
     reason = "mirrors WIT `len`, which may be unknown"
