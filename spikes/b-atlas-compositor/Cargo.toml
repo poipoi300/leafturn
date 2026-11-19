@@ -1,0 +1,17 @@
+[package]
+name = "spike-b-atlas-compositor"
+description = "Phase 0 spike B measurement harness: process memory, decode cost and compositor benchmarks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+image = { workspace = true, features = ["jpeg", "png"] }
+lt-core.workspace = true
+lt-fx.workspace = true
+lt-raster.workspace = true
+serde_json.workspace = true

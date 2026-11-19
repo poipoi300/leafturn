@@ -7,3 +7,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+lt-core.workspace = true
+lt-raster.workspace = true
+pollster.workspace = true
+wgpu.workspace = true

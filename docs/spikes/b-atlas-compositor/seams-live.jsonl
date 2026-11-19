@@ -1,0 +1,5 @@
+{"seam_pixels":4406,"seam_max":0,"seam_mean":0.0,"interior_pixels":584749,"interior_max":0,"interior_mean":0.0,"cracks":0,"capture":"shot-4s-HEADLESS-1.png","run":"seams-1.25-0.4-amd"}
+{"seam_pixels":21728,"seam_max":1,"seam_mean":0.012656480117820324,"interior_pixels":3664672,"interior_max":2,"interior_mean":0.024917646108573974,"cracks":0,"capture":"shot-4s-HEADLESS-1.png","run":"seams-1.25-1.37-amd"}
+{"seam_pixels":21728,"seam_max":2,"seam_mean":0.5064893225331369,"interior_pixels":3664672,"interior_max":2,"interior_mean":0.26879076763213733,"cracks":0,"capture":"shot-4s-HEADLESS-1.png","run":"seams-1.25-1.37-nvidia"}
+{"seam_pixels":4406,"seam_max":0,"seam_mean":0.0,"interior_pixels":584749,"interior_max":0,"interior_mean":0.0,"cracks":0,"capture":"shot-4s-HEADLESS-1.png","run":"seams-1.5-0.4-amd"}
+{"seam_pixels":21724,"seam_max":1,"seam_mean":0.011001657153378752,"interior_pixels":3663236,"interior_max":2,"interior_mean":0.021716045594660022,"cracks":0,"capture":"shot-4s-HEADLESS-1.png","run":"seams-1.5-1.37-amd"}

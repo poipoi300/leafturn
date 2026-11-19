@@ -1,0 +1,3 @@
+{"content":"Scene","decode_ms":{"max":1.574595,"n":320,"p50":1.272834,"p95":1.502197,"p99":1.553605},"mean_jpeg_bytes":65558,"quality":90,"sprite_edge":512}
+{"content":"Grain","decode_ms":{"max":3.9775540000000005,"n":320,"p50":2.008524,"p95":2.411124,"p99":2.768239},"mean_jpeg_bytes":148260,"quality":90,"sprite_edge":512}
+{"content":"GrainPage","decode_ms":{"max":159.513561,"n":10,"p50":147.30310699999998,"p95":159.513561,"p99":159.513561},"height":3264,"jpeg_bytes":9183974,"quality":90,"width":4896}
