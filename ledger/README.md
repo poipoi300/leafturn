@@ -36,10 +36,13 @@ as a change to parity behaviour.
 
 A test ID has one of two forms, and CI resolves both:
 
-- `test:<crate>::<function>` names a test function in a workspace crate. It
-  resolves when a `.rs` file of that crate, parsed as Rust, declares a function
-  of that name under a `test` attribute. A production function, a comment or a
-  string with that name does not count.
+- `test:<crate>::<function>` names a test that every CI lane runs. It resolves
+  when a function of that name carries a `test` attribute in a source file
+  that one of the crate's library, binary or test targets reaches through `mod`
+  declarations. The function must not be `#[ignore]`d, and neither it nor a
+  module above it may carry `cfg_attr` or any `cfg` other than `cfg(test)`. A
+  production function, a comment or string with that name, a file no target
+  includes, and a test only some lanes compile do not count.
 - `replay:<trace>` names an oracle trace. It resolves when
   `oracle/traces/<trace>/trace.json` exists.
 

@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use syn::visit::{self, Visit};
 
 use super::model::{Ledger, PLATFORMS, Row, Tier};
 
@@ -35,6 +34,17 @@ struct ForgeV1 {
 struct Manifest {
     workspace: Option<ManifestWorkspace>,
     package: Option<ManifestPackage>,
+    lib: Option<ManifestTarget>,
+    #[serde(default)]
+    bin: Vec<ManifestTarget>,
+    #[serde(default)]
+    test: Vec<ManifestTarget>,
+}
+
+/// A `[lib]`, `[[bin]]` or `[[test]]` table; only an explicit root file matters here.
+#[derive(Deserialize)]
+struct ManifestTarget {
+    path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +55,14 @@ struct ManifestWorkspace {
 #[derive(Deserialize)]
 struct ManifestPackage {
     name: String,
+    #[serde(default = "enabled")]
+    autobins: bool,
+    #[serde(default = "enabled")]
+    autotests: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 /// Failure to read the workspace facts the rules need.
@@ -89,17 +107,21 @@ pub enum WorkspaceError {
 pub struct Workspace {
     /// Workspace root.
     pub root: PathBuf,
-    /// Member crate directories by package name.
-    pub crates: BTreeMap<String, PathBuf>,
+    /// Member crates by package name.
+    pub crates: BTreeMap<String, Member>,
     /// Roadmap milestones in roadmap order.
     pub milestones: Vec<Milestone>,
 }
 
+/// A workspace member crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// Root source files of its library, binary and test targets.
+    pub targets: BTreeSet<PathBuf>,
+}
+
 fn read(path: &Path) -> Result<String, WorkspaceError> {
-    fs::read_to_string(path).map_err(|source| WorkspaceError::Io {
-        path: path.display().to_string(),
-        source,
-    })
+    fs::read_to_string(path).map_err(io(path))
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, WorkspaceError> {
@@ -126,12 +148,8 @@ impl Workspace {
             match member.strip_suffix("/*") {
                 Some(parent) => {
                     let parent = root.join(parent);
-                    let io = |source| WorkspaceError::Io {
-                        path: parent.display().to_string(),
-                        source,
-                    };
-                    for entry in fs::read_dir(&parent).map_err(io)? {
-                        let path = entry.map_err(io)?.path();
+                    for entry in fs::read_dir(&parent).map_err(io(&parent))? {
+                        let path = entry.map_err(io(&parent))?.path();
                         if path.join("Cargo.toml").is_file() {
                             directories.push(path);
                         }
@@ -143,10 +161,13 @@ impl Workspace {
         let mut crates = BTreeMap::new();
         for directory in directories {
             let path = directory.join("Cargo.toml");
-            let package = parse::<Manifest>(&path)?
+            let mut manifest: Manifest = parse(&path)?;
+            let package = manifest
                 .package
+                .take()
                 .ok_or_else(|| shape(&path, "package"))?;
-            crates.insert(package.name, directory);
+            let targets = target_roots(&directory, manifest, &package)?;
+            crates.insert(package.name, Member { targets });
         }
         let forge: Forge = parse(&root.join("forge.project.toml"))?;
         Ok(Self {
@@ -156,57 +177,171 @@ impl Workspace {
         })
     }
 
-    /// Names of the test functions a member crate declares: every `fn` under
-    /// a `#[test]` attribute in a `.rs` file of the crate, found by parsing
-    /// the files, so a name in a comment or string is not a test.
+    /// Names of the tests a member crate runs on every lane: functions with
+    /// a `test` attribute, in a source file that a library, binary or test
+    /// target reaches through `mod` declarations, not ignored, and with no
+    /// `cfg_attr` or `cfg` other than `cfg(test)` on them or on a module
+    /// above them. Files are parsed, so a name in a comment or string, in a
+    /// file no target includes, or in a module that is compiled out, is not
+    /// a test.
     fn test_names(&self, name: &str) -> Result<Option<BTreeSet<String>>, WorkspaceError> {
-        let Some(directory) = self.crates.get(name) else {
+        let Some(member) = self.crates.get(name) else {
             return Ok(None);
         };
-        let mut tests = TestNames::default();
-        let mut pending = vec![directory.clone()];
-        while let Some(current) = pending.pop() {
-            let io = |source| WorkspaceError::Io {
-                path: current.display().to_string(),
-                source,
-            };
-            for entry in fs::read_dir(&current).map_err(io)? {
-                let path = entry.map_err(io)?.path();
-                if path.is_dir() && path.file_name().is_some_and(|name| name != "target") {
-                    pending.push(path);
-                } else if path.extension().is_some_and(|extension| extension == "rs") {
-                    let file =
-                        syn::parse_file(&read(&path)?).map_err(|source| WorkspaceError::Rust {
-                            path: path.display().to_string(),
-                            source,
-                        })?;
-                    tests.visit_file(&file);
-                }
-            }
+        let mut tests = BTreeSet::new();
+        for root in &member.targets {
+            collect_tests(root, &mut tests)?;
         }
-        Ok(Some(tests.0))
+        Ok(Some(tests))
     }
 }
 
-/// Collects the names of functions carrying a `test` attribute, at any
-/// module depth. `#[test]` and attribute paths ending in `test` both count.
-#[derive(Default)]
-struct TestNames(BTreeSet<String>);
-
-impl<'ast> Visit<'ast> for TestNames {
-    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        let is_test = item.attrs.iter().any(|attribute| {
-            attribute
-                .path()
-                .segments
-                .last()
-                .is_some_and(|segment| segment.ident == "test")
-        });
-        if is_test {
-            self.0.insert(item.sig.ident.to_string());
-        }
-        visit::visit_item_fn(self, item);
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> WorkspaceError + '_ {
+    move |source| WorkspaceError::Io {
+        path: path.display().to_string(),
+        source,
     }
+}
+
+/// The root source files of a crate's library, binary and test targets: any
+/// `path` the manifest names, plus Cargo's conventional locations unless the
+/// package turns their discovery off.
+fn target_roots(
+    directory: &Path,
+    manifest: Manifest,
+    package: &ManifestPackage,
+) -> Result<BTreeSet<PathBuf>, WorkspaceError> {
+    let mut roots: BTreeSet<PathBuf> = manifest
+        .lib
+        .into_iter()
+        .chain(manifest.bin)
+        .chain(manifest.test)
+        .filter_map(|target| target.path)
+        .map(|path| directory.join(path))
+        .collect();
+    let lib = directory.join("src/lib.rs");
+    if lib.is_file() {
+        roots.insert(lib);
+    }
+    let main = directory.join("src/main.rs");
+    if package.autobins && main.is_file() {
+        roots.insert(main);
+    }
+    for (discovered, folder) in [(package.autobins, "src/bin"), (package.autotests, "tests")] {
+        let folder = directory.join(folder);
+        if !discovered || !folder.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&folder).map_err(io(&folder))? {
+            let path = entry.map_err(io(&folder))?.path();
+            let nested = path.join("main.rs");
+            if path.extension().is_some_and(|extension| extension == "rs") {
+                roots.insert(path);
+            } else if nested.is_file() {
+                roots.insert(nested);
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// Adds the tests of a source file whose out-of-line child modules live
+/// beside it: a target root, a `mod.rs`, or a file named by `#[path]`.
+fn collect_tests(file: &Path, tests: &mut BTreeSet<String>) -> Result<(), WorkspaceError> {
+    let children = file
+        .parent()
+        .expect("a source file has a parent directory")
+        .to_owned();
+    collect_file(file, &children, tests)
+}
+
+/// Adds the tests of one source file, following its `mod` declarations.
+/// `children` is the directory its out-of-line child modules live in.
+fn collect_file(
+    file: &Path,
+    children: &Path,
+    tests: &mut BTreeSet<String>,
+) -> Result<(), WorkspaceError> {
+    let parsed = syn::parse_file(&read(file)?).map_err(|source| WorkspaceError::Rust {
+        path: file.display().to_string(),
+        source,
+    })?;
+    let beside = file.parent().expect("a source file has a parent directory");
+    collect_items(&parsed.items, beside, children, tests)
+}
+
+/// `paths` is the directory a `#[path]` attribute on one of `items` is
+/// relative to: the file's own directory at its top level, and `children`
+/// inside an inline module.
+fn collect_items(
+    items: &[syn::Item],
+    paths: &Path,
+    children: &Path,
+    tests: &mut BTreeSet<String>,
+) -> Result<(), WorkspaceError> {
+    for item in items {
+        match item {
+            syn::Item::Fn(function) if unconditional(&function.attrs) => {
+                let has = |name: &str| {
+                    function.attrs.iter().any(|attribute| {
+                        attribute
+                            .path()
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == name)
+                    })
+                };
+                if has("test") && !has("ignore") {
+                    tests.insert(function.sig.ident.to_string());
+                }
+            }
+            syn::Item::Mod(module) if unconditional(&module.attrs) => {
+                let name = module.ident.to_string();
+                let explicit = module.attrs.iter().find_map(|attribute| {
+                    let syn::Meta::NameValue(pair) = &attribute.meta else {
+                        return None;
+                    };
+                    let syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(path),
+                        ..
+                    }) = &pair.value
+                    else {
+                        return None;
+                    };
+                    pair.path.is_ident("path").then(|| paths.join(path.value()))
+                });
+                let nested = children.join(&name);
+                if let Some((_, inline)) = &module.content {
+                    let directory = explicit.unwrap_or(nested);
+                    collect_items(inline, &directory, &directory, tests)?;
+                    continue;
+                }
+                let flat = children.join(format!("{name}.rs"));
+                match explicit {
+                    Some(file) => collect_tests(&file, tests)?,
+                    None if flat.is_file() => collect_file(&flat, &nested, tests)?,
+                    None => collect_tests(&nested.join("mod.rs"), tests)?,
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether an item is part of every test run as written: no `cfg` other than
+/// `cfg(test)`, and no `cfg_attr`, whose effect depends on the lane.
+fn unconditional(attributes: &[syn::Attribute]) -> bool {
+    attributes.iter().all(|attribute| {
+        let path = attribute.path();
+        if path.is_ident("cfg_attr") {
+            return false;
+        }
+        !path.is_ident("cfg")
+            || attribute
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|condition| condition == "test")
+    })
 }
 
 /// Checks `ledger_text` against the README rules. An empty result means the ledger is valid.
@@ -363,7 +498,7 @@ fn unresolved(
             "`{test}` names `{name}`, which is not a workspace crate"
         )),
         Some(declared) if !declared.contains(function) => Some(format!(
-            "`{test}` does not resolve: no `#[test] fn {function}` in `{name}`"
+            "`{test}` does not resolve: no test `{function}` that every lane runs in `{name}`"
         )),
         Some(_) => None,
     })
@@ -400,16 +535,53 @@ pub(crate) mod tests {
             "[workspace]\nmembers = [\"crates/*\", \"xtask\"]\n",
         )
         .unwrap();
-        fs::write(
-            root.join("crates/lt-core/Cargo.toml"),
-            "[package]\nname = \"lt-core\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("crates/lt-core/src/deep/mod.rs"),
-            "#[test]\n#[ignore]\n// slow\nfn next_turns() {}\nfn mix() {}\n// #[test]\n// fn quoted() {}\n#[test]\nfn other() {}\nfn after_other() {}\nconst S: &str = \"fn in_string() {}\";\nconst R: &str = r#\"\n#[test]\nfn in_raw_string() {}\n\"#;\nmod tests {\n    #[tokio::test]\n    async fn nested() {}\n}\n",
-        )
-        .unwrap();
+        let core = root.join("crates/lt-core");
+        for folder in [
+            "src/deep/inner",
+            "src/deep/side",
+            "src/deep/plain",
+            "src/bin",
+            "tests/suite",
+        ] {
+            fs::create_dir_all(core.join(folder)).unwrap();
+        }
+        for (file, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"lt-core\"\n\n[[test]]\nname = \"odd\"\npath = \"checks/odd.rs\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod deep;\n#[cfg(any())]\nmod never;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn in_test_module() {}\n}\n",
+            ),
+            (
+                "src/deep/mod.rs",
+                "#[test]\n// plain\nfn next_turns() {}\nfn mix() {}\n// #[test]\n// fn quoted() {}\n#[test]\nfn other() {}\nfn after_other() {}\nconst S: &str = \"fn in_string() {}\";\nconst R: &str = r#\"\n#[test]\nfn in_raw_string() {}\n\"#;\nmod tests {\n    #[tokio::test]\n    async fn nested() {}\n}\n#[test]\n#[ignore]\nfn skipped() {}\n#[cfg(windows)]\n#[test]\nfn windows_only() {}\nmod inner;\n#[path = \"elsewhere.rs\"]\nmod renamed;\n#[cfg_attr(windows, ignore)]\n#[test]\nfn sometimes() {}\n#[path = \"side\"]\nmod inline {\n    mod placed;\n}\nmod plain {\n    #[path = \"deeper.rs\"]\n    mod relocated;\n}\n",
+            ),
+            (
+                "src/deep/inner.rs",
+                "mod leaf;\n#[test]\nfn inner_test() {}\n",
+            ),
+            ("src/deep/inner/leaf.rs", "#[test]\nfn leaf_test() {}\n"),
+            ("src/deep/elsewhere.rs", "#[test]\nfn by_path() {}\n"),
+            ("src/deep/side/placed.rs", "#[test]\nfn placed_test() {}\n"),
+            (
+                "src/deep/plain/deeper.rs",
+                "#[test]\nfn relocated_test() {}\n",
+            ),
+            ("src/never.rs", "#[test]\nfn compiled_out() {}\n"),
+            ("src/orphan.rs", "#[test]\nfn orphaned() {}\n"),
+            (
+                "src/bin/tool.rs",
+                "#[test]\nfn bin_test() {}\nfn main() {}\n",
+            ),
+            ("tests/it.rs", "#[test]\nfn integration() {}\n"),
+            ("tests/suite/main.rs", "#[test]\nfn suite_test() {}\n"),
+        ] {
+            fs::write(core.join(file), text).unwrap();
+        }
+        fs::create_dir_all(core.join("checks")).unwrap();
+        fs::write(core.join("checks/odd.rs"), "#[test]\nfn odd_path() {}\n").unwrap();
         fs::write(
             root.join("crates/lt-core/target/stale.rs"),
             "fn built_only() {}\n",
@@ -592,6 +764,21 @@ pub(crate) mod tests {
             "test:lt-core::in_string",
             "test:lt-core::in_raw_string",
             "test:lt-core::nested",
+            "test:lt-core::in_test_module",
+            "test:lt-core::inner_test",
+            "test:lt-core::leaf_test",
+            "test:lt-core::by_path",
+            "test:lt-core::placed_test",
+            "test:lt-core::relocated_test",
+            "test:lt-core::bin_test",
+            "test:lt-core::integration",
+            "test:lt-core::suite_test",
+            "test:lt-core::odd_path",
+            "test:lt-core::skipped",
+            "test:lt-core::sometimes",
+            "test:lt-core::windows_only",
+            "test:lt-core::compiled_out",
+            "test:lt-core::orphaned",
             "test:lt-core::missing",
             "test:lt-core::built_only",
             "test:lt-ui::x",
@@ -605,13 +792,18 @@ pub(crate) mod tests {
         assert_eq!(
             violations(&fixture, &[row]),
             [
-                "api.a: `test:lt-core::mix` does not resolve: no `#[test] fn mix` in `lt-core`",
-                "api.a: `test:lt-core::quoted` does not resolve: no `#[test] fn quoted` in `lt-core`",
-                "api.a: `test:lt-core::after_other` does not resolve: no `#[test] fn after_other` in `lt-core`",
-                "api.a: `test:lt-core::in_string` does not resolve: no `#[test] fn in_string` in `lt-core`",
-                "api.a: `test:lt-core::in_raw_string` does not resolve: no `#[test] fn in_raw_string` in `lt-core`",
-                "api.a: `test:lt-core::missing` does not resolve: no `#[test] fn missing` in `lt-core`",
-                "api.a: `test:lt-core::built_only` does not resolve: no `#[test] fn built_only` in `lt-core`",
+                "api.a: `test:lt-core::mix` does not resolve: no test `mix` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::quoted` does not resolve: no test `quoted` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::after_other` does not resolve: no test `after_other` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::in_string` does not resolve: no test `in_string` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::in_raw_string` does not resolve: no test `in_raw_string` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::skipped` does not resolve: no test `skipped` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::sometimes` does not resolve: no test `sometimes` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::windows_only` does not resolve: no test `windows_only` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::compiled_out` does not resolve: no test `compiled_out` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::orphaned` does not resolve: no test `orphaned` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::missing` does not resolve: no test `missing` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::built_only` does not resolve: no test `built_only` that every lane runs in `lt-core`",
                 "api.a: `test:lt-ui::x` names `lt-ui`, which is not a workspace crate",
                 "api.a: `replay:absent` does not resolve to oracle/traces/absent/trace.json",
                 "api.a: `replay:../odd-spread` does not resolve to oracle/traces/../odd-spread/trace.json",
@@ -625,14 +817,86 @@ pub(crate) mod tests {
     fn a_crate_source_that_is_not_rust_fails_resolution_by_name() {
         let fixture = fixture("unparsable");
         fs::write(
-            fixture.workspace.root.join("crates/lt-core/src/broken.rs"),
+            fixture
+                .workspace
+                .root
+                .join("crates/lt-core/src/deep/inner.rs"),
             "fn {",
         )
         .unwrap();
         let mut row = row("api.a", Tier::P2);
         row.tests = vec!["test:lt-core::next_turns".to_owned()];
         let error = validate(&model::render("", &[row]), &fixture.workspace).unwrap_err();
-        assert!(error.to_string().contains("broken.rs: "), "{error}");
+        assert!(error.to_string().contains("inner.rs: "), "{error}");
+    }
+
+    #[test]
+    fn a_declared_module_without_a_file_fails_resolution_by_name() {
+        let fixture = fixture("dangling");
+        fs::remove_file(
+            fixture
+                .workspace
+                .root
+                .join("crates/lt-core/src/deep/mod.rs"),
+        )
+        .unwrap();
+        let mut row = row("api.a", Tier::P2);
+        row.tests = vec!["test:lt-core::in_test_module".to_owned()];
+        let error = validate(&model::render("", &[row]), &fixture.workspace).unwrap_err();
+        assert!(error.to_string().contains("mod.rs: "), "{error}");
+    }
+
+    #[test]
+    fn targets_follow_the_manifest_when_discovery_is_off() {
+        let fixture = fixture("explicit");
+        let root = &fixture.workspace.root;
+        let core = root.join("crates/lt-core");
+        fs::write(core.join("src/main.rs"), "#[test]\nfn main_test() {}\n").unwrap();
+        let listed = |workspace: &Workspace| {
+            workspace.crates["lt-core"]
+                .targets
+                .iter()
+                .map(|target| {
+                    target
+                        .strip_prefix(&core)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed(&Workspace::load(root).unwrap()),
+            [
+                "checks/odd.rs",
+                "src/bin/tool.rs",
+                "src/lib.rs",
+                "src/main.rs",
+                "tests/it.rs",
+                "tests/suite/main.rs",
+            ]
+        );
+
+        fs::write(
+            core.join("Cargo.toml"),
+            "[package]\nname = \"lt-core\"\nautobins = false\nautotests = false\n\n[lib]\npath = \"src/deep/mod.rs\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\n",
+        )
+        .unwrap();
+        let workspace = Workspace::load(root).unwrap();
+        assert_eq!(
+            listed(&workspace),
+            ["src/bin/tool.rs", "src/deep/mod.rs", "src/lib.rs"]
+        );
+        let mut row = row("api.a", Tier::P2);
+        row.tests = ["test:lt-core::bin_test", "test:lt-core::integration"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(
+            validate(&model::render("", &[row]), &workspace).unwrap(),
+            [
+                "api.a: `test:lt-core::integration` does not resolve: no test `integration` that every lane runs in `lt-core`"
+            ]
+        );
     }
 
     #[test]
