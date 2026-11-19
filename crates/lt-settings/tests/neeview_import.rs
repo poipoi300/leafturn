@@ -816,6 +816,69 @@ fn a_null_enumeration_reads_as_its_zero_member() {
 }
 
 #[test]
+fn a_null_memento_leaves_an_earlier_binding_alone() {
+    let earlier = import(&[
+        (
+            "UserSetting.json",
+            r#"{ "Format": "NeeView/46.3.0",
+                "Commands": { "NextPage": { "ShortCutKey": "A" },
+                              "NextPage:1": { "ShortCutKey": "F7" },
+                              "Script_Volume": { "ShortCutKey": "F9" } },
+                "DragActions": { "Move": { "MouseButton": "MiddleButton" } } }"#,
+        ),
+        ("Scripts\\Volume.nvjs", "// @shortcutkey F1"),
+    ]);
+    let mut profile = StagedProfile::default();
+    earlier.apply(&mut profile);
+    let staged = profile.clone();
+
+    let nulls = import(&[
+        (
+            "UserSetting.json",
+            r#"{ "Format": "NeeView/46.3.0",
+                "Commands": { "NextPage": null, "NextPage:1": null, "Script_Volume": null,
+                              "PrevPage": null, "PrevPage:1": null, "Script_Mute": null },
+                "DragActions": { "Move": null } }"#,
+        ),
+        ("Scripts\\Volume.nvjs", "// @shortcutkey F1"),
+        ("Scripts\\Mute.nvjs", "// @shortcutkey F2"),
+    ]);
+    assert!(nulls.whole.commands && nulls.whole.drag_actions);
+    let report = nulls.apply(&mut profile);
+    assert_eq!(
+        shortcuts(&profile),
+        [
+            ("NextPage", "A"),
+            ("NextPage:1", "F7"),
+            ("PrevPage:1", ""),
+            ("Script_Mute", "F2"),
+            ("Script_Volume", "F9")
+        ],
+        "what was bound stays bound; a clone and a script command that were not there are created"
+    );
+    assert_eq!(profile.keymap.drag_actions, staged.keymap.drag_actions);
+    // Two commands were created and one script file is new.
+    assert_eq!(report.bindings_changed, 3);
+    assert!(nulls.apply(&mut profile).is_noop());
+
+    // Leaving the entries out is what resets them.
+    let omitted = import(&[
+        (
+            "UserSetting.json",
+            r#"{ "Format": "NeeView/46.3.0", "Commands": {}, "DragActions": {} }"#,
+        ),
+        ("Scripts\\Volume.nvjs", "// @shortcutkey F1"),
+        ("Scripts\\Mute.nvjs", "// @shortcutkey F2"),
+    ]);
+    omitted.apply(&mut profile);
+    assert_eq!(
+        shortcuts(&profile),
+        [("Script_Mute", "F2"), ("Script_Volume", "F1")]
+    );
+    assert!(profile.keymap.drag_actions.is_empty());
+}
+
+#[test]
 fn a_script_folder_read_again_keeps_the_bindings_the_user_set() {
     let earlier = import(&[
         (

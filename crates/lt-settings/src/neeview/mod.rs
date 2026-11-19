@@ -145,12 +145,12 @@ fn take<K: Ord + Clone, V: PartialEq + Clone>(
     target: &mut BTreeMap<K, V>,
     source: &BTreeMap<K, V>,
     whole: bool,
-    outside: impl Fn(&V) -> bool,
+    outside: impl Fn(&K, &V) -> bool,
 ) -> usize {
     let mut changed = 0;
     if whole {
         target.retain(|key, value| {
-            let kept = source.contains_key(key) || outside(value);
+            let kept = source.contains_key(key) || outside(key, value);
             changed += usize::from(!kept);
             kept
         });
@@ -169,8 +169,9 @@ impl ImportPlan {
     /// [`Library::merge`]. A table the plan holds whole (see [`Whole`])
     /// replaces what an earlier import staged: a value the source no longer
     /// sets returns to NeeView's default, as it does when NeeView loads the
-    /// file. A table that is not whole is left alone, but for two cases
-    /// that concern scripts. Under a whole command table, the bindings of a
+    /// file, while a command or drag action the file names with null stays
+    /// as it was, as it does there. A table that is not whole is left alone,
+    /// but for two cases that concern scripts. Under a whole command table, the bindings of a
     /// script the source does not carry stay as they were, since its header
     /// was not read. And without one, a script's header is taken as NeeView
     /// takes it when it reads the script folder again
@@ -185,9 +186,10 @@ impl ImportPlan {
             &mut profile.settings,
             &self.settings.values,
             self.whole.settings,
-            |_| false,
+            |_, _| false,
         );
 
+        let untouched = &self.keymap.untouched_commands;
         let mut bindings_changed = if self.whole.commands {
             let carried: BTreeSet<&str> = self
                 .keymap
@@ -195,12 +197,24 @@ impl ImportPlan {
                 .iter()
                 .map(|script| script.name.as_str())
                 .collect();
-            take(
+            let mut changed = take(
                 &mut profile.keymap.commands,
                 &self.keymap.commands,
                 true,
-                |command| matches!(&command.origin, Origin::Script { script, .. } if !carried.contains(script.as_str())),
-            )
+                |name, command| {
+                    untouched.contains_key(name)
+                        || matches!(&command.origin, Origin::Script { script, .. } if !carried.contains(script.as_str()))
+                },
+            );
+            // A null memento makes NeeView create a clone or a script's
+            // command that is not there yet, and nothing else.
+            for (name, fresh) in untouched {
+                if fresh.origin != Origin::BuiltIn && !profile.keymap.commands.contains_key(name) {
+                    profile.keymap.commands.insert(name.clone(), fresh.clone());
+                    changed += 1;
+                }
+            }
+            changed
         } else {
             self.add_commands(&mut profile.keymap.commands)
         };
@@ -208,7 +222,7 @@ impl ImportPlan {
             &mut profile.keymap.drag_actions,
             &self.keymap.drag_actions,
             self.whole.drag_actions,
-            |_| false,
+            |name, _| self.keymap.untouched_drag_actions.contains(name),
         );
         for script in &self.keymap.scripts {
             bindings_changed += usize::from(profile.keymap.scripts.insert(script.clone()));

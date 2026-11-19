@@ -145,6 +145,13 @@ pub struct StagedKeymap {
     pub drag_actions: BTreeMap<String, Value>,
     /// Scripts in the profile. They stay disabled until the user reviews them.
     pub scripts: BTreeSet<Script>,
+    /// Commands the profile names with a null memento. NeeView's restore
+    /// leaves such a command as it is, so applying keeps what was staged
+    /// before. The value is the command as NeeView creates it when it does
+    /// not exist yet, which it does for a clone and a script's command.
+    pub untouched_commands: BTreeMap<String, StagedCommand>,
+    /// Drag actions the profile names with null, left as they are likewise.
+    pub untouched_drag_actions: BTreeSet<String>,
 }
 
 /// Default bindings a script declares in its leading `//` comment block.
@@ -635,12 +642,23 @@ pub(crate) fn read_keymap(
             report.unmapped(USER_SETTING, at, memento, Why::UnknownCommand);
             continue;
         };
-        // `CommandElement.Restore` returns on a null memento and reads a
-        // null member as its default, so null anywhere here means "not set".
-        let unset = serde_json::Map::new();
+        // `CommandElement.Restore` returns on a null memento, leaving the
+        // command as it is, and reads a null member as its default.
         let memento = match memento {
             Value::Object(memento) => memento,
-            Value::Null => &unset,
+            Value::Null => {
+                keymap.commands.remove(name);
+                let binding = default.clone();
+                keymap.untouched_commands.insert(
+                    name.clone(),
+                    StagedCommand {
+                        origin,
+                        binding,
+                        default,
+                    },
+                );
+                continue;
+            }
             other => {
                 let expected = "an object";
                 report.unmapped(USER_SETTING, at, other, Why::WrongType { expected });
@@ -721,6 +739,9 @@ pub(crate) fn read_keymap(
             report.unmapped(USER_SETTING, at, value, Why::WrongType { expected });
         } else if !schema.drag_actions.contains(name) {
             report.unmapped(USER_SETTING, at, action, Why::UnknownKey);
+        } else if action.is_null() {
+            // `DragAction.Restore` returns on a null memento.
+            keymap.untouched_drag_actions.insert(name.clone());
         } else {
             keymap.drag_actions.insert(name.clone(), action.clone());
         }
