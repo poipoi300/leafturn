@@ -36,6 +36,7 @@ pub const IDS: &[&str] = &[
     "solid-1g",
     "solid-1g-blocks",
     "solid-1g-highratio",
+    "solid-128m-noise",
     "nested",
     "damaged",
 ];
@@ -70,6 +71,7 @@ pub fn file_name(id: &str) -> Option<&'static str> {
         "solid-1g" => "solid-1g.7z",
         "solid-1g-blocks" => "solid-1g-blocks.7z",
         "solid-1g-highratio" => "solid-1g-highratio.7z",
+        "solid-128m-noise" => "solid-128m-noise.7z",
         "nested" => "nested.zip",
         "damaged" => "damaged",
         _ => return None,
@@ -88,14 +90,18 @@ pub fn unique_temp_path(label: &str) -> PathBuf {
 
 /// Parameters of the solid fixtures at `scale`.
 pub fn solid_params(id: &str, scale: Scale) -> Option<SolidParams> {
-    let (members, member_len) = match scale {
-        Scale::Full => (410, 2_621_440),
-        Scale::Tiny => (12, 100_000),
+    let (members, member_len) = match (id, scale) {
+        ("solid-128m-noise", Scale::Full) => (52, 2_621_440),
+        (_, Scale::Full) => (410, 2_621_440),
+        (_, Scale::Tiny) => (12, 100_000),
     };
+    // Freshness 96 keeps the 1 GiB fixtures near 0.45 GiB on disk; the noise
+    // fixture is the incompressible case, as a JPEG-filled archive would be.
     let (freshness, blocks) = match id {
-        "solid-1g" => (160, Blocks::Whole),
-        "solid-1g-blocks" => (160, Blocks::Limit(64)),
+        "solid-1g" => (96, Blocks::Whole),
+        "solid-1g-blocks" => (96, Blocks::Limit(64)),
         "solid-1g-highratio" => (0, Blocks::Whole),
+        "solid-128m-noise" => (256, Blocks::Whole),
         _ => return None,
     };
     let blocks = match (scale, blocks) {
@@ -252,7 +258,7 @@ pub fn generate(
                 None,
             )?]
         }
-        "solid-1g" | "solid-1g-blocks" | "solid-1g-highratio" => {
+        "solid-1g" | "solid-1g-blocks" | "solid-1g-highratio" | "solid-128m-noise" => {
             let params = solid_params(id, scale).expect("solid ids have parameters");
             let banner = match (scale, tool) {
                 (Scale::Full, Some(tool)) => {
@@ -441,6 +447,14 @@ mod tests {
     fn solid_parameters_scale_and_name_their_block_structure() {
         let full = solid_params("solid-1g", Scale::Full).unwrap();
         assert!(full.members as usize * full.member_len >= 1 << 30);
+        let noise = solid_params("solid-128m-noise", Scale::Full).unwrap();
+        assert_eq!(
+            (
+                noise.freshness,
+                noise.members as usize * noise.member_len >= 100 << 20
+            ),
+            (256, true)
+        );
         assert_eq!(full.blocks, Blocks::Whole);
         assert_eq!(
             solid_params("solid-1g-blocks", Scale::Full).unwrap().blocks,

@@ -89,6 +89,9 @@ pub fn build_with_tool(
     work: &Path,
     params: &SolidParams,
 ) -> io::Result<()> {
+    // The tool runs inside `work`, so a relative output path would resolve there.
+    let out = std::path::absolute(out)?;
+    let out = out.as_path();
     let members = work.join("p");
     std::fs::create_dir_all(&members)?;
     for n in 0..params.members {
@@ -266,6 +269,30 @@ mod tests {
             assert_eq!(name, &member_name(crate::ordinal(n)));
             assert_eq!(bytes, &member_bytes(9, n as u64, 30_000, 200));
         }
+    }
+
+    #[test]
+    fn a_relative_output_path_is_resolved_against_the_caller_not_the_work_directory() {
+        let Some(tool) = find_tool() else {
+            return;
+        };
+        let dir = ScratchDir::new("sevenz-relative");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let params = SolidParams {
+            members: 2,
+            member_len: 1_000,
+            seed: 3,
+            freshness: 256,
+            blocks: Blocks::Whole,
+        };
+        let relative = PathBuf::from("lt-spike-c-relative-output-test.7z");
+        let result = build_with_tool(&tool, &relative, &work, &params);
+        let produced = std::path::absolute(&relative).unwrap();
+        let exists = produced.exists();
+        let _ = std::fs::remove_file(&produced);
+        result.unwrap();
+        assert!(exists);
     }
 
     #[test]
