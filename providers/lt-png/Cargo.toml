@@ -1,0 +1,13 @@
+[package]
+name = "lt-png"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lt-format-api = { path = "../../crates/lt-format-api" }
+png = "0.18.1"
+
+[lints]
+workspace = true
