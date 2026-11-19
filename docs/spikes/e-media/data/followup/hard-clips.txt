@@ -1,0 +1,3 @@
+h1080p30 {"bytes":229779626,"clip":"/tmp/claude-1000/-home-Tommy--t3-worktrees-leafturn-spike-e-media-7e553d0eb1ef5972/eb7467ef-d58e-4af4-aa98-4d483f48f0b9/scratchpad/media/suite/gen/1920x1080-30fps-60s-a1-g60-n8.mp4"}
+h2160p30 {"bytes":353002363,"clip":"/tmp/claude-1000/-home-Tommy--t3-worktrees-leafturn-spike-e-media-7e553d0eb1ef5972/eb7467ef-d58e-4af4-aa98-4d483f48f0b9/scratchpad/media/suite/gen/3840x2160-30fps-60s-a1-g60-n8.mp4"}
+h2160p60 {"bytes":256895414,"clip":"/tmp/claude-1000/-home-Tommy--t3-worktrees-leafturn-spike-e-media-7e553d0eb1ef5972/eb7467ef-d58e-4af4-aa98-4d483f48f0b9/scratchpad/media/suite/gen/3840x2160-60fps-60s-a1-g120-n8.mp4"}
