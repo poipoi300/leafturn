@@ -225,15 +225,36 @@ impl<W: Write + Seek> ZipBuilder<W> {
     /// # Errors
     ///
     /// Any IO error from the writer.
-    pub fn finish(mut self, comment: &[u8], zip64_end: Zip64) -> io::Result<W> {
+    pub fn finish(self, comment: &[u8], zip64_end: Zip64) -> io::Result<W> {
+        let order: Vec<usize> = (0..self.records.len()).collect();
+        self.finish_ordered(comment, zip64_end, &order)
+    }
+
+    /// Like [`Self::finish`], listing the members in the central directory in
+    /// the order of `order` (indices of members as added), which need not
+    /// match the order of their data in the file.
+    ///
+    /// # Errors
+    ///
+    /// Any IO error from the writer, or `InvalidInput` for an index that names
+    /// no member.
+    pub fn finish_ordered(
+        mut self,
+        comment: &[u8],
+        zip64_end: Zip64,
+        order: &[usize],
+    ) -> io::Result<W> {
         let directory_offset = self.out.stream_position()?;
         let mut directory = Vec::new();
-        for record in &self.records {
+        for &index in order {
+            let record = self.records.get(index).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "no such member to list")
+            })?;
             write_central(&mut directory, record)?;
         }
         self.out.write_all(&directory)?;
         let directory_size = directory.len() as u64;
-        let count = self.records.len() as u64;
+        let count = order.len() as u64;
         let zip64 = zip64_end == Zip64::Always
             || count >= u64::from(u16::MAX)
             || directory_offset >= ZIP32_LIMIT

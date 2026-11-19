@@ -508,3 +508,31 @@ fn reading_into_an_empty_buffer_or_after_the_end_returns_zero() {
     assert_eq!(reader.read(&mut [0; 4]).unwrap(), 0);
     assert!(format!("{reader:?}").contains("MemberReader"));
 }
+
+#[test]
+fn the_directory_may_list_members_in_a_different_order_than_their_data() {
+    let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+    zip.add(spec(b"first"), b"1").unwrap();
+    zip.add(spec(b"second"), b"22").unwrap();
+    zip.add(spec(b"third"), b"333").unwrap();
+    let bytes = zip
+        .finish_ordered(b"", Zip64::Auto, &[2, 0, 1])
+        .unwrap()
+        .into_inner();
+    let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+    let names: Vec<_> = index.iter().map(|view| view.entry.name.to_vec()).collect();
+    assert_eq!(
+        names,
+        [b"third".to_vec(), b"first".to_vec(), b"second".to_vec()]
+    );
+    assert_eq!(read_member(&index, &bytes, 0), b"333");
+    assert_eq!(read_member(&index, &bytes, 2), b"22");
+}
+
+#[test]
+fn listing_a_member_that_was_never_added_is_an_error() {
+    let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+    zip.add(spec(b"only"), b"1").unwrap();
+    let error = zip.finish_ordered(b"", Zip64::Auto, &[0, 1]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
