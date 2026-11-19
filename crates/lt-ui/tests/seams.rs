@@ -5,7 +5,9 @@
 //! the same level texels with the same transform and clip. Both share the
 //! sampler and the atlas format, so every difference is an artefact of
 //! tiling. The page is not a whole number of tiles, so partial edge tiles
-//! and their overhang are covered, and zooms below 0.5 draw level 1. Set
+//! and their overhang are covered, and zooms below 0.5 draw level 1. Level
+//! pixels point-sample level-0 centres, so the 1 px checkerboard is flat at
+//! level 1; there only the scene pattern exercises seams. Set
 //! `LT_SPIKE_SEAMS_OUT` to a file path to append one JSON object per
 //! configuration.
 #![cfg(target_os = "linux")]

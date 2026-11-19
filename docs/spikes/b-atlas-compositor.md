@@ -22,7 +22,7 @@ that has both spike A's windowing and spike C's providers (spike C has merged).
 
 | Item | Value |
 | --- | --- |
-| Leafturn | branch `spike/b-atlas-compositor`; probe and harness built at `e8c316f`; verification churns at `6780839` (pre-push hashes) |
+| Leafturn | branch `spike/b-atlas-compositor`; probe and harness built at `574d25c`, verification churns at `037c4dd`; both were built before the rebase onto main `19d6e07`, which changed no spike B file |
 | Stack | GPUI Kit 0.10.0; `gpui-pre` 0.3.12; `wgpu` 30.0.1 (GPUI's Linux renderer and `lt-fx`); Rust 1.100.0; release profile |
 | OS | Arch Linux, kernel 7.3.4-zen2 |
 | Window system | headless sway 1.12 (wlroots `gles2` renderer), two outputs at 2560×1440@60 Hz or 3840×2160@60 Hz. X11 lane: sway's own Xwayland 24.1.15. Wayland 1.26.0 |
@@ -182,8 +182,10 @@ and reads both back pixel for pixel.
   transform and the same clip.
 
 Every difference is therefore an artefact of tiling. Image edges and partial tiles are
-included, and zooms 0.4 and 0.3 draw level 1. The seam band is the two pixels at each
-tile edge. The headless window's scale factor is fixed at 2.0.
+included, and zooms 0.4 and 0.3 draw level 1. Level-1 seams rest on the scene pattern:
+level pixels point-sample level-0 centres, so the 1 px checkerboard is one flat colour at
+level 1 and its level-1 cases check only cracks and the clip. The seam band is the two
+pixels at each tile edge. The headless window's scale factor is fixed at 2.0.
 
 | Variant (both GPUs, both patterns, zooms 0.3–2.0) | Seam max | Interior max | Cracks |
 | --- | --- | --- | --- |
@@ -212,8 +214,12 @@ window and the unsplit reference in the other, on a headless sway output at 125%
 | 125%, 1.37 (L0) | 610M | 1 | 2 | 0 | 3,686,400 |
 | 125%, 1.37 (L0) | RTX 5090 | 2 | 2 | 0 | 3,686,400 |
 | 150%, 1.37 (L0) | 610M | 1 | 2 | 0 | 3,684,960 |
-| 125%, 0.4 (L1) | 610M | 0 | 0 | 0 | 589,155 |
-| 150%, 0.4 (L1) | 610M | 0 | 0 | 0 | 589,155 |
+| 125%, 0.4 (L1), cracks and clip only | 610M | 0 | 0 | 0 | 589,155 |
+| 150%, 0.4 (L1), cracks and clip only | 610M | 0 | 0 | 0 | 589,155 |
+
+The live scenario draws the checkerboard, which is flat at level 1, so the two L1 rows
+show only that no tile left a crack and that both windows clip alike. Live level-1 seams
+with the scene pattern are a follow-up; the headless test above covers them.
 
 Under X11, sway scales Xwayland clients from 1×, so fractional seams are only a Wayland
 question.
@@ -293,8 +299,9 @@ to paint:
 | 2560×1440, X11, 610M | 8,334 | 35 ms | **101 ms** | 150 ms |
 | **3840×2160, Wayland, 610M** | 14,788 | 49 ms | **177 ms** | 273 ms |
 
-In the serpentine pan at 100% and 1,500 px/s, prefetch stayed ahead: no frame in 90 s had
-missing detail.
+In the serpentine pan at 100% and 1,500 px/s, prefetch stayed ahead after the cold open:
+the first second had 7 frames missing detail (5 of them with uncovered gaps), and the
+remaining 89 s had none.
 
 - **C1 pass (measured)** for a pyramidal tiled source.
 - **C2 pass at 2560×1440** (≤ 118 ms including the frame to present). **C2 fails at two
@@ -434,9 +441,9 @@ Linux at 1440p with margin. The open risks are:
 
 - default: 256 MiB of tracked sprites, shared across windows;
 - low-memory profile: 96 MiB;
-- the driver adds about 0.35 GiB for two windows on top of the tracked sprites, and every
-  resident sprite also costs its bytes of RSS, so 256 MiB per window, as measured here,
-  is the upper end.
+- the driver adds 0.36–0.40 GiB for two 2560×1440 windows and about 0.72 GiB for two 4K
+  windows on top of the 512 MiB of tracked sprites, and every resident sprite also costs
+  its bytes of RSS, so 256 MiB per window, as measured here, is the upper end.
 
 Phase 1 may build the page element on rung 1, with rung 2 behind it.
 
@@ -478,6 +485,7 @@ integrated GPU (Ryzen 5 5600G class).
 | 16 MP "readable ≤ 350 ms" on the reference CPU | spike C | scaled or region JPEG decode measured; or a preview level ≥ 1024 px |
 | Full-resolution rung-2 or rung-3 frames exceed the 8 MiB upload cap | renderer owner | a separate allowance for compositor frames, measured at 1440p |
 | GPUI throttles inactive windows to 30 fps by default | UI owner | decide per window kind; the probe runs with the limit off |
+| Live level-1 seams use the checkerboard, which is flat at level 1 | renderer owner | the probe's `seams` scenario takes the scene pattern and `seams-live` reports level 1 at 125% and 150% |
 | CBZ/CBR on screen on Wayland in week one (template kill test) | Phase 1 owner | a CBZ and a CBR page drawn through this page element from spike C's providers |
 | Rerun on every Kit upgrade (PLAN §13) | release owner | `run-suite.sh`, the seam test and the mask characterisation test pass on the new pin |
 
