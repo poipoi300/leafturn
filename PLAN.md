@@ -569,7 +569,7 @@ overridden by a user-installed provider.
 | JXL, AVIF | bundled behind features | `jxl-oxide`; `rav1d` + `avif-parse` or libavif | pure Rust preferred |
 | HEIC/HEIF | optional pack (worker) | `libheif-rs` | LGPL and patent exposure, so isolate it |
 | RAW, PSD, EXR | optional plugins | `rawler`, `psd`, `exr` | long tail |
-| Video/audio | first-party media pack (worker) | **spike E decides** between libmpv (software render API → BGRA, includes subtitles, tracks and A/V sync), GStreamer (`appsink`) and direct FFmpeg | licence-clean build flags chosen before first release; upstream's six container families as the test matrix |
+| Video/audio | first-party media pack (worker) | **FFmpeg driven directly** (spike E, [report](docs/spikes/e-media.md)); GStreamer is the qualified second backend and libmpv the external-player role | licence-clean build flags chosen before first release: an LGPL-only FFmpeg passed the spike's conformance suite; upstream's six container families as the test matrix |
 | GLB/glTF | ecosystem milestone | `gltf` + host renderer | external buffers only through granted handles |
 | EPUB (image-only) | plugin | ZIP + spine parser | a gap in NeeView today; common for manga |
 | Windows WIC codecs | Windows-only bridge (worker) | WIC | parity for users who rely on installed codecs |
