@@ -1,0 +1,24 @@
+[package]
+name = "spike-e-media"
+description = "Phase 0 spike E measurement harness: media scenarios, seek and sync measurements, process sampling."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libpulse-binding = "2.29.0"
+libpulse-simple-binding = "2.29.0"
+lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
+lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0", features = ["pulse"] }
+media-fixtures = { path = "../../providers/media-fixtures", version = "0.1.0" }
+rustix = { version = "1.1.6", features = ["param", "process", "time"] }
+serde_json.workspace = true
+thiserror = "2.0.21"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0", features = ["testing"] }
+tempfile = "3.27.0"

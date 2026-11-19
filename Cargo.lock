@@ -7852,6 +7852,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "spike-e-media"
+version = "0.1.0"
+dependencies = [
+ "libpulse-binding",
+ "libpulse-simple-binding",
+ "lt-format-api",
+ "lt-format-host",
+ "media-fixtures",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

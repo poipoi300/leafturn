@@ -12,93 +12,18 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, px, size};
-use lt_format_api::stream::{
-    BackendKind, BoundInfo, ClockMaster, FrameArena, FrameLayout, FrameMeta, MediaInfo, SLOTS,
-    STREAM_PROTOCOL, StreamCaps, StreamHost, StreamWorker, pattern,
-};
-use lt_format_api::transport::Channel;
+use lt_format_api::stream::{BackendKind, ClockMaster, StreamCaps};
+use lt_format_host::stream::testing::{Script, scripted_worker};
 use lt_format_host::stream::{MediaSession, StreamSource, StreamSpec};
 use lt_ui::media_probe::{MediaProbe, ProbeConfig, UiLoad};
 use lt_ui::video::{FrameFeed, Picture, VideoLog, VideoView};
 
-const BOX: (u32, u32) = (640, 360);
-
-/// A worker that answers the handshake and then delivers frames 0, 1, 2, …
-/// at 30 fps into whichever slots the host has released.
-fn scripted_worker(theirs: UnixStream, frames: u32) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        let channel = Channel::new(theirs);
-        let (hello, _) = channel.recv::<StreamHost>(None).unwrap();
-        let StreamHost::Hello { backend, .. } = hello else {
-            panic!("hello expected");
-        };
-        let ack = StreamWorker::HelloAck {
-            protocol: STREAM_PROTOCOL,
-            backend,
-            library: "scripted".into(),
-        };
-        channel.send(&ack, &[]).unwrap();
-        let _ = channel.recv::<StreamHost>(None).unwrap();
-        let info = MediaInfo {
-            container: "scripted".into(),
-            duration_us: Some(10_000_000),
-            width: BOX.0,
-            height: BOX.1,
-            frame_rate_milli: 30_000,
-            seekable: true,
-            tracks: Vec::new(),
-        };
-        channel.send(&StreamWorker::Opened(Ok(info)), &[]).unwrap();
-        let (bind, mut fds) = channel.recv::<StreamHost>(None).unwrap();
-        let StreamHost::Bind(caps) = bind else {
-            panic!("bind expected");
-        };
-        let layout = FrameLayout::new(caps.max_width, caps.max_height, SLOTS).unwrap();
-        let arena = FrameArena::map(&fds.pop().unwrap(), layout).unwrap();
-        let bound = BoundInfo {
-            slots: SLOTS,
-            row_stride: layout.row_stride(),
-        };
-        channel.send(&StreamWorker::Bound(Ok(bound)), &[]).unwrap();
-        let stride = layout.row_stride() as usize;
-        let mut next = 0_u32;
-        let deliver = |slot: u32, next: &mut u32| {
-            if *next >= frames {
-                return;
-            }
-            arena
-                .with_slot_mut(slot, |bytes| {
-                    pattern::draw(bytes, stride, BOX.0, BOX.1, *next, next.is_multiple_of(30));
-                })
-                .unwrap();
-            let meta = FrameMeta {
-                generation: 0,
-                slot,
-                pts_us: i64::from(*next) * 33_333,
-                duration_us: 33_333,
-                width: BOX.0,
-                height: BOX.1,
-            };
-            channel.send(&StreamWorker::FrameReady(meta), &[]).unwrap();
-            *next += 1;
-        };
-        loop {
-            match channel.recv::<StreamHost>(None) {
-                Ok((StreamHost::Play, _)) => (0..SLOTS).for_each(|slot| deliver(slot, &mut next)),
-                Ok((StreamHost::Release { slot }, _)) => deliver(slot, &mut next),
-                Ok(_) => {}
-                Err(_) => return,
-            }
-        }
-    })
-}
-
 fn session(frames: u32) -> (Arc<MediaSession>, JoinHandle<()>) {
     let (ours, theirs) = UnixStream::pair().unwrap();
-    let worker = scripted_worker(theirs, frames);
+    let worker = scripted_worker(theirs, Script::new(frames));
     let caps = StreamCaps {
-        max_width: BOX.0,
-        max_height: BOX.1,
+        max_width: 640,
+        max_height: 360,
         max_fps: 0,
         audio: None,
         audio_lead_ms: 0,

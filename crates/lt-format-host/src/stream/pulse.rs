@@ -1,14 +1,24 @@
 //! Audio output through a PulseAudio server (which PipeWire also speaks),
 //! always to a named sink.
 //!
-//! There is no default device: [`PulseSink::open`] refuses an empty name, so
-//! a stream can reach only the sink its caller named. Tests and measurements
-//! name a null sink; a player names the user's chosen output.
+//! There is no default device: [`PulseSink::open`] refuses an empty name and
+//! a name the server does not know. The second check matters: asked to play
+//! to a sink that does not exist, PipeWire's server quietly plays to its
+//! default sink instead (measured in spike E), so naming a device does not by
+//! itself keep a stream off the user's speakers. Tests and measurements name
+//! a null sink; a player names the user's chosen output.
 
 use std::io;
 use std::time::Duration;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
+use libpulse_binding::callbacks::ListResult;
+use libpulse_binding::context::{Context, FlagSet, State};
 use libpulse_binding::def::BufferAttr;
+use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
+use libpulse_binding::operation::State as OperationState;
 use libpulse_binding::sample::{Format, Spec};
 use libpulse_binding::stream::Direction;
 use libpulse_simple_binding::Simple;
@@ -47,6 +57,53 @@ fn buffer_attr(format: AudioFormat, target: Duration) -> BufferAttr {
     }
 }
 
+fn iterate(mainloop: &mut Mainloop) -> io::Result<()> {
+    match mainloop.iterate(true) {
+        IterateResult::Success(_) => Ok(()),
+        IterateResult::Quit(_) => Err(io::Error::other("the audio server quit")),
+        IterateResult::Err(error) => Err(io_error(error)),
+    }
+}
+
+/// Asks the server whether a sink called `name` exists.
+///
+/// # Errors
+///
+/// The failure to reach the server.
+pub fn sink_exists(name: &str) -> io::Result<bool> {
+    let mut mainloop = Mainloop::new().ok_or_else(|| io::Error::other("no audio mainloop"))?;
+    let mut context = Context::new(&mainloop, "leafturn sink check")
+        .ok_or_else(|| io::Error::other("no audio context"))?;
+    context
+        .connect(None, FlagSet::NOFLAGS, None)
+        .map_err(io_error)?;
+    loop {
+        iterate(&mut mainloop)?;
+        match context.get_state() {
+            State::Ready => break,
+            State::Failed | State::Terminated => {
+                return Err(io::Error::other("the audio server refused the connection"));
+            }
+            _ => {}
+        }
+    }
+    let found = Rc::new(Cell::new(None));
+    let answer = Rc::clone(&found);
+    let operation = context
+        .introspect()
+        .get_sink_info_by_name(name, move |result| match result {
+            ListResult::Item(_) => answer.set(Some(true)),
+            ListResult::End | ListResult::Error => {
+                answer.set(Some(answer.get().unwrap_or(false)));
+            }
+        });
+    while operation.get_state() == OperationState::Running {
+        iterate(&mut mainloop)?;
+    }
+    context.disconnect();
+    Ok(found.get().unwrap_or(false))
+}
+
 impl PulseSink {
     /// Opens a playback stream named `stream_name` on the sink `sink`, with
     /// about `target` of audio buffered on the server.
@@ -54,7 +111,8 @@ impl PulseSink {
     /// # Errors
     ///
     /// `InvalidInput` for an empty sink name or a format with no channels,
-    /// and the server's error when it is unreachable or has no such sink.
+    /// `NotFound` when the server has no such sink, and the server's error
+    /// when it is unreachable.
     pub fn open(
         sink: &str,
         stream_name: &str,
@@ -69,6 +127,12 @@ impl PulseSink {
         }
         let channels = u8::try_from(format.channels)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many channels"))?;
+        if !sink_exists(sink)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the audio server has no sink named {sink}"),
+            ));
+        }
         let spec = Spec {
             format: Format::S16le,
             channels,
@@ -148,6 +212,24 @@ mod tests {
                 "{sink:?} {format:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_sink_the_server_does_not_have_is_refused_rather_than_replaced_by_its_default() {
+        // With a server this is `NotFound`; without one the connection
+        // fails. Either way no stream is created.
+        let error = PulseSink::open(
+            "no-such-sink-for-this-test",
+            "test",
+            FORMAT,
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::Other
+        ));
+        assert!(!sink_exists("no-such-sink-for-this-test").unwrap_or(false));
     }
 
     #[test]

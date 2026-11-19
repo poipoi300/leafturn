@@ -38,6 +38,8 @@ use crate::worker::ChildProcess;
 
 #[cfg(feature = "pulse")]
 pub mod pulse;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 /// Bytes of the shared PCM ring: five seconds of 48 kHz stereo.
 const RING_BYTES: usize = 1 << 20;

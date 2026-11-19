@@ -1,0 +1,278 @@
+//! Seek latency and the stale-frame check (PLAN §13: seek p95 ≤ 350 ms on a
+//! local indexed file; a stale frame never overwrites a newer seek).
+
+use std::time::{Duration, Instant};
+
+use lt_format_api::stream::{SeekMode, pattern};
+use lt_format_host::stream::{FrameLease, MediaSession};
+use serde_json::json;
+
+use crate::stats::{Summary, XorShift};
+
+fn counter(lease: &FrameLease) -> Option<u32> {
+    pattern::frame_index(
+        lease.pixels(),
+        lease.stride(),
+        lease.width(),
+        lease.height(),
+    )
+}
+
+/// The frame that covers `pts_us` in a clip at `fps`: the last one starting at
+/// or before it, with start times rounded down to the microsecond.
+#[must_use]
+pub fn frame_at(pts_us: i64, fps: u32) -> u32 {
+    let pts_us = pts_us.max(0);
+    let start = |index: u32| i64::from(index) * 1_000_000 / i64::from(fps);
+    let mut index = u32::try_from(pts_us * i64::from(fps) / 1_000_000).unwrap_or(u32::MAX);
+    while start(index.saturating_add(1)) <= pts_us && index < u32::MAX {
+        index += 1;
+    }
+    index
+}
+
+/// What one seek cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeekSample {
+    /// Requested media time.
+    pub target_us: i64,
+    /// From the call to the first frame handed to the presenter.
+    pub latency_ms: f64,
+    /// From the call to the worker's flush report, when it came.
+    pub flush_ms: Option<f64>,
+    /// From the call to the first frame of the generation reaching the host.
+    pub first_frame_ms: Option<f64>,
+    /// Whether the first picture was the one covering the target.
+    pub exact: bool,
+}
+
+fn poll_for_frame(session: &MediaSession, timeout: Duration) -> Option<FrameLease> {
+    let until = Instant::now() + timeout;
+    while Instant::now() < until {
+        if let Some(lease) = session.next_frame() {
+            return Some(lease);
+        }
+        session.wait_activity(Duration::from_millis(1));
+    }
+    None
+}
+
+/// Seeks `count` times to seeded random targets of a clip `duration_us` long
+/// at `fps`, letting playback settle for `settle` between seeks.
+///
+/// # Errors
+///
+/// A message when a seek produced no frame within `timeout`.
+pub fn benchmark(
+    session: &MediaSession,
+    fps: u32,
+    duration_us: i64,
+    count: usize,
+    seed: u64,
+    settle: Duration,
+    timeout: Duration,
+) -> Result<Vec<SeekSample>, String> {
+    let mut rng = XorShift::new(seed);
+    session.play().map_err(|error| error.to_string())?;
+    let span = u64::try_from(duration_us - 3_000_000).unwrap_or(0);
+    let mut samples = Vec::with_capacity(count);
+    for _ in 0..count {
+        let settled = Instant::now() + settle;
+        while Instant::now() < settled {
+            drop(session.next_frame());
+            session.wait_activity(Duration::from_millis(4));
+        }
+        let frame = rng.below(span * u64::from(fps) / 1_000_000);
+        let target_us = i64::try_from(frame * 1_000_000 / u64::from(fps)).unwrap_or(0);
+        let issued = Instant::now();
+        let generation = session
+            .seek(target_us, SeekMode::Exact)
+            .map_err(|error| error.to_string())?;
+        let lease = poll_for_frame(session, timeout)
+            .ok_or_else(|| format!("no frame {timeout:?} after a seek to {target_us} us"))?;
+        let latency_ms = issued.elapsed().as_secs_f64() * 1000.0;
+        let exact =
+            lease.generation() == generation && counter(&lease) == Some(frame_at(target_us, fps));
+        samples.push(SeekSample {
+            target_us,
+            latency_ms,
+            flush_ms: None,
+            first_frame_ms: None,
+            exact,
+        });
+    }
+    let (_, records) = session.take_records();
+    for (sample, record) in samples.iter_mut().zip(records) {
+        let since = |at: u64| at.saturating_sub(record.issued_us) as f64 / 1000.0;
+        sample.flush_ms = record.flushed_us.map(since);
+        sample.first_frame_ms = record.first_frame_us.map(since);
+    }
+    Ok(samples)
+}
+
+/// The seek benchmark's summary as JSON.
+#[must_use]
+pub fn summarize(samples: &[SeekSample]) -> serde_json::Value {
+    json!({
+        "seeks": samples.len(),
+        "exact": samples.iter().filter(|s| s.exact).count(),
+        "latency_ms": Summary::of(samples.iter().map(|s| s.latency_ms).collect()).json(),
+        "flush_ms": Summary::of(samples.iter().filter_map(|s| s.flush_ms).collect()).json(),
+        "first_frame_ms": Summary::of(samples.iter().filter_map(|s| s.first_frame_ms).collect()).json(),
+    })
+}
+
+/// What a seek storm found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StormReport {
+    /// Seeks issued.
+    pub seeks: usize,
+    /// Pictures shown while the storm ran.
+    pub shown: usize,
+    /// Pictures that came from an older seek than the latest, or from the
+    /// wrong place for the latest.
+    pub violations: Vec<String>,
+    /// Whether the picture after the last seek was the one it asked for.
+    pub settled_on_target: bool,
+}
+
+/// Issues `rounds` seeks `gap` apart to seeded targets of a clip at `fps`,
+/// polling after each, and checks that every picture shown belongs to the
+/// latest seek and its neighbourhood.
+///
+/// # Errors
+///
+/// A message when the final seek produced no frame within `timeout`.
+pub fn storm(
+    session: &MediaSession,
+    fps: u32,
+    duration_us: i64,
+    rounds: usize,
+    gap: Duration,
+    seed: u64,
+    timeout: Duration,
+) -> Result<StormReport, String> {
+    let mut rng = XorShift::new(seed);
+    session.play().map_err(|error| error.to_string())?;
+    let span = u64::try_from(duration_us - 5_000_000).unwrap_or(0);
+    let (mut violations, mut shown, mut last_frame) = (Vec::new(), 0, 0_u32);
+    let mut first_after_last = None;
+    for round in 0..rounds {
+        let chosen = u32::try_from(rng.below(span * u64::from(fps) / 1_000_000)).unwrap_or(0);
+        let target_us = i64::from(chosen) * 1_000_000 / i64::from(fps);
+        let frame = frame_at(target_us, fps);
+        last_frame = frame;
+        first_after_last = None;
+        let generation = session
+            .seek(target_us, SeekMode::Exact)
+            .map_err(|error| error.to_string())?;
+        let until = Instant::now() + gap;
+        while Instant::now() < until {
+            if let Some(lease) = session.next_frame() {
+                shown += 1;
+                let seen = counter(&lease);
+                first_after_last = first_after_last.or(Some(seen));
+                // Within a few seconds of the target: the gap is far
+                // shorter than the jumps between targets.
+                let near = seen.is_some_and(|c| c >= frame && c < frame + 4 * fps);
+                if lease.generation() != generation || !near {
+                    violations.push(format!(
+                        "round {round}: generation {} (want {generation}), counter {seen:?} (want {frame}..)",
+                        lease.generation()
+                    ));
+                }
+            }
+            session.wait_activity(Duration::from_millis(1));
+        }
+    }
+    let landed = match first_after_last {
+        Some(seen) => seen,
+        None => counter(&poll_for_frame(session, timeout).ok_or("no frame after the last seek")?),
+    };
+    Ok(StormReport {
+        seeks: rounds,
+        shown,
+        violations,
+        settled_on_target: landed == Some(last_frame),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headless::tests::scripted_session;
+
+    #[test]
+    fn frames_are_found_by_time() {
+        assert_eq!(frame_at(0, 30), 0);
+        assert_eq!(frame_at(1_000_000, 30), 30);
+        assert_eq!(frame_at(-5, 30), 0);
+        assert_eq!(frame_at(33_332, 30), 0);
+        assert_eq!(frame_at(33_333, 30), 1);
+        assert_eq!(frame_at(1_000_000 * 1289 / 30, 30), 1289);
+    }
+
+    #[test]
+    fn a_benchmark_lands_exactly_and_reports_where_the_time_went() {
+        let (session, worker) = scripted_session(3000);
+        let samples = benchmark(
+            &session,
+            30,
+            100_000_000,
+            12,
+            7,
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(samples.len(), 12);
+        assert!(samples.iter().all(|s| s.exact), "{samples:?}");
+        assert!(samples.iter().all(|s| s.latency_ms < 500.0));
+        assert!(samples.iter().all(|s| s.first_frame_ms.is_some()));
+        let summary = summarize(&samples);
+        assert_eq!(summary["seeks"], 12);
+        assert_eq!(summary["exact"], 12);
+        assert!(summary["latency_ms"]["p95"].as_f64().unwrap() > 0.0);
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_storm_with_a_correct_session_has_no_violations() {
+        let (session, worker) = scripted_session(3000);
+        let report = storm(
+            &session,
+            30,
+            100_000_000,
+            40,
+            Duration::from_millis(6),
+            9,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(report.seeks, 40);
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert!(report.settled_on_target);
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_session_that_never_answers_a_seek_is_reported() {
+        let (session, worker) = scripted_session(5);
+        let error = benchmark(
+            &session,
+            30,
+            100_000_000,
+            1,
+            1,
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        // The scripted clip has five frames: any target past them yields none.
+        assert!(error.contains("no frame"), "{error}");
+        drop(session);
+        worker.join().unwrap();
+    }
+}

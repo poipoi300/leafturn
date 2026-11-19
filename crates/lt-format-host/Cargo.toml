@@ -11,6 +11,8 @@ wasm = ["dep:wasmtime"]
 # A PulseAudio (and PipeWire's pulse server) output for streams, always to a
 # named sink. Needs libpulse at build and run time.
 pulse = ["dep:libpulse-binding", "dep:libpulse-simple-binding"]
+# An in-process scripted worker for tests of code built on a media session.
+testing = []
 
 [dependencies]
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
