@@ -137,7 +137,8 @@ interface types {
 
     record list-page {
         entries: list<entry>,
-        /// Cursor for the next page, absent at the end.
+        /// Cursor for the next page, strictly greater than the cursor
+        /// passed; absent at the end.
         next: option<u64>,
     }
 
@@ -162,7 +163,8 @@ interface types {
         session-expired,
         cancelled,
         worker-gone,
-        /// The host rejected output that broke the frame-sink contract.
+        /// The host rejected output that broke the contract: frame-sink
+        /// calls, listing pages or descriptions.
         output-rejected(string),
     }
 
@@ -227,7 +229,7 @@ interface provider {
 
     info: func() -> provider-info;
 
-    /// Pure: no imports may fire. `head` holds at most 64 KiB.
+    /// Pure: no IO; only `log` may fire. `head` holds at most 64 KiB.
     probe: func(head: list<u8>, name-hint: option<string>) -> probe-result;
 
     /// Takes ownership of the source for the session's lifetime.

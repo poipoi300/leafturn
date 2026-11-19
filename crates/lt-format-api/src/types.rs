@@ -282,7 +282,8 @@ pub struct Entry {
 pub struct ListPage {
     /// Members in stored order.
     pub entries: Vec<Entry>,
-    /// Cursor for the next page, absent at the end.
+    /// Cursor for the next page, strictly greater than the cursor passed;
+    /// absent at the end.
     pub next: Option<u64>,
 }
 
@@ -351,7 +352,8 @@ pub enum ProviderError {
     /// The provider's process or instance is gone.
     #[error("worker gone")]
     WorkerGone,
-    /// The host rejected output that broke the frame-sink contract.
+    /// The host rejected output that broke the contract: frame-sink calls,
+    /// listing pages or descriptions.
     #[error("output rejected: {0}")]
     OutputRejected(String),
 }

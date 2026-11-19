@@ -78,7 +78,8 @@ pub trait FormatProvider: Send {
     /// Static identity.
     fn info(&self) -> &ProviderInfo;
 
-    /// Classifies at most [`MAX_PROBE_HEAD`] bytes. Pure: performs no IO.
+    /// Classifies at most [`MAX_PROBE_HEAD`] bytes. Pure: performs no IO;
+    /// only logging may happen.
     ///
     /// # Errors
     ///

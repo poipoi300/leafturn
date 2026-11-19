@@ -235,8 +235,17 @@ executor and transport are compiled for Linux only.
      adds to PLAN's error list.
   4. Make PLAN state that `probe` is infallible for providers but fallible
      through executors.
-  5. Give `open` its own deadline.
-  6. Replace "one instance, one table" in PLAN §6.3 with the measured 3
+  5. Give `open` and worker start their own deadlines. Start covers
+     provider initialisation (plugin loading, compiling a hosted component)
+     and defaults to 15 s. A worker restarts inside the next call, under the
+     supervisor lock, so a probe on a crashed worker can take start plus
+     probe: 17 s at the defaults, against PLAN's 2 s probe. Before shipping,
+     restart in the background and fail fast with `worker-gone` meanwhile.
+  6. Add an error for a host precondition breach: a writable source
+     descriptor is reported as `dependency-missing` today.
+  7. `probe` may call `log` (the guest SDK reports provider probe errors that
+     way); the WIT now says so, and listing cursors must strictly increase.
+  8. Replace "one instance, one table" in PLAN §6.3 with the measured 3
      instances, 2 tables, 1 memory.
 - **Buffers:** `write-rows` copies the batch twice: the canonical-ABI lift,
   then the frame copy. That costs about 0.1 ms per 1 MiB tile, so no
