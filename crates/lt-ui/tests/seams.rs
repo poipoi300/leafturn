@@ -1,10 +1,13 @@
 //! Tile seams through GPUI's real wgpu renderer, read back pixel for pixel.
 //!
 //! Each configuration is drawn twice in the same headless GPU context: once
-//! as tiles through the page element and once as a single unsplit image with
-//! the same transform. Both share the sampler and the atlas format, so every
-//! difference is an artefact of tiling. Set `LT_SPIKE_SEAMS_OUT` to a file
-//! path to append one JSON object per configuration.
+//! as tiles through the page element and once as a single unsplit image of
+//! the same level texels with the same transform and clip. Both share the
+//! sampler and the atlas format, so every difference is an artefact of
+//! tiling. The page is not a whole number of tiles, so partial edge tiles
+//! and their overhang are covered, and zooms below 0.5 draw level 1. Set
+//! `LT_SPIKE_SEAMS_OUT` to a file path to append one JSON object per
+//! configuration.
 #![cfg(target_os = "linux")]
 
 use std::io::Write as _;
@@ -49,27 +52,39 @@ fn window_size() -> gpui_kit::Size<gpui_kit::Pixels> {
     size(logical(f64::from(DEVICE.0)), logical(f64::from(DEVICE.1)))
 }
 
-/// One image painted whole at a device rectangle.
+/// One image painted whole at a device rectangle, clipped like the page.
 struct Whole {
     image: Arc<RenderImage>,
     dest: Rect,
+    clip: Rect,
+}
+
+fn device_bounds(rect: Rect) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    gpui_kit::Bounds::from_corners(
+        point(logical(rect.min.x), logical(rect.min.y)),
+        point(logical(rect.max.x), logical(rect.max.y)),
+    )
 }
 
 impl Render for Whole {
     fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
         let image = self.image.clone();
-        let dest = self.dest;
+        let (dest, clip) = (self.dest, self.clip);
         div().size_full().bg(MAGENTA).child(
             canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
-                    let bounds = gpui_kit::Bounds::from_corners(
-                        point(logical(dest.min.x), logical(dest.min.y)),
-                        point(logical(dest.max.x), logical(dest.max.y)),
-                    );
-                    window
-                        .paint_image(bounds, bounds, Corners::default(), image, 0, false)
-                        .expect("frame 0 exists");
+                    // Inset like the page element's masks, so GPUI's outward
+                    // rounding lands on the same device pixels.
+                    let mask = gpui_kit::ContentMask {
+                        bounds: device_bounds(clip.inflate(-1.0 / 64.0)),
+                    };
+                    window.with_content_mask(Some(mask), |window| {
+                        let bounds = device_bounds(dest);
+                        window
+                            .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                            .expect("frame 0 exists");
+                    });
                 },
             )
             .size_full(),
@@ -109,7 +124,8 @@ fn run(cx: &mut HeadlessAppContext, case: Case) -> Report {
     } else {
         TileGrid::new(510, case.gutter)
     };
-    let (width, height) = (grid.interior() * 4, grid.interior() * 3);
+    // Not a whole number of tiles: the last column and row are partial.
+    let (width, height) = (grid.interior() * 4 + 223, grid.interior() * 3 + 97);
     let pyramid = Pyramid::new(width, height, grid);
     let card = TestCard::new(pyramid.clone(), case.pattern, Duration::ZERO);
     let camera = Camera {
@@ -117,10 +133,15 @@ fn run(cx: &mut HeadlessAppContext, case: Case) -> Report {
         device_per_source: case.zoom,
     };
     let viewport = Rect::from_size(f64::from(DEVICE.0), f64::from(DEVICE.1));
+    let level = pyramid.select_level(
+        camera.view(viewport).source_per_device(),
+        None,
+        PageSettings::default().hysteresis,
+    );
     let view = if case.snap {
         camera
             .view(viewport)
-            .snapped_to_tiles(&pyramid, 0)
+            .snapped_to_tiles(&pyramid, level)
             .expect("axis aligned")
     } else {
         camera.view(viewport)
@@ -129,7 +150,7 @@ fn run(cx: &mut HeadlessAppContext, case: Case) -> Report {
         snap_to_tiles: case.snap,
         ..PageSettings::default()
     };
-    let model = cx.new(|_| PageModel::new(Arc::new(card), settings));
+    let model = cx.new(|_| PageModel::new(Arc::new(card.clone()), settings));
     let tiled = cx
         .open_window(window_size(), |_, cx| {
             cx.new(|cx| PageView::new(model.clone(), 0, camera, MAGENTA, cx))
@@ -146,16 +167,33 @@ fn run(cx: &mut HeadlessAppContext, case: Case) -> Report {
     assert!(complete.is_some(), "{case:?} never completed");
     let tiles = capture(cx, tiled);
 
-    let level0 = Bgra8Image::from_fn(width, height, |x, y| {
-        case.pattern.sample(x, y, width, height)
+    // The same level texels the sprites hold, padded to whole tiles by
+    // repeating the level edge, as the sprites are.
+    let dims = pyramid.level(level);
+    let interior = grid.interior();
+    let padded = Bgra8Image::from_fn(dims.cols * interior, dims.rows * interior, |x, y| {
+        let (sx, sy) = card.source_pixel(level, x.min(dims.width - 1), y.min(dims.height - 1));
+        case.pattern.sample(sx, sy, width, height)
     });
-    let dest = view.source_to_device.map_rect_bounds(&pyramid.bounds());
-    let image = Arc::new(render_image(level0));
+    let scale = pyramid.level_scale(level);
+    let footprint = Rect::from_size(
+        f64::from(padded.width()) * scale,
+        f64::from(padded.height()) * scale,
+    );
+    let dest = view.source_to_device.map_rect_bounds(&footprint);
+    let clip = view
+        .source_to_device
+        .map_rect_bounds(&pyramid.bounds())
+        .round_edges()
+        .intersect(&viewport);
+    let image = Arc::new(render_image(padded));
     let whole = cx
-        .open_window(window_size(), |_, cx| cx.new(|_| Whole { image, dest }))
+        .open_window(window_size(), |_, cx| {
+            cx.new(|_| Whole { image, dest, clip })
+        })
         .expect("window opens");
     let reference = capture(cx, whole);
-    measure(&tiles, &reference, &view, &pyramid, &dest)
+    measure(&tiles, &reference, &view, &pyramid, level, &clip)
 }
 
 fn measure(
@@ -163,23 +201,23 @@ fn measure(
     reference: &image::RgbaImage,
     view: &View,
     pyramid: &Pyramid,
-    dest: &Rect,
+    level: u8,
+    clip: &Rect,
 ) -> Report {
-    let span = f64::from(pyramid.grid().interior());
+    let span = f64::from(pyramid.grid().interior()) * pyramid.level_scale(level);
     let map = view.source_to_device;
     let edges = |origin: f64, scale: f64, count: u32| -> Vec<f64> {
         (1..count)
             .map(|i| origin + scale * span * f64::from(i))
             .collect()
     };
-    let x_edges = edges(map.e, map.a, pyramid.level(0).cols);
-    let y_edges = edges(map.f, map.d, pyramid.level(0).rows);
+    let x_edges = edges(map.e, map.a, pyramid.level(level).cols);
+    let y_edges = edges(map.f, map.d, pyramid.level(level).rows);
     let near = |v: f64, edges: &[f64]| edges.iter().any(|&e| (v - e).abs() < 1.0);
-    let inside = dest.inflate(-2.0);
     let mut report = Report::default();
     for (x, y, pixel) in tiles.enumerate_pixels() {
         let (cx, cy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-        if cx < inside.min.x || cy < inside.min.y || cx >= inside.max.x || cy >= inside.max.y {
+        if cx < clip.min.x || cy < clip.min.y || cx >= clip.max.x || cy >= clip.max.y {
             continue;
         }
         let expected = reference.get_pixel(x, y);
@@ -225,16 +263,22 @@ fn record(case: Case, report: &Report) {
     );
     println!("{line}");
     if let Ok(path) = std::env::var("LT_SPIKE_SEAMS_OUT") {
-        let mut file = std::fs::OpenOptions::new()
+        // Tests run in parallel processes: one append per line keeps lines whole.
+        std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .expect("seam output opens");
-        writeln!(file, "{line}").expect("seam output writes");
+            .expect("seam output opens")
+            .write_all(format!("{line}\n").as_bytes())
+            .expect("seam output writes");
     }
 }
 
-const ZOOMS: [f64; 7] = [1.0, 1.25, 1.5, 1.37, 2.0, 0.8, 0.6];
+/// Level 0 at 125%, 150%, non-integer and minified zooms; level 1 below 0.5.
+const ZOOMS: [f64; 9] = [1.0, 1.25, 1.5, 1.37, 2.0, 0.8, 0.6, 0.4, 0.3];
+/// The largest channel difference the shipped configuration may show
+/// anywhere: GPU interpolation precision, measured at 2 on two GPUs.
+const TOLERANCE: u8 = 3;
 
 #[test]
 fn snapped_gutter_tiles_match_one_unsplit_image() {
@@ -251,10 +295,8 @@ fn snapped_gutter_tiles_match_one_unsplit_image() {
             record(case, &report);
             assert_eq!(report.cracks, 0, "{case:?}");
             assert!(report.seam_pixels > 0, "{case:?} showed no seam");
-            assert!(
-                report.seam_max <= report.interior_max.max(1),
-                "{case:?}: {report:?}"
-            );
+            assert!(report.seam_max <= TOLERANCE, "{case:?}: {report:?}");
+            assert!(report.interior_max <= TOLERANCE, "{case:?}: {report:?}");
         }
     }
 }
@@ -303,7 +345,13 @@ fn compositor_nearest_drawn_one_to_one_is_exact_at_fractional_zoom() {
     let image = Arc::new(render_image(out));
     let dest = Rect::from_size(f64::from(DEVICE.0), f64::from(DEVICE.1));
     let window = cx
-        .open_window(window_size(), |_, cx| cx.new(|_| Whole { image, dest }))
+        .open_window(window_size(), |_, cx| {
+            cx.new(|_| Whole {
+                image,
+                dest,
+                clip: dest,
+            })
+        })
         .expect("window opens");
     let shot = capture(&mut cx, window);
     let mut mismatches = 0;
