@@ -504,8 +504,9 @@ impl Offscreen {
     }
 
     /// Waits for a submitted pass and copies its pixels into `out`. A ticket
-    /// refused as out of order, or whose wait failed, stays pending and can
-    /// be finished again.
+    /// refused as out of order, or whose GPU poll failed, stays pending and
+    /// can be finished again. A mapping failure is final: its callbacks have
+    /// already been consumed, so the pass and every later one stay pending.
     ///
     /// # Errors
     ///
