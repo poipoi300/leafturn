@@ -22,7 +22,7 @@ jobs:
           version: "0.13.8"
           enable-cache: true
       - name: Install GPUI Kit build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libwayland-dev libfontconfig-dev libfreetype-dev
       - run: rustup show active-toolchain
       - name: Install libheif for the HEIF worker provider
         run: sudo apt-get update && sudo apt-get install -y libheif-dev libheif-plugin-libde265
@@ -90,6 +90,7 @@ jobs:
 
   spike-a:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -99,18 +100,26 @@ jobs:
           persist-credentials: false
       - name: Install GPUI Kit build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libwayland-dev libfontconfig-dev libfreetype-dev
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the spike A probe from the lockfile in release mode
         run: cargo build --locked --release -p spike-a-windows-input
-      - name: Record the probe binary digest
+      - name: Stage the probe binaries and record their digests
         shell: bash
         run: |
-          mkdir -p spike-a-dist
-          cp target/release/spike-a* spike-a-dist/ 2>/dev/null || true
-          rm -f spike-a-dist/*.d spike-a-dist/*.pdb
-          cd spike-a-dist && (sha256sum * 2>/dev/null || shasum -a 256 *) | tee SHA256SUMS
+          set -euo pipefail
+          mkdir spike-a-dist
+          names=("spike-a")
+          if [[ $RUNNER_OS == Windows ]]; then names=("spike-a.exe"); fi
+          if [[ $RUNNER_OS == Linux ]]; then names+=("xim-fake"); fi
+          for name in "${names[@]}"; do cp "target/release/$name" spike-a-dist/; done
+          cd spike-a-dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum -- "${names[@]}" | tee SHA256SUMS
+          else
+            shasum -a 256 -- "${names[@]}" | tee SHA256SUMS
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spike-a-${{ runner.os }}

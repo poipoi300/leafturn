@@ -36,6 +36,7 @@ from __future__ import annotations
 import os
 import select
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -166,9 +167,16 @@ def check_private_runtime_dir(environ: dict[str, str], uid: int) -> str:
         raise SystemExit("refusing to drive the user's own runtime dir")
     if os.stat(runtime).st_uid != uid or os.stat(runtime).st_mode & 0o077:
         raise SystemExit(f"{runtime} must be private to this user (mode 700)")
+    if "/" in display or display in (".", ".."):
+        raise SystemExit(f"WAYLAND_DISPLAY {display!r} must be a socket name inside the runtime dir")
     path = os.path.join(runtime, display)
     if not os.path.exists(path):
         raise SystemExit(f"no Wayland socket at {path}")
+    resolved = os.path.realpath(path)
+    if os.path.dirname(resolved) != os.path.realpath(runtime):
+        raise SystemExit(f"{path} resolves outside the private runtime dir")
+    if not stat.S_ISSOCK(os.stat(resolved).st_mode):
+        raise SystemExit(f"{path} is not a socket")
     return path
 
 
@@ -182,6 +190,7 @@ class Client:
     pending: bytes = b""
     globals: dict[str, tuple[int, int]] = field(default_factory=dict)
     ime_active: bool = False
+    ime_pending_active: bool = False
     ime_serial: int = 0
     ime_events: list[str] = field(default_factory=list)
     ime_id: int = 0
@@ -224,11 +233,13 @@ class Client:
             name = names.get(opcode)
             if name:
                 self.ime_events.append(name)
+            # The protocol applies activate and deactivate only at `done`.
             if name == "activate":
-                self.ime_active = True
+                self.ime_pending_active = True
             elif name == "deactivate":
-                self.ime_active = False
+                self.ime_pending_active = False
             elif name == "done":
+                self.ime_active = self.ime_pending_active
                 self.ime_serial += 1
             elif name == "unavailable":
                 raise SystemExit("another input method already owns this seat")

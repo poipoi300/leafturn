@@ -62,6 +62,7 @@ def crisp(events_path: str, shot: str, scale: float, name: str = "aligned") -> d
     height = round(pattern["h"] * scale)
     region = pixels[y0 : y0 + height, x0 : x0 + width]
     non_pure = int(((region >= 16) & (region <= 239)).sum())
+    black = float((region < 16).mean())
     return {
         "name": name,
         "scale": scale,
@@ -70,6 +71,7 @@ def crisp(events_path: str, shot: str, scale: float, name: str = "aligned") -> d
         "non_pure_pixels": non_pure,
         "total_pixels": int(region.size),
         "pure_fraction": round(1 - non_pure / region.size, 5),
+        "black_fraction": round(black, 5),
     }
 
 

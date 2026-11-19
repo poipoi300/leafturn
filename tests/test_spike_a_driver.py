@@ -2,6 +2,8 @@
 
 import importlib.util
 import os
+import socket
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,8 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "spikes/a-windows-input/scripts/wl_input.py"
 spec = importlib.util.spec_from_file_location("wl_input", SCRIPT)
 wl = importlib.util.module_from_spec(spec)
+# dataclasses resolve annotations through sys.modules, so register before executing.
+sys.modules["wl_input"] = wl
 spec.loader.exec_module(wl)
 
 
@@ -90,12 +94,19 @@ def test_the_guard_refuses_a_group_readable_directory(tmp_path):
         )
 
 
+def listening_socket(path):
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    return server
+
+
 def test_the_guard_returns_the_socket_path_for_a_private_directory(tmp_path):
     tmp_path.chmod(0o700)
-    (tmp_path / "wayland-9").touch()
+    server = listening_socket(tmp_path / "wayland-9")
     path = wl.check_private_runtime_dir(
         {"XDG_RUNTIME_DIR": str(tmp_path), "WAYLAND_DISPLAY": "wayland-9"}, os.getuid()
     )
+    server.close()
     assert path == str(tmp_path / "wayland-9")
 
 
@@ -105,3 +116,83 @@ def test_the_guard_reports_a_missing_socket(tmp_path):
         wl.check_private_runtime_dir(
             {"XDG_RUNTIME_DIR": str(tmp_path), "WAYLAND_DISPLAY": "wayland-9"}, os.getuid()
         )
+
+
+def test_the_guard_refuses_a_regular_file_in_place_of_a_socket(tmp_path):
+    tmp_path.chmod(0o700)
+    (tmp_path / "wayland-9").touch()
+    with pytest.raises(SystemExit, match="not a socket"):
+        wl.check_private_runtime_dir(
+            {"XDG_RUNTIME_DIR": str(tmp_path), "WAYLAND_DISPLAY": "wayland-9"}, os.getuid()
+        )
+
+
+@pytest.mark.parametrize("display", ["../outside", "/run/user/1/wayland-0", "sub/wayland-0", ".."])
+def test_the_guard_refuses_a_display_that_names_a_path(tmp_path, display):
+    tmp_path.chmod(0o700)
+    with pytest.raises(SystemExit, match="socket name"):
+        wl.check_private_runtime_dir(
+            {"XDG_RUNTIME_DIR": str(tmp_path), "WAYLAND_DISPLAY": display}, os.getuid()
+        )
+
+
+def test_the_guard_refuses_a_symlink_to_a_socket_outside_the_runtime_dir(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    server = listening_socket(outside / "real")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    (runtime / "wayland-9").symlink_to(outside / "real")
+    with pytest.raises(SystemExit, match="outside the private runtime dir"):
+        wl.check_private_runtime_dir(
+            {"XDG_RUNTIME_DIR": str(runtime), "WAYLAND_DISPLAY": "wayland-9"}, os.getuid()
+        )
+    server.close()
+
+
+def make_client():
+    ours, theirs = socket.socketpair()
+    client = wl.Client(ours)
+    client.ime_id = 7
+    return client, theirs
+
+
+def ime_event(opcode):
+    return wl.encode_message(7, opcode)
+
+
+def test_an_activation_takes_effect_only_at_done_even_when_split_across_reads():
+    client, peer = make_client()
+    stream = ime_event(0) + ime_event(5)
+    peer.sendall(stream[:5])
+    client.pump(0.05)
+    peer.sendall(stream[5:12])
+    client.pump(0.05)
+    assert not client.ime_active and client.ime_serial == 0
+    peer.sendall(stream[12:])
+    client.pump(0.05)
+    assert client.ime_active and client.ime_serial == 1
+
+
+def test_a_deactivation_is_applied_at_the_next_done_and_serials_count_them():
+    client, peer = make_client()
+    peer.sendall(ime_event(0) + ime_event(5) + ime_event(1))
+    client.pump(0.05)
+    assert client.ime_active and client.ime_serial == 1
+    peer.sendall(ime_event(5))
+    client.pump(0.05)
+    assert not client.ime_active and client.ime_serial == 2
+
+
+def test_an_unavailable_input_method_is_a_hard_error():
+    client, peer = make_client()
+    peer.sendall(ime_event(6))
+    with pytest.raises(SystemExit, match="another input method"):
+        client.pump(0.05)
+
+
+def test_a_protocol_error_from_the_compositor_is_raised_with_its_message():
+    client, peer = make_client()
+    peer.sendall(wl.encode_message(1, 0, wl.enc_uint(3) + wl.enc_uint(2) + wl.enc_string("bad")))
+    with pytest.raises(SystemExit, match="error 2: bad"):
+        client.pump(0.05)

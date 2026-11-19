@@ -6,8 +6,20 @@
 # process is started from the environment `session.sh` wrote, and
 # `assert_isolated` proves it from /proc before any screenshot is taken.
 
+# Nothing inherited from a real session may leak into a lane.
+unset WAYLAND_DISPLAY DISPLAY SWAYSOCK NIRI_SOCKET I3SOCK DBUS_SESSION_BUS_ADDRESS
+
 SCRIPTS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$SCRIPTS/../../.." && pwd)
+
+# verify_private_session: refuse to continue unless every endpoint is this lane's.
+verify_private_session() {
+  [[ ${XDG_RUNTIME_DIR:-} == "$LANE_DIR/session/"* ]] || { echo "runtime dir is not private" >&2; return 1; }
+  [[ -S $XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-none} ]] || { echo "no private Wayland socket" >&2; return 1; }
+  [[ ${SWAYSOCK:-} == "$XDG_RUNTIME_DIR/"* && -S ${SWAYSOCK:-/nonexistent} ]] || { echo "no private sway socket" >&2; return 1; }
+  [[ ${DBUS_SESSION_BUS_ADDRESS:-} == "unix:path=$XDG_RUNTIME_DIR/"* ]] || { echo "D-Bus is not private" >&2; return 1; }
+  [[ -z ${DISPLAY:-} ]] || { echo "DISPLAY is set" >&2; return 1; }
+}
 
 # lane_up <wayland|x11> <dir> [probe args...]
 lane_up() {
@@ -15,10 +27,12 @@ lane_up() {
   LANE_DIR=$2
   shift 2
   mkdir -p "$LANE_DIR"
-  bash "$SCRIPTS/session.sh" up "$LANE_DIR/session"
+  export LANE_DIR LANE_BACKEND
+  bash "$SCRIPTS/session.sh" up "$LANE_DIR/session" || { echo "session did not start" >&2; return 1; }
+  [[ -s $LANE_DIR/session/env ]] || { echo "session wrote no environment" >&2; return 1; }
   # shellcheck disable=SC1091
   source "$LANE_DIR/session/env"
-  export LANE_DIR LANE_BACKEND
+  verify_private_session || return 1
 
   mkfifo "$LANE_DIR/driver.fifo" "$LANE_DIR/control.fifo"
   # The driver must exist before the probe: a Wayland client that binds

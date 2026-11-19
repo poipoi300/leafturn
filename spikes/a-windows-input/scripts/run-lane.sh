@@ -100,19 +100,26 @@ s_keys() {
     check keys.chords pass "chords seen: $chords" ||
     check keys.chords fail "chords seen: $chords"
 
-  # F6 moves focus through the ring; GPUI focus must follow it.
-  local seen="" i
+  # F6 moves focus through the ring; GPUI focus must follow it, and the
+  # sequence must run content -> dock.left -> dock.right -> content.
+  local i ring actual rings=() mismatch=0
   for i in 1 2 3 4; do
     drv "key F6" >/dev/null
     sleep 0.25
     ctl snapshot
-    seen+="$($A last "$(EV)" snapshot data.focused_region)/$($A last "$(EV)" snapshot data.actual_focus) "
+    ring=$($A last "$(EV)" snapshot data.focused_region | tr -d '"')
+    actual=$($A last "$(EV)" snapshot data.actual_focus | tr -d '"')
+    rings+=("$ring")
+    [[ -n $ring && $ring != null && $ring == "$actual" ]] || mismatch=1
   done
-  local mismatches
-  mismatches=$(tr ' ' '\n' <<<"$seen" | awk -F/ 'NF==2 && $1 != $2' | wc -l)
-  [[ $mismatches -eq 0 ]] &&
-    check keys.f6_focus_routing pass "ring/actual: $seen" ||
-    check keys.f6_focus_routing fail "ring/actual: $seen"
+  local order=(content dock.left dock.right) step=0 index
+  for index in "${!order[@]}"; do [[ ${order[$index]} == "${rings[0]}" ]] && step=$index; done
+  for i in 1 2 3; do
+    [[ ${rings[$i]} == "${order[$(((step + i) % 3))]}" ]] || mismatch=1
+  done
+  [[ $mismatch -eq 0 ]] &&
+    check keys.f6_focus_routing pass "ring order ${rings[*]} equals real GPUI focus at every step" ||
+    check keys.f6_focus_routing fail "ring ${rings[*]}; mismatch with the expected order or with actual focus"
 
   # Typed text reaches the focused field; Ctrl chords never type.
   ctl focus.field probe
@@ -128,33 +135,44 @@ s_keys() {
 }
 
 s_scale() {
-  local scale ok=1 detail="" result focus_before focus_after
+  local scale ok=1 detail="" aligned offset got logical focus_before focus_after
   ctl snapshot
   focus_before=$($A last "$(EV)" snapshot data.actual_focus)
   for scale in 1 1.25 1.5 2 1; do
-    local base
-    base=$($A count "$(EV)" window.bounds)
     swaymsg "output HEADLESS-1 scale $scale" >/dev/null
     sleep 1.5
     ctl snapshot
-    local got logical
     got=$($A last "$(EV)" snapshot data.info.scale)
     logical=$($A last "$(EV)" snapshot data.info.bounds)
     shot "scale-$scale"
-    result=$($A crisp "$(EV)" "$LANE_DIR/scale-$scale.png" "$scale" aligned)
-    local offset
+    aligned=$($A crisp "$(EV)" "$LANE_DIR/scale-$scale.png" "$scale" aligned)
     offset=$($A crisp "$(EV)" "$LANE_DIR/scale-$scale.png" "$scale" offset)
-    detail+="scale=$scale gpui=$got logical=$logical crisp=$result offset_crisp=$offset; "
+    detail+="scale=$scale gpui=$got logical=$logical crisp=$aligned offset_crisp=$offset; "
     [[ $(jq -n --argjson a "$got" --argjson b "$scale" '($a-$b)|fabs < 0.001') == true ]] || ok=0
+    # Both patterns must be a real checkerboard (about half black) with no grey.
+    for result in "$aligned" "$offset"; do
+      jq -e '(.error|not) and .non_pure_pixels == 0 and .black_fraction > 0.45 and .black_fraction < 0.55' <<<"$result" >/dev/null || ok=0
+    done
   done
   focus_after=$($A last "$(EV)" snapshot data.actual_focus)
   echo "$detail" >"$LANE_DIR/scale-detail.txt"
   [[ $ok == 1 ]] &&
-    check scale.transitions pass "GPUI scale followed 1 -> 1.25 -> 1.5 -> 2 -> 1; details in scale-detail.txt" ||
-    check scale.transitions fail "GPUI scale did not follow the output scale; see scale-detail.txt"
-  [[ $focus_before == "$focus_after" ]] &&
+    check scale.transitions pass "GPUI scale followed 1 -> 1.25 -> 1.5 -> 2 -> 1 and both checkerboards were exact, half black, with 0 grey pixels; details in scale-detail.txt" ||
+    check scale.transitions fail "scale or pixel check failed on some step; see scale-detail.txt"
+  [[ -n $focus_before && $focus_before != null && $focus_before == "$focus_after" ]] &&
     check scale.focus pass "focus before=$focus_before after=$focus_after" ||
     check scale.focus fail "focus before=$focus_before after=$focus_after"
+}
+
+# fnv <file>: the probe's FNV-1a digest of a file.
+fnv() {
+  python3 - "$1" <<'PY'
+import sys
+h = 0xcbf29ce484222325
+for b in open(sys.argv[1], "rb").read():
+    h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+print(f"{h:016x}")
+PY
 }
 
 paste_text() { if [[ $backend == x11 ]]; then wl-paste --no-newline 2>/dev/null; else wl-paste --no-newline 2>/dev/null; fi; }
@@ -175,9 +193,12 @@ s_clipboard() {
   local types sum_probe
   types=$(wl-paste --list-types | tr '\n' ' ')
   if grep -q 'image/png' <<<"$types"; then
-    wl-paste --type image/png >"$LANE_DIR/clip-out.png"
-    sum_probe=$($A last "$(EV)" clipboard.wrote_image data.fnv1a)
-    check clipboard.write_image pass "image/png offered; $(wc -c <"$LANE_DIR/clip-out.png") bytes; probe digest $sum_probe"
+    sum_probe=$($A last "$(EV)" clipboard.wrote_image data.fnv1a | tr -d '"')
+    if wl-paste --type image/png >"$LANE_DIR/clip-out.png" && [[ $(fnv "$LANE_DIR/clip-out.png") == "$sum_probe" ]]; then
+      check clipboard.write_image pass "image/png offered and pasted back byte-exact ($sum_probe)"
+    else
+      check clipboard.write_image fail "image/png offered but the pasted bytes differ from the probe's image ($sum_probe)"
+    fi
   else
     check clipboard.write_image fail "image/png not offered after writing an image; types: $types"
   fi
@@ -200,14 +221,7 @@ PY
   sleep 0.3
   ctl clipboard.read
   local want have
-  want=$(python3 - "$LANE_DIR/ext.png" <<'PY'
-import sys
-h = 0xcbf29ce484222325
-for b in open(sys.argv[1], "rb").read():
-    h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
-print(f"{h:016x}")
-PY
-)
+  want=$(fnv "$LANE_DIR/ext.png")
   have=$($A last "$(EV)" clipboard.read data.entries.0.fnv1a | tr -d '"')
   [[ $want == "$have" ]] &&
     check clipboard.read_image pass "probe read the PNG set by wl-copy (digest $have)" ||
@@ -298,14 +312,17 @@ s_ime() {
     check ime.kit_input fail "Kit Input holds '$text'"
 }
 
-# tree_stats <name>: dump the AT-SPI tree to <name>.json and print "apps nodes image buttons unnamed".
+# tree_stats <name>: dump the AT-SPI tree to <name>.json, the named nodes to
+# <name>.nodes, and print "apps nodes image buttons unnamed".
 tree_stats() {
   python3 "$SCRIPTS/atspi_dump.py" "spike" >"$LANE_DIR/$1.json" 2>"$LANE_DIR/$1.err" || true
+  jq -r '.applications[0] | [.. | objects | select(has("role") and (.name != "" and .name != null))] | .[] | "\(.role)|\(.name)"' \
+    "$LANE_DIR/$1.json" 2>/dev/null | sort >"$LANE_DIR/$1.nodes" || : >"$LANE_DIR/$1.nodes"
   jq -r '[(.applications | length),
           ([.. | objects | select(has("role"))] | length),
           ([.. | objects | select(.role=="image")][0].name // "none"),
           ([.. | objects | select(.role=="button")] | length),
-          ([.. | objects | select(.role=="button" and .name=="")] | length)] | @tsv' "$LANE_DIR/$1.json" 2>/dev/null || echo "0\t0\tnone\t0\t0"
+          ([.. | objects | select(.role=="button" and .name=="")] | length)] | @tsv' "$LANE_DIR/$1.json" 2>/dev/null || printf '0\t0\tnone\t0\t0\n'
 }
 
 s_a11y() {
@@ -321,17 +338,18 @@ s_a11y() {
   [[ $unnamed -eq 0 ]] &&
     check a11y.buttons_named pass "all $buttons buttons have an accessible name" ||
     check a11y.buttons_named fail "$unnamed of $buttons buttons have no accessible name (Kit dock zoom and menu icon buttons)"
-  jq -r '.applications[0] | [.. | objects | select(has("role"))] | .[] | "\(.role)\t\(.name)\t\(.states|join(","))"' "$LANE_DIR/atspi-tree.json" >"$LANE_DIR/atspi-tree.tsv"
+  jq -r '.applications[0] | [.. | objects | select(has("role"))] | .[] | "\(.role)\t\(.name)\t\(.states|join(","))"' "$LANE_DIR/atspi-tree.json" | sed 's/[[:space:]]*$//' >"$LANE_DIR/atspi-tree.tsv"
 
-  # A partial redraw (typing in one field) must not drop the other panels from the tree.
+  # A partial redraw (typing in one field) must keep every named node, including the viewport.
   ctl focus.field kit
   drv "type xy" >/dev/null
   sleep 0.8
-  local nodes2 image2
+  local nodes2 image2 lost
   IFS=$'\t' read -r _ nodes2 image2 _ _ < <(tree_stats atspi-tree-after-redraw)
-  [[ $nodes2 -ge $nodes && $image2 == "$image" ]] &&
-    check a11y.tree_after_partial_redraw pass "nodes $nodes -> $nodes2; viewport image still '$image2'" ||
-    check a11y.tree_after_partial_redraw fail "nodes $nodes -> $nodes2; viewport image '$image' -> '$image2' after typing in one field"
+  lost=$(comm -23 "$LANE_DIR/atspi-tree.nodes" "$LANE_DIR/atspi-tree-after-redraw.nodes" | wc -l)
+  [[ $image == "page 1 of 3, sample.cbz" && $image2 == "$image" && $lost -eq 0 ]] &&
+    check a11y.tree_after_partial_redraw pass "nodes $nodes -> $nodes2; all named nodes kept, viewport still '$image2'" ||
+    check a11y.tree_after_partial_redraw fail "nodes $nodes -> $nodes2; $lost named node(s) lost; viewport '$image' -> '$image2' after typing in one field"
 }
 
 s_monitors() {
@@ -392,20 +410,29 @@ s_windows() {
     check windows.attach pass "page-list returned to its dock ($count toplevels); model and Kit dock agree" ||
     check windows.attach fail "toplevels=$count consistent=$($A last "$(EV)" layout.consistent data.ok)"
 
-  # Dump, then restore: same windows, same panels.
+  # Dump, change the live layout, then restore: the dump must come back.
   ctl panel.detach bookshelf
   $A wait "$(EV)" panel.detached 2 5 >/dev/null || true
   ctl layout.dump "$LANE_DIR/layout.toml"
   $A wait "$(EV)" layout.dumped 1 5 >/dev/null || true
-  local windows_in_file
+  local windows_in_file restored_before
   windows_in_file=$(grep -c '^\[\[windows\]\]' "$LANE_DIR/layout.toml")
+  ctl panel.attach float-2
+  $A wait "$(EV)" panel.attached 2 5 >/dev/null || true
+  sleep 0.5
+  local changed
+  changed=$(window_rects | wc -l)
+  restored_before=$($A count "$(EV)" layout.restored)
   ctl layout.restore "$LANE_DIR/layout.toml"
-  $A wait "$(EV)" layout.restored 1 8 >/dev/null || true
-  sleep 1
-  count=$(window_rects | wc -l)
-  [[ $count -eq $windows_in_file ]] &&
-    check windows.dump_restore pass "layout.toml had $windows_in_file windows; $count toplevels after restore" ||
-    check windows.dump_restore fail "layout.toml had $windows_in_file windows; $count toplevels after restore"
+  if $A wait "$(EV)" layout.restored $((restored_before + 1)) 8 >/dev/null; then
+    sleep 1
+    count=$(window_rects | wc -l)
+    [[ $changed -eq $((windows_in_file - 1)) && $count -eq $windows_in_file ]] && window_rects | jq -e -s 'any(.[]; .name | test("float-2"))' >/dev/null &&
+      check windows.dump_restore pass "layout.toml had $windows_in_file windows; after attaching float-2 the live layout had $changed; restore brought back $count including float-2" ||
+      check windows.dump_restore fail "layout.toml had $windows_in_file windows; live layout $changed after the change; $count after restore"
+  else
+    check windows.dump_restore fail "no fresh layout.restored event after the restore command"
+  fi
 
   # A monitor that is no longer connected: the file names a ghost.
   sed 's/^monitor = ".*"/monitor = "ghost-monitor"/' "$LANE_DIR/layout.toml" >"$LANE_DIR/layout-ghost.toml"
@@ -450,8 +477,8 @@ s_drop() {
 
 s_hold() { sleep "${HOLD:-600}"; }
 
-lane_up "$backend" "$out"
 trap lane_down EXIT
+lane_up "$backend" "$out" || { echo "lane did not start; nothing was run" >&2; exit 1; }
 for scenario in $SCENARIOS; do
   echo "== $scenario"
   "s_$scenario"
