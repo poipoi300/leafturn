@@ -71,7 +71,7 @@ pub struct Probe {
     layout: Layout,
     pool: BTreeMap<PanelId, Entity<ProbePanel>>,
     windows: BTreeMap<WindowId, OpenWindow>,
-    sample_file: PathBuf,
+    sample_file: Option<PathBuf>,
     floats: u32,
 }
 
@@ -110,6 +110,14 @@ pub fn classic_layout(monitor: MonitorId) -> Layout {
             },
             content: WindowContent::Reader(reader),
         }],
+    }
+}
+
+/// The shown panel of the first tab group in document order.
+fn active_panel(tree: &DockTree) -> Option<PanelId> {
+    match tree {
+        DockTree::Tabs { panels, active } => panels.get(*active).cloned(),
+        DockTree::Split { slots, .. } => slots.first().and_then(|slot| active_panel(&slot.node)),
     }
 }
 
@@ -191,8 +199,10 @@ fn observe_window<T: 'static>(
 }
 
 impl Probe {
-    /// A controller with an empty model; call [`Self::open_layout`] next.
-    pub fn new(events: EventLog, sample_file: PathBuf) -> Self {
+    /// A controller with an empty model; call [`Self::open_layout`] next. The
+    /// sample file is `None` when it could not be created safely, and then no
+    /// drag tile is offered.
+    pub fn new(events: EventLog, sample_file: Option<PathBuf>) -> Self {
         Self {
             events,
             layout: Layout {
@@ -284,7 +294,7 @@ impl Probe {
                     self.open_reader(&window_id, &reader, bounds, placed.state, cx)
                 }
                 WindowContent::Panel(floating) => {
-                    self.open_float(&window_id, &floating, bounds, cx)
+                    self.open_float(&window_id, &floating, bounds, placed.state, cx)
                 }
             }
         }
@@ -379,6 +389,7 @@ impl Probe {
         window_id: &WindowId,
         floating: &FloatingPanel,
         bounds: Bounds<Pixels>,
+        state: WindowState,
         cx: &mut Context<Self>,
     ) {
         let Some(panel) = self.panel_entity(&floating.panel, cx) else {
@@ -387,7 +398,7 @@ impl Probe {
         let (events, label) = (self.events.clone(), window_id.as_str().to_owned());
         let title = format!("spike-a {label}: {}", floating.panel.as_str());
         let opened = gpui_kit::open_window(
-            Self::window_options(&title, bounds, WindowState::Normal),
+            Self::window_options(&title, bounds, state),
             cx,
             move |window, cx| {
                 let area = cx.new(|cx| {
@@ -438,9 +449,7 @@ impl Probe {
         else {
             return;
         };
-        let first = |tree: Option<&DockTree>| {
-            tree.and_then(|tree| tree.panels().first().map(|panel| (*panel).clone()))
-        };
+        let first = |tree: Option<&DockTree>| tree.and_then(active_panel);
         let candidates = [
             ("content", first(Some(&model.center))),
             (
@@ -584,7 +593,7 @@ impl Probe {
             return;
         };
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(420.0), px(360.0)));
-        self.open_float(&window_id, &floating, bounds, cx);
+        self.open_float(&window_id, &floating, bounds, WindowState::Normal, cx);
         self.events.emit("panel.detached", json!({ "panel": panel.as_str(), "window": window_id.as_str(), "from": source_id.as_str() }));
         self.refresh_all_regions(cx);
         self.verify_consistency("detach", cx);
@@ -696,8 +705,8 @@ impl Probe {
                     }
                 }
                 (WindowContent::Panel(floating), WindowView::Float(_), Ok(live)) => {
-                    if live.center.panels() != [&floating.panel] {
-                        mismatches.push(format!("{name}: hosts a different panel"));
+                    if live.center.panels() != [&floating.panel] || !live.docks.is_empty() {
+                        mismatches.push(format!("{name}: does not host exactly its panel"));
                     }
                 }
                 (_, _, Err(error)) => mismatches.push(format!("{name}: {error}")),
@@ -1029,7 +1038,7 @@ const SAMPLE_BYTES: &[u8] = b"PK probe sample";
 /// Create the drag-out sample file. An existing file is accepted only when it
 /// is this probe's own earlier sample; anything else is never overwritten.
 pub fn write_sample(path: &Path) -> std::io::Result<()> {
-    use std::io::{ErrorKind, Write};
+    use std::io::{ErrorKind, Read, Write};
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1040,13 +1049,24 @@ pub fn write_sample(path: &Path) -> std::io::Result<()> {
     {
         Ok(mut file) => file.write_all(SAMPLE_BYTES),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            if std::fs::read(path)? == SAMPLE_BYTES {
-                Ok(())
-            } else {
-                Err(std::io::Error::new(
+            let foreign = || {
+                std::io::Error::new(
                     ErrorKind::AlreadyExists,
                     format!("{} exists and is not a probe sample", path.display()),
-                ))
+                )
+            };
+            // Never open a FIFO or follow a symlink: look at the entry itself.
+            if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+                return Err(foreign());
+            }
+            let mut found = Vec::new();
+            std::fs::File::open(path)?
+                .take(SAMPLE_BYTES.len() as u64 + 1)
+                .read_to_end(&mut found)?;
+            if found == SAMPLE_BYTES {
+                Ok(())
+            } else {
+                Err(foreign())
             }
         }
         Err(error) => Err(error),
@@ -1104,9 +1124,13 @@ pub fn start(args: crate::args::Args, events: EventLog, cx: &mut App) {
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join(format!("spike-a-{}", std::process::id())));
     let sample = fixtures.join("sample.cbz");
-    if let Err(error) = write_sample(&sample) {
-        events.emit("fixtures.failed", json!({ "error": error.to_string() }));
-    }
+    let sample = match write_sample(&sample) {
+        Ok(()) => Some(sample),
+        Err(error) => {
+            events.emit("fixtures.failed", json!({ "error": error.to_string() }));
+            None
+        }
+    };
     let base = std::env::current_dir().unwrap_or_default();
     let queue = lt_platform::ActivationQueue::from_strings(&args.files, &base);
     events.emit(
@@ -1206,8 +1230,12 @@ mod tests {
         let events = EventLog::in_memory();
         let probe = cx.update(|cx| {
             gpui_kit::init(cx);
-            let probe =
-                cx.new(|_| Probe::new(events.clone(), std::env::temp_dir().join("sample.cbz")));
+            let probe = cx.new(|_| {
+                Probe::new(
+                    events.clone(),
+                    Some(std::env::temp_dir().join("sample.cbz")),
+                )
+            });
             cx.set_global(ProbeHandle(probe.clone()));
             probe
         });
@@ -1434,6 +1462,71 @@ mod tests {
             all.contains("not open") && all.contains("open but not in the model"),
             "{all}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_consistency_check_catches_a_floating_window_hosting_the_wrong_panel(
+        cx: &mut TestAppContext,
+    ) {
+        let (probe, events) = setup(cx);
+        open_classic(cx, &probe);
+        run(cx, &probe, Command::Detach("info".into()));
+        cx.update(|cx| {
+            probe.update(cx, |probe, cx| {
+                for window in &mut probe.layout.windows {
+                    if let WindowContent::Panel(floating) = &mut window.content {
+                        floating.panel = id("settings");
+                    }
+                }
+                probe.verify_consistency("float", cx);
+            });
+        });
+        let report = events.events_of("layout.consistent").pop().unwrap();
+        assert_eq!(report["data"]["ok"], false);
+        assert!(
+            report["data"]["mismatches"]
+                .to_string()
+                .contains("does not host exactly")
+        );
+    }
+
+    #[test]
+    fn the_active_panel_of_a_tree_is_the_shown_tab_of_its_first_group() {
+        let tabs = DockTree::Tabs {
+            panels: vec![id("a"), id("b")],
+            active: 1,
+        };
+        assert_eq!(active_panel(&tabs), Some(id("b")));
+        let split = DockTree::split(
+            lt_layout::Axis::Horizontal,
+            [tabs, DockTree::tabs([id("c")])],
+        );
+        assert_eq!(active_panel(&split), Some(id("b")));
+        assert_eq!(
+            active_panel(&DockTree::Tabs {
+                panels: vec![],
+                active: 0
+            }),
+            None
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_reattached_panel_that_became_the_active_tab_is_the_focus_target(cx: &mut TestAppContext) {
+        let (probe, _) = setup(cx);
+        open_classic(cx, &probe);
+        run(cx, &probe, Command::Detach("bookshelf".into()));
+        run(cx, &probe, Command::Attach("float-1".into()));
+        cx.read(|cx| {
+            let probe = probe.read(cx);
+            let view = probe.reader_view(&window_id("main")).unwrap().read(cx);
+            let wanted = probe
+                .panel(&id("bookshelf"))
+                .unwrap()
+                .read(cx)
+                .focus_handle(cx);
+            assert_eq!(view.region_handle("dock.left"), Some(wanted));
+        });
     }
 
     #[gpui_kit::test]
@@ -1838,6 +1931,71 @@ mod tests {
         let error = write_sample(&foreign).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&foreign).unwrap(), b"someone else's data");
+        let longer = dir.join("longer.cbz");
+        let mut padded = SAMPLE_BYTES.to_vec();
+        padded.extend_from_slice(b" and more");
+        std::fs::write(&longer, padded).unwrap();
+        assert!(write_sample(&longer).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sample_path_is_never_opened_when_it_is_a_fifo_or_a_symlink() {
+        let dir = temp_file("special");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo.cbz");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            write_sample(&fifo).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let target = dir.join("real.cbz");
+        write_sample(&target).unwrap();
+        let link = dir.join("link.cbz");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            write_sample(&link).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_unusable_sample_path_disables_the_drag_tile_instead_of_exposing_it(
+        cx: &mut TestAppContext,
+    ) {
+        let events = EventLog::in_memory();
+        let fixtures = temp_file("blocked-fixtures");
+        let _ = std::fs::remove_dir_all(&fixtures);
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::write(fixtures.join("sample.cbz"), b"not ours").unwrap();
+        let args = crate::args::Args {
+            fixtures: Some(fixtures.clone()),
+            ..Default::default()
+        };
+        let log = events.clone();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            start(args, log, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(events.events_of("fixtures.failed").len(), 1);
+        let tiles = events
+            .events_of("element.bounds")
+            .iter()
+            .filter(|event| event["data"]["name"] == "file-tile")
+            .count();
+        assert_eq!(tiles, 0);
+        assert_eq!(
+            std::fs::read(fixtures.join("sample.cbz")).unwrap(),
+            b"not ours"
+        );
     }
 
     #[gpui_kit::test]

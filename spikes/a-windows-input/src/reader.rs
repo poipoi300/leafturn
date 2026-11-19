@@ -161,6 +161,11 @@ impl ReaderView {
             .map(|(name, _)| name.clone())
     }
 
+    /// The focus handle a region targets.
+    pub fn region_handle(&self, name: &str) -> Option<FocusHandle> {
+        self.handles.get(name).cloned()
+    }
+
     /// The names of the focus regions, in cycling order.
     pub fn region_names(&self) -> Vec<String> {
         self.ring_names.clone()

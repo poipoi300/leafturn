@@ -112,7 +112,11 @@ mod server {
         };
         loop {
             let event = connection.wait_for_event()?;
-            server.filter_event(&event, &mut connections, &mut handler)?;
+            // A client that disconnects uncleanly must not take the server down:
+            // report the error and keep serving the next one.
+            if let Err(error) = server.filter_event(&event, &mut connections, &mut handler) {
+                eprintln!("xim-fake: {error}");
+            }
         }
     }
 }

@@ -83,7 +83,7 @@ pub struct ProbePanel {
     kind: PanelKind,
     focus: FocusHandle,
     events: EventLog,
-    sample_file: PathBuf,
+    sample_file: Option<PathBuf>,
     probe_field: Entity<ProbeField>,
     kit_input: Option<Entity<InputState>>,
     last_drop: Vec<PathBuf>,
@@ -97,7 +97,7 @@ impl ProbePanel {
     /// A panel for `id`, which must be one [`PanelKind::of`] knows.
     pub fn new(
         id: PanelId,
-        sample_file: PathBuf,
+        sample_file: Option<PathBuf>,
         events: EventLog,
         cx: &mut App,
     ) -> Option<Entity<Self>> {
@@ -200,7 +200,9 @@ impl ProbePanel {
     }
 
     fn bookshelf_body(&mut self) -> gpui_kit::AnyElement {
-        let path = self.sample_file.clone();
+        let Some(path) = self.sample_file.clone() else {
+            return Self::list_body("Books", &["no sample file: drag-out disabled"]);
+        };
         let name: SharedString = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
