@@ -48,3 +48,43 @@ def test_push_gate_reads_the_outgoing_tree_and_cleans_up(tmp_path, hook_id, stat
     assert observed.read_text() == "outgoing"
     assert version.read_text() == "dirty"
     assert git("worktree", "list", "--porcelain") == worktrees
+
+
+def test_push_hook_gates_every_outgoing_ref_and_skips_deletions(tmp_path):
+    def git(*args, cwd=tmp_path / "work"):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    remote = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    subprocess.check_call(["git", "init", "-q", "--bare", remote])
+    work.mkdir()
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "test@example.org")
+    git("config", "user.name", "Test")
+    git("remote", "add", "origin", str(remote))
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    git("branch", "doomed")
+    git("push", "-q", "origin", "main", "doomed", cwd=work)
+    for branch in ("passing", "failing"):
+        git("switch", "-q", "-c", branch, "main")
+        git("commit", "-q", "--allow-empty", "-m", branch)
+    failing = git("rev-parse", "failing")
+    hook = Path(git("rev-parse", "--git-path", "hooks/pre-push"))
+    hook = work / hook
+    hook.write_text("#!/bin/sh\nexec bash " + shlex.quote(str(ROOT / "tools/pre_push.sh")) + "\n")
+    hook.chmod(0o755)
+    # A stand-in for `uv run pre-commit` that fails only the second ref's tip.
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text('#!/bin/sh\necho "$PRE_COMMIT_TO_REF" >> "$GATED"\n[ "$PRE_COMMIT_TO_REF" != "$FAILING" ]\n')
+    uv.chmod(0o755)
+    gated = tmp_path / "gated"
+    env = dict(os.environ, GATED=str(gated), FAILING=failing,
+               PATH=str(uv.parent) + os.pathsep + os.environ["PATH"])
+    result = subprocess.run(
+        ["git", "push", "origin", "passing", "failing", ":doomed"],
+        cwd=work, env=env,
+    )
+    assert result.returncode != 0
+    assert gated.read_text().split() == [git("rev-parse", "passing"), failing]
+    assert git("ls-remote", "--heads", "origin", "failing") == ""

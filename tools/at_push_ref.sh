@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# pre-commit supplies only LOCAL_BRANCH when pushing a history with a new root.
+# tools/pre_push.sh names each outgoing tip in PRE_COMMIT_TO_REF.
 set -euo pipefail
-ref="${PRE_COMMIT_TO_REF:-${PRE_COMMIT_LOCAL_BRANCH:-}}"
+ref="${PRE_COMMIT_TO_REF:-}"
 if [[ -z "$ref" ]]; then
   exec "$@"  # Manual --all-files and CI operate on the current checkout.
 fi

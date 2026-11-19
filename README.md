@@ -27,7 +27,9 @@ cargo install --locked cargo-nextest --version 0.9.151
 cargo install --locked cargo-llvm-cov --version 0.9.1
 cargo install --locked cargo-deny --version 0.21.0
 uv sync --locked --group dev
-uv run --locked pre-commit install --install-hooks -t pre-commit -t pre-push
+uv run --locked pre-commit install --install-hooks -t pre-commit
+hook=$(git rev-parse --git-path hooks/pre-push)
+printf '#!/bin/sh\nexec bash tools/pre_push.sh\n' > "$hook" && chmod +x "$hook"
 cargo build --locked --workspace
 cargo nextest run --locked --workspace
 ```
