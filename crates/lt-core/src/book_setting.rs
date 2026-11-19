@@ -314,7 +314,8 @@ impl BookSettingPolicy {
     /// Index of the page to open on, given where the remembered page sits.
     ///
     /// `remembered` is the index of the remembered entry in the opened order,
-    /// or `None` when the entry no longer exists. Under
+    /// or `None` when the entry no longer exists. [`PageSelectMode::Default`]
+    /// always starts at the first page. Under
     /// [`PageSelectMode::RestoreOrDefaultReset`] a book remembered on its last
     /// frame restarts from the first page. Upstream does not test for wide
     /// pages here, so in two-page mode the last frame is taken to hold two
@@ -327,17 +328,20 @@ impl BookSettingPolicy {
         opened: &BookSetting,
     ) -> usize {
         let Some(index) = remembered else { return 0 };
-        if self.page != PageSelectMode::RestoreOrDefaultReset {
-            return index;
-        }
-        let last_frame_pages = match opened.page_mode {
-            PageMode::WidePage if !opened.single_last_page => 2,
-            PageMode::SinglePage | PageMode::WidePage => 1,
-        };
-        if index + last_frame_pages >= page_count {
-            0
-        } else {
-            index
+        match self.page {
+            PageSelectMode::Default => 0,
+            PageSelectMode::RestoreOrDefault => index,
+            PageSelectMode::RestoreOrDefaultReset => {
+                let last_frame_pages = match opened.page_mode {
+                    PageMode::WidePage if !opened.single_last_page => 2,
+                    PageMode::SinglePage | PageMode::WidePage => 1,
+                };
+                if index + last_frame_pages >= page_count {
+                    0
+                } else {
+                    index
+                }
+            }
         }
     }
 }
@@ -481,6 +485,12 @@ mod tests {
             ..resume.clone()
         };
 
+        let first_page = BookSettingPolicy {
+            page: PageSelectMode::Default,
+            ..resume.clone()
+        };
+
+        assert_eq!(first_page.start_index(Some(4), 10, &single), 0);
         assert_eq!(resume.start_index(Some(9), 10, &single), 9);
         assert_eq!(resume.start_index(None, 10, &single), 0);
         assert_eq!(reset.start_index(Some(8), 10, &single), 8);
