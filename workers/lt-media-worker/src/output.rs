@@ -227,12 +227,20 @@ impl Output {
         );
         let delivered = {
             let channel = lock(&self.inner.send);
-            meta.generation == self.generation()
-                && !self.is_shutdown()
-                && self.send(&channel, &StreamWorker::FrameReady(meta))
+            let current = meta.generation == self.generation() && !self.is_shutdown();
+            if current {
+                // The host may release the slot the moment it has the
+                // message, so ownership moves first and returns if the send
+                // fails.
+                lock(&self.inner.slots).owner[meta.slot as usize] = Owner::Host;
+            }
+            let sent = current && self.send(&channel, &StreamWorker::FrameReady(meta));
+            if current && !sent {
+                lock(&self.inner.slots).owner[meta.slot as usize] = Owner::Writing;
+            }
+            sent
         };
         if delivered {
-            lock(&self.inner.slots).owner[meta.slot as usize] = Owner::Host;
             lock(&self.inner.stats).delivered += 1;
         } else {
             self.abandon_slot(meta.slot);
@@ -331,5 +339,135 @@ impl Output {
             self.send(&channel, &StreamWorker::Failed(error));
         }
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use lt_format_api::stream::{FrameLayout, SLOTS, StreamHost};
+
+    use super::*;
+
+    fn output() -> (Output, Channel, Channel) {
+        let (worker, host) = UnixStream::pair().unwrap();
+        let layout = FrameLayout::new(16, 16, SLOTS).unwrap();
+        let (_fd, arena) = FrameArena::create(layout).unwrap();
+        let output = Output::new(Channel::new(worker.try_clone().unwrap()), arena, None, 0);
+        (output, Channel::new(worker), Channel::new(host))
+    }
+
+    fn meta(generation: u32, slot: u32) -> FrameMeta {
+        FrameMeta {
+            generation,
+            slot,
+            pts_us: 0,
+            duration_us: 1,
+            width: 16,
+            height: 16,
+        }
+    }
+
+    /// A host that releases every slot the instant it sees it, as it does for
+    /// a frame it finds stale, must never find the worker still thinking it
+    /// owns the slot.
+    #[test]
+    fn a_release_that_races_the_delivery_finds_the_slot_owned_by_the_host() {
+        let (output, runtime, host) = output();
+        let host_thread = std::thread::spawn(move || {
+            while let Ok((message, _)) = host.recv::<StreamWorker>(None) {
+                if let StreamWorker::FrameReady(meta) = message
+                    && host
+                        .send(&StreamHost::Release { slot: meta.slot }, &[])
+                        .is_err()
+                {
+                    // The worker closed its socket: the test is over.
+                    break;
+                }
+            }
+        });
+        let runtime_output = output.clone();
+        let runtime_thread = std::thread::spawn(move || {
+            let mut failures = Vec::new();
+            while let Ok((message, _)) = runtime.recv::<StreamHost>(None) {
+                if let StreamHost::Release { slot } = message
+                    && let Err(error) = runtime_output.release(slot)
+                {
+                    failures.push(error);
+                }
+            }
+            failures
+        });
+        for _ in 0..20_000 {
+            let slot = output.acquire_slot(0).unwrap();
+            assert!(output.frame_ready(meta(0, slot)));
+        }
+        // Shutting the socket down wakes both helper threads' blocked reads.
+        output
+            .inner
+            .send
+            .lock()
+            .unwrap()
+            .stream()
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+        host_thread.join().unwrap();
+        let failures = runtime_thread.join().unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn frames_of_a_superseded_generation_are_not_sent_and_free_their_slot() {
+        let (output, _runtime, host) = output();
+        let slot = output.acquire_slot(0).unwrap();
+        output.begin_generation(1);
+        assert!(!output.frame_ready(meta(0, slot)));
+        // The slot is free again: all three can be acquired for the new
+        // generation.
+        let mut all: Vec<u32> = (0..SLOTS)
+            .map(|_| output.acquire_slot(1).unwrap())
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, vec![0, 1, 2]);
+        assert!(all.contains(&slot));
+        assert_eq!(
+            host.recv::<StreamWorker>(None).unwrap().0,
+            StreamWorker::Flushed { generation: 1 }
+        );
+        assert_eq!(output.stats().delivered, 0);
+    }
+
+    #[test]
+    fn a_release_of_a_slot_the_host_does_not_hold_is_refused() {
+        let (output, _runtime, _host) = output();
+        assert!(output.release(0).is_err());
+        assert!(output.release(99).is_err());
+        let slot = output.acquire_slot(0).unwrap();
+        assert!(output.release(slot).is_err(), "still being written");
+    }
+
+    #[test]
+    fn waiting_for_a_slot_ends_when_the_generation_moves_or_the_stream_stops() {
+        let (output, _runtime, _host) = output();
+        let held: Vec<u32> = (0..SLOTS)
+            .map(|_| output.acquire_slot(0).unwrap())
+            .collect();
+        assert_eq!(held.len(), SLOTS as usize);
+        let waiter = {
+            let output = output.clone();
+            std::thread::spawn(move || output.acquire_slot(0))
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        output.begin_generation(1);
+        assert_eq!(waiter.join().unwrap(), Err(Cancelled));
+        let waiter = {
+            let output = output.clone();
+            std::thread::spawn(move || output.acquire_slot(1))
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        output.shutdown();
+        assert_eq!(waiter.join().unwrap(), Err(Cancelled));
+        assert!(output.is_shutdown());
     }
 }
