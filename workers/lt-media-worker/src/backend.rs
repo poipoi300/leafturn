@@ -83,6 +83,13 @@ pub trait Backend: Send {
 pub fn backend_for(kind: BackendKind) -> Result<Box<dyn Backend>, ProviderError> {
     match kind {
         BackendKind::Synthetic => Ok(Box::new(crate::synthetic::Synthetic::default())),
+        #[cfg(feature = "ffmpeg")]
+        BackendKind::Ffmpeg => Ok(Box::new(crate::ffmpeg::Ffmpeg::default())),
+        #[cfg(feature = "gstreamer")]
+        BackendKind::Gstreamer => Ok(Box::new(crate::gstreamer::Gstreamer::default())),
+        #[cfg(feature = "mpv")]
+        BackendKind::Mpv => Ok(Box::new(crate::mpv::Mpv::default())),
+        #[allow(unreachable_patterns)]
         other => Err(ProviderError::DependencyMissing(format!(
             "this worker was built without the {other:?} backend"
         ))),
@@ -166,7 +173,12 @@ mod tests {
     #[test]
     fn missing_backends_are_named() {
         assert!(backend_for(BackendKind::Synthetic).is_ok());
-        let missing = backend_for(BackendKind::Mpv).err().unwrap();
-        assert!(matches!(missing, ProviderError::DependencyMissing(text) if text.contains("Mpv")));
+        #[cfg(not(feature = "mpv"))]
+        {
+            let missing = backend_for(BackendKind::Mpv).err().unwrap();
+            assert!(
+                matches!(missing, ProviderError::DependencyMissing(text) if text.contains("Mpv"))
+            );
+        }
     }
 }

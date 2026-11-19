@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{
-    AudioFormat, BackendKind, FrameArena, FrameLayout, FrameMeta, MediaInfo, PcmReader, PcmRing,
-    SLOTS, STREAM_PROTOCOL, SeekMode, StreamCaps, StreamHost, StreamStats, StreamWorker, TrackKind,
+    AudioFormat, BackendKind, ClockMaster, FrameArena, FrameLayout, FrameMeta, MediaInfo,
+    PcmReader, PcmRing, SLOTS, STREAM_PROTOCOL, SeekMode, StreamCaps, StreamHost, StreamStats,
+    StreamWorker, TrackKind,
 };
 use lt_format_api::transport::Channel;
 use lt_format_api::wire::WireError;
@@ -211,6 +212,44 @@ impl PcmSink for ClockedSink {
     }
 }
 
+/// A [`ClockedSink`] that also keeps every byte it was given, so a test can
+/// check which track played and when.
+#[derive(Debug)]
+pub struct CaptureSink {
+    inner: ClockedSink,
+    captured: Arc<Mutex<Vec<u8>>>,
+}
+
+impl CaptureSink {
+    /// A virtual device with `buffer` of room, and the shared capture.
+    #[must_use]
+    pub fn new(format: AudioFormat, buffer: Duration) -> (Self, Arc<Mutex<Vec<u8>>>) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                inner: ClockedSink::new(format, buffer),
+                captured: Arc::clone(&captured),
+            },
+            captured,
+        )
+    }
+}
+
+impl PcmSink for CaptureSink {
+    fn write(&mut self, pcm: &[u8]) -> io::Result<()> {
+        lock(&self.captured).extend_from_slice(pcm);
+        self.inner.write(pcm)
+    }
+
+    fn latency(&mut self) -> io::Result<Duration> {
+        self.inner.latency()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Why a stream failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -321,7 +360,10 @@ struct Shared {
     state: Mutex<State>,
     arrived: Condvar,
     arena: FrameArena,
+    /// Whether the host plays the worker's PCM.
     has_audio: bool,
+    /// Who keeps time.
+    master: ClockMaster,
     /// Bumped by a seek; the audio pump discards the ring when it changes.
     audio_flush: AtomicU32,
     closing: AtomicBool,
@@ -336,6 +378,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Shared {
     fn mono_us(&self) -> MonoUs {
         u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether the clock starts only when audio reaches the sink or the
+    /// worker reports its position.
+    fn waits_for_a_source(&self) -> bool {
+        self.has_audio || self.master == ClockMaster::Worker
     }
 
     fn send(&self, message: &StreamHost) -> Result<(), StreamError> {
@@ -454,6 +502,26 @@ impl Shared {
                         end_us,
                         text,
                     });
+                }
+            }
+            StreamWorker::Clock {
+                generation,
+                media_us,
+            } => {
+                let mono = self.mono_us();
+                let mut state = lock(&self.state);
+                if self.master != ClockMaster::Worker
+                    || generation != state.generation
+                    || !state.playing
+                {
+                    return;
+                }
+                if state.waiting_audio {
+                    state.waiting_audio = false;
+                    state.clock.set(media_us, mono);
+                    state.clock.start(mono);
+                } else {
+                    state.clock.follow(media_us, mono);
                 }
             }
             StreamWorker::Ended { generation } => {
@@ -722,6 +790,7 @@ impl MediaSession {
             arrived: Condvar::new(),
             arena,
             has_audio: audio_active,
+            master: caps.clock,
             audio_flush: AtomicU32::new(0),
             closing: AtomicBool::new(false),
             child: Mutex::new(child),
@@ -794,7 +863,7 @@ impl MediaSession {
             let mut state = lock(&self.shared.state);
             if !state.playing {
                 state.playing = true;
-                if self.shared.has_audio {
+                if self.shared.waits_for_a_source() {
                     state.waiting_audio = true;
                 } else {
                     state.clock.start(self.shared.mono_us());
@@ -869,7 +938,7 @@ impl MediaSession {
             state.cue.clear();
             state.anchor_on_first_frame = mode == SeekMode::Keyframe;
             state.clock.set(pts_us, mono);
-            if state.playing && self.shared.has_audio {
+            if state.playing && self.shared.waits_for_a_source() {
                 state.clock.stop(mono);
                 state.waiting_audio = true;
             }
@@ -1193,6 +1262,7 @@ mod tests {
             max_fps: 0,
             audio: None,
             audio_lead_ms: 0,
+            clock: ClockMaster::Host,
         }
     }
 
@@ -1470,12 +1540,101 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_master_stream_waits_for_the_workers_position_then_follows_it() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let channel = Channel::new(theirs);
+            let _ = channel.recv::<StreamHost>(None).unwrap();
+            let ack = StreamWorker::HelloAck {
+                protocol: STREAM_PROTOCOL,
+                backend: BackendKind::Mpv,
+                library: String::new(),
+            };
+            channel.send(&ack, &[]).unwrap();
+            let _ = channel.recv::<StreamHost>(None).unwrap();
+            channel
+                .send(&StreamWorker::Opened(Ok(info())), &[])
+                .unwrap();
+            let (bind, mut fds) = channel.recv::<StreamHost>(None).unwrap();
+            let StreamHost::Bind(caps) = bind else {
+                panic!("expected bind");
+            };
+            assert_eq!(caps.clock, ClockMaster::Worker);
+            assert!(caps.audio.is_none());
+            assert_eq!(fds.len(), 1);
+            let layout = FrameLayout::new(caps.max_width, caps.max_height, SLOTS).unwrap();
+            let bound = BoundInfo {
+                slots: SLOTS,
+                row_stride: layout.row_stride(),
+            };
+            channel.send(&StreamWorker::Bound(Ok(bound)), &[]).unwrap();
+            assert_eq!(
+                channel.recv::<StreamHost>(None).unwrap().0,
+                StreamHost::Play
+            );
+            // A position from before the play is ignored; one after starts
+            // the clock at the worker's time.
+            let clock = |generation, media_us| StreamWorker::Clock {
+                generation,
+                media_us,
+            };
+            channel.send(&clock(0, 5_000_000), &[]).unwrap();
+            channel.send(&clock(9, 1), &[]).unwrap();
+            drop(fds.pop());
+            channel
+        });
+        let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Mpv);
+        let mut caps = caps();
+        caps.clock = ClockMaster::Worker;
+        let session = MediaSession::attach(&spec, ours, None, &source(), caps, None).unwrap();
+        session.play().unwrap();
+        // Not running until the worker reports.
+        assert_eq!(session.clock_us(), 0);
+        eventually("the worker's clock", || session.clock_us() >= 5_000_000);
+        // A report for another generation never moves it.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(session.clock_us() >= 5_000_000);
+        drop(worker.join().unwrap());
+    }
+
+    #[test]
+    fn worker_clock_reports_are_ignored_by_a_host_master_stream() {
+        let (session, worker) = session_with(|fake| {
+            assert_eq!(fake.recv(), StreamHost::Play);
+            fake.send(StreamWorker::Clock {
+                generation: 0,
+                media_us: 9_000_000,
+            });
+            fake.send(fake.frame(0, 0, 0));
+        });
+        session.play().unwrap();
+        eventually("the frame", || session.stats().1.frames_received == 1);
+        worker.join().unwrap();
+        assert!(session.clock_us() < 1_000_000);
+    }
+
+    #[test]
     fn a_span_outside_its_file_is_refused() {
         let file = tempfile::tempfile().unwrap();
         file.set_len(10).unwrap();
         assert!(StreamSource::from_span(file.try_clone().unwrap(), 5, 5, None).is_ok());
         assert!(StreamSource::from_span(file.try_clone().unwrap(), 5, 6, None).is_err());
         assert!(StreamSource::from_span(file, u64::MAX, 2, None).is_err());
+    }
+
+    #[test]
+    fn a_capture_sink_keeps_what_it_plays() {
+        let format = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let (mut sink, captured) = CaptureSink::new(format, Duration::from_millis(500));
+        sink.write(&[1, 2, 3, 4]).unwrap();
+        sink.write(&[5, 6, 7, 8]).unwrap();
+        assert_eq!(*lock(&captured), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(sink.latency().unwrap() <= Duration::from_millis(500));
+        sink.flush().unwrap();
+        assert_eq!(sink.latency().unwrap(), Duration::ZERO);
     }
 
     #[test]

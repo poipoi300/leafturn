@@ -16,6 +16,12 @@
 
 #[cfg(target_os = "linux")]
 mod backend;
+#[cfg(all(target_os = "linux", feature = "ffmpeg"))]
+pub mod ffmpeg;
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
+pub mod gstreamer;
+#[cfg(all(target_os = "linux", feature = "mpv"))]
+pub mod mpv;
 #[cfg(target_os = "linux")]
 mod output;
 #[cfg(target_os = "linux")]

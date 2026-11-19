@@ -37,8 +37,8 @@ mod pcm;
 pub use arena::FrameArena;
 pub use layout::{FrameLayout, MAX_ARENA_BYTES, SLOTS};
 pub use message::{
-    AudioFormat, BackendKind, BoundInfo, FrameMeta, MediaInfo, SeekMode, StreamCaps, StreamHost,
-    StreamStats, StreamWorker, TrackInfo, TrackKind,
+    AudioFormat, BackendKind, BoundInfo, ClockMaster, FrameMeta, MediaInfo, SeekMode, StreamCaps,
+    StreamHost, StreamStats, StreamWorker, TrackInfo, TrackKind,
 };
 #[cfg(unix)]
 pub use pcm::{PcmChunk, PcmReader, PcmRing, PcmWriter, RingFull};

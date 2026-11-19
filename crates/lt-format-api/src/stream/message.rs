@@ -79,6 +79,22 @@ impl AudioFormat {
     }
 }
 
+/// Which side's time the stream follows.
+///
+/// The contract is [`ClockMaster::Host`]: the host plays the audio the worker
+/// decodes and decides when each frame shows. A library that insists on
+/// playing its own audio, such as libmpv, can only be run with
+/// [`ClockMaster::Worker`]: the worker then reports its playback position and
+/// the host follows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClockMaster {
+    /// The host's clock, driven by the audio device it plays the ring to.
+    #[default]
+    Host,
+    /// The worker's playback position, sent as [`StreamWorker::Clock`].
+    Worker,
+}
+
 /// What the host asks of a bound stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamCaps {
@@ -93,6 +109,9 @@ pub struct StreamCaps {
     pub audio: Option<AudioFormat>,
     /// How much audio the worker may write ahead of the host's consumption.
     pub audio_lead_ms: u32,
+    /// Who keeps time. With [`ClockMaster::Worker`] the worker plays any
+    /// audio itself and `audio` must be `None`.
+    pub clock: ClockMaster,
 }
 
 /// How a seek lands.
@@ -237,6 +256,13 @@ pub enum StreamWorker {
         /// Plain text, markup removed.
         text: String,
     },
+    /// The worker's playback position, for [`ClockMaster::Worker`] streams.
+    Clock {
+        /// The generation the position belongs to.
+        generation: u32,
+        /// Media time being heard now.
+        media_us: i64,
+    },
     /// The last frame and the last audio of `generation` have been sent.
     Ended {
         /// The generation that ended.
@@ -280,6 +306,7 @@ mod tests {
                 channels: 2,
             }),
             audio_lead_ms: 500,
+            clock: ClockMaster::Worker,
         }));
         round_trip(&StreamHost::Seek {
             generation: 3,
@@ -308,6 +335,10 @@ mod tests {
         });
         round_trip(&StreamWorker::Opened(Err(ProviderError::Unsupported)));
         round_trip(&StreamWorker::Stats(StreamStats::default()));
+        round_trip(&StreamWorker::Clock {
+            generation: 2,
+            media_us: 77,
+        });
     }
 
     #[test]

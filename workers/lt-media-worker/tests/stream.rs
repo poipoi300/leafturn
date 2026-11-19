@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use lt_format_api::ProviderError;
-use lt_format_api::stream::{AudioFormat, BackendKind, SeekMode, StreamCaps, pattern};
+use lt_format_api::stream::{AudioFormat, BackendKind, ClockMaster, SeekMode, StreamCaps, pattern};
 use lt_format_host::stream::{
     ClockedSink, FrameLease, MediaSession, PcmSink, StreamError, StreamSource, StreamSpec,
 };
@@ -36,6 +36,7 @@ fn caps(audio: bool) -> StreamCaps {
         max_fps: 0,
         audio: audio.then_some(AUDIO),
         audio_lead_ms: 300,
+        clock: ClockMaster::Host,
     }
 }
 
@@ -232,6 +233,7 @@ fn a_source_the_backend_cannot_read_fails_the_open_with_a_typed_error() {
     ));
 }
 
+#[cfg(not(feature = "mpv"))]
 #[test]
 fn a_backend_this_build_lacks_fails_the_start_naming_it() {
     let mut missing = spec();

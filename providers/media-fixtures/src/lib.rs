@@ -14,6 +14,9 @@ use std::process::Command;
 
 use lt_format_api::stream::pattern;
 
+#[cfg(target_os = "linux")]
+pub mod archive;
+
 /// The container families of NeeView's media list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Container {
