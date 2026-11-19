@@ -151,25 +151,27 @@ mod tests {
     fn a_dense_burst_of_reads_is_recorded_at_most_once_per_millisecond_at_the_burst_start() {
         let probe = Probe::new(vec![0_u8; 1 << 20], CancelToken::new());
         let mut buf = [0_u8; 10];
-        let started = Instant::now();
         let mut reads = 0_u64;
-        while started.elapsed() < Duration::from_millis(40) {
+        while probe.events().len() < 5 {
             probe.read_at(reads * 10 % 1000, &mut buf).unwrap();
             reads += 1;
         }
         let events = probe.events();
         assert_eq!(probe.traffic().calls, reads);
-        assert!(events.len() > 10, "{} events", events.len());
-        assert!(events.len() as u64 <= reads);
+        assert_eq!(events.len(), 5);
         assert!(
-            events
-                .windows(2)
-                .all(|pair| pair[1].micros - pair[0].micros >= 1000)
+            (events.len() as u64) < reads,
+            "{} events for {reads} reads",
+            events.len()
+        );
+        assert!(
+            events.windows(2).all(
+                |pair| pair[1].micros - pair[0].micros >= 1000 && pair[1].bytes > pair[0].bytes
+            )
         );
         // The first recorded read is the first read, not the last one of the burst.
-        assert!(events[0].micros < 5_000, "{:?}", events[0]);
-        let latest = events.last().unwrap();
-        assert!(latest.micros > 30_000 && latest.bytes <= reads * 10);
+        assert_eq!(events[0].bytes, 10);
+        assert!(events.last().unwrap().bytes <= reads * 10);
     }
 
     #[test]
