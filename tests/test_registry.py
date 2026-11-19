@@ -139,3 +139,29 @@ def test_main_push_coverage_compares_the_two_pushed_trees():
     assert job["if"] == "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
     gate, = (s for s in job["steps"] if "tests-and-diff-coverage" in s.get("run", ""))
     assert gate["env"]["DIFF_COVER_COMPARE_BRANCH"] == "${{ github.event.pull_request.base.sha || github.event.before }}"
+
+
+def test_ci_builds_lean_and_reports_disk_before_and_after_the_heavy_steps():
+    workflow = load_ci()
+    assert workflow["env"] == {
+        "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
+        "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
+        "CARGO_INCREMENTAL": "0",
+    }
+    for name in ("linux", "spike-a"):
+        step = workflow["jobs"][name]["steps"][0]
+        assert step["name"] == "Free runner disk space"
+        assert "sudo rm -rf" in step["run"] and "/usr/share/dotnet" in step["run"]
+        assert "df -h /" in step["run"]
+    linux = [step.get("run", "") for step in workflow["jobs"]["linux"]["steps"]]
+    # The lint and test build is dropped before the coverage build, and the
+    # coverage build before the upload, so the two never share the disk.
+    drop_debug = next(i for i, run in enumerate(linux) if "rm -rf target/debug" in run)
+    coverage = linux.index("bash tools/collect_rust_coverage.sh")
+    drop_coverage = next(i for i, run in enumerate(linux) if "rm -rf target/llvm-cov-target" in run)
+    lint = next(i for i, run in enumerate(linux) if "--hook-stage pre-commit" in run)
+    ledger = next(i for i, run in enumerate(linux) if "ledger-tests-registered" in run)
+    assert lint < ledger < drop_debug < coverage < drop_coverage
+    portable = [step.get("run", "") for step in workflow["jobs"]["portable"]["steps"]]
+    assert any("rm -rf target/debug" in run and "df -h" in run for run in portable)
+    assert any("rm -rf target/llvm-cov-target" in run and "df -h" in run for run in portable)

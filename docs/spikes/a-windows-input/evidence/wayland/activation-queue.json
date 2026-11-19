@@ -1,0 +1,1 @@
+{"paths": ["/tmp/a b/ページ.cbz", "/home/Tommy/.t3/worktrees/leafturn/spike-a-windows-input-421d365039c7b5ca/-x.cbz", "/home/Tommy/.t3/worktrees/leafturn/spike-a-windows-input-421d365039c7b5ca/dup.cbz"], "rejected": [["https://example.com/x.cbz", "unsupported scheme \"https\"; only file: URIs can be opened"], ["file:///tmp/nul%00.cbz", "path contains a NUL byte"]]}

@@ -1,0 +1,24 @@
+application	spike-a
+frame	spike-a main	active,enabled,focusable,focused,sensitive,showing,visible
+frame	Reader	enabled,sensitive,showing,visible
+page tab list		enabled,horizontal,sensitive,showing,visible
+page tab		enabled,focusable,selectable,selected,sensitive,showing,visible
+page tab		enabled,focusable,selectable,sensitive,showing,visible
+button	Detach	enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+panel	Bookshelf	enabled,focusable,sensitive,showing,visible
+list item	file sample.cbz	enabled,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+button	Detach	enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+panel	Viewer	enabled,focusable,sensitive,showing,visible
+image	page 1 of 3, sample.cbz	enabled,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+button	Detach	enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+panel	Info	enabled,focusable,sensitive,showing,visible
+button	Detach	enabled,focusable,sensitive,showing,visible
+button		enabled,focusable,sensitive,showing,visible
+panel	Settings	enabled,focusable,sensitive,showing,visible
+entry		editable,enabled,focusable,sensitive,showing,single-line,visible,selectable-text

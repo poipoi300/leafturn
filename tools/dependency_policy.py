@@ -5,7 +5,8 @@ import subprocess
 from pathlib import Path
 
 NATIVE_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc")
-UI_MEMBERS = {"lt-ui", "lt-app"}
+# Throwaway Phase 0 probes that exercise GPUI directly may depend on it too.
+UI_MEMBERS = {"lt-ui", "lt-app", "spike-a-windows-input"}
 # Review the complete dependency tree before admitting pure data/maths crates.
 CORE_ALLOWED: set[str] = set()
 

@@ -1,0 +1,151 @@
+schema = 1
+
+[[windows]]
+id = "main"
+
+[windows.placement]
+monitor = "2a7561af-ca51-5fd2-87f5-b2adb357cf87"
+state = "normal"
+
+[windows.placement.bounds.origin]
+x = 0.0
+y = 0.0
+
+[windows.placement.bounds.size]
+width = 1920.0
+height = 1080.0
+
+[windows.content]
+kind = "reader"
+
+[windows.content.center]
+kind = "tabs"
+panels = ["viewer"]
+active = 0
+
+[windows.content.docks.left]
+size = 260.0
+open = true
+
+[windows.content.docks.left.tree]
+kind = "tabs"
+panels = ["page-list"]
+active = 0
+
+[windows.content.docks.right]
+size = 300.0
+open = true
+
+[windows.content.docks.right.tree]
+kind = "tabs"
+panels = ["settings"]
+active = 0
+
+[windows.content.docks.bottom]
+size = 120.0
+open = true
+
+[windows.content.docks.bottom.tree]
+kind = "tabs"
+panels = ["info"]
+active = 0
+
+[windows.content.edges.right]
+mode = "auto_hide"
+
+[windows.content.edges.right.reveal]
+show_delay_secs = 0.0
+hide_delay_secs = 1.0
+focus_lock = "logical_text_box_focus_lock"
+key_down_delay = true
+hit_margin_horizontal = 32.0
+hit_margin_vertical = 32.0
+conflict_top = "allow_pixel"
+conflict_bottom = "allow"
+
+[windows.content.edges.top]
+mode = "auto_hide"
+
+[windows.content.edges.top.reveal]
+show_delay_secs = 0.0
+hide_delay_secs = 1.0
+focus_lock = "logical_text_box_focus_lock"
+key_down_delay = true
+hit_margin_horizontal = 32.0
+hit_margin_vertical = 32.0
+conflict_top = "allow_pixel"
+conflict_bottom = "allow"
+
+[[windows]]
+id = "second"
+
+[windows.placement]
+monitor = "2a7561af-ca51-5fd2-87f5-b2adb357cf87"
+state = "normal"
+
+[windows.placement.bounds.origin]
+x = 40.0
+y = 40.0
+
+[windows.placement.bounds.size]
+width = 960.0
+height = 1080.0
+
+[windows.content]
+kind = "reader"
+
+[windows.content.center]
+kind = "tabs"
+panels = ["compare"]
+active = 0
+
+[windows.content.docks]
+
+[windows.content.edges.right]
+mode = "auto_hide"
+
+[windows.content.edges.right.reveal]
+show_delay_secs = 0.0
+hide_delay_secs = 1.0
+focus_lock = "logical_text_box_focus_lock"
+key_down_delay = true
+hit_margin_horizontal = 32.0
+hit_margin_vertical = 32.0
+conflict_top = "allow_pixel"
+conflict_bottom = "allow"
+
+[windows.content.edges.top]
+mode = "auto_hide"
+
+[windows.content.edges.top.reveal]
+show_delay_secs = 0.0
+hide_delay_secs = 1.0
+focus_lock = "logical_text_box_focus_lock"
+key_down_delay = true
+hit_margin_horizontal = 32.0
+hit_margin_vertical = 32.0
+conflict_top = "allow_pixel"
+conflict_bottom = "allow"
+
+[[windows]]
+id = "float-2"
+
+[windows.placement]
+monitor = "2a7561af-ca51-5fd2-87f5-b2adb357cf87"
+state = "normal"
+
+[windows.placement.bounds.origin]
+x = 0.0
+y = 0.0
+
+[windows.placement.bounds.size]
+width = 960.0
+height = 1080.0
+
+[windows.content]
+kind = "panel"
+panel = "bookshelf"
+
+[windows.content.home]
+window = "main"
+region = "left"
