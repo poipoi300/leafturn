@@ -8,8 +8,9 @@
 #   OUT_DIR       receives sway.log, memwatch.jsonl and grim captures
 #   SHOT_SECONDS  comma-separated capture times, or "none"
 #
-# The command's environment is checked through /proc before anything is
-# captured; the session aborts if it could reach another display.
+# The command starts from an empty environment plus an allow-list, so it
+# inherits no display, session bus or X authority of the user's session; its
+# environment is checked through /proc before anything is captured.
 set -euo pipefail
 
 node=$1 lane=$2 scale=$3 out=$4 shots=$5
@@ -58,16 +59,17 @@ export WAYLAND_DISPLAY=$socket
 SWAYSOCK=$(find "$runtime" -maxdepth 1 -name 'sway-ipc.*' | head -1)
 export SWAYSOCK
 
+allowed=(PATH="$PATH" HOME="$HOME" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$runtime")
 if [[ $lane == x11 ]]; then
   # Xwayland's display number is only known to sway; ask a child of it.
   swaymsg exec "printf %s \"\$DISPLAY\" > $runtime/display" >/dev/null
   for _ in $(seq 100); do [[ -s $runtime/display ]] && break; sleep 0.1; done
   x_display=$(cat "$runtime/display")
   [[ -n $x_display ]] || { echo "Xwayland did not start" >&2; exit 1; }
-  env -u WAYLAND_DISPLAY DISPLAY="$x_display" "$@" &
+  env -i "${allowed[@]}" DISPLAY="$x_display" "$@" &
   expected=("DISPLAY=$x_display")
 else
-  "$@" &
+  env -i "${allowed[@]}" WAYLAND_DISPLAY="$socket" "$@" &
   expected=("WAYLAND_DISPLAY=$socket")
 fi
 app_pid=$!
@@ -78,10 +80,13 @@ grep -qx "XDG_RUNTIME_DIR=$runtime" <<<"$environ" || { echo "isolation: runtime 
 for line in "${expected[@]}"; do
   grep -qx "$line" <<<"$environ" || { echo "isolation: $line missing" >&2; exit 1; }
 done
-if [[ $lane == x11 ]] && grep -q '^WAYLAND_DISPLAY=' <<<"$environ"; then
-  echo "isolation: the X11 lane must not see a Wayland socket" >&2
-  exit 1
-fi
+for leak in WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY; do
+  [[ " ${expected[*]} " == *" $leak="* ]] && continue
+  if grep -q "^$leak=" <<<"$environ"; then
+    echo "isolation: $leak leaked into the command" >&2
+    exit 1
+  fi
+done
 for _ in $(seq 50); do
   swaymsg -t get_tree | grep -q '"name": "lt-probe-0"' && break
   sleep 0.2
