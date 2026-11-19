@@ -59,6 +59,43 @@ def test_unix_build_script_cannot_reach_a_windows_dependency(cargo_workspace):
     assert not boundary_violations(cargo_workspace)
 
 
+@pytest.mark.parametrize(
+    ("owner", "errors"),
+    [
+        ("lt-input", {"lt-input reaches UI package gpui"}),
+        (
+            "lt-core",
+            {"lt-core reaches UI package gpui", "lt-core reaches unapproved package gpui"},
+        ),
+    ],
+)
+def test_direct_declaration_for_an_unsupported_target_is_rejected(
+    cargo_workspace, owner, errors
+):
+    (cargo_workspace / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["owner"]\nexclude = ["leaf"]\nresolver = "3"\n'
+    )
+    for folder, name, deps in [
+        (
+            "owner",
+            owner,
+            "[target.aarch64-unknown-linux-gnu.dependencies]\n"
+            'gpui = { path = "../leaf" }',
+        ),
+        ("leaf", "gpui", ""),
+    ]:
+        path = cargo_workspace / folder
+        (path / "src").mkdir(parents=True)
+        (path / "src/lib.rs").touch()
+        (path / "Cargo.toml").write_text(
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n{deps}\n'
+        )
+    subprocess.run(
+        ["cargo", "generate-lockfile", "--offline"], cwd=cargo_workspace, check=True
+    )
+    assert boundary_violations(cargo_workspace) == errors
+
+
 def create_bridge_workspace(cargo_workspace, owner, package, section):
     # An external bridge hides a package behind a renamed, optional Windows dependency.
     (cargo_workspace / "Cargo.toml").write_text(

@@ -33,7 +33,8 @@ def target_violations(root: Path, target: str) -> set[str]:
         owner = packages[member]["name"]
         if owner in UI_MEMBERS:
             continue
-        names = set()
+        # Declared dependencies cover every target, including those outside NATIVE_TARGETS.
+        names = {dependency["name"] for dependency in packages[member]["dependencies"]}
         seen = {member}
         pending = [member]
         while pending:
