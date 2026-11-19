@@ -41,6 +41,11 @@ jobs:
         with:
           tool: cargo-nextest@0.9.151,cargo-deny@0.21.0
       - run: uv sync --locked --group dev
+      - name: Install GPUI's build libraries and a software Vulkan driver for pixel tests
+        run: >-
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev
+          mesa-vulkan-drivers libvulkan1
       - name: Check hygiene, cargo fmt, cargo clippy and workspace policies
         run: uv run --locked pre-commit run --hook-stage pre-commit --all-files
       - name: Report disk after the lint build
