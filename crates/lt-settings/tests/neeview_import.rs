@@ -15,7 +15,7 @@ use lt_settings::neeview::paths::{Entry, PathMap, PathStyle, Probe};
 use lt_settings::neeview::report::Why;
 use lt_settings::neeview::schema::Schema;
 use lt_settings::neeview::source::Profile;
-use lt_settings::neeview::{ImportError, ImportPlan, StagedProfile, dry_run};
+use lt_settings::neeview::{ImportError, ImportPlan, StagedProfile, Whole, dry_run};
 use serde_json::json;
 
 fn fixture(name: &str) -> PathBuf {
@@ -519,16 +519,27 @@ fn applying_the_same_import_twice_duplicates_nothing() {
     assert_eq!(profile, after_first);
 }
 
+/// A dry run of in-memory files against the small schema.
+fn import(files: &[(&str, &str)]) -> ImportPlan {
+    let profile = Profile::from_files(
+        files
+            .iter()
+            .map(|&(name, text)| (name.to_owned(), text.as_bytes().to_vec())),
+    );
+    dry_run(&profile, &mini_schema(), &no_map(), None).unwrap()
+}
+
+fn shortcuts(profile: &StagedProfile) -> Vec<(&str, &str)> {
+    profile
+        .keymap
+        .commands
+        .iter()
+        .map(|(name, command)| (name.as_str(), command.binding.shortcut.as_str()))
+        .collect()
+}
+
 #[test]
 fn a_later_settings_file_replaces_what_an_earlier_one_staged() {
-    let import = |files: &[(&str, &str)]| {
-        let profile = Profile::from_files(
-            files
-                .iter()
-                .map(|&(name, text)| (name.to_owned(), text.as_bytes().to_vec())),
-        );
-        dry_run(&profile, &mini_schema(), &no_map(), None).unwrap()
-    };
     let earlier = import(&[
         (
             "UserSetting.json",
@@ -550,11 +561,17 @@ fn a_later_settings_file_replaces_what_an_earlier_one_staged() {
             "UserSetting.json",
             r#"{ "Format": "NeeView/46.3.0",
                 "Config": { "System": { "DestinationFodlerCollection": null },
-                            "History": { "LimitSize": 100 } } }"#,
+                            "History": { "LimitSize": 100 } },
+                "DragActions": {} }"#,
         ),
         ("Scripts\\Mute.nvjs", "// @shortcutkey F2"),
     ]);
-    assert!(earlier.whole_settings && later.whole_settings);
+    let all = Whole {
+        settings: true,
+        commands: true,
+        drag_actions: true,
+    };
+    assert_eq!((earlier.whole, later.whole), (all, all));
 
     let mut profile = StagedProfile::default();
     let first = earlier.apply(&mut profile);
@@ -575,12 +592,7 @@ fn a_later_settings_file_replaces_what_an_earlier_one_staged() {
     // to its header. `Volume` is not in this source, so it is left alone.
     assert_eq!(second.bindings_changed, 3);
     assert_eq!(
-        profile
-            .keymap
-            .commands
-            .iter()
-            .map(|(name, command)| (name.as_str(), command.binding.shortcut.as_str()))
-            .collect::<Vec<_>>(),
+        shortcuts(&profile),
         [("Script_Mute", "F2"), ("Script_Volume", "F9")]
     );
     assert!(profile.keymap.drag_actions.is_empty());
@@ -597,7 +609,7 @@ fn a_later_settings_file_replaces_what_an_earlier_one_staged() {
         "History.json",
         r#"{ "Format": "NeeView.History/46.3.0", "Items": [] }"#,
     )]);
-    assert!(!library_only.whole_settings);
+    assert_eq!(library_only.whole, Whole::default());
     let settled = profile.clone();
     let third = library_only.apply(&mut profile);
     assert_eq!((third.settings_changed, third.bindings_changed), (0, 0));
@@ -605,6 +617,160 @@ fn a_later_settings_file_replaces_what_an_earlier_one_staged() {
         (&profile.settings, &profile.keymap),
         (&settled.settings, &settled.keymap)
     );
+}
+
+#[test]
+fn a_settings_file_replaces_only_the_tables_neeview_restores_from_it() {
+    let earlier = import(&[(
+        "UserSetting.json",
+        r#"{ "Format": "NeeView/46.3.0",
+            "Config": { "History": { "LimitSize": 100 } },
+            "Commands": { "NextPage": { "ShortCutKey": "A" } },
+            "DragActions": { "Move": { "MouseButton": "MiddleButton" } } }"#,
+    )]);
+    let mut profile = StagedProfile::default();
+    earlier.apply(&mut profile);
+    let staged = profile.clone();
+
+    // Without `Config` or `DragActions`, NeeView keeps both and still
+    // restores every command, here to its default.
+    let commands_only = import(&[("UserSetting.json", r#"{ "Format": "NeeView/46.3.0" }"#)]);
+    assert_eq!(
+        commands_only.whole,
+        Whole {
+            settings: false,
+            commands: true,
+            drag_actions: false
+        }
+    );
+    let report = commands_only.apply(&mut profile);
+    assert_eq!((report.settings_changed, report.bindings_changed), (0, 1));
+    assert!(profile.keymap.commands.is_empty());
+    assert_eq!(
+        (&profile.settings, &profile.keymap.drag_actions),
+        (&staged.settings, &staged.keymap.drag_actions)
+    );
+}
+
+#[test]
+fn a_settings_file_neeview_would_refuse_resets_nothing() {
+    let earlier = import(&[(
+        "UserSetting.json",
+        r#"{ "Format": "NeeView/46.3.0",
+            "Config": { "History": { "LimitSize": 100 }, "Performance": { "CacheMemorySize": 64 } },
+            "Commands": { "NextPage": { "ShortCutKey": "A" } },
+            "DragActions": { "Move": { "MouseButton": "MiddleButton" } } }"#,
+    )]);
+    for (faulty, added) in [
+        (r#"{ "Format": "NeeView/46.3.0", "Config": 7 }"#, 0),
+        (r#"{ "Format": "NeeView/46.3.0", "Commands": [] }"#, 0),
+        // The value that can be read is still staged.
+        (
+            r#"{ "Format": "NeeView/46.3.0",
+                "Config": { "History": { "LimitSize": "many" }, "Performance": { "CacheMemorySize": 128 } } }"#,
+            1,
+        ),
+    ] {
+        let mut profile = StagedProfile::default();
+        earlier.apply(&mut profile);
+        let later = import(&[("UserSetting.json", faulty)]);
+        assert_eq!(later.whole, Whole::default(), "{faulty}");
+        assert_eq!(
+            later.report.notes,
+            [
+                "UserSetting.json holds a value of the wrong type, and NeeView loads nothing from a file it cannot deserialise; what the file does set is staged, and nothing staged earlier is reset"
+            ]
+        );
+        let report = later.apply(&mut profile);
+        assert_eq!(
+            (report.settings_changed, report.bindings_changed),
+            (added, 0),
+            "{faulty}"
+        );
+        assert_eq!(profile.settings["History.LimitSize"], json!(100));
+        assert_eq!(shortcuts(&profile), [("NextPage", "A")]);
+        assert_eq!(profile.keymap.drag_actions.len(), 1);
+    }
+
+    // The same holds for bindings: the readable one is added, and applying
+    // the file again adds nothing.
+    let mut profile = StagedProfile::default();
+    earlier.apply(&mut profile);
+    let later = import(&[(
+        "UserSetting.json",
+        r#"{ "Format": "NeeView/46.3.0", "Config": 7,
+            "Commands": { "PrevPage": { "ShortCutKey": "B" } } }"#,
+    )]);
+    assert_eq!(later.apply(&mut profile).bindings_changed, 1);
+    assert_eq!(shortcuts(&profile), [("NextPage", "A"), ("PrevPage", "B")]);
+    assert!(later.apply(&mut profile).is_noop());
+}
+
+#[test]
+fn a_script_folder_read_again_keeps_the_bindings_the_user_set() {
+    let earlier = import(&[
+        (
+            "UserSetting.json",
+            r#"{ "Format": "NeeView/46.3.0",
+                "Commands": { "Script_Volume": { "ShortCutKey": "F9" },
+                              "Script_Volume:1": { "ShortCutKey": "F7" },
+                              "Script_Tagged": { "Parameter": { "$type": "Script", "Argument": "mine" } } } }"#,
+        ),
+        ("Scripts\\Volume.nvjs", "// @shortcutkey F1\n// @args up"),
+        ("Scripts\\Mute.nvjs", "// @shortcutkey F2"),
+        (
+            "Scripts\\Tagged.nvjs",
+            "// @shortcutkey F3\n// @args theirs",
+        ),
+    ]);
+    let mut profile = StagedProfile::default();
+    earlier.apply(&mut profile);
+    assert_eq!(
+        shortcuts(&profile),
+        [
+            ("Script_Mute", "F2"),
+            ("Script_Tagged", "F3"),
+            ("Script_Volume", "F9"),
+            ("Script_Volume:1", "F7")
+        ]
+    );
+
+    // The same scripts with new headers, and one more, without settings.
+    let scripts_only = import(&[
+        ("Scripts\\Volume.nvjs", "// @shortcutkey F5\n// @args down"),
+        ("Scripts\\Mute.nvjs", "// @shortcutkey F6"),
+        ("Scripts\\Tagged.nvjs", "// @shortcutkey F8\n// @args other"),
+        ("Scripts\\Extra.nvjs", "// @shortcutkey F4"),
+    ]);
+    assert_eq!(scripts_only.whole, Whole::default());
+    let report = scripts_only.apply(&mut profile);
+    assert_eq!(
+        shortcuts(&profile),
+        [
+            ("Script_Extra", "F4"),
+            ("Script_Mute", "F6"),
+            ("Script_Tagged", "F8"),
+            ("Script_Volume", "F9"),
+            ("Script_Volume:1", "F7")
+        ],
+        "a shortcut the user set outlives a new header; an untouched one follows it"
+    );
+    let argument = |command: &str| {
+        profile.keymap.commands[command]
+            .binding
+            .parameter
+            .as_ref()
+            .unwrap()["Argument"]
+            .clone()
+    };
+    assert_eq!(
+        ["Script_Volume", "Script_Volume:1", "Script_Tagged"].map(argument),
+        [json!("down"), json!("down"), json!("mine")],
+        "the argument follows the header on its own terms, on a clone too"
+    );
+    // Four commands changed, one was added, and one script file is new.
+    assert_eq!((report.settings_changed, report.bindings_changed), (0, 6));
+    assert!(scripts_only.apply(&mut profile).is_noop());
 }
 
 #[test]

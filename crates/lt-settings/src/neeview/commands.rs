@@ -71,6 +71,41 @@ pub struct StagedCommand {
     pub origin: Origin,
     /// The full binding after applying the profile's difference.
     pub binding: Binding,
+    /// The binding the command has while the profile says nothing about it:
+    /// the preset's for a built-in command, the script header's for a script
+    /// command. NeeView compares against it to tell a binding the user set
+    /// from one that came with the command.
+    pub default: Binding,
+}
+
+impl StagedCommand {
+    /// Takes a script's new `header` binding as upstream's
+    /// `ScriptCommand.UpdateDocument(false)` does when the script folder is
+    /// read again: the three gestures follow the header while they are still
+    /// the ones the previous header gave, never on a clone, and the argument
+    /// follows it under the same condition. Returns whether anything changed.
+    pub(crate) fn follow_header(&mut self, header: &Binding, clone: bool) -> bool {
+        let before = self.clone();
+        let gestures = |binding: &Binding| {
+            (
+                binding.shortcut.clone(),
+                binding.touch.clone(),
+                binding.mouse_gesture.clone(),
+            )
+        };
+        if !clone && gestures(&self.binding) == gestures(&self.default) {
+            for binding in [&mut self.binding, &mut self.default] {
+                binding.shortcut.clone_from(&header.shortcut);
+                binding.touch.clone_from(&header.touch);
+                binding.mouse_gesture.clone_from(&header.mouse_gesture);
+            }
+        }
+        if self.binding.parameter == self.default.parameter {
+            self.binding.parameter.clone_from(&header.parameter);
+            self.default.parameter.clone_from(&header.parameter);
+        }
+        *self != before
+    }
 }
 
 /// A script file found in the profile.
@@ -483,10 +518,16 @@ pub(crate) fn read_keymap(
     };
     for name in scripts.keys() {
         let command = format!("{SCRIPT_PREFIX}{name}");
-        if let Some((origin, binding, _, _)) = resolver.base(&command) {
-            keymap
-                .commands
-                .insert(command, StagedCommand { origin, binding });
+        if let Some((origin, default, _, _)) = resolver.base(&command) {
+            let binding = default.clone();
+            keymap.commands.insert(
+                command,
+                StagedCommand {
+                    origin,
+                    binding,
+                    default,
+                },
+            );
         }
     }
     for (name, memento) in section(document, "Commands", report).into_iter().flatten() {
@@ -541,9 +582,14 @@ pub(crate) fn read_keymap(
             }
         }
         if origin != Origin::BuiltIn || binding != default {
-            keymap
-                .commands
-                .insert(name.clone(), StagedCommand { origin, binding });
+            keymap.commands.insert(
+                name.clone(),
+                StagedCommand {
+                    origin,
+                    binding,
+                    default,
+                },
+            );
         }
     }
     report.count("command bindings staged", keymap.commands.len());
