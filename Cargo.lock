@@ -223,6 +223,9 @@ version = "0.1.0"
 [[package]]
 name = "lt-catalog"
 version = "0.1.0"
+dependencies = [
+ "lt-core",
+]
 
 [[package]]
 name = "lt-codec-worker"
