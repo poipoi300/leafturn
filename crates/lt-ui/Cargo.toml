@@ -17,4 +17,4 @@ lt-raster.workspace = true
 [dev-dependencies]
 # Headless windows and the wgpu readback renderer for pixel tests.
 gpui-kit = { workspace = true, features = ["test-support"] }
-serde_json = "1"
+serde_json.workspace = true
