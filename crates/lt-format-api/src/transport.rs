@@ -1,11 +1,12 @@
 //! One side of a worker connection over a Unix stream socket, with
 //! descriptors attached as `SCM_RIGHTS` to the first byte of a frame.
 
+use std::cell::Cell;
 use std::io::{IoSlice, IoSliceMut, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -22,13 +23,19 @@ pub const MAX_FDS: usize = 2;
 #[derive(Debug)]
 pub struct Channel {
     stream: UnixStream,
+    /// The receive timeout the socket currently has, so a peer that never
+    /// sets deadlines (a confined worker) never calls `setsockopt`.
+    armed: Cell<Option<Duration>>,
 }
 
 impl Channel {
-    /// Wraps a connected stream socket.
+    /// Wraps a connected stream socket that has no receive timeout.
     #[must_use]
     pub const fn new(stream: UnixStream) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            armed: Cell::new(None),
+        }
     }
 
     /// The underlying socket.
@@ -128,7 +135,10 @@ impl Channel {
                     .ok_or(WireError::Timeout)?,
             ),
         };
-        self.stream.set_read_timeout(timeout)?;
+        if timeout != self.armed.get() {
+            self.stream.set_read_timeout(timeout)?;
+            self.armed.set(timeout);
+        }
         Ok(())
     }
 }

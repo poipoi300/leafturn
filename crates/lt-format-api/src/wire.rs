@@ -7,7 +7,7 @@
 //! them; see [`crate::transport`].
 //!
 //! Pixels never cross the socket. The host maps a sealed shared-memory arena
-//! into the worker at hello; [`WorkerMessage::WriteRows`] names rows the
+//! into the worker at hello; [`WorkerMessage::WriteRows`] names bytes the
 //! worker already placed there at their tightly packed offsets, and the host
 //! copies them through its [`crate::FrameSink`] checks.
 
@@ -108,19 +108,21 @@ pub enum WorkerMessage {
         confinement: Confinement,
     },
     /// Reply to [`HostMessage::Probe`].
-    Probed(ProbeResult),
+    Probed(Result<ProbeResult, ProviderError>),
     /// Reply to [`HostMessage::Open`].
     Opened(Result<(), ProviderError>),
     /// Reply to [`HostMessage::Describe`].
     Described(Result<Description, ProviderError>),
     /// `frame-sink.reserve`.
     Reserve(FrameShape),
-    /// `frame-sink.write-rows` for rows already in the arena.
+    /// `frame-sink.write-rows` for bytes the worker placed in the arena at
+    /// `first_row` times the reserved row length. The host recomputes the
+    /// offset from the shape it accepted and checks the length itself.
     WriteRows {
         /// First row written.
         first_row: u32,
-        /// Number of rows.
-        rows: u32,
+        /// Bytes written.
+        bytes: u64,
     },
     /// `frame-sink.commit`.
     Commit,
@@ -158,6 +160,9 @@ pub enum WireError {
     /// Descriptors were truncated or arrived where none were expected.
     #[error("descriptor transfer failed: {0}")]
     Descriptors(&'static str),
+    /// A well-formed message arrived where the protocol does not allow it.
+    #[error("protocol violation: {0}")]
+    Protocol(&'static str),
     /// The socket failed.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
