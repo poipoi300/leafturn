@@ -42,7 +42,7 @@ All numbers below are **measured** unless a sentence says "assumed" or "extrapol
 | RAM | 91.9 GiB |
 | OS | Linux 7.3.4-zen2-2-zen (Arch), x86-64 |
 | Storage | **Fixtures, builds and result files were on tmpfs (`/dev/shm`).** The NVMe volume (WD_BLACK SN770, ext4) filled up twice from other builds on this machine, which crashed one measurement pass, so every run here is **page-cache warm and not OS-cold**. Cold-disk and network-share numbers were not taken. |
-| Background load | Other agents were building on the machine and the harness's own multi-thread decodes add to it: the 1-minute load average at the end of each `run7` invocation ranges 2.4–17.5 (median 15.5) on 32 threads, and every record carries its own value. Each scenario ran in its own process; repetitions are shown as median (min–max). Timings on a loaded machine have run-to-run noise (threaded rows especially); ratios between rows of one process are more reliable than absolute times. |
+| Background load | Other agents were building on the machine and the harness's own multi-thread decodes add to it: the 1-minute load average at the end of each invocation ranges 2.4–17.5 (median 15.5) for `run7` and 4.9–5.0 for `run8` on 32 threads, and every record carries its own value. Each scenario ran in its own process; repetitions are shown as median (min–max). Timings on a loaded machine have run-to-run noise (threaded rows especially); ratios between rows of one process are more reliable than absolute times. |
 | Cache state | OS-warm and app-cold: every scenario is a fresh process that opens the file once, then the named operation. No decode cache exists in the harness. |
 | Commands | `cargo build --locked --release -p lt-spike-c-archives --features libarchive --bins`, then `fixtures <dir> full`; `python3 -I scripts/fetch_rar_samples.py <dir>/rar`; `python3 -I scripts/make_extra_fixtures.py <dir>`; `driver <dir> results.jsonl [filter]` (the matrix; `filter` selects invocations by joined arguments, comma-separated alternatives); `bench <dir> <scenario> …` (one scenario); `python3 -I scripts/reference_7z.py <dir> > 7zip-reference.json`; `dotnet run -c Release -- <dir>` in `oracle/NetZipDump`; `python3 -I scripts/summarize.py run8.jsonl run7.jsonl`. Raw output: `docs/spikes/c-archives/data/` |
 
@@ -147,9 +147,10 @@ replay metrics with bounded pre-extraction.
 ## Results
 
 Raw records are in `docs/spikes/c-archives/data/`. **`run7.jsonl` is the complete matrix (244
-invocations, 528 records, no non-zero exit). `run8.jsonl` repeats only the 27 `lt-provider-zip`
-invocations on the final provider code, and supersedes `run7` for those rows.** Every table below comes
-from the two. `7zip-reference.json`, `net-zipdump.json`, `extra-fixtures.manifest.json`,
+invocations, 528 records, no non-zero exit), measured at commit `84e300c` plus the ZIP→RAR plan rows
+later committed in `8b2fb65`. `run8.jsonl` repeats the 44 invocations that run the ZIP provider
+(every `own-zip` backend row, `first-rows`, `sort` and `nested`) at commit `ae70839`, and supersedes
+`run7` for those rows.** Every table below comes from the two. `7zip-reference.json`, `net-zipdump.json`, `extra-fixtures.manifest.json`,
 `fixtures.manifest.json` and `rar-samples.manifest.json` are the other inputs. `earlier/` holds the
 first two full passes, kept because the first holds the pre-packing memory figure and both show defects found
 later (see Measurement notes). The tables are generated, and the first file that holds an invocation wins, so
@@ -160,9 +161,14 @@ python3 -I spikes/c-archives/scripts/summarize.py \
     docs/spikes/c-archives/data/run8.jsonl docs/spikes/c-archives/data/run7.jsonl
 ```
 
-Each record carries its `loadavg_at_end`; for `run7` the 1-minute value ranges 2.4–17.5 (median 15.5) on
-32 threads. The run's own multi-thread decodes and other agents' builds both contribute and were not
-separated.
+Each record carries its `loadavg_at_end`. The 1-minute value on 32 threads ranges 2.4–17.5 (median 15.5)
+for `run7` and 4.9–5.0 for `run8`. The run's own multi-thread decodes and other agents' builds both
+contribute and were not separated.
+
+**Hardware caveat.** PLAN §12 defines its gates for reference machines (a 4-core laptop or Ryzen 5
+5600G, an Apple M1, 16 GiB; and an 8 GiB profile). This machine is a Ryzen 9 9950X3D with 92 GiB, so
+every time-based pass below is "on this machine"; byte counts, per-process memory and ratios between
+rows of one run do not depend on the CPU.
 
 ### Summary against the pass criteria
 
@@ -171,17 +177,17 @@ Pass/fail here is against the thresholds fixed above. "Not measured" means no ru
 | Scenario and lane | Run count | Raw samples | Measured result | Threshold | Pass/fail |
 | --- | --- | --- | --- | --- | --- |
 | P1 index 10k ZIP, Linux | 5 per backend | `run8.jsonl`, `run7.jsonl` | `lt-provider-zip` 0.4 ms, 0.79 MiB read of 105 MiB; `zip` 1.3 ms, 0.79 MiB; libarchive 22.9 ms, **99 MiB read** (16 KiB members, 64 KiB read blocks) | directory only | **pass** (`lt-provider-zip`, `zip`); libarchive fails |
-| P2 index 1M ZIP, resident | 5 | `run8.jsonl`, `run7.jsonl`, `earlier/run1-superseded.jsonl` | `lt-provider-zip` **55.7 MiB** (66.8 MiB self-reported, 67.1 MiB resident, with the first 40-byte rows); `zip` 216.8 MiB; libarchive's own index 169.1 MiB (253.7 MiB with the adapter's rows); .NET `ZipArchive` +442 MB managed heap | ≤ 64 MiB | **pass** after packing rows to 28 bytes; `zip`, libarchive and .NET fail |
-| P2 first 100 rows of 1M | 5 | `run8.jsonl`, `run7.jsonl` | 0.024 ms, 128 KiB read, 384 KiB RSS (streaming iterator) | ≤ 500 ms | **pass** |
-| P2 natural sort of 1M names | 1 | `run8.jsonl`, `run7.jsonl` | 3.29 s, seeded shuffle, verified sorted | ≤ 10 s | **pass** |
-| P3 members beyond 4 GiB | 1 per backend | `run8.jsonl`, `run7.jsonl` | the last 3 members correct on all three backends; bytes read per member: `lt-provider-zip` 20,030, `zip` 40,910–121,094, libarchive 274,092 | correct bytes, no prefix read | **pass** |
+| P2 index 1M ZIP, resident | 5 | `run8.jsonl`, `run7.jsonl`, `earlier/run1-superseded.jsonl` | `lt-provider-zip` **55.6 MiB** (66.8 MiB self-reported, 67.1 MiB resident, with the first 40-byte rows); `zip` 216.8 MiB; libarchive's own index 169.1 MiB (253.7 MiB with the adapter's rows); .NET `ZipArchive` +442 MB managed heap | ≤ 64 MiB | **pass** after packing rows to 28 bytes; `zip`, libarchive and .NET fail |
+| P2 first 100 rows of 1M | 5 | `run8.jsonl`, `run7.jsonl` | 0.027 ms, 128 KiB read, 384 KiB RSS (streaming iterator) | ≤ 500 ms | **pass** (on this machine) |
+| P2 natural sort of 1M names | 1 | `run8.jsonl`, `run7.jsonl` | 2.79 s, one run, seeded shuffle, verified sorted | ≤ 10 s | **pass** (on this machine; the margin is 3.6×) |
+| P3 members beyond 4 GiB | 1 per backend | `run8.jsonl`, `run7.jsonl` | the last 3 members came back at their listed size on all three backends (a length check; the harness does not compare content); bytes read per member: `lt-provider-zip` 20,030, `zip` 40,910–121,094, libarchive 274,092 | correct bytes, no prefix read | **pass** |
 | P4 bytes for one distant member | 300 samples | `run8.jsonl`, `run7.jsonl` | `lt-provider-zip` 10,991 B mean (member + header) after the 0.79 MiB directory; `zip` 129,324 B (two 64 KiB reads); libarchive 54,269,948 B | member + directory + 512 KiB | **pass** on bytes for `lt-provider-zip` and `zip`; libarchive fails. **The 40 ms RTT latency half: not measured** |
 | P5 nested | 3 per row | `run8.jsonl`, `run7.jsonl` | ZIP→7z through a window: 0.6 MiB of 15.9 MiB read for a near member (spool: 15.9); ZIP→RAR 5 through a window opens and extracts | no spool of stored members | **pass** |
-| P6 1 GiB solid 7z, memory | 1 per backend | `run8.jsonl`, `run7.jsonl` | 42–43 MiB peak RSS single thread (`sevenz-rust2`, libarchive); 756 MiB with 2 threads, 1,177 MiB with 4, 1,959 MiB with 8 | ≤ 900 MiB | **pass** at 1–2 threads; fails at ≥ 4 |
+| P6 1 GiB solid 7z, memory | 1 per backend | `run8.jsonl`, `run7.jsonl` | at most 43.1 MiB peak RSS on the one-block archive for every single-thread pass (`sevenz-rust2`, libarchive; 50.5 MiB at most on `solid-1g-blocks`); 756 MiB with 2 threads, 1,177 MiB with 4, 1,959 MiB with 8 | ≤ 900 MiB | **pass** at 1–2 threads; fails at ≥ 4 |
 | P7 ten nearby vs the faster farthest-alone run | 1 per row | `run8.jsonl`, `run7.jsonl` | 0.99–1.05× inside one restart group for every single-thread backend (threaded rows 0.99–1.17×, noisy); **9.2× on `solid-1g-blocks` at 25 %**, where the ten straddle a block boundary (2.0× multithreaded) | ≤ 1.4× | **pass inside a group, fail as written across blocks** (the restatement in Decision needs sign-off) |
 | P8 solid, expanded bytes | 1 per row | `run8.jsonl`, `run7.jsonl` | one batched call decodes exactly the prefix (970 MiB dropped for the member at 95 %): 1.00× | ≤ 1.15× | **pass for one batched call; successive ascending requests were not measured as a cursor** (the adapters restart each call: ten independent calls cost 8.8–10.0× in time within one block) |
-| P9 cancel acknowledged | 3 per row | `run8.jsonl`, `run7.jsonl` | medians 0.0–9.9 ms; worst single 11.3 ms (libarchive in skip mode, 570:1 archive) | ≤ 50 ms | **pass** on a source that never blocks |
-| P10 first progress | 1 per row | `run8.jsonl`, `run7.jsonl` | ≤ 0.1 ms for every backend; longest silence between updates ≤ 4.4 ms single-thread, **0.13–3.0 s multi-thread on compressed content** (25–47 ms on stored noise) | ≤ 250 ms | **pass** (first update); multi-thread cadence is too coarse for a progress bar |
+| P9 cancel acknowledged | 3 per row | `run8.jsonl`, `run7.jsonl` | medians 0.0–9.9 ms; worst single 11.3 ms (libarchive in skip mode, 570:1 archive) | ≤ 50 ms | **pass** on a source that never blocks, on this machine |
+| P10 first progress | 1 per row | `run8.jsonl`, `run7.jsonl` | ≤ 0.15 ms for every backend; longest silence between updates ≤ 4.4 ms single-thread, **0.13–3.0 s multi-thread on compressed content** (25–47 ms on stored noise) | ≤ 250 ms | **pass** (first update, on this machine); multi-thread cadence is too coarse for a progress bar |
 | P11 Japanese names | 5 | `run8.jsonl`, `run7.jsonl` | `lt-provider-zip` raw bytes 12/12 and Auto-policy labels 12/12 on all three sets | all names | **pass** |
 | P12 order and names vs upstream | 1 | `net-zipdump.json`, `run8.jsonl`, `run7.jsonl` | `lt-provider-zip` = .NET `ZipArchive` on directory order, 8 of 8 duplicates (bodies compared by content), and 12/12 labels under CP932 and Auto; libarchive lists ZIP in data order | same as upstream | **pass** (`lt-provider-zip`); libarchive differs |
 | P13 damaged archives | 1 per file | `run8.jsonl`, `run7.jsonl` | 0 panics, 0 timeouts, 0 crashes over 110 runs; RSS growth ≤ 1.7 MiB; slowest 7.1 ms | no panic, bounded | **pass** |
@@ -200,9 +206,9 @@ ZIP fixtures (median of 5 fresh processes, page-cache warm):
 | libarchive-cp932 | zip-4gib-offsets | 5 | 0.2 (0.1–0.2) | 0.26 | 7 | 1.3 | 1.3 | – |
 | libarchive-index | zip-10k | 10,000 | 21.6 (20.9–23.4) | 98.99 | 1,585 | 3.0 | 3.0 | – |
 | libarchive-index | zip-1m | 1,000,000 | 1,377.6 (1,370.3–1,388.9) | 129.81 | 2,079 | 169.1 | 169.1 | – |
-| own-zip | zip-10k | 10,000 | 0.4 (0.4–0.5) | 0.79 | 13 | 1.0 | 1.0 | 0.6 |
-| own-zip | zip-1m | 1,000,000 | 34.9 (33.5–36.1) | 72.54 | 1,164 | 55.7 | 55.7 | 55.3 |
-| own-zip | zip-4gib-offsets | 5 | 0.0 (0.0–0.0) | 0.06 | 4 | 0.5 | 0.5 | 0.0 |
+| own-zip | zip-10k | 10,000 | 0.4 (0.4–0.5) | 0.79 | 13 | 0.9 | 0.9 | 0.6 |
+| own-zip | zip-1m | 1,000,000 | 33.9 (33.6–34.9) | 72.54 | 1,164 | 55.6 | 55.6 | 55.3 |
+| own-zip | zip-4gib-offsets | 5 | 0.0 (0.0–0.0) | 0.06 | 4 | 0.4 | 0.4 | 0.0 |
 | zip-crate | zip-10k | 10,000 | 1.3 (1.2–1.6) | 0.79 | 15 | 2.7 | 2.7 | – |
 | zip-crate | zip-1m | 1,000,000 | 182.9 (180.1–190.9) | 72.48 | 1,165 | 216.8 | 223.7 | – |
 | zip-crate | zip-4gib-offsets | 5 | 0.0 (0.0–0.2) | 0.00 | 6 | 0.5 | 0.5 | – |
@@ -241,15 +247,15 @@ Streaming the first rows without an index, 100 entries:
 
 | fixture | rows | ms median | bytes read | peak growth KiB |
 | --- | --- | --- | --- | --- |
-| zip-10k | 100 | 0.026 | 131,093 | 384 |
-| zip-1m | 100 | 0.024 | 131,169 | 384 |
+| zip-10k | 100 | 0.028 | 131,093 | 320 |
+| zip-1m | 100 | 0.027 | 131,169 | 384 |
 
 For comparison, **NeeView's reader on the same fixtures** (.NET `ZipArchive`, run by
 `spikes/c-archives/oracle/NetZipDump`, `net-zipdump.json`): 2.8 ms for `zip-10k` and 686 ms (median
 of 5, +442 MB managed heap) for `zip-1m`. NeeView's `OpenStreamInnerAsync` calls `ZipFile.Open` for
 each member it reads, and that open parses the whole directory again; measured on `zip-1m`, one
 `ZipFile.Open` plus `Entries[500000].Open()` took 651 ms. The same operation on `lt-provider-zip` is a
-row read and one 30-byte header read (0.9 µs median and 30 bytes for an empty member of the 1M
+row read and one 30-byte header read (0.8 µs median and 30 bytes for an empty member of the 1M
 fixture).
 
 ### Random member access
@@ -257,8 +263,8 @@ fixture).
 | backend | fixture | samples | size verified | p50 µs | p95 µs | max µs | mean source bytes per member |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | libarchive-cp932 | zip-10k | 300 | 300/300 | 12,851.8 | 19,742.1 | 21,312.6 | 54,269,948 |
-| own-zip | zip-10k | 300 | 300/300 | 3.9 | 30.8 | 61.5 | 10,991 |
-| own-zip | zip-1m | 300 | 300/300 | 0.9 | 1.3 | 7.1 | 30 |
+| own-zip | zip-10k | 300 | 300/300 | 4.5 | 28.4 | 53.7 | 10,991 |
+| own-zip | zip-1m | 300 | 300/300 | 0.8 | 1.3 | 6.2 | 30 |
 | zip-crate | zip-10k | 300 | 300/300 | 5.6 | 21.6 | 40.7 | 129,324 |
 | zip-crate | zip-1m | 300 | 300/300 | 1.8 | 2.5 | 13.6 | 65,536 |
 
@@ -281,7 +287,7 @@ whole blocks, and counts nothing as "dropped". `sevenz-rust2-t2`, `-t4`, `-mt` u
 threads. `first progress` and `max gap` combine source reads and output chunks, each recorded at most
 once per millisecond.
 
-| backend | fixture | depth | farthest alone ms | ten nearby ms | ten / faster alone | ten independent / alone | bytes correct | MiB decoded and dropped | MiB source read | peak RSS MiB | CPU s | first progress ms | max gap ms |
+| backend | fixture | depth | farthest alone ms | ten nearby ms | ten / faster alone | ten independent / alone | size verified | MiB decoded and dropped | MiB source read | peak RSS MiB | CPU s | first progress ms | max gap ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | libarchive-cp932 | solid-128m-jpeglike | 95% | 2,058 | 2,088 | 1.014 | – | True | 120 | 121 | 43 | 2.0 | 0.0 | 1.7 |
 | libarchive-cp932 | solid-128m-noise | 95% | 45 | 44 | 0.991 | 9.3 | True | 120 | 123 | 43 | 0.0 | 0.0 | 1.0 |
@@ -324,24 +330,26 @@ What the table says:
   (`solid-1g-blocks` at 25 %), because most of them live in the previous block, which the farthest does
   not touch. The planner must group requests by block, not by archive.
 - **Independent blocks are the biggest lever.** On `solid-1g-blocks` the member at 95 % costs 291 ms
-  (`sevenz-rust2`), 198 ms (libarchive skip) and 213 ms (7-Zip command line), against 7.8 s, 5.3 s and
-  0.87 s on the one-block archive. libarchive in drain mode does not skip and takes 5.6 s on both. Ten
+  (`sevenz-rust2`), 198 ms (libarchive skip) and 199 ms (7-Zip command line), against 7.8 s, 5.3 s and
+  0.86 s on the one-block archive. libarchive in drain mode does not skip and takes 5.6 s on both. Ten
   independent calls cost 8.8–10.0× one call inside a block (`sevenz-rust2` 9.5×), and 50× when the
   ten lie in different blocks of `solid-1g-blocks` (`sevenz-rust2`, 25 %).
 - **Single-thread decode rate depends entirely on the data.** Compressible content (2.6:1):
   125 MiB/s (`sevenz-rust2`, 970 MiB in 7.8 s), 174 MiB/s (libarchive drain), 181 MiB/s (skip).
   Literal-coded content that compresses 1 %, as a JPEG does: **43 MiB/s** (`sevenz-rust2`, 122 MiB in
-  2.82 s), 60 MiB/s (libarchive, 2.05 s), and the 7-Zip command line takes 1.96 s for a 125 MiB prefix
+  2.82 s), 60 MiB/s (libarchive, 2.05 s), and the 7-Zip command line takes 1.90 s for a 125 MiB prefix
   of the same archive. Pure noise is stored raw by LZMA2 and decodes at 2.7 GB/s or more, which says
   nothing about photographs. A 1 GiB archive of JPEG-like members therefore needs roughly 17–24 s to
   reach its last member (**extrapolated** from the 122 MiB prefix; decode is linear).
 - **Threads buy speed on archives that 7-Zip wrote with its default multithreaded LZMA2, at a large
   memory price.** `solid-1g`: 7.8 s (1 thread, 42 MiB) → 4.2 s (2 threads, 756 MiB) → 2.4 s (4 threads,
-  1,177 MiB) → 1.1 s (8 threads, 1,959 MiB); 7-Zip's own command line does it in 0.87 s and 1,351 MiB.
+  1,177 MiB) → 1.1 s (8 threads, 1,959 MiB); 7-Zip's own command line does it in 0.86 s and 1,348 MiB.
   On JPEG-like content threads buy nothing (2.8 s vs 3.0 s) because that stream has no independent
   chunks. Multi-thread progress arrives in bursts: the longest silence is 0.13–3.0 s on compressed content.
-- **Memory is bounded and does not grow with the archive.** Peak RSS is at most 43 MiB for every
-  single-thread run, including the ones that decode 970 MiB (consistent with 7-Zip's 16 MiB level-5
+- **Memory is bounded and does not grow with the archive.** On the one-block archive the peak RSS of every
+  single-thread pass (farthest alone, ten nearby, farthest again; the table shows the first) is at most
+  43.1 MiB, including the passes that decode 970 MiB; across all rows the maximum is 50.5 MiB
+  (`sevenz-rust2`, ten nearby, `solid-1g-blocks` at 25 %) (consistent with 7-Zip's 16 MiB level-5
   dictionary plus buffers; the dictionary size was not read from the header).
 
 ### Cancellation and progress
@@ -373,7 +381,7 @@ promptly.
 | libarchive-skip | solid-1g | 300 ms | source | 1.33 (0.63–2.36) | cancelled | 0 |
 | libarchive-skip | solid-1g-highratio | 40 ms | both | 9.89 (3.60–11.26) | cancelled | 0 |
 | libarchive-skip | solid-1g-highratio | 40 ms | source | 2.67 (1.96–3.07) | cancelled | 0 |
-| own-zip | zip-4gib-offsets | 5 ms | source | 0.00 (0.00–0.01) | cancelled | 211 |
+| own-zip | zip-4gib-offsets | 5 ms | source | 0.00 (0.00–0.00) | cancelled | 213 |
 | sevenz-rust2 | solid-1g | 2500 ms | both | 1.07 (0.84–1.41) | cancelled | 305 |
 | sevenz-rust2 | solid-1g | 2500 ms | source | 0.88 (0.69–1.53) | cancelled | 312 |
 | sevenz-rust2 | solid-1g | 300 ms | both | 0.72 (0.58–0.97) | cancelled | 37 |
@@ -548,42 +556,45 @@ sample, made by `scripts/make_extra_fixtures.py`.
 
 | backend | member | mode | depth | stored MiB | total ms | outer MiB read | peak growth MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| libarchive-cp932 | volumes/vol1.7z | spool | 3% | 15.9 | 13.2 | 15.9 | 2.2 |
-| libarchive-cp932 | volumes/vol1.rar | spool | 50% | 0.0 | 0.4 | 0.0 | 1.3 |
-| libarchive-cp932 | volumes/vol1.7z | spool | 90% | 15.9 | 228.3 | 15.9 | 9.3 |
-| libarchive-cp932 | volumes/vol1.7z | window | 3% | 15.9 | 9.4 | 0.6 | 2.0 |
-| libarchive-cp932 | volumes/vol1.rar | window | 50% | 0.0 | 0.4 | 0.0 | 1.2 |
-| libarchive-cp932 | volumes/vol1.7z | window | 90% | 15.9 | 231.2 | 14.4 | 9.3 |
-| libarchive-cp932 | volumes/vol3.7z | spool | 90% | 15.9 | 261.4 | 15.9 | 9.4 |
-| own-zip | volumes/vol2.zip | window | 90% | 25.0 | 0.1 | 0.3 | 0.0 |
-| sevenz-rust2 | volumes/vol1.7z | spool | 3% | 15.9 | 17.7 | 15.9 | 1.0 |
-| sevenz-rust2 | volumes/vol1.7z | spool | 90% | 15.9 | 426.4 | 15.9 | 7.4 |
-| sevenz-rust2 | volumes/vol1.7z | window | 3% | 15.9 | 11.5 | 0.6 | 0.9 |
-| sevenz-rust2 | volumes/vol1.7z | window | 90% | 15.9 | 332.2 | 14.3 | 8.0 |
-| sevenz-rust2 | volumes/vol3.7z | spool | 90% | 15.9 | 375.7 | 15.9 | 7.9 |
-| zip-crate | volumes/vol2.zip | window | 90% | 25.0 | 1.2 | 6.5 | 0.3 |
+| libarchive-cp932 | volumes/vol1.7z | spool | 3% | 15.9 | 11.8 | 15.9 | 2.0 |
+| libarchive-cp932 | volumes/vol1.rar | spool | 50% | 0.0 | 0.3 | 0.0 | 1.3 |
+| libarchive-cp932 | volumes/vol1.7z | spool | 90% | 15.9 | 215.6 | 15.9 | 9.3 |
+| libarchive-cp932 | volumes/vol1.7z | window | 3% | 15.9 | 7.6 | 0.6 | 2.0 |
+| libarchive-cp932 | volumes/vol1.rar | window | 50% | 0.0 | 0.3 | 0.0 | 1.2 |
+| libarchive-cp932 | volumes/vol1.7z | window | 90% | 15.9 | 214.3 | 14.4 | 9.2 |
+| libarchive-cp932 | volumes/vol3.7z | spool | 90% | 15.9 | 245.0 | 15.9 | 9.4 |
+| own-zip | volumes/vol2.zip | window | 90% | 25.0 | 0.1 | 0.3 | 0.1 |
+| sevenz-rust2 | volumes/vol1.7z | spool | 3% | 15.9 | 14.2 | 15.9 | 0.7 |
+| sevenz-rust2 | volumes/vol1.7z | spool | 90% | 15.9 | 307.5 | 15.9 | 7.3 |
+| sevenz-rust2 | volumes/vol1.7z | window | 3% | 15.9 | 10.4 | 0.6 | 1.0 |
+| sevenz-rust2 | volumes/vol1.7z | window | 90% | 15.9 | 299.8 | 14.3 | 7.8 |
+| sevenz-rust2 | volumes/vol3.7z | spool | 90% | 15.9 | 333.4 | 15.9 | 8.0 |
+| zip-crate | volumes/vol2.zip | window | 90% | 25.0 | 0.7 | 6.5 | 0.3 |
 
 At 3 % depth the window opens the inner 7z after reading 0.6 MiB of the outer file's 15.9 MiB member,
-in 11.5 ms, against a spool of the whole member, 17.7 ms; at 90 % the two read nearly the same bytes
+in 10.4 ms, against a spool of the whole member, 14.2 ms; at 90 % the two read nearly the same bytes
 (14.3 vs 15.9 MiB), because a far member of a solid block needs most of the packed stream either way.
-A ZIP inside a ZIP through a window opens in 0.1 ms (`lt-provider-zip`) or 1.2 ms and 6.5 MiB read
+A ZIP inside a ZIP through a window opens in 0.1 ms (`lt-provider-zip`) or 0.7 ms and 6.5 MiB read
 (`zip` crate).
 
 ### Measurement notes (what went wrong and was fixed)
 
 - The first full pass (`earlier/run1-superseded.jsonl`) recorded progress events by replacing the
   previous one within a millisecond, so first-progress and longest-silence figures for dense streams
-  were wrong (it reported a 2.9 s silence for libarchive in skip mode whose log shows a read every
-  0.9 ms). The probe now keeps the first read of a burst; all progress figures come from `run7`.
+  were wrong (it reported a 2.16 s silence for `libarchive-cp932` at 95 % of `solid-1g`, whose 5,891
+  source reads in 5.57 s are one every 0.95 ms). The probe now keeps the first read of a burst; all
+  progress figures come from `run7`.
 - The second pass (`earlier/run2.jsonl`) took entry facts from the measured `zip` instance, hiding one
   64 KiB read per member, compared only the length of duplicate bodies, and divided the ten-member time
   by the first alone run. All three are corrected in `run7`.
 - A third full-matrix attempt crashed when the shared disk filled; fixtures, builds and results moved to
   tmpfs for every pass reported here.
-- `run7` ran `lt-provider-zip` at commit `84e300c`; two later provider commits changed error
-  classification and the member reader's state handling. `run8` repeats every `lt-provider-zip`
-  invocation on the final code (27 invocations, nothing differs beyond noise: resident 55.7 MiB against
-  55.6, random-member bytes identical) and supersedes those rows.
+- `run7` ran the ZIP provider at commit `84e300c`; later provider commits changed error
+  classification and the member reader's state handling. `run8` repeats every invocation that runs
+  provider code at `ae70839` (44 invocations: `own-zip` rows, `first-rows`, `sort` and the `nested`
+  rows, whose outer ZIP is read by the provider) and supersedes those rows; nothing differs beyond
+  noise (resident 55.6 MiB in both; random-member byte counts identical). Rows for the other backends
+  (`zip`, `sevenz-rust2`, libarchive) do not run provider code and come from `run7`.
 
 ### Compile check on the other platforms
 
@@ -613,11 +624,11 @@ tiled sources; P16 is the decision below.
 
 | Format | Backend | Where it runs | Why, from the measurements |
 | --- | --- | --- | --- |
-| ZIP, CBZ | **`lt-provider-zip`** (this branch) over `lt_source::ByteSource`, `flate2` for deflate | bundled, in process | Directory-only index (0.79 MiB read of 105 MiB), 55.7 MiB resident for 1M entries against 217 MiB for `zip` and 169 MiB for libarchive's own index, directory order and duplicates identical to NeeView's reader (.NET `ZipArchive`), exact bytes per member, typed errors, cancel at the source. **Not the `zip` crate:** it collapses duplicate names (6 of 8 entries, none with the right body), builds a 3.9× larger index, reads 64 KiB per random member and has no streaming listing. **Not libarchive for ZIP:** on the 10k-entry fixture it reads 99 MiB of 105 MiB to list it (16 KiB members under a 64 KiB read block, so the fraction depends on member size), lists in data order and renames `\` to `/`. |
-| 7z, CB7 | **`sevenz-rust2`**, single decoder thread by default | archive worker (native, first-party) | Block table available from the header (0.2 ms), per-block decode (`BlockDecoder`), unrequested blocks never touched (291 ms for a far member against 7.8 s on a one-block archive), progress visible every chunk (longest silence ≤ 2.1 ms on the single-thread 1 GiB runs) and cancel acknowledged in at most 4.8 ms, 42 MiB, memory-safe parser for hostile input (assumed benefit, not measured), Apache-2.0, thread count is a parameter. Costs about 38 % more time than libarchive in drain mode on the same data (7.8 vs 5.6 s; 2.8 vs 2.1 s) and has no equivalent of libarchive's skip mode for whole blocks. |
+| ZIP, CBZ | **`lt-provider-zip`** (this branch) over `lt_source::ByteSource`, `flate2` for deflate | bundled, in process | Directory-only index (0.79 MiB read of 105 MiB), 55.6 MiB resident for 1M entries against 217 MiB for `zip` and 169 MiB for libarchive's own index, directory order and duplicates identical to NeeView's reader (.NET `ZipArchive`), exact bytes per member, typed errors, cancel at the source. **Not the `zip` crate:** it collapses duplicate names (it lists 6 of the 8 entries, so ordinals no longer match directory positions), builds a 3.9× larger index, reads 64 KiB per random member and has no streaming listing. **Not libarchive for ZIP:** on the 10k-entry fixture it reads 99 MiB of 105 MiB to list it (16 KiB members under a 64 KiB read block, so the fraction depends on member size), lists in data order and renames `\` to `/`. |
+| 7z, CB7 | **`sevenz-rust2`**, single decoder thread by default | archive worker (native, first-party) | Block table available from the header (0.2 ms), per-block decode (`BlockDecoder`), unrequested blocks never touched (291 ms for a far member against 7.8 s on a one-block archive), progress visible every chunk (longest silence ≤ 2.1 ms on the single-thread 1 GiB runs) and cancel acknowledged in at most 4.8 ms, at most 43 MiB on the one-block archive, memory-safe parser for hostile input (assumed benefit, not measured), Apache-2.0, thread count is a parameter. Costs about 38 % more time than libarchive in drain mode on the same data (7.8 vs 5.6 s; 2.8 vs 2.1 s) and has no equivalent of libarchive's skip mode for whole blocks. |
 | RAR 4, RAR 5, CBR | **libarchive**, reader-only build | the same archive worker | Reads all 12 unencrypted samples, exactly the 12 that 7-Zip 26.06 reads. The RAR reader files carry BSD-2-Clause headers (tag v3.8.1; the installed library is 3.8.11) and **say nothing about where the code came from**; whether that lets RAR travel in the main pack is the PLAN §11 rights review's call (see Proposals). |
 | TAR, CBT, LZH, and any 7z method or filter `sevenz-rust2` rejects | libarchive, same worker | | libarchive covers them by design; **not measured** here (no TAR/LZH fixture; `sevenz-rust2` coverage of PPMd, bzip2, BCJ2 and AES was not tested because the fixtures use LZMA2). The host retries the next provider on an `Unsupported` error as PLAN §6.2 says. |
-| Optional pack: 7-Zip (`7z.so` or the command line) | separable, replaceable | child process or shared library | Fastest on archives written with multithreaded LZMA2 (0.87 s for the far member of `solid-1g` against 7.8 s single-thread `sevenz-rust2`, at 1,351 MiB; 213 ms on `solid-1g-blocks`), reads the same 12 of 16 RAR samples, and is the route that supports RAR passwords (**not tested**). LGPL-2.1-or-later, with the unRAR restriction on its RAR code, so it stays out of the main pack. |
+| Optional pack: 7-Zip (`7z.so` or the command line) | separable, replaceable | child process or shared library | Fastest on archives written with multithreaded LZMA2 (0.86 s for the far member of `solid-1g` against 7.8 s single-thread `sevenz-rust2`, at 1,348 MiB; 199 ms on `solid-1g-blocks`), reads the same 12 of 16 RAR samples, and is the route that supports RAR passwords (**not tested**). LGPL-2.1-or-later, with the unRAR restriction on its RAR code, so it stays out of the main pack. |
 | Encrypted ZIP, 7z, RAR | none in 1.0 | | ZIP (ZipCrypto, WinZip AES-256) and 7z (AES-256, with and without encrypted headers): every backend returns a typed `unsupported`, and none returned data. RAR 5: libarchive `unsupported`. **RAR 4 through libarchive returns `corrupt`, which cannot be told from damage.** No password path was run. |
 
 libarchive is used with **`skip` for unrequested members** (it then jumps over whole blocks: 198 ms
@@ -675,7 +686,7 @@ distribution channel is the per-channel rights review PLAN §11 already requires
 | Encrypted members (ZipCrypto, WinZip AES, 7z AES, RAR encryption) | `PasswordRequired`; the member is skipped, others open (ZipCrypto and AES-256 fixtures run) | 7z (data and header encryption) and RAR 5: typed `unsupported`; **RAR 4 through libarchive reports `corrupt`**; no password prompt in 1.0 |
 | Compression other than stored and deflate (deflate64, bzip2, LZMA, zstd, PPMd inside ZIP) | `Unsupported("compression method N")` for that member only | Whatever the reader implements; unverified beyond LZMA2 (see follow-ups) |
 | Split and multi-disk archives (`.z01`, `.r00`, `.7z.001`) | Rejected (`multi-disk archive`, provider test) | Not attempted |
-| Data before the archive (self-extractor, image+ZIP polyglot) | Refused with a typed `Corrupt` error, because directory offsets are taken as absolute (provider test) | Not measured |
+| Data before the archive (self-extractor, image+ZIP polyglot) | Offsets are absolute: a stub whose offsets were **not** shifted is refused with a typed `Corrupt` error, and one whose offsets were shifted by the stub length (`zip -A`, most self-extractor writers) opens normally (both pinned by provider tests; real self-extractors were not tried) | Not measured |
 | Directory missing, cut or lying | Typed error (`corrupt`; `NotZip` for a zero-length or non-ZIP file), no recovery | libarchive recovers by scanning local headers (5 of 6 damaged ZIPs here); a product decision |
 | More entries than the index budget | `LimitExceeded`; the streaming iterator still lists in order | n/a |
 | Names | Raw bytes always kept; label by name policy (`Utf8`, `Legacy(code page)`, `Auto { fallback }`) | UTF-8 from the container |
@@ -683,7 +694,7 @@ distribution channel is the per-channel rights review PLAN §11 already requires
 ### Corrections the measurements force on the plan
 
 - **Resident index budget.** 40-byte rows were over (66.8 MiB self-reported). Fixed in
-  `lt-provider-zip` (28-byte rows, 55.7 MiB for 1M entries); the 64 MiB budget now holds to about
+  `lt-provider-zip` (28-byte rows, 55.6 MiB for 1M entries); the 64 MiB budget now holds to about
   1.15M entries with 30-byte names (58 bytes a row), then the private-index design applies.
 - **§12 "cancel ≤ 50 ms".** Holds with source-level cancellation alone (worst single 11.3 ms) **on a
   source that returns promptly**. A read blocked on a 40 ms-RTT share cannot be interrupted by this
@@ -716,10 +727,11 @@ about PLAN text are proposals; `PLAN.md` is unchanged.
 ## What is measured and what is assumed
 
 **Measured here:** everything in the tables above, on one Linux machine, page-cache warm, under a
-background load of roughly 2–17 runnable processes (1-minute load average).
+1-minute load average of 2.4–17.5 for `run7` and 4.9–5.0 for `run8`.
 
 **Assumed or extrapolated, not measured:**
 
+- PLAN §12 reference-machine timing: this machine is not one (see the hardware caveat), so the time-based passes hold on this machine only.
 - OS-cold disk behaviour, SMB/NFS or HTTP-range latency, the 40 ms RTT half of the distant-seek gate
   (computed only as a byte count; for a 10k-entry archive it is 13 sequential directory reads plus
   two for the member, about 0.7 s at 40 ms by arithmetic, and a 1M-entry directory (76 MB) needs

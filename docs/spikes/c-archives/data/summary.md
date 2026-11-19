@@ -48,9 +48,9 @@ Runs: 528 records, 0 with a non-zero exit or timeout.
 | libarchive-cp932 | zip-4gib-offsets | 5 | 0.2 (0.1–0.2) | 0.26 | 7 | 1.3 | 1.3 | – |
 | libarchive-index | zip-10k | 10,000 | 21.6 (20.9–23.4) | 98.99 | 1,585 | 3.0 | 3.0 | – |
 | libarchive-index | zip-1m | 1,000,000 | 1,377.6 (1,370.3–1,388.9) | 129.81 | 2,079 | 169.1 | 169.1 | – |
-| own-zip | zip-10k | 10,000 | 0.4 (0.4–0.5) | 0.79 | 13 | 1.0 | 1.0 | 0.6 |
-| own-zip | zip-1m | 1,000,000 | 34.9 (33.5–36.1) | 72.54 | 1,164 | 55.7 | 55.7 | 55.3 |
-| own-zip | zip-4gib-offsets | 5 | 0.0 (0.0–0.0) | 0.06 | 4 | 0.5 | 0.5 | 0.0 |
+| own-zip | zip-10k | 10,000 | 0.4 (0.4–0.5) | 0.79 | 13 | 0.9 | 0.9 | 0.6 |
+| own-zip | zip-1m | 1,000,000 | 33.9 (33.6–34.9) | 72.54 | 1,164 | 55.6 | 55.6 | 55.3 |
+| own-zip | zip-4gib-offsets | 5 | 0.0 (0.0–0.0) | 0.06 | 4 | 0.4 | 0.4 | 0.0 |
 | sevenz-rust2 | solid-128m-jpeglike | 53 | 0.1 (0.1–0.1) | 0.06 | 3 | 0.5 | 0.5 | – |
 | sevenz-rust2 | solid-128m-noise | 53 | 0.1 (0.0–0.1) | 0.06 | 3 | 0.6 | 0.6 | – |
 | sevenz-rust2 | solid-1g | 411 | 0.2 (0.1–0.2) | 0.07 | 3 | 0.6 | 0.6 | – |
@@ -69,22 +69,22 @@ Runs: 528 records, 0 with a non-zero exit or timeout.
 
 | fixture | rows | ms median | bytes read | peak growth KiB |
 | --- | --- | --- | --- | --- |
-| zip-10k | 100 | 0.026 | 131,093 | 384 |
-| zip-1m | 100 | 0.024 | 131,169 | 384 |
+| zip-10k | 100 | 0.028 | 131,093 | 320 |
+| zip-1m | 100 | 0.027 | 131,169 | 384 |
 
 ## Random member
 
 | backend | fixture | samples | size verified | p50 µs | p95 µs | max µs | mean source bytes per member |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | libarchive-cp932 | zip-10k | 300 | 300/300 | 12,851.8 | 19,742.1 | 21,312.6 | 54,269,948 |
-| own-zip | zip-10k | 300 | 300/300 | 3.9 | 30.8 | 61.5 | 10,991 |
-| own-zip | zip-1m | 300 | 300/300 | 0.9 | 1.3 | 7.1 | 30 |
+| own-zip | zip-10k | 300 | 300/300 | 4.5 | 28.4 | 53.7 | 10,991 |
+| own-zip | zip-1m | 300 | 300/300 | 0.8 | 1.3 | 6.2 | 30 |
 | zip-crate | zip-10k | 300 | 300/300 | 5.6 | 21.6 | 40.7 | 129,324 |
 | zip-crate | zip-1m | 300 | 300/300 | 1.8 | 2.5 | 13.6 | 65,536 |
 
 ## Solid
 
-| backend | fixture | depth | farthest alone ms | ten nearby ms | ten / faster alone | ten independent / alone | bytes correct | MiB decoded and dropped | MiB source read | peak RSS MiB | CPU s | first progress ms | max gap ms |
+| backend | fixture | depth | farthest alone ms | ten nearby ms | ten / faster alone | ten independent / alone | size verified | MiB decoded and dropped | MiB source read | peak RSS MiB | CPU s | first progress ms | max gap ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | libarchive-cp932 | solid-128m-jpeglike | 95% | 2,058 | 2,088 | 1.014 | – | True | 120 | 121 | 43 | 2.0 | 0.0 | 1.7 |
 | libarchive-cp932 | solid-128m-noise | 95% | 45 | 44 | 0.991 | 9.3 | True | 120 | 123 | 43 | 0.0 | 0.0 | 1.0 |
@@ -141,7 +141,7 @@ Runs: 528 records, 0 with a non-zero exit or timeout.
 | libarchive-skip | solid-1g | 300 ms | source | 1.33 (0.63–2.36) | cancelled | 0 |
 | libarchive-skip | solid-1g-highratio | 40 ms | both | 9.89 (3.60–11.26) | cancelled | 0 |
 | libarchive-skip | solid-1g-highratio | 40 ms | source | 2.67 (1.96–3.07) | cancelled | 0 |
-| own-zip | zip-4gib-offsets | 5 ms | source | 0.00 (0.00–0.01) | cancelled | 211 |
+| own-zip | zip-4gib-offsets | 5 ms | source | 0.00 (0.00–0.00) | cancelled | 213 |
 | sevenz-rust2 | solid-1g | 2500 ms | both | 1.07 (0.84–1.41) | cancelled | 305 |
 | sevenz-rust2 | solid-1g | 2500 ms | source | 0.88 (0.69–1.53) | cancelled | 312 |
 | sevenz-rust2 | solid-1g | 300 ms | both | 0.72 (0.58–0.97) | cancelled | 37 |
@@ -192,20 +192,20 @@ Runs: 528 records, 0 with a non-zero exit or timeout.
 
 | backend | member | mode | depth | stored MiB | total ms | outer MiB read | peak growth MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| libarchive-cp932 | volumes/vol1.7z | spool | 3% | 15.9 | 13.2 | 15.9 | 2.2 |
-| libarchive-cp932 | volumes/vol1.rar | spool | 50% | 0.0 | 0.4 | 0.0 | 1.3 |
-| libarchive-cp932 | volumes/vol1.7z | spool | 90% | 15.9 | 228.3 | 15.9 | 9.3 |
-| libarchive-cp932 | volumes/vol1.7z | window | 3% | 15.9 | 9.4 | 0.6 | 2.0 |
-| libarchive-cp932 | volumes/vol1.rar | window | 50% | 0.0 | 0.4 | 0.0 | 1.2 |
-| libarchive-cp932 | volumes/vol1.7z | window | 90% | 15.9 | 231.2 | 14.4 | 9.3 |
-| libarchive-cp932 | volumes/vol3.7z | spool | 90% | 15.9 | 261.4 | 15.9 | 9.4 |
-| own-zip | volumes/vol2.zip | window | 90% | 25.0 | 0.1 | 0.3 | 0.0 |
-| sevenz-rust2 | volumes/vol1.7z | spool | 3% | 15.9 | 17.7 | 15.9 | 1.0 |
-| sevenz-rust2 | volumes/vol1.7z | spool | 90% | 15.9 | 426.4 | 15.9 | 7.4 |
-| sevenz-rust2 | volumes/vol1.7z | window | 3% | 15.9 | 11.5 | 0.6 | 0.9 |
-| sevenz-rust2 | volumes/vol1.7z | window | 90% | 15.9 | 332.2 | 14.3 | 8.0 |
-| sevenz-rust2 | volumes/vol3.7z | spool | 90% | 15.9 | 375.7 | 15.9 | 7.9 |
-| zip-crate | volumes/vol2.zip | window | 90% | 25.0 | 1.2 | 6.5 | 0.3 |
+| libarchive-cp932 | volumes/vol1.7z | spool | 3% | 15.9 | 11.8 | 15.9 | 2.0 |
+| libarchive-cp932 | volumes/vol1.rar | spool | 50% | 0.0 | 0.3 | 0.0 | 1.3 |
+| libarchive-cp932 | volumes/vol1.7z | spool | 90% | 15.9 | 215.6 | 15.9 | 9.3 |
+| libarchive-cp932 | volumes/vol1.7z | window | 3% | 15.9 | 7.6 | 0.6 | 2.0 |
+| libarchive-cp932 | volumes/vol1.rar | window | 50% | 0.0 | 0.3 | 0.0 | 1.2 |
+| libarchive-cp932 | volumes/vol1.7z | window | 90% | 15.9 | 214.3 | 14.4 | 9.2 |
+| libarchive-cp932 | volumes/vol3.7z | spool | 90% | 15.9 | 245.0 | 15.9 | 9.4 |
+| own-zip | volumes/vol2.zip | window | 90% | 25.0 | 0.1 | 0.3 | 0.1 |
+| sevenz-rust2 | volumes/vol1.7z | spool | 3% | 15.9 | 14.2 | 15.9 | 0.7 |
+| sevenz-rust2 | volumes/vol1.7z | spool | 90% | 15.9 | 307.5 | 15.9 | 7.3 |
+| sevenz-rust2 | volumes/vol1.7z | window | 3% | 15.9 | 10.4 | 0.6 | 1.0 |
+| sevenz-rust2 | volumes/vol1.7z | window | 90% | 15.9 | 299.8 | 14.3 | 7.8 |
+| sevenz-rust2 | volumes/vol3.7z | spool | 90% | 15.9 | 333.4 | 15.9 | 8.0 |
+| zip-crate | volumes/vol2.zip | window | 90% | 25.0 | 0.7 | 6.5 | 0.3 |
 
 ## Damaged and foreign archives
 
@@ -294,9 +294,9 @@ Runs: 528 records, 0 with a non-zero exit or timeout.
  "first_sorted": "vol_0000/ch_000/page_00000.jpg",
  "head_distinct": 1000,
  "input": "seeded shuffle",
- "peak_growth_kib": 44,
+ "peak_growth_kib": 112,
  "scenario": "sort",
- "sort_ms": 18.216333,
+ "sort_ms": 16.064548000000002,
  "sorted": true
 }
 ```
@@ -312,9 +312,9 @@ Runs: 528 records, 0 with a non-zero exit or timeout.
  "first_sorted": "vol_0000/ch_000/page_00000.jpg",
  "head_distinct": 1000,
  "input": "seeded shuffle",
- "peak_growth_kib": 3388,
+ "peak_growth_kib": 3248,
  "scenario": "sort",
- "sort_ms": 3285.045985,
+ "sort_ms": 2792.8493630000003,
  "sorted": true
 }
 ```
