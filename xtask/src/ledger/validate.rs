@@ -1,8 +1,10 @@
 //! The ledger rules that CI enforces on the checked-in file.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::Deserialize;
 
@@ -30,39 +32,28 @@ struct ForgeV1 {
     milestones: Vec<Milestone>,
 }
 
+/// What `cargo metadata --no-deps` prints, as far as the rules need it.
 #[derive(Deserialize)]
-struct Manifest {
-    workspace: Option<ManifestWorkspace>,
-    package: Option<ManifestPackage>,
-    lib: Option<ManifestTarget>,
-    #[serde(default)]
-    bin: Vec<ManifestTarget>,
-    #[serde(default)]
-    test: Vec<ManifestTarget>,
-}
-
-/// A `[lib]`, `[[bin]]` or `[[test]]` table; only an explicit root file matters here.
-#[derive(Deserialize)]
-struct ManifestTarget {
-    path: Option<String>,
+struct Metadata {
+    packages: Vec<Package>,
 }
 
 #[derive(Deserialize)]
-struct ManifestWorkspace {
-    members: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct ManifestPackage {
+struct Package {
     name: String,
-    #[serde(default = "enabled")]
-    autobins: bool,
-    #[serde(default = "enabled")]
-    autotests: bool,
+    manifest_path: PathBuf,
+    targets: Vec<Target>,
 }
 
-fn enabled() -> bool {
-    true
+#[derive(Deserialize)]
+struct Target {
+    kind: Vec<String>,
+    name: String,
+    src_path: PathBuf,
+    /// Whether a test run builds the target with the test harness.
+    test: bool,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
 }
 
 /// Failure to read the workspace facts the rules need.
@@ -92,14 +83,17 @@ pub enum WorkspaceError {
         /// Underlying error.
         source: syn::Error,
     },
-    /// The root manifest has no `[workspace]` table or a member has no `[package]`.
-    #[error("{path}: missing `[{table}]`")]
-    Shape {
-        /// The manifest.
-        path: String,
-        /// The absent table.
-        table: &'static str,
+    /// Cargo could not describe the workspace.
+    #[error("`cargo metadata` failed in {root}: {message}")]
+    Cargo {
+        /// The directory it ran in.
+        root: String,
+        /// Why it could not start, or what it printed.
+        message: String,
     },
+    /// Cargo's description of the workspace is not the JSON this reads.
+    #[error("unexpected `cargo metadata` output: {0}")]
+    Metadata(#[from] serde_json::Error),
 }
 
 /// The workspace facts ledger rows refer to.
@@ -116,7 +110,10 @@ pub struct Workspace {
 /// A workspace member crate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
-    /// Root source files of its library, binary and test targets.
+    /// The directory of its manifest, as Cargo spells it.
+    pub directory: PathBuf,
+    /// Root source files of the targets whose `#[test]` functions a plain
+    /// test run registers.
     pub targets: BTreeSet<PathBuf>,
 }
 
@@ -132,42 +129,53 @@ fn parse<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, WorkspaceError>
 }
 
 impl Workspace {
-    /// Reads member crates from the Cargo manifests and milestones from `forge.project.toml`.
+    /// Reads member crates and their targets from Cargo, and milestones
+    /// from `forge.project.toml`.
     pub fn load(root: &Path) -> Result<Self, WorkspaceError> {
-        let manifest_path = root.join("Cargo.toml");
-        let manifest: Manifest = parse(&manifest_path)?;
-        let shape = |path: &Path, table| WorkspaceError::Shape {
-            path: path.display().to_string(),
-            table,
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        Self::load_with(root, &cargo)
+    }
+
+    /// Cargo decides what a package's targets are (explicit tables, discovery
+    /// and the switches on both), so its answer is used instead of the
+    /// manifests. `--no-deps` keeps it to the members and off the network.
+    fn load_with(root: &Path, cargo: &OsStr) -> Result<Self, WorkspaceError> {
+        let failed = |message: String| WorkspaceError::Cargo {
+            root: root.display().to_string(),
+            message,
         };
-        let workspace = manifest
-            .workspace
-            .ok_or_else(|| shape(&manifest_path, "workspace"))?;
-        let mut directories = Vec::new();
-        for member in workspace.members {
-            match member.strip_suffix("/*") {
-                Some(parent) => {
-                    let parent = root.join(parent);
-                    for entry in fs::read_dir(&parent).map_err(io(&parent))? {
-                        let path = entry.map_err(io(&parent))?.path();
-                        if path.join("Cargo.toml").is_file() {
-                            directories.push(path);
-                        }
-                    }
-                }
-                None => directories.push(root.join(member)),
-            }
+        let output = Command::new(cargo)
+            .args([
+                "metadata",
+                "--no-deps",
+                "--offline",
+                "--format-version",
+                "1",
+            ])
+            .current_dir(root)
+            .output()
+            .map_err(|error| failed(error.to_string()))?;
+        if !output.status.success() {
+            return Err(failed(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
         }
+        let metadata: Metadata = serde_json::from_slice(&output.stdout)?;
         let mut crates = BTreeMap::new();
-        for directory in directories {
-            let path = directory.join("Cargo.toml");
-            let mut manifest: Manifest = parse(&path)?;
-            let package = manifest
-                .package
-                .take()
-                .ok_or_else(|| shape(&path, "package"))?;
-            let targets = target_roots(&directory, manifest, &package)?;
-            crates.insert(package.name, Member { targets });
+        for package in metadata.packages {
+            let manifest: toml::Table = parse(&package.manifest_path)?;
+            let directory = package
+                .manifest_path
+                .parent()
+                .expect("a manifest has a parent directory")
+                .to_owned();
+            let targets = package
+                .targets
+                .into_iter()
+                .filter(|target| registers_tests(target, &manifest))
+                .map(|target| target.src_path)
+                .collect();
+            crates.insert(package.name, Member { directory, targets });
         }
         let forge: Forge = parse(&root.join("forge.project.toml"))?;
         Ok(Self {
@@ -178,12 +186,12 @@ impl Workspace {
     }
 
     /// Names of the tests a member crate runs on every lane: functions with
-    /// a `test` attribute, in a source file that a library, binary or test
-    /// target reaches through `mod` declarations, not ignored, and with no
-    /// `cfg_attr` or `cfg` other than `cfg(test)` on them or on a module
-    /// above them. Files are parsed, so a name in a comment or string, in a
-    /// file no target includes, or in a module that is compiled out, is not
-    /// a test.
+    /// a `test` attribute, in a source file that a tested target reaches
+    /// through `mod` declarations, not ignored, and with no `cfg_attr` or
+    /// `cfg` other than `cfg(test)` on them, on a module above them or at
+    /// the top of a file on the way. Files are parsed, so a name in a
+    /// comment or string, in a file no target includes, or in a module that
+    /// is compiled out, is not a test.
     fn test_names(&self, name: &str) -> Result<Option<BTreeSet<String>>, WorkspaceError> {
         let Some(member) = self.crates.get(name) else {
             return Ok(None);
@@ -203,46 +211,27 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> WorkspaceError + '_ {
     }
 }
 
-/// The root source files of a crate's library, binary and test targets: any
-/// `path` the manifest names, plus Cargo's conventional locations unless the
-/// package turns their discovery off.
-fn target_roots(
-    directory: &Path,
-    manifest: Manifest,
-    package: &ManifestPackage,
-) -> Result<BTreeSet<PathBuf>, WorkspaceError> {
-    let mut roots: BTreeSet<PathBuf> = manifest
-        .lib
-        .into_iter()
-        .chain(manifest.bin)
-        .chain(manifest.test)
-        .filter_map(|target| target.path)
-        .map(|path| directory.join(path))
-        .collect();
-    let lib = directory.join("src/lib.rs");
-    if lib.is_file() {
-        roots.insert(lib);
-    }
-    let main = directory.join("src/main.rs");
-    if package.autobins && main.is_file() {
-        roots.insert(main);
-    }
-    for (discovered, folder) in [(package.autobins, "src/bin"), (package.autotests, "tests")] {
-        let folder = directory.join(folder);
-        if !discovered || !folder.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&folder).map_err(io(&folder))? {
-            let path = entry.map_err(io(&folder))?.path();
-            let nested = path.join("main.rs");
-            if path.extension().is_some_and(|extension| extension == "rs") {
-                roots.insert(path);
-            } else if nested.is_file() {
-                roots.insert(nested);
-            }
-        }
-    }
-    Ok(roots)
+/// Whether a plain `cargo nextest run` registers the `#[test]` functions of
+/// `target`: Cargo builds it for testing, it needs no feature that is off by
+/// default, and its manifest table leaves the libtest harness on. Cargo's
+/// metadata does not carry the harness switch, so that is read from the
+/// manifest table of the target's kind and name.
+fn registers_tests(target: &Target, manifest: &toml::Table) -> bool {
+    let harness_off =
+        |table: &toml::Value| table.get("harness").and_then(toml::Value::as_bool) == Some(false);
+    let without_harness = match target.kind.first().map(String::as_str) {
+        Some(kind @ ("bin" | "test" | "example" | "bench")) => manifest
+            .get(kind)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|table| {
+                table.get("name").and_then(toml::Value::as_str) == Some(target.name.as_str())
+                    && harness_off(table)
+            }),
+        _ => manifest.get("lib").is_some_and(harness_off),
+    };
+    target.test && target.required_features.is_empty() && !without_harness
 }
 
 /// Adds the tests of a source file whose out-of-line child modules live
@@ -266,6 +255,10 @@ fn collect_file(
         path: file.display().to_string(),
         source,
     })?;
+    // `#![cfg(...)]` at the top of a file gates everything in it.
+    if !unconditional(&parsed.attrs) {
+        return Ok(());
+    }
     let beside = file.parent().expect("a source file has a parent directory");
     collect_items(&parsed.items, beside, children, tests)
 }
@@ -522,17 +515,21 @@ pub(crate) mod tests {
     const FORGE: &str = "[v1]\n[[v1.milestones]]\nid = \"scaffold\"\ndone = true\n[[v1.milestones]]\nid = \"spike-f\"\ndone = false\n\
         [[v1.milestones]]\nid = \"phase-1\"\ndone = false\n[[v1.milestones]]\nid = \"phase-2\"\ndone = false\n[[v1.milestones]]\nid = \"phase-3\"\ndone = false\n";
 
+    /// The manifest of a member Cargo accepts.
+    pub(crate) fn package(name: &str) -> String {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n")
+    }
+
     pub(crate) fn fixture(name: &str) -> Fixture {
         let root =
             std::env::temp_dir().join(format!("xtask-validate-{name}-{}", std::process::id()));
         fs::create_dir_all(root.join("crates/lt-core/src/deep")).unwrap();
         fs::create_dir_all(root.join("crates/lt-core/target")).unwrap();
-        fs::create_dir_all(root.join("crates/not-a-crate")).unwrap();
         fs::create_dir_all(root.join("xtask/src")).unwrap();
         fs::create_dir_all(root.join("oracle/traces/odd-spread")).unwrap();
         fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/*\", \"xtask\"]\n",
+            "[workspace]\nmembers = [\"crates/*\", \"xtask\"]\nresolver = \"3\"\n",
         )
         .unwrap();
         let core = root.join("crates/lt-core");
@@ -547,16 +544,12 @@ pub(crate) mod tests {
         }
         for (file, text) in [
             (
-                "Cargo.toml",
-                "[package]\nname = \"lt-core\"\n\n[[test]]\nname = \"odd\"\npath = \"checks/odd.rs\"\n",
-            ),
-            (
                 "src/lib.rs",
                 "mod deep;\n#[cfg(any())]\nmod never;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn in_test_module() {}\n}\n",
             ),
             (
                 "src/deep/mod.rs",
-                "#[test]\n// plain\nfn next_turns() {}\nfn mix() {}\n// #[test]\n// fn quoted() {}\n#[test]\nfn other() {}\nfn after_other() {}\nconst S: &str = \"fn in_string() {}\";\nconst R: &str = r#\"\n#[test]\nfn in_raw_string() {}\n\"#;\nmod tests {\n    #[tokio::test]\n    async fn nested() {}\n}\n#[test]\n#[ignore]\nfn skipped() {}\n#[cfg(windows)]\n#[test]\nfn windows_only() {}\nmod inner;\n#[path = \"elsewhere.rs\"]\nmod renamed;\n#[cfg_attr(windows, ignore)]\n#[test]\nfn sometimes() {}\n#[path = \"side\"]\nmod inline {\n    mod placed;\n}\nmod plain {\n    #[path = \"deeper.rs\"]\n    mod relocated;\n}\n",
+                "#[test]\n// plain\nfn next_turns() {}\nfn mix() {}\n// #[test]\n// fn quoted() {}\n#[test]\nfn other() {}\nfn after_other() {}\nconst S: &str = \"fn in_string() {}\";\nconst R: &str = r#\"\n#[test]\nfn in_raw_string() {}\n\"#;\nmod tests {\n    #[tokio::test]\n    async fn nested() {}\n}\n#[test]\n#[ignore]\nfn skipped() {}\n#[cfg(windows)]\n#[test]\nfn windows_only() {}\nmod inner;\n#[path = \"elsewhere.rs\"]\nmod renamed;\n#[cfg_attr(windows, ignore)]\n#[test]\nfn sometimes() {}\n#[path = \"side\"]\nmod inline {\n    mod placed;\n}\nmod plain {\n    #[path = \"deeper.rs\"]\n    mod relocated;\n}\nmod gated;\n",
             ),
             (
                 "src/deep/inner.rs",
@@ -564,6 +557,10 @@ pub(crate) mod tests {
             ),
             ("src/deep/inner/leaf.rs", "#[test]\nfn leaf_test() {}\n"),
             ("src/deep/elsewhere.rs", "#[test]\nfn by_path() {}\n"),
+            (
+                "src/deep/gated.rs",
+                "#![cfg(any())]\n#[test]\nfn gated_file() {}\n",
+            ),
             ("src/deep/side/placed.rs", "#[test]\nfn placed_test() {}\n"),
             (
                 "src/deep/plain/deeper.rs",
@@ -580,6 +577,14 @@ pub(crate) mod tests {
         ] {
             fs::write(core.join(file), text).unwrap();
         }
+        fs::write(
+            core.join("Cargo.toml"),
+            format!(
+                "{}\n[[test]]\nname = \"odd\"\npath = \"checks/odd.rs\"\n",
+                package("lt-core")
+            ),
+        )
+        .unwrap();
         fs::create_dir_all(core.join("checks")).unwrap();
         fs::write(core.join("checks/odd.rs"), "#[test]\nfn odd_path() {}\n").unwrap();
         fs::write(
@@ -587,11 +592,8 @@ pub(crate) mod tests {
             "fn built_only() {}\n",
         )
         .unwrap();
-        fs::write(
-            root.join("xtask/Cargo.toml"),
-            "[package]\nname = \"xtask\"\n",
-        )
-        .unwrap();
+        fs::write(root.join("xtask/Cargo.toml"), package("xtask")).unwrap();
+        fs::write(root.join("xtask/src/lib.rs"), "").unwrap();
         fs::write(root.join("oracle/traces/odd-spread/trace.json"), "{}").unwrap();
         fs::write(root.join("forge.project.toml"), FORGE).unwrap();
         Fixture {
@@ -624,39 +626,30 @@ pub(crate) mod tests {
             }
         );
         let root = &fixture.workspace.root;
-        fs::write(root.join("xtask/Cargo.toml"), "[lib]\n").unwrap();
-        assert!(
-            Workspace::load(root)
-                .unwrap_err()
-                .to_string()
-                .ends_with("missing `[package]`")
-        );
-        fs::write(root.join("xtask/Cargo.toml"), "not toml").unwrap();
+        let cargo_refuses = |root: &Path| match Workspace::load(root) {
+            Err(WorkspaceError::Cargo { message, .. }) => !message.is_empty(),
+            _ => false,
+        };
+        fs::write(root.join("forge.project.toml"), "not toml").unwrap();
         assert!(matches!(
             Workspace::load(root),
             Err(WorkspaceError::Toml { .. })
         ));
-        fs::write(root.join("Cargo.toml"), "[package]\nname = \"solo\"\n").unwrap();
-        assert!(
-            Workspace::load(root)
-                .unwrap_err()
-                .to_string()
-                .ends_with("missing `[workspace]`")
-        );
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"absent/*\"]\n",
-        )
-        .unwrap();
+        fs::remove_file(root.join("forge.project.toml")).unwrap();
         assert!(matches!(
             Workspace::load(root),
             Err(WorkspaceError::Io { .. })
         ));
+        fs::write(root.join("xtask/Cargo.toml"), "[lib]\n").unwrap();
+        assert!(cargo_refuses(root), "a member without a package");
+        fs::write(root.join("xtask/Cargo.toml"), "not toml").unwrap();
+        assert!(cargo_refuses(root), "a manifest that is not TOML");
         fs::remove_file(root.join("Cargo.toml")).unwrap();
-        assert!(matches!(
-            Workspace::load(root),
-            Err(WorkspaceError::Io { .. })
-        ));
+        assert!(cargo_refuses(root), "no workspace manifest");
+        let error = Workspace::load_with(root, OsStr::new("no-such-cargo-for-this-test"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("`cargo metadata` failed in "), "{error}");
     }
 
     #[test]
@@ -778,6 +771,7 @@ pub(crate) mod tests {
             "test:lt-core::sometimes",
             "test:lt-core::windows_only",
             "test:lt-core::compiled_out",
+            "test:lt-core::gated_file",
             "test:lt-core::orphaned",
             "test:lt-core::missing",
             "test:lt-core::built_only",
@@ -801,6 +795,7 @@ pub(crate) mod tests {
                 "api.a: `test:lt-core::sometimes` does not resolve: no test `sometimes` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::windows_only` does not resolve: no test `windows_only` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::compiled_out` does not resolve: no test `compiled_out` that every lane runs in `lt-core`",
+                "api.a: `test:lt-core::gated_file` does not resolve: no test `gated_file` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::orphaned` does not resolve: no test `orphaned` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::missing` does not resolve: no test `missing` that every lane runs in `lt-core`",
                 "api.a: `test:lt-core::built_only` does not resolve: no test `built_only` that every lane runs in `lt-core`",
@@ -847,18 +842,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn targets_follow_the_manifest_when_discovery_is_off() {
-        let fixture = fixture("explicit");
+    fn only_targets_whose_harness_registers_tests_count() {
+        let fixture = fixture("targets");
         let root = &fixture.workspace.root;
-        let core = root.join("crates/lt-core");
-        fs::write(core.join("src/main.rs"), "#[test]\nfn main_test() {}\n").unwrap();
+        let manifest = root.join("crates/lt-core/Cargo.toml");
         let listed = |workspace: &Workspace| {
-            workspace.crates["lt-core"]
+            let member = &workspace.crates["lt-core"];
+            member
                 .targets
                 .iter()
                 .map(|target| {
                     target
-                        .strip_prefix(&core)
+                        .strip_prefix(&member.directory)
                         .unwrap()
                         .to_string_lossy()
                         .replace('\\', "/")
@@ -866,36 +861,61 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            listed(&Workspace::load(root).unwrap()),
+            listed(&fixture.workspace),
             [
                 "checks/odd.rs",
                 "src/bin/tool.rs",
                 "src/lib.rs",
-                "src/main.rs",
                 "tests/it.rs",
                 "tests/suite/main.rs",
             ]
         );
 
+        // A library elsewhere shadows `src/lib.rs`; a binary that is not
+        // tested, a test without the harness and a test behind a feature
+        // register nothing. `tests/suite` is still discovered.
         fs::write(
-            core.join("Cargo.toml"),
-            "[package]\nname = \"lt-core\"\nautobins = false\nautotests = false\n\n[lib]\npath = \"src/deep/mod.rs\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\n",
+            &manifest,
+            format!(
+                "{}\n[features]\nextra = []\n\n[lib]\npath = \"src/deep/mod.rs\"\n\n\
+                 [[bin]]\nname = \"tool\"\ntest = false\n\n\
+                 [[test]]\nname = \"it\"\nharness = false\n\n\
+                 [[test]]\nname = \"odd\"\npath = \"checks/odd.rs\"\nrequired-features = [\"extra\"]\n",
+                package("lt-core")
+            ),
         )
         .unwrap();
         let workspace = Workspace::load(root).unwrap();
         assert_eq!(
             listed(&workspace),
-            ["src/bin/tool.rs", "src/deep/mod.rs", "src/lib.rs"]
+            ["src/deep/mod.rs", "tests/suite/main.rs"]
         );
         let mut row = row("api.a", Tier::P2);
-        row.tests = ["test:lt-core::bin_test", "test:lt-core::integration"]
-            .map(str::to_owned)
-            .to_vec();
+        row.tests = [
+            "test:lt-core::next_turns",
+            "test:lt-core::suite_test",
+            "test:lt-core::in_test_module",
+            "test:lt-core::bin_test",
+            "test:lt-core::integration",
+            "test:lt-core::odd_path",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         assert_eq!(
             validate(&model::render("", &[row]), &workspace).unwrap(),
-            [
-                "api.a: `test:lt-core::integration` does not resolve: no test `integration` that every lane runs in `lt-core`"
-            ]
+            ["in_test_module", "bin_test", "integration", "odd_path"].map(|name| format!(
+                "api.a: `test:lt-core::{name}` does not resolve: no test `{name}` that every lane runs in `lt-core`"
+            ))
+        );
+
+        fs::write(
+            &manifest,
+            format!("{}\n[lib]\nharness = false\n", package("lt-core")),
+        )
+        .unwrap();
+        assert_eq!(
+            listed(&Workspace::load(root).unwrap()),
+            ["src/bin/tool.rs", "tests/it.rs", "tests/suite/main.rs"]
         );
     }
 

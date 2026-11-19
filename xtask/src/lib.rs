@@ -177,17 +177,18 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
 mod tests {
     use super::*;
     use crate::ledger::generate::tests::{ENGLISH, SEED, reference_files};
-    use crate::ledger::validate::tests::fixture;
+    use crate::ledger::validate::tests::{fixture, package};
 
     fn workspace(name: &str) -> (crate::ledger::validate::tests::Fixture, PathBuf) {
         let fixture = fixture(name);
         let root = fixture.workspace.root.clone();
-        fs::create_dir_all(root.join("crates/lt-settings")).unwrap();
+        fs::create_dir_all(root.join("crates/lt-settings/src")).unwrap();
         fs::write(
             root.join("crates/lt-settings/Cargo.toml"),
-            "[package]\nname = \"lt-settings\"\n",
+            package("lt-settings"),
         )
         .unwrap();
+        fs::write(root.join("crates/lt-settings/src/lib.rs"), "").unwrap();
         fs::create_dir_all(root.join("ledger")).unwrap();
         fs::write(root.join(SEED_PATH), SEED).unwrap();
         let reference = root.join("ref/NeeView");

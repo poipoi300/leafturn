@@ -38,11 +38,15 @@ A test ID has one of two forms, and CI resolves both:
 
 - `test:<crate>::<function>` names a test that every CI lane runs. It resolves
   when a function of that name carries a `test` attribute in a source file
-  that one of the crate's library, binary or test targets reaches through `mod`
-  declarations. The function must not be `#[ignore]`d, and neither it nor a
-  module above it may carry `cfg_attr` or any `cfg` other than `cfg(test)`. A
+  that a tested target of the crate reaches through `mod` declarations. The
+  targets are the ones `cargo metadata` reports as built for testing, less any
+  that needs a feature or has `harness = false`. The function must not be
+  `#[ignore]`d, and neither it, a module above it, nor the top of a file on
+  the way may carry `cfg_attr` or any `cfg` other than `cfg(test)`. A
   production function, a comment or string with that name, a file no target
-  includes, and a test only some lanes compile do not count.
+  includes, and a test only some lanes compile do not count. The check reads
+  source and does not run the harness, so a test a macro generates does not
+  resolve either.
 - `replay:<trace>` names an oracle trace. It resolves when
   `oracle/traces/<trace>/trace.json` exists.
 
