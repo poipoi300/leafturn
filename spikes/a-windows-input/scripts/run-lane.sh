@@ -233,6 +233,8 @@ s_activation() {
 s_ime_x11() {
   # Keys go through XIM to the stand-in server: letters grow the reading
   # にほん, Enter commits 日本, Escape cancels.
+  probe_stop
+  PROBE_XIM=1 probe_start
   ctl focus.field probe
   local base
   base=$($A count "$(EV)" ime.call)

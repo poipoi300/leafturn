@@ -47,7 +47,10 @@ probe_start() {
   if [[ $LANE_BACKEND == x11 ]]; then
     (
       unset WAYLAND_DISPLAY
-      export DISPLAY=$LEAFTURN_X_DISPLAY XMODIFIERS=@im=spike_a_xim
+      export DISPLAY=$LEAFTURN_X_DISPLAY
+      # Only the IME scenario engages the stand-in XIM server; with it active
+      # every key press becomes composition, so key scenarios run without it.
+      [[ ${PROBE_XIM:-0} == 1 ]] && export XMODIFIERS=@im=spike_a_xim
       "$binary" --events "$LANE_DIR/events.jsonl" --control "$LANE_DIR/control.fifo" \
         --fixtures "$LANE_DIR/fixtures" "$@" >"$LANE_DIR/probe.log" 2>&1 &
       echo $! >"$LANE_DIR/probe.pid"
