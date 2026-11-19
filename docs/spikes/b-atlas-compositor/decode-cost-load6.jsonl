@@ -1,0 +1,2 @@
+{"content":"Scene","quality":90,"sprite_edge":512,"mean_jpeg_bytes":65558,"decode_ms":{"n":320,"p50":0.8758750000000001,"p95":0.989158,"p99":1.012232,"max":1.039233}}
+{"content":"Grain","quality":90,"sprite_edge":512,"mean_jpeg_bytes":148260,"decode_ms":{"n":320,"p50":1.403611,"p95":1.552754,"p99":1.591377,"max":1.64083}}
