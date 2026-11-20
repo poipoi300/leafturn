@@ -141,15 +141,31 @@ pub struct StormReport {
     pub violations: Vec<String>,
     /// Whether the picture after the last seek was the one it asked for.
     pub settled_on_target: bool,
+    /// The frame counter of the first picture after the last seek.
+    pub final_frame: Option<u32>,
+    /// The generation of that picture.
+    pub final_generation: Option<u32>,
+    /// The generation the last seek returned.
+    pub last_seek_generation: u32,
+}
+
+/// A storm target's acceptance window: one second of frames. Targets sit in
+/// disjoint slots of the clip, so a picture from an earlier seek is never
+/// inside the window of a later one.
+const fn storm_window_frames(fps: u32) -> u32 {
+    fps
 }
 
 /// Issues `rounds` seeks `gap` apart to seeded targets of a clip at `fps`,
 /// polling after each, and checks that every picture shown belongs to the
-/// latest seek and its neighbourhood.
+/// latest seek and lies within one second after its target. Each seek gets
+/// its own slot of the clip, visited in a seeded order, so the windows of two
+/// seeks never overlap.
 ///
 /// # Errors
 ///
-/// A message when the final seek produced no frame within `timeout`.
+/// A message when the clip is too short for `rounds` disjoint windows, or
+/// the final seek produced no frame within `timeout`.
 pub fn storm(
     session: &MediaSession,
     fps: u32,
@@ -160,46 +176,67 @@ pub fn storm(
     timeout: Duration,
 ) -> Result<StormReport, String> {
     let mut rng = XorShift::new(seed);
+    let window = storm_window_frames(fps);
+    let span_frames =
+        u64::try_from(duration_us - 5_000_000).unwrap_or(0) * u64::from(fps) / 1_000_000;
+    let slot = span_frames / rounds.max(1) as u64;
+    if slot < u64::from(window) * 2 {
+        return Err(format!(
+            "a clip of {span_frames} frames has no disjoint {window}-frame windows for {rounds} seeks"
+        ));
+    }
+    let mut slots: Vec<u64> = (0..rounds as u64).collect();
+    for i in (1..slots.len()).rev() {
+        let j = usize::try_from(rng.below(i as u64 + 1)).unwrap_or(0);
+        slots.swap(i, j);
+    }
     session.play().map_err(|error| error.to_string())?;
-    let span = u64::try_from(duration_us - 5_000_000).unwrap_or(0);
     let (mut violations, mut shown, mut last_frame) = (Vec::new(), 0, 0_u32);
-    let mut first_after_last = None;
-    for round in 0..rounds {
-        let frame = u32::try_from(rng.below(span * u64::from(fps) / 1_000_000)).unwrap_or(0);
+    let mut first_after_last: Option<(Option<u32>, u32)> = None;
+    let mut last_seek_generation = 0;
+    for (round, slot_index) in slots.into_iter().enumerate() {
+        let start = slot_index * slot + rng.below(slot - u64::from(window));
+        let frame = u32::try_from(start).unwrap_or(0);
         let target_us = mid_frame_us(frame, fps);
         last_frame = frame;
         first_after_last = None;
         let generation = session
             .seek(target_us, SeekMode::Exact)
             .map_err(|error| error.to_string())?;
+        last_seek_generation = generation;
         let until = Instant::now() + gap;
         while Instant::now() < until {
             if let Some(lease) = session.next_frame() {
                 shown += 1;
                 let seen = counter(&lease);
-                first_after_last = first_after_last.or(Some(seen));
-                // Within a few seconds of the target: the gap is far
-                // shorter than the jumps between targets.
-                let near = seen.is_some_and(|c| c >= frame && c < frame + 4 * fps);
+                first_after_last = first_after_last.or(Some((seen, lease.generation())));
+                let near = seen.is_some_and(|c| c >= frame && c < frame + window);
                 if lease.generation() != generation || !near {
                     violations.push(format!(
-                        "round {round}: generation {} (want {generation}), counter {seen:?} (want {frame}..)",
-                        lease.generation()
+                        "round {round}: generation {} (want {generation}), counter {seen:?} (want {frame}..{})",
+                        lease.generation(),
+                        frame + window
                     ));
                 }
             }
             session.wait_activity(Duration::from_millis(1));
         }
     }
-    let landed = match first_after_last {
-        Some(seen) => seen,
-        None => counter(&poll_for_frame(session, timeout).ok_or("no frame after the last seek")?),
+    let (landed, landed_generation) = match first_after_last {
+        Some((seen, generation)) => (seen, Some(generation)),
+        None => {
+            let lease = poll_for_frame(session, timeout).ok_or("no frame after the last seek")?;
+            (counter(&lease), Some(lease.generation()))
+        }
     };
     Ok(StormReport {
         seeks: rounds,
         shown,
         violations,
         settled_on_target: landed == Some(last_frame),
+        final_frame: landed,
+        final_generation: landed_generation,
+        last_seek_generation,
     })
 }
 
@@ -273,6 +310,26 @@ mod tests {
         assert_eq!(report.seeks, 40);
         assert!(report.violations.is_empty(), "{:?}", report.violations);
         assert!(report.settled_on_target);
+        assert_eq!(report.final_generation, Some(report.last_seek_generation));
+        assert!(report.final_frame.is_some());
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_clip_too_short_for_disjoint_windows_is_refused() {
+        let (session, worker) = scripted_session(3000);
+        let error = storm(
+            &session,
+            30,
+            20_000_000,
+            200,
+            Duration::from_millis(6),
+            9,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(error.contains("no disjoint"), "{error}");
         drop(session);
         worker.join().unwrap();
     }

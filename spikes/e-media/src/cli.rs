@@ -184,7 +184,10 @@ fn storm_command(flags: &Flags) -> Result<serde_json::Value, String> {
     Ok(json!({
         "seeks": report.seeks, "shown": report.shown,
         "violations": report.violations.len(), "first": report.violations.first(),
-        "settled_on_target": report.settled_on_target,
+        "settled_on_target": report.settled_on_target, "final_frame": report.final_frame,
+        "final_generation": report.final_generation,
+        "last_seek_generation": report.last_seek_generation,
+        "window_frames": fps,
     }))
 }
 
