@@ -4925,6 +4925,7 @@ dependencies = [
  "image",
  "image-webp",
  "lt-format-api",
+ "tiff",
 ]
 
 [[package]]

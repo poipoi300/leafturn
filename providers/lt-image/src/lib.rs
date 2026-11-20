@@ -1,5 +1,7 @@
 //! Built-in standard raster stills over the format provider contract.
 
+mod ico;
+
 use std::io::{Read as _, Seek as _, SeekFrom};
 
 use image::metadata::Orientation;
@@ -72,16 +74,9 @@ impl FormatProvider for ImageProvider {
             ImageFormat::WebP => {
                 let mut decoder = webp_decoder(&*source, MAX_METADATA_BYTES)?;
                 let dimensions = decoder.dimensions();
-                let bytes = rgba_bytes(dimensions)?;
+                let working = webp_working_set(dimensions, decoder.is_animated())?;
                 let orientation = orientation(decoder.exif_metadata().map_err(webp_error)?);
                 let profile = decoder.icc_profile().map_err(webp_error)?;
-                // Animation may hold the compositing canvas and a decoded subframe
-                // while converting the first frame to the caller's pixel format.
-                let working = if decoder.is_animated() {
-                    4 * bytes
-                } else {
-                    2 * bytes
-                };
                 describe(
                     dimensions,
                     working,
@@ -95,14 +90,29 @@ impl FormatProvider for ImageProvider {
                 let dimensions = decoder.dimensions();
                 let bytes = rgba_bytes(dimensions)?.max(decoder.total_bytes());
                 let orientation = if format == ImageFormat::Tiff {
-                    decoder.orientation().map_err(image_error)?.to_exif()
+                    tiff::decoder::Decoder::new(SourceReader::new(&*source, CHUNK))
+                        .and_then(|mut tiff| {
+                            tiff.find_tag_unsigned::<u8>(tiff::tags::Tag::Orientation)
+                        })
+                        .map_err(|e| ProviderError::Corrupt(e.to_string()))?
+                        .filter(|tag| (1..=8).contains(tag))
+                        .unwrap_or(0)
                 } else {
                     orientation(decoder.exif_metadata().map_err(image_error)?)
                 };
                 let profile = decoder.icc_profile().map_err(image_error)?;
                 describe(
                     dimensions,
-                    bytes * 2,
+                    bytes * 2
+                        + if format == ImageFormat::Ico {
+                            source
+                                .len()
+                                .unwrap_or(u64::MAX)
+                                .min(u64::from(ico::MAX_ENTRY_BYTES))
+                                + MAX_METADATA_BYTES as u64
+                        } else {
+                            0
+                        },
                     decoder.color_type().has_alpha(),
                     orientation,
                     profile,
@@ -168,19 +178,31 @@ fn describe(
 fn raster_decoder(
     source: &dyn ByteSource,
     format: ImageFormat,
-) -> Result<impl ImageDecoder + '_, ProviderError> {
+) -> Result<Box<dyn ImageDecoder + '_>, ProviderError> {
     let mut reader = ImageReader::with_format(SourceReader::new(source, CHUNK), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
+    if format == ImageFormat::Ico {
+        return ico::decoder(source, limits);
+    }
     reader.limits(limits);
     let decoder = reader.into_decoder().map_err(image_error)?;
     rgba_bytes(decoder.dimensions())?;
     if decoder.total_bytes() > MAX_DECODE_BYTES {
         return Err(ProviderError::LimitExceeded(Limit::Memory));
     }
-    Ok(decoder)
+    Ok(Box::new(decoder))
+}
+
+fn webp_working_set(dimensions: (u32, u32), animated: bool) -> Result<u64, ProviderError> {
+    // The animated decoder also holds a compositing canvas and decoded subframe.
+    let bytes = rgba_bytes(dimensions)? * if animated { 4 } else { 2 };
+    if bytes > 128 << 20 {
+        return Err(ProviderError::LimitExceeded(Limit::Memory));
+    }
+    Ok(bytes)
 }
 
 fn webp_decoder(
@@ -191,7 +213,7 @@ fn webp_decoder(
     // image's ImageDecoder limits constrain dimensions only for WebP.
     // Set the codec's limit before asking it to allocate any metadata.
     decoder.set_memory_limit(limit);
-    rgba_bytes(decoder.dimensions())?;
+    webp_working_set(decoder.dimensions(), decoder.is_animated())?;
     if decoder.is_animated() || decoder.is_lossy() {
         check_webp_frame(source, decoder.dimensions(), decoder.is_animated())?;
     }
@@ -395,7 +417,7 @@ mod tests {
     use lt_format_api::{FrameBuf, OutputContract, ReadError};
     use std::io::Cursor;
 
-    struct Bytes(Vec<u8>);
+    pub(super) struct Bytes(pub(super) Vec<u8>);
 
     impl ByteSource for Bytes {
         fn len(&self) -> Option<u64> {
@@ -461,6 +483,28 @@ mod tests {
             let frame = sink.finish().unwrap();
             assert_eq!(frame.pixels, [100, 100, 100, 255].repeat(6));
         }
+    }
+
+    #[test]
+    fn first_frame_compositing_fits_the_working_set() {
+        assert_eq!(
+            webp_working_set((4096, 4096), true),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        );
+        assert_eq!(webp_working_set((4096, 4096), false), Ok(128 << 20));
+        assert_eq!(webp_working_set((4096, 2048), true), Ok(128 << 20));
+    }
+
+    #[test]
+    fn untagged_tiff_has_unknown_orientation() {
+        let mut data = Cursor::new(Vec::new());
+        image::RgbImage::new(3, 2)
+            .write_to(&mut data, ImageFormat::Tiff)
+            .unwrap();
+        let mut session = ImageProvider::default()
+            .open(Box::new(Bytes(data.into_inner())))
+            .unwrap();
+        assert_eq!(session.describe().unwrap().orientation, 0);
     }
 
     #[test]
