@@ -13,6 +13,7 @@ struct Table<'a, T, const N: usize> {
     values: [&'a Value; N],
     resolved: [Option<T>; N],
     visiting: Vec<usize>,
+    finish: &'a dyn Fn(usize, T) -> T,
 }
 
 impl<T: Copy, const N: usize> Table<'_, T, N> {
@@ -59,6 +60,7 @@ impl<T: Copy, const N: usize> Table<'_, T, N> {
         } else {
             literal(raw).ok_or_else(|| format!("{key}: invalid value {raw}"))?
         };
+        let value = (self.finish)(index, value);
         self.visiting.pop();
         self.resolved[index] = Some(value);
         Ok(value)
@@ -71,12 +73,14 @@ fn table<T: Copy, const N: usize>(
     defaults: [Value; N],
     literal: impl Fn(&Value) -> Option<T>,
     alpha: Option<fn(T, f32) -> T>,
+    finish: impl Fn(usize, T) -> T,
 ) -> Result<[T; N], String> {
     let mut table = Table {
         keys,
         values: std::array::from_fn(|i| properties.get(keys[i]).unwrap_or(&defaults[i])),
         resolved: [None; N],
         visiting: Vec::new(),
+        finish: &finish,
     };
     for i in 0..N {
         table.visit(i, &literal, alpha)?;
@@ -110,7 +114,7 @@ pub(crate) fn variant(variant: &Object) -> Result<ReaderTheme, String> {
         Some(Value::String(s)) if color::parse(s).is_some() => Ok(json!(s)),
         _ => Err(format!("colors.{key}: invalid Kit colour")),
     };
-    let mut colors = table(
+    let colors = table(
         ColorToken::KEYS,
         extension,
         [
@@ -120,6 +124,13 @@ pub(crate) fn variant(variant: &Object) -> Result<ReaderTheme, String> {
         ],
         |v| color::parse(v.as_str()?),
         Some(color::opacity),
+        |index, value| {
+            if index == ColorToken::ViewerBackground as usize {
+                color::over(value, if dark { color::BLACK } else { color::WHITE })
+            } else {
+                value
+            }
+        },
     )?;
     let lengths = table(
         LengthToken::KEYS,
@@ -132,6 +143,7 @@ pub(crate) fn variant(variant: &Object) -> Result<ReaderTheme, String> {
                 .then_some(value)
         },
         None,
+        |_, value| value,
     )?;
     let durations = table(
         DurationToken::KEYS,
@@ -143,12 +155,11 @@ pub(crate) fn variant(variant: &Object) -> Result<ReaderTheme, String> {
                 .then(|| Duration::from_secs_f64(millis / 1000.0))
         },
         None,
+        |_, value| value,
     )?;
     if durations[DurationToken::Reduced as usize] != Duration::ZERO {
         return Err("motion.reduced must resolve to zero milliseconds".into());
     }
-    let canvas = &mut colors[ColorToken::ViewerBackground as usize];
-    *canvas = color::over(*canvas, if dark { color::BLACK } else { color::WHITE });
     let theme = ReaderTheme {
         colors,
         lengths,

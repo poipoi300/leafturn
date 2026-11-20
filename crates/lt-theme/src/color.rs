@@ -47,8 +47,8 @@ fn solid(input: &str) -> Option<[u8; 4]> {
         "white" => WHITE,
         name => {
             let shades = PALETTE.get(name)?;
-            let hex = shades.get(scale).unwrap_or(&shades["500"]);
-            csscolorparser::parse(hex).ok()?.to_rgba8()
+            let hsl = shades.get(scale).unwrap_or(&shades["500"]);
+            csscolorparser::parse(hsl).ok()?.to_rgba8()
         }
     };
     Some(opacity(color, percent / 100.0))

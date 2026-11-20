@@ -31,7 +31,8 @@ CSS hsl() and oklch(). For Kit gradients the reader uses the first colour stop,
 the solid colour exposed by Kit. A string beginning with `$` names another
 MVP token of the same type. A colour reference can append ` / 0.5` to multiply
 its alpha by a unit fraction. Resolve dependencies before their users, including
-forward references. Reject a missing target, type mismatch or cycle and include
+forward references. Composite the viewer colour onto its mode base before
+resolving aliases, so the default OSD inherits the opaque canvas. Reject a missing target, type mismatch or cycle and include
 the key names in the diagnostic. Unknown properties are opaque extension data.
 New public tokens and expression operators go through §11.
 

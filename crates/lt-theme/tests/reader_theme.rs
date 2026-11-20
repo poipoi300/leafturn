@@ -160,6 +160,7 @@ fn kit_gradients_and_palette_scaling_supply_the_reader_solid_color() {
         ("linear-gradient(gray, white)", [107, 114, 128, 255]),
         ("black/50", [127, 127, 127, 255]),
         ("#abc", [170, 187, 204, 255]),
+        ("violet-950", [46, 16, 101, 255]),
     ] {
         let bytes = document(json!({"viewer.background":input,"osd.background":"white"}));
         let theme = ThemeSet::load(&bytes).unwrap();
@@ -189,6 +190,34 @@ fn kit_gradients_and_palette_scaling_supply_the_reader_solid_color() {
         [23, 25, 28, 255]
     );
     assert_eq!(builtin.length(LengthToken::ViewerGutter), 8.0);
+}
+
+#[test]
+fn references_to_the_canvas_inherit_its_opaque_paint_color() {
+    let set = ThemeSet::load(br#"{"themes":[{"colors":{"background":"black/50"}}]}"#).unwrap();
+    let theme = &set.variants()[0];
+    assert_eq!(
+        theme.color(ColorToken::ViewerBackground),
+        [127, 127, 127, 255]
+    );
+    assert_eq!(
+        theme.color(ColorToken::OsdBackground),
+        theme.color(ColorToken::ViewerBackground)
+    );
+}
+
+#[test]
+fn only_kits_named_scales_are_accepted_as_palette_colors() {
+    for key in ["slate-500", "zinc-500", "stone-500"] {
+        assert!(
+            ThemeSet::load(&document(
+                json!({"viewer.background": key, "osd.background":"white"})
+            ))
+            .unwrap_err()
+            .contains("viewer.background: invalid value"),
+            "{key}"
+        );
+    }
 }
 
 #[test]
