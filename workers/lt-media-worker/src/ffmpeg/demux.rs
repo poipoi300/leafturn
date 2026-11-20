@@ -113,6 +113,15 @@ fn restart(
     let consumers = usize::from(plan.video_index.is_some())
         + usize::from(plan.audio_thread && audio_track.is_some());
     shared.gate.arm(serial, request.generation, consumers);
+    // The demuxer and subtitle thread always participate. A disabled track
+    // still has to discard the previous decoder when its thread exists.
+    if request.generation != 0 {
+        shared.flush_gate.arm(
+            serial,
+            request.generation,
+            2 + usize::from(plan.video_index.is_some()) + usize::from(plan.audio_thread),
+        );
+    }
     let flush = |track: Option<&Track>| {
         Item::Flush(Flush {
             serial,
@@ -136,6 +145,7 @@ fn restart(
             .seek(at, ..at)
             .map_err(|error| ProviderError::Corrupt(format!("seek to {at} us: {error}")))?;
     }
+    shared.flushed(serial);
     // Past the end of the audio the container holds video alone. Its end of
     // file, the only other place the audio's end is noticed, may be far off:
     // the video waits for the clock, which waits for the audio.

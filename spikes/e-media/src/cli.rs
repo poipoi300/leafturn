@@ -166,7 +166,7 @@ fn seek_command(flags: &Flags) -> Result<serde_json::Value, String> {
         Duration::from_millis(flags.number("settle-ms", 300)?),
         Duration::from_secs(10),
     )?;
-    Ok(seek::summarize(&samples))
+    seek::summarize(&samples, flags.backend()?)
 }
 
 fn storm_command(flags: &Flags) -> Result<serde_json::Value, String> {

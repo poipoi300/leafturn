@@ -51,6 +51,7 @@ protocol (PLAN's own words) and shared memory plus unsolicited events do not map
 | **PCM ring records** (`generation`, `frames`, `pts_us`, samples) instead of a bare ring; the worker writes ahead of the host's consumption by at most `audio_lead_ms` | The host drops records of older generations and needs each chunk's media time to set the clock |
 | **`ClockMaster::Worker` and `StreamWorker::Clock`** (new) | libmpv's render API is video only; its audio goes to mpv's own output, so the host cannot own the clock. The host follows the worker's reported position instead. This is a deviation from "host owns the clock" and is the main finding about libmpv |
 | `Flushed{generation}` (new) | acknowledges that the worker adopted the seek's generation (it is not a statement that the flush has finished downstream); the host uses it for latency accounting |
+| `FlushComplete{generation}` (FFmpeg, wire revision 2) | the demuxer has completed the seek and every running video, audio and subtitle decoder has cleared its old state. Superseded seeks may be coalesced |
 | `AudioEnded{generation}` (new) | the worker has delivered the last PCM record of the generation. Without it a host that waits on audio to start the clock stalls on a clip whose audio is shorter than its video |
 | `SelectTrack`, `Subtitle{start,end,text}`, `Stats` (new) | track switching, host-painted subtitle cues, diagnostics |
 
@@ -122,6 +123,25 @@ It excludes the display's own latency, **assumed** to be at most two frames (33 
 latency*: from the `seek` call to the first picture of the new generation reaching the presenter, polled at
 1 ms. *Exact*: the first picture is the frame covering the target (the first frame at or after it for
 libmpv, see below).
+
+The FFmpeg seek command also times host receipt of `FlushComplete` from the issue time of the
+same generation. The `flush_complete_ms` distribution must cover every seek and its nearest-rank
+p95 must be ≤ 350 ms (PLAN §13, E2). A missing sample, empty run or over-budget p95 fails the
+command. `flush_ms` still measures generation adoption for all backends. Completion covers stale
+worker packets and decoder state. Audio-device drain and presentation are separate events.
+
+A follow-up run on a generated, indexed 12 s 1080p30 MP4 with one audio track (100 exact seeks,
+seed 3, 25 ms settle, null sink, debug build) measured p95 **0.099 ms** to adopt the generation,
+**2.363 ms** to complete the flush, and **11.661 ms** to present the first picture. All 100 seeks
+landed on the target frame. [Raw seek output](e-media/data/rerun-after-review/ffmpeg/flush-completion.json).
+
+To reproduce with debug binaries on `PATH` and `PULSE_SINK` pointing to the test null sink:
+
+```sh
+clip=$(e-media clips --dir "$TMPDIR" --seconds 12 --gop 60 --audio 1 | jq -r .clip)
+e-media seek --worker "$(command -v lt-media-worker)" --backend ffmpeg --clip "$clip" \
+  --seed 3 --count 100 --settle-ms 25 --sink "$PULSE_SINK"
+```
 
 ## Results
 

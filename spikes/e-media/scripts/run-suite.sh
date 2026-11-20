@@ -51,7 +51,7 @@ for backend in $backends; do
   for pin in pinned free; do
     cpus=(); [[ $pin == pinned ]] && cpus=(--cpus "$cores")
     "$EMEDIA" seek --worker "$worker" --backend "$backend" --clip "$media/c1080.mp4" --count 100 --seed 3 \
-      "${cpus[@]}" $(clock "$backend") >"$d/seek-$pin.json" || echo "!! seek $pin"
+      "${cpus[@]}" $(clock "$backend") >"$d/seek-$pin.json"
   done
   "$EMEDIA" storm --worker "$worker" --backend "$backend" --clip "$media/c1080.mp4" --rounds 200 --seed 5 \
     $(clock "$backend") >"$d/storm.json" || echo "!! storm"

@@ -40,6 +40,7 @@ pub(super) fn run(shared: &Shared, start_us: i64) {
                     shared.output.fail(error);
                     return;
                 }
+                shared.flushed(flush.serial);
             }
             Item::Packet { serial, packet } => {
                 if serial != epoch.serial {

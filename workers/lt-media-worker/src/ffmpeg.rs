@@ -210,9 +210,16 @@ struct Shared {
     audio: BoundedQueue<Item>,
     subtitle: BoundedQueue<Item>,
     gate: Gate,
+    flush_gate: Gate,
 }
 
 impl Shared {
+    fn flushed(&self, serial: u64) {
+        if let Some(generation) = self.flush_gate.done(serial) {
+            self.output.flush_complete(generation);
+        }
+    }
+
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire) || self.output.is_shutdown()
     }
@@ -513,6 +520,7 @@ impl Backend for Ffmpeg {
             audio: BoundedQueue::new(AUDIO_BOUNDS),
             subtitle: BoundedQueue::new(SUBTITLE_BOUNDS),
             gate: Gate::default(),
+            flush_gate: Gate::default(),
         });
         let layout = *shared.output.layout();
         let audio_index = audio_format.and(opened.default_audio);

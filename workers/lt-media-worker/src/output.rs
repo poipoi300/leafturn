@@ -410,6 +410,15 @@ impl Output {
         }
     }
 
+    /// Reports completion only while this seek is still current.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn flush_complete(&self, generation: u32) {
+        let channel = lock(&self.inner.send);
+        if self.generation() == generation {
+            self.send(&channel, &StreamWorker::FlushComplete { generation });
+        }
+    }
+
     /// Says no more audio will come for `generation`, unless it is stale, so
     /// the host stops waiting for PCM and runs the clock on host time.
     pub fn audio_ended(&self, generation: u32) {
