@@ -50,7 +50,8 @@ protocol (PLAN's own words) and shared memory plus unsolicited events do not map
 | **`Bind` carries `StreamCaps{max_width, max_height, max_fps, audio, audio_lead_ms, clock}`** instead of `w,h,format,colorspace`. Pixels are always BGRA8 with alpha 255; the worker fits the picture inside the box, never enlarges it, and the host scales at paint. Colourspace is **not** negotiated (the backends' default conversions apply) | Above 1080p "the worker scales during decode" is PLAN's rule; colour handling is a follow-up |
 | **PCM ring records** (`generation`, `frames`, `pts_us`, samples) instead of a bare ring; the worker writes ahead of the host's consumption by at most `audio_lead_ms` | The host drops records of older generations and needs each chunk's media time to set the clock |
 | **`ClockMaster::Worker` and `StreamWorker::Clock`** (new) | libmpv's render API is video only; its audio goes to mpv's own output, so the host cannot own the clock. The host follows the worker's reported position instead. This is a deviation from "host owns the clock" and is the main finding about libmpv |
-| `Flushed{generation}` (new) | tells the host when a seek's flush is complete, for latency accounting |
+| `Flushed{generation}` (new) | acknowledges that the worker adopted the seek's generation (it is not a statement that the flush has finished downstream); the host uses it for latency accounting |
+| `AudioEnded{generation}` (new) | the worker has delivered the last PCM record of the generation. Without it a host that waits on audio to start the clock stalls on a clip whose audio is shorter than its video |
 | `SelectTrack`, `Subtitle{start,end,text}`, `Stats` (new) | track switching, host-painted subtitle cues, diagnostics |
 
 Not implemented: `SetRate` for streams with audio (the host clock scales, but no backend resamples audio),
@@ -90,6 +91,13 @@ checked against that sway before the run was trusted. Audio went only to `agent-
 `e-media check-audio` listed every playback stream of the command's process tree through `pactl` at the
 start and again before teardown and required each to sit on that sink (`audio-check*.json` in the data;
 one stream, on `agent-test`, in every run). Nothing appeared on the user's screens or played on a speaker.
+The runs in `data/` predate two hardening steps added after review, which the script now applies: the sink
+must be a null sink (`e-media check-sink`: PipeWire's `support.null-audio-sink` or PulseAudio's
+`module-null-sink`; `agent-test` was confirmed to be one, and the first HDMI device refused), and the same
+check repeats every 2 s during the run and kills the command if a stream leaves the sink. **Residual risk**:
+a stream can reach a device for up to 2 s before that guard sees it, and `easyeffects_sink` is also a null
+sink that forwards to real hardware, so naming it would pass the null check; a private audio server for the
+run would close both and is a follow-up.
 The check exists because **PipeWire plays a stream addressed to a missing sink on its default sink**, which
 was measured here with 0.2 s of silence: `PulseSink` therefore refuses a sink the server does not list.
 
@@ -150,10 +158,11 @@ copy, about three times that through GPUI's own two copies (spike B, **not re-me
 | Seek latency, four cores: p50 / p95 / max (ms) | 10.0 / 15.3 / 16.1 | 9.7 / 16.5 / 18.2 | 264.0 / 265.1 / 268.2 |
 | Seek latency, unpinned: p50 / p95 / max (ms) | 9.1 / 14.4 / 15.1 | 10.7 / 14.8 / 15.6 | 263.9 / 268.1 / 269.0 |
 | Lands on the frame covering the target | 100 / 100, both | 100 / 100, both | 0 / 100 (first frame at or after: one frame later) |
-| Worker flush reported (ms, p95) | 0.05 | not recorded separately | not recorded separately |
+| Generation acknowledged by the worker (ms, p95) | 0.05 | not recorded separately | not recorded separately |
 | Stored ZIP member, 30 seeks: p95 (ms), exact | 14.0, 30 / 30 | 17.1, 30 / 30 | 264.9, 0 / 30 |
 | Deflated ZIP member (spooled), 30 seeks: p95 (ms), exact | 14.7, 30 / 30 | 16.9, 30 / 30 | 264.3, 0 / 30 |
-| **Storm**: 200 seeks 8 ms apart: pictures shown while it ran, violations, settled on the target | 34, **0**, yes | 18, **0**, yes | 0, 0, one frame late |
+| **Storm**, first run (random targets, 4 s acceptance window): 200 seeks 8 ms apart; pictures shown while it ran, violations, settled on the target | 34, **0**, yes | 18, **0**, yes | 0, 0, one frame late |
+| **Storm**, rerun after review (disjoint one-second windows, `data/rerun-after-review/`): pictures shown, violations, final frame (target 463) and its generation (last seek 200) | 30, **0**, 463, 200 | 14, **0**, 463, 200 | 0, 0, 464, 200 |
 
 Seeks on the noisy clips, where decoding up to a keyframe interval is real work (60 seeks, four cores,
 `data/hardseek/`; p50 / p95 / max in ms):
@@ -176,6 +185,13 @@ no picture of an older seek was ever shown by any backend. The host tests drive 
 scripted worker, and the GStreamer fork checked that its gate's test fails when the guard is removed.
 libmpv showed nothing during the storm because each seek takes 264 ms and the
 next arrived 8 ms later; it landed on the last target one frame after, as above.
+**What the storm proves, and what it does not.** The first run accepted a picture up to four seconds after
+the target, so a nearby stale picture relabelled with the current generation could have passed. The rerun
+gives each seek its own slot of the clip (visited in a seeded order), accepts one second, and records the
+final frame and its generation. For libmpv that means *no picture of any seek was shown during the
+storm*, so the storm says nothing about libmpv's stale-frame behaviour beyond the final landing; its
+guarantee rests on the generation gate and the host's tests. For FFmpeg and GStreamer the storm shows that
+every shown picture carried the latest generation and came from its own second of the clip.
 
 The first pass aimed seeks at frame starts rounded down to the microsecond; GStreamer reads a target
 just before a frame start as the previous frame, so it scored 26 / 100 and the storm reported 14
@@ -312,9 +328,10 @@ one reason hardware decode matters beyond speed. PLAN §11 already requires a pe
 | E7 ceiling | 4K30 on every backend; 4K60 on FFmpeg and GStreamer on this machine only; libmpv fails 4K60 |
 
 **Backend: FFmpeg driven directly, as the media pack's worker.** It is the only candidate with every
-property PLAN §6.5 wants and the lowest cost on every measure: the host owns the clock and the audio,
-CPU at the gate is 0.16 cores against 0.19 and 0.30, resident memory is the smallest, seeks take 15 ms,
-all six containers open, and an LGPL-2.1-only build with nothing but the needed decoders and demuxers
+property PLAN §6.5 wants, and it is cheapest on the gate's CPU and memory: the host owns the clock and the
+audio, CPU at the gate is 0.16 cores against 0.19 and 0.30, resident memory is the smallest, seeks take
+15 ms on the clean clip (GStreamer is lower at 4K30 on the noisy clip, p95 81.5 against 117.4 ms, and libmpv
+has the lowest A/V offset, 10.2 against 12.5 ms; none of these decides the choice), all six containers open, and an LGPL-2.1-only build with nothing but the needed decoders and demuxers
 passes the whole suite at under half the size of the system libraries. It also leaves hardware decode and
 colour handling in our hands. The price is code we own: the demux, decode, scale, resample and queue
 threading is 2.6 kLOC with its tests (GStreamer and libmpv are no smaller, their glue differs), plus an
@@ -371,3 +388,18 @@ ownership race in `Output::frame_ready` (a prompt host could release a slot befo
 delivered, killing the worker once in every few runs); one fix was kept and the duplicates dropped. A
 coverage build and the debug builds together filled the disk to under 3 GB twice; I stopped the run both
 times and deleted build output, and the full coverage run was repeated with a free-space watchdog.
+
+**Independent review and its fixes.** A reviewer from another model family found sixteen defects after the
+measurements; all were checked before acting (details in the PR). Fixed in code, each with a regression
+test: the host trusted worker-writable ring cursors and record lengths (`PcmReader` keeps a private cursor
+and rejects a lying ring); pixel access is now `unsafe` with a documented contract and the worker allows one
+writer per slot; replies and events share one send lock and events wait for `Bound`; a seek past the end of
+the audio no longer stalls the clock (`AudioEnded`); post-bind writes time out; generations are assigned and
+sent under one lock; timestamps saturate; queued cues are bounded; decoded subtitles are freed; libmpv's
+handle drops before its callbacks; and FFmpeg refuses to open files named by a playlist inside a source (a
+mutation check showed an HLS playlist did open them before the fix). Declined: copying peer-writable pixels
+into host memory before exposing them (they are only pixels, nothing is derived from them) and treating the
+sink's 100 ms buffered tail after a pause as a sound leak. After the fixes the three backends were rerun for
+120 s each, windowed, in the private sway (`data/rerun-after-review/`): due-frame drops 0.083% (FFmpeg), 0.055%
+(GStreamer) and 0.139% (libmpv), every audio check on `agent-test`. These are short smoke runs, not a
+repeat of the 10-minute gate, whose numbers above predate the fixes and stand as measured then.
