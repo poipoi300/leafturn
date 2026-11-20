@@ -257,3 +257,50 @@ mod tests {
         assert_eq!((pixel[0], pixel[1], pixel[3]), (127, 254, 255));
     }
 }
+
+impl LevelSprites {
+    /// Builds a display pyramid from a validated tightly packed RGBA8 frame.
+    ///
+    /// Orientation is the EXIF value, or zero when absent. The reader's
+    /// output contract validates the dimensions and byte count before use.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pixel count does not match the non-zero dimensions.
+    #[must_use]
+    pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>, orientation: u8) -> Self {
+        let mut frame = image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(width, height, pixels).expect("validated RGBA frame"),
+        );
+        if let Some(orientation) = image::metadata::Orientation::from_exif(orientation) {
+            frame.apply_orientation(orientation);
+        }
+        let frame = frame.into_rgba8();
+        let (width, height) = frame.dimensions();
+        let mut bytes = frame.into_raw();
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        Self::new(
+            Bgra8Image::from_raw(width, height, bytes),
+            Pyramid::new(width, height, lt_core::pyramid::TileGrid::DEFAULT),
+        )
+    }
+}
+
+#[cfg(test)]
+mod decoded_tests {
+    use super::*;
+
+    #[test]
+    fn rgba_pages_are_reoriented_before_being_cut_into_bgra_sprites() {
+        let page = LevelSprites::from_rgba(2, 1, vec![100, 50, 0, 255, 10, 20, 30, 128], 6);
+        assert_eq!(page.pyramid().width(), 1);
+        assert_eq!(page.pyramid().height(), 2);
+        assert_eq!(page.level(0).pixel(0, 0), [0, 50, 100, 255]);
+        assert_eq!(page.level(0).pixel(0, 1), [30, 20, 10, 128]);
+        let unchanged = LevelSprites::from_rgba(2, 1, vec![100, 50, 0, 255, 10, 20, 30, 128], 0);
+        assert_eq!(unchanged.pyramid().width(), 2);
+        assert_eq!(unchanged.level(0).pixel(1, 0), [30, 20, 10, 128]);
+    }
+}

@@ -128,4 +128,17 @@ pub trait Session: Send {
         let _ = (cursor, limit);
         Err(ProviderError::Unsupported)
     }
+
+    /// Reads a listed member by token, with a strict cap on unpacked bytes.
+    ///
+    /// This is a native host operation. The component interface currently
+    /// exposes listings but has no member byte stream.
+    ///
+    /// # Errors
+    ///
+    /// A typed read failure, or `Unsupported` if member reads are unavailable.
+    fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        let _ = (token, max_bytes);
+        Err(ProviderError::Unsupported)
+    }
 }

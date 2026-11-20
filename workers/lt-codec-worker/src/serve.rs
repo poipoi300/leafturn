@@ -12,8 +12,8 @@ use lt_format_api::wire::{
     Confinement, HostMessage, PROTOCOL_VERSION, WORKER_FD, WORKER_FD_ENV, WireError, WorkerMessage,
 };
 use lt_format_api::{
-    ByteSource, FormatProvider, FrameShape, FrameSink, MAX_READ_BYTES, ProviderError, ReadError,
-    Session,
+    ByteSource, FormatProvider, FrameShape, FrameSink, Limit, MAX_READ_BYTES, ProviderError,
+    ReadError, Session,
 };
 use memmap2::MmapMut;
 
@@ -232,6 +232,27 @@ pub fn serve(
             } => WorkerMessage::Listed(
                 lookup(&mut sessions, session).and_then(|session| session.list(cursor, limit)),
             ),
+            HostMessage::ReadMember {
+                session,
+                token,
+                max_bytes,
+            } => {
+                let result = lookup(&mut sessions, session).and_then(|session| {
+                    if max_bytes as usize > arena.len() {
+                        return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+                    }
+                    let bytes = session.read_member(token, max_bytes)?;
+                    let count = u32::try_from(bytes.len())
+                        .ok()
+                        .filter(|&count| count <= max_bytes)
+                        .ok_or_else(|| {
+                            ProviderError::OutputRejected("member exceeded requested size".into())
+                        })?;
+                    arena[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(count)
+                });
+                WorkerMessage::MemberRead(result)
+            }
             HostMessage::Close { session } => {
                 sessions.remove(&session);
                 continue;

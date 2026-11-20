@@ -1,0 +1,330 @@
+//! Narrow, read-only libarchive bindings for RAR4 and RAR5.
+
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ptr::NonNull;
+
+use lt_format_api::{ByteSource, EntryKind, Limit, ProviderError, ReadError};
+
+const BLOCK_BYTES: usize = 64 << 10;
+
+#[repr(C)]
+struct Archive {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct ArchiveEntry {
+    _private: [u8; 0],
+}
+
+type Open = unsafe extern "C" fn(*mut Archive, *mut c_void) -> c_int;
+type Read = unsafe extern "C" fn(*mut Archive, *mut c_void, *mut *const c_void) -> isize;
+type Skip = unsafe extern "C" fn(*mut Archive, *mut c_void, i64) -> i64;
+type Seek = unsafe extern "C" fn(*mut Archive, *mut c_void, i64, c_int) -> i64;
+
+#[link(name = "archive")]
+unsafe extern "C" {
+    fn archive_read_new() -> *mut Archive;
+    fn archive_read_free(archive: *mut Archive) -> c_int;
+    fn archive_read_support_format_rar(archive: *mut Archive) -> c_int;
+    fn archive_read_support_format_rar5(archive: *mut Archive) -> c_int;
+    fn archive_read_set_seek_callback(archive: *mut Archive, seek: Seek) -> c_int;
+    fn archive_read_open2(
+        archive: *mut Archive,
+        input: *mut c_void,
+        open: Option<Open>,
+        read: Read,
+        skip: Skip,
+        close: Option<Open>,
+    ) -> c_int;
+    fn archive_read_next_header(archive: *mut Archive, entry: *mut *mut ArchiveEntry) -> c_int;
+    fn archive_read_data_skip(archive: *mut Archive) -> c_int;
+    fn archive_read_data(archive: *mut Archive, buf: *mut c_void, len: usize) -> isize;
+    fn archive_error_string(archive: *mut Archive) -> *const c_char;
+    fn archive_entry_filetype(entry: *mut ArchiveEntry) -> libc::mode_t;
+    fn archive_entry_pathname_utf8(entry: *mut ArchiveEntry) -> *const c_char;
+    fn archive_entry_size_is_set(entry: *mut ArchiveEntry) -> c_int;
+    fn archive_entry_size(entry: *mut ArchiveEntry) -> i64;
+    fn archive_entry_is_encrypted(entry: *mut ArchiveEntry) -> c_int;
+}
+
+const OK: c_int = 0;
+const EOF: c_int = 1;
+
+struct Input {
+    source: Box<dyn ByteSource>,
+    position: u64,
+    buffer: Vec<u8>,
+    error: Option<ReadError>,
+}
+
+unsafe extern "C" fn read(
+    _: *mut Archive,
+    input: *mut c_void,
+    output: *mut *const c_void,
+) -> isize {
+    // SAFETY: Reader owns the Input, and libarchive calls all callbacks serially.
+    let input = unsafe { &mut *input.cast::<Input>() };
+    match input.source.read_at(input.position, &mut input.buffer) {
+        Ok(count) => {
+            input.position += count as u64;
+            // SAFETY: libarchive supplies a valid out-pointer. The buffer lives
+            // until the next read callback or until the archive is freed.
+            unsafe { *output = input.buffer.as_ptr().cast() };
+            isize::try_from(count).expect("count fits in one block")
+        }
+        Err(error) => {
+            input.error = Some(error);
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn skip(_: *mut Archive, input: *mut c_void, request: i64) -> i64 {
+    // SAFETY: same lifetime and exclusivity as the read callback.
+    let input = unsafe { &mut *input.cast::<Input>() };
+    let Some(len) = input.source.len() else {
+        return 0;
+    };
+    let available = len.saturating_sub(input.position);
+    let moved = u64::try_from(request).unwrap_or(0).min(available);
+    input.position += moved;
+    i64::try_from(moved).expect("movement is at most the requested i64")
+}
+
+unsafe extern "C" fn seek(_: *mut Archive, input: *mut c_void, offset: i64, whence: c_int) -> i64 {
+    // SAFETY: same lifetime and exclusivity as the read callback.
+    let input = unsafe { &mut *input.cast::<Input>() };
+    let base = match whence {
+        libc::SEEK_SET => Some(0),
+        libc::SEEK_CUR => Some(input.position),
+        libc::SEEK_END => input.source.len(),
+        _ => None,
+    };
+    let Some(position) = base
+        .and_then(|base| base.checked_add_signed(offset))
+        .and_then(|position| i64::try_from(position).ok())
+    else {
+        return -1;
+    };
+    input.position = u64::try_from(position).expect("position came from u64");
+    position
+}
+
+pub(crate) struct Header {
+    pub kind: Option<EntryKind>,
+    pub name: Vec<u8>,
+    pub size: Option<u64>,
+    pub encrypted: bool,
+}
+
+/// Owns both pointers. Input is kept at a stable address without a live Box
+/// borrow while C accesses it. The handle is freed first.
+pub(crate) struct Reader {
+    input: NonNull<Input>,
+    archive: Option<NonNull<Archive>>,
+}
+
+// SAFETY: the handle, callback allocation and buffer are uniquely owned.
+// No callback runs outside a synchronous libarchive call through &mut self.
+unsafe impl Send for Reader {}
+
+impl Reader {
+    pub fn new(source: Box<dyn ByteSource>) -> Self {
+        let input = Box::new(Input {
+            source,
+            position: 0,
+            buffer: vec![0; BLOCK_BYTES],
+            error: None,
+        });
+        Self {
+            input: NonNull::from(Box::leak(input)),
+            archive: None,
+        }
+    }
+
+    pub fn restart(&mut self) -> Result<(), ProviderError> {
+        self.close();
+        // SAFETY: the old handle is gone, and we own the input.
+        let input = unsafe { self.input.as_mut() };
+        input.position = 0;
+        input.error = None;
+        // SAFETY: libarchive allocates a fresh handle.
+        let archive = NonNull::new(unsafe { archive_read_new() })
+            .ok_or(ProviderError::LimitExceeded(Limit::Memory))?;
+        self.archive = Some(archive);
+        let raw = archive.as_ptr();
+        // SAFETY: raw is live. The callback input lives until close(), and
+        // libarchive owns no other alias to the allocation.
+        unsafe {
+            self.check(archive_read_support_format_rar(raw))?;
+            self.check(archive_read_support_format_rar5(raw))?;
+            self.check(archive_read_set_seek_callback(raw, seek))?;
+            self.check(archive_read_open2(
+                raw,
+                self.input.as_ptr().cast(),
+                None,
+                read,
+                skip,
+                None,
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn next(&mut self) -> Result<Option<Header>, ProviderError> {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the handle is open, and raw is a writable out-pointer.
+        let status = unsafe { archive_read_next_header(self.raw(), &raw mut raw) };
+        if status == EOF {
+            return Ok(None);
+        }
+        self.check(status)?;
+        let entry =
+            NonNull::new(raw).ok_or_else(|| ProviderError::Corrupt("missing RAR header".into()))?;
+        let raw = entry.as_ptr();
+        // SAFETY: next_header owns the entry and keeps it alive until another
+        // archive operation. Copy the name before returning.
+        unsafe {
+            let kind = match archive_entry_filetype(raw) {
+                libc::S_IFREG => Some(EntryKind::File),
+                libc::S_IFDIR => Some(EntryKind::Directory),
+                _ => None,
+            };
+            let name = if kind.is_some() {
+                let name = NonNull::new(archive_entry_pathname_utf8(raw).cast_mut())
+                    .ok_or_else(|| ProviderError::Corrupt("RAR entry has no UTF-8 name".into()))?;
+                CStr::from_ptr(name.as_ptr()).to_bytes()
+            } else {
+                &[]
+            };
+            if name.len() > u16::MAX as usize {
+                return Err(ProviderError::LimitExceeded(Limit::Memory));
+            }
+            let size = (archive_entry_size_is_set(raw) != 0)
+                .then(|| u64::try_from(archive_entry_size(raw)).ok())
+                .flatten();
+            Ok(Some(Header {
+                kind,
+                name: name.to_vec(),
+                size,
+                encrypted: archive_entry_is_encrypted(raw) != 0,
+            }))
+        }
+    }
+
+    pub fn skip(&mut self) -> Result<(), ProviderError> {
+        // SAFETY: the handle is open and points at an entry.
+        let status = unsafe { archive_read_data_skip(self.raw()) };
+        self.check(status)
+    }
+
+    pub fn member(&mut self, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        let mut buffer = vec![0; BLOCK_BYTES];
+        let mut out = Vec::new();
+        loop {
+            let remaining = max_bytes as usize - out.len();
+            // Ask for one byte beyond the budget to distinguish EOF from overflow.
+            let request = buffer.len().min(remaining.saturating_add(1));
+            // SAFETY: the handle is live and the buffer has request writable bytes.
+            let read =
+                unsafe { archive_read_data(self.raw(), buffer.as_mut_ptr().cast(), request) };
+            let count = usize::try_from(read).map_err(|_| self.error())?;
+            if count > remaining {
+                return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+            }
+            if count == 0 {
+                return Ok(out);
+            }
+            out.extend_from_slice(&buffer[..count]);
+        }
+    }
+
+    fn raw(&self) -> *mut Archive {
+        self.archive.expect("reader started").as_ptr()
+    }
+
+    fn check(&mut self, status: c_int) -> Result<(), ProviderError> {
+        if status == OK {
+            Ok(())
+        } else {
+            Err(self.error())
+        }
+    }
+
+    fn error(&mut self) -> ProviderError {
+        // SAFETY: the call finished so no callback currently borrows the input.
+        if let Some(error) = unsafe { self.input.as_mut() }.error.take() {
+            return error.into();
+        }
+        // SAFETY: the error is either null or a NUL-terminated string owned
+        // by the open archive. Copy it before the handle is used again.
+        let detail = unsafe { archive_error_string(self.raw()) };
+        let message = NonNull::new(detail.cast_mut()).map_or_else(
+            || "libarchive rejected the RAR stream".into(),
+            |detail| {
+                unsafe { CStr::from_ptr(detail.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            },
+        );
+        ProviderError::Corrupt(message)
+    }
+
+    fn close(&mut self) {
+        if let Some(archive) = self.archive.take() {
+            // SAFETY: this is the unique owner and the callback input is live.
+            unsafe { archive_read_free(archive.as_ptr()) };
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.close();
+        // SAFETY: reclaim the unique allocation after C can no longer access it.
+        drop(unsafe { Box::from_raw(self.input.as_ptr()) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lt_format_host::source::MemorySource;
+
+    #[test]
+    fn input_seek_and_skip_preserve_positions_and_respect_the_end() {
+        let mut input = Input {
+            source: Box::new(MemorySource(b"abcdefgh".as_slice().into())),
+            position: 0,
+            buffer: vec![0; BLOCK_BYTES],
+            error: None,
+        };
+        let data = std::ptr::from_mut(&mut input).cast();
+        let archive = std::ptr::null_mut();
+        // SAFETY: all calls borrow the live, exclusive Input through data.
+        // These callbacks do not use the archive argument.
+        unsafe {
+            assert_eq!(skip(archive, data, 2), 2);
+            assert_eq!(seek(archive, data, 0, libc::SEEK_CUR), 2);
+            assert_eq!(seek(archive, data, -1, libc::SEEK_END), 7);
+            assert_eq!(skip(archive, data, 20), 1);
+            assert_eq!(skip(archive, data, -1), 0);
+            assert_eq!(seek(archive, data, -9, libc::SEEK_CUR), -1);
+            assert_eq!(seek(archive, data, 0, -1), -1);
+            assert_eq!(seek(archive, data, 1, libc::SEEK_SET), 1);
+        }
+    }
+
+    #[test]
+    fn extraction_counts_real_output_bytes_even_without_a_reported_size() {
+        let sample = include_bytes!("../../../fixtures/kill-test/sample.cbr");
+        let mut reader = Reader::new(Box::new(MemorySource(sample.as_slice().into())));
+        reader.restart().unwrap();
+        let _header = reader.next().unwrap().unwrap();
+        assert_eq!(
+            reader.member(1),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+    }
+}

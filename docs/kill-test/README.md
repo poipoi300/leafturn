@@ -1,0 +1,44 @@
+# Phase 1 reader kill test
+
+On Linux, build the reader and its separate CBR worker from the repository root.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_INCREMENTAL=0
+cargo build --locked -p lt-app -p lt-archive-worker
+target/debug/lt-app fixtures/kill-test/sample.cbz
+target/debug/lt-app fixtures/kill-test/sample.cbr
+```
+
+Substitute a comic path to try your own archive. **Left** and **Page Up** go back.
+**Right** and **Page Down** advance. JPEG, PNG and still WebP pages appear in
+NeeView 46.3's **Entry** order. Exact duplicate names keep separate positions.
+ZIP names use UTF-8 when flagged or valid throughout the archive and Windows-1252
+as the legacy fallback.
+
+CBR uses the optional `lt-archive-worker` executable and libarchive. The
+reader looks for the worker beside its own executable or at the path in
+`LEAFTURN_RAR_WORKER`. The native worker host currently requires Linux with
+Landlock and seccomp. Encrypted and multivolume RAR are outside this slice.
+The file member cap is 32 MiB unpacked and the decoded frame cap is 64 MiB.
+
+## Validation
+
+The synthetic comics contain three distinct pages, a text entry, and a
+repeated image name. The CBZ listing was checked against .NET
+`System.IO.Compression.ZipArchive.Entries`, which NeeView uses for ZIP.
+The CBR listing was checked against `7z l -slt`, which uses the same
+archive backend family as NeeView's `7z.dll`. The image sequence was
+cream, blue, pink in both archives.
+
+To capture both opening pages and check next and previous keys, use sway,
+grim, jq and xkbcli. The script starts its own Wayland session, verifies the
+reader process environment, and checks the drawn pixels as well as page titles.
+
+```sh
+uv sync --locked --group dev
+scripts/check-kill-test-wayland.sh target/debug/lt-app path/to/capture-directory
+```
+
+- [CBZ opening page](cbz.png)
+- [CBR opening page](cbr.png)
+- [Fixture generator and licence](../../fixtures/kill-test/README.md)

@@ -18,6 +18,7 @@ mod index;
 mod location;
 mod member;
 mod name;
+mod provider;
 #[cfg(test)]
 mod tests;
 
@@ -29,3 +30,4 @@ pub use member::{MemberLocation, MemberReader, Method};
 pub use name::{NameEncoding, NamePolicy, decode_name};
 
 pub use encoding_rs::Encoding;
+pub use provider::ZipProvider;

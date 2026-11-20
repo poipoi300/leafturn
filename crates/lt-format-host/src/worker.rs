@@ -784,6 +784,36 @@ impl Session for WorkerSession {
             _ => Err(supervisor.violation("list answered out of turn")),
         }
     }
+
+    fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+        let shared = Arc::clone(&self.shared);
+        let mut supervisor = lock(&shared);
+        if u64::from(max_bytes) > supervisor.spec.arena_bytes {
+            return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+        }
+        let session = self.remote(&mut supervisor)?;
+        let deadline = supervisor.spec.deadlines.decode;
+        let request = HostMessage::ReadMember {
+            session,
+            token,
+            max_bytes,
+        };
+        match supervisor.exchange(&request, None, deadline, None)? {
+            WorkerMessage::MemberRead(result) => {
+                let count = result?;
+                if count > max_bytes {
+                    return Err(supervisor.violation("member exceeded requested size"));
+                }
+                let arena = &supervisor
+                    .process
+                    .as_ref()
+                    .expect("worker just replied")
+                    .arena;
+                Ok(arena[..count as usize].to_vec())
+            }
+            _ => Err(supervisor.violation("member read answered out of turn")),
+        }
+    }
 }
 
 impl Drop for WorkerSession {

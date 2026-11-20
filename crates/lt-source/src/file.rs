@@ -26,6 +26,12 @@ impl FileSource {
         Self::from_file(File::open(path)?)
     }
 
+    /// Borrows the read-only native file for a supervised provider.
+    #[cfg(unix)]
+    pub fn descriptor(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.file)
+    }
+
     /// Wraps an already open file.
     ///
     /// # Errors
