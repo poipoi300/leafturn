@@ -149,6 +149,8 @@ impl Workspace {
                 "metadata",
                 "--no-deps",
                 "--offline",
+                "--manifest-path",
+                "Cargo.toml",
                 "--format-version",
                 "1",
             ])
@@ -659,6 +661,18 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("`cargo metadata` failed in "), "{error}");
+    }
+
+    #[test]
+    fn a_missing_manifest_does_not_select_an_ancestor_workspace() {
+        let fixture = fixture("ancestor");
+        let root = fixture.workspace.root.join("nested");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("forge.project.toml"), FORGE).unwrap();
+        assert!(matches!(
+            Workspace::load(&root),
+            Err(WorkspaceError::Cargo { .. })
+        ));
     }
 
     #[test]
