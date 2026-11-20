@@ -10,7 +10,8 @@ holds variants in file order. Each variant can add a `leafturn` object whose
 direct properties are dotted token names. Extension names live outside Kit's
 `colors` map so a Kit client can still open the file. Preserve the complete
 parsed document, including unknown keys and reference strings, for an editor
-to serialize to JSON. Comments and whitespace are outside the data contract.
+to serialize to JSON. Reject non-finite numbers, which JSON cannot represent.
+Comments and whitespace are outside the data contract.
 
 | Token | Unit | Default |
 | --- | --- | --- |
@@ -53,3 +54,8 @@ its token properties from the same IDs used for resolution. Cross-token
 constraints and composited contrast are checked by the resolver. The performance
 fixture is the pinned Kit default theme set with both variants, measured against
 the 5 ms resolution budget in a release build.
+
+
+Generate the [reader schema](../../crates/lt-theme/data/reader-theme.schema.json)
+with `cargo run --locked -p lt-theme --example theme_schema`. Run the budget
+check with `cargo test --release --locked -p lt-theme -- --ignored --nocapture`.

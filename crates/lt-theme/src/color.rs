@@ -1,0 +1,114 @@
+//! Solid sRGB projection of colours painted by the reader.
+
+use std::{collections::BTreeMap, sync::LazyLock};
+
+use csscolorparser::Color;
+
+static PALETTE: LazyLock<BTreeMap<String, BTreeMap<String, String>>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../data/kit-palette.json")).expect("pinned Kit palette")
+});
+
+pub(crate) const BLACK: [u8; 4] = [0, 0, 0, 255];
+pub(crate) const WHITE: [u8; 4] = [255; 4];
+
+fn unpack([r, g, b, a]: [u8; 4]) -> Color {
+    Color::from_rgba8(r, g, b, a)
+}
+
+pub(crate) fn opacity(rgba: [u8; 4], fraction: f32) -> [u8; 4] {
+    let mut color = unpack(rgba);
+    color.a *= fraction;
+    color.to_rgba8()
+}
+
+fn solid(input: &str) -> Option<[u8; 4]> {
+    if input.starts_with('#') || input.starts_with("hsl(") || input.starts_with("oklch(") {
+        // The MVP CSS forms contain one function. Nested colour expressions
+        // are outside the grammar and must not recurse through the CSS parser.
+        if input.matches('(').count() > 1 {
+            return None;
+        }
+        let color = csscolorparser::parse(input).ok()?;
+        return [color.r, color.g, color.b, color.a]
+            .into_iter()
+            .all(f32::is_finite)
+            .then(|| color.to_rgba8());
+    }
+    let (name, percent) = match input.split_once('/') {
+        Some((name, percent)) => (name, percent.parse::<f32>().ok()?),
+        None => (input, 100.0),
+    };
+    if !(0.0..=100.0).contains(&percent) {
+        return None;
+    }
+    let (name, scale) = name.split_once('-').unwrap_or((name, "500"));
+    let color = match name.to_ascii_lowercase().as_str() {
+        "black" => BLACK,
+        "white" => WHITE,
+        name => {
+            let shades = PALETTE.get(name)?;
+            let hex = shades.get(scale).unwrap_or(&shades["500"]);
+            csscolorparser::parse(hex).ok()?.to_rgba8()
+        }
+    };
+    Some(opacity(color, percent / 100.0))
+}
+
+fn angle(text: &str) -> bool {
+    if let Some(degrees) = text.strip_suffix("deg") {
+        return degrees.trim().parse::<f32>().is_ok_and(f32::is_finite);
+    }
+    let Some(direction) = text.strip_prefix("to ") else {
+        return false;
+    };
+    matches!(
+        direction.split_whitespace().collect::<Vec<_>>().as_slice(),
+        ["top" | "bottom" | "left" | "right"]
+            | ["top" | "bottom", "left" | "right"]
+            | ["left" | "right", "top" | "bottom"]
+    )
+}
+
+fn stop(text: &str) -> Option<[u8; 4]> {
+    let mut parts = text.split_whitespace();
+    let color = solid(parts.next()?)?;
+    if let Some(position) = parts.next() {
+        let position = position.strip_suffix('%')?.parse::<f32>().ok()?;
+        if !position.is_finite() || parts.next().is_some() {
+            return None;
+        }
+    }
+    Some(color)
+}
+
+pub(crate) fn parse(input: &str) -> Option<[u8; 4]> {
+    let input = input.trim().to_ascii_lowercase();
+    let Some(body) = input.strip_prefix("linear-gradient(") else {
+        return solid(&input);
+    };
+    // Kit gradient stops use hex or palette names; neither contains a comma.
+    let mut parts = body.strip_suffix(')')?.split(',').map(str::trim);
+    let first = parts.next()?;
+    let first = if angle(first) { parts.next()? } else { first };
+    let from = stop(first)?;
+    stop(parts.next()?)?;
+    parts.next().is_none().then_some(from)
+}
+
+/// Source-over onto an opaque sRGB surface.
+pub(crate) fn over(source: [u8; 4], base: [u8; 4]) -> [u8; 4] {
+    let s = unpack(source);
+    let b = unpack(base);
+    let blend = |s_channel, b_channel| s_channel * s.a + b_channel * (1.0 - s.a);
+    Color::new(blend(s.r, b.r), blend(s.g, b.g), blend(s.b, b.b), 1.0).to_rgba8()
+}
+
+pub(crate) fn contrast(a: [u8; 4], b: [u8; 4]) -> f32 {
+    let luminance = |rgba| {
+        let [r, g, b, _] = unpack(rgba).to_linear_rgba();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let a = luminance(a);
+    let b = luminance(b);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}

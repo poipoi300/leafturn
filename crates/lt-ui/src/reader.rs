@@ -4,7 +4,7 @@ use std::{cell::RefCell, num::NonZeroUsize, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, Styled as _, Window, div, px, rgb,
+    ParentElement as _, Render, Styled as _, Window, div, rgba,
 };
 use lt_core::{
     geom::Point,
@@ -12,6 +12,7 @@ use lt_core::{
 };
 use lt_raster::source::SpriteSource;
 use lt_sched::Latest;
+use lt_theme::{BackgroundMode, ColorToken, LengthToken, ReaderTheme};
 
 use crate::page::{AtlasState, Camera, PageElement, PageModel, PageSettings};
 
@@ -37,6 +38,8 @@ struct VisiblePage {
 /// A focusable single-book reading window.
 pub struct ReaderView {
     title: String,
+    theme: ReaderTheme,
+    background_mode: BackgroundMode,
     focus: FocusHandle,
     requests: Latest<usize>,
     selection: Option<PageCursor>,
@@ -96,12 +99,21 @@ impl ReaderView {
         .detach();
         Self {
             title,
+            theme: ReaderTheme::default(),
+            background_mode: BackgroundMode::Themed,
             focus,
             requests,
             selection: None,
             visible: None,
             status: Some("Opening archive…".into()),
         }
+    }
+
+    /// Publish a validated theme prepared by the host outside the paint thread.
+    pub fn set_theme(&mut self, theme: ReaderTheme, mode: BackgroundMode, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.background_mode = mode;
+        cx.notify();
     }
 
     fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
@@ -171,11 +183,12 @@ impl ReaderView {
 
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let paint = |bytes| rgba(u32::from_be_bytes(bytes));
         let mut root = div()
             .relative()
             .size_full()
-            .bg(rgb(0x17191c))
-            .text_color(rgb(0xf0f1f2))
+            .bg(paint(self.theme.background(self.background_mode)))
+            .text_color(paint(self.theme.color(ColorToken::OsdForeground)))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down));
         if let Some(page) = &self.visible {
@@ -183,7 +196,8 @@ impl Render for ReaderView {
             let width = f64::from(pyramid.width());
             let height = f64::from(pyramid.height());
             let viewport = window.viewport_size();
-            let fit = |axis| f64::from(f32::from(axis - px(16.0))).max(1.0);
+            let gutter = self.theme.length(LengthToken::ViewerGutter);
+            let fit = |axis| (f64::from(f32::from(axis)) - 2.0 * gutter).max(1.0);
             let device_per_source = (fit(viewport.width) / width)
                 .min(fit(viewport.height) / height)
                 * f64::from(window.scale_factor());
@@ -205,7 +219,12 @@ impl Render for ReaderView {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .child(div().bg(rgb(0x17191c)).p_3().child(status.clone())),
+                    .child(
+                        div()
+                            .bg(paint(self.theme.osd_background(self.background_mode)))
+                            .p_3()
+                            .child(status.clone()),
+                    ),
             );
         }
         root
@@ -261,6 +280,9 @@ mod tests {
         });
         let keep = window.read(|view, _| view.visible.as_ref().unwrap().model.clone());
         window.update(|view, window, cx| {
+            let set = lt_theme::ThemeSet::load(br#"{"themes":[{"mode":"dark"}]}"#).unwrap();
+            view.set_theme(set.variants()[0].clone(), BackgroundMode::White, cx);
+            assert_eq!(view.theme.background(view.background_mode), [255; 4]);
             view.apply(Update::Loaded(0, Ok(page(0))), window, cx);
             assert_eq!(view.visible.as_ref().unwrap().model, keep);
         });

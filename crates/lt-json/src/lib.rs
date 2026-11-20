@@ -1,6 +1,7 @@
-//! Reads save files the way NeeView's `System.Text.Json` options do:
-//! comments are skipped and trailing commas allowed
-//! (`UserSettingTools.CreateCommonSerializerOptions`).
+//! Bounded JSON and JSON5 input for user-edited files.
+//! May use headless parsers.
+
+mod relaxed;
 
 use serde_json::Value;
 
@@ -13,7 +14,7 @@ pub enum Dialect {
     Relaxed,
 }
 
-/// A save file that is not readable as JSON.
+/// An unreadable JSON or JSON5 document.
 #[derive(Debug, thiserror::Error)]
 pub enum JsonError {
     /// The bytes are not UTF-8 text.
@@ -81,7 +82,7 @@ fn nesting_depth(text: &str) -> usize {
     deepest
 }
 
-/// Parses a save file, accepting a UTF-8 byte-order mark.
+/// Parses a document, accepting a UTF-8 byte-order mark.
 pub fn parse(bytes: &[u8]) -> Result<(Value, Dialect), JsonError> {
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))?;
     let strict = match serde_json::from_str(text) {
@@ -92,7 +93,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Value, Dialect), JsonError> {
         return Err(JsonError::TooDeep);
     }
     match json5::from_str(text) {
-        Ok(value) => Ok((value, Dialect::Relaxed)),
+        Ok(relaxed::JsonValue(value)) => Ok((value, Dialect::Relaxed)),
         Err(relaxed) => Err(JsonError::Syntax { strict, relaxed }),
     }
 }

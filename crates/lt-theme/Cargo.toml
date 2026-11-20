@@ -5,5 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+csscolorparser = { version = "0.8.4", default-features = false, features = ["std"] }
+lt-json = { version = "0.1.0", path = "../lt-json" }
+serde_json.workspace = true
+
 [lints]
 workspace = true

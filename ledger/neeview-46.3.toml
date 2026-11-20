@@ -18701,7 +18701,7 @@ tier = "P0"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BackgroundType.Black` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-theme::kit_theme_resolves_dense_tokens_and_preserves_unknown_keys", "test:lt-theme::invalid_theme_reports_cycles_and_contrast_failures"]
 
 [rows.defaults]
 enum = "BackgroundType"
@@ -18711,7 +18711,6 @@ value = 0
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.BackgroundType.White"
@@ -18720,7 +18719,7 @@ tier = "P0"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`BackgroundType.White` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-theme::kit_theme_resolves_dense_tokens_and_preserves_unknown_keys", "test:lt-theme::invalid_theme_reports_cycles_and_contrast_failures"]
 
 [rows.defaults]
 enum = "BackgroundType"
@@ -18730,7 +18729,6 @@ value = 1
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.BackgroundType.Auto"

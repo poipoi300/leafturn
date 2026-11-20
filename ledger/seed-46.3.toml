@@ -668,6 +668,13 @@ prefix = "mode.BackgroundType."
 owner = "lt-ui"
 
 [[rules]]
+ids = ["mode.BackgroundType.Black", "mode.BackgroundType.White"]
+tests = [
+    "test:lt-theme::kit_theme_resolves_dense_tokens_and_preserves_unknown_keys",
+    "test:lt-theme::invalid_theme_reports_cycles_and_contrast_failures",
+]
+
+[[rules]]
 prefix = "mode.ArchiveEntryCollectionMode."
 owner = "lt-format-host"
 
