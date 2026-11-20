@@ -88,6 +88,19 @@ fn open(track: &Track) -> Result<Opened, ProviderError> {
     })
 }
 
+/// A decoded subtitle that frees FFmpeg's rectangles when it drops:
+/// `ffmpeg-next`'s own `Subtitle` frees nothing, so every decode would leak.
+struct Decoded(Subtitle);
+
+impl Drop for Decoded {
+    fn drop(&mut self) {
+        // SAFETY: the subtitle is either zeroed (never decoded into) or filled
+        // by the decoder, and `avsubtitle_free` accepts both; nothing else
+        // frees it.
+        unsafe { ffmpeg_next::ffi::avsubtitle_free(self.0.as_mut_ptr()) };
+    }
+}
+
 /// Decodes one packet and sends its cue.
 fn cues(
     shared: &Shared,
@@ -96,8 +109,8 @@ fn cues(
     container_start_us: i64,
     packet: &ffmpeg_next::Packet,
 ) {
-    let mut decoded = Subtitle::new();
-    match track.decoder.decode(packet, &mut decoded) {
+    let mut decoded = Decoded(Subtitle::new());
+    match track.decoder.decode(packet, &mut decoded.0) {
         Ok(true) => {}
         Ok(false) => return,
         Err(_) => {
@@ -105,6 +118,7 @@ fn cues(
             return;
         }
     }
+    let decoded = &decoded.0;
     let text = decoded
         .rects()
         .filter_map(|rect| match rect {
