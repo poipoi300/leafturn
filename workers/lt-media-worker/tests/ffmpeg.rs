@@ -461,3 +461,44 @@ fn subtitles_carry_on_after_a_seek_and_drop_cues_that_ended_before_it() {
         assert!(second >= 5, "a cue from before the seek: {text}");
     }
 }
+
+/// A hostile file can be a playlist: FFmpeg's concat and HLS demuxers open the
+/// files it names, which would let an untrusted source read any file this
+/// worker can reach. The source descriptor must be the only thing opened.
+#[test]
+fn a_playlist_cannot_make_the_worker_open_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = clip(dir.path(), Container::Mp4, |clip| clip.seconds = 2);
+    let target = target.display();
+    let playlists = [
+        (
+            "list.ffconcat",
+            format!("ffconcat version 1.0\nfile '{target}'\n"),
+        ),
+        (
+            "list.m3u8",
+            format!(
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nfile://{target}\n#EXT-X-ENDLIST\n"
+            ),
+        ),
+    ];
+    for (name, text) in playlists {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        let source = StreamSource::from_path(&path).unwrap();
+        match UNDER.start(&source, 640, 360, true) {
+            Ok(_) => panic!("{name} opened the file it names"),
+            Err(error) => assert!(
+                matches!(
+                    error,
+                    lt_format_host::stream::StreamError::Worker(
+                        ProviderError::Unsupported
+                            | ProviderError::Corrupt(_)
+                            | ProviderError::Truncated
+                    )
+                ),
+                "{name}: {error}"
+            ),
+        }
+    }
+}

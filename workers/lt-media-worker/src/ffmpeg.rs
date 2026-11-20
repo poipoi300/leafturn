@@ -52,7 +52,7 @@ use std::thread::JoinHandle;
 
 use ffmpeg_next::format::context::StreamIo;
 use ffmpeg_next::format::stream::Disposition;
-use ffmpeg_next::{Error as FfError, Packet, codec, format, media};
+use ffmpeg_next::{Dictionary, Error as FfError, Packet, codec, format, media};
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{MediaInfo, SeekMode, StreamCaps, TrackInfo, TrackKind};
 use lt_source::{ByteSource, ReadAtCursor};
@@ -361,6 +361,21 @@ impl Ffmpeg {
     }
 }
 
+/// The demuxers a probe may pick: the six container families and the common
+/// audio containers. Any other demuxer a hostile file could name stays
+/// closed, including the ones that read further files.
+const DEMUXERS: &str = "mov,matroska,avi,asf,mpegts,mpeg,flv,ogg,mp3,aac,flac,wav,ac3,eac3";
+
+/// What lets a demuxer open anything besides the descriptor it was given:
+/// nothing. The custom input is the only source, so HLS, DASH and concat
+/// playlists cannot reach for files or the network from this worker.
+fn input_options() -> Dictionary<'static> {
+    let mut options = Dictionary::new();
+    options.set("protocol_whitelist", "lt-none");
+    options.set("format_whitelist", DEMUXERS);
+    options
+}
+
 impl Backend for Ffmpeg {
     fn library(&self) -> String {
         // SAFETY: avformat_version has no preconditions.
@@ -382,7 +397,8 @@ impl Backend for Ffmpeg {
         let length = source.len();
         let io = StreamIo::from_read_seek_with_capacity(ReadAtCursor::new(source), IO_BUFFER)
             .map_err(open_error)?;
-        let input = format::input_from_stream(io, name_hint, None).map_err(open_error)?;
+        let input =
+            format::input_from_stream(io, name_hint, Some(input_options())).map_err(open_error)?;
         let mut tracks = Vec::new();
         let mut infos = Vec::new();
         for stream in input.streams() {
