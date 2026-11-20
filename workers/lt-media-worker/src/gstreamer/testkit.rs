@@ -68,6 +68,8 @@ impl Harness {
             (None, None)
         };
         let output = Output::new(Channel::new(worker_end), arena, writer, 0);
+        // The harness has no Bind exchange to wait for.
+        output.open_stream();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let hold_slots = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -80,9 +82,11 @@ impl Harness {
                     let mut state = seen.lock().unwrap_or_else(PoisonError::into_inner);
                     match message {
                         StreamWorker::FrameReady(meta) => {
-                            let pixels = host_arena
-                                .frame(meta.slot, meta.width, meta.height)
-                                .unwrap();
+                            // SAFETY: the worker delivered this slot and the
+                            // test host releases it only after reading it.
+                            let pixels =
+                                unsafe { host_arena.frame(meta.slot, meta.width, meta.height) }
+                                    .unwrap();
                             let stride = layout.row_stride() as usize;
                             let opaque = (0..meta.height as usize).step_by(7).all(|row| {
                                 (0..meta.width as usize)
@@ -131,7 +135,7 @@ impl Harness {
             std::thread::spawn(move || {
                 let mut pcm = Vec::new();
                 while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                    match reader.read(&mut pcm) {
+                    match reader.read(&mut pcm).expect("the test ring is sound") {
                         Some(chunk) => audio
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)

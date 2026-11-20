@@ -101,18 +101,21 @@ impl Session {
         let output = Output::new(send, arena, writer, 0);
         match self.backend.bind(caps, output.clone()) {
             Ok(()) => {
+                // The backend's threads may already be decoding, but their
+                // events wait for the stream to open, so `Bound` is the
+                // first thing the host reads. Every later message goes
+                // through `output`, the stream's one writer.
+                output.reply(&StreamWorker::Bound(Ok(BoundInfo {
+                    slots: SLOTS,
+                    row_stride: stride,
+                })));
+                output.open_stream();
                 self.output = Some(output);
-                reply(
-                    Ok(BoundInfo {
-                        slots: SLOTS,
-                        row_stride: stride,
-                    }),
-                    &self.send,
-                )?;
                 Ok(())
             }
             Err(error) => {
-                reply(Err(error), &self.send)?;
+                output.shutdown();
+                output.reply(&StreamWorker::Bound(Err(error)));
                 Err(WireError::Protocol("backend refused to bind"))
             }
         }
@@ -252,7 +255,8 @@ impl Session {
             }
             StreamHost::StatsRequest => {
                 let output = self.bound()?;
-                self.send.send(&StreamWorker::Stats(output.stats()), &[])
+                output.reply(&StreamWorker::Stats(output.stats()));
+                Ok(())
             }
         }
     }

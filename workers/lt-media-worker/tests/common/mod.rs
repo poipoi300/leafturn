@@ -287,6 +287,11 @@ pub fn exact_seeks_land_on_the_target_frame(under: Under) {
     let (session, _) = under.start_file(&path, 640, 360, true);
     session.play().unwrap();
     present(&session, |lease| counter(lease) >= 2);
+    // Paused, the clock holds at the target, so the first picture is the one
+    // that covers it however late the presenter polls. A presenter that
+    // stalls while playing may legitimately drop a due frame for a newer one,
+    // which is what the seek storm below covers instead.
+    session.pause().unwrap();
     for (target_s, expected) in [(10, 300), (2, 60), (17, 510), (0, 0)] {
         let generation = session
             .seek(i64::from(target_s) * 1_000_000, SeekMode::Exact)
@@ -342,6 +347,21 @@ pub fn a_seek_storm_never_shows_a_superseded_frame(under: Under) {
         });
     }
     assert_eq!(first_after_last, Some(wanted));
+    // Audio and the clock survive a storm: nothing the seeks discarded may
+    // leave the clock waiting for PCM that was thrown away. Give a backend
+    // that restarts slowly time to start, then watch it run.
+    let target_us = last_target;
+    let started = Instant::now();
+    while session.clock_us() <= target_us + 1_000 && started.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let before = session.clock_us();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        session.clock_us() > before + 200_000,
+        "the clock stopped after the storm: {before} -> {}",
+        session.clock_us()
+    );
     assert_eq!(session.stats().1.seeks, 45);
 }
 
@@ -552,7 +572,7 @@ pub fn a_short_clip_plays_to_its_end_and_a_muted_one_plays_too(under: Under) {
 pub fn pausing_stops_the_pictures_and_resuming_continues(under: Under) {
     let dir = tempfile::tempdir().unwrap();
     let path = clip(dir.path(), Container::Mp4, |clip| clip.seconds = 10);
-    let (session, _) = under.start_file(&path, 640, 360, true);
+    let (session, captured) = under.start_file(&path, 640, 360, true);
     session.play().unwrap();
     let seen = play_for(&session, Duration::from_millis(700));
     assert!(!seen.is_empty());
@@ -563,6 +583,17 @@ pub fn pausing_stops_the_pictures_and_resuming_continues(under: Under) {
     assert!(play_for(&session, Duration::from_millis(500)).is_empty());
     let drift = (session.clock_us() - held).abs();
     assert!(drift < 100_000, "the clock moved {drift} us while paused");
+    if under.master == ClockMaster::Host {
+        // The sink keeps its buffered tail, then nothing more is written: the
+        // pump stops feeding it, so sound ends within the device's buffer.
+        let settled = captured_len(&captured);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            captured_len(&captured),
+            settled,
+            "audio kept flowing to the sink while paused"
+        );
+    }
     session.play().unwrap();
     let more = play_for(&session, Duration::from_millis(700));
     assert!(!more.is_empty());

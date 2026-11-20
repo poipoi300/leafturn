@@ -329,10 +329,15 @@ fn appsink_for(role: Role, caps: &gst::Caps, context: &Context) -> (gst_app::App
             }
         })
         .eos(move |_| {
-            if let Some(generation) = eos_gate.admit()
-                && ends.arrive(generation)
-            {
-                end_output.ended(generation);
+            if let Some(generation) = eos_gate.admit() {
+                // The host must not wait for PCM that cannot come, as after a
+                // seek past the end of the audio.
+                if matches!(role, Role::Audio) {
+                    end_output.audio_ended(generation);
+                }
+                if ends.arrive(generation) {
+                    end_output.ended(generation);
+                }
             }
         })
         .build();

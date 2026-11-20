@@ -7,7 +7,9 @@ publish.workspace = true
 
 [features]
 default = ["wasm"]
-wasm = ["dep:wasmtime"]
+# The Wasmtime executor. A host that only supervises native workers, such as
+# the media pack, leaves it out and skips building Cranelift.
+wasm = ["dep:tempfile", "dep:wasmtime"]
 # A PulseAudio (and PipeWire's pulse server) output for streams, always to a
 # named sink. Needs libpulse at build and run time.
 pulse = ["dep:libpulse-binding", "dep:libpulse-simple-binding"]
@@ -20,7 +22,7 @@ lt-source.workspace = true
 encoding_rs = "0.8"
 lt-sched = { path = "../lt-sched", version = "0.1.0" }
 sha2 = "0.11.1"
-tempfile = "3.27.0"
+tempfile = { version = "3.27.0", optional = true }
 thiserror = "2.0.21"
 wasmtime = { version = "50.0.2", optional = true, default-features = false, features = ["anyhow", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
 
@@ -34,6 +36,7 @@ rustix = { version = "1.1.6", features = ["event", "fs", "process", "std", "time
 [dev-dependencies]
 lt-provider-zip.workspace = true
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
+tempfile = "3.27.0"
 wasmtime = { version = "50.0.2", default-features = false, features = ["wat"] }
 
 [lints]

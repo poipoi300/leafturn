@@ -41,7 +41,7 @@ pub use message::{
     StreamHost, StreamStats, StreamWorker, TrackInfo, TrackKind,
 };
 #[cfg(unix)]
-pub use pcm::{PcmChunk, PcmReader, PcmRing, PcmWriter, RingFull};
+pub use pcm::{PcmChunk, PcmReader, PcmRing, PcmWriter, RingCorrupt, RingFull};
 
 /// Bumped on any incompatible change to the messages, the arena or the ring.
 pub const STREAM_PROTOCOL: u16 = 1;

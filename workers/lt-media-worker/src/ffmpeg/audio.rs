@@ -161,6 +161,9 @@ impl Pipeline {
                 }
             }
         }
+        // Everything this generation holds has been written; the host must
+        // not wait for PCM that cannot come, as after a seek past the end.
+        shared.output.audio_ended(self.epoch.generation);
         if let Some(generation) = shared.gate.done(serial) {
             shared.output.ended(generation);
         }

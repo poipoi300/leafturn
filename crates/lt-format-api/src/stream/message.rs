@@ -263,6 +263,13 @@ pub enum StreamWorker {
         /// Media time being heard now.
         media_us: i64,
     },
+    /// No more audio will come for `generation`: its audio track ended, or
+    /// the seek landed past the end of it. The host then lets the clock run on
+    /// host time through the rest of the video instead of waiting for PCM.
+    AudioEnded {
+        /// The generation whose audio ended.
+        generation: u32,
+    },
     /// The last frame and the last audio of `generation` have been sent.
     Ended {
         /// The generation that ended.
@@ -339,6 +346,7 @@ mod tests {
             generation: 2,
             media_us: 77,
         });
+        round_trip(&StreamWorker::AudioEnded { generation: 5 });
     }
 
     #[test]

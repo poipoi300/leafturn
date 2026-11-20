@@ -41,6 +41,9 @@ pub mod pulse;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+/// The most subtitle cues the host holds ahead of the clock.
+const MAX_CUES_AHEAD: usize = 1024;
+
 /// Bytes of the shared PCM ring: five seconds of 48 kHz stereo.
 const RING_BYTES: usize = 1 << 20;
 
@@ -59,6 +62,9 @@ pub struct StreamSpec {
     pub memory_bytes: Option<u64>,
     /// CPUs the worker may run on; empty means all.
     pub cpus: Vec<usize>,
+    /// How long a write to the worker may block once the stream runs. A
+    /// worker that stops reading its socket is killed after this.
+    pub send_timeout: Duration,
 }
 
 impl StreamSpec {
@@ -72,6 +78,7 @@ impl StreamSpec {
             open: Duration::from_secs(30),
             memory_bytes: None,
             cpus: Vec::new(),
+            send_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -377,6 +384,9 @@ struct State {
     /// Audio decides when the clock starts: it stays stopped until the first
     /// chunk of the generation reaches the sink.
     waiting_audio: bool,
+    /// The worker said no more audio comes for this generation, so the clock
+    /// no longer waits for it.
+    audio_ended: bool,
     /// A keyframe seek sets the clock from the first frame that arrives.
     anchor_on_first_frame: bool,
     cue: Vec<Cue>,
@@ -398,8 +408,11 @@ struct Shared {
     has_audio: bool,
     /// Who keeps time.
     master: ClockMaster,
-    /// Bumped by a seek; the audio pump discards the ring when it changes.
+    /// Bumped by a seek; the audio pump flushes the device when it changes.
     audio_flush: AtomicU32,
+    /// Held across a seek or track change, from the generation it takes to
+    /// the command it sends, so generations reach the worker in order.
+    restart: Mutex<()>,
     closing: AtomicBool,
     child: Mutex<Option<ChildProcess>>,
     connection: UnixStream,
@@ -417,13 +430,32 @@ impl Shared {
     /// Whether the clock starts only when audio reaches the sink or the
     /// worker reports its position.
     fn waits_for_a_source(&self, state: &State) -> bool {
-        state.audio_on || self.master == ClockMaster::Worker
+        (state.audio_on && !state.audio_ended) || self.master == ClockMaster::Worker
     }
 
     fn send(&self, message: &StreamHost) -> Result<(), StreamError> {
-        lock(&self.send)
-            .send(message, &[])
-            .map_err(|error| StreamError::Wire(error, String::new()))
+        let sent = lock(&self.send).send(message, &[]);
+        sent.map_err(|error| {
+            self.transport_failed(&error);
+            StreamError::Wire(error, String::new())
+        })
+    }
+
+    /// A failed write ends the stream: a worker that stopped reading is
+    /// killed, and one that closed its end is gone.
+    fn transport_failed(&self, error: &WireError) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        match error {
+            WireError::Closed => {
+                lock(&self.state)
+                    .error
+                    .get_or_insert(ProviderError::WorkerGone);
+                self.arrived.notify_all();
+            }
+            other => self.violation(&format!("its connection failed: {other}")),
+        }
     }
 
     /// Returns slots to the worker.
@@ -529,13 +561,41 @@ impl Shared {
                 end_us,
                 text,
             } => {
+                let now = self.mono_us();
                 let mut state = lock(&self.state);
-                if generation == state.generation {
-                    state.cue.push(Cue {
-                        start_us,
-                        end_us,
-                        text,
-                    });
+                if generation != state.generation {
+                    return;
+                }
+                // Cues that ended a second ago are never shown again; what is
+                // ahead of the clock is bounded by the worker's own queue, so
+                // a worker sending more than a thousand is not playing fair.
+                let clock = state.clock.now_us(now);
+                state
+                    .cue
+                    .retain(|cue| cue.end_us > clock.saturating_sub(1_000_000));
+                state.cue.push(Cue {
+                    start_us,
+                    end_us,
+                    text,
+                });
+                let too_many = state.cue.len() > MAX_CUES_AHEAD;
+                drop(state);
+                if too_many {
+                    self.violation("more subtitle cues ahead of the clock than any queue holds");
+                }
+            }
+            StreamWorker::AudioEnded { generation } => {
+                let mono = self.mono_us();
+                let mut state = lock(&self.state);
+                if generation != state.generation {
+                    return;
+                }
+                state.audio_ended = true;
+                if state.waiting_audio {
+                    state.waiting_audio = false;
+                    if state.playing {
+                        state.clock.start(mono);
+                    }
                 }
             }
             StreamWorker::Clock {
@@ -623,10 +683,16 @@ impl FrameLease {
     /// Never for a lease the session made: it checked the frame's bounds.
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
-        self.shared
-            .arena
-            .frame(self.meta.slot, self.meta.width, self.meta.height)
-            .expect("the session checked this frame's bounds")
+        // SAFETY: the session records this slot as the host's from the
+        // worker's `FrameReady` until the lease drops, and the host process
+        // never writes slots. A worker that writes a slot it delivered tears
+        // the pixels of this picture and nothing else.
+        unsafe {
+            self.shared
+                .arena
+                .frame(self.meta.slot, self.meta.width, self.meta.height)
+        }
+        .expect("the session checked this frame's bounds")
     }
 }
 
@@ -812,6 +878,11 @@ impl MediaSession {
             }
             return Err(error.into());
         }
+        // From here on the worker owns the pace of its socket: a write that
+        // cannot finish in time means it stopped reading, and kills it. The
+        // option belongs to the socket, so every clone obeys it.
+        ours.set_write_timeout(Some(spec.send_timeout))
+            .map_err(|error| wire(WireError::Io(error), &mut child))?;
         let audio_active = ring.is_some();
         let shared = Arc::new(Shared {
             start: Instant::now(),
@@ -825,6 +896,7 @@ impl MediaSession {
                 playing: false,
                 audio_on: audio_active,
                 waiting_audio: audio_active,
+                audio_ended: false,
                 anchor_on_first_frame: false,
                 cue: Vec::new(),
                 ended: false,
@@ -839,6 +911,7 @@ impl MediaSession {
             has_audio: audio_active,
             master: caps.clock,
             audio_flush: AtomicU32::new(0),
+            restart: Mutex::new(()),
             closing: AtomicBool::new(false),
             child: Mutex::new(child),
             connection: ours,
@@ -978,6 +1051,8 @@ impl MediaSession {
         message: impl FnOnce(u32) -> StreamHost,
     ) -> Result<u32, StreamError> {
         self.check_alive()?;
+        // Generations must reach the worker in the order they were taken.
+        let _serial = lock(&self.shared.restart);
         let mono = self.shared.mono_us();
         let (generation, flushed) = {
             let mut state = lock(&self.shared.state);
@@ -985,6 +1060,7 @@ impl MediaSession {
             state.generation = generation;
             let flushed = state.scheduler.start_generation(generation);
             state.ended = false;
+            state.audio_ended = false;
             state.cue.clear();
             state.anchor_on_first_frame = mode == SeekMode::Keyframe;
             state.clock.set(pts_us, mono);
@@ -1082,10 +1158,10 @@ impl MediaSession {
         }
         let mono = self.shared.mono_us();
         let next = state.scheduler.next_pts_us()?;
-        let wait_us = (next - state.clock.now_us(mono)).max(0);
+        let wait_us = next.saturating_sub(state.clock.now_us(mono)).max(0);
         let rate = i64::from(state.clock.rate_milli()).max(1);
         Some(Duration::from_micros(
-            u64::try_from(wait_us * 1000 / rate).unwrap_or(0),
+            u64::try_from(wait_us.saturating_mul(1000) / rate).unwrap_or(0),
         ))
     }
 
@@ -1214,13 +1290,7 @@ fn read_loop(shared: &Arc<Shared>, recv: &Channel) {
                 shared.on_message(message);
             }
             Err(error) => {
-                if !shared.closing.load(Ordering::Acquire) {
-                    let mut state = lock(&shared.state);
-                    state.error.get_or_insert(match error {
-                        WireError::Closed => ProviderError::WorkerGone,
-                        other => ProviderError::OutputRejected(other.to_string()),
-                    });
-                }
+                shared.transport_failed(&error);
                 shared.arrived.notify_all();
                 return;
             }
@@ -1241,13 +1311,24 @@ fn audio_pump(
         let wanted = shared.audio_flush.load(Ordering::Acquire);
         if wanted != flushed {
             flushed = wanted;
-            reader.discard();
-            // A device that cannot flush plays its tail; the clock still
-            // follows what it reports.
+            // Records of the old generation still in the ring are read and
+            // dropped by their generation below; records of the new one are
+            // never discarded. A device that cannot flush plays its tail; the
+            // clock still follows what it reports.
             let _ = sink.flush();
         }
         let playing = lock(&shared.state).playing;
-        let chunk = if playing { reader.read(&mut pcm) } else { None };
+        let chunk = if playing {
+            match reader.read(&mut pcm) {
+                Ok(chunk) => chunk,
+                Err(corrupt) => {
+                    shared.violation(&corrupt.to_string());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let Some(chunk) = chunk else {
             std::thread::sleep(Duration::from_millis(2));
             continue;
@@ -1270,7 +1351,11 @@ fn audio_pump(
         let span_us =
             i64::try_from(u64::from(chunk.frames) * 1_000_000 / per_second).unwrap_or(i64::MAX);
         let latency_us = i64::try_from(latency.as_micros()).unwrap_or(i64::MAX);
-        let audible = chunk.pts_us + span_us - latency_us;
+        // The chunk's time comes from the worker: no value may overflow.
+        let audible = chunk
+            .pts_us
+            .saturating_add(span_us)
+            .saturating_sub(latency_us);
         let mono = shared.mono_us();
         let mut state = lock(&shared.state);
         // A seek may have landed while the sink call blocked.
@@ -1369,6 +1454,17 @@ mod tests {
         sink: Option<Box<dyn PcmSink>>,
         script: impl FnOnce(Fake) + Send + 'static,
     ) -> (MediaSession, JoinHandle<()>) {
+        scripted_with(media, caps, sink, |_| (), script)
+    }
+
+    /// [`scripted`] with an edit of the stream's spec first.
+    fn scripted_with(
+        media: MediaInfo,
+        caps: StreamCaps,
+        sink: Option<Box<dyn PcmSink>>,
+        edit: impl FnOnce(&mut StreamSpec),
+        script: impl FnOnce(Fake) + Send + 'static,
+    ) -> (MediaSession, JoinHandle<()>) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let worker_media = media.clone();
         let worker = std::thread::spawn(move || {
@@ -1412,7 +1508,8 @@ mod tests {
                 .unwrap();
             script(Fake { channel, arena });
         });
-        let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        let mut spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        edit(&mut spec);
         let session = MediaSession::attach(&spec, ours, &source(), caps, sink).unwrap();
         (session, worker)
     }
@@ -1428,7 +1525,8 @@ mod tests {
     #[test]
     fn a_due_frame_is_shown_once_and_its_slot_goes_back_to_the_worker() {
         let (session, worker) = session_with(|fake| {
-            fake.arena.with_slot_mut(1, |slot| slot[0] = 9).unwrap();
+            // SAFETY: the fake worker owns slot 1 until it delivers it.
+            unsafe { fake.arena.with_slot_mut(1, |slot| slot[0] = 9) }.unwrap();
             fake.send(fake.frame(0, 1, 0));
             assert_eq!(fake.recv(), StreamHost::Play);
             assert_eq!(fake.recv(), StreamHost::Release { slot: 1 });
@@ -1737,6 +1835,192 @@ mod tests {
         eventually("the frame", || session.stats().1.frames_received == 1);
         worker.join().unwrap();
         assert!(session.clock_us() < 1_000_000);
+    }
+
+    fn audio_media_and_caps() -> (MediaInfo, StreamCaps, AudioFormat) {
+        use lt_format_api::stream::{TrackInfo, TrackKind};
+        let audio = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let mut media = info();
+        media.tracks.push(TrackInfo {
+            kind: TrackKind::Audio,
+            id: 1,
+            codec: "fake".into(),
+            language: None,
+            title: None,
+            default: true,
+        });
+        let caps = StreamCaps {
+            audio: Some(audio),
+            audio_lead_ms: 400,
+            ..caps()
+        };
+        (media, caps, audio)
+    }
+
+    #[test]
+    fn a_seek_past_the_end_of_the_audio_lets_the_clock_run_on_host_time() {
+        let (media, caps, audio) = audio_media_and_caps();
+        let sink: Option<Box<dyn PcmSink>> =
+            Some(Box::new(ClockedSink::new(audio, Duration::from_millis(50))));
+        let (session, worker) = scripted(media, caps, sink, |fake| {
+            assert_eq!(fake.recv(), StreamHost::Play);
+            let StreamHost::Seek { generation, .. } = fake.recv() else {
+                panic!("expected a seek");
+            };
+            // A report for an older generation changes nothing; the current
+            // one says the audio is over.
+            fake.send(StreamWorker::AudioEnded {
+                generation: generation - 1,
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            fake.send(StreamWorker::AudioEnded { generation });
+            // Keep the connection until the host is done.
+            let _ = fake.channel.recv::<StreamHost>(None);
+        });
+        session.play().unwrap();
+        session.seek(9_000_000, SeekMode::Exact).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(session.clock_us(), 9_000_000, "still waiting for PCM");
+        eventually("the clock to run without audio", || {
+            session.clock_us() > 9_050_000
+        });
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn generations_reach_the_worker_in_order_when_seeks_race() {
+        let (session, worker) = session_with(|fake| {
+            let mut last = 0;
+            // Reads until the host closes the connection; a generation out
+            // of order fails the thread, which the test joins.
+            while let Ok((message, _)) = fake.channel.recv::<StreamHost>(None) {
+                match message {
+                    StreamHost::Seek { generation, .. } => {
+                        assert!(generation > last, "{generation} after {last}");
+                        last = generation;
+                    }
+                    StreamHost::Release { .. } => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(last, 400, "every seek arrived");
+        });
+        let session = Arc::new(session);
+        let seekers: Vec<_> = (0..4)
+            .map(|n| {
+                let session = Arc::clone(&session);
+                std::thread::spawn(move || {
+                    for step in 0..100 {
+                        session
+                            .seek(i64::from(n) * 1_000_000 + step, SeekMode::Exact)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for seeker in seekers {
+            seeker.join().unwrap();
+        }
+        assert_eq!(session.error(), None);
+        drop(Arc::into_inner(session));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_worker_that_stops_reading_is_killed_instead_of_blocking_the_host() {
+        let (session, worker) = scripted_with(
+            info(),
+            caps(),
+            None,
+            |spec| spec.send_timeout = Duration::from_millis(50),
+            |fake| {
+                // Never read again; hold the connection a while.
+                std::thread::sleep(Duration::from_secs(3));
+                drop(fake);
+            },
+        );
+        let started = Instant::now();
+        // Fill the socket: each command is a few bytes, the buffer is
+        // a couple of hundred kilobytes.
+        while session.set_rate(1000).is_ok() {
+            assert!(started.elapsed() < Duration::from_secs(10), "never blocked");
+        }
+        let error = session.error();
+        assert!(
+            matches!(&error, Some(ProviderError::OutputRejected(text)) if text.contains("protocol")),
+            "{error:?}"
+        );
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_malformed_frame_from_the_worker_kills_it_and_closes_the_stream() {
+        let (session, worker) = session_with(|fake| {
+            use std::io::Write;
+            // A frame whose payload is not a message: a valid header, then junk.
+            let mut junk = vec![4, 0, 0, 0];
+            junk.extend_from_slice(&lt_format_api::wire::PROTOCOL_VERSION.to_le_bytes());
+            junk.extend_from_slice(&[0xee; 4]);
+            fake.channel.stream().write_all(&junk).unwrap();
+            let _ = fake.channel.recv::<StreamHost>(None);
+        });
+        assert_killed(&session, worker);
+    }
+
+    #[test]
+    fn extreme_timestamps_from_the_worker_cannot_overflow_the_host() {
+        let (session, worker) = session_with(|fake| {
+            assert_eq!(fake.recv(), StreamHost::Play);
+            let StreamHost::Seek { .. } = fake.recv() else {
+                panic!("expected a seek");
+            };
+            fake.send(fake.frame(1, 0, i64::MAX));
+            fake.send(fake.frame(1, 1, i64::MIN));
+            let _ = fake.channel.recv::<StreamHost>(None);
+        });
+        session.play().unwrap();
+        session.seek(i64::MIN, SeekMode::Exact).unwrap();
+        eventually("the frames", || session.stats().1.frames_received == 2);
+        // The clock sits at the bottom of the range and the next frame at
+        // the top: their difference does not fit an i64.
+        let wait = session.until_next_frame();
+        assert!(wait.is_none_or(|wait| wait > Duration::from_secs(1)));
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn subtitle_cues_ahead_of_the_clock_are_bounded_and_past_ones_are_dropped() {
+        let (session, worker) = session_with(|fake| {
+            let cue = |start_us: i64| StreamWorker::Subtitle {
+                generation: 0,
+                start_us,
+                end_us: start_us + 1_000_000,
+                text: format!("at {start_us}"),
+            };
+            // Cues far in the past never pile up.
+            for n in 0..2_000 {
+                fake.send(cue(-10_000_000 - n * 2_000_000));
+            }
+            fake.send(cue(0));
+            // More than any queue holds ahead of the clock is a violation.
+            for n in 0..1_100 {
+                fake.send(cue(100_000_000 + n));
+            }
+            let _ = fake.channel.recv::<StreamHost>(None);
+        });
+        assert_killed(&session, worker);
+    }
+
+    #[test]
+    fn a_spec_gives_a_stalled_worker_five_seconds_by_default() {
+        let spec = StreamSpec::new(PathBuf::from("w"), BackendKind::Ffmpeg);
+        assert_eq!(spec.send_timeout, Duration::from_secs(5));
     }
 
     #[test]

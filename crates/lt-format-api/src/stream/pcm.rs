@@ -179,6 +179,7 @@ impl PcmRing {
     pub fn reader(&self) -> PcmReader {
         PcmReader {
             shared: Arc::clone(&self.shared),
+            read: self.shared.cursor(READ_AT).load(Ordering::Acquire),
         }
     }
 }
@@ -271,28 +272,57 @@ pub struct PcmChunk {
     pub frames: u32,
 }
 
+/// The writer broke the ring's rules; the stream cannot continue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the PCM ring is corrupt: {0}")]
+pub struct RingCorrupt(pub &'static str);
+
 /// Consumes records.
+///
+/// The ring lives in memory the writer can change, so the reader keeps its own
+/// cursor and only publishes it for the writer's benefit. It never reads the
+/// published copy back, and it checks every cursor and record the writer
+/// published before it touches the bytes they describe.
 #[derive(Debug)]
 pub struct PcmReader {
     shared: Arc<Shared>,
+    /// Bytes consumed. Always a multiple of 16: it advances by whole records.
+    read: u64,
 }
 
 impl PcmReader {
     /// Reads the next record into `out` (replacing its contents), or `None`
     /// when the ring is empty.
-    pub fn read(&mut self, out: &mut Vec<u8>) -> Option<PcmChunk> {
+    ///
+    /// # Errors
+    ///
+    /// [`RingCorrupt`] when the writer's cursor is misaligned or further
+    /// ahead than the ring holds, or a record is empty, overruns the ring or
+    /// the published bytes, or follows a pad with a pad.
+    pub fn read(&mut self, out: &mut Vec<u8>) -> Result<Option<PcmChunk>, RingCorrupt> {
         let capacity = self.shared.capacity;
         let per_frame = self.shared.format.bytes_per_frame() as usize;
+        let write = self.shared.cursor(WRITE_AT).load(Ordering::Acquire);
+        let published = write.wrapping_sub(self.read);
+        if published == 0 {
+            return Ok(None);
+        }
+        if published > capacity as u64 || !write.is_multiple_of(ALIGN as u64) {
+            return Err(RingCorrupt(
+                "the write cursor is misaligned or too far ahead",
+            ));
+        }
+        let mut padded = false;
         loop {
-            let write = self.shared.cursor(WRITE_AT).load(Ordering::Acquire);
-            let read = self.shared.cursor(READ_AT).load(Ordering::Relaxed);
-            if write == read {
-                return None;
+            let left = write.wrapping_sub(self.read);
+            let at = position(self.read, capacity);
+            if left < RECORD_HEADER as u64 {
+                return Err(RingCorrupt("a record is cut off before its header"));
             }
-            let at = position(read, capacity);
             let mut header = [0_u8; RECORD_HEADER];
-            // SAFETY: the writer published at least a header at `at`, and
-            // `at + RECORD_HEADER <= capacity`.
+            // SAFETY: `self.read` is a multiple of 16 and the capacity is, so
+            // `at + RECORD_HEADER <= capacity`; the writer published at
+            // least `left >= RECORD_HEADER` bytes from here.
             unsafe {
                 std::ptr::copy_nonoverlapping(self.shared.data().add(at), header.as_mut_ptr(), 16);
             }
@@ -301,20 +331,30 @@ impl PcmReader {
             let mut pts = [0_u8; 8];
             pts.copy_from_slice(&header[8..]);
             if frames == PAD {
-                self.shared
-                    .cursor(READ_AT)
-                    .store(read + (capacity - at) as u64, Ordering::Release);
+                let skip = (capacity - at) as u64;
+                // A writer pads once, then writes the record that did not
+                // fit, in the same publication.
+                if padded || skip >= left {
+                    return Err(RingCorrupt("a pad is repeated or has no record after it"));
+                }
+                padded = true;
+                self.advance(skip);
                 continue;
             }
-            let bytes = frames as usize * per_frame;
-            // A record the writer got wrong must not read outside the ring.
-            if at + RECORD_HEADER + bytes > capacity {
-                self.shared.cursor(READ_AT).store(write, Ordering::Release);
-                return None;
+            let bytes = (frames as usize)
+                .checked_mul(per_frame)
+                .filter(|bytes| *bytes > 0)
+                .ok_or(RingCorrupt("a record is empty or its length overflows"))?;
+            let record = RECORD_HEADER + align_up(bytes);
+            if at + record > capacity || record as u64 > left {
+                return Err(RingCorrupt(
+                    "a record overruns the ring or what was published",
+                ));
             }
             out.clear();
             out.resize(bytes, 0);
-            // SAFETY: bounds checked just above; the record is published.
+            // SAFETY: `at + RECORD_HEADER + bytes <= at + record <= capacity`
+            // and the record lies inside the published bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.shared.data().add(at + RECORD_HEADER),
@@ -322,30 +362,28 @@ impl PcmReader {
                     bytes,
                 );
             }
-            self.shared.cursor(READ_AT).store(
-                read + (RECORD_HEADER + align_up(bytes)) as u64,
-                Ordering::Release,
-            );
-            return Some(PcmChunk {
+            self.advance(record as u64);
+            return Ok(Some(PcmChunk {
                 generation,
                 pts_us: i64::from_le_bytes(pts),
                 frames,
-            });
+            }));
         }
     }
 
-    /// Drops everything written so far; used when a seek makes it stale.
-    pub fn discard(&mut self) {
-        let write = self.shared.cursor(WRITE_AT).load(Ordering::Acquire);
-        self.shared.cursor(READ_AT).store(write, Ordering::Release);
+    /// Consumes `bytes` and tells the writer it has the room.
+    fn advance(&mut self, bytes: u64) {
+        self.read += bytes;
+        self.shared
+            .cursor(READ_AT)
+            .store(self.read, Ordering::Release);
     }
 
     /// Bytes written and not yet consumed, pads included.
     #[must_use]
     pub fn unread_bytes(&self) -> usize {
         let write = self.shared.cursor(WRITE_AT).load(Ordering::Acquire);
-        let read = self.shared.cursor(READ_AT).load(Ordering::Acquire);
-        usize::try_from(write.wrapping_sub(read)).unwrap_or(usize::MAX)
+        usize::try_from(write.wrapping_sub(self.read)).unwrap_or(usize::MAX)
     }
 }
 
@@ -376,7 +414,7 @@ mod tests {
         writer.try_write(1, 100, &samples(480, 1)).unwrap();
         writer.try_write(1, 10_100, &samples(480, 2)).unwrap();
         let mut out = Vec::new();
-        let first = reader.read(&mut out).unwrap();
+        let first = reader.read(&mut out).unwrap().unwrap();
         assert_eq!(
             first,
             PcmChunk {
@@ -386,9 +424,9 @@ mod tests {
             }
         );
         assert_eq!(out, samples(480, 1));
-        assert_eq!(reader.read(&mut out).unwrap().pts_us, 10_100);
+        assert_eq!(reader.read(&mut out).unwrap().unwrap().pts_us, 10_100);
         assert_eq!(out, samples(480, 2));
-        assert!(reader.read(&mut out).is_none());
+        assert!(reader.read(&mut out).unwrap().is_none());
         assert_eq!(ring.unread_bytes(), 0);
         assert_eq!(ring.format(), FORMAT);
     }
@@ -404,7 +442,7 @@ mod tests {
             writer
                 .try_write(round.into(), i64::from(round), &samples(3000, round))
                 .unwrap();
-            let chunk = reader.read(&mut out).unwrap();
+            let chunk = reader.read(&mut out).unwrap().unwrap();
             assert_eq!(chunk.generation, u32::from(round));
             assert_eq!(out, samples(3000, round), "round {round}");
         }
@@ -424,22 +462,8 @@ mod tests {
         assert_eq!(writer.try_write(0, 0, &chunk), Err(RingFull::Wait));
         assert!(reader.unread_bytes() > 16 << 10);
         let mut out = Vec::new();
-        reader.read(&mut out).unwrap();
+        reader.read(&mut out).unwrap().unwrap();
         writer.try_write(0, 0, &chunk).unwrap();
-    }
-
-    #[test]
-    fn discard_drops_what_is_queued_and_later_records_still_arrive() {
-        let (_fd, ring) = ring();
-        let mut writer = ring.writer(usize::MAX);
-        let mut reader = ring.reader();
-        writer.try_write(1, 0, &samples(100, 1)).unwrap();
-        writer.try_write(1, 0, &samples(100, 1)).unwrap();
-        reader.discard();
-        let mut out = Vec::new();
-        assert!(reader.read(&mut out).is_none());
-        writer.try_write(2, 5, &samples(100, 9)).unwrap();
-        assert_eq!(reader.read(&mut out).unwrap().generation, 2);
     }
 
     #[test]
@@ -465,7 +489,7 @@ mod tests {
             .try_write(7, 3, &samples(10, 4))
             .unwrap();
         let mut out = Vec::new();
-        assert_eq!(peer.reader().read(&mut out).unwrap().generation, 7);
+        assert_eq!(peer.reader().read(&mut out).unwrap().unwrap().generation, 7);
     }
 
     #[test]
@@ -481,22 +505,86 @@ mod tests {
         assert!(PcmRing::map(&small, FORMAT).is_err());
     }
 
+    /// Overwrites `bytes` of the data region, as a hostile writer could.
+    fn scribble(ring: &PcmRing, at: usize, bytes: &[u8]) {
+        // SAFETY: the test owns both ends of the ring and stays inside it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.shared.data().add(at), bytes.len());
+        }
+    }
+
     #[test]
-    fn a_corrupt_record_length_is_dropped_instead_of_read_out_of_bounds() {
+    fn the_shared_read_cursor_is_for_the_writer_and_cannot_steer_the_reader() {
         let (_fd, ring) = ring();
         let mut writer = ring.writer(usize::MAX);
-        writer.try_write(0, 0, &samples(10, 0)).unwrap();
-        // Overwrite the frame count with one that runs past the ring.
-        // SAFETY: the test owns both ends of the ring.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                0xffff_u32.to_le_bytes().as_ptr(),
-                ring.shared.data().add(4),
-                4,
-            );
-        }
+        let mut reader = ring.reader();
+        writer.try_write(3, 9, &samples(10, 4)).unwrap();
+        // A hostile writer parks the shared cursor four bytes before the end,
+        // where a header read would run past the mapping.
+        ring.shared
+            .cursor(READ_AT)
+            .store((ring.capacity() - 4) as u64, Ordering::Release);
         let mut out = Vec::new();
-        assert!(ring.reader().read(&mut out).is_none());
-        assert_eq!(ring.unread_bytes(), 0);
+        let chunk = reader.read(&mut out).unwrap().unwrap();
+        assert_eq!((chunk.generation, chunk.pts_us, chunk.frames), (3, 9, 10));
+        assert_eq!(out, samples(10, 4));
+        assert!(reader.read(&mut out).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_misaligned_or_runaway_write_cursor_is_corruption() {
+        for cursor in [5_u64, 64 << 10 | 16, u64::MAX - 15] {
+            let (_fd, ring) = ring();
+            let mut reader = ring.reader();
+            ring.shared
+                .cursor(WRITE_AT)
+                .store(cursor, Ordering::Release);
+            assert!(reader.read(&mut Vec::new()).is_err(), "cursor {cursor}");
+        }
+    }
+
+    #[test]
+    fn records_that_lie_about_their_length_are_corruption() {
+        let lie = |frames: u32| {
+            let (_fd, ring) = ring();
+            let mut writer = ring.writer(usize::MAX);
+            writer.try_write(0, 0, &samples(10, 0)).unwrap();
+            scribble(&ring, 4, &frames.to_le_bytes());
+            ring.reader().read(&mut Vec::new())
+        };
+        // More frames than were published (eleven still fit the record's padding),
+        // more than the ring holds, none, and a count whose length overflows.
+        for frames in [13, 0xffff, 0, u32::MAX - 1] {
+            assert!(lie(frames).is_err(), "{frames} frames");
+        }
+        assert_eq!(lie(10).unwrap().unwrap().frames, 10);
+        assert_eq!(lie(11).unwrap().unwrap().frames, 11);
+    }
+
+    #[test]
+    fn a_pad_with_no_record_after_it_is_corruption() {
+        let (_fd, ring) = ring();
+        scribble(&ring, 4, &u32::MAX.to_le_bytes());
+        ring.shared.cursor(WRITE_AT).store(16, Ordering::Release);
+        assert_eq!(
+            ring.reader().read(&mut Vec::new()),
+            Err(RingCorrupt("a pad is repeated or has no record after it"))
+        );
+    }
+
+    #[test]
+    fn a_reader_starts_where_the_ring_already_is() {
+        let (_fd, ring) = ring();
+        let mut writer = ring.writer(usize::MAX);
+        let mut first = ring.reader();
+        writer.try_write(1, 0, &samples(10, 1)).unwrap();
+        writer.try_write(2, 0, &samples(10, 2)).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(first.read(&mut out).unwrap().unwrap().generation, 1);
+        // A second reader, as the host's after a worker restart would be,
+        // continues from the published cursor.
+        let mut second = ring.reader();
+        assert_eq!(second.read(&mut out).unwrap().unwrap().generation, 2);
+        assert_eq!(second.unread_bytes(), 0);
     }
 }

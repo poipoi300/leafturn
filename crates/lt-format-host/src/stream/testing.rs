@@ -125,11 +125,14 @@ pub fn scripted_worker(theirs: UnixStream, script: Script) -> JoinHandle<()> {
                     return;
                 };
                 let flash = next.is_multiple_of(script.fps);
-                arena
-                    .with_slot_mut(slot, |bytes| {
+                // SAFETY: `slot` came off this worker's free list, so the
+                // worker owns it until the `FrameReady` below.
+                unsafe {
+                    arena.with_slot_mut(slot, |bytes| {
                         pattern::draw(bytes, stride, width, height, *next, flash);
                     })
-                    .expect("the slot exists");
+                }
+                .expect("the slot exists");
                 let meta = FrameMeta {
                     generation,
                     slot,
