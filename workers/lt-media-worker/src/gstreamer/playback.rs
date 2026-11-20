@@ -161,16 +161,12 @@ fn pictures_already_decoded_when_a_seek_lands_never_reach_the_host_as_the_new_po
     let (mut backend, harness) = start(&path, false, 0);
     // The host keeps every slot, so decoded pictures pile up behind a sink
     // that is blocked waiting for one.
-    harness
-        .hold_slots
-        .store(true, std::sync::atomic::Ordering::Release);
+    harness.hold_slots(true);
     backend.play();
     harness.wait_for("every slot held", |seen| seen.frames.len() >= 3);
     std::thread::sleep(Duration::from_millis(300));
     seek(&mut backend, &harness, 1, 12_000_000);
-    harness
-        .hold_slots
-        .store(false, std::sync::atomic::Ordering::Release);
+    harness.hold_slots(false);
     // Slots held by the host are the host's to return; the stand-in does so
     // with its next message, which the new generation's frames provide.
     harness.wait_for("the new generation", |seen| {
@@ -301,9 +297,7 @@ fn a_backend_dropped_while_every_sink_waits_for_a_slot_stops_promptly() {
     let dir = tempfile::tempdir().unwrap();
     let path = clip(dir.path(), Container::Mp4, |clip| clip.seconds = 10);
     let (mut backend, harness) = start(&path, true, 0);
-    harness
-        .hold_slots
-        .store(true, std::sync::atomic::Ordering::Release);
+    harness.hold_slots(true);
     backend.play();
     harness.wait_for("every slot held", |seen| seen.frames.len() >= 3);
     // The video sink is now blocked on a slot, and the audio sink on a full

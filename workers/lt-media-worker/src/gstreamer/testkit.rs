@@ -43,12 +43,23 @@ pub const AUDIO: AudioFormat = AudioFormat {
     channels: 2,
 };
 
+/// Returns every slot the stand-in host kept. Each slot goes back once: the
+/// list is drained under its lock.
+fn release_held(output: &Output, held: &Mutex<Vec<u32>>) {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    for slot in held.drain(..) {
+        output.release(slot).unwrap();
+    }
+}
+
 pub struct Harness {
     pub output: Output,
     pub seen: Arc<Mutex<Seen>>,
     pub audio: Arc<Mutex<Vec<(PcmChunk, usize)>>>,
     /// While set, the host keeps frames instead of returning their slots.
-    pub hold_slots: Arc<std::sync::atomic::AtomicBool>,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+    /// Slots the host keeps while `hold` is set.
+    held: Arc<Mutex<Vec<u32>>>,
     reader: Option<JoinHandle<()>>,
     audio_pump: Option<JoinHandle<()>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -72,12 +83,17 @@ impl Harness {
         output.open_stream();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let hold_slots = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader = {
-            let (seen, output, hold) = (Arc::clone(&seen), output.clone(), Arc::clone(&hold_slots));
+            let (seen, output, hold, held) = (
+                Arc::clone(&seen),
+                output.clone(),
+                Arc::clone(&hold_slots),
+                Arc::clone(&held),
+            );
             std::thread::spawn(move || {
                 let channel = Channel::new(host_end);
-                let mut held = Vec::new();
                 while let Ok((message, _)) = channel.recv::<StreamWorker>(None) {
                     let mut state = seen.lock().unwrap_or_else(PoisonError::into_inner);
                     match message {
@@ -106,7 +122,9 @@ impl Harness {
                                 height: meta.height,
                                 alpha_opaque: opaque,
                             });
-                            held.push(meta.slot);
+                            held.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(meta.slot);
                         }
                         StreamWorker::Flushed { generation } => state.flushed.push(generation),
                         StreamWorker::Ended { generation } => state.ended.push(generation),
@@ -121,9 +139,7 @@ impl Harness {
                     }
                     drop(state);
                     if !hold.load(std::sync::atomic::Ordering::Acquire) {
-                        for slot in held.drain(..) {
-                            output.release(slot).unwrap();
-                        }
+                        release_held(&output, &held);
                     }
                 }
             })
@@ -149,10 +165,21 @@ impl Harness {
             output,
             seen,
             audio,
-            hold_slots,
+            hold: hold_slots,
+            held,
             reader: Some(reader),
             audio_pump,
             stop,
+        }
+    }
+
+    /// Starts or stops the host keeping the slots of the frames it receives.
+    /// Stopping returns every slot kept so far, so the worker does not wait for
+    /// a message that only a free slot can make it send.
+    pub fn hold_slots(&self, hold: bool) {
+        self.hold.store(hold, std::sync::atomic::Ordering::Release);
+        if !hold {
+            release_held(&self.output, &self.held);
         }
     }
 
