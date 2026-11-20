@@ -19,6 +19,10 @@ pub const READ_CHUNK: u32 = 256 << 10;
 /// Bytes of output rows handed to the sink per call.
 pub const WRITE_BATCH: usize = 256 << 10;
 
+// A streaming region may come from a larger canvas. Adam7 needs the full
+// canvas as scratch even for a region, so it shares the full-frame ceiling.
+const MAX_RGBA_PIXELS: u64 = (64 << 20) / 4;
+
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 /// The PNG provider.
@@ -135,7 +139,11 @@ fn bounded_reader(
 ) -> Result<png::Reader<SourceReader<'_>>, ProviderError> {
     let mut decoder = decoder(source);
     let header = decoder.read_header_info().map_err(map_error)?;
-    if header.width > 16_384 || header.height > 16_384 {
+    if header.width > 16_384
+        || header.height > 16_384
+        || (header.interlaced
+            && u64::from(header.width) * u64::from(header.height) > MAX_RGBA_PIXELS)
+    {
         return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
     }
     if expected.is_some_and(|shape| shape != (header.width, header.height)) {
@@ -196,6 +204,15 @@ impl Session for PngSession {
         if request.index != 0 {
             return Err(ProviderError::Unsupported);
         }
+        if u64::from(region.width) * u64::from(region.height) > MAX_RGBA_PIXELS {
+            return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+        }
+        lt_format_api::OutputContract::for_request(
+            &self.description,
+            request.index,
+            request.target,
+            MAX_RGBA_PIXELS * 4,
+        )?;
         let mut reader = bounded_reader(&*self.source, Some((width, height)))?;
         let (color, depth) = reader.output_color_type();
         let samples = match (color, depth) {

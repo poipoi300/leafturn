@@ -301,3 +301,39 @@ fn working_set_covers_the_deinterlace_buffer() {
     assert_eq!(working_set(10, 10, true), 800);
     assert_eq!(working_set(10, 10, false), 160 + WRITE_BATCH as u64);
 }
+
+#[test]
+fn a_full_png_decode_checks_expansion_before_reserving_the_frame() {
+    struct RejectReservation;
+    impl FrameSink for RejectReservation {
+        fn reserve(&mut self, _: FrameShape) -> Result<(), ProviderError> {
+            Err(ProviderError::OutputRejected(
+                "unexpected reservation".into(),
+            ))
+        }
+        fn write_rows(&mut self, _: u32, _: &[u8]) -> Result<(), ProviderError> {
+            unreachable!()
+        }
+        fn commit(&mut self) -> Result<(), ProviderError> {
+            unreachable!()
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut writer = png::Encoder::new(&mut bytes, 8192, 4096)
+        .write_header()
+        .unwrap();
+    writer.write_chunk(png::chunk::IDAT, &[]).unwrap();
+    writer.finish().unwrap();
+    let mut session = PngProvider::default().open(Memory::boxed(bytes)).unwrap();
+    let result = session.decode(
+        &DecodeRequest {
+            index: 0,
+            target: DecodeTarget::Full,
+        },
+        &mut RejectReservation,
+    );
+    assert_eq!(
+        result,
+        Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+    );
+}
