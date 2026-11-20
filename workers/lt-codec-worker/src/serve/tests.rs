@@ -24,10 +24,14 @@ struct Host {
 
 impl Host {
     fn start(arena_bytes: u64) -> Self {
+        Self::start_provider(arena_bytes, FaultProvider::default())
+    }
+
+    fn start_provider(arena_bytes: u64, mut provider: impl FormatProvider + 'static) -> Self {
+        let expected_id = provider.info().id.clone();
         let (ours, theirs) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || {
             let channel = Channel::new(theirs);
-            let mut provider = FaultProvider::default();
             let info = provider.info().clone();
             let mut arena = handshake(&channel, &info)?;
             serve(&mut provider, &channel, &mut arena)
@@ -51,7 +55,7 @@ impl Host {
         };
         assert_eq!(
             (protocol, info.id.as_str()),
-            (PROTOCOL_VERSION, "org.leafturn.test.fault")
+            (PROTOCOL_VERSION, expected_id.as_str())
         );
         assert_eq!(
             confinement,
@@ -105,6 +109,14 @@ fn every_call_round_trips_and_pixels_land_in_the_arena() {
         panic!("probe failed")
     };
     assert_eq!(host.open(7, Mode::Tile), WorkerMessage::Opened(Ok(())));
+    assert_eq!(
+        host.ask(&HostMessage::ReadMember {
+            session: 7,
+            token: 0,
+            max_bytes: 32
+        }),
+        WorkerMessage::MemberRead(Err(ProviderError::Unsupported))
+    );
     let WorkerMessage::Described(Ok(description)) = host.ask(&HostMessage::Describe { session: 7 })
     else {
         panic!("describe failed")
@@ -359,4 +371,47 @@ fn run_refuses_to_start_outside_the_supervisor() {
     // thread of this test reads the environment.
     unsafe { std::env::remove_var(WORKER_FD_ENV) };
     assert_eq!(run(FaultProvider::default()), ExitCode::FAILURE);
+}
+
+#[test]
+fn native_member_reads_fill_the_arena_only_within_the_agreed_budget() {
+    let host = Host::start_provider(
+        4096,
+        lt_provider_zip::ZipProvider::new(lt_provider_zip::NamePolicy::Utf8),
+    );
+    let sample = include_bytes!("../../../../fixtures/kill-test/sample.cbz");
+    let source = memfd(sample, 0);
+    host.channel
+        .send(
+            &HostMessage::Open {
+                session: 7,
+                len: Some(sample.len() as u64),
+            },
+            &[source.as_fd()],
+        )
+        .unwrap();
+    assert_eq!(
+        host.channel.recv::<WorkerMessage>(None).unwrap().0,
+        WorkerMessage::Opened(Ok(()))
+    );
+    let read = |max_bytes| {
+        host.ask(&HostMessage::ReadMember {
+            session: 7,
+            token: 1,
+            max_bytes,
+        })
+    };
+    assert_eq!(
+        read(4097),
+        WorkerMessage::MemberRead(Err(ProviderError::LimitExceeded(Limit::OutputBytes)))
+    );
+    assert_eq!(
+        read(26),
+        WorkerMessage::MemberRead(Err(ProviderError::LimitExceeded(Limit::OutputBytes)))
+    );
+    assert_eq!(read(27), WorkerMessage::MemberRead(Ok(27)));
+    let mut bytes = [0; 27];
+    host.arena.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"Leafturn generated fixture\n");
+    assert!(host.finish().is_ok());
 }

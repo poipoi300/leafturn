@@ -4410,6 +4410,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lt-archive-worker"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "lt-codec-worker",
+ "lt-format-api",
+ "lt-format-host",
+ "lt-png",
+]
+
+[[package]]
 name = "lt-catalog"
 version = "0.1.0"
 dependencies = [
@@ -4424,6 +4435,7 @@ dependencies = [
  "libc",
  "lt-fault",
  "lt-format-api",
+ "lt-provider-zip",
  "memmap2",
  "rustix",
  "seccompiler",

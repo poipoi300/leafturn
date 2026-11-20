@@ -6,7 +6,7 @@
 //! and each opened source) travel as `SCM_RIGHTS` on the frame that names
 //! them; see [`crate::transport`].
 //!
-//! Pixels never cross the socket. The host maps a sealed shared-memory arena
+//! Pixels and archive member bytes never cross the socket. The host maps a sealed shared-memory arena
 //! into the worker at hello; [`WorkerMessage::WriteRows`] names bytes the
 //! worker already placed there at their tightly packed offsets, and the host
 //! copies them through its [`crate::FrameSink`] checks.
@@ -24,7 +24,7 @@ pub const WORKER_FD: i32 = 3;
 pub const WORKER_FD_ENV: &str = "LT_WORKER_FD";
 
 /// Bumped on any incompatible message change.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Bytes before the payload.
 pub const HEADER_BYTES: usize = 6;
@@ -79,6 +79,15 @@ pub enum HostMessage {
         cursor: u64,
         /// Maximum entries.
         limit: u32,
+    },
+    /// `session.read_member`; the worker writes the bytes at offset zero of the arena.
+    ReadMember {
+        /// Target session.
+        session: u32,
+        /// Token from the listing.
+        token: u64,
+        /// Maximum bytes the worker may write.
+        max_bytes: u32,
     },
     /// Drop of `session`.
     Close {
@@ -135,6 +144,8 @@ pub enum WorkerMessage {
     Decoded(Result<(), ProviderError>),
     /// Reply to [`HostMessage::List`].
     Listed(Result<ListPage, ProviderError>),
+    /// Reply to [`HostMessage::ReadMember`], naming the byte count in the arena.
+    MemberRead(Result<u32, ProviderError>),
 }
 
 /// Protocol failures. Any of these ends the connection.
