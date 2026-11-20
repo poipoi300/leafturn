@@ -151,6 +151,12 @@ stage = "commit"
 argv = ["uv", "run", "--locked", "pre-commit", "run", "detect-private-key", "--hook-stage", "pre-commit", "--all-files"]
 
 [[checks]]
+id = "no-todo"
+label = "reject TODO comments and files (track work in issues)"
+stage = "commit"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "no-todo", "--hook-stage", "pre-commit", "--all-files"]
+
+[[checks]]
 id = "cargo-fmt"
 label = "Check Rust formatting"
 stage = "commit"
@@ -188,6 +194,6 @@ argv = ["uv", "run", "--locked", "pre-commit", "run", "ledger-tests-registered",
 
 [[checks]]
 id = "tests-and-diff-coverage"
-label = "Run nextest and enforce changed-line coverage"
+label = "tests under coverage + diff-cover (>=90% on changed lines)"
 stage = "push"
 argv = ["uv", "run", "--locked", "pre-commit", "run", "tests-and-diff-coverage", "--hook-stage", "pre-push", "--all-files"]
