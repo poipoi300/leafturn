@@ -1,0 +1,305 @@
+//! A reader snapshot used by the registry's pure availability and checked queries.
+
+use lt_core::book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder};
+
+use crate::{Argument, Background, ToggleMode};
+
+/// Which page turn the reader should attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnDirection {
+    /// Forward in the book's reading order.
+    Next,
+    /// Backward in the book's reading order.
+    Previous,
+    /// Toward the left edge of the screen.
+    Left,
+    /// Toward the right edge of the screen.
+    Right,
+}
+
+impl TurnDirection {
+    /// Whether this turn moves forward in the given reading order.
+    pub const fn is_forward(self, order: ReadOrder) -> bool {
+        matches!(
+            (self, order),
+            (Self::Next, _)
+                | (Self::Left, ReadOrder::RightToLeft)
+                | (Self::Right, ReadOrder::LeftToRight)
+        )
+    }
+}
+
+/// Which of the neighboring books to open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BookDirection {
+    /// Previous sibling.
+    Previous,
+    /// Next sibling.
+    Next,
+}
+
+/// Stretch mode exposed by Phase 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stretch {
+    /// One device pixel per image pixel.
+    ActualSize,
+    /// Fit both dimensions to the viewport.
+    #[default]
+    Fit,
+}
+
+/// State that is meaningful only while a book is open.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BookState {
+    /// Current settings from the reader model.
+    pub settings: BookSetting,
+    /// Number of page occurrences in the current order.
+    pub page_count: usize,
+    /// A forward turn can move the reader.
+    pub can_turn_next: bool,
+    /// A backward turn can move the reader.
+    pub can_turn_previous: bool,
+    /// An accessible previous sibling exists.
+    pub has_previous_book: bool,
+    /// An accessible next sibling exists.
+    pub has_next_book: bool,
+    /// Access to the parent directory was denied.
+    pub folder_grant_denied: bool,
+    /// A parent book exists.
+    pub has_parent: bool,
+    /// The book is bookmarked.
+    pub bookmarked: bool,
+    /// Active stretch mode.
+    pub stretch: Stretch,
+    /// The page is flipped horizontally.
+    pub flipped_horizontal: bool,
+    /// The page is flipped vertically.
+    pub flipped_vertical: bool,
+}
+
+/// State that is meaningful only while a reader window exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowState {
+    /// The reader window is fullscreen.
+    pub fullscreen: bool,
+    /// The reader window is maximized.
+    pub maximized: bool,
+    /// The page list is shown.
+    pub page_list_visible: bool,
+    /// The page slider is shown.
+    pub slider_visible: bool,
+    /// The recent-books view is shown.
+    pub history_visible: bool,
+    /// The filmstrip is enabled in the layout.
+    pub filmstrip_visible: bool,
+    /// The filmstrip is configured to hide.
+    pub filmstrip_hidden: bool,
+    /// A canvas color selected by a background command.
+    pub background: Option<Background>,
+}
+
+/// State needed to query command presentation, supplied by the reader.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReaderState {
+    /// Current book, if present.
+    pub book: Option<BookState>,
+    /// The target reader window, if present.
+    pub window: Option<WindowState>,
+    /// Loading prevents changing the active book or page.
+    pub loading: bool,
+}
+
+/// Why a registered action cannot run in the current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisabledReason {
+    /// No reader window exists.
+    NoWindow,
+    /// No book is open.
+    NoBook,
+    /// A book is loading.
+    Loading,
+    /// The book has no readable pages.
+    NoPages,
+    /// The requested direction has no further page.
+    PageBoundary,
+    /// The requested page is outside the current book.
+    PageOutOfRange,
+    /// A folder grant is needed to inspect the parent directory.
+    FolderGrantDenied,
+    /// There is no accessible adjacent book in the requested direction.
+    NoAdjacentBook,
+    /// There is no accessible parent to open.
+    NoParent,
+    /// The window already has the requested fullscreen state.
+    AlreadyInFullscreenState,
+}
+
+/// Requirement for a registered command to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    /// Available at the application level.
+    Always,
+    /// A reader window must exist.
+    Window,
+    /// The target window must be able to change fullscreen state.
+    Fullscreen,
+    /// A book must be open and ready.
+    Book,
+    /// A book must be ready with pages.
+    Pages,
+    /// The requested page must be in the current order.
+    Jump,
+    /// A turn must be possible in this direction.
+    Turn(TurnDirection),
+    /// An accessible adjacent book is needed.
+    Sibling(BookDirection),
+    /// An accessible parent book is needed.
+    Parent,
+}
+
+impl Availability {
+    pub(crate) fn enabled(
+        self,
+        state: &ReaderState,
+        argument: Option<Argument>,
+    ) -> Result<(), DisabledReason> {
+        use DisabledReason as Reason;
+
+        match self {
+            Self::Always => return Ok(()),
+            Self::Window => return state.window.as_ref().map(|_| ()).ok_or(Reason::NoWindow),
+            Self::Fullscreen => {
+                let window = state.window.ok_or(Reason::NoWindow)?;
+                return match argument {
+                    Some(Argument::Toggle(ToggleMode::On)) if window.fullscreen => {
+                        Err(Reason::AlreadyInFullscreenState)
+                    }
+                    Some(Argument::Toggle(ToggleMode::Off)) if !window.fullscreen => {
+                        Err(Reason::AlreadyInFullscreenState)
+                    }
+                    _ => Ok(()),
+                };
+            }
+            _ => {}
+        }
+
+        if state.loading {
+            return Err(Reason::Loading);
+        }
+        let book = state.book.as_ref().ok_or(Reason::NoBook)?;
+        match self {
+            Self::Sibling(_) | Self::Parent if book.folder_grant_denied => {
+                return Err(Reason::FolderGrantDenied);
+            }
+            Self::Book => return Ok(()),
+            Self::Sibling(direction) => {
+                let exists = match direction {
+                    BookDirection::Previous => book.has_previous_book,
+                    BookDirection::Next => book.has_next_book,
+                };
+                return exists.then_some(()).ok_or(Reason::NoAdjacentBook);
+            }
+            Self::Parent => return book.has_parent.then_some(()).ok_or(Reason::NoParent),
+            _ => {}
+        }
+
+        if book.page_count == 0 {
+            return Err(Reason::NoPages);
+        }
+        match self {
+            Self::Turn(direction) => {
+                let can_turn = if direction.is_forward(book.settings.read_order) {
+                    book.can_turn_next
+                } else {
+                    book.can_turn_previous
+                };
+                can_turn.then_some(()).ok_or(Reason::PageBoundary)
+            }
+            Self::Jump if matches!(argument, Some(Argument::PageNumber(number)) if number == 0 || number > book.page_count) => {
+                Err(Reason::PageOutOfRange)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Fact used by a checkable command to show its current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// No checkmark applies.
+    None,
+    /// Current spread mode.
+    PageMode(PageMode),
+    /// Direction matches the argument supplied to the action.
+    ReadOrder,
+    /// Whether wide pages count as two.
+    WidePage,
+    /// Whether wide pages are divided.
+    DividePage,
+    /// Current page sort order.
+    PageSort(PageSortMode),
+    /// Current stretch preset.
+    Stretch(Stretch),
+    /// Horizontal flip is active.
+    FlipHorizontal,
+    /// Vertical flip is active.
+    FlipVertical,
+    /// Current book is bookmarked.
+    Bookmark,
+    /// Fullscreen, or the fullscreen state requested by a fixed binding.
+    Fullscreen,
+    /// Window is maximized.
+    Maximized,
+    /// Page list is visible.
+    PageList,
+    /// Slider is visible.
+    Slider,
+    /// Recent-books view is visible.
+    History,
+    /// Filmstrip is enabled.
+    Filmstrip,
+    /// Filmstrip is configured to hide.
+    HideFilmstrip,
+    /// Canvas color matches the argument supplied to the action.
+    Background,
+}
+
+impl Checked {
+    pub(crate) fn checked(self, state: &ReaderState, argument: Option<Argument>) -> Option<bool> {
+        let book = state.book.as_ref();
+        let window = state.window;
+        Some(match self {
+            Self::None => return None,
+            Self::PageMode(mode) => book?.settings.page_mode == mode,
+            Self::ReadOrder => {
+                let Some(Argument::ReadOrder(order)) = argument else {
+                    return None;
+                };
+                book?.settings.read_order == order
+            }
+            Self::WidePage => book?.settings.wide_page,
+            Self::DividePage => book?.settings.divide_page,
+            Self::PageSort(sort) => book?.settings.sort_mode == sort,
+            Self::Stretch(stretch) => book?.stretch == stretch,
+            Self::FlipHorizontal => book?.flipped_horizontal,
+            Self::FlipVertical => book?.flipped_vertical,
+            Self::Bookmark => book?.bookmarked,
+            Self::Fullscreen => match argument {
+                Some(Argument::Toggle(ToggleMode::Off)) => !window?.fullscreen,
+                _ => window?.fullscreen,
+            },
+            Self::Maximized => window?.maximized,
+            Self::PageList => window?.page_list_visible,
+            Self::Slider => window?.slider_visible,
+            Self::History => window?.history_visible,
+            Self::Filmstrip => window?.filmstrip_visible,
+            Self::HideFilmstrip => window?.filmstrip_hidden,
+            Self::Background => {
+                let Some(Argument::Background(color)) = argument else {
+                    return None;
+                };
+                window?.background == Some(color)
+            }
+        })
+    }
+}

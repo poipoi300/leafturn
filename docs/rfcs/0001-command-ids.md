@@ -35,3 +35,85 @@ two read-order variants. Its source is NeeView 46.3 at
 under `NeeView/Command/Commands/`. Retired-name evidence also comes from
 `NeeView/SaveData/UserSettingValidator.cs`. Script names and event stems come
 from `NeeView/Script/ScriptCommandSource.cs`.
+
+## Phase 1 roster
+
+The roster covers opening and leaving a book, changing spreads or direction,
+stepping and scrolling, browsing by page or thumbnail, adjusting the viewport,
+returning through history, marking a book and working without window chrome.
+Issues #17, #27–30, #35 and #38–48 supply these workflows. The Type A wheel
+defaults and the Type B and C overrides determined which scroll and pan
+actions to keep. Home and End give keyboard users direct access to the page
+slider endpoints. The recorded NeeView bindings stay intact for replay.
+
+Pan directions, reading-order selections, fullscreen changes and canvas
+colors each share one ID. Their upstream names supply a typed argument,
+so replay can still distinguish in/out, left/right and black/white. This
+gives the MVP 50 IDs while retaining the entry points for those workflows.
+The two physical page turns have Leafturn IDs of their own. The Phase 1
+stretch cycle covers actual size and fit. Fill, fit by one axis, slideshow,
+file operations, richer library actions, effects and media keep their
+later-phase dispositions. The compatibility table also records the commands
+superseded by OS window switching or tap zones and the retired names without
+a usable successor.
+
+The pure queries consume the reader's current snapshot. Loading, missing
+books or windows, boundary conditions and unavailable folder grants have
+distinct observable reasons. The owning feature checks availability again
+with the effective arguments before dispatch. Page jumps use the one-based
+number shown to the reader and accepted by NeeView replay. The native OSD confirms a
+bookmark change even with chrome visible. Reader setting changes display
+a message when chrome is hidden. The other commands keep the OSD quiet.
+
+| Leafturn ID | NeeView 46.3 names |
+| --- | --- |
+| `book.open` | `LoadAs` |
+| `book.reload` | `ReLoad` |
+| `book.close` | `Unload` |
+| `book.previous` | `PrevBook` |
+| `book.next` | `NextBook` |
+| `book.parent` | `MoveToParentBook` |
+| `bookmark.toggle` | `ToggleBookmark` |
+| `page.previous` | `PrevPage` |
+| `page.next` | `NextPage` |
+| `page.left` | Leafturn |
+| `page.right` | Leafturn |
+| `page.step.previous` | `PrevOnePage` |
+| `page.step.next` | `NextOnePage` |
+| `page.scroll.previous` | `PrevScrollPage` |
+| `page.scroll.next` | `NextScrollPage` |
+| `page.first` | `FirstPage` |
+| `page.last` | `LastPage` |
+| `page.jump` | `JumpPage` |
+| `page.mode.toggle` | `TogglePageMode` |
+| `page.mode.single` | `SetPageModeOne` |
+| `page.mode.facing` | `SetPageModeTwo` |
+| `reading.order.toggle` | `ToggleBookReadOrder` |
+| `reading.order.set` | `SetBookReadOrderLeft`, `SetBookReadOrderRight` |
+| `page.wide.toggle` | `ToggleIsSupportedWidePage` |
+| `page.divide.toggle` | `ToggleIsSupportedDividePage` |
+| `page.sort.toggle` | `ToggleSortMode` |
+| `page.sort.entry` | `SetSortModeEntry` |
+| `page.sort.filename` | `SetSortModeFileName` |
+| `view.stretch.toggle` | `ToggleStretchMode` |
+| `view.stretch.actual` | `SetStretchModeNone` |
+| `view.stretch.fit` | `SetStretchModeUniform` |
+| `view.refit` | `ViewScaleStretch` |
+| `view.pan` | `ViewScrollUp`, `ViewScrollDown`, `ViewScrollLeft`, `ViewScrollRight` |
+| `view.zoom.in` | `ViewScaleUp` |
+| `view.zoom.out` | `ViewScaleDown` |
+| `view.reset` | `ViewReset` |
+| `view.rotate.left` | `ViewRotateLeft` |
+| `view.rotate.right` | `ViewRotateRight` |
+| `view.flip.horizontal` | `ToggleViewFlipHorizontal` |
+| `view.flip.vertical` | `ToggleViewFlipVertical` |
+| `window.fullscreen` | `ToggleFullScreen`, `SetFullScreen`, `CancelFullScreen` |
+| `window.maximize` | `ToggleWindowMaximize` |
+| `window.focus.reader` | `FocusMainView` |
+| `app.close` | `CloseApplication` |
+| `panel.page-list.toggle` | `ToggleVisiblePageList` |
+| `panel.page-slider.toggle` | `ToggleVisiblePageSlider` |
+| `panel.history.toggle` | `ToggleVisibleHistoryList` |
+| `panel.filmstrip.toggle` | `ToggleVisibleFilmStrip` |
+| `panel.filmstrip.hide-toggle` | `ToggleHideFilmStrip` |
+| `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite` |
