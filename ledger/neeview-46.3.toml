@@ -3654,7 +3654,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Toggle page mode: Toggle page mode in sequance"
-tests = []
+tests = ["test:lt-core::changing_page_mode_starts_at_the_lowest_visible_ordinal", "test:lt-ui::facing_toggle_and_shift_arrows_build_the_requested_spread"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -3670,7 +3670,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.TogglePageModeReverse"

@@ -18,7 +18,7 @@ use lt_format_host::{
 use lt_raster::source::LevelSprites;
 use lt_ui::reader::{LoadedPage, ReaderView};
 
-const USAGE: &str = "Usage: lt-app <file.cbz|file.cbr>\nLeft or Page Up: previous page. Right or Page Down: next page.";
+const USAGE: &str = "Usage: lt-app <file.cbz|file.cbr>\nLeft or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.";
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);

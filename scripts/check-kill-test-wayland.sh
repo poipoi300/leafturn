@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Replays four key presses in each fixture and captures both opening pages.
+# Checks single and facing pages in both archive formats in an isolated GUI.
 # Run from the repository root after building the app and archive worker.
 set -euo pipefail
 
@@ -56,24 +56,35 @@ done
 grep -q '^ready$' "$runtime/keyboard.log"
 
 verify_page() {
-    local expected=$1 color=$2 target=$3 titles
+    local expected=$1 color=$2 target=$3 right_color=${4:-} titles
     for ((attempt=0; attempt<100; ++attempt)); do
         kill -0 "$app_pid"
         titles=$(swaymsg -rt get_tree | jq -r --argjson pid "$app_pid" '.. | objects | select(.pid? == $pid) | .name')
         if grep -Fq -- "$expected" <<< "$titles"; then
             env -i "${allow[@]}" grim -o HEADLESS-1 "$runtime/shot.png"
-            if uv run --locked python - "$runtime/shot.png" "$color" <<'PY'
+            if uv run --locked python - "$runtime/shot.png" "$color" "$right_color" <<'PY'
 from collections import Counter
 from sys import argv
 from PIL import Image
-paper = tuple(bytes.fromhex(argv[2]))
+
+colors = [tuple(bytes.fromhex(value)) for value in argv[2:] if value]
+samples: Counter = Counter()
+columns: Counter = Counter()
 with Image.open(argv[1]) as image:
-    if Counter(image.convert("RGB").get_flattened_data())[paper] < 10_000:
+    for offset, pixel in enumerate(image.convert("RGB").get_flattened_data()):
+        if pixel in colors:
+            samples[pixel] += 1
+            columns[pixel] += offset % image.width
+if any(samples[color] < 10_000 for color in colors):
+    raise SystemExit(1)
+if len(colors) == 2:
+    left, right = colors
+    if columns[left] / samples[left] >= columns[right] / samples[right]:
         raise SystemExit(1)
 PY
             then
                 if [[ -n $target ]]; then cp "$runtime/shot.png" "$target"; fi
-                printf '%s %s\n' "$expected" "$color"
+                printf '%s %s\n' "$expected" "${color}${right_color:+ $right_color}"
                 return 0
             fi
         fi
@@ -107,6 +118,18 @@ for archive in cbz cbr; do
     key Left
     verify_page "sample.$archive — 2/3 — chapter/page 2.PNG" d9e9ef ""
     key PageUp
+    verify_page "sample.$archive — 1/3 — page 10.png" ffedca ""
+    key S
+    verify_page "sample.$archive — 1–2/3 — page 10.png" d9e9ef "$out/$archive-facing.png" ffedca
+    key Shift+Right
+    verify_page "sample.$archive — 2–3/3 — chapter/page 2.PNG" eddccf "" d9e9ef
+    key Shift+Left
+    verify_page "sample.$archive — 1–2/3 — page 10.png" d9e9ef "" ffedca
+    key Right
+    verify_page "sample.$archive — 3/3 — page 10.png" eddccf ""
+    key Left
+    verify_page "sample.$archive — 1–2/3 — page 10.png" d9e9ef "" ffedca
+    key S
     verify_page "sample.$archive — 1/3 — page 10.png" ffedca ""
     swaymsg "[pid=$app_pid] kill" >/dev/null
     timeout 4s tail --pid="$app_pid" -f /dev/null

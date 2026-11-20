@@ -1080,3 +1080,10 @@ tests = [
     "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
 ]
 expected = "In facing mode, move the approached edge by one page and rebuild the frame in the movement direction. In single-page mode, move one frame."
+
+[[rules]]
+ids = ["cmd.TogglePageMode"]
+tests = [
+    "test:lt-core::changing_page_mode_starts_at_the_lowest_visible_ordinal",
+    "test:lt-ui::facing_toggle_and_shift_arrows_build_the_requested_spread",
+]

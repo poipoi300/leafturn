@@ -365,3 +365,129 @@ fn compositor_nearest_drawn_one_to_one_is_exact_at_fractional_zoom() {
     }
     assert_eq!(mismatches, 0, "1:1 presentation altered compositor output");
 }
+
+#[test]
+fn divided_reader_page_renders_only_the_selected_half() {
+    use gpui_kit::Keystroke;
+    use lt_core::book_setting::BookSetting;
+    use lt_raster::source::LevelSprites;
+    use lt_ui::reader::{LoadedPage, ReaderOptions, ReaderView};
+
+    const RED: [u8; 4] = [231, 47, 66, 255];
+    const BLUE: [u8; 4] = [46, 91, 210, 255];
+    const BG: [u8; 4] = [23, 25, 28, 255];
+
+    let mut cx = context();
+    let window = cx
+        .open_window(window_size(), |window, cx| {
+            cx.new(|cx| {
+                ReaderView::with_options(
+                    "Split".into(),
+                    ReaderOptions {
+                        book: BookSetting {
+                            divide_page: true,
+                            ..BookSetting::default()
+                        },
+                        ..ReaderOptions::default()
+                    },
+                    || {
+                        Ok((NonZeroUsize::MIN, |_| {
+                            let pixels = (0..560)
+                                .flat_map(|_| {
+                                    (0..801).flat_map(|x| if x < 400 { RED } else { BLUE })
+                                })
+                                .collect();
+                            Ok(LoadedPage {
+                                name: "Spread".into(),
+                                sprites: Arc::new(LevelSprites::from_rgba(801, 560, pixels, 1)),
+                            })
+                        }))
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("headless window opens");
+    for (key, color) in [(None, BLUE), (Some("right"), RED), (Some("left"), BLUE)] {
+        if let Some(key) = key {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            })
+            .expect("window is open");
+        }
+        for _ in 0..20 {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .expect("window is open");
+        }
+        let screenshot = capture(&mut cx, window);
+        for x in [400, 640, 880] {
+            assert_eq!(screenshot.get_pixel(x, 360).0, color, "{key:?} at {x}");
+        }
+        for x in [350, 930] {
+            assert_eq!(screenshot.get_pixel(x, 360).0, BG, "{key:?} at {x}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_page_leaves_its_side_empty_in_a_facing_frame() {
+    use gpui_kit::Keystroke;
+    use lt_raster::source::LevelSprites;
+    use lt_ui::reader::{LoadedPage, ReaderView};
+
+    const PAPER: [u8; 4] = [231, 47, 66, 255];
+    const BG: [u8; 4] = [23, 25, 28, 255];
+
+    let mut cx = context();
+    for (failed, expected) in [(0, [PAPER, BG]), (1, [BG, PAPER])] {
+        let window = cx
+            .open_window(window_size(), |window, cx| {
+                cx.new(|cx| {
+                    ReaderView::new(
+                        "Facing".into(),
+                        move || {
+                            Ok((2.try_into().unwrap(), move |index| {
+                                if index == failed {
+                                    return Err("damaged page".into());
+                                }
+                                Ok(LoadedPage {
+                                    name: "Facing page".into(),
+                                    sprites: Arc::new(LevelSprites::from_rgba(
+                                        400,
+                                        560,
+                                        PAPER.repeat(400 * 560),
+                                        1,
+                                    )),
+                                })
+                            }))
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window opens");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .expect("window is open");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_keystroke(Keystroke::parse("s").unwrap(), cx);
+        })
+        .expect("window is open");
+        for _ in 0..20 {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .expect("window is open");
+        }
+        let screenshot = capture(&mut cx, window);
+        for (x, color) in [320, 960].into_iter().zip(expected) {
+            assert_eq!(
+                screenshot.get_pixel(x, 360).0,
+                color,
+                "failed {failed} at {x}"
+            );
+        }
+    }
+}
