@@ -101,11 +101,13 @@ impl MediaClock {
     /// anchor an eighth of the way, so the clock stays smooth while the
     /// device's reported latency jitters; a large one steps.
     pub fn follow(&mut self, media_us: i64, mono: MonoUs) {
-        let error = media_us - self.now_us(mono);
-        if !self.running || error.abs() > STEP_THRESHOLD_US {
+        // The source's time comes from a worker, so no value may overflow.
+        let now = self.now_us(mono);
+        let error = media_us.saturating_sub(now);
+        if !self.running || error.unsigned_abs() > STEP_THRESHOLD_US.unsigned_abs() {
             self.anchor_media_us = media_us;
         } else {
-            self.anchor_media_us = self.now_us(mono) + error / 8;
+            self.anchor_media_us = now.saturating_add(error / 8);
         }
         self.anchor_mono_us = mono;
     }
@@ -303,6 +305,24 @@ mod tests {
         clock.start(2_000_000);
         clock.start(3_000_000);
         assert_eq!(clock.now_us(2_010_000), 1_170_000);
+    }
+
+    #[test]
+    fn a_source_reporting_extreme_times_cannot_overflow_the_clock() {
+        let mut clock = MediaClock::new();
+        clock.set(i64::MAX - 5, 0);
+        clock.start(0);
+        clock.follow(i64::MIN, 10);
+        assert_eq!(clock.now_us(10), i64::MIN);
+        clock.follow(i64::MAX, 20);
+        assert_eq!(clock.now_us(20), i64::MAX);
+        // Time keeps running from an anchor at the edge without wrapping.
+        assert_eq!(clock.now_us(u64::MAX), i64::MAX);
+        let mut stopped = MediaClock::new();
+        stopped.follow(i64::MIN, 0);
+        stopped.start(0);
+        stopped.follow(i64::MAX, 1);
+        assert_eq!(stopped.now_us(1), i64::MAX);
     }
 
     #[test]
