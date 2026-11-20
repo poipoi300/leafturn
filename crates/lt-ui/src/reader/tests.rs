@@ -15,6 +15,7 @@ fn page(index: usize) -> LoadedPage {
 
 fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
     LoadedPage {
+        pixel_aspect: 1.0,
         name: format!("page {index}"),
         sprites: Arc::new(TestCard::new(
             Pyramid::new(width, height, TileGrid::DEFAULT),
@@ -197,7 +198,7 @@ fn a_wide_neighbor_is_reused_and_divided_halves_share_one_page_model() {
         let visible = view.visible_page(0).unwrap();
         assert_eq!(visible.placement.portion, PagePortion::Right);
         assert_eq!(
-            visible.source_rect(view.frames, cx),
+            visible.geometry(view.frames, cx).source,
             Rect::new(400.5, 0.0, 801.0, 560.0)
         );
         assert_eq!(visible.model, model);
@@ -258,5 +259,38 @@ fn an_open_or_decode_error_is_visible_and_page_turns_can_recover() {
     window.read(|view, _| {
         assert_eq!(indices(view), [0]);
         assert!(view.status.is_none());
+    });
+}
+
+#[test]
+fn non_square_pixels_can_split_a_portrait_raster_without_moving_the_source_crop() {
+    let mut app = TestApp::new();
+    let window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Non-square pixels".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    divide_page: true,
+                    ..BookSetting::default()
+                },
+                ..ReaderOptions::default()
+            },
+            || {
+                Ok((NonZeroUsize::MIN, |index| {
+                    let mut page = picture(index, 400, 560);
+                    page.pixel_aspect = 1.401;
+                    Ok(page)
+                }))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, cx| {
+        let page = view.visible_page(0).unwrap();
+        assert_eq!(page.placement.portion, PagePortion::Right);
+        let geometry = page.geometry(view.frames, cx);
+        assert_eq!(geometry.source, Rect::new(200.0, 0.0, 400.0, 560.0));
+        assert_eq!(geometry.display, Rect::from_size(200.0 * 1.401, 560.0));
     });
 }

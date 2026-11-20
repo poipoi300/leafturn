@@ -134,14 +134,26 @@ impl PageFrame {
         config: FrameConfig,
         mut dimensions: impl FnMut(usize) -> Option<(u32, u32)>,
     ) -> Option<Self> {
+        Self::resolve_display(anchor, count, book, config, |index| {
+            dimensions(index).map(|(w, h)| (f64::from(w), f64::from(h)))
+        })
+    }
+
+    /// Resolves a frame using oriented display sizes, including non-square pixels.
+    #[must_use]
+    pub fn resolve_display(
+        anchor: FrameAnchor,
+        count: NonZeroUsize,
+        book: &BookSetting,
+        config: FrameConfig,
+        mut dimensions: impl FnMut(usize) -> Option<(f64, f64)>,
+    ) -> Option<Self> {
         let index = anchor.index;
         if index >= count.get() {
             return None;
         }
-        let mut wide = |index| {
-            dimensions(index)
-                .map(|(width, height)| f64::from(width) > f64::from(height) * config.wide_ratio)
-        };
+        let mut wide =
+            |index| dimensions(index).map(|(width, height)| width > height * config.wide_ratio);
         let solo = Some(Self(Content::Whole(index)));
         if book.page_mode == PageMode::SinglePage {
             return if book.divide_page && wide(index) == Some(true) {

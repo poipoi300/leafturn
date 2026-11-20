@@ -38,11 +38,15 @@ impl Camera {
     /// The view for a device-pixel viewport.
     #[must_use]
     pub fn view(&self, viewport: Rect) -> View {
+        self.view_with_aspect(viewport, 1.0)
+    }
+
+    fn view_with_aspect(&self, viewport: Rect, pixel_aspect: f64) -> View {
         let middle = viewport.center();
         View {
             source_to_device: Affine::translate(-self.center.x, -self.center.y)
                 .then(Affine::scale(
-                    self.device_per_source,
+                    self.device_per_source * pixel_aspect,
                     self.device_per_source,
                 ))
                 .then(Affine::translate(middle.x, middle.y)),
@@ -54,6 +58,8 @@ impl Camera {
 /// Budgets and presentation knobs for one page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageSettings {
+    /// Physical pixel width divided by height in the oriented source.
+    pub pixel_aspect: f64,
     /// Decoded sprites kept on the CPU, in bytes.
     pub cpu_bytes: u64,
     /// Sprites kept in each window's atlas, in bytes.
@@ -74,6 +80,7 @@ pub struct PageSettings {
 impl Default for PageSettings {
     fn default() -> Self {
         Self {
+            pixel_aspect: 1.0,
             cpu_bytes: 224 << 20,
             atlas_bytes: 256 << 20,
             upload_bytes_per_frame: 8 << 20,
@@ -483,11 +490,13 @@ impl Element for PageElement {
         let started = Instant::now();
         let scale = f64::from(window.scale_factor());
         let viewport = device_rect(bounds, scale);
-        let view = self.camera.view(viewport);
         let mut atlas = self.atlas.borrow_mut();
         let state = &mut *atlas;
         let model = self.model.read(cx);
         let settings = model.settings();
+        let view = self
+            .camera
+            .view_with_aspect(viewport, settings.pixel_aspect);
         let pyramid = model.source().pyramid().clone();
         let level =
             pyramid.select_level(view.source_per_device(), state.level, settings.hysteresis);
@@ -810,6 +819,21 @@ impl Render for PageView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_pixel_width_scales_the_page_about_its_centre() {
+        let viewport = Rect::from_size(64.0, 32.0);
+        let camera = Camera {
+            center: Point::new(8.0, 4.0),
+            device_per_source: 2.0,
+        };
+        let image = Rect::from_size(16.0, 8.0);
+        let view = camera.view_with_aspect(viewport, 2.0);
+        assert_eq!(
+            view.source_to_device.map_rect_bounds(&image),
+            Rect::new(0.0, 8.0, 64.0, 24.0)
+        );
+    }
 
     /// GPUI's `cover_bounds` arithmetic: floor the near edge and ceil the far
     /// edge of `logical * scale`, in f32.
