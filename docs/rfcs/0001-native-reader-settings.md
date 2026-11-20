@@ -1,0 +1,63 @@
+# RFC 0001 · Native reader settings
+
+Issue [#23](https://github.com/poipoi300/leafturn/issues/23) defines the first
+native settings format under [PLAN §§9 and 11](../../PLAN.md). A sparse file must
+preserve the values that Continue uses after a restart, even when the configured
+defaults change.
+
+## Version 1
+
+`settings.toml` has an integer `schema_version = 1`. These tables use the
+matching NeeView config names and case-sensitive enum spellings.
+
+| Table | Meaning | `default_source` |
+| --- | --- | --- |
+| `BookSetting` | Values from the current or most recently opened book | `neeview-46.3-book-setting-config` |
+| `BookSettingDefault` | Configured template for opening books | `neeview-46.3-book-setting-config` |
+| `BookSettingPolicy` | Per-field source for a book being opened | `neeview-46.3-book-setting-policy-config` |
+
+A missing table uses its version 1 source. Each present table names its source.
+The writer includes all three source declarations and writes only values that
+differ from the table's baseline. The two book-value tables resolve omissions
+independently, so changing the configured template cannot change the persisted
+current values. The baselines come from the pinned NeeView 46.3 initializers
+already modeled in `lt-core`. History's compact `Props` format and the command
+binding presets have their own defaults.
+
+The book-value keys are `PageMode`, `BookReadOrder`, `IsSupportedDividePage`,
+`IsSupportedSingleFirstPage`, `IsSupportedSingleLastPage`, `IsSupportedWidePage`,
+`IsRecursiveFolder`, `SortMode`, `AutoRotate`, `BaseScale` and `EffectProfileId`.
+`BaseScale` must be finite and positive. The policy table has the same keys plus
+`Page`, which accepts `Default`, `RestoreOrDefault` and
+`RestoreOrDefaultReset`. Other policy fields also accept `Continue` and
+`RestoreOrContinue`. Reading position belongs to per-book memory.
+
+At the settings boundary for opening a book, pass the resolved template, current
+values, optional remembered book values and the recursion hint to
+`BookSettingPolicy::mix`. Callers record current values after a successful
+open or an explicit settings change. The archive prototype retains its current
+interface. Reader presentation, open routing and history persistence consume
+this contract in their respective issues.
+
+## Validation and recovery
+
+Report syntax errors, unsupported versions and default sources, unknown keys,
+recognized retired keys and invalid values. A failed load leaves the original
+bytes in place. When a previous-good copy is valid, load it and report the
+primary failure. Saving while the primary is invalid fails so it remains
+available for correction. After the primary is corrected or moved aside, the
+store can save again.
+
+Store `settings.toml.previous` beside the primary. Stage and sync complete files
+in that directory, atomically replace the previous copy with the readable
+primary, then atomically replace the primary. An interrupted save leaves either
+the old or the new complete primary and a recoverable previous copy when one
+exists. Future migrations must be ordered by schema version and preserve the old
+file on any failed step. Version 1 has no predecessor.
+
+## Compatibility
+
+The native settings tests exercise persisted defaults and recovery. NeeView
+`UserSetting.json` importer evidence continues to come from the existing
+fixtures. Full converter and real-profile coverage stays in
+[#6](https://github.com/poipoi300/leafturn/issues/6).
