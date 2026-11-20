@@ -1,14 +1,5 @@
-//! Host byte sources and per-session read metering.
-//!
-//! `lt-source` (spike C) owns the host's positional reads, with its own
-//! `lt_source::ByteSource`: `io::Result` reads, a seek class, no descriptor.
-//! It does not implement this crate's provider-facing [`ByteSource`], whose
-//! typed `ReadError` and read-only `descriptor()` mirror the WIT. Until an
-//! adapter in this module wraps `lt_source::ByteSource` (forwarding the
-//! descriptor of `lt_source::FileSource`, which does not expose one yet),
-//! [`FileSource`] and [`MemorySource`] adapt files and buffers directly.
+//! Provider-facing byte sources and per-session read metering.
 
-use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,8 +16,7 @@ fn check_len(buf: &[u8]) -> Result<(), ReadError> {
 /// A read-only file.
 #[derive(Debug)]
 pub struct FileSource {
-    file: File,
-    len: u64,
+    inner: lt_source::FileSource,
 }
 
 impl FileSource {
@@ -36,34 +26,25 @@ impl FileSource {
     ///
     /// The open or metadata failure.
     pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Self { file, len })
+        Ok(Self {
+            inner: lt_source::FileSource::open(path)?,
+        })
     }
 }
 
 impl ByteSource for FileSource {
     fn len(&self) -> Option<u64> {
-        Some(self.len)
+        lt_source::ByteSource::len(&self.inner)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
         check_len(buf)?;
         let mut filled = 0;
         while filled < buf.len() {
-            #[cfg(unix)]
-            let read = std::os::unix::fs::FileExt::read_at(
-                &self.file,
-                &mut buf[filled..],
-                offset + filled as u64,
-            );
-            #[cfg(windows)]
-            let read = std::os::windows::fs::FileExt::seek_read(
-                &self.file,
-                &mut buf[filled..],
-                offset + filled as u64,
-            );
-            match read {
+            let position = offset
+                .checked_add(filled as u64)
+                .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
+            match lt_source::ByteSource::read_at(&self.inner, position, &mut buf[filled..]) {
                 Ok(0) => break,
                 Ok(count) => filled += count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -75,7 +56,7 @@ impl ByteSource for FileSource {
 
     #[cfg(unix)]
     fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        Some(std::os::fd::AsFd::as_fd(&self.file))
+        Some(self.inner.descriptor())
     }
 }
 
@@ -232,8 +213,13 @@ mod tests {
     #[test]
     fn io_failures_are_reported() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let mut source = FileSource::open(file.path()).unwrap();
-        source.file = File::options().write(true).open(file.path()).unwrap();
+        let write_only = std::fs::File::options()
+            .write(true)
+            .open(file.path())
+            .unwrap();
+        let source = FileSource {
+            inner: lt_source::FileSource::from_file(write_only).unwrap(),
+        };
         assert!(matches!(
             source.read_at(0, &mut [0; 4]),
             Err(ReadError::Io(_))

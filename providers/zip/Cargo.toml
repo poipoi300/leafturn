@@ -17,3 +17,4 @@ crc32fast = "1.5"
 encoding_rs = "0.8"
 flate2 = "1.1"
 lt-source.workspace = true
+lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }

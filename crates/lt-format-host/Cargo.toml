@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
+lt-source.workspace = true
+encoding_rs = "0.8"
 sha2 = "0.11.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
@@ -18,6 +20,8 @@ memmap2 = "0.9.12"
 rustix = { version = "1.1.6", features = ["event", "fs", "process", "std", "time"] }
 
 [dev-dependencies]
+lt-provider-zip.workspace = true
+lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
 wasmtime = { version = "50.0.2", default-features = false, features = ["wat"] }
 
 [lints]

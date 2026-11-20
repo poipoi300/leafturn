@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use lt_format_api::{
-    ByteSource, FormatProvider, MAX_PROBE_HEAD, ProbeResult, ProviderError, Session,
+    ByteSource, FormatProvider, MAX_PROBE_HEAD, MediaClass, ProbeResult, ProviderError, Session,
 };
 
 /// How a provider executes.
@@ -125,6 +125,19 @@ impl Registry {
     /// Probe failures since the last call, for "Open with" diagnostics.
     pub fn take_probe_failures(&mut self) -> Vec<(String, ProviderError)> {
         std::mem::take(&mut self.probe_failures)
+    }
+
+    /// Whether an installed provider lists this extension for the media class.
+    #[must_use]
+    pub fn supports_extension(&self, media: MediaClass, extension: &str) -> bool {
+        self.entries.values().any(|entry| {
+            let info = entry.provider.info();
+            info.media.contains(&media)
+                && info
+                    .extensions
+                    .iter()
+                    .any(|ext| ext.eq_ignore_ascii_case(extension))
+        })
     }
 
     /// Probes every provider and orders those that claim `head`.
