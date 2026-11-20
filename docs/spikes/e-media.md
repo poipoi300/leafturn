@@ -53,6 +53,7 @@ protocol (PLAN's own words) and shared memory plus unsolicited events do not map
 | `Flushed{generation}` (new) | acknowledges that the worker adopted the seek's generation (it is not a statement that the flush has finished downstream); the host uses it for latency accounting |
 | `FlushComplete{generation}` (FFmpeg, wire revision 2) | the demuxer has completed the seek and every running video, audio and subtitle decoder has cleared its old state. Superseded seeks may be coalesced |
 | `AudioEnded{generation}` (new) | the worker has delivered the last PCM record of the generation. Without it a host that waits on audio to start the clock stalls on a clip whose audio is shorter than its video |
+| `AudioGap{generation}` (FFmpeg, wire revision 3) | a full video packet queue can prevent the demuxer from finding further PCM or EOF for an audio track of unknown duration. The host may advance on monotonic time for this generation. Subsequent PCM still drives the clock |
 | `SelectTrack`, `Subtitle{start,end,text}`, `Stats` (new) | track switching, host-painted subtitle cues, diagnostics |
 
 Not implemented: `SetRate` for streams with audio (the host clock scales, but no backend resamples audio),
@@ -417,9 +418,24 @@ writer per slot; replies and events share one send lock and events wait for `Bou
 the audio no longer stalls the clock (`AudioEnded`); post-bind writes time out; generations are assigned and
 sent under one lock; timestamps saturate; queued cues are bounded; decoded subtitles are freed; libmpv's
 handle drops before its callbacks; and FFmpeg refuses to open files named by a playlist inside a source (a
-mutation check showed an HLS playlist did open them before the fix). A second review round found two more: the reader's starting cursor, copied from shared memory before `Bound`, was not checked for alignment (now rejected as corruption), and the FFmpeg worker noticed the audio's end only at the container's end of file, which a seek into a long video-only tail never reaches while the video waits for the clock (a test with a 4 s audio track under 60 s of video stood still before the fix; the worker now sends `AudioEnded` at the seek when the container gives the audio stream's end, and the case runs against every backend; a container that gives no stream duration still relies on end of file, which is a follow-up). Declined: copying peer-writable pixels
+mutation check showed an HLS playlist did open them before the fix). A second review round found two more: the reader's starting cursor, copied from shared memory before `Bound`, was not checked for alignment (now rejected as corruption), and the FFmpeg worker noticed the audio's end only at the container's end of file, which a seek into a long video-only tail never reaches while the video waits for the clock (a test with a 4 s audio track under 60 s of video stood still before the fix; the worker now sends `AudioEnded` at the seek when the container gives the audio stream's end, and the case runs against every backend; a container that gives no stream duration still relies on end of file, which was addressed in the follow-up below). Declined: copying peer-writable pixels
 into host memory before exposing them (they are only pixels, nothing is derived from them) and treating the
 sink's 100 ms buffered tail after a pause as a sound leak. After the fixes the three backends were rerun for
 120 s each, windowed, in the private sway (`data/rerun-after-review/`): due-frame drops 0.083% (FFmpeg), 0.055%
 (GStreamer) and 0.139% (libmpv), every audio check on `agent-test`. These are short smoke runs, not a
 repeat of the 10-minute gate, whose numbers above predate the fixes and stand as measured then.
+
+
+### Audio tracks without a declared duration
+
+FFmpeg waits for PCM when playback starts or seeks. If the selected audio track has no declared end
+and the bounded video packet queue fills, the worker sends one `AudioGap` for the current generation
+before blocking on the queue. The host can then advance video on monotonic time through the gap.
+Pause still freezes playback, and a new seek or track selection starts its own wait for audio.
+Any subsequent PCM drives the clock again. The file reaches `Ended` through the normal decoder drain at EOF.
+
+The regression fixture is generated from FFmpeg lavfi geometry and a sine wave under the workspace's
+MIT OR Apache-2.0 licence. It has 9 s of 300 fps video and 1 s of PCM starting at 3 s in Matroska.
+The test checks `ffprobe` reports the audio stream duration as `N/A`, seeks into the silent tail,
+plays back across the initial gap to the tone, and seeks near EOF to check termination. Both gaps
+exceed the 600-packet video queue, so the test exercises backpressure on a small local file.

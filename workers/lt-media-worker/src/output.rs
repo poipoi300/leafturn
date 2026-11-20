@@ -422,12 +422,22 @@ impl Output {
     /// Says no more audio will come for `generation`, unless it is stale, so
     /// the host stops waiting for PCM and runs the clock on host time.
     pub fn audio_ended(&self, generation: u32) {
+        self.audio_clock_event(generation, StreamWorker::AudioEnded { generation });
+    }
+
+    /// Lets the host run through a possible gap without declaring audio EOF.
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn audio_gap(&self, generation: u32) {
+        self.audio_clock_event(generation, StreamWorker::AudioGap { generation });
+    }
+
+    fn audio_clock_event(&self, generation: u32, event: StreamWorker) {
         if !self.wait_open() {
             return;
         }
         let channel = lock(&self.inner.send);
         if generation == self.generation() {
-            self.send(&channel, &StreamWorker::AudioEnded { generation });
+            self.send(&channel, &event);
         }
     }
 

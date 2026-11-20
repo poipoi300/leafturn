@@ -220,6 +220,88 @@ fn an_audio_only_source_at_another_rate_and_layout_plays_converted() {
     assert_eq!(AUDIO.channels, 2);
 }
 
+/// Generated lavfi geometry and a sine wave, licensed MIT OR Apache-2.0.
+#[test]
+fn video_crosses_gaps_and_resumes_pcm_when_audio_duration_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    // More than VIDEO_BOUNDS packets follow the seek: a frozen clock fills
+    // the video queue and prevents the demuxer from reaching EOF.
+    let path = ffmpeg(
+        dir.path(),
+        "short-audio.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x96:rate=300:duration=9",
+            "-itsoffset",
+            "3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-g",
+            "30",
+            "-c:a",
+            "pcm_s16le",
+        ],
+    );
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    assert_eq!(String::from_utf8(probe.stdout).unwrap().trim(), "N/A");
+
+    let (session, captured) = UNDER.start_file(&path, 160, 96, true);
+    let generation = session.seek(5_000_000, SeekMode::Exact).unwrap();
+    session.play().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(frame) = session.next_frame() {
+            assert_eq!(frame.generation(), generation);
+            if frame.pts_us() >= 5_200_000 {
+                break;
+            }
+        }
+        assert!(session.error().is_none(), "{:?}", session.error());
+        assert!(
+            Instant::now() < deadline,
+            "video stalled at {} us",
+            session.clock_us()
+        );
+        session.wait_activity(Duration::from_millis(3));
+    }
+    assert!(captured.lock().unwrap().is_empty());
+    // The same track has a gap at the start. Later PCM must still play in
+    // this generation, even after backpressure let the video advance.
+    session.seek(0, SeekMode::Exact).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while captured.lock().unwrap().len() < 48_000 {
+        assert!(
+            Instant::now() < deadline,
+            "audio did not resume after seeking back"
+        );
+        drop(session.next_frame());
+        session.wait_activity(Duration::from_millis(3));
+    }
+    assert!(plays_tone(&captured.lock().unwrap(), 440.0));
+    session.seek(8_500_000, SeekMode::Exact).unwrap();
+    play_to_the_end(&session);
+}
+
 #[test]
 fn pictures_with_alpha_come_out_opaque() {
     let dir = tempfile::tempdir().unwrap();

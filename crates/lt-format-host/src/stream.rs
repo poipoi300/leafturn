@@ -386,9 +386,9 @@ struct State {
     /// Audio decides when the clock starts: it stays stopped until the first
     /// chunk of the generation reaches the sink.
     waiting_audio: bool,
-    /// The worker said no more audio comes for this generation, so the clock
-    /// no longer waits for it.
-    audio_ended: bool,
+    /// Audio ended or an undated audio track may have a gap. PCM still
+    /// disciplines the clock whenever it reaches the sink.
+    audio_optional: bool,
     /// A keyframe seek sets the clock from the first frame that arrives.
     anchor_on_first_frame: bool,
     cue: Vec<Cue>,
@@ -432,7 +432,7 @@ impl Shared {
     /// Whether the clock starts only when audio reaches the sink or the
     /// worker reports its position.
     fn waits_for_a_source(&self, state: &State) -> bool {
-        (state.audio_on && !state.audio_ended) || self.master == ClockMaster::Worker
+        (state.audio_on && !state.audio_optional) || self.master == ClockMaster::Worker
     }
 
     fn send(&self, message: &StreamHost) -> Result<(), StreamError> {
@@ -590,13 +590,13 @@ impl Shared {
                     self.violation("more subtitle cues ahead of the clock than any queue holds");
                 }
             }
-            StreamWorker::AudioEnded { generation } => {
+            StreamWorker::AudioEnded { generation } | StreamWorker::AudioGap { generation } => {
                 let mono = self.mono_us();
                 let mut state = lock(&self.state);
                 if generation != state.generation {
                     return;
                 }
-                state.audio_ended = true;
+                state.audio_optional = true;
                 if state.waiting_audio {
                     state.waiting_audio = false;
                     if state.playing {
@@ -903,7 +903,7 @@ impl MediaSession {
                 playing: false,
                 audio_on: audio_active,
                 waiting_audio: audio_active,
-                audio_ended: false,
+                audio_optional: false,
                 anchor_on_first_frame: false,
                 cue: Vec::new(),
                 ended: false,
@@ -1068,7 +1068,7 @@ impl MediaSession {
             state.generation = generation;
             let flushed = state.scheduler.start_generation(generation);
             state.ended = false;
-            state.audio_ended = false;
+            state.audio_optional = false;
             state.cue.clear();
             state.anchor_on_first_frame = mode == SeekMode::Keyframe;
             state.clock.set(pts_us, mono);
