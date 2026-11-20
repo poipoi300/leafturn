@@ -152,6 +152,15 @@ struct Player {
     wake: Arc<Wake>,
 }
 
+/// A handle with the stream registration it calls into, from the moment the
+/// registration exists. Fields drop in order, so the handle is destroyed (and
+/// mpv stops calling the callbacks) before their user data is freed, on every
+/// way out of `open`, not only the one that builds a [`Player`].
+struct Opening {
+    handle: Handle,
+    protocol: Box<stream_cb::Registered>,
+}
+
 /// What `open` learned.
 struct Loaded {
     info: MediaInfo,
@@ -488,26 +497,33 @@ impl Backend for Mpv {
         configure(&handle).map_err(setup)?;
         let name = CString::new(PROTOCOL).expect("the scheme has no NUL");
         // SAFETY: the handle is valid and the registration is kept in
-        // `Player`, which drops it after the handle.
+        // `Opening`, then `Player`, which drop it after the handle.
         let protocol = unsafe { stream_cb::Registered::register(handle.as_ptr(), &name, source) }
             .map_err(|code| setup(MpvError(code)))?;
-        handle.initialize().map_err(setup)?;
-        handle.request_log("error").map_err(setup)?;
-        handle
+        let opening = Opening { handle, protocol };
+        opening.handle.initialize().map_err(setup)?;
+        opening.handle.request_log("error").map_err(setup)?;
+        opening
+            .handle
             .observe(OBSERVE_SUBTITLE, "sub-text")
             .map_err(setup)?;
-        handle.observe(OBSERVE_EOF, "eof-reached").map_err(setup)?;
+        opening
+            .handle
+            .observe(OBSERVE_EOF, "eof-reached")
+            .map_err(setup)?;
         let wake = Arc::new(Wake::default());
-        let render = RenderContext::software(&handle, Arc::clone(&wake)).map_err(setup)?;
-        handle
+        let render = RenderContext::software(&opening.handle, Arc::clone(&wake)).map_err(setup)?;
+        opening
+            .handle
             .command(&["loadfile", &url_for(name_hint)])
             .map_err(|error| map_error(error, ""))?;
-        let loaded = wait_for_load(&handle)?;
+        let loaded = wait_for_load(&opening.handle)?;
         // SAFETY: `Player` keeps `wake` alive past the handle it is
         // registered with, by field order.
-        unsafe { handle.set_wakeup(&wake) };
+        unsafe { opening.handle.set_wakeup(&wake) };
         let info = loaded.info.clone();
         self.loaded = Some(loaded);
+        let Opening { handle, protocol } = opening;
         self.player = Some(Arc::new(Player {
             render,
             handle,
