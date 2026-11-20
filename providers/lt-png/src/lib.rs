@@ -67,8 +67,8 @@ impl FormatProvider for PngProvider {
         if head[..read] != SIGNATURE {
             return Err(ProviderError::Unsupported);
         }
-        let description = {
-            let reader = decoder(&*source).read_info().map_err(map_error)?;
+        let (description, pixel_aspect) = {
+            let reader = bounded_reader(&*source, None)?;
             let info = reader.info();
             let alpha = if info.color_type.samples() == 4
                 || info.color_type == ColorType::GrayscaleAlpha
@@ -78,26 +78,34 @@ impl FormatProvider for PngProvider {
             } else {
                 AlphaMode::Opaque
             };
-            Description {
-                width: info.width,
-                height: info.height,
-                format: PixelFormat::Rgba8,
-                alpha,
-                frames: Vec::new(),
-                page_count: 0,
-                orientation: 0,
-                icc_profile: info.icc_profile.as_ref().map(|profile| profile.to_vec()),
-                modes: DecodeModes {
-                    full: true,
-                    scaled: false,
-                    region: true,
+            let pixel_aspect = info.pixel_dims.and_then(|density| {
+                // Density is pixels per unit, the reciprocal of pixel size.
+                Some((density.yppu.try_into().ok()?, density.xppu.try_into().ok()?))
+            });
+            (
+                Description {
+                    width: info.width,
+                    height: info.height,
+                    format: PixelFormat::Rgba8,
+                    alpha,
+                    frames: Vec::new(),
+                    page_count: 0,
+                    orientation: 0,
+                    icc_profile: info.icc_profile.as_ref().map(|profile| profile.to_vec()),
+                    modes: DecodeModes {
+                        full: true,
+                        scaled: false,
+                        region: true,
+                    },
+                    peak_working_set: working_set(info.width, info.height, info.interlaced),
                 },
-                peak_working_set: working_set(info.width, info.height, info.interlaced),
-            }
+                pixel_aspect,
+            )
         };
         Ok(Box::new(PngSession {
             source,
             description,
+            pixel_aspect,
         }))
     }
 }
@@ -121,6 +129,23 @@ fn decoder(source: &dyn ByteSource) -> Decoder<SourceReader<'_>> {
     decoder
 }
 
+fn bounded_reader(
+    source: &dyn ByteSource,
+    expected: Option<(u32, u32)>,
+) -> Result<png::Reader<SourceReader<'_>>, ProviderError> {
+    let mut decoder = decoder(source);
+    let header = decoder.read_header_info().map_err(map_error)?;
+    if header.width > 16_384 || header.height > 16_384 {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+    }
+    if expected.is_some_and(|shape| shape != (header.width, header.height)) {
+        return Err(ProviderError::Corrupt(
+            "PNG dimensions changed after open".into(),
+        ));
+    }
+    decoder.read_info().map_err(map_error)
+}
+
 fn map_error(error: DecodingError) -> ProviderError {
     match error {
         DecodingError::IoError(io) => match io
@@ -140,11 +165,16 @@ fn map_error(error: DecodingError) -> ProviderError {
 struct PngSession {
     source: Box<dyn ByteSource>,
     description: Description,
+    pixel_aspect: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
 }
 
 impl Session for PngSession {
     fn describe(&mut self) -> Result<Description, ProviderError> {
         Ok(self.description.clone())
+    }
+
+    fn pixel_aspect(&self) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
+        self.pixel_aspect
     }
 
     fn decode(
@@ -166,7 +196,7 @@ impl Session for PngSession {
         if request.index != 0 {
             return Err(ProviderError::Unsupported);
         }
-        let mut reader = decoder(&*self.source).read_info().map_err(map_error)?;
+        let mut reader = bounded_reader(&*self.source, Some((width, height)))?;
         let (color, depth) = reader.output_color_type();
         let samples = match (color, depth) {
             (ColorType::Rgba, BitDepth::Eight) => 4,

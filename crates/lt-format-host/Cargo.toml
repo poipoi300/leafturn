@@ -34,6 +34,7 @@ memmap2 = "0.9.12"
 rustix = { version = "1.1.6", features = ["event", "fs", "process", "std", "time"] }
 
 [dev-dependencies]
+lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
 lt-provider-zip.workspace = true
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
 tempfile = "3.27.0"

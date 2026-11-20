@@ -31,7 +31,7 @@ def generate(path):
         "page.bmp": encode(page, "BMP"),
         "turn.tiff": encode(page, "TIFF", tiffinfo={274: 6}),
         "page.webp": encode(page, "WEBP", lossless=True),
-        "page.ico": encode(page, "ICO", sizes=[page.size]),
+        "page.ico": encode(page.convert("RGBA"), "ICO", sizes=[page.size]),
         "page.dds": encode(page, "DDS", pixel_format="DXT1"),
         "page.qoi": encode(page, "QOI"),
         "animated.webp": encode(page, "WEBP", lossless=True, **animation),

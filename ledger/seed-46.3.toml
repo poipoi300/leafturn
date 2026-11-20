@@ -1087,3 +1087,16 @@ tests = [
     "test:lt-core::changing_page_mode_starts_at_the_lowest_visible_ordinal",
     "test:lt-ui::facing_toggle_and_shift_arrows_build_the_requested_spread",
 ]
+
+[[rules]]
+ids = [
+    "cfg.Image.Standard.SupportFileTypesAdd",
+    "cfg.Image.Standard.SupportFileTypesExcept",
+    "cfg.Image.Standard.IsAspectRatioEnabled",
+    "cfg.Performance.MaximumSize",
+    "cfg.Performance.IsLimitSourceSize",
+]
+tests = [
+    "test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect",
+    "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation",
+]

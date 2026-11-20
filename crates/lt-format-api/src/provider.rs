@@ -107,6 +107,12 @@ pub trait Session: Send {
     /// Typed failures.
     fn describe(&mut self) -> Result<Description, ProviderError>;
 
+    /// Physical pixel width and height in source coordinates, when provided
+    /// by a native decoder. The current component contract assumes square pixels.
+    fn pixel_aspect(&self) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
+        None
+    }
+
     /// Writes the requested output into `sink`.
     ///
     /// # Errors
