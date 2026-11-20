@@ -1,0 +1,19 @@
+== ffmpeg h2160p30 2026-11-19T17:36:22-05:00
+isolated: pid 2386589 on /tmp/lte.FUcFsD (wayland, 3840x2160, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+== ffmpeg h2160p60 2026-11-19T17:37:17-05:00
+isolated: pid 2386998 on /tmp/lte.Q6yCTH (wayland, 3840x2160, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+== gstreamer h2160p30 2026-11-19T17:38:12-05:00
+isolated: pid 2387337 on /tmp/lte.oVtyvF (wayland, 3840x2160, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+== gstreamer h2160p60 2026-11-19T17:39:08-05:00
+isolated: pid 2387681 on /tmp/lte.vB7is9 (wayland, 3840x2160, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+== mpv h2160p30 2026-11-19T17:40:03-05:00
+isolated: pid 2388065 on /tmp/lte.R64mZ8 (wayland, 3840x2160, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+== mpv h2160p60 2026-11-19T17:40:58-05:00
+isolated: pid 2388388 on /tmp/lte.n3lmuh (wayland, 3840x2160, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+== done 2026-11-19T17:41:53-05:00

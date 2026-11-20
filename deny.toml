@@ -32,6 +32,19 @@ allow = [
     "ISC", "MIT", "MPL-2.0", "Unicode-3.0", "Zlib",
 ]
 
+# 2026-11-19, spike E. The media worker's binding crates carry licences the
+# allow-list excludes. Each exception names one crate and one licence, and
+# only the optional media worker (a separable pack, PLAN §11) links them.
+# WTFPL places no condition on use or redistribution. LGPL-2.1 asks that a
+# recipient can relink: the worker ships as its own executable with the
+# crate's source available, and libmpv2-sys is replaceable by a short FFI
+# layer if the libmpv backend is chosen and that obligation is unwelcome.
+exceptions = [
+    { crate = "ffmpeg-next", allow = ["WTFPL"] },
+    { crate = "ffmpeg-sys-next", allow = ["WTFPL"] },
+    { crate = "libmpv2-sys", allow = ["LGPL-2.1"] },
+]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

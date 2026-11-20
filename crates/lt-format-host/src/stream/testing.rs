@@ -1,0 +1,272 @@
+//! An in-process stand-in for a media worker, for tests of everything that
+//! sits on a [`crate::stream::MediaSession`] without starting a codec.
+//!
+//! It answers the handshake, then delivers the conformance picture frame by
+//! frame into the slots the host releases, and restarts at the right frame on
+//! a seek, under the seek's generation.
+
+use std::os::unix::net::UnixStream;
+use std::thread::JoinHandle;
+
+use lt_format_api::ProviderError;
+use lt_format_api::stream::{
+    BoundInfo, FrameArena, FrameLayout, FrameMeta, MediaInfo, SLOTS, STREAM_PROTOCOL, StreamHost,
+    StreamWorker, pattern,
+};
+use lt_format_api::transport::Channel;
+
+/// What the scripted worker plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Script {
+    /// Frames in the clip.
+    pub frames: u32,
+    /// Frames per second.
+    pub fps: u32,
+    /// Picture width.
+    pub width: u32,
+    /// Picture height.
+    pub height: u32,
+    /// Report a corrupt stream instead of delivering this frame.
+    pub fail_at: Option<u32>,
+}
+
+impl Script {
+    /// A 640×360 clip at 30 fps.
+    #[must_use]
+    pub const fn new(frames: u32) -> Self {
+        Self {
+            frames,
+            fps: 30,
+            width: 640,
+            height: 360,
+            fail_at: None,
+        }
+    }
+
+    /// The same clip, failing when it reaches frame `at`.
+    #[must_use]
+    pub const fn failing_at(mut self, at: u32) -> Self {
+        self.fail_at = Some(at);
+        self
+    }
+
+    fn pts_us(&self, index: u32) -> i64 {
+        i64::from(index) * 1_000_000 / i64::from(self.fps)
+    }
+
+    /// The frame that covers `pts_us`: the last one that starts at or before
+    /// it, with start times rounded down to the microsecond.
+    fn index_at(&self, pts_us: i64) -> u32 {
+        let pts_us = pts_us.max(0);
+        let mut index = u32::try_from(pts_us * i64::from(self.fps) / 1_000_000).unwrap_or(u32::MAX);
+        while self.pts_us(index.saturating_add(1)) <= pts_us && index < u32::MAX {
+            index += 1;
+        }
+        index
+    }
+}
+
+/// Serves `script` on `theirs` until the host closes the connection.
+pub fn scripted_worker(theirs: UnixStream, script: Script) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let channel = Channel::new(theirs);
+        let (hello, _) = channel.recv::<StreamHost>(None).expect("hello arrives");
+        let StreamHost::Hello { backend, .. } = hello else {
+            panic!("hello expected");
+        };
+        let ack = StreamWorker::HelloAck {
+            protocol: STREAM_PROTOCOL,
+            backend,
+            library: "scripted".into(),
+        };
+        channel.send(&ack, &[]).expect("ack sends");
+        let _ = channel.recv::<StreamHost>(None).expect("open arrives");
+        let info = MediaInfo {
+            container: "scripted".into(),
+            duration_us: Some(script.pts_us(script.frames)),
+            width: script.width,
+            height: script.height,
+            frame_rate_milli: script.fps * 1000,
+            seekable: true,
+            tracks: Vec::new(),
+        };
+        channel
+            .send(&StreamWorker::Opened(Ok(info)), &[])
+            .expect("info sends");
+        let (bind, mut fds) = channel.recv::<StreamHost>(None).expect("bind arrives");
+        let StreamHost::Bind(caps) = bind else {
+            panic!("bind expected");
+        };
+        let layout =
+            FrameLayout::new(caps.max_width, caps.max_height, SLOTS).expect("a layout fits");
+        let arena = FrameArena::map(&fds.pop().expect("an arena"), layout).expect("it maps");
+        let bound = BoundInfo {
+            slots: SLOTS,
+            row_stride: layout.row_stride(),
+        };
+        channel
+            .send(&StreamWorker::Bound(Ok(bound)), &[])
+            .expect("bound sends");
+        let stride = layout.row_stride() as usize;
+        let (width, height) = (
+            script.width.min(caps.max_width),
+            script.height.min(caps.max_height),
+        );
+        let mut free: Vec<u32> = (0..SLOTS).rev().collect();
+        let (mut generation, mut next) = (0, 0);
+        let deliver = |free: &mut Vec<u32>, generation: u32, next: &mut u32| {
+            while *next < script.frames {
+                if script.fail_at == Some(*next) {
+                    let failure = StreamWorker::Failed(ProviderError::Corrupt("scripted".into()));
+                    let _ = channel.send(&failure, &[]);
+                    return;
+                }
+                let Some(slot) = free.pop() else {
+                    return;
+                };
+                let flash = next.is_multiple_of(script.fps);
+                // SAFETY: `slot` came off this worker's free list, so the
+                // worker owns it until the `FrameReady` below.
+                unsafe {
+                    arena.with_slot_mut(slot, |bytes| {
+                        pattern::draw(bytes, stride, width, height, *next, flash);
+                    })
+                }
+                .expect("the slot exists");
+                let meta = FrameMeta {
+                    generation,
+                    slot,
+                    pts_us: script.pts_us(*next),
+                    duration_us: script.pts_us(*next + 1) - script.pts_us(*next),
+                    width,
+                    height,
+                };
+                if channel.send(&StreamWorker::FrameReady(meta), &[]).is_err() {
+                    return;
+                }
+                *next += 1;
+            }
+        };
+        loop {
+            match channel.recv::<StreamHost>(None) {
+                Ok((StreamHost::Play, _)) => deliver(&mut free, generation, &mut next),
+                Ok((StreamHost::Release { slot }, _)) => {
+                    free.push(slot);
+                    deliver(&mut free, generation, &mut next);
+                }
+                Ok((
+                    StreamHost::Seek {
+                        generation: wanted,
+                        pts_us,
+                        ..
+                    },
+                    _,
+                )) => {
+                    generation = wanted;
+                    next = script.index_at(pts_us);
+                    let _ = channel.send(&StreamWorker::Flushed { generation }, &[]);
+                    deliver(&mut free, generation, &mut next);
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use lt_format_api::stream::{BackendKind, ClockMaster, SeekMode, StreamCaps};
+
+    use super::*;
+    use crate::stream::{MediaSession, StreamSource, StreamSpec};
+
+    fn start(script: Script) -> (MediaSession, JoinHandle<()>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let worker = scripted_worker(theirs, script);
+        let caps = StreamCaps {
+            max_width: 640,
+            max_height: 360,
+            max_fps: 0,
+            audio: None,
+            audio_lead_ms: 0,
+            clock: ClockMaster::Host,
+        };
+        let source = StreamSource::from_span(tempfile::tempfile().unwrap(), 0, 0, None).unwrap();
+        let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        (
+            MediaSession::attach(&spec, ours, &source, caps, None).unwrap(),
+            worker,
+        )
+    }
+
+    fn counter(session: &MediaSession) -> u32 {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(lease) = session.next_frame() {
+                return pattern::frame_index(
+                    lease.pixels(),
+                    lease.stride(),
+                    lease.width(),
+                    lease.height(),
+                )
+                .unwrap();
+            }
+            assert!(Instant::now() < until, "no frame");
+            session.wait_activity(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_script_plays_in_order_and_restarts_at_a_seek() {
+        let script = Script::new(300);
+        let (session, worker) = start(script);
+        assert_eq!(session.info().duration_us, Some(10_000_000));
+        session.play().unwrap();
+        let first = counter(&session);
+        assert!(first < 3);
+        session.seek(5_000_000, SeekMode::Exact).unwrap();
+        assert_eq!(counter(&session), 150);
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_failing_script_reports_a_corrupt_stream() {
+        let (session, worker) = start(Script::new(100).failing_at(2));
+        session.play().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while session.error().is_none() {
+            assert!(Instant::now() < until, "the failure never arrived");
+            session.wait_activity(Duration::from_millis(2));
+        }
+        assert_eq!(
+            session.error(),
+            Some(ProviderError::Corrupt("scripted".into()))
+        );
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_script_ends_after_its_last_frame() {
+        let (session, worker) = start(Script::new(3));
+        session.play().unwrap();
+        let mut last = 0;
+        let until = Instant::now() + Duration::from_secs(5);
+        while last < 2 {
+            assert!(Instant::now() < until);
+            last = counter(&session);
+        }
+        assert_eq!(Script::new(3).index_at(-5), 0);
+        // A start time rounded down to the microsecond still selects its frame.
+        let script = Script::new(3000);
+        assert_eq!(script.index_at(script.pts_us(1289)), 1289);
+        assert_eq!(script.index_at(script.pts_us(1289) - 1), 1288);
+        drop(session);
+        worker.join().unwrap();
+    }
+}

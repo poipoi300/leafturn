@@ -1,0 +1,25 @@
+== ffmpeg storm 2026-11-20T13:07:14-05:00
+{"seeks":200,"shown":30,"violations":0,"first":null,"settled_on_target":true,"final_frame":463,"final_generation":200,"last_seek_generation":200,"window_frames":30}
+
+== ffmpeg smoke 2026-11-20T13:07:16-05:00
+isolated: pid 525290 on /tmp/lte.2qnOKl (wayland, 2560x1440, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+{"/tmp/claude-1000/-home-Tommy--t3-worktrees-leafturn-spike-e-media-7e553d0eb1ef5972/eb7467ef-d58e-4af4-aa98-4d483f48f0b9/scratchpad/smoke-out/ffmpeg/gate/probe.jsonl":{"seconds":120,"shown":3603,"missing":1,"miss_ratio":0.0002774694783573807,"due_drop_ratio":0.0008319467554076539,"lateness_ms":{"n":3603,"p50":8.972,"p95":15.656,"p99":16.507,"max":83.202},"worst_draw_p95_ms":8.586938,"worst_present_p95_ms":1.818291,"late_intervals":1,"intervals":7166,"worst_copy_p95_ms":3.431774,"median_copy_ms":0.373527,"cpu_per_second":0.0,"peak_rss_mib":0.0}}
+
+== gstreamer storm 2026-11-20T13:09:21-05:00
+{"seeks":200,"shown":14,"violations":0,"first":null,"settled_on_target":true,"final_frame":463,"final_generation":200,"last_seek_generation":200,"window_frames":30}
+
+== gstreamer smoke 2026-11-20T13:09:23-05:00
+isolated: pid 531888 on /tmp/lte.gKIyeo (wayland, 2560x1440, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+{"/tmp/claude-1000/-home-Tommy--t3-worktrees-leafturn-spike-e-media-7e553d0eb1ef5972/eb7467ef-d58e-4af4-aa98-4d483f48f0b9/scratchpad/smoke-out/gstreamer/gate/probe.jsonl":{"seconds":120,"shown":3603,"missing":0,"miss_ratio":0.0,"due_drop_ratio":0.0005547850208044383,"lateness_ms":{"n":3603,"p50":7.71,"p95":15.85,"p99":16.678,"max":35.734},"worst_draw_p95_ms":16.717536000000003,"worst_present_p95_ms":12.82372,"late_intervals":9,"intervals":7113,"worst_copy_p95_ms":9.10769,"median_copy_ms":0.474218,"cpu_per_second":0.0,"peak_rss_mib":0.0}}
+
+== mpv storm 2026-11-20T13:11:28-05:00
+{"seeks":200,"shown":0,"violations":0,"first":null,"settled_on_target":false,"final_frame":464,"final_generation":200,"last_seek_generation":200,"window_frames":30}
+
+== mpv smoke 2026-11-20T13:11:30-05:00
+isolated: pid 566617 on /tmp/lte.8TIeSU (wayland, 2560x1440, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+{"/tmp/claude-1000/-home-Tommy--t3-worktrees-leafturn-spike-e-media-7e553d0eb1ef5972/eb7467ef-d58e-4af4-aa98-4d483f48f0b9/scratchpad/smoke-out/mpv/gate/probe.jsonl":{"seconds":120,"shown":3594,"missing":6,"miss_ratio":0.0016666666666666668,"due_drop_ratio":0.0013892747985551543,"lateness_ms":{"n":3594,"p50":21.13,"p95":30.57,"p99":32.971,"max":52.814},"worst_draw_p95_ms":14.439834,"worst_present_p95_ms":6.182464,"late_intervals":8,"intervals":7093,"worst_copy_p95_ms":9.815295,"median_copy_ms":0.5134920000000001,"cpu_per_second":0.0,"peak_rss_mib":0.0}}
+
+== done 2026-11-20T13:13:35-05:00

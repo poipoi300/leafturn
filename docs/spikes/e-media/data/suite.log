@@ -1,0 +1,10 @@
+== ffmpeg 2026-11-19T16:20:00-05:00
+isolated: pid 2360249 on /tmp/lte.Kzr8p5 (wayland, 2560x1440, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+== gstreamer 2026-11-19T16:36:52-05:00
+isolated: pid 2365890 on /tmp/lte.Xu8e4W (wayland, 2560x1440, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+== mpv 2026-11-19T16:53:44-05:00
+isolated: pid 2371415 on /tmp/lte.Nvj7ks (wayland, 2560x1440, /dev/dri/renderD129), audio to agent-test
+command exited with 0
+== done 2026-11-19T17:11:50-05:00

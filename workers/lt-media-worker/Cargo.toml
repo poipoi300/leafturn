@@ -1,0 +1,35 @@
+[package]
+name = "lt-media-worker"
+description = "Native worker that decodes timed media to BGRA slots and PCM for the lt:stream@1 protocol."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# A backend is a feature so a packaged worker links only the library it ships.
+default = ["ffmpeg", "gstreamer", "mpv"]
+ffmpeg = ["dep:ffmpeg-next"]
+gstreamer = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-audio", "dep:gstreamer-video"]
+mpv = ["dep:libmpv2-sys"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-next = { version = "9.1.0", optional = true }
+gstreamer = { version = "0.25.4", optional = true }
+gstreamer-app = { version = "0.25.2", optional = true }
+gstreamer-audio = { version = "0.25.4", optional = true }
+gstreamer-video = { version = "0.25.4", optional = true }
+libc = "0.2.191"
+libmpv2-sys = { version = "4.0.1", optional = true }
+lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
+lt-source.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2.191"
+lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0", default-features = false }
+lt-provider-zip = { workspace = true, features = ["builder"] }
+media-fixtures = { path = "../../providers/media-fixtures", version = "0.1.0" }
+tempfile = "3.27.0"

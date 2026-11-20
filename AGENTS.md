@@ -15,7 +15,9 @@ Wayland, X11, macOS and Windows before Phase 1 implements the reading MVP.
 - `spikes/<name>/` holds a Phase 0 measurement harness as a workspace member with
   `publish = false`. Its logic lives in tested library modules behind a thin
   binary. See [the spike template](docs/spikes/README.md).
-- `workers/lt-codec-worker` holds the worker-side library. `xtask` holds
+- `workers/lt-codec-worker` holds the worker-side library. `workers/lt-media-worker`
+  serves `lt:stream@1` and hosts the FFmpeg, GStreamer and libmpv backends behind
+  features; `providers/media-fixtures` makes the test clips. `xtask` holds
   developer tooling. Their executable interfaces arrive with the first users.
 - `ledger/` defines the parity row contract. `ledger/neeview-46.3.toml` and
   `crates/lt-settings/data/neeview-46.3-schema.json` are generated from the

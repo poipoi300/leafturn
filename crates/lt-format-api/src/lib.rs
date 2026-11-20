@@ -7,6 +7,7 @@
 mod frame;
 mod provider;
 mod reader;
+pub mod stream;
 #[cfg(target_os = "linux")]
 pub mod transport;
 mod types;
