@@ -397,7 +397,7 @@ writer per slot; replies and events share one send lock and events wait for `Bou
 the audio no longer stalls the clock (`AudioEnded`); post-bind writes time out; generations are assigned and
 sent under one lock; timestamps saturate; queued cues are bounded; decoded subtitles are freed; libmpv's
 handle drops before its callbacks; and FFmpeg refuses to open files named by a playlist inside a source (a
-mutation check showed an HLS playlist did open them before the fix). Declined: copying peer-writable pixels
+mutation check showed an HLS playlist did open them before the fix). A second review round found two more: the reader's starting cursor, copied from shared memory before `Bound`, was not checked for alignment (now rejected as corruption), and the FFmpeg worker noticed the audio's end only at the container's end of file, which a seek into a long video-only tail never reaches while the video waits for the clock (a test with a 4 s audio track under 60 s of video stood still before the fix; the worker now sends `AudioEnded` at the seek when the container gives the audio stream's end, and the case runs against every backend; a container that gives no stream duration still relies on end of file, which is a follow-up). Declined: copying peer-writable pixels
 into host memory before exposing them (they are only pixels, nothing is derived from them) and treating the
 sink's 100 ms buffered tail after a pause as a sound leak. After the fixes the three backends were rerun for
 120 s each, windowed, in the private sway (`data/rerun-after-review/`): due-frame drops 0.083% (FFmpeg), 0.055%
