@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use lt_format_api::stream::{SeekMode, pattern};
+use lt_format_api::stream::{BackendKind, SeekMode, pattern};
 use lt_format_host::stream::{FrameLease, MediaSession};
 use serde_json::json;
 
@@ -45,8 +45,10 @@ pub struct SeekSample {
     pub target_us: i64,
     /// From the call to the first frame handed to the presenter.
     pub latency_ms: f64,
-    /// From the call to the worker's flush report, when it came.
+    /// From the call to the worker adopting the generation.
     pub flush_ms: Option<f64>,
+    /// From the call to FFmpeg completing the demux seek and decoder resets.
+    pub flush_complete_ms: Option<f64>,
     /// From the call to the first frame of the generation reaching the host.
     pub first_frame_ms: Option<f64>,
     /// Whether the first picture was the one covering the target.
@@ -100,33 +102,61 @@ pub fn benchmark(
         let latency_ms = issued.elapsed().as_secs_f64() * 1000.0;
         let exact =
             lease.generation() == generation && counter(&lease) == Some(frame_at(target_us, fps));
+        drop(lease);
+        let record = loop {
+            if let Some(record) = session.seek_timing(generation) {
+                break record;
+            }
+            if issued.elapsed() >= timeout {
+                return Err(format!(
+                    "missing seek timing for generation {generation} after {timeout:?}"
+                ));
+            }
+            session.wait_activity(Duration::from_millis(1));
+        };
+        let since = |at: u64| at.saturating_sub(record.issued_us) as f64 / 1000.0;
         samples.push(SeekSample {
             target_us,
             latency_ms,
-            flush_ms: None,
-            first_frame_ms: None,
+            flush_ms: record.flushed_us.map(since),
+            flush_complete_ms: record.flush_complete_us.map(since),
+            first_frame_ms: record.first_frame_us.map(since),
             exact,
         });
     }
-    let (_, records) = session.take_records();
-    for (sample, record) in samples.iter_mut().zip(records) {
-        let since = |at: u64| at.saturating_sub(record.issued_us) as f64 / 1000.0;
-        sample.flush_ms = record.flushed_us.map(since);
-        sample.first_frame_ms = record.first_frame_us.map(since);
-    }
+    session.take_records();
     Ok(samples)
 }
 
 /// The seek benchmark's summary as JSON.
-#[must_use]
-pub fn summarize(samples: &[SeekSample]) -> serde_json::Value {
-    json!({
+///
+/// # Errors
+///
+/// The FFmpeg flush-completion p95 exceeds the 350 ms Spike E budget, or
+/// some completion times are missing.
+pub fn summarize(
+    samples: &[SeekSample],
+    backend: BackendKind,
+) -> Result<serde_json::Value, String> {
+    let mut summary = json!({
         "seeks": samples.len(),
         "exact": samples.iter().filter(|s| s.exact).count(),
         "latency_ms": Summary::of(samples.iter().map(|s| s.latency_ms).collect()).json(),
         "flush_ms": Summary::of(samples.iter().filter_map(|s| s.flush_ms).collect()).json(),
         "first_frame_ms": Summary::of(samples.iter().filter_map(|s| s.first_frame_ms).collect()).json(),
-    })
+    });
+    if backend == BackendKind::Ffmpeg {
+        let completion = Summary::of(samples.iter().filter_map(|s| s.flush_complete_ms).collect());
+        summary["flush_complete_ms"] = completion.json();
+        let passed = completion.n > 0 && completion.n == samples.len() && completion.p95 <= 350.0;
+        summary["flush_gate_passed"] = json!(passed);
+        if !passed {
+            return Err(format!(
+                "FFmpeg seek flush gate requires all samples and p95 ≤ 350 ms: {summary}"
+            ));
+        }
+    }
+    Ok(summary)
 }
 
 /// What a seek storm found.
@@ -286,12 +316,35 @@ mod tests {
         assert!(samples.iter().all(|s| s.exact), "{samples:?}");
         assert!(samples.iter().all(|s| s.latency_ms < 500.0));
         assert!(samples.iter().all(|s| s.first_frame_ms.is_some()));
-        let summary = summarize(&samples);
+        let summary = summarize(&samples, BackendKind::Synthetic).unwrap();
         assert_eq!(summary["seeks"], 12);
         assert_eq!(summary["exact"], 12);
         assert!(summary["latency_ms"]["p95"].as_f64().unwrap() > 0.0);
         drop(session);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn the_flush_gate_requires_every_seek_and_accepts_the_budget_boundary() {
+        let mut sample = SeekSample {
+            target_us: 0,
+            latency_ms: 3.0,
+            flush_ms: Some(0.1),
+            flush_complete_ms: Some(350.0),
+            first_frame_ms: Some(2.0),
+            exact: true,
+        };
+        let gate = |samples: &[SeekSample]| summarize(samples, BackendKind::Ffmpeg);
+        assert_eq!(gate(&[sample]).unwrap()["flush_gate_passed"], true);
+        let mut samples = vec![sample; 20];
+        sample.flush_complete_ms = Some(350.001);
+        samples[0] = sample;
+        assert!(gate(&samples).is_ok(), "one outlier is above p95");
+        assert!(gate(&[sample]).is_err());
+        sample.flush_complete_ms = None;
+        samples[0] = sample;
+        assert!(gate(&samples).is_err());
+        assert!(gate(&[]).is_err());
     }
 
     #[test]

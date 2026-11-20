@@ -77,6 +77,7 @@ pub(super) fn run(shared: &Shared, config: Config) {
         let flow = match item {
             Item::Flush(flush) => {
                 pipeline.begin(&flush);
+                shared.flushed(flush.serial);
                 Flow::Continue
             }
             Item::Packet { serial, packet } => pipeline.packet(shared, serial, &packet),

@@ -279,6 +279,17 @@ pub enum StreamWorker {
     Failed(ProviderError),
     /// Reply to `StatsRequest`.
     Stats(StreamStats),
+    /// FFmpeg finished seeking the demuxer and resetting every decoder.
+    FlushComplete {
+        /// The generation whose obsolete packets and codec state were cleared.
+        generation: u32,
+    },
+    /// Video backpressure can prevent the demuxer from finding more PCM for
+    /// an audio track of unknown length. Run on host time until PCM arrives.
+    AudioGap {
+        /// The generation allowed to advance without PCM.
+        generation: u32,
+    },
 }
 
 #[cfg(test)]
@@ -341,6 +352,8 @@ mod tests {
             text: "日本語".into(),
         });
         round_trip(&StreamWorker::Opened(Err(ProviderError::Unsupported)));
+        round_trip(&StreamWorker::AudioGap { generation: 7 });
+        round_trip(&StreamWorker::FlushComplete { generation: 42 });
         round_trip(&StreamWorker::Stats(StreamStats::default()));
         round_trip(&StreamWorker::Clock {
             generation: 2,

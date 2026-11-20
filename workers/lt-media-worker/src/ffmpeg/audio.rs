@@ -121,6 +121,7 @@ impl Pipeline {
                 },
             },
         }
+        shared.flushed(flush.serial);
         Flow::Continue
     }
 

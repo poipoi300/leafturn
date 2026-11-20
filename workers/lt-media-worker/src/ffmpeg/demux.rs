@@ -26,6 +26,8 @@ pub(super) struct Plan {
 struct Route {
     audio: Option<usize>,
     subtitle: Option<usize>,
+    /// Notify once if video fills before this generation can reach audio EOF.
+    undated_audio: Option<u32>,
 }
 
 enum Reading {
@@ -50,6 +52,12 @@ pub(super) fn run(shared: &Shared, mut input: Input, plan: &Plan) {
                     route = Route {
                         audio: request.audio,
                         subtitle: request.subtitle,
+                        undated_audio: request.audio.and_then(|index| {
+                            plan.tracks
+                                .get(&index)
+                                .filter(|track| track.end_us.is_none())
+                                .map(|_| generation)
+                        }),
                     };
                     reading = Reading::Active;
                     bad = 0;
@@ -70,7 +78,7 @@ pub(super) fn run(shared: &Shared, mut input: Input, plan: &Plan) {
             Ok(()) => {
                 touched = true;
                 bad = 0;
-                dispatch(shared, plan, route, serial, packet);
+                dispatch(shared, plan, &mut route, serial, packet);
             }
             Err(FfError::Eof) => {
                 finish(shared, plan, route, serial, generation);
@@ -113,6 +121,15 @@ fn restart(
     let consumers = usize::from(plan.video_index.is_some())
         + usize::from(plan.audio_thread && audio_track.is_some());
     shared.gate.arm(serial, request.generation, consumers);
+    // The demuxer and subtitle thread always participate. A disabled track
+    // still has to discard the previous decoder when its thread exists.
+    if request.generation != 0 {
+        shared.flush_gate.arm(
+            serial,
+            request.generation,
+            2 + usize::from(plan.video_index.is_some()) + usize::from(plan.audio_thread),
+        );
+    }
     let flush = |track: Option<&Track>| {
         Item::Flush(Flush {
             serial,
@@ -136,6 +153,7 @@ fn restart(
             .seek(at, ..at)
             .map_err(|error| ProviderError::Corrupt(format!("seek to {at} us: {error}")))?;
     }
+    shared.flushed(serial);
     // Past the end of the audio the container holds video alone. Its end of
     // file, the only other place the audio's end is noticed, may be far off:
     // the video waits for the clock, which waits for the audio.
@@ -146,7 +164,7 @@ fn restart(
 }
 
 /// Sends `packet` to the queue of its stream, if any decoder wants it.
-fn dispatch(shared: &Shared, plan: &Plan, route: Route, serial: u64, packet: Packet) {
+fn dispatch(shared: &Shared, plan: &Plan, route: &mut Route, serial: u64, packet: Packet) {
     let index = packet.stream();
     let queue = if Some(index) == plan.video_index {
         &shared.video
@@ -162,7 +180,13 @@ fn dispatch(shared: &Shared, plan: &Plan, route: Route, serial: u64, packet: Pac
         || shared.pending.load(std::sync::atomic::Ordering::Acquire) || shared.stopping();
     // A request that arrives while the queue is full cancels the push; the
     // packet belongs to the epoch that is ending.
-    queue.push(Item::Packet { serial, packet }, weight, given_up);
+    queue.push(Item::Packet { serial, packet }, weight, given_up, || {
+        if Some(index) == plan.video_index
+            && let Some(generation) = route.undated_audio.take()
+        {
+            shared.output.audio_gap(generation);
+        }
+    });
 }
 
 /// The container ended: tell every consumer, or the host if none remain.

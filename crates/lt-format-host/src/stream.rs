@@ -340,8 +340,10 @@ pub struct SeekRecord {
     pub target_us: i64,
     /// When the host sent it.
     pub issued_us: MonoUs,
-    /// When the worker reported its flush.
+    /// When the worker adopted the new generation.
     pub flushed_us: Option<MonoUs>,
+    /// When FFmpeg finished the demux seek and every decoder reset.
+    pub flush_complete_us: Option<MonoUs>,
     /// When the first frame of the generation arrived.
     pub first_frame_us: Option<MonoUs>,
     /// When that frame was handed to the presenter.
@@ -384,9 +386,9 @@ struct State {
     /// Audio decides when the clock starts: it stays stopped until the first
     /// chunk of the generation reaches the sink.
     waiting_audio: bool,
-    /// The worker said no more audio comes for this generation, so the clock
-    /// no longer waits for it.
-    audio_ended: bool,
+    /// Audio ended or an undated audio track may have a gap. PCM still
+    /// disciplines the clock whenever it reaches the sink.
+    audio_optional: bool,
     /// A keyframe seek sets the clock from the first frame that arrives.
     anchor_on_first_frame: bool,
     cue: Vec<Cue>,
@@ -430,7 +432,7 @@ impl Shared {
     /// Whether the clock starts only when audio reaches the sink or the
     /// worker reports its position.
     fn waits_for_a_source(&self, state: &State) -> bool {
-        (state.audio_on && !state.audio_ended) || self.master == ClockMaster::Worker
+        (state.audio_on && !state.audio_optional) || self.master == ClockMaster::Worker
     }
 
     fn send(&self, message: &StreamHost) -> Result<(), StreamError> {
@@ -543,7 +545,7 @@ impl Shared {
     fn on_message(&self, message: StreamWorker) {
         match message {
             StreamWorker::FrameReady(meta) => self.on_frame(meta),
-            StreamWorker::Flushed { generation } => {
+            StreamWorker::Flushed { generation } | StreamWorker::FlushComplete { generation } => {
                 let mono = self.mono_us();
                 let mut state = lock(&self.state);
                 if let Some(record) = state
@@ -552,7 +554,11 @@ impl Shared {
                     .rev()
                     .find(|seek| seek.generation == generation)
                 {
-                    record.flushed_us = Some(mono);
+                    if matches!(message, StreamWorker::FlushComplete { .. }) {
+                        record.flush_complete_us = Some(mono);
+                    } else {
+                        record.flushed_us = Some(mono);
+                    }
                 }
             }
             StreamWorker::Subtitle {
@@ -584,13 +590,13 @@ impl Shared {
                     self.violation("more subtitle cues ahead of the clock than any queue holds");
                 }
             }
-            StreamWorker::AudioEnded { generation } => {
+            StreamWorker::AudioEnded { generation } | StreamWorker::AudioGap { generation } => {
                 let mono = self.mono_us();
                 let mut state = lock(&self.state);
                 if generation != state.generation {
                     return;
                 }
-                state.audio_ended = true;
+                state.audio_optional = true;
                 if state.waiting_audio {
                     state.waiting_audio = false;
                     if state.playing {
@@ -705,6 +711,7 @@ impl Drop for FrameLease {
 /// A running stream: a media worker, its shared memory and the host's clock
 /// and queue.
 pub struct MediaSession {
+    backend: BackendKind,
     shared: Arc<Shared>,
     info: MediaInfo,
     library: String,
@@ -896,7 +903,7 @@ impl MediaSession {
                 playing: false,
                 audio_on: audio_active,
                 waiting_audio: audio_active,
-                audio_ended: false,
+                audio_optional: false,
                 anchor_on_first_frame: false,
                 cue: Vec::new(),
                 ended: false,
@@ -933,6 +940,7 @@ impl MediaSession {
             );
         }
         Ok(Self {
+            backend: spec.backend,
             shared,
             info,
             library,
@@ -1060,7 +1068,7 @@ impl MediaSession {
             state.generation = generation;
             let flushed = state.scheduler.start_generation(generation);
             state.ended = false;
-            state.audio_ended = false;
+            state.audio_optional = false;
             state.cue.clear();
             state.anchor_on_first_frame = mode == SeekMode::Keyframe;
             state.clock.set(pts_us, mono);
@@ -1082,6 +1090,7 @@ impl MediaSession {
                 target_us: pts_us,
                 issued_us: mono,
                 flushed_us: None,
+                flush_complete_us: None,
                 first_frame_us: None,
                 presented_us: None,
             });
@@ -1229,6 +1238,22 @@ impl MediaSession {
             }
             self.wait_activity(Duration::from_millis(5));
         }
+    }
+
+    /// Timing for a presented seek. FFmpeg additionally requires the report
+    /// that the demuxer and all decoder threads have finished flushing.
+    #[must_use]
+    pub fn seek_timing(&self, generation: u32) -> Option<SeekRecord> {
+        lock(&self.shared.state)
+            .seeks
+            .iter()
+            .rev()
+            .find(|seek| {
+                seek.generation == generation
+                    && seek.presented_us.is_some()
+                    && (self.backend != BackendKind::Ffmpeg || seek.flush_complete_us.is_some())
+            })
+            .copied()
     }
 
     /// Takes the presentation and seek records gathered so far.
@@ -1571,6 +1596,41 @@ mod tests {
         assert_eq!(seeks.len(), 1);
         assert_eq!(seeks[0].target_us, 5_000_000);
         assert!(seeks[0].first_frame_us.is_some() && seeks[0].presented_us.is_some());
+    }
+
+    #[test]
+    fn a_presented_ffmpeg_seek_waits_for_its_own_decoder_flush_report() {
+        let (session, worker) = scripted_with(
+            info(),
+            caps(),
+            None,
+            |spec| spec.backend = BackendKind::Ffmpeg,
+            |fake| {
+                let StreamHost::Seek { generation, .. } = fake.recv() else {
+                    panic!("expected a seek");
+                };
+                fake.send(StreamWorker::Flushed { generation });
+                fake.send(StreamWorker::FlushComplete { generation: 0 });
+                fake.send(fake.frame(generation, 0, 0));
+                assert_eq!(fake.recv(), StreamHost::Release { slot: 0 });
+                fake.send(StreamWorker::FlushComplete { generation });
+            },
+        );
+        let generation = session.seek(0, SeekMode::Exact).unwrap();
+        eventually("the new picture", || session.stats().1.frames_received == 1);
+        let lease = session.next_frame().unwrap();
+        assert!(session.seek_timing(generation).is_none());
+        drop(lease);
+        eventually("the decoder flush", || {
+            let Some(record) = session.seek_timing(generation) else {
+                return false;
+            };
+            assert_eq!(record.generation, generation);
+            assert!(record.flush_complete_us.unwrap() >= record.presented_us.unwrap());
+            assert!(record.flushed_us.unwrap() <= record.first_frame_us.unwrap());
+            true
+        });
+        worker.join().unwrap();
     }
 
     fn assert_killed(session: &MediaSession, worker: JoinHandle<()>) {
