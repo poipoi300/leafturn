@@ -216,12 +216,19 @@ fn replay_preserves_alias_arguments_and_distinguishes_metadata() {
     for name in [
         "Script_",
         "Script_..",
+        "Script_.. ",
+        "Script_...",
+        "Script_ ",
         "Script_a/b",
         "Script_a\\b",
         "Script_x\x00",
     ] {
         assert_eq!(resolve_neeview(name), Err(InvalidScriptStem), "{name}");
     }
+    assert!(matches!(
+        resolve_neeview("Script_Chapters..:2").unwrap(),
+        LegacyResolution::Script(script) if script.stem == "Chapters.."
+    ));
     assert_eq!(resolve_neeview("ExportImageAs:1"), Err(NotCloneable));
     for (name, disposition) in [
         (

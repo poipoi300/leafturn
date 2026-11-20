@@ -82,7 +82,9 @@ pub struct LegacyBinding {
 
 impl LegacyBinding {
     /// Shortcut for the selected upstream input scheme, before read-order swapping.
-    /// Swap paired shortcuts and gestures when applying the left-to-right preset.
+    /// The left-to-right preset swaps paired shortcuts and mouse gestures, then
+    /// exchanges WheelUp and WheelDown inside the swapped shortcuts. Touch
+    /// sequences stay with their original commands.
     pub const fn preset_shortcut(self, scheme: InputScheme) -> &'static str {
         match scheme {
             InputScheme::TypeB if let Some(shortcut) = self.type_b => shortcut,

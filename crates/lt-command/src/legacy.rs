@@ -238,8 +238,7 @@ pub fn resolve_neeview(name: &str) -> Result<LegacyResolution<'_>, NameError> {
     };
 
     if let Some(stem) = base.strip_prefix("Script_") {
-        if stem.is_empty()
-            || matches!(stem, "." | "..")
+        if stem.trim_end_matches([' ', '.']).is_empty()
             || stem.chars().any(|c| c < ' ' || "<>:\"/\\|?*".contains(c))
         {
             return Err(NameError::InvalidScriptStem);
