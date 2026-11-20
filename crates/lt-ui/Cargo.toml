@@ -27,5 +27,5 @@ rustix = { version = "1.1.6", features = ["time"] }
 # Headless windows and the wgpu readback renderer for pixel tests; the atlas
 # there records uploads and removals.
 gpui-kit = { workspace = true, features = ["test-support"] }
-lt-format-host = { path = "../lt-format-host", version = "0.1.0", features = ["testing"] }
+lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["testing"] }
 tempfile = "3.27.0"

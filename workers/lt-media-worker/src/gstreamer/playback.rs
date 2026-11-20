@@ -167,8 +167,8 @@ fn pictures_already_decoded_when_a_seek_lands_never_reach_the_host_as_the_new_po
     std::thread::sleep(Duration::from_millis(300));
     seek(&mut backend, &harness, 1, 12_000_000);
     harness.hold_slots(false);
-    // Slots held by the host are the host's to return; the stand-in does so
-    // with its next message, which the new generation's frames provide.
+    // `hold_slots(false)` returns the slots the host kept, which the new
+    // generation's frames need.
     harness.wait_for("the new generation", |seen| {
         seen.frames.iter().any(|got| got.generation == 1)
     });

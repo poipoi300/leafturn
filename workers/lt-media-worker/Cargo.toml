@@ -29,7 +29,7 @@ workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2.191"
-lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0" }
+lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0", default-features = false }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 media-fixtures = { path = "../../providers/media-fixtures", version = "0.1.0" }
 tempfile = "3.27.0"
