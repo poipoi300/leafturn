@@ -976,3 +976,107 @@ ids = [
     "mode.BookSettingPageSelectMode.RestoreOrDefaultReset",
 ]
 tests = ["test:lt-core::page_policy_resumes_unless_reset_finds_the_last_frame"]
+
+# The frame tests derive their cases from the 46.3 source. Oracle replay
+# evidence and platform verification are recorded when the traces exist.
+[[rules]]
+ids = ["mode.PageMode.SinglePage", "mode.PageReadOrder.RightToLeft"]
+tests = ["test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order"]
+
+[[rules]]
+ids = ["mode.PageMode.WidePage"]
+tests = [
+    "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
+    "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end",
+]
+
+[[rules]]
+ids = ["cfg.BookSetting.PageMode", "cfg.BookSettingDefault.PageMode"]
+tests = [
+    "test:lt-settings::native_reader_settings_preserve_current_and_default_book_values",
+    "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order",
+    "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
+]
+
+[[rules]]
+ids = ["mode.PageReadOrder.LeftToRight"]
+tests = [
+    "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
+    "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
+]
+
+[[rules]]
+ids = [
+    "cfg.BookSetting.BookReadOrder",
+    "cfg.BookSettingDefault.BookReadOrder",
+]
+tests = [
+    "test:lt-settings::native_reader_settings_preserve_current_and_default_book_values",
+    "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order",
+    "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
+    "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
+]
+
+[[rules]]
+ids = ["cfg.BookSetting.IsSupportedDividePage", "cfg.BookSettingDefault.IsSupportedDividePage"]
+tests = [
+    "test:lt-settings::native_reader_settings_preserve_current_and_default_book_values",
+    "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order",
+    "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
+]
+
+[[rules]]
+ids = ["cfg.BookSetting.IsSupportedSingleFirstPage", "cfg.BookSettingDefault.IsSupportedSingleFirstPage"]
+tests = [
+    "test:lt-settings::native_reader_settings_preserve_current_and_default_book_values",
+    "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order",
+    "test:lt-core::cover_alone_restarts_the_facing_pairs_after_the_first_page",
+]
+
+[[rules]]
+ids = ["cfg.BookSetting.IsSupportedSingleLastPage", "cfg.BookSettingDefault.IsSupportedSingleLastPage"]
+tests = [
+    "test:lt-settings::native_reader_settings_preserve_current_and_default_book_values",
+    "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order",
+    "test:lt-core::last_page_alone_prevents_pairing_from_either_side",
+]
+
+[[rules]]
+ids = ["cfg.BookSetting.IsSupportedWidePage", "cfg.BookSettingDefault.IsSupportedWidePage"]
+tests = [
+    "test:lt-settings::native_reader_settings_preserve_current_and_default_book_values",
+    "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order",
+    "test:lt-core::a_wide_insert_breaks_pairing_only_when_wide_pages_count_as_two",
+]
+
+[[rules]]
+ids = ["cfg.Book.WideRatio"]
+tests = [
+    "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order",
+    "test:lt-core::wide_threshold_is_strict_and_late_dimensions_keep_the_anchor",
+]
+
+[[rules]]
+ids = ["cfg.Book.DividePageRate"]
+tests = ["test:lt-core::each_divided_portion_is_measured_from_its_outer_edge"]
+
+[[rules]]
+ids = ["mode.PageStretchMode.Uniform"]
+tests = ["test:lt-core::facing_pages_share_height_and_fit_as_a_single_frame"]
+
+[[rules]]
+ids = ["cmd.NextPage", "cmd.PrevPage"]
+tests = [
+    "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
+    "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end",
+    "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
+]
+expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends."
+
+[[rules]]
+ids = ["cmd.NextOnePage", "cmd.PrevOnePage"]
+tests = [
+    "test:lt-core::one_page_commands_shift_the_approached_edge_of_a_spread",
+    "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
+]
+expected = "In facing mode, move the approached edge by one page and rebuild the frame in the movement direction. In single-page mode, move one frame."
