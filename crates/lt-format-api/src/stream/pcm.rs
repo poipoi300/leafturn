@@ -286,7 +286,9 @@ pub struct RingCorrupt(pub &'static str);
 #[derive(Debug)]
 pub struct PcmReader {
     shared: Arc<Shared>,
-    /// Bytes consumed. Always a multiple of 16: it advances by whole records.
+    /// Bytes consumed. It advances by whole records, so it stays a multiple
+    /// of 16 once it starts as one; [`PcmRing::reader`] copies it from the shared
+    /// cursor, which the writer may have set to anything, so `read` checks it.
     read: u64,
 }
 
@@ -302,6 +304,9 @@ impl PcmReader {
     pub fn read(&mut self, out: &mut Vec<u8>) -> Result<Option<PcmChunk>, RingCorrupt> {
         let capacity = self.shared.capacity;
         let per_frame = self.shared.format.bytes_per_frame() as usize;
+        if !self.read.is_multiple_of(ALIGN as u64) {
+            return Err(RingCorrupt("the reader's starting cursor is misaligned"));
+        }
         let write = self.shared.cursor(WRITE_AT).load(Ordering::Acquire);
         let published = write.wrapping_sub(self.read);
         if published == 0 {
@@ -529,6 +534,21 @@ mod tests {
         assert_eq!((chunk.generation, chunk.pts_us, chunk.frames), (3, 9, 10));
         assert_eq!(out, samples(10, 4));
         assert!(reader.read(&mut out).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_read_cursor_poisoned_before_the_reader_starts_is_corruption() {
+        let (_fd, ring) = ring();
+        // The worker holds the ring before Bound: a read cursor four bytes
+        // before the end, and a write cursor 20 bytes past it, would make an
+        // unchecked header copy run 12 bytes past the mapping.
+        let read = (ring.capacity() - 4) as u64;
+        ring.shared.cursor(READ_AT).store(read, Ordering::Release);
+        ring.shared
+            .cursor(WRITE_AT)
+            .store(read + 20, Ordering::Release);
+        let mut reader = ring.reader();
+        assert!(reader.read(&mut Vec::new()).is_err());
     }
 
     #[test]
