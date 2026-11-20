@@ -3,3 +3,4 @@
 
 pub mod page;
 pub mod probe;
+pub mod reader;

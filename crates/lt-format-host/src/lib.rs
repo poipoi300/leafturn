@@ -6,6 +6,7 @@ pub mod conformance;
 mod deadline;
 pub mod registry;
 pub mod source;
+#[cfg(feature = "wasm")]
 pub mod wasm;
 #[cfg(target_os = "linux")]
 pub mod worker;

@@ -1,10 +1,10 @@
 # Leafturn
 
-A planned cross-platform (Linux Wayland/X11, macOS, Windows) image, comic and book viewer that
+A cross-platform (Linux Wayland/X11, macOS, Windows) image, comic and book viewer that
 aims for workflow parity with [NeeView](https://github.com/neelabo/NeeView) 46.3, written in Rust
 on [GPUI Kit](https://github.com/longbridge/gpui-kit). "Leafturn" is a working name.
 
-**Status:** The Rust workspace and quality gates are in place. Phase 0 spikes are next.
+The [first reader build](docs/kill-test/README.md) opens CBZ and CBR comics on Linux.
 
 - [PLAN.md](PLAN.md): the master plan (architecture, rendering, plugins, UX and theming, import,
   packaging, performance budgets, roadmap, risks).
@@ -19,7 +19,9 @@ with or endorsed by NeeView's author.
 
 ## Setup
 
-Install rustup, uv and Bash (Git Bash works on Windows). From the repository root:
+Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace build also
+requires the libarchive development package (`libarchive-dev` on Debian and Ubuntu) for the
+separate archive worker. Run these commands from the repository root.
 
 ```sh
 rustup component add llvm-tools-preview

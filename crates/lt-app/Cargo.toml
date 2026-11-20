@@ -1,5 +1,6 @@
 [package]
 name = "lt-app"
+default-run = "lt-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,3 +12,12 @@ workspace = true
 [dependencies]
 gpui-kit.workspace = true
 lt-ui.workspace = true
+lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false }
+lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
+lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
+lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
+lt-provider-zip.workspace = true
+lt-raster.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
