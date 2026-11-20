@@ -1995,22 +1995,43 @@ mod tests {
     }
 
     #[test]
-    fn subtitle_cues_ahead_of_the_clock_are_bounded_and_past_ones_are_dropped() {
+    fn subtitle_cues_in_the_past_are_dropped_and_the_current_one_still_shows() {
         let (session, worker) = session_with(|fake| {
-            let cue = |start_us: i64| StreamWorker::Subtitle {
+            let cue = |start_us: i64, text: &str| StreamWorker::Subtitle {
                 generation: 0,
                 start_us,
                 end_us: start_us + 1_000_000,
-                text: format!("at {start_us}"),
+                text: text.into(),
             };
-            // Cues far in the past never pile up.
             for n in 0..2_000 {
-                fake.send(cue(-10_000_000 - n * 2_000_000));
+                fake.send(cue(-10_000_000 - n * 2_000_000, "old"));
             }
-            fake.send(cue(0));
-            // More than any queue holds ahead of the clock is a violation.
-            for n in 0..1_100 {
-                fake.send(cue(100_000_000 + n));
+            fake.send(cue(0, "now"));
+            let _ = fake.channel.recv::<StreamHost>(None);
+        });
+        eventually("the current cue", || {
+            session.subtitle().as_deref() == Some("now")
+        });
+        let kept = lock(&session.shared.state).cue.len();
+        assert!(
+            kept <= 2,
+            "{kept} cues kept; the past ones were not dropped"
+        );
+        assert!(session.error().is_none());
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn more_subtitle_cues_ahead_of_the_clock_than_any_queue_holds_is_a_violation() {
+        let (session, worker) = session_with(|fake| {
+            for n in 0..=MAX_CUES_AHEAD as i64 {
+                fake.send(StreamWorker::Subtitle {
+                    generation: 0,
+                    start_us: 100_000_000 + n,
+                    end_us: 101_000_000 + n,
+                    text: "ahead".into(),
+                });
             }
             let _ = fake.channel.recv::<StreamHost>(None);
         });
