@@ -123,6 +123,9 @@ struct Track {
     index: usize,
     parameters: codec::Parameters,
     time_base: (i32, i32),
+    /// Where the stream ends on the container's timeline (microseconds), when
+    /// the container says.
+    end_us: Option<i64>,
 }
 
 /// What the demuxer tells a decoder, in order with the packets.
@@ -415,6 +418,12 @@ impl Backend for Ffmpeg {
                 index: stream.index(),
                 parameters: parameters.clone(),
                 time_base: (time_base.numerator(), time_base.denominator()),
+                end_us: units::stream_end_us(
+                    stream.start_time(),
+                    stream.duration(),
+                    time_base.numerator(),
+                    time_base.denominator(),
+                ),
             };
             let metadata = stream.metadata();
             infos.push(TrackInfo {

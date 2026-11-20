@@ -41,6 +41,19 @@ pub fn to_us(ts: i64, num: i32, den: i32) -> Option<i64> {
     i64::try_from(rounded).ok()
 }
 
+/// Where a stream ends on the container's timeline, in microseconds, from its
+/// start time and duration in `num/den` units. `None` when the container does
+/// not say: a missing or non-positive duration, or an unusable time base. A
+/// missing start time counts as zero.
+#[must_use]
+pub fn stream_end_us(start: i64, duration: i64, num: i32, den: i32) -> Option<i64> {
+    if duration == NO_PTS || duration <= 0 {
+        return None;
+    }
+    let start = if start == NO_PTS { 0 } else { start };
+    to_us(start.checked_add(duration)?, num, den)
+}
+
 /// A frame rate as thousandths of a frame per second; 0 when unknown.
 #[must_use]
 pub fn rate_milli(num: i32, den: i32) -> u32 {
@@ -117,6 +130,17 @@ pub fn plain_text(event: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_ends_at_its_start_plus_its_duration_when_the_container_says() {
+        assert_eq!(stream_end_us(0, 4_000, 1, 1000), Some(4_000_000));
+        assert_eq!(stream_end_us(1_000, 4_000, 1, 1000), Some(5_000_000));
+        assert_eq!(stream_end_us(NO_PTS, 4_000, 1, 1000), Some(4_000_000));
+        assert_eq!(stream_end_us(0, NO_PTS, 1, 1000), None);
+        assert_eq!(stream_end_us(0, 0, 1, 1000), None);
+        assert_eq!(stream_end_us(0, 4_000, 1, 0), None);
+        assert_eq!(stream_end_us(i64::MAX, 1, 1, 1000), None);
+    }
 
     #[test]
     fn boxes_shrink_to_fit_and_keep_aspect_but_never_grow() {

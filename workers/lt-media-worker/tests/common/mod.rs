@@ -569,6 +569,43 @@ pub fn a_short_clip_plays_to_its_end_and_a_muted_one_plays_too(under: Under) {
     }
 }
 
+/// A seek into the part of the clip after its audio ended must not leave the
+/// host waiting for sound: the container has video packets only from there,
+/// and with more of them than a demuxer queue holds the end of the file, where
+/// a backend might otherwise notice the audio's end, is never reached while
+/// the video waits for the clock.
+pub fn a_seek_past_the_end_of_the_audio_keeps_the_clock_running(under: Under) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short-audio.mp4");
+    let filters = pattern::lavfi_filters(640, 360, 30);
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=60",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=4"])
+        .args(["-vf", &filters, "-c:v", "libx264", "-preset", "veryfast"])
+        .args(["-pix_fmt", "yuv420p", "-g", "30", "-c:a", "aac"])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg must be installed to run the media suite");
+    assert!(status.success());
+    let (session, _) = under.start_file(&path, 640, 360, true);
+    session.play().unwrap();
+    present(&session, |_| true);
+    session.seek(10_000_000, SeekMode::Exact).unwrap();
+    present(&session, |lease| counter(lease) >= 300);
+    let before = session.clock_us();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        session.clock_us() > before + 200_000,
+        "the clock stood still at {before} us after a seek past the audio"
+    );
+}
+
 pub fn pausing_stops_the_pictures_and_resuming_continues(under: Under) {
     let dir = tempfile::tempdir().unwrap();
     let path = clip(dir.path(), Container::Mp4, |clip| clip.seconds = 10);
@@ -630,6 +667,7 @@ macro_rules! backend_suite {
         backend_suite!(@one $under, unreadable_sources_fail_with_typed_errors);
         backend_suite!(@one $under, pictures_are_scaled_down_into_the_bound_box);
         backend_suite!(@one $under, a_short_clip_plays_to_its_end_and_a_muted_one_plays_too);
+        backend_suite!(@one $under, a_seek_past_the_end_of_the_audio_keeps_the_clock_running);
         backend_suite!(@one $under, pausing_stops_the_pictures_and_resuming_continues);
         backend_suite!(@one $under, workers_exit_when_their_session_closes);
     };

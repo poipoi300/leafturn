@@ -129,12 +129,18 @@ fn restart(
         shared.audio.flush_with(flush(audio_track));
     }
     shared.subtitle.flush_with(flush(subtitle_track));
+    let at = request.target_us.saturating_add(plan.start_us);
     // A fresh container is already at its start.
     if touched || request.target_us > 0 {
-        let at = request.target_us.saturating_add(plan.start_us);
         input
             .seek(at, ..at)
             .map_err(|error| ProviderError::Corrupt(format!("seek to {at} us: {error}")))?;
+    }
+    // Past the end of the audio the container holds video alone. Its end of
+    // file, the only other place the audio's end is noticed, may be far off:
+    // the video waits for the clock, which waits for the audio.
+    if audio_track.is_some_and(|track| track.end_us.is_some_and(|end| at >= end)) {
+        shared.output.audio_ended(request.generation);
     }
     Ok(())
 }
