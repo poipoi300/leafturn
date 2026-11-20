@@ -1,0 +1,347 @@
+//! Native schema, book open policy and recovery contracts.
+
+use std::{fs, path::Path};
+
+use lt_core::book_setting::{
+    AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
+    SelectMode,
+};
+use lt_settings::native::{
+    DecodeError, LoadError, LoadOutcome, NativeSettings, SaveError, SettingIssue, SettingsFile,
+    UnreadableSettings,
+};
+use toml::Table;
+
+const VERSION: &str = "schema_version = 1\n";
+const BOOK_SOURCE: &str = "default_source = 'neeview-46.3-book-setting-config'";
+
+#[test]
+fn native_reader_settings_preserve_current_and_default_book_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    assert!(matches!(file.load().unwrap(), LoadOutcome::Defaults(_)));
+
+    fs::write(&path, VERSION).unwrap();
+    let loaded = file.load().unwrap();
+    assert!(matches!(loaded, LoadOutcome::Primary(_)));
+    let upstream_default = BookSetting {
+        page: String::new(),
+        page_mode: PageMode::SinglePage,
+        read_order: ReadOrder::RightToLeft,
+        divide_page: false,
+        single_first_page: false,
+        single_last_page: false,
+        wide_page: true,
+        recursive_folder: false,
+        sort_mode: PageSortMode::Entry,
+        auto_rotate: AutoRotate::None,
+        base_scale: 1.0,
+        effect_profile_id: 0,
+    };
+    assert_eq!(loaded.settings().current_book, upstream_default);
+    assert_eq!(loaded.settings().default_book, upstream_default);
+    assert_eq!(
+        loaded.settings().book_policy,
+        BookSettingPolicy {
+            page: PageSelectMode::RestoreOrDefault,
+            page_mode: SelectMode::RestoreOrDefault,
+            read_order: SelectMode::RestoreOrDefault,
+            divide_page: SelectMode::RestoreOrDefault,
+            single_first_page: SelectMode::RestoreOrDefault,
+            single_last_page: SelectMode::RestoreOrDefault,
+            wide_page: SelectMode::RestoreOrDefault,
+            recursive_folder: SelectMode::RestoreOrDefault,
+            sort_mode: SelectMode::RestoreOrDefault,
+            auto_rotate: SelectMode::RestoreOrContinue,
+            base_scale: SelectMode::RestoreOrDefault,
+            effect_profile_id: SelectMode::Continue,
+        }
+    );
+
+    let expected = NativeSettings {
+        current_book: BookSetting {
+            read_order: ReadOrder::LeftToRight,
+            wide_page: false,
+            sort_mode: PageSortMode::FileName,
+            auto_rotate: AutoRotate::ForcedLeft,
+            effect_profile_id: 6,
+            ..upstream_default.clone()
+        },
+        default_book: BookSetting {
+            page_mode: PageMode::WidePage,
+            read_order: ReadOrder::LeftToRight,
+            divide_page: true,
+            single_first_page: true,
+            single_last_page: true,
+            wide_page: false,
+            recursive_folder: true,
+            sort_mode: PageSortMode::SizeDescending,
+            auto_rotate: AutoRotate::ForcedRight,
+            base_scale: 1.25,
+            effect_profile_id: 3,
+            ..upstream_default.clone()
+        },
+        book_policy: BookSettingPolicy {
+            page_mode: SelectMode::Continue,
+            read_order: SelectMode::Continue,
+            wide_page: SelectMode::Continue,
+            sort_mode: SelectMode::Continue,
+            ..BookSettingPolicy::default()
+        },
+    };
+    file.save(&expected).unwrap();
+
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(document["schema_version"].as_integer(), Some(1));
+    let current = document["BookSetting"].as_table().unwrap();
+    let defaults = document["BookSettingDefault"].as_table().unwrap();
+    let policy = document["BookSettingPolicy"].as_table().unwrap();
+    for table in [current, defaults] {
+        assert_eq!(
+            table["default_source"].as_str(),
+            Some("neeview-46.3-book-setting-config")
+        );
+    }
+    assert_eq!(
+        policy["default_source"].as_str(),
+        Some("neeview-46.3-book-setting-policy-config")
+    );
+    assert_eq!(current["SortMode"].as_str(), Some("FileName"));
+    assert_eq!(current["IsSupportedWidePage"].as_bool(), Some(false));
+    assert!(!current.contains_key("PageMode"));
+    assert!(!current.contains_key("BaseScale"));
+    assert!(!policy.contains_key("AutoRotate"));
+    assert!(!policy.contains_key("EffectProfileId"));
+    assert_eq!(defaults["PageMode"].as_str(), Some("WidePage"));
+    assert_eq!(policy["PageMode"].as_str(), Some("Continue"));
+
+    let restarted = SettingsFile::new(path).load().unwrap();
+    let settings = restarted.settings();
+    assert_eq!(settings, &expected);
+    assert_eq!(
+        settings.settings_for_open(None, false),
+        BookSetting {
+            page_mode: PageMode::SinglePage,
+            read_order: ReadOrder::LeftToRight,
+            wide_page: false,
+            sort_mode: PageSortMode::FileName,
+            auto_rotate: AutoRotate::ForcedLeft,
+            effect_profile_id: 6,
+            ..expected.default_book
+        }
+    );
+    let remembered = BookSetting {
+        page: "p17.png".into(),
+        auto_rotate: AutoRotate::Right,
+        ..upstream_default
+    };
+    let opened = settings.settings_for_open(Some(&remembered), true);
+    assert_eq!(opened.page, "p17.png");
+    assert_eq!(opened.auto_rotate, AutoRotate::Right);
+    assert!(!opened.recursive_folder);
+    assert_eq!(opened.effect_profile_id, 6);
+    assert_eq!(opened.sort_mode, PageSortMode::FileName);
+    assert!(
+        NativeSettings::default()
+            .settings_for_open(None, true)
+            .recursive_folder
+    );
+}
+
+#[test]
+fn failed_native_settings_load_preserves_the_original_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let previous = directory.path().join("settings.toml.previous");
+    let file = SettingsFile::new(&path);
+    let defaults = NativeSettings::default();
+    let parse_failure = b"schema_version = 1\n[BookSetting\n";
+    fs::write(&path, parse_failure).unwrap();
+    assert!(matches!(
+        file.load().unwrap_err(),
+        LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Syntax(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        file.save(&defaults),
+        Err(SaveError::Unreadable(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), parse_failure);
+    assert!(!previous.exists());
+
+    let original = format!(
+        "{VERSION}# Keep the complete readable primary\n[BookSetting]\n{BOOK_SOURCE}\nSortMode = 'Random'\n"
+    );
+    fs::write(&path, &original).unwrap();
+    file.save(&defaults).unwrap();
+    assert_eq!(fs::read_to_string(&previous).unwrap(), original);
+    let corrupt = format!(
+        "{VERSION}UnknownTopLevel = true\n[BookSetting]\n{BOOK_SOURCE}\nSortMode = 'Sideways'\nUnknownFlag = true\n[View]\nIsLimitMove = true\n"
+    );
+    fs::write(&path, &corrupt).unwrap();
+    let LoadOutcome::Recovered {
+        settings,
+        primary_error:
+            Some(UnreadableSettings::Decode {
+                source: DecodeError::Validation(issues),
+                ..
+            }),
+    } = file.load().unwrap()
+    else {
+        panic!("expected recovery with the primary validation errors");
+    };
+    assert_eq!(settings.current_book.sort_mode, PageSortMode::Random);
+    assert!(issues.iter().any(|issue| matches!(
+        issue,
+        SettingIssue::UnknownKey(path) if path == "UnknownTopLevel"
+    )));
+    assert!(issues.iter().any(|issue| matches!(
+        issue,
+        SettingIssue::UnknownKey(path) if path == "BookSetting.UnknownFlag"
+    )));
+    assert!(issues.iter().any(|issue| matches!(
+        issue,
+        SettingIssue::RetiredKey(path) if path == "View.IsLimitMove"
+    )));
+    assert!(issues.iter().any(|issue| matches!(
+        issue,
+        SettingIssue::InvalidValue { table: "BookSetting", reason }
+            if reason.contains("SortMode") && reason.contains("Sideways")
+    )));
+    assert!(matches!(
+        file.save(&settings),
+        Err(SaveError::Unreadable(_))
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
+    assert_eq!(fs::read_to_string(&previous).unwrap(), original);
+
+    // Interrupt replacement by making the previous-copy destination a
+    // directory. The staged primary must never become the active file.
+    fs::write(&path, &original).unwrap();
+    fs::remove_file(&previous).unwrap();
+    fs::create_dir(&previous).unwrap();
+    let new = NativeSettings {
+        current_book: BookSetting {
+            sort_mode: PageSortMode::EntryDescending,
+            ..BookSetting::default()
+        },
+        ..defaults
+    };
+    assert!(matches!(file.save(&new), Err(SaveError::Write { .. })));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert!(previous.is_dir());
+
+    fs::remove_dir(&previous).unwrap();
+    file.save(&new).unwrap();
+    assert_eq!(fs::read_to_string(&previous).unwrap(), original);
+    assert_eq!(file.load().unwrap().settings(), &new);
+}
+
+#[test]
+fn unsupported_versions_and_default_sources_leave_profiles_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+
+    for text in ["schema_version = 2", "schema_version = '1'", ""] {
+        fs::write(&path, text).unwrap();
+        assert!(matches!(
+            file.load().unwrap_err(),
+            LoadError::Primary(UnreadableSettings::Decode {
+                source: DecodeError::Version(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            file.save(&NativeSettings::default()),
+            Err(SaveError::Unreadable(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    let issues = validation(
+        &file,
+        &path,
+        &format!(
+            "{VERSION}BookSettingDefault = false\n[BookSetting]\ndefault_source = 'history-props'\nBaseScale = nan\n[BookSettingPolicy]\nPage = 'Continue'\n"
+        ),
+    );
+    assert!(issues.iter().any(|issue| matches!(
+        issue,
+        SettingIssue::DefaultSource {
+            table: "BookSetting",
+            ..
+        }
+    )));
+    assert!(issues.iter().any(|issue| matches!(
+        issue,
+        SettingIssue::DefaultSource {
+            table: "BookSettingPolicy",
+            ..
+        }
+    )));
+    for key in ["BookSetting", "BookSettingDefault", "BookSettingPolicy"] {
+        assert!(issues.iter().any(|issue| matches!(
+            issue,
+            SettingIssue::InvalidValue { table, .. } if *table == key
+        )));
+    }
+
+    let mut invalid = NativeSettings::default();
+    invalid.default_book.base_scale = 0.0;
+    assert!(matches!(file.save(&invalid), Err(SaveError::Encode(_))));
+}
+
+#[test]
+fn recovery_reports_each_unreadable_file_and_preserves_an_orphaned_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let previous = directory.path().join("settings.toml.previous");
+    let file = SettingsFile::new(&path);
+    fs::write(&previous, VERSION).unwrap();
+    assert!(matches!(
+        file.load().unwrap(),
+        LoadOutcome::Recovered {
+            primary_error: None,
+            ..
+        }
+    ));
+    file.save(&NativeSettings::default()).unwrap();
+    assert_eq!(fs::read_to_string(&previous).unwrap(), VERSION);
+
+    fs::write(&path, [0xff]).unwrap();
+    fs::remove_file(&previous).unwrap();
+    fs::create_dir(&previous).unwrap();
+    assert!(matches!(
+        file.load().unwrap_err(),
+        LoadError::Both { primary, previous }
+            if matches!(*primary, UnreadableSettings::Encoding { .. })
+            && matches!(*previous, UnreadableSettings::Read { .. })
+    ));
+    fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        file.load().unwrap_err(),
+        LoadError::Previous(UnreadableSettings::Read { .. })
+    ));
+    assert!(matches!(
+        file.save(&NativeSettings::default()),
+        Err(SaveError::Unreadable(_))
+    ));
+    assert!(!path.exists());
+    assert!(previous.is_dir());
+}
+
+fn validation(file: &SettingsFile, path: &Path, text: &str) -> Vec<SettingIssue> {
+    fs::write(path, text).unwrap();
+    let LoadError::Primary(UnreadableSettings::Decode {
+        source: DecodeError::Validation(issues),
+        ..
+    }) = file.load().unwrap_err()
+    else {
+        panic!("expected schema validation errors");
+    };
+    issues
+}
