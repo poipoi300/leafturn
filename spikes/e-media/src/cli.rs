@@ -101,10 +101,14 @@ fn session(flags: &Flags) -> Result<MediaSession, String> {
         "clocked" => Some(Box::new(
             CaptureSink::new(AUDIO, Duration::from_millis(100)).0,
         )),
-        name => Some(Box::new(
-            PulseSink::open(name, "leafturn e-media", AUDIO, Duration::from_millis(100))
-                .map_err(|error| format!("audio sink {name}: {error}"))?,
-        )),
+        name => {
+            isolation::null_sink_index(&isolation::pactl("sinks")?, name)
+                .map_err(|error| format!("audio sink {name}: {error}"))?;
+            Some(Box::new(
+                PulseSink::open(name, "leafturn e-media", AUDIO, Duration::from_millis(100))
+                    .map_err(|error| format!("audio sink {name}: {error}"))?,
+            ))
+        }
     };
     let caps = StreamCaps {
         max_width: width,
@@ -304,11 +308,17 @@ fn avsync_match(flags: &Flags) -> Result<serde_json::Value, String> {
 fn check_audio(flags: &Flags) -> Result<serde_json::Value, String> {
     let sink = flags.require("sink")?;
     let root: u32 = flags.number("pid", 0)?;
-    let sink_index = isolation::sink_index(&isolation::pactl("sinks")?, sink)?;
+    let sink_index = isolation::null_sink_index(&isolation::pactl("sinks")?, sink)?;
     let inputs = isolation::parse_sink_inputs(&isolation::pactl("sink-inputs")?)?;
     let pids = procstat::tree(root);
     let seen = isolation::check(&inputs, &pids, sink_index).map_err(|leak| leak.to_string())?;
     Ok(json!({"streams_of_the_tree": seen, "all_on": sink, "sink_index": sink_index}))
+}
+
+fn check_sink(flags: &Flags) -> Result<serde_json::Value, String> {
+    let sink = flags.require("sink")?;
+    let index = isolation::null_sink_index(&isolation::pactl("sinks")?, sink)?;
+    Ok(json!({"null_sink": sink, "sink_index": index}))
 }
 
 fn summarize_command(files: &[String]) -> Result<serde_json::Value, String> {
@@ -373,6 +383,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
         "avsync-record" => avsync_record(&flags()?)?,
         "avsync-match" => avsync_match(&flags()?)?,
         "check-audio" => check_audio(&flags()?)?,
+        "check-sink" => check_sink(&flags()?)?,
         "summarize" => summarize_command(rest)?,
         "memsummary" => memsummary_command(rest)?,
         "memwatch" => memwatch(rest)?,
@@ -382,7 +393,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
 }
 
 /// The usage text.
-pub const USAGE: &str = "usage: e-media <playback|seek|storm|matrix|clips|zip|avsync-record|avsync-match|check-audio|summarize|memsummary|memwatch> [--flag value]…";
+pub const USAGE: &str = "usage: e-media <playback|seek|storm|matrix|clips|zip|avsync-record|avsync-match|check-audio|check-sink|summarize|memsummary|memwatch> [--flag value]…";
 
 #[cfg(test)]
 mod tests {
@@ -460,6 +471,7 @@ mod tests {
         );
         assert!(run(&words("avsync-match --probe /nonexistent")).is_err());
         assert!(run(&words("check-audio --sink agent-test --pid x")).is_err());
+        assert!(run(&words("check-sink")).is_err());
         assert!(run(&words("clips --dir /nonexistent/dir --seconds 1")).is_err());
     }
 

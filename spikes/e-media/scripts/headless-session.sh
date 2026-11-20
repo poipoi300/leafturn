@@ -11,10 +11,13 @@
 # Isolation, checked before the run is trusted:
 #   display: a private XDG_RUNTIME_DIR, an allow-listed environment for the
 #            command, and its window found in this sway's own tree;
-#   audio:   the null sink named by AUDIO_SINK (default agent-test) must exist,
-#            the command gets PULSE_SERVER only to reach it, and `e-media
-#            check-audio` proves every stream of the command's process tree is
-#            on that sink once at start and once more before teardown.
+#   audio:   the sink named by AUDIO_SINK (default agent-test) must be a null
+#            sink (`e-media check-sink`), the command gets PULSE_SERVER only to
+#            reach it, and `e-media check-audio` proves every stream of the
+#            command's process tree is on that sink at start, every 2 s during
+#            the run (a stream that leaves it kills the command) and before
+#            teardown. Residual risk: a stream can reach a device for up to 2 s
+#            before the guard sees it; a private audio server would close that.
 set -euo pipefail
 
 node=$1 mode=$2 out=$3 shots=$4
@@ -24,8 +27,9 @@ sink=${AUDIO_SINK:-agent-test}
 emedia=${EMEDIA:-e-media}
 mkdir -p "$out"
 
-pactl list short sinks | awk '{print $2}' | grep -qx "$sink" ||
-  { echo "audio sink $sink does not exist; refusing to run" >&2; exit 1; }
+# A sink that exists is not enough: it must be a null sink, never a device.
+"$emedia" check-sink --sink "$sink" >"$out/sink-check.json" ||
+  { echo "audio sink $sink is missing or not a null sink; refusing to run" >&2; exit 1; }
 pulse_server=$(pactl info | sed -n 's/^Server String: //p')
 
 runtime=$(mktemp -d /tmp/lte.XXXXXX)
@@ -89,6 +93,20 @@ sleep 3
 PULSE_SERVER="$pulse_server" "$emedia" check-audio --sink "$sink" --pid "$app_pid" >"$out/audio-check.json" ||
   { echo "audio isolation failed" >&2; cat "$out/audio-check.json" >&2; exit 1; }
 
+guard_failed=$out/audio-guard-failed
+rm -f "$guard_failed"
+(
+  while kill -0 "$app_pid" 2>/dev/null; do
+    PULSE_SERVER="$pulse_server" "$emedia" check-audio --sink "$sink" --pid "$app_pid" >"$out/audio-check-last.json" 2>&1 || {
+      cp "$out/audio-check-last.json" "$guard_failed"
+      kill "$app_pid" 2>/dev/null
+      exit 1
+    }
+    sleep 2
+  done
+) &
+guard_pid=$!
+
 "$emedia" memwatch "$app_pid" "$out/memwatch.jsonl" 5 >/dev/null &
 watch_pid=$!
 
@@ -112,6 +130,13 @@ fi
 wait "$app_pid" || status=$?
 app_pid=
 wait "$watch_pid" || true
+kill "$guard_pid" 2>/dev/null || true
+wait "$guard_pid" 2>/dev/null || true
+if [[ -e $guard_failed ]]; then
+  echo "audio isolation failed during the run" >&2
+  cat "$guard_failed" >&2
+  status=1
+fi
 swaymsg -t get_outputs >"$out/outputs.json" 2>/dev/null || true
 echo "command exited with $status"
 exit "$status"

@@ -53,20 +53,49 @@ pub fn parse_sink_inputs(json: &str) -> Result<Vec<SinkInput>, String> {
         .collect()
 }
 
-/// The index of the sink named `name` in `pactl --format=json list sinks`.
+/// A sink as the server lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SinkInfo {
+    /// The sink's index.
+    pub index: u64,
+    /// Whether it is a null sink: PipeWire's `support.null-audio-sink` or
+    /// PulseAudio's `module-null-sink`, never a hardware device.
+    pub null: bool,
+}
+
+/// Finds the sink named `name` in `pactl --format=json list sinks`.
 ///
 /// # Errors
 ///
 /// A message when the text is not that JSON or has no such sink.
-pub fn sink_index(json: &str, name: &str) -> Result<u64, String> {
+pub fn find_sink(json: &str, name: &str) -> Result<SinkInfo, String> {
     let value: Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
-    value
+    let sink = value
         .as_array()
         .ok_or("sinks is not an array")?
         .iter()
         .find(|sink| sink["name"] == name)
-        .and_then(|sink| sink["index"].as_u64())
-        .ok_or_else(|| format!("no sink named {name}"))
+        .ok_or_else(|| format!("no sink named {name}"))?;
+    let factory = sink["properties"]["factory.name"].as_str();
+    let driver = sink["driver"].as_str().unwrap_or_default();
+    Ok(SinkInfo {
+        index: sink["index"].as_u64().ok_or("sink without an index")?,
+        null: factory == Some("support.null-audio-sink") || driver.contains("module-null-sink"),
+    })
+}
+
+/// The index of the null sink named `name`.
+///
+/// # Errors
+///
+/// A message when there is no such sink, or it is not a null sink.
+pub fn null_sink_index(json: &str, name: &str) -> Result<u64, String> {
+    let sink = find_sink(json, name)?;
+    if sink.null {
+        Ok(sink.index)
+    } else {
+        Err(format!("sink {name} is not a null sink"))
+    }
 }
 
 /// Checks that every stream owned by one of `pids` plays to sink `expected`.
@@ -134,16 +163,34 @@ mod tests {
     }
 
     #[test]
-    fn sinks_are_found_by_name_and_bad_json_is_reported() {
-        let sinks = r#"[{"index": 1, "name": "real"}, {"index": 15630, "name": "agent-test"}]"#;
-        assert_eq!(sink_index(sinks, "agent-test"), Ok(15630));
+    fn only_a_null_sink_is_accepted_and_bad_json_is_reported() {
+        let sinks = r#"[
+          {"index": 1, "name": "real", "driver": "PipeWire", "properties": {"factory.name": "api.alsa.pcm.sink"}},
+          {"index": 15630, "name": "agent-test", "driver": "PipeWire", "properties": {"factory.name": "support.null-audio-sink"}},
+          {"index": 7, "name": "pulse-null", "driver": "module-null-sink.c", "properties": {}}
+        ]"#;
+        assert_eq!(null_sink_index(sinks, "agent-test"), Ok(15630));
+        assert_eq!(null_sink_index(sinks, "pulse-null"), Ok(7));
+        assert_eq!(
+            find_sink(sinks, "real"),
+            Ok(SinkInfo {
+                index: 1,
+                null: false
+            })
+        );
         assert!(
-            sink_index(sinks, "missing")
+            null_sink_index(sinks, "real")
+                .unwrap_err()
+                .contains("not a null sink")
+        );
+        assert!(
+            null_sink_index(sinks, "missing")
                 .unwrap_err()
                 .contains("missing")
         );
-        assert!(sink_index("{}", "x").is_err());
-        assert!(sink_index("nope", "x").is_err());
+        assert!(find_sink(r#"[{"name": "x"}]"#, "x").is_err());
+        assert!(find_sink("{}", "x").is_err());
+        assert!(find_sink("nope", "x").is_err());
         assert!(parse_sink_inputs("nope").is_err());
         assert!(parse_sink_inputs("{}").is_err());
         assert!(parse_sink_inputs(r#"[{"sink": 1}]"#).is_err());
