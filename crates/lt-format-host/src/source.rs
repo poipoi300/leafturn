@@ -143,14 +143,30 @@ impl FileSource {
     /// all books together hold at most [`lt_source::RANGE_POOL_BYTES`], and
     /// a member the pool cannot spare is simply fetched again.
     pub(crate) fn keep_refused(&self, slot: usize, bytes: Arc<[u8]>) {
-        let Some(lease) = lt_source::RANGE_POOL.lease(bytes.len()) else {
+        self.keep_refused_in(&lt_source::RANGE_POOL, slot, bytes);
+    }
+
+    fn keep_refused_in(&self, pool: &'static lt_source::RangePool, slot: usize, bytes: Arc<[u8]>) {
+        if bytes.len() > pool.capacity() {
+            // No amount of rotation would make room; keep what is held.
             return;
-        };
+        }
         let mut held = self.refused.lock().expect("refused member lock");
         held.retain(|member| member.slot != slot);
-        if held.len() == HELD_MEMBERS {
+        // The book's own older members make room first: it may rotate its
+        // oldest out for its newest, and never be pinned by them.
+        while held.len() >= HELD_MEMBERS {
             held.remove(0);
         }
+        let lease = loop {
+            match pool.lease(bytes.len()) {
+                Some(lease) => break lease,
+                None if held.is_empty() => return,
+                None => {
+                    held.remove(0);
+                }
+            }
+        };
         held.push(HeldMember {
             slot,
             bytes,
@@ -396,5 +412,27 @@ mod tests {
             source.read_at(0, &mut [0; 4]),
             Err(ReadError::Io(_))
         ));
+    }
+
+    #[test]
+    fn a_full_pool_rotates_a_books_oldest_member_out_for_its_newest() {
+        let pool: &'static lt_source::RangePool =
+            Box::leak(Box::new(lt_source::RangePool::new(40)));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let source = FileSource::open(file.path()).unwrap();
+        let member = |byte: u8, len: usize| -> Arc<[u8]> { vec![byte; len].into() };
+        for slot in 0..4 {
+            source.keep_refused_in(pool, slot, member(1, 10));
+        }
+        assert_eq!(pool.used(), 40);
+        // Four are held and the pool is full: the newest still gets in.
+        source.keep_refused_in(pool, 9, member(9, 10));
+        assert!(source.take_refused(0).is_none(), "the oldest went");
+        assert_eq!(source.take_refused(9).unwrap()[0], 9);
+        // Taking returns the lease; a member larger than the pool is not kept.
+        source.keep_refused_in(pool, 10, member(2, 41));
+        assert!(source.take_refused(10).is_none());
+        assert_eq!(pool.used(), 30, "an oversized member evicts nothing");
+        assert!(source.take_refused(1).is_some() && source.take_refused(3).is_some());
     }
 }

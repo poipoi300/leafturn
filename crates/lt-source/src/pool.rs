@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What every range cache and held member may use together, whatever the
-/// number of open books: PLAN §4.4's input and range cache, kept below the
-/// 64 MiB it names so the scheduler's own input credit has room beside it.
-/// These bytes are outside the scheduler's leases; this cap is their bound.
-pub const RANGE_POOL_BYTES: usize = 32 << 20;
+/// number of open books. These bytes are outside the scheduler's leases, so
+/// this cap is their only bound: with the scheduler's 64 MiB of input credit
+/// the reader can hold up to 16 MiB more input-class memory than PLAN §4.4's
+/// 64 MiB, until held members are charged to a lease (issue #98).
+pub const RANGE_POOL_BYTES: usize = 16 << 20;
 
 /// A byte budget shared by caches that live outside the scheduler's credit.
 #[derive(Debug)]
@@ -24,6 +25,12 @@ impl RangePool {
             capacity,
             used: AtomicUsize::new(0),
         }
+    }
+
+    /// The most the pool will ever lease at once.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Bytes leased now.

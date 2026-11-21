@@ -648,12 +648,16 @@ fn a_mount_that_stops_answering_on_the_first_read_is_reported_as_blocked() {
     let _ = Medium::new(|_| unreachable!("never opened")).with_remote_read(0);
 }
 
+type OpenFn = fn(
+    Box<dyn lt_format_api::ByteSource>,
+) -> Result<Box<dyn lt_format_api::Session>, lt_format_api::ProviderError>;
+
 /// Opens `path` with an archive provider that runs `open` against a source
 /// whose reads at the listed offsets fail once with a blocked mount.
 fn open_with_archive_provider(
     path: &Path,
     fail_once: &[u64],
-    open: fn(&dyn lt_format_api::ByteSource) -> Result<(), lt_format_api::ProviderError>,
+    open: OpenFn,
 ) -> Result<Book, BookError> {
     use lt_format_api::{
         AccessClass, ByteSource as ProviderSource, FormatProvider, MediaClass, ProbeResult,
@@ -689,10 +693,7 @@ fn open_with_archive_provider(
     }
 
     /// An archive provider that reads past the head when it opens, as most do.
-    struct Reads(
-        ProviderInfo,
-        fn(&dyn ProviderSource) -> Result<(), ProviderError>,
-    );
+    struct Reads(ProviderInfo, OpenFn);
 
     impl FormatProvider for Reads {
         fn info(&self) -> &ProviderInfo {
@@ -711,8 +712,7 @@ fn open_with_archive_provider(
             &mut self,
             source: Box<dyn ProviderSource>,
         ) -> Result<Box<dyn Session>, ProviderError> {
-            (self.1)(&*source)?;
-            Err(ProviderError::Unsupported)
+            (self.1)(source)
         }
     }
 
@@ -754,8 +754,8 @@ fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() 
     fs::write(&path, vec![0_u8; 100_000]).unwrap();
     // The provider propagates the failed read.
     let error = open_with_archive_provider(&path, &[70_000], |source| {
-        source.read_at(70_000, &mut [0; 16]).map(|_| ())?;
-        Ok(())
+        source.read_at(70_000, &mut [0; 16])?;
+        Err(lt_format_api::ProviderError::Unsupported)
     })
     .err()
     .unwrap();
@@ -770,6 +770,59 @@ fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() 
     .err()
     .unwrap();
     assert!(error.is_mount_blocked(), "{error:?}");
+    // Two blocked reads, only the second retried: the first is still unanswered.
+    let error = open_with_archive_provider(&path, &[70_000, 80_000], |source| {
+        let failed = source.read_at(70_000, &mut [0; 16]).unwrap_err();
+        source.read_at(80_000, &mut [0; 16]).unwrap_err();
+        source.read_at(80_000, &mut [0; 16]).unwrap();
+        Err(failed.into())
+    })
+    .err()
+    .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+    // A read that asks for nothing is not an answer to the one that failed.
+    let error = open_with_archive_provider(&path, &[70_000], |source| {
+        let failed = source.read_at(70_000, &mut [0; 16]).unwrap_err();
+        source.read_at(70_000, &mut []).unwrap();
+        Err(failed.into())
+    })
+    .err()
+    .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+}
+
+#[test]
+fn a_blocked_read_while_listing_an_opened_archive_is_recoverable() {
+    use lt_format_api::{Description, ListPage, ProviderError, Session};
+
+    struct Lists(Box<dyn lt_format_api::ByteSource>);
+
+    impl Session for Lists {
+        fn describe(&mut self) -> Result<Description, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn decode(
+            &mut self,
+            _: &lt_format_api::DecodeRequest,
+            _: &mut dyn lt_format_api::FrameSink,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn list(&mut self, _: u64, _: u32) -> Result<ListPage, ProviderError> {
+            self.0.read_at(70_000, &mut [0; 16])?;
+            Err(ProviderError::Unsupported)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque.cbz");
+    fs::write(&path, vec![0_u8; 100_000]).unwrap();
+    let error = open_with_archive_provider(&path, &[70_000], |source| Ok(Box::new(Lists(source))))
+        .err()
+        .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
 }
 
 #[test]
@@ -780,15 +833,13 @@ fn a_provider_whose_blocked_read_recovered_on_retry_still_falls_back_to_zip() {
     // The same offset answers on retry, with bytes or with end of file.
     for offset in [64, 1_000_000] {
         let book = open_with_archive_provider(&path, &[offset], |source| {
-            for _ in 0..2 {
-                if source.read_at(64, &mut [0; 8]).is_ok() {
-                    break;
+            for at in [64, 1_000_000] {
+                // Each offset may fail once; its retry answers, with bytes or end of file.
+                if source.read_at(at, &mut [0; 8]).is_err() {
+                    source.read_at(at, &mut [0; 8])?;
                 }
             }
-            // The offset the test failed may be past the end: read it too.
-            let _ = source.read_at(1_000_000, &mut [0; 8]);
-            let _ = source.read_at(1_000_000, &mut [0; 8]);
-            Ok(())
+            Err(lt_format_api::ProviderError::Unsupported)
         })
         .unwrap_or_else(|error| panic!("offset {offset}: {error:?}"));
         assert_eq!(book.count(), 1);

@@ -339,7 +339,16 @@ impl Book {
             &mut **session.lock().unwrap(),
             &stills,
             &FolderOptions::default().exclusions,
-        )?;
+        )
+        // The session keeps reading through the attempt that opened it; a
+        // blocked read while listing is as recoverable as one while opening.
+        .map_err(|error| {
+            if latest.lock().expect("attempt lock").is_blocked() {
+                blocked_mount()
+            } else {
+                BookError::from(error)
+            }
+        })?;
         if source.current_stamp()? != root.stamp {
             return Err(BookError::Changed);
         }
@@ -916,8 +925,8 @@ fn archive_image(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {
             .is_some_and(|(_, ext)| stills.supports_extension(MediaClass::Still, ext))
 }
 
-/// One provider attempt's view of the file, which remembers where a read
-/// met a mount not answering and has not since been retried successfully.
+/// One provider attempt's view of the file, which remembers the reads that
+/// met a mount not answering and have not since been retried successfully.
 struct ArcFile(Arc<FileSource>, Arc<BlockedAt>);
 
 impl ArcFile {
@@ -927,13 +936,13 @@ impl ArcFile {
     }
 }
 
-/// The offset of the last blocked read of an attempt, until a read there succeeds.
+/// Offsets of an attempt's blocked reads that no read at the same offset has since answered.
 #[derive(Default)]
-struct BlockedAt(Mutex<Option<u64>>);
+struct BlockedAt(Mutex<Vec<u64>>);
 
 impl BlockedAt {
     fn is_blocked(&self) -> bool {
-        self.0.lock().expect("blocked offset lock").is_some()
+        !self.0.lock().expect("blocked offsets lock").is_empty()
     }
 }
 
@@ -945,12 +954,15 @@ impl lt_format_api::ByteSource for ArcFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, lt_format_api::ReadError> {
         let mut blocked = false;
         let result = self.0.read_providing(offset, buf, &mut blocked);
-        let mut at = self.1.0.lock().expect("blocked offset lock");
+        let mut at = self.1.0.lock().expect("blocked offsets lock");
         if blocked {
-            *at = Some(offset);
-        } else if result.is_ok() && *at == Some(offset) {
-            // The same read answered on retry. A read elsewhere proves nothing.
-            *at = None;
+            if !at.contains(&offset) {
+                at.push(offset);
+            }
+        } else if result.is_ok() && !buf.is_empty() {
+            // The same read answered on retry, bytes or end of file. A read
+            // elsewhere, or one that asked for nothing, proves nothing.
+            at.retain(|&listed| listed != offset);
         }
         result
     }
