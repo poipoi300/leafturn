@@ -608,7 +608,9 @@ impl DecodeService {
                             })
                             .detach();
                     }
-                    while let Some((key, subscribers)) = scheduler.reject_pinned(dispatched_at) {
+                    while let Some((key, subscribers)) = scheduler
+                        .reject_pinned(dispatched_at, |key| matches!(key, ResourceKey::Page(_)))
+                    {
                         for id in subscribers {
                             notices.notify(
                                 id,

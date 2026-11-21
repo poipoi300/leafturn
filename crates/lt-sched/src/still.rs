@@ -689,20 +689,26 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
 
     /// Rejects a foreground job pinned out of the budget when no executions
     /// remain to free credit. Call after dispatch has exhausted runnable work.
-    pub fn reject_pinned(&mut self, now: Duration) -> Option<(K, Vec<Subscriber>)> {
+    /// The predicate can keep demand queued when the caller has a drawable fallback.
+    pub fn reject_pinned(
+        &mut self,
+        now: Duration,
+        reject: impl Fn(&K) -> bool,
+    ) -> Option<(K, Vec<Subscriber>)> {
         if !self.active.is_empty() {
             return None;
         }
         let row = self.jobs.iter().position(|job| {
-            job.subscribers.iter().any(|interest| {
-                let demand = &interest.demand;
-                demand.group.foreground()
-                    && demand.earliest <= now
-                    && demand
-                        .after
-                        .iter()
-                        .all(|key| self.cache_index.contains_key(key))
-            })
+            reject(&job.key)
+                && job.subscribers.iter().any(|interest| {
+                    let demand = &interest.demand;
+                    demand.group.foreground()
+                        && demand.earliest <= now
+                        && demand
+                            .after
+                            .iter()
+                            .all(|key| self.cache_index.contains_key(key))
+                })
         })?;
         let job = self.remove_job(row);
         Some((

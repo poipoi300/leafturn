@@ -527,11 +527,16 @@ fn pinned_budget_refuses_a_replacement_without_waiting_forever() {
     let fallback = finish(&mut table, &mut clock, job).value.unwrap();
     request(&mut table, reader, 1, Group::VisiblePreview, vec![]);
     assert!(table.dispatch(clock.0).is_none());
-    assert_eq!(table.reject_pinned(clock.0), Some((1, vec![reader])));
+    assert_eq!(
+        table.reject_pinned(clock.0, |_| true),
+        Some((1, vec![reader]))
+    );
     assert_eq!(*fallback, 0);
     assert_eq!(table.charged_bytes(), 5 * MIB);
+    request(&mut table, reader, 1, Group::VisibleRefinement, vec![]);
+    assert!(table.dispatch(clock.0).is_none());
+    assert!(table.reject_pinned(clock.0, |key| *key != 1).is_none());
     drop(fallback);
-    request(&mut table, reader, 1, Group::VisiblePreview, vec![]);
     assert_eq!(table.dispatch(clock.0).unwrap().key, 1);
 }
 
