@@ -1,11 +1,17 @@
 use crate::error::ZipError;
 use crate::location::{DirectoryLocation, MIN_ENTRY_LEN, le16, le32, le64};
-use lt_source::{ByteSource, read_exact_at};
+use lt_source::{ByteSource, MAX_READ_AT, SeekClass, read_exact_at};
 
 const ENTRY_SIGNATURE: [u8; 4] = *b"PK\x01\x02";
 const FIXED_LEN: usize = MIN_ENTRY_LEN;
 /// Bytes requested per read; one entry may need more (name, extra and comment can each reach 64 KiB).
 const WINDOW: usize = 64 * 1024;
+/// How much a window grows after each read on a source where every read costs
+/// a round trip. The first window stays small, so a book whose first rows are
+/// all that is wanted does not wait for a megabyte, and the directory is then
+/// read in a handful of round trips. A window never reaches past the
+/// directory, so growth fetches no byte the directory does not hold.
+const REMOTE_GROWTH: usize = 4;
 const ZIP64_EXTRA_ID: u16 = 1;
 
 /// One central-directory entry, borrowed from the iterator's window.
@@ -43,6 +49,8 @@ pub struct EntryIter<'a, S: ?Sized> {
     buffer: Vec<u8>,
     start: usize,
     filled: usize,
+    window: usize,
+    growing: bool,
 }
 
 impl<'a, S: ByteSource + ?Sized> EntryIter<'a, S> {
@@ -64,6 +72,8 @@ impl<'a, S: ByteSource + ?Sized> EntryIter<'a, S> {
             buffer: Vec::new(),
             start: 0,
             filled: 0,
+            window: WINDOW,
+            growing: source.seek_class() == SeekClass::Sequential,
         })
     }
 
@@ -132,7 +142,7 @@ impl<'a, S: ByteSource + ?Sized> EntryIter<'a, S> {
         self.buffer.copy_within(self.start..self.filled, 0);
         self.filled -= self.start;
         self.start = 0;
-        let capacity = WINDOW.max(needed);
+        let capacity = self.window.max(needed);
         if self.buffer.len() < capacity {
             self.buffer.resize(capacity, 0);
         }
@@ -144,6 +154,9 @@ impl<'a, S: ByteSource + ?Sized> EntryIter<'a, S> {
             .map_err(|error| ZipError::from_io(error, "central directory"))?;
         self.next_read += take as u64;
         self.filled += take;
+        if self.growing {
+            self.window = (self.window * REMOTE_GROWTH).min(MAX_READ_AT);
+        }
         if self.filled < needed {
             return Err(ZipError::Corrupt(
                 "central directory entry runs past the end of the directory",

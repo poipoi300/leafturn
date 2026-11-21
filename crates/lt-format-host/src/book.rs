@@ -80,6 +80,19 @@ pub enum BookError {
     Changed,
 }
 
+impl BookError {
+    /// Whether the book's mount stopped answering reads. The failure is
+    /// recoverable: the user can retry or open the book from elsewhere.
+    #[must_use]
+    pub fn is_mount_blocked(&self) -> bool {
+        match self {
+            Self::Zip(error) => error.is_mount_blocked(),
+            Self::File(error) => lt_source::is_mount_blocked(error),
+            _ => false,
+        }
+    }
+}
+
 /// Book filtering and folder recursion policy.
 #[derive(Clone, Debug)]
 pub struct FolderOptions {

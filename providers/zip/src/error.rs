@@ -60,6 +60,13 @@ impl ZipError {
         }
     }
 
+    /// Whether the source gave up on a mount that stopped answering, an error
+    /// the user can retry or sidestep by opening the book elsewhere.
+    #[must_use]
+    pub fn is_mount_blocked(&self) -> bool {
+        matches!(self, Self::Io(error) if lt_source::is_mount_blocked(error))
+    }
+
     /// Recovers the ZIP error a [`crate::MemberReader`] wrapped in an `io::Error`.
     ///
     /// An error that did not come from the reader's own checks, such as a
@@ -108,6 +115,16 @@ mod tests {
         ));
         let other = io::Error::from(io::ErrorKind::PermissionDenied);
         assert!(matches!(ZipError::from_io(other, "x"), ZipError::Io(_)));
+    }
+
+    #[test]
+    fn a_blocked_mount_is_recoverable_and_other_failures_are_not() {
+        let blocked = io::Error::new(io::ErrorKind::TimedOut, lt_source::MountBlocked);
+        assert!(ZipError::from_io(blocked, "x").is_mount_blocked());
+        let blocked = io::Error::new(io::ErrorKind::TimedOut, lt_source::MountBlocked);
+        assert!(ZipError::from_member_io(blocked).is_mount_blocked());
+        assert!(!ZipError::from_io(io::ErrorKind::TimedOut.into(), "x").is_mount_blocked());
+        assert!(!ZipError::Cancelled.is_mount_blocked());
     }
 
     #[test]

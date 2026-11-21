@@ -2,12 +2,20 @@ use crate::error::ZipError;
 use crate::index::ZipIndex;
 use crc32fast::Hasher;
 use flate2::read::DeflateDecoder;
-use lt_source::{ByteSource, ReadAtCursor, Window, read_exact_at};
+use lt_source::{ByteSource, ReadAtCursor, SeekClass, Window, read_exact_at};
 use std::io::{self, BufReader, Read};
 
 const LOCAL_SIGNATURE: [u8; 4] = *b"PK\x03\x04";
 const LOCAL_FIXED_LEN: usize = 30;
 const COMPRESSED_BUFFER: usize = 64 * 1024;
+
+/// Bytes one read takes from a source where every read costs a round trip.
+///
+/// A larger read amortises the round trip; a smaller one lets a cancelled
+/// fetch stop sooner, since a read in flight cannot be interrupted. At the
+/// reference share (40 ms, 20 MiB/s) a read of this size ends within 65 ms,
+/// and a 2 MiB member takes four of them instead of thirty-two.
+pub const REMOTE_READ: usize = 512 * 1024;
 
 /// Compression methods this reader decodes: the two .NET's `ZipArchive` reads and NeeView relies on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,10 +151,15 @@ impl ZipIndex {
         let stored = Window::new(source, location.data_offset, location.compressed_size)
             .map_err(|error| ZipError::from_io(error, "member data"))?;
         let cursor = ReadAtCursor::new(stored);
+        let buffer = if source.seek_class() == SeekClass::Sequential {
+            REMOTE_READ
+        } else {
+            COMPRESSED_BUFFER
+        };
         let body = match location.method {
             Method::Stored => Body::Stored(cursor),
             Method::Deflate => Body::Deflate(DeflateDecoder::new(BufReader::with_capacity(
-                COMPRESSED_BUFFER,
+                buffer,
                 TagSource(cursor),
             ))),
         };
