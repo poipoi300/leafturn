@@ -263,7 +263,7 @@ impl ReaderView {
     }
 
     fn activate_page(
-        &self,
+        &mut self,
         index: usize,
         request: PageRequest,
         window: &mut Window,
@@ -273,7 +273,7 @@ impl ReaderView {
             .spec()
             .invocation(Some(Argument::PageNumber(index + 1)))
             .expect("page jumps use one-based positions");
-        if self.queue_jump(jump, Some(request)) {
+        if self.queue_jump(jump, Some(request), window, cx) {
             self.focus.focus(window, cx);
         }
     }

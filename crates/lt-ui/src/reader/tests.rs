@@ -4,14 +4,19 @@ use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, TestApp, TestAppWindow};
 use lt_command::{CommandId, resolve_neeview};
 use lt_core::{
     book_setting::ReadOrder,
+    page_order::{PageGeneration, PageHandle, PageOrder},
     pyramid::{Pyramid, TileGrid},
     spread::PagePortion,
 };
 use lt_raster::source::{Pattern, TestCard};
 use lt_theme::BackgroundMode;
 use std::{
+    borrow::Cow,
     fs,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -78,18 +83,18 @@ fn registered_jump_uses_one_based_positions_and_keeps_book_bounds() {
             .invocation(Some(Argument::PageNumber(number)))
             .unwrap()
     };
-    window.update(|view, _, _| {
-        assert!(!view.dispatch_jump(sort_invocation(CommandId::TogglePageSort)));
-        assert!(!view.dispatch_jump(jump(0)));
-        assert!(view.dispatch_jump(jump(4)));
+    window.update(|view, window, cx| {
+        assert!(!view.dispatch_jump(sort_invocation(CommandId::TogglePageSort), window, cx));
+        assert!(!view.dispatch_jump(jump(0), window, cx));
+        assert!(view.dispatch_jump(jump(4), window, cx));
     });
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         assert_eq!(indices(view), [3]);
-        assert!(view.dispatch_jump(jump(2)));
+        assert!(view.dispatch_jump(jump(2), window, cx));
     });
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         assert_eq!(indices(view), [1]);
-        assert!(view.dispatch_jump(jump(5)));
+        assert!(view.dispatch_jump(jump(5), window, cx));
     });
     window.read(|view, _| assert_eq!(indices(view), [1]));
 }
@@ -679,10 +684,234 @@ fn sort_commands_keep_the_occurrence_and_decode_in_the_new_order() {
     activate_focused(&mut window);
     window.read(|view, cx| check(view, cx, PageSortMode::Entry, 2, 420));
 
-    window.read(|view, _| {
+    window.update(|view, window, cx| {
         let unrelated = CommandId::ActualSize.spec().invocation(None).unwrap();
-        assert!(!view.dispatch_sort(unrelated));
+        assert!(!view.dispatch_sort(unrelated, window, cx));
     });
+}
+
+#[derive(Clone)]
+struct SortableTestListing {
+    generation: PageGeneration,
+    order: PageOrder,
+}
+
+impl PageListing for SortableTestListing {
+    fn order(&self) -> &PageOrder {
+        &self.order
+    }
+
+    fn label(&self, handle: PageHandle) -> Option<Cow<'_, str>> {
+        self.generation
+            .slot(handle)
+            .map(|slot| format!("page {slot}").into())
+    }
+}
+
+struct SortableTestBook {
+    listing: SortableTestListing,
+    pages: ScheduledTestBook,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl ScheduledBook for SortableTestBook {
+    fn listing(&self) -> Option<Arc<dyn PageListing>> {
+        Some(Arc::new(self.listing.clone()))
+    }
+
+    fn sort(&mut self, mode: PageSortMode, anchor: usize) -> Option<usize> {
+        let order = &mut self.listing.order;
+        let selected = order.request(anchor)?.handle();
+        let rank = |slot| match mode {
+            PageSortMode::Entry => slot,
+            PageSortMode::FileName => (slot + 2) % 3,
+            _ => panic!("reader sent an unsupported order"),
+        };
+        order.reorder(|&left, &right| rank(left).cmp(&rank(right)));
+        order.ordinal(selected)
+    }
+
+    fn finish_listing(&mut self, _: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
+        Ok(None)
+    }
+
+    fn job(
+        &self,
+        index: usize,
+        quality: Quality,
+        hint: Option<DetailHint>,
+        urgency: DecodeUrgency,
+        limits: lt_sched::still::Limits,
+    ) -> Result<DecodeJob, String> {
+        if self.unavailable.load(Ordering::Relaxed) {
+            return Err("source changed after listing".into());
+        }
+        let request = self.listing.order.request(index).unwrap();
+        let slot = self.listing.generation.slot(request.handle()).unwrap();
+        self.pages.job(slot, quality, hint, urgency, limits)
+    }
+}
+
+fn open_sortable_reader(
+    app: &mut TestApp,
+    book: BookSetting,
+    unavailable: Arc<AtomicBool>,
+) -> TestAppWindow<ReaderView> {
+    app.open_window(|window, cx| {
+        ReaderView::with_scheduled_loader(
+            "Scheduled sort".into(),
+            ReaderOptions {
+                book,
+                ..Default::default()
+            },
+            lt_sched::still::Limits {
+                prefetch: 0,
+                ..Default::default()
+            },
+            move || {
+                let generation = PageGeneration::fresh();
+                Ok((
+                    3.try_into().unwrap(),
+                    SortableTestBook {
+                        listing: SortableTestListing {
+                            generation,
+                            order: PageOrder::new(generation, vec![0, 1, 2]),
+                        },
+                        pages: ScheduledTestBook::default(),
+                        unavailable,
+                    },
+                ))
+            },
+            window,
+            cx,
+        )
+    })
+}
+
+#[test]
+fn scheduled_page_list_jumps_preserve_the_occurrence_across_a_queued_sort() {
+    let mut app = TestApp::new();
+    let mut window = open_sortable_reader(&mut app, BookSetting::default(), Arc::default());
+    window.simulate_keystrokes("p down enter");
+    let request = window.update(|view, window, cx| {
+        assert_eq!(indices(view), [1]);
+        assert!(view.page_list.open);
+        assert_eq!(view.viewport_name.as_deref(), Some("Page 2 of 3, page 1"));
+        let listing = view.page_list.listing.as_ref().unwrap();
+        let request = listing.order().request(0).unwrap();
+        assert!(view.dispatch_sort(sort_invocation(CommandId::SortPagesByName), window, cx));
+        let jump = CommandId::JumpPage
+            .spec()
+            .invocation(Some(Argument::PageNumber(1)))
+            .unwrap();
+        assert!(view.queue_jump(jump, Some(request), window, cx));
+        request
+    });
+    window.read(|view, _| {
+        let order = view.page_list.listing.as_ref().unwrap().order();
+        assert!(!order.owns(request));
+        assert_eq!(order.ordinal(request.handle()), Some(2));
+        assert_eq!(indices(view), [2]);
+        assert_eq!(view.viewport_name.as_deref(), Some("Page 3 of 3, page 0"));
+        assert_eq!(view.sort_mode, Some(PageSortMode::FileName));
+        assert!(!view.loading);
+    });
+}
+
+#[test]
+fn scheduled_sort_remaps_the_occurrence_and_ignores_the_old_frame() {
+    use lt_core::locator::DecodeMember;
+
+    let mut app = TestApp::new();
+    let mut window = open_sortable_reader(
+        &mut app,
+        BookSetting {
+            sort_mode: PageSortMode::FileName,
+            ..Default::default()
+        },
+        Arc::default(),
+    );
+    let check = |view: &ReaderView, mode, ordinal, slot| {
+        assert_eq!(view.sort_mode, Some(mode));
+        assert_eq!(indices(view), [ordinal]);
+        let lease = view.visible_page(0).unwrap().lease.as_ref().unwrap();
+        assert_eq!(lease.key().member, Some(DecodeMember::ZipSlot(slot)));
+    };
+    window.read(|view, _| check(view, PageSortMode::FileName, 0, 1));
+    window.simulate_keystroke("right");
+    window.update(|view, window, cx| {
+        check(view, PageSortMode::FileName, 1, 2);
+        let stale = view.fallback.clone().unwrap();
+        let entry = CommandId::SortPagesByEntry.spec().invocation(None).unwrap();
+        assert!(view.dispatch_sort(entry, window, cx));
+        view.apply(Ok(stale), window, cx);
+        assert!(view.loading);
+        check(view, PageSortMode::FileName, 1, 2);
+    });
+    window.read(|view, _| {
+        assert!(!view.loading);
+        check(view, PageSortMode::Entry, 2, 2);
+    });
+    window.simulate_keystrokes("o right 2");
+    window.read(|view, _| {
+        assert!(!view.loading);
+        check(view, PageSortMode::FileName, 2, 0);
+    });
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_sort(sort_invocation(CommandId::SortPagesByEntry), window, cx));
+        view.apply(Err("changed central directory".into()), window, cx);
+        assert!(view.dispatch_sort(sort_invocation(CommandId::SortPagesByName), window, cx));
+    });
+    window.read(|view, _| check(view, PageSortMode::FileName, 2, 0));
+}
+
+#[test]
+fn scheduled_sort_and_turn_finish_when_the_source_vanishes() {
+    let mut app = TestApp::new();
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let mut window = open_sortable_reader(
+        &mut app,
+        BookSetting {
+            page_mode: PageMode::WidePage,
+            sort_mode: PageSortMode::FileName,
+            ..Default::default()
+        },
+        Arc::clone(&unavailable),
+    );
+    window.read(|view, _| assert_eq!(indices(view), [1, 0]));
+    unavailable.store(true, Ordering::Relaxed);
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_sort(sort_invocation(CommandId::SortPagesByEntry), window, cx));
+        assert!(view.queue_navigation(Command::Turn(Turn::Previous, TurnUnit::Frame), window, cx));
+    });
+    window.read(|view, _| {
+        assert!(!view.loading);
+        assert_eq!(
+            view.status.as_deref(),
+            Some("Page 1 — source changed after listing")
+        );
+        assert_eq!(view.sort_mode, Some(PageSortMode::Entry));
+        assert_eq!(indices(view), [1, 0]);
+    });
+}
+
+#[test]
+fn selecting_the_current_sort_keeps_the_displayed_detail() {
+    let mut app = TestApp::new();
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let mut window =
+        open_sortable_reader(&mut app, BookSetting::default(), Arc::clone(&unavailable));
+    window.simulate_keystroke("right");
+    let check = |view: &ReaderView| {
+        assert!(view.detailed);
+        assert!(view.status.is_none());
+        assert!(!view.loading);
+        assert_eq!(indices(view), [1]);
+    };
+    window.read(|view, _| check(view));
+    unavailable.store(true, Ordering::Relaxed);
+    window.simulate_keystroke("1");
+    window.read(|view, _| check(view));
 }
 
 #[test]
@@ -1082,4 +1311,649 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
             BG
         );
     }
+}
+
+type PreviewAttempts = Arc<Mutex<Vec<(usize, DecodeUrgency, u64)>>>;
+
+#[derive(Default)]
+struct ScheduledTestBook {
+    requests: Arc<Mutex<Vec<(usize, Quality)>>>,
+    bad_page: Option<usize>,
+    large: bool,
+    asymmetric: bool,
+    wide_neighbor: bool,
+    refuse_detail: bool,
+    listing_error: bool,
+    listing_update: Option<(NonZeroUsize, usize)>,
+    preview_credit: Option<(u64, PreviewAttempts)>,
+    missing_page: Option<usize>,
+}
+
+impl ScheduledBook for ScheduledTestBook {
+    fn finish_listing(&mut self, _: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
+        if self.listing_error {
+            return Err("changed central directory".into());
+        }
+        Ok(self.listing_update.take())
+    }
+
+    fn job(
+        &self,
+        index: usize,
+        quality: Quality,
+        _: Option<DetailHint>,
+        urgency: DecodeUrgency,
+        _: lt_sched::still::Limits,
+    ) -> Result<DecodeJob, String> {
+        use lt_sched::still::{Bytes, Device, Work};
+
+        if self.missing_page == Some(index) {
+            return Err("source changed after listing".into());
+        }
+        let requests = Arc::clone(&self.requests);
+        let bad_page = self.bad_page;
+        let preview_credit = self
+            .preview_credit
+            .clone()
+            .filter(|_| quality == Quality::Preview);
+        let input = match urgency {
+            DecodeUrgency::Retry(credit) | DecodeUrgency::PrefetchRetry(credit) => credit.input,
+            _ => 1,
+        };
+        let size = if self.asymmetric {
+            [(320, 600), (1536, 600)][index]
+        } else if self.large {
+            (1024, 1024)
+        } else if self.wide_neighbor && index == 1 {
+            (40, 32)
+        } else {
+            (24, 32)
+        };
+        let detail =
+            (index > 0 || self.listing_error || self.refuse_detail) && quality == Quality::Preview;
+        Ok(DecodeJob {
+            key: DecodeKey {
+                source: lt_core::locator::RootLocator {
+                    path: "virtual book".into(),
+                    stamp: lt_core::locator::FileStamp {
+                        id: None,
+                        links: None,
+                        size: 1,
+                        modified: None,
+                        changed: None,
+                    },
+                },
+                member: Some(lt_core::locator::DecodeMember::ZipSlot(index as u64)),
+                provider: "test@1".into(),
+                name: format!("page {index}").into(),
+                quality,
+            },
+            work: Work {
+                data: Arc::new(move |_| {
+                    requests.lock().unwrap().push((index, quality));
+                    if let Some((required, attempts)) = &preview_credit {
+                        attempts.lock().unwrap().push((index, urgency, input));
+                        if *required > input {
+                            return Err(DecodeFailure::Credit {
+                                bytes: DecodeCredit {
+                                    input: *required,
+                                    scratch: None,
+                                },
+                                error: "more encoded input credit required".into(),
+                            });
+                        }
+                    }
+                    if bad_page == Some(index) {
+                        return Err(DecodeFailure::Page("damaged member".into()));
+                    }
+                    Ok(DecodeOutput {
+                        page: picture(index, size.0, size.1),
+                        bytes: if size.0 == 1024 { 5_505_024 } else { 0 },
+                        display_size: (f64::from(size.0), f64::from(size.1)),
+                        detail: detail.then_some(DetailHint {
+                            input: 1,
+                            oriented_size: (48, 64),
+                            frame_bytes: 4,
+                            peak_output: 4,
+                            scratch: 0,
+                        }),
+                    })
+                }),
+                device: Device::Local(0),
+                service: 0,
+                cpu: 1,
+                bytes: Bytes {
+                    input,
+                    scratch: 1,
+                    output: if self.refuse_detail && quality == Quality::Detail {
+                        1 << 40
+                    } else if self.large {
+                        8 << 20
+                    } else {
+                        TileGrid::DEFAULT.sprite_bytes()
+                    },
+                },
+            },
+        })
+    }
+}
+
+#[test]
+fn the_reader_retries_visible_and_speculative_previews_with_measured_credit() {
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&attempts);
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_scheduled_loader(
+            "Decode credit".into(),
+            ReaderOptions::default(),
+            lt_sched::still::Limits::default(),
+            move || {
+                Ok((
+                    2.try_into().unwrap(),
+                    ScheduledTestBook {
+                        preview_credit: Some((4096, attempts)),
+                        ..Default::default()
+                    },
+                ))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| {
+        assert_eq!(indices(view), [0]);
+        assert!(view.status.is_none());
+    });
+    let previews = |index| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&(page, urgency, input)| (page == index).then_some((urgency, input)))
+            .collect::<Vec<_>>()
+    };
+    let credit = DecodeCredit {
+        input: 4096,
+        scratch: None,
+    };
+    assert_eq!(
+        previews(0),
+        [
+            (DecodeUrgency::Visible, 1),
+            (DecodeUrgency::Retry(credit), 4096)
+        ]
+    );
+    let prefetched = [
+        (DecodeUrgency::Prefetch, 1),
+        (DecodeUrgency::PrefetchRetry(credit), 4096),
+    ];
+    assert_eq!(previews(1), prefetched);
+    window.simulate_keystrokes("right");
+    window.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        assert!(view.status.is_none());
+        assert!(!view.loading);
+    });
+    assert_eq!(previews(1), prefetched);
+}
+
+#[test]
+fn a_scheduled_listing_remaps_the_anchor_and_reports_a_missing_future_page() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_scheduled_loader(
+            "Completed listing".into(),
+            ReaderOptions::default(),
+            lt_sched::still::Limits::default(),
+            || {
+                Ok((
+                    1.try_into().unwrap(),
+                    ScheduledTestBook {
+                        listing_update: Some((3.try_into().unwrap(), 1)),
+                        missing_page: Some(2),
+                        ..Default::default()
+                    },
+                ))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        assert!(view.status.is_none());
+    });
+    window.simulate_keystrokes("right");
+    window.read(|view, _| {
+        assert_eq!(
+            view.status.as_deref(),
+            Some("Page 3 — source changed after listing")
+        );
+        assert!(!view.loading);
+    });
+}
+
+#[test]
+fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
+    for show_loading in [true, false] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let records = Arc::clone(&requests);
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::with_scheduled_loader(
+                "Scheduled".into(),
+                ReaderOptions {
+                    show_loading,
+                    ..ReaderOptions::default()
+                },
+                lt_sched::still::Limits::low_memory(),
+                move || {
+                    Ok((
+                        4.try_into().unwrap(),
+                        ScheduledTestBook {
+                            requests,
+                            bad_page: Some(3),
+                            large: false,
+                            ..ScheduledTestBook::default()
+                        },
+                    ))
+                },
+                window,
+                cx,
+            )
+        });
+        window.read(|view, cx| {
+            assert_eq!(indices(view), [0]);
+            let model = view.visible_page(0).unwrap().model.read(cx);
+            assert!(
+                model
+                    .sprite(lt_core::pyramid::TileKey {
+                        level: 0,
+                        col: 0,
+                        row: 0
+                    })
+                    .is_some()
+            );
+        });
+        window.update(|view, window, cx| {
+            let turn = KeyDownEvent {
+                keystroke: Keystroke::parse("right").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            view.key_down(&turn, window, cx);
+            let obsolete = LoadedFrame {
+                frame: PageFrame::resolve(
+                    FrameAnchor::at(2),
+                    4.try_into().unwrap(),
+                    &BookSetting::default(),
+                    FrameConfig::default(),
+                    |_| Some((24, 32)),
+                )
+                .unwrap(),
+                anchor: 2,
+                count: 4.try_into().unwrap(),
+                pages: vec![(
+                    PagePlacement {
+                        index: 2,
+                        portion: PagePortion::Whole,
+                    },
+                    Ok(page(2)),
+                )],
+                intent: Some(0),
+                sort_mode: None,
+                listing: None,
+                refinement: false,
+                seeds: vec![],
+                detail_error: None,
+            };
+            view.apply(Ok(obsolete), window, cx);
+            assert_eq!(indices(view), [0]);
+            assert!(view.loading);
+            assert_eq!(view.show_loading, show_loading);
+        });
+        window.read(|view, _| {
+            assert_eq!(indices(view), [1]);
+            assert!(!view.loading);
+        });
+        assert!(records.lock().unwrap().contains(&(1, Quality::Detail)));
+        window.simulate_keystrokes("right right");
+        window.read(|view, _| {
+            assert!(!view.loading);
+            assert_eq!(view.status.as_deref(), Some("Page 4 — damaged member"));
+            assert!(!indices(view).is_empty());
+        });
+    }
+}
+
+#[test]
+fn the_next_spread_gets_both_previews_before_detail_in_the_reader() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_scheduled_loader(
+            "Facing".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    page_mode: PageMode::WidePage,
+                    ..BookSetting::default()
+                },
+                ..ReaderOptions::default()
+            },
+            lt_sched::still::Limits::default(),
+            move || {
+                Ok((
+                    4.try_into().unwrap(),
+                    ScheduledTestBook {
+                        requests,
+                        bad_page: None,
+                        large: false,
+                        ..ScheduledTestBook::default()
+                    },
+                ))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| assert_eq!(indices(view), [1, 0]));
+    {
+        let log = log.lock().unwrap();
+        let order = |index, quality| {
+            log.iter()
+                .position(|entry| *entry == (index, quality))
+                .unwrap()
+        };
+        for last in [2, 3] {
+            for first in [2, 3] {
+                assert!(order(first, Quality::Preview) < order(last, Quality::Detail));
+            }
+        }
+    }
+    window.simulate_keystroke("right");
+    window.read(|view, _| assert_eq!(indices(view), [3, 2]));
+    let log = log.lock().unwrap();
+    for page in [2, 3] {
+        assert_eq!(
+            log.iter()
+                .filter(|entry| **entry == (page, Quality::Preview))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn scheduled_windows_share_a_tile_allocation() {
+    let mut app = TestApp::new();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut open = || {
+        let requests = requests.clone();
+        app.open_window(|window, cx| {
+            ReaderView::with_scheduled_loader(
+                "Shared".into(),
+                ReaderOptions::default(),
+                lt_sched::still::Limits::low_memory(),
+                move || {
+                    Ok((
+                        1.try_into().unwrap(),
+                        ScheduledTestBook {
+                            requests,
+                            bad_page: None,
+                            large: true,
+                            ..ScheduledTestBook::default()
+                        },
+                    ))
+                },
+                window,
+                cx,
+            )
+        })
+    };
+    let mut left = open();
+    let mut right = open();
+    let tile = lt_core::pyramid::TileKey {
+        level: 0,
+        col: 1,
+        row: 1,
+    };
+    for window in [&mut left, &mut right] {
+        window.update(|view, window, cx| {
+            let page = view.visible_page(0).unwrap();
+            let id = window.window_handle().window_id().as_u64();
+            page.model
+                .update(cx, |model, cx| model.set_demand(id, vec![tile], cx));
+        });
+    }
+    let first = left.read(|view, cx| {
+        view.visible_page(0)
+            .unwrap()
+            .model
+            .read(cx)
+            .sprite(tile)
+            .unwrap()
+            .clone()
+    });
+    let second = right.read(|view, cx| {
+        view.visible_page(0)
+            .unwrap()
+            .model
+            .read(cx)
+            .sprite(tile)
+            .unwrap()
+            .clone()
+    });
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(
+        requests.lock().unwrap().as_slice(),
+        &[(0, Quality::Preview)]
+    );
+}
+
+#[test]
+fn two_preview_spreads_fit_the_minimum_reader_cache() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        use lt_sched::still::Limits;
+
+        let defaults = Limits::default();
+        let decoded = 32 << 20;
+        let limits = Limits {
+            decoded,
+            bytes: defaults.bytes - defaults.decoded + decoded,
+            prefetch: 0,
+            ..defaults
+        };
+        ReaderView::with_scheduled_loader(
+            "Small cache".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    page_mode: PageMode::WidePage,
+                    ..BookSetting::default()
+                },
+                ..ReaderOptions::default()
+            },
+            limits,
+            || {
+                Ok((
+                    4.try_into().unwrap(),
+                    ScheduledTestBook {
+                        requests: Arc::new(Mutex::new(Vec::new())),
+                        bad_page: None,
+                        large: true,
+                        ..ScheduledTestBook::default()
+                    },
+                ))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| assert_eq!(indices(view), [1, 0]));
+    window.simulate_keystroke("right");
+    window.read(|view, _| {
+        assert_eq!(indices(view), [3, 2]);
+        assert!(!view.loading);
+    });
+}
+
+#[test]
+fn facing_navigation_keeps_the_width_that_excluded_a_neighbor() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_scheduled_loader(
+            "Mixed sizes".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    page_mode: PageMode::WidePage,
+                    ..BookSetting::default()
+                },
+                ..ReaderOptions::default()
+            },
+            lt_sched::still::Limits {
+                prefetch: 0,
+                ..Default::default()
+            },
+            || {
+                Ok((
+                    3.try_into().unwrap(),
+                    ScheduledTestBook {
+                        wide_neighbor: true,
+                        ..Default::default()
+                    },
+                ))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| assert_eq!(indices(view), [0]));
+    window.simulate_keystrokes("left right");
+    window.read(|view, _| assert_eq!(indices(view), [1]));
+}
+
+#[test]
+fn scheduled_refinement_keeps_listing_and_detail_diagnostics_visible() {
+    for listing_error in [true, false] {
+        let mut app = TestApp::new();
+        let window = app.open_window(|window, cx| {
+            ReaderView::with_scheduled_loader(
+                "Preview".into(),
+                ReaderOptions::default(),
+                lt_sched::still::Limits::default(),
+                move || {
+                    Ok((
+                        1.try_into().unwrap(),
+                        ScheduledTestBook {
+                            listing_error,
+                            refuse_detail: !listing_error,
+                            ..Default::default()
+                        },
+                    ))
+                },
+                window,
+                cx,
+            )
+        });
+        window.read(|view, _| {
+            assert_eq!(indices(view), [0]);
+            let expected = if listing_error {
+                "changed central directory"
+            } else {
+                "Page 1 detail — Page exceeds the decode budget"
+            };
+            assert_eq!(view.status.as_deref(), Some(expected));
+        });
+    }
+}
+
+#[test]
+fn a_hidden_actual_size_page_releases_its_shared_tiles() {
+    use gpui_kit::{HeadlessAppContext, NoopTextSystem, size};
+
+    let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+    let window = cx
+        .open_window(size(px(2400.0), px(800.0)), |window, cx| {
+            cx.new(|cx| {
+                ReaderView::with_scheduled_loader(
+                    "Asymmetric spread".into(),
+                    ReaderOptions {
+                        book: BookSetting {
+                            page_mode: PageMode::WidePage,
+                            wide_page: false,
+                            ..BookSetting::default()
+                        },
+                        stretch: ReaderStretch {
+                            policy: StretchPolicy {
+                                mode: StretchMode::ActualSize,
+                                ..StretchPolicy::default()
+                            },
+                            ..ReaderStretch::default()
+                        },
+                        ..ReaderOptions::default()
+                    },
+                    lt_sched::still::Limits {
+                        decoded: 32 << 20,
+                        prefetch: 0,
+                        ..Default::default()
+                    },
+                    || {
+                        Ok((
+                            2.try_into().unwrap(),
+                            ScheduledTestBook {
+                                asymmetric: true,
+                                ..Default::default()
+                            },
+                        ))
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    let paint = |cx: &mut HeadlessAppContext| {
+        for _ in 0..5 {
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+    };
+    cx.run_until_parked();
+    paint(&mut cx);
+    let tile = TileGrid::DEFAULT.sprite_bytes();
+    let narrow = window
+        .read_with(&cx, |view, cx| {
+            let page = view
+                .visible
+                .iter()
+                .flatten()
+                .find(|page| page.placement.index == 0)
+                .unwrap();
+            assert!(page.model.read(cx).cached_bytes() > tile);
+            assert!(page.atlas.borrow().atlas_bytes() > tile);
+            page.model.clone()
+        })
+        .unwrap();
+
+    window
+        .update(&mut cx, |_, window, cx| {
+            window.resize(size(px(480.0), px(800.0)));
+            window.bounds_changed(cx);
+        })
+        .unwrap();
+    paint(&mut cx);
+    assert_eq!(narrow.read_with(&cx, |model, _| model.cached_bytes()), tile);
+    window
+        .read_with(&cx, |view, _| {
+            let page = view
+                .visible
+                .iter()
+                .flatten()
+                .find(|page| page.placement.index == 0)
+                .unwrap();
+            assert_eq!(page.atlas.borrow().atlas_bytes(), 0);
+        })
+        .unwrap();
 }

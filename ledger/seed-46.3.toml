@@ -1240,3 +1240,14 @@ tests = [
     "test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity",
     "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants",
 ]
+
+[[rules]]
+ids = ["cfg.Performance.CacheMemorySize", "cfg.Performance.PreLoadSize", "cfg.Performance.JobWorkerSize"]
+tests = ["test:lt-sched::shared_decode_uses_one_lease_and_reserves_foreground_capacity"]
+
+[[rules]]
+ids = ["cfg.Performance.IsLoadingPageVisible"]
+tests = [
+    "test:lt-sched::cancelled_or_stale_attempts_never_publish_to_the_current_view",
+    "test:lt-ui::scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive",
+]

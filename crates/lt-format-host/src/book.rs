@@ -1,12 +1,19 @@
 //! Dispatches folder files, loose images and archive members through still-image providers.
 
-use std::{borrow::Cow, collections::HashMap, ffi::OsStr, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ffi::OsStr,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use encoding_rs::Encoding;
 use lt_core::{
     book_setting::ReadOrder,
     locator::{
-        OccurrenceLocator, PageEvidence, PageLocator, PageSelector, Resolution, RootLocator,
+        DecodeMember, OccurrenceLocator, PageEvidence, PageLocator, PageSelector, Resolution,
+        RootLocator,
     },
     natural::{compare_entry_paths, compare_natural},
     page_order::{
@@ -14,10 +21,7 @@ use lt_core::{
     },
     reading::Turn,
 };
-use lt_format_api::{
-    DecodeRequest, DecodeTarget, EntryKind, Frame, FrameBuf, Limit, MediaClass, OutputContract,
-    ProviderError, Session,
-};
+use lt_format_api::{EntryKind, Frame, Limit, MediaClass, ProviderError, Session};
 use lt_provider_zip::{NameEncoding, ZipError, ZipIndex, ZipProvider};
 use lt_source::{FolderSnapshot, SnapshotError};
 use regex::{RegexSet, RegexSetBuilder};
@@ -26,17 +30,18 @@ pub use lt_source::{FolderLimits, FolderRecursion};
 use zip::ZipBook;
 pub use zip::ZipOptions;
 
+mod decode;
 mod zip;
+
+pub use decode::{CodecInputBudget, DecodeBudget, DecodeQuality, PageDecode};
 
 use crate::{
     registry::{Executor, OpenAttempt, OpenFailure, Registry},
-    source::{FileSource, MemorySource},
+    source::FileSource,
 };
 
 /// Largest encoded image the reader accepts for one decode.
 pub const MEMBER_BYTES: u32 = 32 << 20;
-const FRAME_BYTES: u64 = 64 << 20;
-const WORKING_BYTES: u64 = 128 << 20;
 const ENTRIES: usize = 100_000;
 const NAME_BYTES: usize = 64 << 20;
 const LIST_BATCH: u32 = 256;
@@ -62,6 +67,12 @@ pub enum BookError {
     /// An archive has no entries with an installed still-image extension.
     #[error("the archive has no supported image pages")]
     Empty,
+    /// Provider-open staging exceeds the admitted input credit.
+    #[error("decode needs {0} bytes of input memory")]
+    InputRequired(u64),
+    /// The provider needs a larger scratch lease before pixel decode.
+    #[error("decode needs {0} bytes of scratch memory")]
+    ScratchRequired(u64),
     /// The source changed while it was being read.
     #[error("the source changed since listing")]
     Changed,
@@ -123,6 +134,14 @@ pub struct DecodedPage {
     pub orientation: u8,
     /// Physical pixel width divided by height after orientation and reader policy.
     pub pixel_aspect: f64,
+    /// Full size after the source size policy, before orientation.
+    pub detail_size: (u32, u32),
+    /// Full provider output before resizing.
+    pub native_frame_bytes: u64,
+    /// Oriented display size at detail resolution, including pixel aspect.
+    pub display_size: (f64, f64),
+    /// Scratch credit required by the provider for a full decode.
+    pub scratch_bytes: u64,
 }
 
 struct Page {
@@ -134,10 +153,11 @@ struct Page {
 enum Contents {
     Zip(Box<ZipBook>),
     Archive {
-        session: Box<dyn Session>,
+        session: Arc<Mutex<Box<dyn Session>>>,
         source: Arc<FileSource>,
+        provider: Arc<str>,
     },
-    Folder(FolderSnapshot),
+    Folder(Arc<FolderSnapshot>),
     Loose(Arc<FileSource>),
 }
 
@@ -224,7 +244,7 @@ impl Book {
         let (_, contents) = archives.open_using(
             name.to_str(),
             || Box::new(ArcFile(Arc::clone(&source))),
-            |candidate, provider, provider_source| {
+            |candidate, _, provider, provider_source| {
                 if let Some(policy) = zip_names
                     && candidate.id == ZipProvider::ID
                     && candidate.executor == Executor::Builtin
@@ -233,23 +253,31 @@ impl Book {
                         .map_err(OpenAttempt::Terminal)?;
                     return Ok(Contents::Zip(Box::new(zip)));
                 }
+                let identity: Arc<str> =
+                    format!("{}@{}", provider.info().id, provider.info().version).into();
                 let session = provider
                     .open(provider_source)
                     .map_err(OpenAttempt::Provider)?;
                 Ok(Contents::Archive {
-                    session,
+                    session: Arc::new(Mutex::new(session)),
                     source: Arc::clone(&source),
+                    provider: identity,
                 })
             },
         )?;
         let Contents::Archive {
-            mut session,
-            source,
+            ref session,
+            ref source,
+            ..
         } = contents
         else {
             return Self::from_zip(root, stills, contents);
         };
-        let pages = list_pages(&mut *session, &stills, &FolderOptions::default().exclusions)?;
+        let pages = list_pages(
+            &mut **session.lock().unwrap(),
+            &stills,
+            &FolderOptions::default().exclusions,
+        )?;
         if source.current_stamp()? != root.stamp {
             return Err(BookError::Changed);
         }
@@ -258,7 +286,7 @@ impl Book {
         }
         Ok(Self::from_parts(
             root,
-            Contents::Archive { session, source },
+            contents,
             stills,
             pages,
             PageOrdering::Entry,
@@ -278,7 +306,7 @@ impl Book {
         let (snapshot, pages) = folder_pages(path, &stills, options)?;
         Ok(Self::from_parts(
             snapshot.root().clone(),
-            Contents::Folder(snapshot),
+            Contents::Folder(Arc::new(snapshot)),
             stills,
             pages,
             PageOrdering::Entry,
@@ -387,7 +415,7 @@ impl Book {
         }
         let (snapshot, pages) = folder_pages(&self.root.path, &self.stills, options)?;
         self.root = snapshot.root().clone();
-        self.contents = Contents::Folder(snapshot);
+        self.contents = Contents::Folder(Arc::new(snapshot));
         self.pages = Arc::new(pages);
         self.generation = PageGeneration::fresh();
         self.order = ordered(&self.pages, self.generation, self.sorting);
@@ -600,6 +628,21 @@ impl Book {
     ///
     /// Returns a decode failure or rejects a stale request.
     pub fn decode_request(&mut self, request: PageRequest) -> Result<DecodedPage, BookError> {
+        self.page_decode(request)?.decode(
+            &mut self.stills,
+            DecodeQuality::Detail,
+            DecodeBudget::default(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    /// Captures immutable read capabilities for a worker without moving the
+    /// mutable order or holding the book across a decode.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a request from a superseded order.
+    pub fn page_decode(&self, request: PageRequest) -> Result<PageDecode, BookError> {
         if !self.order.owns(request) {
             return Err(BookError::Changed);
         }
@@ -608,31 +651,13 @@ impl Book {
             .slot(request.handle())
             .expect("request belongs to the order");
         if let Contents::Zip(zip) = &self.contents {
-            return zip.decode(&self.root, &mut self.stills, slot);
+            return Ok(zip.page_decode(&self.root, slot));
         }
-        let page = &self.pages[slot];
-        match &mut self.contents {
-            Contents::Zip(_) => unreachable!("ZIP decoded above"),
-            Contents::Archive { session, source } => {
-                let bytes = session.read_member(page.member, MEMBER_BYTES)?;
-                if source.current_stamp()? != source.stamp() {
-                    return Err(BookError::Changed);
-                }
-                let bytes: Arc<[u8]> = bytes.into();
-                decode_still(&mut self.stills, &page.name, || {
-                    Box::new(MemorySource(Arc::clone(&bytes)))
-                })
-            }
-            Contents::Folder(snapshot) => {
-                let slot = usize::try_from(page.member).expect("folder member is a snapshot slot");
-                decode_file(
-                    &mut self.stills,
-                    &page.name,
-                    &Arc::new(FileSource::from_local(snapshot.open(slot)?)),
-                )
-            }
-            Contents::Loose(source) => decode_file(&mut self.stills, &page.name, source),
-        }
+        Ok(PageDecode::from_page(
+            &self.root,
+            &self.contents,
+            &self.pages[slot],
+        ))
     }
 }
 
@@ -676,69 +701,6 @@ pub fn is_still(stills: &Registry, path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| stills.supports_extension(MediaClass::Still, ext))
-}
-
-fn decode_file(
-    stills: &mut Registry,
-    name: &str,
-    source: &Arc<FileSource>,
-) -> Result<DecodedPage, BookError> {
-    if source.stamp().size > u64::from(MEMBER_BYTES) {
-        return Err(ProviderError::LimitExceeded(Limit::ReadBytes).into());
-    }
-    let page = decode_still(stills, name, || Box::new(ArcFile(Arc::clone(source))))?;
-    if source.current_stamp()? != source.stamp() {
-        return Err(BookError::Changed);
-    }
-    Ok(page)
-}
-
-fn decode_still(
-    stills: &mut Registry,
-    name: &str,
-    source: impl Fn() -> Box<dyn lt_format_api::ByteSource>,
-) -> Result<DecodedPage, BookError> {
-    let (_, mut still) = stills.open(Some(name), source)?;
-    let description = still.describe()?.checked()?;
-    if description.peak_working_set > WORKING_BYTES {
-        return Err(ProviderError::LimitExceeded(Limit::Memory).into());
-    }
-    if description.width > 16_384
-        || description.height > 16_384
-        || u64::from(description.width) * u64::from(description.height)
-            > FRAME_BYTES / u64::from(description.format.bytes_per_pixel())
-    {
-        return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
-    }
-    let request = DecodeRequest {
-        index: 0,
-        target: DecodeTarget::Full,
-    };
-    let contract =
-        OutputContract::for_request(&description, request.index, request.target, FRAME_BYTES)?;
-    let mut sink = FrameBuf::new(contract);
-    still.decode(&request, &mut sink)?;
-    let mut frame = sink.finish()?;
-    if let Some(maximum) = stills.still_policy.maximum_source_size {
-        crate::still::fit_frame(&mut frame, maximum);
-    }
-    let mut pixel_aspect = 1.0;
-    if stills.still_policy.use_pixel_aspect {
-        if let Some((width, height)) = still.pixel_aspect() {
-            pixel_aspect = f64::from(width.get()) / f64::from(height.get());
-        }
-        // Integer resize rounding can change the physical shape of a sample.
-        pixel_aspect *= (f64::from(description.width) * f64::from(frame.shape.height))
-            / (f64::from(description.height) * f64::from(frame.shape.width));
-        if (5..=8).contains(&description.orientation) {
-            pixel_aspect = 1.0 / pixel_aspect;
-        }
-    }
-    Ok(DecodedPage {
-        frame,
-        pixel_aspect,
-        orientation: description.orientation,
-    })
 }
 
 fn handle(generation: PageGeneration, slot: usize) -> PageHandle {

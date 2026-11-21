@@ -24,8 +24,15 @@ use lt_theme::LengthToken;
 
 use crate::page::{AtlasState, PageElement, PageModel, PageSettings};
 
+pub(crate) mod decode;
 mod page_list;
+mod scheduled;
 mod theme;
+
+pub use decode::{
+    DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
+    Quality, ScheduledBook,
+};
 
 pub use theme::ThemeSource;
 
@@ -41,7 +48,7 @@ pub struct LoadedPage {
 }
 
 /// Initial reader settings for one book.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ReaderOptions {
     /// Page mode, reading direction and per-book spread settings.
     pub book: BookSetting,
@@ -51,6 +58,20 @@ pub struct ReaderOptions {
     pub turn_unit: TurnUnit,
     /// Initial page stretch settings.
     pub stretch: ReaderStretch,
+    /// Show a loading overlay while preserving the previous drawable pages.
+    pub show_loading: bool,
+}
+
+impl Default for ReaderOptions {
+    fn default() -> Self {
+        Self {
+            book: BookSetting::default(),
+            frames: FrameConfig::default(),
+            turn_unit: TurnUnit::default(),
+            stretch: ReaderStretch::default(),
+            show_loading: true,
+        }
+    }
 }
 
 /// View sizing preferences for the reader.
@@ -144,6 +165,7 @@ impl ReaderSizing {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Command {
     Turn(Turn, TurnUnit),
     Jump(usize, Option<PageRequest>),
@@ -151,9 +173,51 @@ enum Command {
     Sort(SortCommand),
 }
 
+#[derive(Clone, Copy)]
 enum SortCommand {
     Toggle,
     Set(PageSortMode),
+}
+
+impl SortCommand {
+    fn mode(self, current: PageSortMode) -> PageSortMode {
+        match self {
+            Self::Toggle => current.toggle_reader_mode(),
+            Self::Set(mode) => mode,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Navigation {
+    intent: u64,
+    command: Command,
+}
+
+fn toggle_page_mode(book: &mut BookSetting) {
+    book.page_mode = match book.page_mode {
+        PageMode::SinglePage => PageMode::WidePage,
+        PageMode::WidePage => PageMode::SinglePage,
+    };
+}
+
+fn jump_anchor(
+    count: NonZeroUsize,
+    listing: Option<&dyn PageListing>,
+    index: usize,
+    occurrence: Option<PageRequest>,
+) -> Option<FrameAnchor> {
+    let index = if let Some(occurrence) = occurrence {
+        let order = listing?.order();
+        if order.owns(occurrence) {
+            index
+        } else {
+            order.ordinal(occurrence.handle())?
+        }
+    } else {
+        index
+    };
+    (index < count.get()).then(|| FrameAnchor::at(index))
 }
 
 type PageResult = Result<LoadedPage, String>;
@@ -200,6 +264,7 @@ impl<F: FnMut(usize) -> PageResult + Send + 'static> PageLoader for F {
 const FAILED_PAGE_SIZE: (u32, u32) = (480, 640);
 const TOOLBAR_HEIGHT: f32 = 48.0;
 
+#[derive(Clone)]
 struct LoadedFrame {
     frame: PageFrame,
     anchor: usize,
@@ -207,6 +272,20 @@ struct LoadedFrame {
     pages: Vec<(PagePlacement, PageResult)>,
     sort_mode: Option<PageSortMode>,
     listing: Option<Arc<dyn PageListing>>,
+    intent: Option<u64>,
+    refinement: bool,
+    seeds: Vec<PageSeed>,
+    detail_error: Option<String>,
+}
+
+#[derive(Clone)]
+struct PageSeed {
+    index: usize,
+    tile: decode::SeedTile,
+    lease: decode::PagePixels,
+    tile_service: decode::DecodeService,
+    detail_size: Option<(u32, u32)>,
+    display_size: (f64, f64),
 }
 
 struct FrameLoader<F> {
@@ -261,6 +340,10 @@ impl<F: PageLoader> FrameLoader<F> {
             pages,
             sort_mode: sortable.then_some(options.book.sort_mode),
             listing: listing.clone(),
+            intent: None,
+            refinement: false,
+            seeds: Vec::new(),
+            detail_error: None,
         }
     }
 
@@ -273,23 +356,10 @@ impl<F: PageLoader> FrameLoader<F> {
         match command {
             Command::Turn(turn, unit) => frame.step(turn, unit, self.count),
             Command::Jump(index, occurrence) => {
-                let index = if let Some(occurrence) = occurrence {
-                    let order = self.listing.as_ref()?.order();
-                    if order.owns(occurrence) {
-                        index
-                    } else {
-                        order.ordinal(occurrence.handle())?
-                    }
-                } else {
-                    index
-                };
-                (index < self.count.get()).then(|| FrameAnchor::at(index))
+                jump_anchor(self.count, self.listing.as_deref(), index, occurrence)
             }
             Command::TogglePageMode => {
-                self.options.book.page_mode = match self.options.book.page_mode {
-                    PageMode::SinglePage => PageMode::WidePage,
-                    PageMode::WidePage => PageMode::SinglePage,
-                };
+                toggle_page_mode(&mut self.options.book);
                 Some(frame.restart())
             }
             Command::Sort(command) => {
@@ -297,10 +367,7 @@ impl<F: PageLoader> FrameLoader<F> {
                     return None;
                 }
                 let current = self.options.book.sort_mode;
-                let mode = match command {
-                    SortCommand::Toggle => current.toggle_reader_mode(),
-                    SortCommand::Set(mode) => mode,
-                };
+                let mode = command.mode(current);
                 if mode == current {
                     return None;
                 }
@@ -338,6 +405,9 @@ struct VisiblePage {
     placement: PagePlacement,
     model: gpui_kit::Entity<PageModel>,
     atlas: Rc<RefCell<AtlasState>>,
+    lease: Option<decode::PagePixels>,
+    detail_size: Option<(u32, u32)>,
+    display_size: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -346,11 +416,15 @@ struct PageGeometry {
     source: Rect,
     /// Pixel aspect used for the active layout.
     aspect: f64,
+    sample_scale: (f64, f64),
 }
 
 impl PageGeometry {
     fn display(self) -> Rect {
-        Rect::from_size(self.source.width() * self.aspect, self.source.height())
+        Rect::from_size(
+            self.source.width() * self.aspect * self.sample_scale.0,
+            self.source.height() * self.sample_scale.1,
+        )
     }
 
     fn view(self, fitted: FittedPage, canvas: Rect, pixel_exact: bool) -> View {
@@ -364,7 +438,10 @@ impl PageGeometry {
         }
         View {
             source_to_device: Affine::translate(-self.source.min.x, -self.source.min.y)
-                .then(Affine::scale(fitted.scale * self.aspect, fitted.scale))
+                .then(Affine::scale(
+                    fitted.scale * self.aspect * self.sample_scale.0,
+                    fitted.scale * self.sample_scale.1,
+                ))
                 .then(Affine::translate(destination.min.x, destination.min.y)),
             viewport: destination.round_edges().intersect(&canvas.round_edges()),
         }
@@ -380,10 +457,16 @@ impl VisiblePage {
     ) -> PageGeometry {
         let model = self.model.read(cx);
         let pyramid = model.source().pyramid();
-        let mut source =
-            self.placement
-                .portion
-                .source_rect(pyramid.width(), pyramid.height(), config);
+        let sample = (pyramid.width(), pyramid.height());
+        let detail = self.detail_size.unwrap_or(sample);
+        let sample_scale = (
+            f64::from(detail.0) / f64::from(sample.0),
+            f64::from(detail.1) / f64::from(sample.1),
+        );
+        let mut source = self
+            .placement
+            .portion
+            .source_rect(detail.0, detail.1, config);
         let aspect = if native_pixels {
             source = source.round_edges();
             if source.width() == 0.0 {
@@ -396,10 +479,22 @@ impl VisiblePage {
                 }
             }
             1.0
+        } else if let Some((width, height)) = self.display_size {
+            width * f64::from(detail.1) / (height * f64::from(detail.0))
         } else {
             model.settings().pixel_aspect
         };
-        PageGeometry { source, aspect }
+        let source = Rect::new(
+            source.min.x / sample_scale.0,
+            source.min.y / sample_scale.1,
+            source.max.x / sample_scale.0,
+            source.max.y / sample_scale.1,
+        );
+        PageGeometry {
+            source,
+            aspect,
+            sample_scale,
+        }
     }
 }
 
@@ -410,8 +505,15 @@ pub struct ReaderView {
     focus: FocusHandle,
     sort_focus: FocusHandle,
     page_list: page_list::PageList,
-    commands: async_channel::Sender<Command>,
     sort_mode: Option<PageSortMode>,
+    commands: async_channel::Sender<Navigation>,
+    intent: u64,
+    completed_intent: u64,
+    loading: bool,
+    show_loading: bool,
+    scheduled: bool,
+    fallback: Option<LoadedFrame>,
+    detailed: bool,
     frames: FrameConfig,
     turn_unit: TurnUnit,
     sizing: ReaderSizing,
@@ -462,6 +564,117 @@ impl ReaderView {
     where
         F: PageLoader,
     {
+        Self::with_runner(
+            title,
+            options.clone(),
+            window,
+            cx,
+            move |input, completed| async move {
+                let (count, mut decode) = match open() {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        let _ = completed.send(Err(error)).await;
+                        return;
+                    }
+                };
+                let mut options = options;
+                options.book.sort_mode = options.book.sort_mode.reader_mode();
+                let sortable = decode.sort(options.book.sort_mode, 0).is_some();
+                let listing = decode.listing();
+                let mut loader = FrameLoader {
+                    count,
+                    decode,
+                    options,
+                    cache: VecDeque::new(),
+                    sortable,
+                    listing,
+                };
+                let mut anchor = FrameAnchor::at(0);
+                let preview = loader.load(anchor);
+                let mut frame = preview.frame;
+                if completed.send(Ok(preview)).await.is_err() {
+                    return;
+                }
+                match loader.decode.finish_listing() {
+                    Ok(Some((count, index))) => {
+                        loader.count = count;
+                        loader.cache.clear();
+                        loader.listing = loader.decode.listing();
+                        anchor = FrameAnchor::at(index);
+                        let loaded = loader.load(anchor);
+                        frame = loaded.frame;
+                        if completed.send(Ok(loaded)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        loader.cache.clear();
+                        if completed.send(Err(error)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                loop {
+                    // Every step uses the result of the previous command. This matters
+                    // when a shift or a direction change regroups a spread.
+                    let Ok(command) = input.recv().await else {
+                        return;
+                    };
+                    let Some(next) = loader.command(frame, anchor, command.command) else {
+                        continue;
+                    };
+                    anchor = next;
+                    let loaded = loader.load(anchor);
+                    frame = loaded.frame;
+                    if completed.send(Ok(loaded)).await.is_err() {
+                        return;
+                    }
+                }
+            },
+        )
+    }
+
+    /// Opens a book using the process-wide still-image coordinator.
+    pub fn with_scheduled_loader<F: ScheduledBook>(
+        title: String,
+        options: ReaderOptions,
+        limits: lt_sched::still::Limits,
+        open: impl FnOnce() -> Result<(NonZeroUsize, F), String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let client = decode::DecodeService::shared(cx, limits).client();
+        let mut view = Self::with_runner(
+            title,
+            options.clone(),
+            window,
+            cx,
+            move |commands, completed| async move {
+                match open() {
+                    Ok((count, book)) => {
+                        scheduled::run(count, options, book, client, commands, completed).await
+                    }
+                    Err(error) => {
+                        let _ = completed.send(Err(error)).await;
+                    }
+                }
+            },
+        );
+        view.scheduled = true;
+        view
+    }
+
+    fn with_runner<F: std::future::Future<Output = ()> + Send + 'static>(
+        title: String,
+        options: ReaderOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(
+            async_channel::Receiver<Navigation>,
+            async_channel::Sender<Result<LoadedFrame, String>>,
+        ) -> F,
+    ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         window.set_window_title(&title);
@@ -470,70 +683,7 @@ impl ReaderView {
         let sizing = ReaderSizing::new(&options);
         let (commands, input) = async_channel::unbounded();
         let (completed, updates) = async_channel::bounded(1);
-        cx.background_spawn(async move {
-            let (count, mut decode) = match open() {
-                Ok(opened) => opened,
-                Err(error) => {
-                    let _ = completed.send(Err(error)).await;
-                    return;
-                }
-            };
-            let mut options = options;
-            options.book.sort_mode = options.book.sort_mode.reader_mode();
-            let sortable = decode.sort(options.book.sort_mode, 0).is_some();
-            let listing = decode.listing();
-            let mut loader = FrameLoader {
-                count,
-                decode,
-                options,
-                cache: VecDeque::new(),
-                sortable,
-                listing,
-            };
-            let mut anchor = FrameAnchor::at(0);
-            let preview = loader.load(anchor);
-            let mut frame = preview.frame;
-            if completed.send(Ok(preview)).await.is_err() {
-                return;
-            }
-            match loader.decode.finish_listing() {
-                Ok(Some((count, index))) => {
-                    loader.count = count;
-                    loader.cache.clear();
-                    loader.listing = loader.decode.listing();
-                    anchor = FrameAnchor::at(index);
-                    let loaded = loader.load(anchor);
-                    frame = loaded.frame;
-                    if completed.send(Ok(loaded)).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    loader.cache.clear();
-                    if completed.send(Err(error)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-            loop {
-                // Every step uses the result of the previous command. This matters
-                // when a shift or a direction change regroups a spread.
-                let Ok(command) = input.recv().await else {
-                    return;
-                };
-                let Some(next) = loader.command(frame, anchor, command) else {
-                    continue;
-                };
-                anchor = next;
-                let loaded = loader.load(anchor);
-                frame = loaded.frame;
-                if completed.send(Ok(loaded)).await.is_err() {
-                    return;
-                }
-            }
-        })
-        .detach();
+        cx.background_spawn(run(input, completed)).detach();
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(update) = updates.recv().await {
                 if view
@@ -553,11 +703,18 @@ impl ReaderView {
             page_list: page_list::PageList::new(cx),
             commands,
             sort_mode: None,
+            intent: 0,
+            completed_intent: 0,
+            loading: false,
+            show_loading: options.show_loading,
+            scheduled: false,
+            fallback: None,
+            detailed: false,
             frames,
             turn_unit,
             sizing,
             visible: Vec::new(),
-            status: Some("Opening archive…".into()),
+            status: options.show_loading.then(|| "Opening archive…".into()),
             progress: String::new(),
             viewport_name: None,
             frame_revision: 0,
@@ -593,35 +750,56 @@ impl ReaderView {
     }
 
     /// Queues a one-based jump in the reader's ordered book.
-    pub fn dispatch_jump(&self, command: Invocation) -> bool {
-        self.queue_jump(command, None)
+    pub fn dispatch_jump(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.queue_jump(command, None, window, cx)
     }
 
-    fn queue_jump(&self, command: Invocation, occurrence: Option<PageRequest>) -> bool {
+    fn queue_jump(
+        &mut self,
+        command: Invocation,
+        occurrence: Option<PageRequest>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let (CommandId::JumpPage, Some(Argument::PageNumber(number))) =
             (command.id(), command.argument())
         else {
             return false;
         };
         number.checked_sub(1).is_some_and(|index| {
-            self.commands
-                .try_send(Command::Jump(index, occurrence))
-                .is_ok()
+            self.queue_navigation(Command::Jump(index, occurrence), window, cx)
         })
     }
 
     /// Queues an MVP page order command for the active book.
-    pub fn dispatch_sort(&self, command: Invocation) -> bool {
-        if self.sort_mode.is_none() {
+    pub fn dispatch_sort(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(current) = self.sort_mode else {
             return false;
-        }
+        };
         let command = match command.id() {
             CommandId::TogglePageSort => SortCommand::Toggle,
             CommandId::SortPagesByEntry => SortCommand::Set(PageSortMode::Entry),
             CommandId::SortPagesByName => SortCommand::Set(PageSortMode::FileName),
             _ => return false,
         };
-        self.commands.try_send(Command::Sort(command)).is_ok()
+        // A listing error can clear the loading indicator while a sort is still pending.
+        if self.scheduled
+            && self.completed_intent == self.intent
+            && command.mode(current) == current
+        {
+            return true;
+        }
+        self.queue_navigation(Command::Sort(command), window, cx)
     }
 
     fn sort_button(&self, ink: Hsla, cx: &Context<Self>) -> Option<impl IntoElement> {
@@ -648,8 +826,8 @@ impl ReaderView {
                 .border_color(ink.opacity(0.22))
                 .hover(move |style| style.border_color(ink.opacity(0.65)))
                 .focus_visible(move |style| style.border_color(ink))
-                .on_click(cx.listener(|reader, _: &ClickEvent, _, _| {
-                    reader.dispatch_sort(sort_invocation(CommandId::TogglePageSort));
+                .on_click(cx.listener(|reader, _: &ClickEvent, window, cx| {
+                    reader.dispatch_sort(sort_invocation(CommandId::TogglePageSort), window, cx);
                 }))
                 .child(label),
         )
@@ -664,15 +842,45 @@ impl ReaderView {
         let loaded = match update {
             Ok(loaded) => loaded,
             Err(error) => {
+                self.loading = false;
                 self.status = Some(error);
                 cx.notify();
                 return;
             }
         };
+        if let Some(intent) = loaded.intent {
+            if intent != self.intent {
+                return;
+            }
+            if !loaded.refinement {
+                self.completed_intent = intent;
+            }
+        }
+        self.loading = false;
+        if !loaded.refinement {
+            self.sort_mode = loaded.sort_mode;
+            self.page_list.follow(loaded.listing.clone(), loaded.anchor);
+        }
+        if loaded.intent.is_some()
+            && self.visible.iter().any(Option::is_some)
+            && loaded.pages.iter().all(|(_, result)| result.is_err())
+        {
+            self.status = loaded.pages.into_iter().find_map(|(placement, result)| {
+                result
+                    .err()
+                    .map(|error| format!("Page {} — {error}", placement.index + 1))
+            });
+            cx.notify();
+            return;
+        }
+        if loaded.intent.is_some() {
+            self.detailed = loaded.refinement;
+            if !loaded.refinement {
+                self.fallback = Some(loaded.clone());
+            }
+        }
         let first = loaded.frame.first();
         let last = loaded.frame.last();
-        self.sort_mode = loaded.sort_mode;
-        self.page_list.follow(loaded.listing, loaded.anchor);
         let range = if first == last {
             (first + 1).to_string()
         } else {
@@ -681,12 +889,14 @@ impl ReaderView {
         self.progress = format!("{range}/{}", loaded.count);
         let mut title = format!("{} — {}", self.title, self.progress);
         let mut previous = std::mem::take(&mut self.visible);
-        if !previous.is_empty() {
+        if !previous.is_empty() && !loaded.refinement {
             self.frame_revision += 1;
         }
-        self.status = None;
+        self.status = loaded.detail_error;
         self.viewport_name = None;
-        self.sizing.view_scale = 1.0;
+        if !loaded.refinement {
+            self.sizing.view_scale = 1.0;
+        }
         let id = window.window_handle().window_id().as_u64();
         let defaults = PageSettings::default();
         let settings =
@@ -726,12 +936,19 @@ impl ReaderView {
                 pixel_aspect: page.pixel_aspect,
                 ..settings
             };
+            let seed = loaded
+                .seeds
+                .iter()
+                .find(|seed| seed.index == placement.index);
             let retained = previous.iter().position(|p| {
                 p.as_ref().is_some_and(|p| {
                     let model = p.model.read(cx);
                     p.placement.index == placement.index
                         && model.settings() == settings
-                        && Arc::ptr_eq(model.source(), &page.sprites)
+                        && (Arc::ptr_eq(model.source(), &page.sprites)
+                            || seed
+                                .zip(p.lease.as_ref())
+                                .is_some_and(|(seed, lease)| seed.lease.ptr_eq(lease)))
                 })
             });
             let visible = if let Some(retained) = retained {
@@ -741,19 +958,33 @@ impl ReaderView {
                 page.placement = placement;
                 page
             } else {
-                let model = cx.new(|_| PageModel::new(page.sprites, settings));
+                let model = cx.new(|_| {
+                    let mut model = PageModel::new(page.sprites, settings);
+                    if let Some(seed) = seed {
+                        let tiles = seed.tile_service.tiles(seed.lease.key().clone());
+                        model.install_tiles(seed.tile.0, Arc::clone(&seed.tile.1), tiles);
+                    }
+                    model
+                });
                 cx.observe(&model, |_, _, cx| cx.notify()).detach();
                 let atlas = Rc::new(RefCell::new(AtlasState::new(id, settings)));
                 VisiblePage {
                     placement,
                     model,
                     atlas,
+                    lease: seed.map(|seed| seed.lease.clone()),
+                    detail_size: seed.and_then(|seed| seed.detail_size),
+                    display_size: seed.map(|seed| seed.display_size),
                 }
             };
+            visible.model.update(cx, |model, _| model.resume_tiles());
             self.visible.push(Some(visible));
         }
         for page in previous.into_iter().flatten() {
-            page.model.update(cx, |model, _| model.release_window(id));
+            page.model.update(cx, |model, _| {
+                model.release_window(id);
+                model.pause_tiles();
+            });
             page.atlas.borrow_mut().release(window);
         }
         window.set_window_title(&title);
@@ -810,7 +1041,7 @@ impl ReaderView {
                 _ => None,
             };
             if let Some(id) = sort
-                && self.dispatch_sort(sort_invocation(id))
+                && self.dispatch_sort(sort_invocation(id), window, cx)
             {
                 cx.stop_propagation();
                 return;
@@ -845,14 +1076,20 @@ impl ReaderView {
             }
             "t" if !event.is_held && !modifiers.shift => self.appearance.toggle(window, cx),
             _ => {
-                self.navigation_key(key, event, cx);
+                self.navigation_key(key, event, window, cx);
                 return;
             }
         }
         cx.stop_propagation();
     }
 
-    fn navigation_key(&self, key: &str, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn navigation_key(
+        &mut self,
+        key: &str,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let modifiers = event.keystroke.modifiers;
         let unit = if modifiers.shift {
             TurnUnit::Page
@@ -865,8 +1102,43 @@ impl ReaderView {
             "s" if !event.is_held && !modifiers.shift => Command::TogglePageMode,
             _ => return,
         };
-        let _ = self.commands.try_send(command);
+        self.queue_navigation(command, window, cx);
         cx.stop_propagation();
+    }
+
+    fn queue_navigation(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.detailed
+            && let Some(mut fallback) = self.fallback.clone()
+        {
+            fallback.intent = Some(self.intent);
+            fallback.refinement = true;
+            self.apply(Ok(fallback), window, cx);
+            self.detailed = false;
+        }
+        if self.scheduled {
+            for page in self.visible.iter().flatten() {
+                page.model.update(cx, |model, _| model.pause_tiles());
+                page.atlas.borrow_mut().release(window);
+            }
+        }
+        self.intent += 1;
+        let queued = self
+            .commands
+            .try_send(Navigation {
+                intent: self.intent,
+                command,
+            })
+            .is_ok();
+        if queued && self.scheduled {
+            self.loading = true;
+            cx.notify();
+        }
+        queued
     }
 
     fn transition(&self, cx: &Context<Self>) -> std::time::Duration {
@@ -926,6 +1198,7 @@ impl Render for ReaderView {
         });
         let (width, height) = FAILED_PAGE_SIZE;
         let failed = Rect::from_size(f64::from(width), f64::from(height));
+        let mut drawn = [false; 2];
         let policy = StretchPolicy {
             mode,
             ..self.sizing.preferences.policy
@@ -948,8 +1221,10 @@ impl Render for ReaderView {
                 if let (Some(page), Some(geometry), Some(fitted)) =
                     (self.visible_page(slot), geometry, fitted)
                 {
+                    let pixel_exact = pixel_exact && page.detail_size.is_none();
                     let view = geometry.view(fitted, frame.canvas(), pixel_exact);
                     if !view.viewport.is_empty() {
+                        drawn[slot] = true;
                         content = content.child(PageElement::positioned(
                             page.model.clone(),
                             page.atlas.clone(),
@@ -970,6 +1245,19 @@ impl Render for ReaderView {
                 viewport_element.child(content)
             };
         }
+        if self.scheduled {
+            for (page, drawn) in self.visible.iter().zip(drawn) {
+                let Some(page) = page else { continue };
+                if drawn {
+                    if !self.loading {
+                        page.model.update(cx, |model, _| model.resume_tiles());
+                    }
+                } else {
+                    page.model.update(cx, |model, _| model.pause_tiles());
+                    page.atlas.borrow_mut().release(window);
+                }
+            }
+        }
         let mut reader = div()
             .absolute()
             .inset_0()
@@ -978,7 +1266,12 @@ impl Render for ReaderView {
         if let Some(error) = &appearance.diagnostic {
             reader = reader.child(theme_diagnostic(error, ink, appearance.surface()));
         }
-        if let Some(status) = &self.status {
+        let status = if self.loading && self.show_loading {
+            Some("Loading page…")
+        } else {
+            self.status.as_deref()
+        };
+        if let Some(status) = status {
             reader = reader.child(
                 div()
                     .absolute()
@@ -989,7 +1282,12 @@ impl Render for ReaderView {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .child(div().bg(appearance.surface()).p_3().child(status.clone())),
+                    .child(
+                        div()
+                            .bg(appearance.surface())
+                            .p_3()
+                            .child(status.to_owned()),
+                    ),
             );
         }
         root.child(reader)

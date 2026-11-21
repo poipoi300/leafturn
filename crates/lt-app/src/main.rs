@@ -3,6 +3,7 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
+    hash::{DefaultHasher, Hash as _, Hasher as _},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -11,19 +12,29 @@ use std::{
 use gpui_kit::{
     AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use lt_core::{
-    book_setting::PageSortMode,
-    page_order::{PageListing, PageRequest},
-};
+#[cfg(test)]
+use lt_core::page_order::PageRequest;
+use lt_core::pyramid::{Pyramid, TileGrid};
+use lt_core::{book_setting::PageSortMode, page_order::PageListing};
 use lt_format_api::{FormatProvider, PixelFormat};
 use lt_format_host::{
-    book::{Book, FolderOptions, FolderRecursion, PageOrdering, ZipOptions, is_still},
+    book::{
+        Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, FolderOptions,
+        FolderRecursion, MEMBER_BYTES, PageOrdering, ZipOptions, is_still,
+    },
     registry::{Executor, Registration, Registry},
     still::StillPolicy,
 };
 use lt_provider_zip::{Encoding, NamePolicy};
 use lt_raster::source::LevelSprites;
-use lt_ui::reader::{LoadedPage, PageLoader, ReaderOptions, ReaderView, ThemeSource};
+use lt_sched::still::{Bytes, Device, Limits, Work};
+use lt_ui::reader::{
+    DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
+    LoadedPage, Quality, ReaderOptions, ReaderView, ScheduledBook, ThemeSource,
+};
+
+const MIB: u64 = 1 << 20;
+const STAGING_BYTES: u64 = 2 * MIB;
 
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
@@ -102,6 +113,36 @@ fn arguments() -> clap::Command {
                 .value_parser(parse_code_page)
                 .default_value("windows-1252")
                 .help("Legacy ZIP name encoding for auto and legacy, such as shift_jis"),
+        )
+        .arg(
+            Arg::new("low-memory")
+                .long("low-memory")
+                .action(ArgAction::SetTrue)
+                .help("Use the 192 MiB host media profile"),
+        )
+        .arg(
+            Arg::new("decode-workers")
+                .long("decode-workers")
+                .value_parser(value_parser!(u8).range(1..=4))
+                .help("Concurrent still-image CPU slots (default: 4)"),
+        )
+        .arg(
+            Arg::new("decode-cache-mib")
+                .long("decode-cache-mib")
+                .value_parser(value_parser!(u32).range(32..))
+                .help("Shared decoded image cache cap in MiB"),
+        )
+        .arg(
+            Arg::new("prefetch-mib")
+                .long("prefetch-mib")
+                .value_parser(value_parser!(u32))
+                .help("Still-image prefetch allowance in MiB (0 disables prefetch)"),
+        )
+        .arg(
+            Arg::new("hide-page-loading")
+                .long("hide-page-loading")
+                .action(ArgAction::SetTrue)
+                .help("Hide the page loading indicator"),
         )
         .arg(
             Arg::new("theme")
@@ -188,6 +229,8 @@ fn folder_recursion(args: &clap::ArgMatches) -> FolderRecursion {
 struct OpenOptions {
     recursion: FolderRecursion,
     zip: ZipOptions,
+    decode: Limits,
+    reader: ReaderOptions,
 }
 
 impl OpenOptions {
@@ -208,9 +251,31 @@ impl OpenOptions {
         if let Some(extensions) = args.get_many::<String>("zip-extension") {
             zip.extensions = extensions.cloned().collect();
         }
+        let mut decode = if args.get_flag("low-memory") {
+            Limits::low_memory()
+        } else {
+            Limits::default()
+        };
+        if let Some(workers) = args.get_one::<u8>("decode-workers") {
+            decode.workers = usize::from(*workers);
+        }
+        if let Some(cache) = args.get_one::<u32>("decode-cache-mib") {
+            decode.bytes -= decode.decoded;
+            decode.decoded = u64::from(*cache) * MIB;
+            decode.bytes += decode.decoded;
+        }
+        if let Some(prefetch) = args.get_one::<u32>("prefetch-mib") {
+            decode.prefetch = u64::from(*prefetch) * MIB;
+        }
+        decode.prefetch = decode.prefetch.min(decode.bytes);
         Self {
             recursion: folder_recursion(args),
             zip,
+            decode,
+            reader: ReaderOptions {
+                show_loading: !args.get_flag("hide-page-loading"),
+                ..ReaderOptions::default()
+            },
         }
     }
 }
@@ -284,14 +349,24 @@ fn open_window(
     };
     cx.open_window(options, |window, cx| {
         cx.new(|cx| {
-            let mut reader = ReaderView::with_loader(
+            let mut reader = ReaderView::with_scheduled_loader(
                 title,
-                ReaderOptions::default(),
+                book_options.reader.clone(),
+                book_options.decode,
                 move || {
+                    let policy = stills.still_policy.clone();
+                    let provider = still_version(&policy);
                     let book = open(&path, &book_options, stills)?;
                     let count = NonZeroUsize::new(book.count())
                         .ok_or("This folder has no supported image pages")?;
-                    Ok((count, ReaderBook(book)))
+                    Ok((
+                        count,
+                        ReaderBook {
+                            book,
+                            policy,
+                            provider,
+                        },
+                    ))
                 },
                 window,
                 cx,
@@ -326,24 +401,148 @@ fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, St
         .map_err(|error| format!("Could not open book — {error}"))
 }
 
-struct ReaderBook(Book);
+struct ReaderBook {
+    book: Book,
+    policy: StillPolicy,
+    provider: Arc<str>,
+}
 
-impl PageLoader for ReaderBook {
+impl ScheduledBook for ReaderBook {
     fn listing(&self) -> Option<Arc<dyn PageListing>> {
-        Some(Arc::new(self.0.listing()))
+        Some(Arc::new(self.book.listing()))
     }
 
-    fn decode(&mut self, index: usize) -> Result<LoadedPage, String> {
+    fn job(
+        &self,
+        index: usize,
+        quality: Quality,
+        detail: Option<DetailHint>,
+        urgency: DecodeUrgency,
+        limits: Limits,
+    ) -> Result<DecodeJob, String> {
         let request = self
-            .0
+            .book
             .order()
             .request(index)
-            .expect("reader cursor is in its order");
-        load_page(&mut self.0, request)
+            .ok_or("Page outside the current order")?;
+        let page = self
+            .book
+            .page_decode(request)
+            .map_err(|error| error.to_string())?;
+        let encoded = page.encoded_bytes();
+        if encoded > u64::from(MEMBER_BYTES) {
+            return Err("Image exceeds the encoded size limit".into());
+        }
+        let initial_input = input_credit(encoded, page.member().is_some());
+        let input = match urgency {
+            DecodeUrgency::PrefetchRetry(credit) | DecodeUrgency::Retry(credit) => {
+                credit.input.max(initial_input)
+            }
+            _ => detail.map_or(initial_input, |info| info.input),
+        };
+        if matches!(urgency, DecodeUrgency::Visible | DecodeUrgency::Retry(_)) {
+            page.validate().map_err(|error| error.to_string())?;
+        }
+        let root = page.root();
+        let volume = root.stamp.id.map_or(0, |id| id.volume);
+        let device = if page.serial() {
+            Device::Serial(volume)
+        } else {
+            Device::Local(volume)
+        };
+        let key = DecodeKey {
+            source: root.clone(),
+            member: page.member().cloned(),
+            provider: self.provider.clone(),
+            name: Arc::from(page.name()),
+            quality,
+        };
+
+        let (frame, scratch, output) = if let Some(detail) = detail {
+            (
+                detail.frame_bytes,
+                detail.scratch.saturating_add(STAGING_BYTES),
+                detail.peak_output,
+            )
+        } else {
+            // A 1024-square preview can briefly hold two 4 MiB planes while
+            // rotating. Its completed pyramid and coarse tile are smaller.
+            const OUT: u64 = 8 * MIB;
+            let visible = (24 * MIB).min(limits.scratch);
+            let speculative = limits.prefetch.saturating_sub(input + OUT).min(visible);
+            let scratch = match urgency {
+                DecodeUrgency::Prefetch => speculative,
+                DecodeUrgency::PrefetchRetry(bytes) => bytes.scratch.unwrap_or(speculative),
+                DecodeUrgency::Visible => visible,
+                DecodeUrgency::Retry(bytes) => bytes.scratch.unwrap_or(visible),
+            };
+            (4 * MIB, scratch, OUT)
+        };
+        // Probing and container decompression have bounded buffers of their own.
+        let scratch = scratch.max(STAGING_BYTES);
+        let workspace = scratch - STAGING_BYTES;
+        let mut service = DefaultHasher::new();
+        encoded.max(1).ilog2().hash(&mut service);
+        Path::new(page.name()).extension().hash(&mut service);
+        page.member().map(std::mem::discriminant).hash(&mut service);
+        quality.hash(&mut service);
+        let [a, b, c, d, ..] = service.finish().to_le_bytes();
+        let service = u32::from_le_bytes([a, b, c, d]);
+        let budget = DecodeBudget {
+            input: encoded,
+            codec_input: Some(CodecInputBudget {
+                reserved: input,
+                required: codec_input_credit,
+            }),
+            scratch: workspace,
+            frame,
+        };
+        let policy = self.policy.clone();
+        let data = Arc::new(move |cancelled| {
+            let quality = match quality {
+                Quality::Preview => DecodeQuality::Preview,
+                Quality::Detail => DecodeQuality::Detail,
+            };
+            let decoded = page
+                .decode(&mut stills(policy.clone()), quality, budget, cancelled)
+                .map_err(|error| match error {
+                    BookError::InputRequired(required) => DecodeFailure::Credit {
+                        bytes: DecodeCredit {
+                            input: required,
+                            scratch: None,
+                        },
+                        error: error.to_string(),
+                    },
+                    BookError::ScratchRequired(required) => DecodeFailure::Credit {
+                        bytes: DecodeCredit {
+                            input,
+                            scratch: Some(required.saturating_add(STAGING_BYTES)),
+                        },
+                        error: error.to_string(),
+                    },
+                    _ => DecodeFailure::Page(error.to_string()),
+                })?;
+            display_page(decoded, page.name().to_owned(), quality, input)
+                .map_err(DecodeFailure::Page)
+        });
+        Ok(DecodeJob {
+            key,
+            work: Work {
+                data: data as _,
+                device,
+                service,
+                cpu: 1,
+                bytes: Bytes {
+                    input,
+                    scratch,
+                    output,
+                },
+            },
+        })
     }
 
     fn sort(&mut self, mode: PageSortMode, anchor: usize) -> Option<usize> {
-        let book = &mut self.0;
+        let book = &mut self.book;
         if !book.select(anchor) {
             return None;
         }
@@ -355,9 +554,9 @@ impl PageLoader for ReaderBook {
         book.order().ordinal(book.active()?)
     }
 
-    fn finish_listing(&mut self) -> Result<Option<(NonZeroUsize, usize)>, String> {
-        let book = &mut self.0;
-        book.select(0);
+    fn finish_listing(&mut self, anchor: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
+        let book = &mut self.book;
+        book.select(anchor);
         if !book.finish_listing().map_err(|error| error.to_string())? {
             return Ok(None);
         }
@@ -370,44 +569,122 @@ impl PageLoader for ReaderBook {
     }
 }
 
+fn input_credit(encoded: u64, archive_member: bool) -> u64 {
+    let member = if archive_member { encoded } else { 0 };
+    encoded.next_power_of_two() + member
+}
+
+fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, archive_member: bool) -> u64 {
+    let metadata = if provider == lt_image::ImageProvider::ID {
+        lt_image::ImageProvider::metadata_credit(head, encoded)
+    } else {
+        0
+    };
+    input_credit(encoded, archive_member) + metadata
+}
+
+fn still_version(policy: &StillPolicy) -> Arc<str> {
+    let png = lt_png::PngProvider::default();
+    let image = lt_image::ImageProvider::default();
+    format!(
+        "{}@{};{}@{};{:?};{}",
+        png.info().id,
+        png.info().version,
+        image.info().id,
+        image.info().version,
+        policy.maximum_source_size,
+        policy.use_pixel_aspect
+    )
+    .into()
+}
+
+fn pyramid_bytes(pyramid: &Pyramid) -> u64 {
+    (0..=pyramid.top_level())
+        .map(|level| {
+            let size = pyramid.level(level);
+            u64::from(size.width) * u64::from(size.height) * 4
+        })
+        .sum()
+}
+
 fn stills(policy: StillPolicy) -> Registry {
     let mut stills = Registry::default();
     stills.still_policy = policy;
     register(
         &mut stills,
-        Box::new(lt_png::PngProvider::default()),
+        Box::new(lt_png::PngProvider::reader()),
         Executor::Builtin,
     );
     register(
         &mut stills,
-        Box::new(lt_image::ImageProvider::default()),
+        Box::new(lt_image::ImageProvider::reader()),
         Executor::Builtin,
     );
     stills
 }
 
+#[cfg(test)]
 fn load_page(book: &mut Book, request: PageRequest) -> Result<LoadedPage, String> {
     let page = book
         .decode_request(request)
         .map_err(|error| error.to_string())?;
-    let frame = page.frame;
-    if frame.shape.format != PixelFormat::Rgba8 {
-        return Err("Unsupported pixel format".into());
-    }
-    let sprites = LevelSprites::from_rgba(
-        frame.shape.width,
-        frame.shape.height,
-        frame.pixels,
-        page.orientation,
-    );
     let name = book
         .label(request.handle())
         .expect("decoded page is in the book")
         .into_owned();
-    Ok(LoadedPage {
-        name,
-        pixel_aspect: page.pixel_aspect,
-        sprites: Arc::new(sprites),
+    Ok(display_page(page, name, DecodeQuality::Detail, 0)?.page)
+}
+
+fn display_page(
+    page: lt_format_host::book::DecodedPage,
+    name: String,
+    quality: DecodeQuality,
+    input: u64,
+) -> Result<DecodeOutput, String> {
+    use lt_raster::source::SpriteSource as _;
+
+    let frame = page.frame;
+    if frame.shape.format != PixelFormat::Rgba8 {
+        return Err("Unsupported pixel format".into());
+    }
+    let (width, height) = (frame.shape.width, frame.shape.height);
+    let (w, h) = page.detail_size;
+    let detail = (quality == DecodeQuality::Preview && (w, h) != (width, height)).then(|| {
+        let rotated = (5..=8).contains(&page.orientation);
+        let oriented_size = if rotated { (h, w) } else { (w, h) };
+        let fitted_plane = u64::from(w) * u64::from(h) * 4;
+        let resizing = if fitted_plane < page.native_frame_bytes {
+            fitted_plane
+        } else {
+            0
+        };
+        let pyramid = Pyramid::new(w, h, TileGrid::DEFAULT);
+        let peak_output = (page.native_frame_bytes + resizing)
+            .max(if rotated {
+                2 * fitted_plane
+            } else {
+                fitted_plane
+            })
+            .max(pyramid_bytes(&pyramid) + TileGrid::DEFAULT.sprite_bytes());
+        DetailHint {
+            input,
+            oriented_size,
+            frame_bytes: page.native_frame_bytes,
+            peak_output,
+            scratch: page.scratch_bytes,
+        }
+    });
+    let sprites = LevelSprites::from_rgba(width, height, frame.pixels, page.orientation);
+    let bytes = pyramid_bytes(sprites.pyramid());
+    Ok(DecodeOutput {
+        page: LoadedPage {
+            name,
+            pixel_aspect: page.pixel_aspect,
+            sprites: Arc::new(sprites),
+        },
+        bytes,
+        display_size: page.display_size,
+        detail,
     })
 }
 
@@ -505,24 +782,17 @@ mod tests {
 
     #[test]
     fn reader_sort_preserves_the_selected_archive_duplicate() {
-        let mut reader = ReaderBook(
-            open(
-                &fixture("sample.cbz"),
-                &OpenOptions::default(),
-                stills(StillPolicy::default()),
-            )
-            .unwrap(),
-        );
+        let mut reader = scheduled_book(&fixture("sample.cbz"));
         assert_eq!(reader.sort(PageSortMode::Entry, 3), None);
-        let selected = reader.0.order().request(2).unwrap().handle();
-        let locator = reader.0.locator(selected).unwrap();
+        let selected = reader.book.order().request(2).unwrap().handle();
+        let locator = reader.book.locator(selected).unwrap();
         let index = reader.sort(PageSortMode::FileName, 2).unwrap();
         assert_eq!(index, 1);
-        let sorted = reader.0.order().request(index).unwrap();
+        let sorted = reader.book.order().request(index).unwrap();
         assert_eq!(sorted.handle(), selected);
-        assert_eq!(reader.0.locator(selected), Some(locator));
+        assert_eq!(reader.book.locator(selected), Some(locator));
         assert_eq!(
-            reader.0.decode_request(sorted).unwrap().frame.pixels[..4],
+            reader.book.decode_request(sorted).unwrap().frame.pixels[..4],
             [0xed, 0xdc, 0xcf, 0xff]
         );
         assert_eq!(reader.sort(PageSortMode::Entry, index), Some(2));
@@ -573,6 +843,372 @@ mod tests {
             .try_get_matches_from(["lt-app", "--no-zip", "comic.ZIP"])
             .unwrap();
         assert!(open_with(&zip, &OpenOptions::from_args(&disabled)).is_err());
+    }
+
+    fn scheduled_book(path: &Path) -> ReaderBook {
+        let policy = StillPolicy::default();
+        let provider = still_version(&policy);
+        let book = open(path, &OpenOptions::default(), stills(policy.clone())).unwrap();
+        ReaderBook {
+            book,
+            policy,
+            provider,
+        }
+    }
+
+    #[test]
+    fn a_replaced_archive_cannot_request_its_resident_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("book.cbz");
+        std::fs::copy(fixture("sample.cbz"), &path).unwrap();
+        let book = scheduled_book(&path);
+        let limits = Limits::default();
+        let prefetch = book
+            .job(0, Quality::Preview, None, DecodeUrgency::Prefetch, limits)
+            .unwrap();
+        assert!((prefetch.work.data)(Arc::new(AtomicBool::new(false))).is_ok());
+
+        std::fs::write(&path, "changed archive").unwrap();
+        let result = book.job(0, Quality::Preview, None, DecodeUrgency::Visible, limits);
+        assert!(matches!(result, Err(error) if error.contains("changed since listing")));
+    }
+
+    #[test]
+    fn large_jpeg_metadata_is_charged_before_the_provider_opens() {
+        use image::ImageEncoder as _;
+        use lt_sched::still::{Demand, Group, Scheduler, Subscriber, Subscription};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("profile.jpg");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(file);
+        encoder.set_icc_profile(vec![42; 4 << 20]).unwrap();
+        encoder
+            .encode(&[88], 1, 1, image::ExtendedColorType::L8)
+            .unwrap();
+        let book = scheduled_book(&path);
+        let encoded = std::fs::metadata(&path).unwrap().len();
+        let limits = Limits::low_memory();
+        let make = |urgency, limits| {
+            book.job(0, Quality::Preview, None, urgency, limits)
+                .unwrap()
+        };
+        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let probe = make(DecodeUrgency::Visible, limits);
+        assert!(probe.work.bytes.input < limits.input);
+        let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(probe) else {
+            panic!("the signature probe must request staging before opening JPEG");
+        };
+        assert!(credit.input >= encoded.next_power_of_two() + (4 << 20));
+        assert!(credit.input > limits.input);
+
+        let job = make(DecodeUrgency::Retry(credit), limits);
+        let mut scheduler: Scheduler<_, _, DecodeOutput> = Scheduler::new(limits);
+        let id = Subscriber { owner: 1, epoch: 0 };
+        scheduler.advance(id);
+        let demand = Demand {
+            group: Group::VisiblePreview,
+            deadline: Duration::ZERO,
+            earliest: Duration::ZERO,
+            after: vec![],
+            distance: 0,
+        };
+        assert!(matches!(
+            scheduler.subscribe(id, job.key, demand, job.work),
+            Subscription::TooLarge
+        ));
+        assert!(scheduler.dispatch(Duration::ZERO).is_none());
+        assert_eq!(scheduler.charged_bytes(), 0);
+
+        let limits = Limits::default();
+        let job = make(DecodeUrgency::Retry(credit), limits);
+        assert!(job.work.bytes.input <= limits.input);
+        let output = run(job).unwrap();
+        assert_eq!(output.display_size, (1.0, 1.0));
+    }
+
+    #[test]
+    fn large_png_uses_its_streaming_input_credit() {
+        use image::{
+            ImageEncoder as _,
+            codecs::png::{CompressionType, FilterType, PngEncoder},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        let file = std::fs::File::create(&path).unwrap();
+        let (width, height) = (2048u32, 2048u32);
+        let pixels = vec![42; usize::try_from(width * height * 3).unwrap()];
+        PngEncoder::new_with_quality(file, CompressionType::Uncompressed, FilterType::NoFilter)
+            .write_image(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let book = scheduled_book(&path);
+        let limits = Limits::default();
+        let job = book
+            .job(0, Quality::Preview, None, DecodeUrgency::Visible, limits)
+            .unwrap();
+        let encoded = std::fs::metadata(path).unwrap().len();
+        assert!(
+            codec_input_credit(
+                lt_image::ImageProvider::ID,
+                &[0xff, 0xd8, 0xff],
+                encoded,
+                false
+            ) > limits.input
+        );
+        assert!(job.work.bytes.input <= limits.input);
+        let output = (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(output.display_size, (2048.0, 2048.0));
+    }
+
+    #[test]
+    fn large_bmp_retries_scratch_without_jpeg_metadata_credit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.bmp");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let (width, height) = (2048u32, 2048u32);
+        let pixels = vec![42; usize::try_from(width * height * 3).unwrap()];
+        image::codecs::bmp::BmpEncoder::new(&mut file)
+            .encode(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        drop(file);
+        let book = scheduled_book(&path);
+        let limits = Limits::default();
+        let job = |urgency| {
+            book.job(0, Quality::Preview, None, urgency, limits)
+                .unwrap()
+        };
+        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let first = job(DecodeUrgency::Visible);
+        let input = first.work.bytes.input;
+        let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(first) else {
+            panic!("BMP needs more pixel scratch");
+        };
+        assert_eq!(credit.input, input);
+        assert!(credit.scratch.is_some());
+        let retry = job(DecodeUrgency::Retry(credit));
+        assert!(retry.work.bytes.input <= limits.input);
+        assert_eq!(run(retry).unwrap().display_size, (2048.0, 2048.0));
+    }
+
+    #[test]
+    fn jpeg_input_retry_can_fit_low_memory_prefetch() {
+        use image::ImageEncoder as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("profile.jpg");
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&path).unwrap());
+        encoder.set_icc_profile(vec![42; 2 << 20]).unwrap();
+        encoder
+            .encode(&[88], 1, 1, image::ExtendedColorType::L8)
+            .unwrap();
+        let book = scheduled_book(&path);
+        let limits = Limits::low_memory();
+        let job = |urgency| {
+            book.job(0, Quality::Preview, None, urgency, limits)
+                .unwrap()
+        };
+        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(job(DecodeUrgency::Prefetch))
+        else {
+            panic!("JPEG needs more input credit");
+        };
+        assert!(credit.scratch.is_none());
+        let retry = job(DecodeUrgency::PrefetchRetry(credit));
+        assert!(retry.work.bytes.total().unwrap() <= limits.prefetch);
+        assert_eq!(run(retry).unwrap().display_size, (1.0, 1.0));
+    }
+
+    #[test]
+    fn two_wide_jpegs_share_the_prefetch_allowance_after_retry() {
+        use lt_sched::still::{Demand, Group, Scheduler, Subscriber, Subscription};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("first.jpg");
+        let (width, height) = (2049_u32, 2048_u32);
+        let file = std::fs::File::create(&path).unwrap();
+        let pixels = vec![127; usize::try_from(width * height).unwrap()];
+        image::codecs::jpeg::JpegEncoder::new(file)
+            .encode(&pixels, width, height, image::ExtendedColorType::L8)
+            .unwrap();
+        std::fs::copy(&path, temp.path().join("second.jpg")).unwrap();
+        let book = scheduled_book(temp.path());
+        let limits = Limits::default();
+        let mut scheduler = Scheduler::new(limits);
+        let subscriber = Subscriber { owner: 0, epoch: 0 };
+        scheduler.advance(subscriber);
+        let demand = |group| Demand {
+            group,
+            deadline: Duration::ZERO,
+            earliest: Duration::ZERO,
+            after: vec![],
+            distance: 1,
+        };
+        let mut jobs = Vec::new();
+        for index in 0..2 {
+            let job = book
+                .job(
+                    index,
+                    Quality::Preview,
+                    None,
+                    DecodeUrgency::Prefetch,
+                    limits,
+                )
+                .unwrap();
+            assert!(job.work.bytes.input >= std::fs::metadata(&path).unwrap().len());
+            jobs.push(job.key.clone());
+            scheduler.subscribe(subscriber, job.key, demand(Group::Imminent), job.work);
+        }
+
+        let mut attempts = [0; 2];
+        while let Some(attempt) = scheduler.dispatch(Duration::ZERO) {
+            let index = jobs.iter().position(|key| *key == attempt.key).unwrap();
+            attempts[index] += 1;
+            assert!(attempts[index] <= 3);
+            match (attempt.data)(attempt.cancelled) {
+                Ok(output) => {
+                    let pyramid = output.page.sprites.pyramid();
+                    assert_eq!((pyramid.width(), pyramid.height()), (1024, 1024));
+                    assert_eq!(output.display_size, (f64::from(width), f64::from(height)));
+                    assert!(output.detail.unwrap().input > 0);
+                    let bytes = output.bytes + TileGrid::DEFAULT.sprite_bytes();
+                    assert!(
+                        scheduler
+                            .complete(attempt.attempt, Duration::ZERO, Some((output, bytes)))
+                            .unwrap()
+                            .value
+                            .is_some()
+                    );
+                }
+                Err(DecodeFailure::Credit { bytes, .. }) => {
+                    scheduler
+                        .complete(attempt.attempt, Duration::ZERO, None)
+                        .unwrap();
+                    let job = book
+                        .job(
+                            index,
+                            Quality::Preview,
+                            None,
+                            DecodeUrgency::PrefetchRetry(bytes),
+                            limits,
+                        )
+                        .unwrap();
+                    assert!(job.work.bytes.total().unwrap() < limits.prefetch / 2);
+                    scheduler.subscribe(subscriber, job.key, demand(Group::Imminent), job.work);
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        assert_eq!(attempts, [3, 3]);
+        for index in 0..2 {
+            let job = book
+                .job(
+                    index,
+                    Quality::Preview,
+                    None,
+                    DecodeUrgency::Visible,
+                    limits,
+                )
+                .unwrap();
+            assert!(matches!(
+                scheduler.subscribe(subscriber, job.key, demand(Group::VisiblePreview), job.work),
+                Subscription::Resident(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn png_detail_uses_the_preview_measurements_and_the_configured_source_size() {
+        use image::ImageEncoder as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        let width = 1600;
+        let height = 800;
+        image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap())
+            .write_image(
+                &vec![42; 1600 * 800],
+                width,
+                height,
+                image::ExtendedColorType::L8,
+            )
+            .unwrap();
+        let mut book = scheduled_book(&path);
+        book.policy.maximum_source_size =
+            Some((1200.try_into().unwrap(), 1200.try_into().unwrap()));
+        book.provider = still_version(&book.policy);
+        let limits = Limits::default();
+        let job = |quality, hint| {
+            book.job(0, quality, hint, DecodeUrgency::Visible, limits)
+                .unwrap()
+        };
+        let preview = job(Quality::Preview, None);
+        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let frame = run(&preview);
+        assert_eq!(frame.display_size, (1200.0, 600.0));
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (1024, 512));
+        let hint = frame.detail.unwrap();
+        assert_eq!(hint.oriented_size, (1200, 600));
+        assert_eq!(hint.frame_bytes, 1600 * 800 * 4);
+        assert_eq!(hint.input, preview.work.bytes.input);
+        let detail = job(Quality::Detail, Some(hint));
+        assert_eq!(detail.key.source, preview.key.source);
+        assert_ne!(detail.key, preview.key);
+        assert_eq!(detail.work.bytes.input, hint.input);
+        assert_eq!(detail.work.bytes.scratch, hint.scratch + STAGING_BYTES);
+        assert_eq!(detail.work.bytes.output, hint.peak_output);
+        let frame = run(&detail);
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (1200, 600));
+        assert!(frame.detail.is_none());
+    }
+
+    #[test]
+    fn decode_command_line_options_select_the_shared_memory_profile() {
+        let args = arguments()
+            .try_get_matches_from([
+                "lt-app",
+                "comic.cbz",
+                "--low-memory",
+                "--decode-workers",
+                "2",
+                "--decode-cache-mib",
+                "96",
+                "--prefetch-mib",
+                "0",
+                "--hide-page-loading",
+            ])
+            .unwrap();
+        let options = OpenOptions::from_args(&args);
+        assert_eq!(
+            options.decode,
+            Limits {
+                bytes: 168 * MIB,
+                decoded: 96 * MIB,
+                prefetch: 0,
+                workers: 2,
+                ..Limits::low_memory()
+            }
+        );
+        assert!(!options.reader.show_loading);
+
+        let args = arguments()
+            .try_get_matches_from(["lt-app", "comic.cbz", "--prefetch-mib", "10000"])
+            .unwrap();
+        let options = OpenOptions::from_args(&args);
+        assert_eq!(options.decode.prefetch, options.decode.bytes);
+        assert!(options.reader.show_loading);
+        for options in [["--decode-workers", "0"], ["--decode-cache-mib", "31"]] {
+            assert!(
+                arguments()
+                    .try_get_matches_from(["lt-app", "comic.cbz"].into_iter().chain(options))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

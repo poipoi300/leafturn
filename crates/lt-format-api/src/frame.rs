@@ -172,7 +172,10 @@ enum State {
     Open,
     Reserved {
         shape: FrameShape,
+        output: FrameShape,
         row_bytes: usize,
+        sample_rows: Vec<usize>,
+        sample_cols: Vec<usize>,
         pixels: Vec<u8>,
         written: Vec<bool>,
         remaining: u32,
@@ -185,6 +188,7 @@ enum State {
 #[derive(Debug)]
 pub struct FrameBuf {
     contract: OutputContract,
+    preview: Option<(u32, u32, u64)>,
     state: State,
 }
 
@@ -194,6 +198,23 @@ impl FrameBuf {
     pub const fn new(contract: OutputContract) -> Self {
         Self {
             contract,
+            preview: None,
+            state: State::Open,
+        }
+    }
+
+    /// Validates a decoder's full-sized rows but stores a sampled preview.
+    /// The pixel centres of the preview select the retained source samples.
+    #[must_use]
+    pub const fn preview(
+        contract: OutputContract,
+        width: u32,
+        height: u32,
+        max_bytes: u64,
+    ) -> Self {
+        Self {
+            contract,
+            preview: Some((width, height, max_bytes)),
             state: State::Open,
         }
     }
@@ -242,8 +263,23 @@ impl FrameSink for FrameBuf {
             Ok(bytes) => bytes,
             Err(error) => return Err(self.reject(error)),
         };
+        let mut output = shape;
+        let mut output_bytes = bytes;
+        if let Some((width, height, max_bytes)) = self.preview {
+            if width == 0 || height == 0 || width > shape.width || height > shape.height {
+                return Err(
+                    self.reject(ProviderError::OutputRejected("invalid preview size".into()))
+                );
+            }
+            output.width = width;
+            output.height = height;
+            output_bytes = output
+                .frame_bytes()
+                .filter(|bytes| *bytes <= max_bytes)
+                .ok_or_else(|| self.reject(ProviderError::LimitExceeded(Limit::OutputBytes)))?;
+        }
         let row_bytes = shape.row_bytes().and_then(|row| usize::try_from(row).ok());
-        let (Some(row_bytes), Ok(len)) = (row_bytes, usize::try_from(bytes)) else {
+        let (Some(row_bytes), Ok(len)) = (row_bytes, usize::try_from(output_bytes)) else {
             return Err(self.reject(ProviderError::LimitExceeded(Limit::OutputBytes)));
         };
         // The size is the provider's claim, bounded only by the caller's
@@ -255,7 +291,22 @@ impl FrameSink for FrameBuf {
         pixels.resize(len, 0);
         self.state = State::Reserved {
             shape,
+            output,
             row_bytes,
+            sample_rows: if shape == output {
+                Vec::new()
+            } else {
+                (0..output.height)
+                    .map(|y| sample(y, shape.height, output.height))
+                    .collect()
+            },
+            sample_cols: if shape == output {
+                Vec::new()
+            } else {
+                (0..output.width)
+                    .map(|x| sample(x, shape.width, output.width))
+                    .collect()
+            },
             pixels,
             written: vec![false; shape.height as usize],
             remaining: shape.height,
@@ -266,7 +317,10 @@ impl FrameSink for FrameBuf {
     fn write_rows(&mut self, first_row: u32, data: &[u8]) -> Result<(), ProviderError> {
         let State::Reserved {
             shape,
+            output,
             row_bytes,
+            sample_rows,
+            sample_cols,
             pixels,
             written,
             remaining,
@@ -299,8 +353,24 @@ impl FrameSink for FrameBuf {
             ));
             return Err(self.reject(error));
         }
-        let start = first * *row_bytes;
-        pixels[start..start + data.len()].copy_from_slice(data);
+        if sample_rows.is_empty() {
+            let start = first * *row_bytes;
+            pixels[start..start + data.len()].copy_from_slice(data);
+        } else {
+            let begin = sample_rows.partition_point(|&source| source < first);
+            let end = sample_rows.partition_point(|&source| source < first + rows);
+            let stride = output.width as usize * output.format.bytes_per_pixel() as usize;
+            let channels = output.format.bytes_per_pixel() as usize;
+            for (y, &source_y) in sample_rows.iter().enumerate().take(end).skip(begin) {
+                let source_row = (source_y - first) * *row_bytes;
+                for (x, &source_x) in sample_cols.iter().enumerate() {
+                    let source = source_row + source_x * channels;
+                    let target = y * stride + x * channels;
+                    pixels[target..target + channels]
+                        .copy_from_slice(&data[source..source + channels]);
+                }
+            }
+        }
         for flag in &mut written[first..first + rows] {
             if !*flag {
                 *flag = true;
@@ -313,7 +383,7 @@ impl FrameSink for FrameBuf {
     fn commit(&mut self) -> Result<(), ProviderError> {
         match std::mem::replace(&mut self.state, State::Open) {
             State::Reserved {
-                shape,
+                output: shape,
                 pixels,
                 remaining: 0,
                 ..
@@ -335,10 +405,55 @@ impl FrameSink for FrameBuf {
     }
 }
 
+fn sample(index: u32, source: u32, output: u32) -> usize {
+    // u128 covers every valid u32 width, including the doubling for centres.
+    let coordinate = (2 * u128::from(index) + 1) * u128::from(source) / (2 * u128::from(output));
+    usize::try_from(coordinate).expect("sample is within source")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::DecodeModes;
+
+    #[test]
+    fn preview_samples_validated_rows_without_allocating_native_pixels() {
+        let contract =
+            OutputContract::for_request(&description(8, 6), 0, DecodeTarget::Full, 192).unwrap();
+        let mut sink = FrameBuf::preview(contract, 3, 2, 24);
+        sink.reserve(shape(8, 6)).unwrap();
+        for y in (0..6).rev() {
+            let row = (0..8)
+                .flat_map(|x| [x, u8::try_from(y).unwrap(), 0, 255])
+                .collect::<Vec<_>>();
+            sink.write_rows(y, &row).unwrap();
+        }
+        sink.commit().unwrap();
+        let frame = sink.finish().unwrap();
+        assert_eq!(frame.shape, shape(3, 2));
+        assert_eq!(
+            frame.pixels,
+            [
+                1, 1, 0, 255, 4, 1, 0, 255, 6, 1, 0, 255, 1, 4, 0, 255, 4, 4, 0, 255, 6, 4, 0, 255,
+            ]
+        );
+        let mut incomplete = FrameBuf::preview(contract, 3, 2, 24);
+        incomplete.reserve(shape(8, 6)).unwrap();
+        for row in [1, 4] {
+            incomplete.write_rows(row, &[0; 32]).unwrap();
+        }
+        assert!(incomplete.commit().is_err());
+        assert!(
+            FrameBuf::preview(contract, 3, 2, 23)
+                .reserve(shape(8, 6))
+                .is_err()
+        );
+        assert!(
+            FrameBuf::preview(contract, 9, 2, 200)
+                .reserve(shape(8, 6))
+                .is_err()
+        );
+    }
 
     fn description(width: u32, height: u32) -> Description {
         Description {

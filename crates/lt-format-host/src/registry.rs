@@ -223,7 +223,7 @@ impl Registry {
         name_hint: Option<&str>,
         source: impl FnMut() -> Box<dyn ByteSource>,
     ) -> Result<(Candidate, Box<dyn Session>), OpenFailure> {
-        self.open_using(name_hint, source, |_, provider, source| {
+        self.open_using(name_hint, source, |_, _, provider, source| {
             provider.open(source).map_err(OpenAttempt::Provider)
         })
     }
@@ -234,6 +234,7 @@ impl Registry {
         mut source: impl FnMut() -> Box<dyn ByteSource>,
         mut open: impl FnMut(
             &Candidate,
+            &[u8],
             &mut dyn FormatProvider,
             Box<dyn ByteSource>,
         ) -> Result<T, OpenAttempt<E>>,
@@ -249,7 +250,7 @@ impl Registry {
                 .entries
                 .get_mut(&candidate.id)
                 .expect("candidates come from entries");
-            match open(&candidate, &mut *registration.provider, source()) {
+            match open(&candidate, &head, &mut *registration.provider, source()) {
                 Ok(session) => return Ok((candidate, session)),
                 Err(OpenAttempt::Provider(ProviderError::Unsupported)) => {
                     last = OpenFailure::Provider {

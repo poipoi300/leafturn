@@ -118,12 +118,12 @@ fn open(
     (window, listing, decodes)
 }
 
-fn jump(view: &ReaderView, number: usize) {
+fn jump(view: &mut ReaderView, number: usize, window: &mut Window, cx: &mut Context<ReaderView>) {
     let command = CommandId::JumpPage
         .spec()
         .invocation(Some(Argument::PageNumber(number)))
         .unwrap();
-    assert!(view.dispatch_jump(command));
+    assert!(view.dispatch_jump(command, window, cx));
 }
 
 fn selected(window: &TestAppWindow<ReaderView>, index: usize, handle: PageHandle) {
@@ -179,7 +179,7 @@ fn page_list_selects_the_requested_occurrence_and_follows_reader_turns() {
         )
     });
 
-    window.update(|view, _, _| jump(view, 99));
+    window.update(|view, window, cx| jump(view, 99, window, cx));
     window.simulate_keystroke("right");
     selected(&window, 99, handle(0));
     window.draw();
@@ -208,7 +208,7 @@ fn a_row_activation_queued_behind_sort_still_jumps_to_its_occurrence() {
             .request(99)
             .unwrap();
         let sort = CommandId::SortPagesByName.spec().invocation(None).unwrap();
-        assert!(view.dispatch_sort(sort));
+        assert!(view.dispatch_sort(sort, window, cx));
         view.activate_page(99, old, window, cx);
     });
     selected(&window, 1, listing.generation.handle(99));
@@ -227,9 +227,9 @@ fn a_row_press_is_not_transferred_to_its_replacement_after_a_sort() {
     });
     window.simulate_mouse_move(second_row);
     window.simulate_mouse_down(second_row, MouseButton::Left);
-    window.update(|view, _, _| {
+    window.update(|view, window, cx| {
         let sort = CommandId::SortPagesByName.spec().invocation(None).unwrap();
-        assert!(view.dispatch_sort(sort));
+        assert!(view.dispatch_sort(sort, window, cx));
     });
     window.draw();
     window.simulate_mouse_up(second_row, MouseButton::Left);

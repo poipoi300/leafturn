@@ -25,6 +25,8 @@ use lt_core::pyramid::TileKey;
 use lt_core::residency::{Residency, UploadMeter};
 use lt_raster::source::SpriteSource;
 
+use crate::reader::decode::{TileClient, TilePixels};
+
 /// Where the page sits in a viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
@@ -103,16 +105,38 @@ pub struct SpriteTiming {
     pub produce: Duration,
 }
 
+#[derive(Clone)]
+struct RenderSprite {
+    image: Arc<RenderImage>,
+    _lease: Option<Arc<TilePixels>>,
+}
+
+impl std::ops::Deref for RenderSprite {
+    type Target = RenderImage;
+
+    fn deref(&self) -> &RenderImage {
+        &self.image
+    }
+}
+
+struct ScheduledTiles {
+    client: TileClient,
+    top: TileKey,
+    revision: u64,
+    paused: bool,
+}
+
 /// The decoded sprites of one page, shared by every window showing it.
 pub struct PageModel {
     source: Arc<dyn SpriteSource>,
     settings: PageSettings,
-    sprites: HashMap<TileKey, Arc<RenderImage>>,
+    sprites: HashMap<TileKey, RenderSprite>,
     cache: Residency<TileKey>,
     in_flight: HashSet<TileKey>,
     demand: HashMap<u64, Vec<TileKey>>,
     /// Finished sprite jobs, kept only while a caller records them.
     timings: Option<Vec<SpriteTiming>>,
+    scheduled: Option<ScheduledTiles>,
 }
 
 impl PageModel {
@@ -127,6 +151,55 @@ impl PageModel {
             in_flight: HashSet::new(),
             demand: HashMap::new(),
             timings: None,
+            scheduled: None,
+        }
+    }
+
+    /// Starts with a worker-prepared coarse tile and sends further tile
+    /// work through the shared coordinator.
+    pub(crate) fn install_tiles(
+        &mut self,
+        top: TileKey,
+        image: Arc<RenderImage>,
+        client: TileClient,
+    ) {
+        self.scheduled = Some(ScheduledTiles {
+            client,
+            top,
+            revision: 0,
+            paused: false,
+        });
+        self.keep(
+            top,
+            RenderSprite {
+                image,
+                _lease: None,
+            },
+        );
+    }
+
+    pub(crate) fn pause_tiles(&mut self) {
+        let Some(scheduled) = &mut self.scheduled else {
+            return;
+        };
+        if scheduled.paused {
+            return;
+        }
+        scheduled.paused = true;
+        scheduled.revision += 1;
+        scheduled.client.cancel();
+        self.demand.clear();
+        self.in_flight.clear();
+        self.sprites.retain(|key, _| *key == scheduled.top);
+        self.cache = Residency::new(self.settings.cpu_bytes);
+        if let Some(top) = self.sprites.get(&scheduled.top) {
+            self.cache.insert(scheduled.top, image_bytes(top));
+        }
+    }
+
+    pub(crate) fn resume_tiles(&mut self) {
+        if let Some(scheduled) = &mut self.scheduled {
+            scheduled.paused = false;
         }
     }
 
@@ -151,7 +224,7 @@ impl PageModel {
     /// The cached sprite of a tile.
     #[must_use]
     pub fn sprite(&self, key: TileKey) -> Option<&Arc<RenderImage>> {
-        self.sprites.get(&key)
+        self.sprites.get(&key).map(|sprite| &sprite.image)
     }
 
     /// Bytes of decoded sprites held by the cache.
@@ -183,6 +256,9 @@ impl PageModel {
     }
 
     fn schedule(&mut self, cx: &mut Context<Self>) {
+        if self.scheduled.as_ref().is_some_and(|tiles| tiles.paused) {
+            return;
+        }
         // Interleave the windows' lists by rank so one window cannot starve
         // another; each key runs once whoever wants it.
         let mut windows: Vec<_> = self.demand.keys().copied().collect();
@@ -211,27 +287,59 @@ impl PageModel {
     fn start(&mut self, key: TileKey, cx: &mut Context<Self>) {
         let source = self.source.clone();
         let started = Instant::now();
+        let pending = self
+            .scheduled
+            .as_ref()
+            .map(|tiles| (tiles.revision, tiles.client.request(source.clone(), key)));
         cx.spawn(async move |this, cx| {
-            let (image, produce) = cx
-                .background_spawn(async move {
-                    let begun = Instant::now();
-                    let sprite = source.sprite(key);
-                    let produce = begun.elapsed();
-                    (Arc::new(render_image(sprite)), produce)
-                })
-                .await;
+            let (revision, result) = if let Some((revision, pending)) = pending {
+                let result = pending.recv().await.ok().map(|lease| {
+                    let sprite = RenderSprite {
+                        image: lease.image().clone(),
+                        _lease: Some(Arc::new(lease)),
+                    };
+                    (sprite, started.elapsed())
+                });
+                (Some(revision), result)
+            } else {
+                let result = cx
+                    .background_spawn(async move {
+                        let begun = Instant::now();
+                        let image = Arc::new(render_image(source.sprite(key)));
+                        (
+                            RenderSprite {
+                                image,
+                                _lease: None,
+                            },
+                            begun.elapsed(),
+                        )
+                    })
+                    .await;
+                (None, Some(result))
+            };
             this.update(cx, |model, cx| {
-                model.finish(
-                    key,
-                    image,
-                    SpriteTiming {
-                        key,
-                        total: started.elapsed(),
-                        produce,
-                    },
-                );
-                model.schedule(cx);
-                cx.notify();
+                if revision != model.scheduled.as_ref().map(|tiles| tiles.revision) {
+                    return;
+                }
+                model.in_flight.remove(&key);
+                if let Some((sprite, produce)) = result {
+                    if revision.is_some()
+                        && !model.demand.values().any(|wanted| wanted.contains(&key))
+                    {
+                        model.schedule(cx);
+                        return;
+                    }
+                    model.keep(key, sprite);
+                    if let Some(timings) = &mut model.timings {
+                        timings.push(SpriteTiming {
+                            key,
+                            total: started.elapsed(),
+                            produce,
+                        });
+                    }
+                    model.schedule(cx);
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -239,18 +347,24 @@ impl PageModel {
         self.in_flight.insert(key);
     }
 
-    fn finish(&mut self, key: TileKey, image: Arc<RenderImage>, timing: SpriteTiming) {
-        self.in_flight.remove(&key);
-        let bytes = image_bytes(&image);
+    fn keep(&mut self, key: TileKey, sprite: RenderSprite) {
         self.cache.begin_frame();
-        self.cache.insert(key, bytes);
-        self.sprites.insert(key, image);
+        self.cache.insert(key, image_bytes(&sprite));
+        self.sprites.insert(key, sprite);
         for evicted in self.cache.reclaim() {
             self.sprites.remove(&evicted);
         }
-        if let Some(timings) = &mut self.timings {
-            timings.push(timing);
-        }
+    }
+
+    fn retain_view(&mut self, keep: &HashSet<TileKey>) {
+        self.sprites.retain(|key, _| {
+            if keep.contains(key) {
+                true
+            } else {
+                self.cache.remove(key);
+                false
+            }
+        });
     }
 
     /// Marks tiles as used so the cache keeps them, together with the
@@ -283,7 +397,7 @@ fn image_bytes(image: &RenderImage) -> u64 {
 /// What one window's atlas holds for one page, and its per-frame counters.
 pub struct AtlasState {
     window: u64,
-    images: HashMap<TileKey, Arc<RenderImage>>,
+    images: HashMap<TileKey, RenderSprite>,
     residency: Residency<TileKey>,
     meter: UploadMeter,
     level: Option<u8>,
@@ -332,7 +446,7 @@ impl AtlasState {
         for (key, image) in self.images.drain() {
             self.residency.remove(&key);
             window
-                .drop_image(image)
+                .drop_image(image.image.clone())
                 .expect("dropping an atlas image cannot fail");
         }
     }
@@ -553,7 +667,7 @@ impl Element for PageElement {
             .expect("the top level is one tile");
         if state.images.contains_key(&top) {
             state.residency.touch(&top);
-        } else if let Some(image) = model.sprite(top) {
+        } else if let Some(image) = model.sprites.get(&top) {
             let bytes = image_bytes(image);
             if state.meter.admit(bytes) {
                 let empty = ContentMask {
@@ -566,7 +680,7 @@ impl Element for PageElement {
                             somewhere,
                             somewhere,
                             Corners::default(),
-                            image.clone(),
+                            image.image.clone(),
                             0,
                             false,
                         )
@@ -596,7 +710,8 @@ impl Element for PageElement {
                     (
                         key,
                         model
-                            .sprite(key)
+                            .sprites
+                            .get(&key)
                             .expect("pass 1 drew only cached sprites")
                             .clone(),
                     )
@@ -644,7 +759,7 @@ impl Element for PageElement {
                         logical_bounds(draw.interior, scale),
                         logical_bounds(draw.sprite, scale),
                         Corners::default(),
-                        image,
+                        image.image,
                         0,
                         false,
                     )
@@ -658,10 +773,33 @@ impl Element for PageElement {
                 .remove(&key)
                 .expect("residency mirrors the image map");
             window
-                .drop_image(image)
+                .drop_image(image.image.clone())
                 .expect("dropping an atlas image cannot fail");
             evicted += 1;
         }
+        let mut wanted = plan.wanted.clone();
+        if model.scheduled.is_some() {
+            let visible = view.visible_source(&pyramid.bounds());
+            wanted.retain(|&key| {
+                key == top || !pyramid.tile_source_rect(key).intersect(&visible).is_empty()
+            });
+        }
+        let keep = model.scheduled.as_ref().map(|_| {
+            let keep: HashSet<_> = used.iter().chain(&wanted).copied().chain([top]).collect();
+            state.images.retain(|key, image| {
+                if keep.contains(key) {
+                    true
+                } else {
+                    state.residency.remove(key);
+                    window
+                        .drop_image(image.image.clone())
+                        .expect("dropping an atlas image cannot fail");
+                    evicted += 1;
+                    false
+                }
+            });
+            keep
+        });
         let now = Instant::now();
         if let Some(recording) = &mut state.recording {
             track_exposure(recording, &plan, now);
@@ -689,10 +827,12 @@ impl Element for PageElement {
             recording.frames.push(report);
         }
         let window_id = state.window;
-        let wanted = plan.wanted.clone();
         let needs_frame = state.meter.deferred() > 0;
         drop(atlas);
         self.model.update(cx, |model, cx| {
+            if let Some(keep) = keep {
+                model.retain_view(&keep);
+            }
             model.touch(used);
             model.set_demand(window_id, wanted, cx);
         });
@@ -948,5 +1088,101 @@ mod tests {
             leaks > 0,
             "GPUI's rounding no longer leaks; MASK_INSET may be unnecessary"
         );
+    }
+}
+
+#[cfg(test)]
+mod scheduled_tests {
+    use super::*;
+    use crate::reader::{DecodeKey, Quality, decode::DecodeService};
+    use gpui_kit::{HeadlessAppContext, NoopTextSystem, size};
+    use lt_core::{
+        locator::{FileStamp, RootLocator},
+        pyramid::{Pyramid, TileGrid},
+    };
+    use lt_raster::source::{Pattern, TestCard};
+    use lt_sched::still::Limits;
+
+    #[test]
+    fn changing_the_viewport_releases_offscreen_shared_tile_pins() {
+        let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        let limits = Limits {
+            decoded: 32 << 20,
+            prefetch: 0,
+            ..Limits::default()
+        };
+        let pyramid = Pyramid::new(24_000, 16_000, TileGrid::DEFAULT);
+        let top = TileKey {
+            level: pyramid.top_level(),
+            col: 0,
+            row: 0,
+        };
+        let source = Arc::new(TestCard::new(pyramid, Pattern::Scene, Duration::ZERO));
+        let initial = Camera {
+            center: Point::new(1000.0, 1000.0),
+            device_per_source: 1.0,
+        };
+        let window = cx
+            .open_window(size(px(300.0), px(300.0)), |_, cx| {
+                let tile_service = DecodeService::shared(cx, limits);
+                let client = tile_service.tiles(DecodeKey {
+                    source: RootLocator {
+                        path: "virtual tiles".into(),
+                        stamp: FileStamp {
+                            id: None,
+                            size: 0,
+                            links: None,
+                            modified: None,
+                            changed: None,
+                        },
+                    },
+                    member: None,
+                    provider: "test@1".into(),
+                    name: "tile test".into(),
+                    quality: Quality::Detail,
+                });
+                let model = cx.new(|_| {
+                    let seed = Arc::new(render_image(source.sprite(top)));
+                    let mut model = PageModel::new(source, PageSettings::default());
+                    model.install_tiles(top, seed, client);
+                    model
+                });
+                cx.new(|cx| PageView::new(model, 0, initial, gpui_kit::black().into(), cx))
+            })
+            .unwrap();
+        window
+            .read_with(&cx, |view, _| view.atlas().borrow_mut().record())
+            .unwrap();
+
+        for index in 0..40 {
+            let centre = Point::new(
+                1000.0 + f64::from(index % 20) * 1000.0,
+                1000.0 + f64::from(index / 20) * 1000.0,
+            );
+            window
+                .update(&mut cx, |view, _, cx| {
+                    view.set_camera(Camera {
+                        center: centre,
+                        device_per_source: 1.0,
+                    });
+                    cx.notify();
+                })
+                .unwrap();
+            for _ in 0..4 {
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            let report = window
+                .read_with(&cx, |view, _| {
+                    view.atlas().borrow_mut().take_frames().pop().unwrap()
+                })
+                .unwrap();
+            assert_eq!(
+                report.missing_detail, 0,
+                "view failed to refine after move {index}"
+            );
+            assert!(report.atlas_bytes < 32 << 20);
+        }
     }
 }

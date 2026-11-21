@@ -7092,7 +7092,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Performance.CacheMemorySize` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `200`."
-tests = []
+tests = ["test:lt-sched::shared_decode_uses_one_lease_and_reserves_foreground_capacity"]
 
 [rows.defaults]
 default = 200
@@ -7102,7 +7102,6 @@ type = "int"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Performance.PreLoadSize"
@@ -7111,7 +7110,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Performance.PreLoadSize` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `5`."
-tests = []
+tests = ["test:lt-sched::shared_decode_uses_one_lease_and_reserves_foreground_capacity"]
 
 [rows.defaults]
 default = 5
@@ -7121,7 +7120,6 @@ type = "int"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Performance.JobWorkerSize"
@@ -7130,7 +7128,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Performance.JobWorkerSize` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `4`."
-tests = []
+tests = ["test:lt-sched::shared_decode_uses_one_lease_and_reserves_foreground_capacity"]
 
 [rows.defaults]
 default = 4
@@ -7140,7 +7138,6 @@ type = "int"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Performance.MaximumSize"
@@ -7185,7 +7182,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Performance.IsLoadingPageVisible` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+tests = ["test:lt-sched::cancelled_or_stale_attempts_never_publish_to_the_current_view", "test:lt-ui::scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive"]
 
 [rows.defaults]
 default = true
@@ -7195,7 +7192,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Performance.PreExtractSolidSize"
