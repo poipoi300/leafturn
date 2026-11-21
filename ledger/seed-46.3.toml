@@ -839,8 +839,30 @@ tests = [
     "test:lt-format-host::replay_sort_natural_corpus",
     "test:lt-format-host::replay_sort_jp_names",
     "test:lt-format-host::million_zip64_pages_publish_the_first_hundred_within_the_reader_budget",
+    "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns",
 ]
 note = "Managed natural-sort orders are replayed from the source-derived corpus through the folder and ZIP readers. Windows collation capture remains pending."
+
+[[rules]]
+ids = ["cmd.ToggleVisiblePageList"]
+tests = ["test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns"]
+note = "The MVP uses the source-derived P shortcut and tests keyboard opening and focus return. The Windows reference replay remains pending."
+
+[[rules]]
+ids = ["panel.PageListPanel"]
+tests = [
+    "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns",
+    "test:lt-ui::a_large_page_list_only_requests_viewport_rows_and_leaves_decoding_idle",
+]
+note = "The reader MVP uses a pinned, virtualized list. The Windows selection and reveal replay remains pending."
+
+[[rules]]
+ids = ["cmd.JumpPage"]
+tests = [
+    "test:lt-ui::registered_jump_uses_one_based_positions_and_keeps_book_bounds",
+    "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns",
+]
+note = "List activation dispatches the one-based command and returns focus to the reader. The Windows reference replay remains pending."
 
 [[rules]]
 ids = ["cfg.BookSetting.SortMode"]

@@ -59,6 +59,14 @@ pub struct PageHandle {
     generation: PageGeneration,
 }
 
+impl PageHandle {
+    /// A process-local key for UI state attached to this occurrence.
+    #[must_use]
+    pub const fn key(self) -> u64 {
+        ((self.generation.0 as u64) << 32) | self.slot as u64
+    }
+}
+
 /// A decode demand bound to the source table and the order that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PageRequest {
@@ -80,6 +88,7 @@ pub trait PageListing: Send + Sync {
     fn order(&self) -> &PageOrder;
 
     /// The display label for an occurrence, without reading or decoding its contents.
+    /// Every handle issued by the order has a label.
     fn label(&self, handle: PageHandle) -> Option<Cow<'_, str>>;
 }
 

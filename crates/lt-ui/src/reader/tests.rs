@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn page(index: usize) -> LoadedPage {
+pub(super) fn page(index: usize) -> LoadedPage {
     picture(index, 400, 560)
 }
 
@@ -32,7 +32,7 @@ fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
     }
 }
 
-fn indices(view: &ReaderView) -> Vec<usize> {
+pub(super) fn indices(view: &ReaderView) -> Vec<usize> {
     view.visible
         .iter()
         .flatten()
@@ -634,6 +634,7 @@ fn sort_commands_keep_the_occurrence_and_decode_in_the_new_order() {
         decode: Listing([0, 1, 2]),
         cache: VecDeque::new(),
         sortable: true,
+        listing: None,
     };
     let spread = loader.load(anchor).frame;
     assert_eq!((spread.first(), spread.last()), (0, 1));
