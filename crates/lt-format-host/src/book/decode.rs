@@ -5,14 +5,16 @@ use std::{
 };
 
 use lt_format_api::{
-    ByteSource, DecodeRequest, DecodeTarget, FrameBuf, FrameShape, FrameSink, Limit,
-    OutputContract, ReadError,
+    AlphaMode, ByteSource, DecodeRequest, DecodeTarget, Description, ExpectedSize, Frame, FrameBuf,
+    FrameShape, FrameSink, Limit, OutputContract, PixelFormat, ReadError, SampledRegionLimits,
 };
 use lt_provider_zip::ZipIndex;
 
 use super::*;
-use crate::source::MemorySource;
+use crate::{registry::Candidate, source::MemorySource, still::StillPolicy};
 
+/// Positionally addressed local stills may exceed the archive expansion cap.
+pub const LOCAL_STILL_BYTES: u64 = 8 << 30;
 const FRAME_BYTES: u64 = 64 << 20;
 const WORKING_BYTES: u64 = 128 << 20;
 const PREVIEW_EDGE: u32 = 1024;
@@ -53,11 +55,44 @@ pub struct DecodeBudget {
 impl Default for DecodeBudget {
     fn default() -> Self {
         Self {
-            input: u64::from(MEMBER_BYTES),
+            input: LOCAL_STILL_BYTES,
             codec_input: None,
             scratch: WORKING_BYTES,
             frame: FRAME_BYTES,
         }
+    }
+}
+
+/// Native sample capability measured while opening the page's preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionDecode {
+    /// Native dimensions before the reader's source size policy and orientation.
+    pub size: (u32, u32),
+    /// Work and memory limits for one gutter-padded sprite.
+    pub limits: SampledRegionLimits,
+    orientation: u8,
+    format: PixelFormat,
+    alpha: AlphaMode,
+    provider: String,
+}
+
+impl RegionDecode {
+    fn describe(
+        candidate: &Candidate,
+        still: &dyn Session,
+        description: &Description,
+    ) -> Option<Self> {
+        if !description.modes.region || description.format != PixelFormat::Rgba8 {
+            return None;
+        }
+        Some(Self {
+            size: (description.width, description.height),
+            limits: still.sampled_region_limits()?,
+            orientation: description.orientation,
+            format: description.format,
+            alpha: description.alpha,
+            provider: candidate.id.clone(),
+        })
     }
 }
 
@@ -224,26 +259,96 @@ impl PageDecode {
         budget: DecodeBudget,
         cancelled: Arc<AtomicBool>,
     ) -> Result<DecodedPage, BookError> {
-        check_cancel(&cancelled)?;
+        let policy = stills.still_policy.clone();
+        self.with_still(stills, budget, &cancelled, |candidate, still| {
+            decode_image(candidate, still, &policy, quality, budget, &cancelled)
+        })
+    }
+
+    /// Reads a Cartesian grid of native samples using the preview's provider
+    /// and limits. The file or archive occurrence is checked around every job.
+    ///
+    /// # Errors
+    ///
+    /// Returns source, cancellation, provider, revision or budget failures.
+    pub fn decode_samples(
+        &self,
+        stills: &mut Registry,
+        descriptor: &RegionDecode,
+        xs: &[u32],
+        ys: &[u32],
+        budget: DecodeBudget,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Frame, BookError> {
+        self.with_still(stills, budget, cancelled, |candidate, still| {
+            let description = still.describe()?.checked()?;
+            if RegionDecode::describe(candidate, still, &description).as_ref() != Some(descriptor) {
+                return Err(BookError::Changed);
+            }
+            check_workspace(descriptor.limits.workspace, budget)?;
+            let contract = OutputContract {
+                size: ExpectedSize::Exact {
+                    width: u32::try_from(xs.len())
+                        .map_err(|_| ProviderError::LimitExceeded(Limit::OutputBytes))?,
+                    height: u32::try_from(ys.len())
+                        .map_err(|_| ProviderError::LimitExceeded(Limit::OutputBytes))?,
+                },
+                format: description.format,
+                alpha: description.alpha,
+                max_bytes: budget.frame.min(FRAME_BYTES),
+            };
+            let mut sink = CancelSink {
+                frame: FrameBuf::new(contract),
+                cancelled,
+            };
+            still.decode_samples(xs, ys, &mut sink)?;
+            Ok(sink.frame.finish()?)
+        })
+    }
+
+    fn with_still<T>(
+        &self,
+        stills: &mut Registry,
+        budget: DecodeBudget,
+        cancelled: &Arc<AtomicBool>,
+        decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
+    ) -> Result<T, BookError> {
+        check_cancel(cancelled)?;
         if self.size > u64::from(MEMBER_BYTES) && matches!(self.input, Input::Zip { .. }) {
             // The ZIP producer's declared expansion exceeds its output cap.
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
         }
-        if self.size > budget.input.min(u64::from(MEMBER_BYTES)) {
+        if self.size
+            > budget.input.min(if self.member.is_some() {
+                u64::from(MEMBER_BYTES)
+            } else {
+                LOCAL_STILL_BYTES
+            })
+        {
             return Err(ProviderError::LimitExceeded(Limit::ReadBytes).into());
         }
         let result = (|| match &self.input {
             Input::Folder { snapshot, slot } => {
                 let file = Arc::new(FileSource::from_local(snapshot.open(*slot)?));
-                self.decode_source(stills, quality, budget, &cancelled, self.size, || {
-                    Box::new(ArcFile(Arc::clone(&file)))
-                })
+                self.decode_source(
+                    stills,
+                    budget,
+                    cancelled,
+                    self.size,
+                    || Box::new(ArcFile(Arc::clone(&file))),
+                    decode,
+                )
             }
             Input::Loose(file) => {
                 self.validate()?;
-                self.decode_source(stills, quality, budget, &cancelled, self.size, || {
-                    Box::new(ArcFile(Arc::clone(file)))
-                })
+                self.decode_source(
+                    stills,
+                    budget,
+                    cancelled,
+                    self.size,
+                    || Box::new(ArcFile(Arc::clone(file))),
+                    decode,
+                )
             }
             Input::Zip {
                 source,
@@ -255,54 +360,59 @@ impl PageDecode {
                 let len = usize::try_from(self.size).expect("member size is bounded");
                 let mut bytes = vec![0; len];
                 for chunk in bytes.chunks_mut(ARCHIVE_CHUNK) {
-                    check_cancel(&cancelled)?;
+                    check_cancel(cancelled)?;
                     reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
                 }
                 // Check empty members and confirm that the stream ended.
                 reader.read(&mut [0]).map_err(ZipError::from_member_io)?;
-                self.decode_memory(stills, quality, budget, &cancelled, bytes)
+                self.decode_memory(stills, budget, cancelled, bytes, decode)
             }
             Input::Archive { session, token, .. } => {
                 self.validate()?;
                 let mut session = session.lock().unwrap();
-                check_cancel(&cancelled)?;
+                check_cancel(cancelled)?;
                 let cap = u32::try_from(self.size).expect("member size is bounded");
                 let bytes = session.read_member(*token, cap)?;
                 drop(session);
-                self.decode_memory(stills, quality, budget, &cancelled, bytes)
+                self.decode_memory(stills, budget, cancelled, bytes, decode)
             }
         })();
-        check_cancel(&cancelled)?;
+        check_cancel(cancelled)?;
         self.validate()?;
         result
     }
 
-    fn decode_memory(
+    fn decode_memory<T>(
         &self,
         stills: &mut Registry,
-        quality: DecodeQuality,
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
         bytes: Vec<u8>,
-    ) -> Result<DecodedPage, BookError> {
+        decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
+    ) -> Result<T, BookError> {
         check_cancel(cancelled)?;
         let encoded = bytes.len() as u64;
         let bytes: Arc<[u8]> = bytes.into();
-        self.decode_source(stills, quality, budget, cancelled, encoded, || {
-            Box::new(MemorySource(Arc::clone(&bytes)))
-        })
+        self.decode_source(
+            stills,
+            budget,
+            cancelled,
+            encoded,
+            || Box::new(MemorySource(Arc::clone(&bytes))),
+            decode,
+        )
     }
 
-    fn decode_source(
+    fn decode_source<T>(
         &self,
         stills: &mut Registry,
-        quality: DecodeQuality,
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
         encoded: u64,
         source: impl Fn() -> Box<dyn ByteSource>,
-    ) -> Result<DecodedPage, BookError> {
-        let (_, mut still) = stills.open_using(
+        decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
+    ) -> Result<T, BookError> {
+        let (candidate, mut still) = stills.open_using(
             Some(&self.name),
             || {
                 Box::new(CancelSource {
@@ -311,6 +421,11 @@ impl PageDecode {
                 })
             },
             |candidate, head, provider, source| {
+                if encoded > u64::from(MEMBER_BYTES) && !provider.supports_large_source(head) {
+                    return Err(OpenAttempt::Terminal(
+                        ProviderError::LimitExceeded(Limit::ReadBytes).into(),
+                    ));
+                }
                 if let Some(credit) = budget.codec_input {
                     let required =
                         (credit.required)(&candidate.id, head, encoded, self.member.is_some());
@@ -321,89 +436,115 @@ impl PageDecode {
                 provider.open(source).map_err(OpenAttempt::Provider)
             },
         )?;
-        let description = still.describe()?.checked()?;
-        let native = (description.width, description.height);
-        if native.0 > 16_384 || native.1 > 16_384 {
-            return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
-        }
-        let native_bytes = u64::from(native.0)
-            * u64::from(native.1)
-            * u64::from(description.format.bytes_per_pixel());
-        let maximum = stills.still_policy.maximum_source_size;
-        let detail_size = maximum.map_or(native, |size| crate::still::fitted_size(native, size));
-        let preview = quality == DecodeQuality::Preview;
-        let scaled = preview && native.0.max(native.1) > PREVIEW_EDGE && description.modes.scaled;
-        let target = if scaled {
-            DecodeTarget::Scaled(PREVIEW_EDGE)
-        } else {
-            DecodeTarget::Full
-        };
-        let scratch_bytes = description.peak_working_set;
-        if scratch_bytes > WORKING_BYTES {
-            return Err(ProviderError::LimitExceeded(Limit::Memory).into());
-        }
-        if scratch_bytes > budget.scratch {
-            return Err(BookError::ScratchRequired(scratch_bytes));
-        }
-        if native_bytes > FRAME_BYTES {
-            return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
-        }
-        check_cancel(cancelled)?;
-        let request = DecodeRequest { index: 0, target };
-        let edge = NonZeroU32::new(PREVIEW_EDGE).unwrap();
-        let frame = if preview && !scaled {
-            let (width, height) = crate::still::fitted_size(detail_size, (edge, edge));
-            let contract = OutputContract::for_request(&description, 0, target, FRAME_BYTES)?;
-            FrameBuf::preview(contract, width, height, budget.frame)
-        } else {
-            let contract = OutputContract::for_request(
-                &description,
-                0,
-                target,
-                budget.frame.min(FRAME_BYTES),
-            )?;
-            FrameBuf::new(contract)
-        };
-        let mut sink = CancelSink { frame, cancelled };
-        still.decode(&request, &mut sink)?;
-        check_cancel(cancelled)?;
-        let mut frame = sink.frame.finish()?;
-        if (!preview || scaled)
-            && let Some(maximum) = maximum
-        {
-            crate::still::fit_frame(&mut frame, maximum);
-        }
-        if frame.pixels.len() as u64 > budget.frame {
-            return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
-        }
-        let rotated = (5..=8).contains(&description.orientation);
-        let mut pixel_aspect = 1.0;
-        let (display_width, display_height) = if stills.still_policy.use_pixel_aspect {
-            let sensor_aspect = still.pixel_aspect().map_or(1.0, |(width, height)| {
-                f64::from(width.get()) / f64::from(height.get())
-            });
-            let ratio = sensor_aspect * f64::from(native.0) / f64::from(native.1);
-            pixel_aspect = ratio * f64::from(frame.shape.height) / f64::from(frame.shape.width);
-            (ratio * f64::from(detail_size.1), f64::from(detail_size.1))
-        } else {
-            (f64::from(detail_size.0), f64::from(detail_size.1))
-        };
-        let display_size = if rotated {
-            pixel_aspect = 1.0 / pixel_aspect;
-            (display_height, display_width)
-        } else {
-            (display_width, display_height)
-        };
-        Ok(DecodedPage {
-            frame,
-            pixel_aspect,
-            orientation: description.orientation,
-            detail_size,
-            native_frame_bytes: native_bytes,
-            display_size,
-            scratch_bytes,
-        })
+        decode(&candidate, &mut *still)
     }
+}
+
+fn check_workspace(scratch_bytes: u64, budget: DecodeBudget) -> Result<(), BookError> {
+    if scratch_bytes > WORKING_BYTES {
+        return Err(ProviderError::LimitExceeded(Limit::Memory).into());
+    }
+    if scratch_bytes > budget.scratch {
+        return Err(BookError::ScratchRequired(scratch_bytes));
+    }
+    Ok(())
+}
+
+fn decode_image(
+    candidate: &Candidate,
+    still: &mut dyn Session,
+    policy: &StillPolicy,
+    quality: DecodeQuality,
+    budget: DecodeBudget,
+    cancelled: &AtomicBool,
+) -> Result<DecodedPage, BookError> {
+    let description = still.describe()?.checked()?;
+    let native = (description.width, description.height);
+    if native.0 == 0 || native.1 == 0 {
+        return Err(ProviderError::OutputRejected("empty still image".into()).into());
+    }
+    let native_bytes = u64::from(native.0)
+        .saturating_mul(u64::from(native.1))
+        .saturating_mul(u64::from(description.format.bytes_per_pixel()));
+    let maximum = policy.maximum_source_size;
+    let detail_size = maximum.map_or(native, |size| crate::still::fitted_size(native, size));
+    let preview = quality == DecodeQuality::Preview;
+    let scaled = preview && native.0.max(native.1) > PREVIEW_EDGE && description.modes.scaled;
+    let target = if scaled {
+        DecodeTarget::Scaled(PREVIEW_EDGE)
+    } else {
+        DecodeTarget::Full
+    };
+    if target == DecodeTarget::Full
+        && (native.0.max(native.1) > 16_384
+            || native_bytes > FRAME_BYTES
+            || !description.modes.full)
+    {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+    }
+    let scratch = |target| {
+        still
+            .working_set(target)
+            .unwrap_or(description.peak_working_set)
+    };
+    let scratch_bytes = scratch(DecodeTarget::Full);
+    check_workspace(scratch(target), budget)?;
+    let regions = preview
+        .then(|| RegionDecode::describe(candidate, still, &description))
+        .flatten()
+        .filter(|_| !description.modes.full || scratch_bytes > WORKING_BYTES);
+    check_cancel(cancelled)?;
+    let request = DecodeRequest { index: 0, target };
+    let edge = NonZeroU32::new(PREVIEW_EDGE).unwrap();
+    let frame = if preview && !scaled {
+        let (width, height) = crate::still::fitted_size(detail_size, (edge, edge));
+        let contract = OutputContract::for_request(&description, 0, target, FRAME_BYTES)?;
+        FrameBuf::preview(contract, width, height, budget.frame)
+    } else {
+        let contract =
+            OutputContract::for_request(&description, 0, target, budget.frame.min(FRAME_BYTES))?;
+        FrameBuf::new(contract)
+    };
+    let mut sink = CancelSink { frame, cancelled };
+    still.decode(&request, &mut sink)?;
+    check_cancel(cancelled)?;
+    let mut frame = sink.frame.finish()?;
+    if (!preview || scaled)
+        && let Some(maximum) = maximum
+    {
+        crate::still::fit_frame(&mut frame, maximum);
+    }
+    if frame.pixels.len() as u64 > budget.frame {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+    }
+    let rotated = (5..=8).contains(&description.orientation);
+    let mut pixel_aspect = 1.0;
+    let (display_width, display_height) = if policy.use_pixel_aspect {
+        let sensor_aspect = still.pixel_aspect().map_or(1.0, |(width, height)| {
+            f64::from(width.get()) / f64::from(height.get())
+        });
+        let ratio = sensor_aspect * f64::from(native.0) / f64::from(native.1);
+        pixel_aspect = ratio * f64::from(frame.shape.height) / f64::from(frame.shape.width);
+        (ratio * f64::from(detail_size.1), f64::from(detail_size.1))
+    } else {
+        (f64::from(detail_size.0), f64::from(detail_size.1))
+    };
+    let display_size = if rotated {
+        pixel_aspect = 1.0 / pixel_aspect;
+        (display_height, display_width)
+    } else {
+        (display_width, display_height)
+    };
+    Ok(DecodedPage {
+        frame,
+        pixel_aspect,
+        orientation: description.orientation,
+        detail_size,
+        native_frame_bytes: native_bytes,
+        display_size,
+        scratch_bytes,
+        regions,
+    })
 }
 
 fn check_cancel(cancelled: &AtomicBool) -> Result<(), ProviderError> {

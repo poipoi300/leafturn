@@ -104,6 +104,8 @@ impl<'a> Input<'a> {
             let maximum = match tag {
                 Tag::ImageWidth | Tag::ImageLength => u64::from(MAX_EDGE),
                 Tag::SamplesPerPixel => 64,
+                // Even a partial tile may allocate a full stored predictor row.
+                Tag::TileWidth | Tag::TileLength => 16_384,
                 _ => continue,
             };
             let width = match number(&entry[2..4]) {

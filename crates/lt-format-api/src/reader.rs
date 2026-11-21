@@ -167,6 +167,32 @@ mod tests {
     }
 
     #[test]
+    fn read_ahead_and_exact_spans_share_one_budget() {
+        let source = Counted::new((0..64).collect());
+        let mut reader = SourceReader::new(&source, 8).with_read_budget(13);
+        let mut bytes = [0; 4];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [0, 1, 2, 3]);
+        assert_eq!(reader.read_at_bounded(20, &mut bytes), Ok(4));
+        assert_eq!(bytes, [20, 21, 22, 23]);
+        assert_eq!(
+            reader.read_at_bounded(30, &mut bytes),
+            Err(ReadError::BudgetExhausted)
+        );
+        reader.seek(SeekFrom::Start(30)).unwrap();
+        assert_eq!(reader.read(&mut bytes).unwrap(), 1);
+        let error = reader.read(&mut bytes).unwrap_err();
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref::<ReadError>(),
+            Some(&ReadError::BudgetExhausted)
+        );
+        assert_eq!(
+            source.reads.lock().unwrap().as_slice(),
+            &[(0, 8), (20, 4), (30, 1)]
+        );
+    }
+
+    #[test]
     fn reads_stream_the_source_in_bounded_chunks() {
         let source = Counted::new((0..=255).cycle().take(10_000).collect());
         let mut reader = SourceReader::new(&source, 4096);

@@ -33,7 +33,9 @@ pub use zip::ZipOptions;
 mod decode;
 mod zip;
 
-pub use decode::{CodecInputBudget, DecodeBudget, DecodeQuality, PageDecode};
+pub use decode::{
+    CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES, PageDecode, RegionDecode,
+};
 
 use crate::{
     registry::{Executor, OpenAttempt, OpenFailure, Registry},
@@ -142,6 +144,8 @@ pub struct DecodedPage {
     pub display_size: (f64, f64),
     /// Scratch credit required by the provider for a full decode.
     pub scratch_bytes: u64,
+    /// Source-driven detail when a full frame would exceed the decode limits.
+    pub regions: Option<RegionDecode>,
 }
 
 struct Page {

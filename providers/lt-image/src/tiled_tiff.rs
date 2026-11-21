@@ -9,7 +9,7 @@ use std::{
 
 use lt_format_api::{
     ByteSource, DecodeModes, DecodeRequest, DecodeTarget, Description, FrameShape, FrameSink,
-    Limit, OutputContract, ProviderError, Region, Session,
+    Limit, OutputContract, ProviderError, Region, RegionChunks, SampledRegionLimits, Session,
 };
 use tiff::{
     ColorType, TiffError,
@@ -36,6 +36,7 @@ const WORKSPACE: u64 = 16 << 20;
 pub(super) struct TiledTiff {
     source: Box<dyn ByteSource>,
     description: Description,
+    limits: SampledRegionLimits,
 }
 
 impl TiledTiff {
@@ -62,9 +63,14 @@ impl TiledTiff {
             scaled: true,
             region: true,
         };
+        let limits = SampledRegionLimits {
+            workspace: WORKSPACE + (SAMPLE_EDGE * SAMPLE_EDGE * 4) as u64,
+            chunks: (!layout.raw).then(|| layout.chunk_limit()),
+        };
         Ok(Ok(Self {
             source,
             description,
+            limits,
         }))
     }
 }
@@ -198,8 +204,8 @@ impl Session for TiledTiff {
         )
     }
 
-    fn sampled_region_workspace(&self) -> Option<u64> {
-        Some(WORKSPACE + (SAMPLE_EDGE * SAMPLE_EDGE * 4) as u64)
+    fn sampled_region_limits(&self) -> Option<SampledRegionLimits> {
+        Some(self.limits)
     }
 
     fn decode_samples(
@@ -384,15 +390,16 @@ impl Layout {
             // Leave room for directory tables and their read-ahead.
             return row * ys.len() as u64 * self.channels as u64 <= DECODE_READ_BYTES - (8 << 20);
         }
-        self.sample_work(xs, ys) <= MAX_COMPRESSED_PREVIEW_WORK
+        self.chunk_limit().fits(xs, ys)
     }
 
-    fn sample_work(&self, xs: &[u32], ys: &[u32]) -> u64 {
-        tile_runs(xs, self.tile.0).count() as u64
-            * tile_runs(ys, self.tile.1).count() as u64
-            * u64::from(self.tile.0)
-            * u64::from(self.tile.1)
-            * self.channels as u64
+    fn chunk_limit(&self) -> RegionChunks {
+        RegionChunks {
+            width: self.tile.0,
+            height: self.tile.1,
+            count: MAX_COMPRESSED_PREVIEW_WORK
+                / (u64::from(self.tile.0) * u64::from(self.tile.1) * self.channels as u64),
+        }
     }
 
     fn sample_chunks(
@@ -400,7 +407,7 @@ impl Layout {
         decoder: &mut Decoder<Input<'_>>,
         output: &mut Output<'_>,
     ) -> Result<(), ProviderError> {
-        if self.sample_work(output.xs, output.ys) > MAX_COMPRESSED_PREVIEW_WORK {
+        if !self.chunk_limit().fits(output.xs, output.ys) {
             return Err(ProviderError::LimitExceeded(Limit::ReadBytes));
         }
         for (tx, ty, xs, ys) in self.tiles(output.xs, output.ys) {
@@ -492,40 +499,69 @@ mod tests {
     }
 
     #[test]
+    fn excessive_directory_values_are_rejected_before_the_decoder() {
+        let fixture = GeneratedTiff::new(799, 671, 256, 6);
+        let mut bytes = vec![0; 32768];
+        fixture.read(0, &mut bytes);
+        let mut entry = 10 + 5 * 12;
+        bytes[entry..entry + 2].copy_from_slice(&Tag::ChromaSubsampling.to_u16().to_le_bytes());
+        bytes[entry + 4..entry + 8].copy_from_slice(&100_000_u32.to_le_bytes());
+        let mut provider = ImageProvider::reader();
+        assert!(matches!(
+            provider.open(Box::new(crate::tests::Bytes(bytes.clone()))),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        ));
+        entry = 10;
+        bytes[entry + 8..entry + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            provider.open(Box::new(crate::tests::Bytes(bytes))),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        ));
+    }
+
+    #[test]
     fn native_scaled_and_region_requests_read_the_same_tiff() {
-        let mut session = ImageProvider::default()
-            .open(Box::new(Generated(GeneratedTiff::new(799, 671, 256, 6))))
-            .unwrap();
-        let description = session.describe().unwrap();
-        assert_eq!(description.orientation, 6);
-        assert_eq!(
-            description.modes,
-            DecodeModes {
-                full: true,
-                scaled: true,
-                region: true
-            }
-        );
-        let region = Region {
-            x: 253,
-            y: 507,
-            width: 10,
-            height: 11,
-        };
-        for (target, size, sample) in [
-            (DecodeTarget::Region(region), (10, 11), (262, 517)),
-            (DecodeTarget::Scaled(100), (100, 84), (795, 667)),
-            (DecodeTarget::Full, (799, 671), (798, 670)),
-        ] {
-            let contract = OutputContract::for_request(&description, 0, target, 4 << 20).unwrap();
-            let mut sink = FrameBuf::new(contract);
-            session
-                .decode(&DecodeRequest { index: 0, target }, &mut sink)
+        for packbits in [false, true] {
+            let fixture = if packbits {
+                GeneratedTiff::with_compression(799, 671, 256, 6, true)
+            } else {
+                GeneratedTiff::new(799, 671, 256, 6)
+            };
+            let mut session = ImageProvider::default()
+                .open(Box::new(Generated(fixture)))
                 .unwrap();
-            let frame = sink.finish().unwrap();
-            assert_eq!((frame.shape.width, frame.shape.height), size);
-            let [r, g, b] = pixel_at(sample.0, sample.1);
-            assert_eq!(frame.pixels[frame.pixels.len() - 4..], [r, g, b, 255]);
+            let description = session.describe().unwrap();
+            assert_eq!(description.orientation, 6);
+            assert_eq!(
+                description.modes,
+                DecodeModes {
+                    full: true,
+                    scaled: true,
+                    region: true
+                }
+            );
+            let region = Region {
+                x: 253,
+                y: 507,
+                width: 10,
+                height: 11,
+            };
+            for (target, size, sample) in [
+                (DecodeTarget::Region(region), (10, 11), (262, 517)),
+                (DecodeTarget::Scaled(100), (100, 84), (795, 667)),
+                (DecodeTarget::Full, (799, 671), (798, 670)),
+            ] {
+                let contract =
+                    OutputContract::for_request(&description, 0, target, 4 << 20).unwrap();
+                let mut sink = FrameBuf::new(contract);
+                session
+                    .decode(&DecodeRequest { index: 0, target }, &mut sink)
+                    .unwrap();
+                let frame = sink.finish().unwrap();
+                assert_eq!((frame.shape.width, frame.shape.height), size);
+                let [r, g, b] = pixel_at(sample.0, sample.1);
+                assert_eq!(frame.pixels[frame.pixels.len() - 4..], [r, g, b, 255]);
+            }
         }
     }
 }

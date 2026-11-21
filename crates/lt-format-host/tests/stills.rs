@@ -219,3 +219,218 @@ fn still_decode_rejects_damage_and_oversize_before_allocation() {
     ));
     panels(&native.decode(broken + 1).unwrap(), 16, 8);
 }
+
+#[test]
+fn large_jpeg_preview_is_readable_before_full_refinement() {
+    use std::{sync::atomic::AtomicBool, time::Instant};
+
+    use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+    use lt_format_host::book::{DecodeBudget, DecodeQuality};
+
+    let bench = std::env::var_os("LEAFTURN_JPEG_BENCH_DIR");
+    let corpus = bench
+        .as_ref()
+        .map_or_else(tempfile::tempdir, tempfile::tempdir_in)
+        .unwrap();
+    let path = corpus.path().join("generated-16mp.jpg");
+    let (width, height) = (4896_u32, 3264_u32);
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let grain = u8::try_from((x ^ y.wrapping_mul(17)) & 31).unwrap();
+            rgb.extend(if x < width / 2 {
+                [175 + grain, 25 + grain, 35 + grain]
+            } else {
+                [35 + grain, 45 + grain, 175 + grain]
+            });
+        }
+    }
+    let encoded = std::fs::File::create(&path).unwrap();
+    JpegEncoder::new_with_quality(&encoded, 90)
+        .encode(&rgb, width, height, ExtendedColorType::Rgb8)
+        .unwrap();
+    drop(rgb);
+    encoded.sync_all().unwrap();
+    drop(encoded);
+
+    let decode = |path: &Path, quality, budget| {
+        let mut registry = stills(StillPolicy::default());
+        let book = Book::open(
+            path,
+            &mut Registry::default(),
+            stills(StillPolicy::default()),
+        )
+        .unwrap();
+        let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+        page.decode(
+            &mut registry,
+            quality,
+            budget,
+            Arc::new(AtomicBool::new(false)),
+        )
+    };
+    let (preview_budget, detail_budget) = (
+        DecodeBudget {
+            frame: 4 << 20,
+            scratch: 112 << 20,
+            ..DecodeBudget::default()
+        },
+        DecodeBudget::default(),
+    );
+    let assert_pixels = |page: &DecodedPage| {
+        let (w, h) = (
+            page.frame.shape.width as usize,
+            page.frame.shape.height as usize,
+        );
+        let sample = |x: usize| &page.frame.pixels[(w * (h / 2) + x) * 4..][..4];
+        let left = sample(w / 4);
+        let right = sample(3 * w / 4);
+        assert!(left[0] > 170 && left[2] < 75 && left[3] == 255);
+        assert!(right[0] < 75 && right[2] > 170 && right[3] == 255);
+    };
+    let start = Instant::now();
+    let preview = decode(&path, DecodeQuality::Preview, preview_budget).unwrap();
+    eprintln!("app-cold JPEG preview: {:.2?}", start.elapsed());
+    assert_eq!(
+        (preview.frame.shape.width, preview.frame.shape.height),
+        (1024, 683)
+    );
+    assert_eq!(preview.display_size, (f64::from(width), f64::from(height)));
+    assert_pixels(&preview);
+    assert!(matches!(
+        decode(&path, DecodeQuality::Detail, preview_budget),
+        Err(BookError::ScratchRequired(_))
+    ));
+    let start = Instant::now();
+    let detail = decode(&path, DecodeQuality::Detail, detail_budget).unwrap();
+    eprintln!("JPEG full refinement: {:.2?}", start.elapsed());
+    assert_eq!(
+        (detail.frame.shape.width, detail.frame.shape.height),
+        (width, height)
+    );
+    assert!(detail.frame.pixels.len() > preview.frame.pixels.len());
+    assert_pixels(&detail);
+    if bench.is_some() {
+        jpeg_cold_runs(&path, || {
+            let preview = decode(&path, DecodeQuality::Preview, preview_budget).unwrap();
+            assert_eq!(preview.frame.shape.width, 1024);
+        });
+        let path = corpus.path().join("generated-16mp-grayscale.jpg");
+        let encoded = std::fs::File::create(&path).unwrap();
+        let luma: Vec<_> = (0..height)
+            .flat_map(|y| {
+                (0..width).map(move |x| u8::try_from(((x / 19) ^ (y / 17)) & 255).unwrap())
+            })
+            .collect();
+        JpegEncoder::new_with_quality(&encoded, 90)
+            .encode(&luma, width, height, ExtendedColorType::L8)
+            .unwrap();
+        encoded.sync_all().unwrap();
+        drop(encoded);
+        jpeg_cold_runs(&path, || {
+            let preview = decode(&path, DecodeQuality::Preview, preview_budget).unwrap();
+            assert_eq!(preview.frame.shape.width, 1024);
+        });
+    }
+}
+
+fn jpeg_cold_runs(path: &Path, read_preview: impl Fn()) {
+    use std::{process::Command, time::Instant};
+
+    let name = path.file_name().unwrap().to_string_lossy();
+    let bytes = path.metadata().unwrap().len();
+    for cache in ["OS-cold", "app-cold"] {
+        let times: Vec<_> = (0..15)
+            .map(|_| {
+                if cache == "OS-cold" {
+                    assert!(
+                        Command::new("fadvise")
+                            .args(["--advice", "dontneed"])
+                            .arg(path)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                    let resident = Command::new("fincore")
+                        .args(["--bytes", "--noheadings", "--output", "RES"])
+                        .arg(path)
+                        .output()
+                        .unwrap();
+                    assert!(resident.status.success());
+                    assert_eq!(String::from_utf8(resident.stdout).unwrap().trim(), "0");
+                }
+                let start = Instant::now();
+                read_preview();
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        eprintln!("{name} ({bytes} B), {cache}, samples in ms {times:?}");
+    }
+}
+
+#[path = "../../../fixtures/large-stills/tiled_tiff.rs"]
+mod tiled_fixture;
+
+#[test]
+fn local_tiff_samples_are_bound_to_the_preview_revision() {
+    use lt_format_host::book::{DecodeBudget, DecodeQuality};
+    use std::{
+        io::Write as _,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    let fixture = tiled_fixture::GeneratedTiff::new(24_000, 16_000, 512, 6);
+    let file = tempfile::Builder::new().suffix(".tiff").tempfile().unwrap();
+    let mut head = vec![0; 64 << 10];
+    fixture.read(0, &mut head);
+    file.as_file().write_all(&head).unwrap();
+    file.as_file().set_len(fixture.len()).unwrap();
+    let mut policy = StillPolicy::default();
+    policy.maximum_source_size = Some((2048.try_into().unwrap(), 2048.try_into().unwrap()));
+    let mut registry = stills(policy.clone());
+    let book = Book::open(file.path(), &mut Registry::default(), stills(policy)).unwrap();
+    let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let budget = DecodeBudget::default();
+    let preview = page
+        .decode(
+            &mut registry,
+            DecodeQuality::Preview,
+            budget,
+            Arc::clone(&cancelled),
+        )
+        .unwrap();
+    assert_eq!(preview.detail_size, (2048, 1365));
+    assert_eq!(preview.display_size, (1365.0, 2048.0));
+    assert_eq!(preview.orientation, 6);
+    let regions = preview.regions.unwrap();
+    assert_eq!(regions.size, (24_000, 16_000));
+    assert!(regions.limits.workspace < 24 << 20);
+    let decode = |registry: &mut _, budget| {
+        page.decode_samples(registry, &regions, &[0, 2], &[1, 2], budget, &cancelled)
+    };
+    assert!(matches!(
+        decode(
+            &mut registry,
+            DecodeBudget {
+                scratch: 4 << 20,
+                ..budget
+            }
+        ),
+        Err(BookError::ScratchRequired(_))
+    ));
+    let frame = decode(&mut registry, budget).unwrap();
+    let [r, g, b] = tiled_fixture::pixel_at(2, 2);
+    assert_eq!(&frame.pixels[12..], &[r, g, b, 255]);
+    cancelled.store(true, Ordering::Release);
+    assert!(matches!(
+        decode(&mut registry, budget),
+        Err(BookError::Provider(ProviderError::Cancelled))
+    ));
+    cancelled.store(false, Ordering::Release);
+    file.as_file().set_len(fixture.len() + 1).unwrap();
+    assert!(matches!(
+        decode(&mut registry, budget),
+        Err(BookError::Changed)
+    ));
+}

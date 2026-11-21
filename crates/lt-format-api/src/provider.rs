@@ -104,6 +104,45 @@ pub trait FormatProvider: Send {
     fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError>;
 }
 
+/// Native limits for a Cartesian grid up to 512 × 512 samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampledRegionLimits {
+    /// Scratch bytes needed by one job.
+    pub workspace: u64,
+    /// Maximum chunk work for compressed sources.
+    pub chunks: Option<RegionChunks>,
+}
+
+/// The native chunk geometry and decode limit for one sampled region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionChunks {
+    /// Width of each native chunk.
+    pub width: u32,
+    /// Height of each native chunk.
+    pub height: u32,
+    /// Number of chunks a job can expand.
+    pub count: u64,
+}
+
+impl RegionChunks {
+    /// Whether these nondecreasing sampling axes fit the chunk budget.
+    #[must_use]
+    pub fn fits(self, xs: &[u32], ys: &[u32]) -> bool {
+        let distinct = |axis: &[u32], step: u32| {
+            let mut previous = None;
+            axis.iter()
+                .filter(|&&coordinate| {
+                    let chunk = coordinate / step;
+                    previous.replace(chunk) != Some(chunk)
+                })
+                .count() as u64
+        };
+        self.width != 0
+            && self.height != 0
+            && distinct(xs, self.width).saturating_mul(distinct(ys, self.height)) <= self.count
+    }
+}
+
 /// An open source. Dropping it closes the session.
 pub trait Session: Send {
     /// Reports dimensions, frames, pages and decode modes.
@@ -121,7 +160,7 @@ pub trait Session: Send {
 
     /// Peak workspace for native Cartesian sampling up to 512 × 512 pixels.
     /// Only adapters implementing `decode_samples` advertise this capability.
-    fn sampled_region_workspace(&self) -> Option<u64> {
+    fn sampled_region_limits(&self) -> Option<SampledRegionLimits> {
         None
     }
 

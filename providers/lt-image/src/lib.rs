@@ -1,6 +1,7 @@
 //! Built-in standard raster stills over the format provider contract.
 
 mod ico;
+mod scaled_jpeg;
 mod tiled_tiff;
 
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -53,12 +54,24 @@ impl ImageProvider {
             return 8 << 20;
         }
         if format(head) == Some(ImageFormat::Jpeg) {
-            // An ICC segment occupies at least 19 encoded bytes. A 32-byte
-            // descriptor may coexist with its copy while the table expands.
-            encoded.saturating_mul(6)
+            // Buffered input, payload copies and the capped scaled-decoder
+            // descriptor table. ICC-heavy files also take this path.
+            encoded
+                .saturating_mul(6)
+                .saturating_add(scaled_jpeg::METADATA_WORKSPACE)
         } else {
             0
         }
+    }
+
+    /// Input bytes retained while opening a local still, after probing.
+    #[must_use]
+    pub fn local_input_credit(head: &[u8], encoded: u64) -> u64 {
+        let buffered = match format(head) {
+            Some(ImageFormat::Bmp | ImageFormat::Tiff) => 0,
+            _ => encoded.next_power_of_two(),
+        };
+        buffered + Self::metadata_credit(head, encoded)
     }
 
     /// Builds the still reader provider without copying unused ICC metadata.
@@ -121,7 +134,58 @@ impl FormatProvider for ImageProvider {
         } else {
             source
         };
+        let mut jpeg = None;
+        let mut jpeg_full_workspace = 0;
         let description = match format {
+            ImageFormat::Jpeg => {
+                // The full adapter checks dimensions at decode time. Obtain
+                // metadata here even when only a scaled output can fit.
+                let mut decoder =
+                    image::codecs::jpeg::JpegDecoder::new(scaled_jpeg::reader(&*source)?)
+                        .map_err(image_error)?;
+                let size = decoder.dimensions();
+                let rgba = rgba_bytes(size);
+                let orientation = orientation(decoder.exif_metadata().map_err(image_error)?);
+                let profile = if self.reader {
+                    None
+                } else {
+                    decoder.icc_profile().map_err(image_error)?
+                };
+                let has_alpha = decoder.color_type().has_alpha();
+                drop(decoder);
+                jpeg = scaled_jpeg::ScaledJpeg::probe(&*source, size);
+                let scaled =
+                    jpeg.is_some_and(scaled_jpeg::ScaledJpeg::supports_scaled) && !has_alpha;
+                if !scaled {
+                    rgba.clone()?;
+                }
+                let progressive_bytes = if jpeg.is_none_or(scaled_jpeg::ScaledJpeg::is_progressive)
+                {
+                    // A JPEG the scaled decoder cannot inspect may still be
+                    // progressive. Fund native coefficients before decoding.
+                    8 * (u64::from(size.0) + 31) * (u64::from(size.1) + 31)
+                } else {
+                    0
+                };
+                jpeg_full_workspace = rgba.clone().unwrap_or(0) * 2 + progressive_bytes;
+                let full = rgba.is_ok() && jpeg_full_workspace <= scaled_jpeg::MAX_WORKSPACE;
+                let peak = if scaled {
+                    jpeg.map_or(0, |jpeg| jpeg.working_set(size.0.max(size.1)))
+                        .min(scaled_jpeg::MAX_WORKSPACE)
+                } else {
+                    0
+                };
+                let mut description = describe(
+                    size,
+                    peak.max(if full { jpeg_full_workspace } else { 0 }),
+                    has_alpha,
+                    orientation,
+                    profile,
+                );
+                description.modes.full = full;
+                description.modes.scaled = scaled;
+                description
+            }
             ImageFormat::WebP => {
                 let mut decoder = webp_decoder(&*source, MAX_METADATA_BYTES)?;
                 let dimensions = decoder.dimensions();
@@ -164,6 +228,9 @@ impl FormatProvider for ImageProvider {
                 describe(
                     dimensions,
                     bytes * 2
+                        // Up to 16,384 stored samples per row, 64 channels
+                        // and eight bytes per sample in the TIFF fallback.
+                        + if format == ImageFormat::Tiff { 8 << 20 } else { 0 }
                         + if format == ImageFormat::Ico {
                             source
                                 .len()
@@ -183,6 +250,8 @@ impl FormatProvider for ImageProvider {
             source,
             format,
             description,
+            jpeg,
+            jpeg_full_workspace,
             gif_aspect: (format == ImageFormat::Gif)
                 .then_some(head[12])
                 .filter(|&aspect| aspect != 0),
@@ -239,7 +308,12 @@ fn raster_decoder(
     source: &dyn ByteSource,
     format: ImageFormat,
 ) -> Result<Box<dyn ImageDecoder + '_>, ProviderError> {
-    let mut reader = ImageReader::with_format(SourceReader::new(source, CHUNK), format);
+    let source_reader = if format == ImageFormat::Jpeg {
+        scaled_jpeg::reader(source)?
+    } else {
+        SourceReader::new(source, CHUNK)
+    };
+    let mut reader = ImageReader::with_format(source_reader, format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
@@ -412,6 +486,8 @@ struct ImageSession {
     source: Box<dyn ByteSource>,
     format: ImageFormat,
     description: Description,
+    jpeg: Option<scaled_jpeg::ScaledJpeg>,
+    jpeg_full_workspace: u64,
     gif_aspect: Option<u8>,
 }
 
@@ -427,13 +503,29 @@ impl Session for ImageSession {
         ))
     }
 
+    fn working_set(&self, target: DecodeTarget) -> Option<u64> {
+        match target {
+            DecodeTarget::Scaled(edge) => self.jpeg.map(|jpeg| jpeg.working_set(edge)),
+            DecodeTarget::Full if self.format == ImageFormat::Jpeg => {
+                Some(self.jpeg_full_workspace)
+            }
+            _ => None,
+        }
+    }
+
     fn decode(
         &mut self,
         request: &DecodeRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<(), ProviderError> {
-        if request.index != 0 || request.target != DecodeTarget::Full {
+        if request.index != 0 || !self.description.modes.supports(&request.target) {
             return Err(ProviderError::Unsupported);
+        }
+        if let DecodeTarget::Scaled(edge) = request.target {
+            return self
+                .jpeg
+                .ok_or(ProviderError::Unsupported)?
+                .decode(&*self.source, edge, sink);
         }
         let Description {
             width,
