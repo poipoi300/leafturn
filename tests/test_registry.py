@@ -172,11 +172,14 @@ def test_spike_exemption_is_documented_where_authors_look(document):
 def test_ci_builds_lean_and_frees_disk_between_the_heavy_builds():
     workflow = load_ci()
     inputs = workflow["jobs"]["gates"]["with"]
-    assert inputs["env"].split() == [
-        "CARGO_PROFILE_DEV_DEBUG=line-tables-only",
-        "CARGO_PROFILE_TEST_DEBUG=line-tables-only",
-        "CARGO_INCREMENTAL=0",
-    ]
+    profiles = tomllib.loads((ROOT / "Cargo.toml").read_text())["profile"]
+    profile = profiles["dev"]
+    assert profile["debug"] == "line-tables-only"
+    assert profile["package"]["*"]["debug"] is False
+    test_profile = profiles.get("test", {})
+    assert "debug" not in test_profile
+    assert "debug" not in test_profile.get("package", {}).get("*", {})
+    assert inputs["env"] == "CARGO_INCREMENTAL=0"
     assert inputs["free-disk-space"] == "true"
     # The lint and ledger builds are dropped before forge's coverage build.
     assert inputs["prune-paths"] == "target/debug"
