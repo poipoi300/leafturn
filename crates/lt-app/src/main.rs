@@ -12,6 +12,7 @@ use std::{
 use gpui_kit::{
     AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
+use lt_core::atlas_budget::AtlasLimits;
 #[cfg(test)]
 use lt_core::page_order::PageRequest;
 use lt_core::pyramid::{Pyramid, TileGrid};
@@ -31,6 +32,7 @@ use lt_sched::still::{Bytes, Device, Limits, Work};
 use lt_ui::reader::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
     LoadedPage, Quality, ReaderOptions, ReaderView, ScheduledBook, ThemeSource,
+    probe::{ReaderProbe, ReaderProbeConfig},
 };
 
 const MIB: u64 = 1 << 20;
@@ -153,6 +155,31 @@ fn arguments() -> clap::Command {
                 .long("hide-page-loading")
                 .action(ArgAction::SetTrue)
                 .help("Hide the page loading indicator"),
+        )
+        .arg(
+            Arg::new("probe")
+                .long("probe")
+                .value_name("SCENARIO[:SECONDS[:trace]]")
+                .hide(true)
+                .value_parser(|text: &str| ReaderProbeConfig::parse(text))
+                .requires("probe-out")
+                .help("Drive the reader with open, pan or churn and record JSON lines"),
+        )
+        .arg(
+            Arg::new("probe-out")
+                .long("probe-out")
+                .value_name("PATH")
+                .hide(true)
+                .value_parser(value_parser!(PathBuf))
+                .help("Where the probe writes its records"),
+        )
+        .arg(
+            Arg::new("probe-windows")
+                .long("probe-windows")
+                .hide(true)
+                .default_value("1")
+                .value_parser(value_parser!(u8).range(1..=4))
+                .help("Reader windows the probe opens on the same book"),
         )
         .arg(
             Arg::new("theme")
@@ -278,12 +305,18 @@ impl OpenOptions {
             decode.prefetch = u64::from(*prefetch) * MIB;
         }
         decode.prefetch = decode.prefetch.min(decode.bytes);
+        let atlas = if args.get_flag("low-memory") {
+            AtlasLimits::LOW_MEMORY
+        } else {
+            AtlasLimits::DEFAULT
+        };
         Self {
             recursion: folder_recursion(args),
             zip,
             decode,
             reader: ReaderOptions {
                 show_loading: !args.get_flag("hide-page-loading"),
+                atlas,
                 ..ReaderOptions::default()
             },
         }
@@ -307,7 +340,24 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    run(path.clone(), launch)
+    let probe = args
+        .get_one::<ReaderProbeConfig>("probe")
+        .map(|config| Probing {
+            config: *config,
+            out: args
+                .get_one::<PathBuf>("probe-out")
+                .expect("--probe requires --probe-out")
+                .clone(),
+            windows: usize::from(*args.get_one::<u8>("probe-windows").expect("defaulted")),
+        });
+    run(path.clone(), launch, probe)
+}
+
+/// A hidden measurement run: the reader windows, scripted and recorded.
+struct Probing {
+    config: ReaderProbeConfig,
+    out: PathBuf,
+    windows: usize,
 }
 
 fn extension_is(path: &Path, extension: &str) -> bool {
@@ -316,17 +366,45 @@ fn extension_is(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn run(path: PathBuf, launch: ReaderLaunch) -> ExitCode {
+fn run(path: PathBuf, launch: ReaderLaunch, probe: Option<Probing>) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
     gpui_kit::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             launch.bind_open(cx);
-            if let Err(error) = open_window(path, launch, cx) {
-                eprintln!("Could not open the reader window: {error}");
-                window_failed.store(true, Ordering::Relaxed);
-                cx.quit();
+            let count = probe.as_ref().map_or(1, |probe| probe.windows);
+            let opened: Result<Vec<_>, _> = (0..count)
+                .map(|_| open_window_with(path.clone(), launch.clone(), probe.is_some(), cx))
+                .collect();
+            let windows = match opened {
+                Ok(windows) => windows,
+                Err(error) => {
+                    eprintln!("Could not open the reader window: {error}");
+                    window_failed.store(true, Ordering::Relaxed);
+                    cx.quit();
+                    return;
+                }
+            };
+            if let Some(probe) = probe {
+                let sink = match std::fs::File::create(&probe.out) {
+                    Ok(file) => Box::new(std::io::BufWriter::new(file)),
+                    Err(error) => {
+                        eprintln!("Could not create {}: {error}", probe.out.display());
+                        window_failed.store(true, Ordering::Relaxed);
+                        cx.quit();
+                        return;
+                    }
+                };
+                let flag = Arc::clone(&window_failed);
+                let task = ReaderProbe::new(windows, probe.config, sink, cx).run(cx);
+                cx.spawn(async move |_| {
+                    if let Err(error) = task.await {
+                        eprintln!("Recording failed: {error}");
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                })
+                .detach();
             }
         });
     if failed.load(Ordering::Relaxed) {
@@ -336,9 +414,22 @@ fn run(path: PathBuf, launch: ReaderLaunch) -> ExitCode {
     }
 }
 
+#[cfg(test)]
 fn open_window(
     path: PathBuf,
     launch: ReaderLaunch,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
+    open_window_with(path, launch, false, cx)
+}
+
+/// Opens a reader window. A probe window keeps drawing at the display rate
+/// while it is not the active window, as the spike B probe did, because a
+/// headless compositor never focuses it and GPUI would cap it at 30 fps.
+fn open_window_with(
+    path: PathBuf,
+    launch: ReaderLaunch,
+    probing: bool,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
     gpui_kit::init(cx);
@@ -346,6 +437,11 @@ fn open_window(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
+        inactive_frame_interval: if probing {
+            None
+        } else {
+            WindowOptions::default().inactive_frame_interval
+        },
         titlebar: Some(TitlebarOptions {
             title: Some(book_open::title(&path).into()),
             ..Default::default()
@@ -1319,6 +1415,7 @@ mod tests {
             }
         );
         assert!(!options.reader.show_loading);
+        assert_eq!(options.reader.atlas, AtlasLimits::LOW_MEMORY);
 
         let args = arguments()
             .try_get_matches_from(["lt-app", "comic.cbz", "--prefetch-mib", "10000"])
@@ -1326,6 +1423,7 @@ mod tests {
         let options = OpenOptions::from_args(&args);
         assert_eq!(options.decode.prefetch, options.decode.bytes);
         assert!(options.reader.show_loading);
+        assert_eq!(options.reader.atlas, AtlasLimits::DEFAULT);
         for options in [["--decode-workers", "0"], ["--decode-cache-mib", "31"]] {
             assert!(
                 arguments()
@@ -1333,6 +1431,34 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn the_hidden_probe_flags_need_an_output_and_a_known_scenario() {
+        let parse = |flags: &[&str]| {
+            arguments().try_get_matches_from(
+                ["lt-app", "comic.cbz"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+        };
+        let args = parse(&[
+            "--probe",
+            "pan:5",
+            "--probe-out",
+            "run.jsonl",
+            "--probe-windows",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.get_one::<ReaderProbeConfig>("probe"),
+            Some(&ReaderProbeConfig::parse("pan:5").unwrap())
+        );
+        assert_eq!(args.get_one::<u8>("probe-windows"), Some(&2));
+        assert!(parse(&["--probe", "pan"]).is_err(), "no output to write");
+        assert!(parse(&["--probe", "spin", "--probe-out", "x"]).is_err());
+        assert!(parse(&["--probe-windows", "5"]).is_err());
     }
 
     #[test]

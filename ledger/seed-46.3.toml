@@ -1044,6 +1044,7 @@ ids = ["mode.PageMode.WidePage"]
 tests = [
     "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
     "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end",
+    "test:lt-ui::tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale",
 ]
 
 [[rules]]
@@ -1169,6 +1170,7 @@ tests = [
     "test:lt-format-host::local_tiff_samples_are_bound_to_the_preview_revision",
     "test:lt-format-host::large_jpeg_preview_is_readable_before_full_refinement",
     "test:lt-raster::large_tiff_preview_and_tiles_use_bounded_source_reads",
+    "test:lt-ui::tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale",
 ]
 
 [[rules]]
@@ -1219,6 +1221,10 @@ tests = [
     "test:lt-core::explicit_actual_size_and_window_fit_select_the_requested_mode",
     "test:lt-ui::actual_size_keeps_one_image_pixel_per_device_pixel",
 ]
+
+[[rules]]
+ids = ["mode.PageStretchMode.None"]
+tests = ["test:lt-ui::tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale"]
 
 [[rules]]
 ids = [
@@ -1303,6 +1309,15 @@ tests = [
 ids = ["cfg.Performance.CacheMemorySize", "cfg.Performance.JobWorkerSize"]
 tests = ["test:lt-sched::shared_decode_uses_one_lease_and_reserves_foreground_capacity"]
 
+# CacheMemorySize bounds decoded bytes, which the scheduler leases. The
+# tracked atlas sprites, capped at 256 MiB or 96 MiB, are a separate counter.
+[[rules]]
+ids = ["cfg.Performance.CacheMemorySize"]
+tests = [
+    "test:lt-core::shares_never_exceed_the_cap_for_awkward_counts",
+    "test:lt-ui::the_shared_budget_paces_uploads_holds_its_cap_and_empties_on_release",
+]
+
 [[rules]]
 ids = ["cfg.Performance.PreLoadSize"]
 tests = [
@@ -1315,6 +1330,7 @@ ids = ["cfg.Performance.IsLoadingPageVisible"]
 tests = [
     "test:lt-sched::cancelled_or_stale_attempts_never_publish_to_the_current_view",
     "test:lt-ui::scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive",
+    "test:lt-ui::tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale",
 ]
 
 [[rules]]

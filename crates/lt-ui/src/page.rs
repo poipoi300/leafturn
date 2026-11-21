@@ -8,7 +8,7 @@
 //! gutter, which GPUI's rounded sub-rectangle maps to whole texels; viewport
 //! and image clipping use content masks, so no other rounding applies.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, AppContext as _, Bounds, ContentMask, Context, Corners, Element, ElementId, Entity,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels,
+    Global, GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels,
     Position, Render, RenderImage, Rgba, Style, Styled as _, Window, div, point, px, relative,
 };
+use lt_core::atlas_budget::{AtlasBudget, AtlasLimits};
 use lt_core::frame::{FramePlan, Layer, PlanOptions, View, plan_frame};
 use lt_core::geom::{Affine, Point, Rect};
 use lt_core::pyramid::TileKey;
@@ -426,13 +427,84 @@ fn image_bytes(image: &RenderImage) -> u64 {
     image.as_bytes(0).expect("sprites have one frame").len() as u64
 }
 
+/// The process's atlas budget, shared by every window and page: the tracked
+/// sprite cap and the upload pacing of [`AtlasBudget`], in a GPUI global.
+#[derive(Clone)]
+pub struct SharedAtlas {
+    budget: Rc<RefCell<AtlasBudget>>,
+    start: Instant,
+    holders: Rc<Cell<u64>>,
+}
+
+impl Global for SharedAtlas {}
+
+impl SharedAtlas {
+    /// The process's budget. The first caller's limits are kept, as with the
+    /// decode service.
+    pub fn shared(cx: &mut App, limits: AtlasLimits) -> Self {
+        if let Some(shared) = cx.try_global::<Self>() {
+            return shared.clone();
+        }
+        let shared = Self {
+            budget: Rc::new(RefCell::new(AtlasBudget::new(limits))),
+            start: Instant::now(),
+            holders: Rc::new(Cell::new(1)),
+        };
+        cx.set_global(shared.clone());
+        shared
+    }
+
+    /// Bytes every window's atlas reports holding for any page.
+    #[must_use]
+    pub fn tracked_bytes(&self) -> u64 {
+        self.budget.borrow().tracked_bytes()
+    }
+
+    /// The limits in force.
+    #[must_use]
+    pub fn limits(&self) -> AtlasLimits {
+        self.budget.borrow().limits()
+    }
+
+    /// The upload credit in bytes, negative while uploads are ahead of it.
+    #[must_use]
+    pub fn credit_bytes(&self) -> i128 {
+        self.budget.borrow().credit_bytes()
+    }
+
+    fn enrol(&self, window: u64) -> Membership {
+        let holder = self.holders.get();
+        self.holders.set(holder + 1);
+        self.budget.borrow_mut().enrol(holder, window);
+        Membership {
+            shared: self.clone(),
+            holder,
+        }
+    }
+}
+
+/// One atlas state's place in the shared budget, left on drop.
+struct Membership {
+    shared: SharedAtlas,
+    holder: u64,
+}
+
+impl Drop for Membership {
+    fn drop(&mut self) {
+        self.shared.budget.borrow_mut().leave(self.holder);
+    }
+}
+
 /// What one window's atlas holds for one page, and its per-frame counters.
 pub struct AtlasState {
     window: u64,
+    membership: Option<Membership>,
     images: HashMap<TileKey, RenderSprite>,
     residency: Residency<TileKey>,
     meter: UploadMeter,
     level: Option<u8>,
+    /// The level a share forced this state down to, while it stays down.
+    clamped: Option<u8>,
     opened: Instant,
     first_preview: Option<Duration>,
     first_complete: Option<Duration>,
@@ -446,6 +518,37 @@ struct Recording {
     frames: Vec<FrameReport>,
     latencies: Vec<Duration>,
     exposed: HashMap<TileKey, Instant>,
+    milestones: Vec<Milestone>,
+}
+
+/// A first-time event of one page in one window, with its time since the page
+/// was opened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Milestone {
+    /// Every visible tile had detail or a fallback drawn.
+    Preview(Duration),
+    /// Every visible tile had its detail drawn.
+    Complete(Duration),
+}
+
+/// What one recording window gathered since it was last drained.
+#[derive(Debug, Default, PartialEq)]
+pub struct AtlasReport {
+    /// One report per paint.
+    pub frames: Vec<FrameReport>,
+    /// Exposure-to-detail latencies.
+    pub latencies: Vec<Duration>,
+    /// First-time events.
+    pub milestones: Vec<Milestone>,
+}
+
+impl AtlasReport {
+    /// Appends everything `other` gathered.
+    pub fn merge(&mut self, other: Self) {
+        self.frames.extend(other.frames);
+        self.latencies.extend(other.latencies);
+        self.milestones.extend(other.milestones);
+    }
 }
 
 impl AtlasState {
@@ -454,15 +557,29 @@ impl AtlasState {
     pub fn new(window: u64, settings: PageSettings) -> Self {
         Self {
             window,
+            membership: None,
             images: HashMap::new(),
             residency: Residency::new(settings.atlas_bytes),
             meter: UploadMeter::new(settings.upload_bytes_per_frame),
             level: None,
+            clamped: None,
             opened: Instant::now(),
             first_preview: None,
             first_complete: None,
             recording: None,
         }
+    }
+
+    /// Takes this state's cap and upload allowance from the shared budget,
+    /// so that every window's pages together stay inside it.
+    #[must_use]
+    pub fn budgeted(mut self, shared: &SharedAtlas) -> Self {
+        self.enrol(shared);
+        self
+    }
+
+    fn enrol(&mut self, shared: &SharedAtlas) {
+        self.membership = Some(shared.enrol(self.window));
     }
 
     /// Starts keeping a report per frame and the exposure latency of every
@@ -481,6 +598,22 @@ impl AtlasState {
                 .drop_image(image.image.clone())
                 .expect("dropping an atlas image cannot fail");
         }
+        // A released page holds nothing and takes no part of the cap until it
+        // paints again.
+        if let Some(membership) = &self.membership {
+            membership
+                .shared
+                .budget
+                .borrow_mut()
+                .leave(membership.holder);
+        }
+    }
+
+    /// Counts the open clock from `opened`, such as when its reader started.
+    #[must_use]
+    pub const fn opened_at(mut self, opened: Instant) -> Self {
+        self.opened = opened;
+        self
     }
 
     /// Restarts the open clock, as when a new page is shown.
@@ -506,10 +639,38 @@ impl AtlasState {
         self.first_complete
     }
 
+    /// The bytes the shared budget currently lets this state keep, if it
+    /// draws from one.
+    #[must_use]
+    pub fn share_bytes(&self) -> Option<u64> {
+        self.membership
+            .as_ref()
+            .map(|membership| membership.shared.budget.borrow().share(membership.holder))
+    }
+
+    /// Whether this window's atlas holds the sprite of `key`.
+    #[must_use]
+    pub fn holds(&self, key: TileKey) -> bool {
+        self.images.contains_key(&key)
+    }
+
     /// Bytes this window's atlas holds for the page.
     #[must_use]
     pub const fn atlas_bytes(&self) -> u64 {
         self.residency.used_bytes()
+    }
+
+    /// Takes everything recorded since the last call; an atlas that is not
+    /// recording reports nothing.
+    pub fn take_report(&mut self) -> AtlasReport {
+        self.recording
+            .as_mut()
+            .map(|recording| AtlasReport {
+                frames: std::mem::take(&mut recording.frames),
+                latencies: std::mem::take(&mut recording.latencies),
+                milestones: std::mem::take(&mut recording.milestones),
+            })
+            .unwrap_or_default()
     }
 
     /// Takes the frame reports gathered since the last call.
@@ -546,6 +707,8 @@ pub struct FrameReport {
     pub upload_bytes: u64,
     /// Uploads refused by the per-frame cap.
     pub deferred: u32,
+    /// Bytes of new uploads this paint was allowed to start.
+    pub allowance: u64,
     /// Sprites dropped from the atlas.
     pub evicted: usize,
     /// Visible detail tiles not drawn at the selected level.
@@ -669,20 +832,55 @@ impl Element for PageElement {
         };
         let viewport = view.viewport;
         let pyramid = model.source().pyramid().clone();
-        let level = if pixel_exact {
+        // Enrolling is idempotent: a page that was released while another view
+        // covered it takes its place in the budget again when it paints.
+        let allowance = state.membership.as_ref().map(|membership| {
+            let shared = &membership.shared;
+            let mut budget = shared.budget.borrow_mut();
+            budget.enrol(membership.holder, state.window);
+            let allowance = budget.begin_upload(membership.holder, shared.start.elapsed());
+            state
+                .residency
+                .set_budget_bytes(budget.share(membership.holder));
+            (allowance, budget.share(membership.holder))
+        });
+        let selected = if pixel_exact {
             // These level-0 rasters already match the device grid. Hysteresis
             // must not keep a coarser level after switching out of fit.
             0
         } else {
             pyramid.select_level(view.source_per_device(), state.level, settings.hysteresis)
         };
+        // Under a shared cap, a frame never draws more tiles than its share
+        // holds: eviction cannot touch what the frame uses. A page at its
+        // native size has one level to draw and is not clamped; its tiles
+        // still count against the share, and eviction takes the rest.
+        let level = match allowance {
+            Some((_, share)) if !pixel_exact => {
+                let visible = view.visible_source(&pyramid.bounds());
+                lt_core::atlas_budget::level_within_share(
+                    &pyramid,
+                    &visible,
+                    selected,
+                    share,
+                    state.clamped,
+                )
+            }
+            _ => selected,
+        };
+        state.clamped = (level > selected).then_some(level);
+        // Quality hysteresis follows the level the view asks for, not the one
+        // a share allows.
+        state.level = Some(selected);
         let view = if settings.snap_to_tiles && !pixel_exact {
             view.snapped_to_tiles(&pyramid, level)
                 .expect("the page view never rotates")
         } else {
             view
         };
-        state.level = Some(level);
+        if let Some((allowance, _)) = allowance {
+            state.meter.set_limit_bytes(allowance);
+        }
         state.residency.begin_frame();
         state.meter.begin_frame();
         let mut uploads = 0;
@@ -837,10 +1035,18 @@ impl Element for PageElement {
             track_exposure(recording, &plan, now);
         }
         if state.first_preview.is_none() && plan.uncovered_detail == 0 {
-            state.first_preview = Some(now - state.opened);
+            let since = now - state.opened;
+            state.first_preview = Some(since);
+            if let Some(recording) = &mut state.recording {
+                recording.milestones.push(Milestone::Preview(since));
+            }
         }
         if state.first_complete.is_none() && plan.is_complete() {
-            state.first_complete = Some(now - state.opened);
+            let since = now - state.opened;
+            state.first_complete = Some(since);
+            if let Some(recording) = &mut state.recording {
+                recording.milestones.push(Milestone::Complete(since));
+            }
         }
         let report = FrameReport {
             at: started,
@@ -850,6 +1056,7 @@ impl Element for PageElement {
             uploads,
             upload_bytes,
             deferred: state.meter.deferred(),
+            allowance: state.meter.limit_bytes(),
             evicted,
             missing_detail: plan.missing.len(),
             uncovered_detail: plan.uncovered_detail,
@@ -860,6 +1067,11 @@ impl Element for PageElement {
         }
         let window_id = state.window;
         let needs_frame = state.meter.deferred() > 0;
+        if let Some(membership) = &state.membership {
+            let mut budget = membership.shared.budget.borrow_mut();
+            budget.report(membership.holder, state.residency.used_bytes());
+            budget.spent_upload(upload_bytes);
+        }
         drop(atlas);
         self.model.update(cx, |model, cx| {
             if let Some(keep) = keep {
@@ -985,6 +1197,13 @@ impl PageView {
             camera,
             background,
         }
+    }
+
+    /// Draws this view's page under the process's shared atlas budget.
+    #[must_use]
+    pub fn budgeted(self, shared: &SharedAtlas) -> Self {
+        self.atlas.borrow_mut().enrol(shared);
+        self
     }
 
     /// The window's atlas state, for reading its reports.
@@ -1125,9 +1344,11 @@ mod tests {
 
 #[cfg(test)]
 mod scheduled_tests {
+    use super::AtlasReport;
     use super::*;
     use crate::reader::{DecodeKey, Quality, decode::DecodeService};
     use gpui_kit::{HeadlessAppContext, NoopTextSystem, size};
+    use lt_core::atlas_budget::AtlasLimits;
     use lt_core::{
         locator::{FileStamp, RootLocator},
         pyramid::{Pyramid, TileGrid},
@@ -1299,5 +1520,236 @@ mod scheduled_tests {
             );
             assert!(report.atlas_bytes < 32 << 20);
         }
+    }
+
+    /// One budgeted page in one headless window; `draw` runs the frames.
+    struct Budgeted {
+        cx: HeadlessAppContext,
+        window: gpui_kit::WindowHandle<PageView>,
+        shared: SharedAtlas,
+        top: TileKey,
+    }
+
+    impl Budgeted {
+        fn new(limits: AtlasLimits, page: u32, camera: Camera) -> Self {
+            let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+            let pyramid = Pyramid::new(page, page, TileGrid::DEFAULT);
+            let top = TileKey {
+                level: pyramid.top_level(),
+                col: 0,
+                row: 0,
+            };
+            let source = Arc::new(TestCard::new(pyramid, Pattern::Scene, Duration::ZERO));
+            let shared = cx.update(|cx| SharedAtlas::shared(cx, limits));
+            let window = cx
+                .open_window(size(px(300.0), px(300.0)), |_, cx| {
+                    let model = cx.new(|_| PageModel::new(source, PageSettings::default()));
+                    let shared = shared.clone();
+                    cx.new(|cx| {
+                        PageView::new(model, 0, camera, gpui_kit::black().into(), cx)
+                            .budgeted(&shared)
+                    })
+                })
+                .unwrap();
+            window
+                .read_with(&cx, |view, _| view.atlas().borrow_mut().record())
+                .unwrap();
+            Self {
+                cx,
+                window,
+                shared,
+                top,
+            }
+        }
+
+        fn draw(&mut self, frames: usize) {
+            for _ in 0..frames {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(self.window.into(), |_, window, cx| {
+                        window.draw(cx).clear(cx)
+                    })
+                    .unwrap();
+            }
+        }
+
+        fn look(&mut self, camera: Camera) {
+            self.window
+                .update(&mut self.cx, |view, _, cx| {
+                    view.set_camera(camera);
+                    cx.notify();
+                })
+                .unwrap();
+        }
+
+        fn report(&mut self) -> AtlasReport {
+            self.window
+                .read_with(&self.cx, |view, _| view.atlas().borrow_mut().take_report())
+                .unwrap()
+        }
+
+        fn holds_top(&self) -> bool {
+            self.window
+                .read_with(&self.cx, |view, _| view.atlas().borrow().holds(self.top))
+                .unwrap()
+        }
+    }
+
+    fn camera_at(x: f64, y: f64) -> Camera {
+        Camera {
+            center: Point::new(x, y),
+            device_per_source: 1.0,
+        }
+    }
+
+    #[test]
+    fn the_shared_budget_paces_uploads_holds_its_cap_and_empties_on_release() {
+        let limits = AtlasLimits {
+            tracked_bytes: 8 << 20,
+            upload_bytes_per_frame: 2 << 20,
+        };
+        let mut page = Budgeted::new(limits, 2040, camera_at(1020.0, 1020.0));
+        page.draw(40);
+        let report = page.report();
+        assert!(
+            report
+                .frames
+                .iter()
+                .all(|frame| frame.allowance >= limits.upload_bytes_per_frame),
+            "a lone page always gets at least one frame's allowance"
+        );
+        assert!(
+            report
+                .frames
+                .iter()
+                .all(|frame| frame.allowance <= 4 * limits.upload_bytes_per_frame
+                    && frame.upload_bytes <= frame.allowance.max(TileGrid::DEFAULT.sprite_bytes())),
+            "no paint uploads past its allowance, which never passes the four-frame ceiling"
+        );
+        assert!(report.frames.iter().any(|frame| frame.uploads > 0));
+        assert_eq!(report.frames.last().unwrap().missing_detail, 0);
+        assert!(page.holds_top(), "the top tile is pinned");
+        assert!(page.shared.tracked_bytes() <= limits.tracked_bytes);
+        let Budgeted {
+            mut cx,
+            window,
+            shared,
+            ..
+        } = page;
+        window
+            .update(&mut cx, |view, window, _| {
+                view.atlas().borrow_mut().release(window)
+            })
+            .unwrap();
+        assert_eq!(shared.tracked_bytes(), 0, "a released page holds nothing");
+        // It takes its place again when it paints.
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert!(shared.tracked_bytes() > 0);
+    }
+
+    #[test]
+    fn a_share_smaller_than_the_view_draws_a_coarser_level_and_never_loses_the_top_tile() {
+        // A 4 MiB share holds 3.2 detail tiles; a 600 px view at 100% needs
+        // four at level 0 and four at level 1, so only the single top tile fits.
+        let limits = AtlasLimits {
+            tracked_bytes: 4 << 20,
+            upload_bytes_per_frame: 32 << 20,
+        };
+        let mut page = Budgeted::new(limits, 2040, camera_at(1020.0, 1020.0));
+        page.draw(20);
+        let report = page.report();
+        let last = report.frames.last().unwrap();
+        assert_eq!(last.level, 2, "the top level is the one level that fits");
+        assert!(last.atlas_bytes <= limits.tracked_bytes);
+        assert_eq!(last.missing_detail, 0);
+
+        // A 6 MiB share lets four tiles of one level draw, and a long pan
+        // over a larger page must evict from the residency budget, not grow.
+        let limits = AtlasLimits {
+            tracked_bytes: 6 << 20,
+            upload_bytes_per_frame: 32 << 20,
+        };
+        let mut page = Budgeted::new(limits, 6120, camera_at(1000.0, 1000.0));
+        for step in 0..30 {
+            page.look(camera_at(
+                1000.0 + f64::from(step) * 150.0,
+                1000.0 + f64::from(step) * 120.0,
+            ));
+            page.draw(4);
+            assert!(page.holds_top(), "step {step}");
+            assert!(
+                page.shared.tracked_bytes()
+                    <= limits.tracked_bytes + TileGrid::DEFAULT.sprite_bytes()
+            );
+        }
+        let report = page.report();
+        assert!(report.frames.iter().any(|frame| frame.evicted > 0));
+        assert!(
+            report.frames.iter().any(|frame| frame.level >= 1),
+            "some views need more than four level-0 tiles and drop a level"
+        );
+        // Once the first frame is covered, the pinned top tile covers every
+        // later gap, however far the view jumps.
+        let covered = report
+            .frames
+            .iter()
+            .position(|frame| frame.uncovered_detail == 0)
+            .expect("the page is covered at some point");
+        assert!(
+            report.frames[covered..]
+                .iter()
+                .all(|frame| frame.uncovered_detail == 0)
+        );
+    }
+
+    #[test]
+    fn a_level_given_up_stays_given_up_until_the_finer_one_fits_with_margin() {
+        // A 6 MiB share holds 4.8 tiles. A 600 px view at 100% covers 6 level-0
+        // tiles around x = 800 and 4 around x = 510: four fit the first rule
+        // but not the 3.6 a holder needs to return to a level it gave up.
+        let limits = AtlasLimits {
+            tracked_bytes: 6 << 20,
+            upload_bytes_per_frame: 32 << 20,
+        };
+        let mut page = Budgeted::new(limits, 6120, camera_at(510.0, 510.0));
+        page.draw(12);
+        let level = |page: &mut Budgeted| page.report().frames.last().unwrap().level;
+        assert_eq!(
+            level(&mut page),
+            0,
+            "four tiles fit before anything is given up"
+        );
+        page.look(camera_at(800.0, 510.0));
+        page.draw(12);
+        assert_eq!(level(&mut page), 1, "six tiles do not");
+        page.look(camera_at(510.0, 510.0));
+        page.draw(12);
+        assert_eq!(level(&mut page), 1, "four tiles are not enough to return");
+    }
+
+    #[test]
+    fn a_paint_charges_what_it_uploads_against_the_shared_credit() {
+        // The credit ceiling is 256 KiB, and the first sprite a paint uploads
+        // is 1 MiB however small the allowance, so the credit must go into debt
+        // and the next paints must get the floor.
+        let limits = AtlasLimits {
+            tracked_bytes: 64 << 20,
+            upload_bytes_per_frame: 64 << 10,
+        };
+        let mut page = Budgeted::new(limits, 2040, camera_at(1020.0, 1020.0));
+        loop {
+            page.draw(1);
+            if page.report().frames.iter().any(|frame| frame.uploads > 0) {
+                break;
+            }
+        }
+        assert!(
+            page.shared.credit_bytes() < 0,
+            "uploads are charged to the credit"
+        );
+        page.draw(1);
+        let next = page.report();
+        assert_eq!(next.frames[0].allowance, limits.upload_bytes_per_frame);
     }
 }

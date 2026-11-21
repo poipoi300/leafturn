@@ -2,6 +2,7 @@
 //! Must not depend on IO, UI, codecs or unapproved external crates.
 
 pub mod archive_name;
+pub mod atlas_budget;
 pub mod book_setting;
 pub mod frame;
 pub mod geom;

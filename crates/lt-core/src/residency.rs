@@ -42,6 +42,12 @@ impl<K: Copy + Eq + Hash + Ord> Residency<K> {
         self.budget_bytes
     }
 
+    /// Changes the byte budget. A smaller one takes effect at the next
+    /// [`Self::reclaim`].
+    pub const fn set_budget_bytes(&mut self, budget_bytes: u64) {
+        self.budget_bytes = budget_bytes;
+    }
+
     /// Bytes currently resident.
     #[must_use]
     pub const fn used_bytes(&self) -> u64 {
@@ -159,6 +165,17 @@ impl UploadMeter {
         }
     }
 
+    /// Changes the bytes allowed per frame, from the next frame on.
+    pub const fn set_limit_bytes(&mut self, limit_bytes: u64) {
+        self.limit_bytes = limit_bytes;
+    }
+
+    /// The bytes allowed per frame.
+    #[must_use]
+    pub const fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
     /// Resets the per-frame counters.
     pub fn begin_frame(&mut self) {
         self.spent_bytes = 0;
@@ -250,6 +267,32 @@ mod tests {
         set.begin_frame();
         assert_eq!(set.reclaim(), [1, 3]);
         assert_eq!(set.budget_bytes(), 30);
+    }
+
+    #[test]
+    fn a_smaller_budget_reclaims_at_the_next_pass() {
+        let mut set = Residency::new(1000);
+        for key in 0..10u32 {
+            set.begin_frame();
+            set.insert(key, 100);
+        }
+        set.begin_frame();
+        assert!(set.reclaim().is_empty());
+        set.set_budget_bytes(500);
+        assert_eq!(set.budget_bytes(), 500);
+        assert_eq!(set.reclaim(), [0, 1, 2, 3, 4, 5], "down to 85% of 500");
+        assert_eq!(set.used_bytes(), 400);
+    }
+
+    #[test]
+    fn the_upload_limit_can_change_between_frames() {
+        let mut meter = UploadMeter::new(4);
+        assert!(meter.admit(4));
+        assert!(!meter.admit(1));
+        meter.set_limit_bytes(8);
+        meter.begin_frame();
+        assert!(meter.admit(4) && meter.admit(4));
+        assert!(!meter.admit(1));
     }
 
     #[test]
