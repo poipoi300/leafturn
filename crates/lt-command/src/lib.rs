@@ -10,14 +10,15 @@ pub use legacy::{
     CloneNumber, DeferredPhase, Disposition, LegacyName, LegacyResolution, NameError, RetiredAlias,
     ScriptEvent, ScriptReference, resolve_neeview,
 };
+pub use lt_core::stretch::StretchMode as Stretch;
 pub use parameter::{
     Argument, ArgumentError, ArgumentKind, Background, Direction, LineBreakStop, ParameterSchema,
     ScrollPage, ScrollPattern, ToggleMode,
 };
 pub use roster::CommandId;
 pub use state::{
-    Availability, BookDirection, BookState, Checked, DisabledReason, ReaderState, Stretch,
-    TurnDirection, WindowState,
+    Availability, BookDirection, BookState, Checked, DisabledReason, ReaderState, TurnDirection,
+    WindowState,
 };
 
 /// When an executed command may display an on-screen message.
