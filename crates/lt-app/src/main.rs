@@ -20,13 +20,13 @@ use lt_format_api::{FormatProvider, PixelFormat};
 use lt_format_host::{
     book::{
         Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, FolderOptions,
-        FolderRecursion, MEMBER_BYTES, PageOrdering, ZipOptions,
+        FolderRecursion, LOCAL_STILL_BYTES, MEMBER_BYTES, PageDecode, PageOrdering, ZipOptions,
     },
     registry::{Executor, Registration, Registry},
     still::StillPolicy,
 };
 use lt_provider_zip::{Encoding, NamePolicy};
-use lt_raster::source::LevelSprites;
+use lt_raster::source::{LevelSprites, RegionSprites, TileRead, oriented_bgra};
 use lt_sched::still::{Bytes, Device, Limits, Work};
 use lt_ui::reader::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
@@ -405,12 +405,18 @@ impl ScheduledBook for ReaderBook {
             .order()
             .request(index)
             .ok_or("Page outside the current order")?;
-        let page = self
-            .book
-            .page_decode(request)
-            .map_err(|error| error.to_string())?;
+        let page = Arc::new(
+            self.book
+                .page_decode(request)
+                .map_err(|error| error.to_string())?,
+        );
         let encoded = page.encoded_bytes();
-        if encoded > u64::from(MEMBER_BYTES) {
+        let encoded_limit = if page.member().is_some() {
+            u64::from(MEMBER_BYTES)
+        } else {
+            LOCAL_STILL_BYTES
+        };
+        if encoded > encoded_limit {
             return Err("Image exceeds the encoded size limit".into());
         }
         let initial_input = input_credit(encoded, page.member().is_some());
@@ -437,6 +443,12 @@ impl ScheduledBook for ReaderBook {
             name: Arc::from(page.name()),
             quality,
         };
+
+        if let Some(detail) = detail
+            && (detail.frame_bytes > 64 * MIB || detail.scratch > 128 * MIB)
+        {
+            return Err("Full-resolution decode exceeds the provider limits. The preview remains available.".into());
+        }
 
         let (frame, scratch, output) = if let Some(detail) = detail {
             (
@@ -483,7 +495,7 @@ impl ScheduledBook for ReaderBook {
                 Quality::Preview => DecodeQuality::Preview,
                 Quality::Detail => DecodeQuality::Detail,
             };
-            let decoded = page
+            let mut decoded = page
                 .decode(&mut stills(policy.clone()), quality, budget, cancelled)
                 .map_err(|error| match error {
                     BookError::InputRequired(required) => DecodeFailure::Credit {
@@ -502,6 +514,16 @@ impl ScheduledBook for ReaderBook {
                     },
                     _ => DecodeFailure::Page(error.to_string()),
                 })?;
+            if let Some(regions) = decoded.regions.take() {
+                return Ok(region_page(
+                    decoded,
+                    regions,
+                    Arc::clone(&page),
+                    policy.clone(),
+                    budget,
+                    input,
+                ));
+            }
             display_page(decoded, page.name().to_owned(), quality, input)
                 .map_err(DecodeFailure::Page)
         });
@@ -550,17 +572,24 @@ impl ScheduledBook for ReaderBook {
 }
 
 fn input_credit(encoded: u64, archive_member: bool) -> u64 {
-    let member = if archive_member { encoded } else { 0 };
-    encoded.next_power_of_two() + member
+    if archive_member {
+        encoded + encoded.next_power_of_two()
+    } else {
+        u64::try_from(lt_format_api::MAX_PROBE_HEAD).unwrap()
+    }
 }
 
 fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, archive_member: bool) -> u64 {
-    let metadata = if provider == lt_image::ImageProvider::ID {
-        lt_image::ImageProvider::metadata_credit(head, encoded)
-    } else {
-        0
-    };
-    input_credit(encoded, archive_member) + metadata
+    let initial = input_credit(encoded, archive_member);
+    if provider != lt_image::ImageProvider::ID {
+        return initial;
+    }
+    initial
+        + if archive_member {
+            lt_image::ImageProvider::metadata_credit(head, encoded)
+        } else {
+            lt_image::ImageProvider::local_input_credit(head, encoded)
+        }
 }
 
 fn still_version(policy: &StillPolicy) -> Arc<str> {
@@ -613,6 +642,65 @@ fn load_page(book: &mut Book, request: PageRequest) -> Result<LoadedPage, String
         .expect("decoded page is in the book")
         .into_owned();
     Ok(display_page(page, name, DecodeQuality::Detail, 0)?.page)
+}
+
+fn region_page(
+    decoded: lt_format_host::book::DecodedPage,
+    regions: lt_format_host::book::RegionDecode,
+    page: Arc<PageDecode>,
+    policy: StillPolicy,
+    mut budget: DecodeBudget,
+    input: u64,
+) -> DecodeOutput {
+    let frame = decoded.frame;
+    let preview = oriented_bgra(
+        frame.shape.width,
+        frame.shape.height,
+        frame.pixels,
+        decoded.orientation,
+    );
+    let bytes = preview.as_bytes().len() as u64;
+    let name = page.name().to_owned();
+    let size = regions.size;
+    budget.scratch = regions.limits.workspace;
+    budget.frame = TileGrid::DEFAULT.sprite_bytes();
+    let read = TileRead {
+        input,
+        // The validated frame and orientation can overlap before publication.
+        scratch: STAGING_BYTES + regions.limits.workspace + budget.frame,
+        volume: page.root().stamp.id.map_or(0, |id| id.volume),
+        serial: page.serial(),
+    };
+    let sprites = RegionSprites::new(
+        size,
+        decoded.detail_size,
+        preview,
+        decoded.orientation,
+        read,
+        regions.limits.chunks,
+        Box::new(move |xs, ys, cancelled| {
+            page.decode_samples(
+                &mut stills(policy.clone()),
+                &regions,
+                xs,
+                ys,
+                budget,
+                cancelled,
+            )
+            .map(|frame| frame.pixels)
+            .map_err(|error| error.to_string())
+        }),
+    );
+    DecodeOutput {
+        page: LoadedPage {
+            name,
+            pixel_aspect: decoded.pixel_aspect,
+            sprites: Arc::new(sprites),
+        },
+        bytes,
+        display_size: decoded.display_size,
+        detail: None,
+    }
 }
 
 fn display_page(
@@ -724,6 +812,10 @@ fn rar_program(
 fn rar_worker() -> Result<Box<dyn FormatProvider>, String> {
     Err("The CBR archive worker currently supports Linux".into())
 }
+
+#[cfg(test)]
+#[path = "../../../fixtures/large-stills/tiled_tiff.rs"]
+mod tiled_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -851,6 +943,58 @@ mod tests {
         std::fs::write(&path, "changed archive").unwrap();
         let result = book.job(0, Quality::Preview, None, DecodeUrgency::Visible, limits);
         assert!(matches!(result, Err(error) if error.contains("changed since listing")));
+    }
+
+    #[test]
+    fn a_large_local_tiff_admits_tiles_without_a_full_frame_job() {
+        use lt_core::pyramid::TileKey;
+        use std::io::Write as _;
+
+        let fixture = tiled_fixture::GeneratedTiff::new(24_000, 16_000, 512, 6);
+        let file = tempfile::Builder::new().suffix(".tiff").tempfile().unwrap();
+        let mut prefix = vec![0; 64 << 10];
+        fixture.read(0, &mut prefix);
+        file.as_file().write_all(&prefix).unwrap();
+        file.as_file().set_len(fixture.len()).unwrap();
+
+        let book = scheduled_book(file.path());
+        let limits = Limits::low_memory();
+        let make = |urgency| {
+            book.job(0, Quality::Preview, None, urgency, limits)
+                .unwrap()
+        };
+        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let smaller_tiff =
+            codec_input_credit(lt_image::ImageProvider::ID, b"II*\0", 20 * MIB, false);
+        assert!(smaller_tiff < limits.input);
+        let initial = make(DecodeUrgency::Visible);
+        assert_eq!(initial.key.source.stamp.size, fixture.len());
+        let Err(DecodeFailure::Credit { bytes, .. }) = run(initial) else {
+            panic!("an unfunded TIFF directory was opened");
+        };
+        let preview = make(DecodeUrgency::Retry(bytes));
+        let input = preview.work.bytes.input;
+        assert!(input < limits.input);
+        let output = run(preview).unwrap();
+        assert!(output.detail.is_none());
+        assert_eq!(output.display_size, (16_000.0, 24_000.0));
+        let sprites = output.page.sprites;
+        let key = TileKey {
+            level: 0,
+            col: 31,
+            row: 47,
+        };
+        let read = sprites.tile_read(key).unwrap();
+        assert_eq!(read.input, input);
+        assert!(read.scratch < limits.scratch);
+        assert!(!read.serial);
+        let result = sprites
+            .decode_sprite(key, &Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(result.pixel(511, 511), [0, 0, 0, 255]);
+        file.as_file().set_len(fixture.len() + 1).unwrap();
+        let result = sprites.decode_sprite(key, &Arc::new(AtomicBool::new(false)));
+        assert!(matches!(result, Err(error) if error == BookError::Changed.to_string()));
     }
 
     #[test]
@@ -1038,7 +1182,7 @@ mod tests {
                     limits,
                 )
                 .unwrap();
-            assert!(job.work.bytes.input >= std::fs::metadata(&path).unwrap().len());
+            assert_eq!(job.work.bytes.input, lt_format_api::MAX_PROBE_HEAD as u64);
             jobs.push(job.key.clone());
             scheduler.subscribe(subscriber, job.key, demand(Group::Imminent), job.work);
         }
@@ -1082,7 +1226,7 @@ mod tests {
                 Err(error) => panic!("{error:?}"),
             }
         }
-        assert_eq!(attempts, [3, 3]);
+        assert_eq!(attempts, [2, 2]);
         for index in 0..2 {
             let job = book
                 .job(

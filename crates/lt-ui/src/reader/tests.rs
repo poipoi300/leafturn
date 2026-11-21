@@ -1795,7 +1795,7 @@ fn two_preview_spreads_fit_the_minimum_reader_cache() {
     window.read(|view, _| assert_eq!(indices(view), [1, 0]));
     window.simulate_keystroke("right");
     window.read(|view, _| {
-        assert_eq!(indices(view), [3, 2]);
+        assert_eq!(indices(view), [3, 2], "reader status: {:?}", view.status);
         assert!(!view.loading);
     });
 }

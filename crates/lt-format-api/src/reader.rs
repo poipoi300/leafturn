@@ -3,6 +3,7 @@
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 
 use crate::provider::{ByteSource, MAX_READ_BYTES};
+use crate::types::ReadError;
 
 /// A buffered, seekable reader that issues only bounded `read_at` calls.
 pub struct SourceReader<'a> {
@@ -12,6 +13,7 @@ pub struct SourceReader<'a> {
     filled: usize,
     consumed: usize,
     chunk: usize,
+    remaining: u64,
 }
 
 impl<'a> SourceReader<'a> {
@@ -27,7 +29,34 @@ impl<'a> SourceReader<'a> {
             filled: 0,
             consumed: 0,
             chunk,
+            remaining: u64::MAX,
         }
+    }
+
+    /// Caps the total bytes fetched from the source, including read-ahead
+    /// and repeated reads after seeking.
+    #[must_use]
+    pub const fn with_read_budget(mut self, bytes: u64) -> Self {
+        self.remaining = bytes;
+        self
+    }
+
+    /// Reads a small span without read-ahead under the same cumulative budget.
+    /// Leaves the buffered cursor in place.
+    ///
+    /// # Errors
+    ///
+    /// Propagates source failures and rejects requests beyond the budget.
+    pub fn read_at_bounded(&mut self, offset: u64, data: &mut [u8]) -> Result<usize, ReadError> {
+        if data.len() > MAX_READ_BYTES as usize {
+            return Err(ReadError::TooLarge);
+        }
+        if data.len() as u64 > self.remaining {
+            return Err(ReadError::BudgetExhausted);
+        }
+        let read = self.source.read_at(offset, data)?;
+        self.remaining -= read as u64;
+        Ok(read)
     }
 
     fn discard_buffer(&mut self) {
@@ -39,10 +68,16 @@ impl<'a> SourceReader<'a> {
 impl BufRead for SourceReader<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.consumed == self.filled {
+            let chunk =
+                usize::try_from(self.remaining.min(self.chunk as u64)).expect("at most one buffer");
+            if chunk == 0 {
+                return Err(io::Error::other(ReadError::BudgetExhausted));
+            }
             let read = self
                 .source
-                .read_at(self.position, &mut self.buffer[..self.chunk])
+                .read_at(self.position, &mut self.buffer[..chunk])
                 .map_err(io::Error::other)?;
+            self.remaining -= read as u64;
             self.filled = read;
             self.consumed = 0;
         }
@@ -97,7 +132,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::types::ReadError;
 
     struct Counted {
         bytes: Vec<u8>,
@@ -130,6 +164,32 @@ mod tests {
             buf[..count].copy_from_slice(&self.bytes[start..start + count]);
             Ok(count)
         }
+    }
+
+    #[test]
+    fn read_ahead_and_exact_spans_share_one_budget() {
+        let source = Counted::new((0..64).collect());
+        let mut reader = SourceReader::new(&source, 8).with_read_budget(13);
+        let mut bytes = [0; 4];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [0, 1, 2, 3]);
+        assert_eq!(reader.read_at_bounded(20, &mut bytes), Ok(4));
+        assert_eq!(bytes, [20, 21, 22, 23]);
+        assert_eq!(
+            reader.read_at_bounded(30, &mut bytes),
+            Err(ReadError::BudgetExhausted)
+        );
+        reader.seek(SeekFrom::Start(30)).unwrap();
+        assert_eq!(reader.read(&mut bytes).unwrap(), 1);
+        let error = reader.read(&mut bytes).unwrap_err();
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref::<ReadError>(),
+            Some(&ReadError::BudgetExhausted)
+        );
+        assert_eq!(
+            source.reads.lock().unwrap().as_slice(),
+            &[(0, 8), (20, 4), (30, 1)]
+        );
     }
 
     #[test]

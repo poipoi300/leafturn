@@ -133,6 +133,8 @@ pub struct PageModel {
     sprites: HashMap<TileKey, RenderSprite>,
     cache: Residency<TileKey>,
     in_flight: HashSet<TileKey>,
+    cancelled: HashSet<TileKey>,
+    failed: HashSet<TileKey>,
     demand: HashMap<u64, Vec<TileKey>>,
     /// Finished sprite jobs, kept only while a caller records them.
     timings: Option<Vec<SpriteTiming>>,
@@ -149,6 +151,8 @@ impl PageModel {
             sprites: HashMap::new(),
             cache: Residency::new(settings.cpu_bytes),
             in_flight: HashSet::new(),
+            cancelled: HashSet::new(),
+            failed: HashSet::new(),
             demand: HashMap::new(),
             timings: None,
             scheduled: None,
@@ -190,6 +194,7 @@ impl PageModel {
         scheduled.client.cancel();
         self.demand.clear();
         self.in_flight.clear();
+        self.cancelled.clear();
         self.sprites.retain(|key, _| *key == scheduled.top);
         self.cache = Residency::new(self.settings.cpu_bytes);
         if let Some(top) = self.sprites.get(&scheduled.top) {
@@ -247,12 +252,26 @@ impl PageModel {
     /// Replaces one window's wanted tiles, most urgent first, and starts jobs.
     pub fn set_demand(&mut self, window: u64, wanted: Vec<TileKey>, cx: &mut Context<Self>) {
         self.demand.insert(window, wanted);
+        self.cancel_unwanted();
         self.schedule(cx);
     }
 
     /// Forgets a window's demand.
     pub fn release_window(&mut self, window: u64) {
         self.demand.remove(&window);
+        self.cancel_unwanted();
+    }
+
+    fn cancel_unwanted(&mut self) {
+        if let Some(tiles) = &self.scheduled {
+            for &key in &self.in_flight {
+                if !self.demand.values().any(|wanted| wanted.contains(&key))
+                    && self.cancelled.insert(key)
+                {
+                    tiles.client.cancel_tile(key);
+                }
+            }
+        }
     }
 
     fn schedule(&mut self, cx: &mut Context<Self>) {
@@ -275,6 +294,7 @@ impl PageModel {
                 };
                 if self.sprites.contains_key(&key)
                     || self.in_flight.contains(&key)
+                    || self.failed.contains(&key)
                     || !queued.insert(key)
                 {
                     continue;
@@ -285,47 +305,54 @@ impl PageModel {
     }
 
     fn start(&mut self, key: TileKey, cx: &mut Context<Self>) {
-        let source = self.source.clone();
         let started = Instant::now();
-        let pending = self
-            .scheduled
-            .as_ref()
-            .map(|tiles| (tiles.revision, tiles.client.request(source.clone(), key)));
+        // The scheduled worker owns its source until it finishes. The reply
+        // task needs no source and can outlive a page turn.
+        let job = match &self.scheduled {
+            Some(tiles) => Ok((
+                tiles.revision,
+                tiles.client.request(self.source.clone(), key),
+            )),
+            None => Err(self.source.clone()),
+        };
         cx.spawn(async move |this, cx| {
-            let (revision, result) = if let Some((revision, pending)) = pending {
-                let result = pending.recv().await.ok().map(|lease| {
-                    let sprite = RenderSprite {
-                        image: lease.image().clone(),
-                        _lease: Some(Arc::new(lease)),
-                    };
-                    (sprite, started.elapsed())
-                });
-                (Some(revision), result)
-            } else {
-                let result = cx
-                    .background_spawn(async move {
-                        let begun = Instant::now();
-                        let image = Arc::new(render_image(source.sprite(key)));
-                        (
-                            RenderSprite {
-                                image,
-                                _lease: None,
-                            },
-                            begun.elapsed(),
-                        )
-                    })
-                    .await;
-                (None, Some(result))
+            let (revision, result) = match job {
+                Ok((revision, pending)) => {
+                    let result = pending.recv().await.ok().map(|lease| {
+                        let sprite = RenderSprite {
+                            image: lease.image().clone(),
+                            _lease: Some(Arc::new(lease)),
+                        };
+                        (sprite, started.elapsed())
+                    });
+                    (Some(revision), result)
+                }
+                Err(source) => {
+                    let result = cx
+                        .background_spawn(async move {
+                            let begun = Instant::now();
+                            let image = Arc::new(render_image(source.sprite(key)));
+                            (
+                                RenderSprite {
+                                    image,
+                                    _lease: None,
+                                },
+                                begun.elapsed(),
+                            )
+                        })
+                        .await;
+                    (None, Some(result))
+                }
             };
             this.update(cx, |model, cx| {
                 if revision != model.scheduled.as_ref().map(|tiles| tiles.revision) {
                     return;
                 }
                 model.in_flight.remove(&key);
+                let cancelled = model.cancelled.remove(&key);
+                let wanted = model.demand.values().any(|wanted| wanted.contains(&key));
                 if let Some((sprite, produce)) = result {
-                    if revision.is_some()
-                        && !model.demand.values().any(|wanted| wanted.contains(&key))
-                    {
+                    if revision.is_some() && !wanted {
                         model.schedule(cx);
                         return;
                     }
@@ -339,6 +366,11 @@ impl PageModel {
                     }
                     model.schedule(cx);
                     cx.notify();
+                } else {
+                    if !cancelled && wanted {
+                        model.failed.insert(key);
+                    }
+                    model.schedule(cx);
                 }
             })
             .ok();
@@ -1102,6 +1134,89 @@ mod scheduled_tests {
     };
     use lt_raster::source::{Pattern, TestCard};
     use lt_sched::still::Limits;
+
+    #[test]
+    fn a_failed_tile_does_not_stall_later_visible_tiles() {
+        use lt_raster::image::Bgra8Image;
+        use std::sync::atomic::AtomicBool;
+
+        struct Source(Pyramid);
+        impl SpriteSource for Source {
+            fn pyramid(&self) -> &Pyramid {
+                &self.0
+            }
+
+            fn sprite(&self, _: TileKey) -> Bgra8Image {
+                Bgra8Image::filled(512, 512, [0, 0, 0, 255])
+            }
+
+            fn decode_sprite(
+                &self,
+                key: TileKey,
+                _: &Arc<AtomicBool>,
+            ) -> Result<Bgra8Image, String> {
+                if key.col == 0 {
+                    Err("source failure".into())
+                } else {
+                    Ok(self.sprite(key))
+                }
+            }
+        }
+        let fail = TileKey {
+            level: 0,
+            col: 0,
+            row: 0,
+        };
+        let good = TileKey { col: 1, ..fail };
+        let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        let model = cx.update(|cx| {
+            let service = DecodeService::shared(cx, Limits::default());
+            let client = service.tiles(DecodeKey {
+                source: RootLocator {
+                    path: "virtual tiles".into(),
+                    stamp: FileStamp {
+                        id: None,
+                        size: 0,
+                        links: None,
+                        modified: None,
+                        changed: None,
+                    },
+                },
+                member: None,
+                provider: "test@1".into(),
+                name: "failed tile".into(),
+                quality: Quality::Detail,
+            });
+            cx.new(|cx| {
+                let source = Arc::new(Source(Pyramid::new(1020, 510, TileGrid::DEFAULT)));
+                let top = TileKey {
+                    level: source.pyramid().top_level(),
+                    ..fail
+                };
+                let image = Arc::new(render_image(source.sprite(top)));
+                let mut model = PageModel::new(
+                    source,
+                    PageSettings {
+                        max_in_flight: 1,
+                        ..PageSettings::default()
+                    },
+                );
+                model.install_tiles(top, image, client);
+                model.set_demand(0, vec![fail, good], cx);
+                model
+            })
+        });
+        cx.run_until_parked();
+        let result = cx.update(|cx| {
+            let model = model.read(cx);
+            (
+                model.failed.contains(&fail),
+                model.sprite(good).is_some(),
+                model.in_flight(),
+            )
+        });
+        assert_eq!(result, (true, true, 0));
+    }
 
     #[test]
     fn changing_the_viewport_releases_offscreen_shared_tile_pins() {

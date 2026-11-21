@@ -16,7 +16,10 @@ use lt_core::{
     locator::{DecodeMember, RootLocator},
     pyramid::{Pyramid, TileKey},
 };
-use lt_raster::{image::Bgra8Image, source::SpriteSource};
+use lt_raster::{
+    image::Bgra8Image,
+    source::{SpriteSource, TileRead},
+};
 use lt_sched::still::{
     Attempt, Bytes, Demand, Device, Group, Lease, Limits, Scheduler, Subscriber, Subscription, Work,
 };
@@ -297,6 +300,13 @@ impl TileClient {
         output
     }
 
+    pub(crate) fn cancel_tile(&self, key: TileKey) {
+        let _ = self.service.inbox.try_send(Message::CancelTile {
+            owner: self.owner,
+            resource: ResourceKey::Tile(Arc::clone(&self.page), key),
+        });
+    }
+
     pub(crate) fn cancel(&mut self) {
         let owner = std::mem::replace(&mut self.owner, self.service.owner());
         let _ = self.service.inbox.try_send(Message::Close(owner));
@@ -331,6 +341,30 @@ impl SpriteSource for PinnedSprites {
     fn sprite(&self, key: TileKey) -> Bgra8Image {
         self.lease.as_ref().unwrap().output.page.sprites.sprite(key)
     }
+
+    fn tile_read(&self, key: TileKey) -> Option<TileRead> {
+        self.lease
+            .as_ref()
+            .unwrap()
+            .output
+            .page
+            .sprites
+            .tile_read(key)
+    }
+
+    fn decode_sprite(
+        &self,
+        key: TileKey,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Bgra8Image, String> {
+        self.lease
+            .as_ref()
+            .unwrap()
+            .output
+            .page
+            .sprites
+            .decode_sprite(key, cancelled)
+    }
 }
 
 enum Message {
@@ -343,6 +377,10 @@ enum Message {
         key: TileKey,
         source: Arc<dyn SpriteSource>,
         reply: Sender<TilePixels>,
+    },
+    CancelTile {
+        owner: u64,
+        resource: ResourceKey,
     },
     Complete(Box<WorkerCompletion>),
     Close(u64),
@@ -497,19 +535,26 @@ impl DecodeService {
                             scheduler.advance(id);
                             let bytes = source.pyramid().grid().sprite_bytes();
                             notices.tiles.insert((owner, resource.clone()), reply);
+                            let read = source.tile_read(key);
                             let work = Work {
-                                data: Arc::new(move |_: Arc<AtomicBool>| {
-                                    Ok((
-                                        Pixels::Tile(Arc::new(render_image(source.sprite(key)))),
-                                        bytes,
-                                    ))
+                                data: Arc::new(move |cancelled: Arc<AtomicBool>| {
+                                    let sprite = source
+                                        .decode_sprite(key, &cancelled)
+                                        .map_err(DecodeFailure::Page)?;
+                                    Ok((Pixels::Tile(Arc::new(render_image(sprite))), bytes))
                                 }) as Worker,
-                                device: Device::Memory,
-                                service: 0,
+                                device: read.map_or(Device::Memory, |read| {
+                                    if read.serial {
+                                        Device::Serial(read.volume)
+                                    } else {
+                                        Device::Local(read.volume)
+                                    }
+                                }),
+                                service: u32::from(read.is_some()),
                                 cpu: 1,
                                 bytes: Bytes {
-                                    input: 0,
-                                    scratch: 0,
+                                    input: read.map_or(0, |read| read.input),
+                                    scratch: read.map_or(0, |read| read.scratch),
                                     output: bytes,
                                 },
                             };
@@ -527,6 +572,10 @@ impl DecodeService {
                                 },
                                 work,
                             );
+                        }
+                        Message::CancelTile { owner, resource } => {
+                            scheduler.cancel(Subscriber { owner, epoch: 0 }, &resource);
+                            notices.tiles.remove(&(owner, resource));
                         }
                         Message::Complete(completion) => {
                             complete(&mut scheduler, &mut notices, *completion, start.elapsed());
@@ -559,7 +608,9 @@ impl DecodeService {
                             })
                             .detach();
                     }
-                    while let Some((key, subscribers)) = scheduler.reject_pinned(dispatched_at) {
+                    while let Some((key, subscribers)) = scheduler
+                        .reject_pinned(dispatched_at, |key| matches!(key, ResourceKey::Page(_)))
+                    {
                         for id in subscribers {
                             notices.notify(
                                 id,

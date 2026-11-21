@@ -15,7 +15,8 @@ pub mod wire;
 
 pub use frame::{ExpectedSize, Frame, FrameBuf, OutputContract};
 pub use provider::{
-    ByteSource, FormatProvider, FrameSink, MAX_PROBE_HEAD, MAX_READ_BYTES, Session,
+    ByteSource, FormatProvider, FrameSink, MAX_PROBE_HEAD, MAX_READ_BYTES, RegionChunks,
+    SampledRegionLimits, Session,
 };
 pub use reader::SourceReader;
 pub use types::*;

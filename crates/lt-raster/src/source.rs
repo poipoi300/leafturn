@@ -1,8 +1,12 @@
 //! Producers of pyramid sprites.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
 
-use lt_core::pyramid::{Pyramid, TileKey};
+use lt_core::pyramid::{Pyramid, TileGrid, TileKey};
+use lt_format_api::RegionChunks;
 
 use crate::image::Bgra8Image;
 use crate::levels::{build_levels, cut_sprite, sprite_from_fn};
@@ -13,8 +17,40 @@ pub trait SpriteSource: Send + Sync {
     fn pyramid(&self) -> &Pyramid;
 
     /// Renders the sprite of `key`: the interior plus the gutter, edge pixels
-    /// replicated beyond the level.
+    /// replicated beyond the level. A source-backed pyramid returns its
+    /// in-memory preview here, including the coarse tile used at first paint.
     fn sprite(&self, key: TileKey) -> Bgra8Image;
+
+    /// Read and scratch reservations for a source-backed tile.
+    fn tile_read(&self, _key: TileKey) -> Option<TileRead> {
+        None
+    }
+
+    /// Produces a requested tile while holding its decode reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a source, codec or cancellation failure for a source-backed tile.
+    fn decode_sprite(
+        &self,
+        key: TileKey,
+        _cancelled: &Arc<AtomicBool>,
+    ) -> Result<Bgra8Image, String> {
+        Ok(self.sprite(key))
+    }
+}
+
+/// The staging and IO permit required to produce a source-backed sprite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileRead {
+    /// Input memory, including provider-open metadata.
+    pub input: u64,
+    /// Working bytes, including the decoded region before conversion.
+    pub scratch: u64,
+    /// Source device for scheduler read permits.
+    pub volume: u64,
+    /// Whether an archive reader shares a single cursor.
+    pub serial: bool,
 }
 
 /// Sprites cut from fully decoded levels, for pages small enough to hold.
@@ -46,6 +82,252 @@ impl SpriteSource for LevelSprites {
 
     fn sprite(&self, key: TileKey) -> Bgra8Image {
         cut_sprite(self.level(key.level), &self.pyramid, key)
+    }
+}
+
+/// Source-backed tiles over a resident preview. The nominal pyramid uses
+/// the reader's source size limit, and each tile maps back to native samples.
+pub struct RegionSprites {
+    pyramid: Pyramid,
+    preview: Bgra8Image,
+    native: (u32, u32),
+    orientation: u8,
+    read: TileRead,
+    chunks: Option<RegionChunks>,
+    decode: Box<DecodeRegion>,
+}
+
+type DecodeRegion =
+    dyn Fn(&[u32], &[u32], &Arc<AtomicBool>) -> Result<Vec<u8>, String> + Send + Sync;
+
+impl RegionSprites {
+    /// Creates a lazy pyramid from the already validated preview.
+    #[must_use]
+    pub fn new(
+        native: (u32, u32),
+        detail: (u32, u32),
+        preview: Bgra8Image,
+        orientation: u8,
+        read: TileRead,
+        chunks: Option<RegionChunks>,
+        decode: Box<DecodeRegion>,
+    ) -> Self {
+        let (w, h) = oriented_size(detail, orientation);
+        Self {
+            pyramid: Pyramid::new(w, h, TileGrid::DEFAULT),
+            preview,
+            native,
+            orientation,
+            read,
+            chunks,
+            decode,
+        }
+    }
+
+    fn preview_covers(&self, key: TileKey) -> bool {
+        let size = self.pyramid.level(key.level);
+        key.level == self.pyramid.top_level()
+            || (size.width <= self.preview.width() && size.height <= self.preview.height())
+    }
+
+    fn axis(&self, start: u32, level: u8, extent: u32, native: u32) -> Vec<u32> {
+        let scale = 1_u64 << level;
+        let grid = self.pyramid.grid();
+        (0..grid.sprite_edge())
+            .map(|local| {
+                let point = u64::from((start + local).saturating_sub(grid.gutter()))
+                    .min(u64::from(extent).div_ceil(scale) - 1);
+                let centre = (point * scale + scale / 2).min(u64::from(extent - 1));
+                centre_sample(centre, extent, native)
+            })
+            .collect()
+    }
+}
+
+/// Dimensions after applying the EXIF orientation.
+#[must_use]
+pub const fn oriented_size((width, height): (u32, u32), orientation: u8) -> (u32, u32) {
+    if matches!(orientation, 5..=8) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+fn centre_sample(index: u64, extent: u32, source: u32) -> u32 {
+    u32::try_from((index * 2 + 1) * u64::from(source) / (2 * u64::from(extent)))
+        .expect("sample is within source")
+}
+
+impl SpriteSource for RegionSprites {
+    fn pyramid(&self) -> &Pyramid {
+        &self.pyramid
+    }
+
+    fn sprite(&self, key: TileKey) -> Bgra8Image {
+        let size = self.pyramid.level(key.level);
+        sprite_from_fn(&self.pyramid, key, |x, y| {
+            self.preview.pixel(
+                centre_sample(u64::from(x), size.width, self.preview.width()),
+                centre_sample(u64::from(y), size.height, self.preview.height()),
+            )
+        })
+    }
+
+    fn tile_read(&self, key: TileKey) -> Option<TileRead> {
+        (!self.preview_covers(key)).then_some(self.read)
+    }
+
+    fn decode_sprite(
+        &self,
+        key: TileKey,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Bgra8Image, String> {
+        if self.preview_covers(key) {
+            return Ok(self.sprite(key));
+        }
+        let tile = self.pyramid.tile_rect(key);
+        let native = oriented_size(self.native, self.orientation);
+        let mut xs = self.axis(tile.x, key.level, self.pyramid.width(), native.0);
+        let mut ys = self.axis(tile.y, key.level, self.pyramid.height(), native.1);
+        if (5..=8).contains(&self.orientation) {
+            std::mem::swap(&mut xs, &mut ys);
+        }
+        // Map oriented display coordinates back to native axes. Reversing
+        // before reflection keeps each provider sampling axis nondecreasing.
+        for (samples, extent, reflected) in [
+            (
+                &mut xs,
+                self.native.0,
+                matches!(self.orientation, 2 | 3 | 7 | 8),
+            ),
+            (
+                &mut ys,
+                self.native.1,
+                matches!(self.orientation, 3 | 4 | 6 | 7),
+            ),
+        ] {
+            if reflected {
+                samples.reverse();
+                for sample in samples {
+                    *sample = extent - 1 - *sample;
+                }
+            }
+        }
+        let edge = self.pyramid.grid().sprite_edge();
+        let Some(chunks) = self.chunks.filter(|limit| !limit.fits(&xs, &ys)) else {
+            return (self.decode)(&xs, &ys, cancelled)
+                .map(|rgba| oriented_bgra(edge, edge, rgba, self.orientation));
+        };
+        // Thin the expensive interior. Adjacent sprites still share exact
+        // samples along all four edges and their gutters.
+        let (sample_x, sample_y) = reduce_samples(&xs, &ys, chunks);
+        let rgba = (self.decode)(&sample_x.samples, &sample_y.samples, cancelled)?;
+        let width = sample_x.samples.len();
+        let mut pixels: Vec<_> = sample_y
+            .nearest
+            .iter()
+            .flat_map(|&y| {
+                sample_x.nearest.iter().flat_map(move |&x| {
+                    let i = (y * width + x) * 4;
+                    i..i + 4
+                })
+            })
+            .map(|i| rgba[i])
+            .collect();
+        self.decode_perimeter(&xs, &ys, chunks, cancelled, &mut pixels)?;
+        Ok(oriented_bgra(edge, edge, pixels, self.orientation))
+    }
+}
+
+impl RegionSprites {
+    fn decode_perimeter(
+        &self,
+        xs: &[u32],
+        ys: &[u32],
+        chunks: RegionChunks,
+        cancelled: &Arc<AtomicBool>,
+        pixels: &mut [u8],
+    ) -> Result<(), String> {
+        let width = xs.len();
+        let height = ys.len();
+        let mut pending = vec![
+            (0..2, 0..height),
+            (width - 2..width, 0..height),
+            (2..width - 2, 0..2),
+            (2..width - 2, height - 2..height),
+        ];
+        while let Some((x, y)) = pending.pop() {
+            if !chunks.fits(&xs[x.clone()], &ys[y.clone()]) {
+                // Bound each strip decode even when the perimeter crosses
+                // more native chunks than one provider call can expand.
+                if x.len() >= y.len() {
+                    if x.len() == 1 {
+                        return Err("The provider cannot decode a single tile sample".into());
+                    }
+                    let split = x.start + x.len() / 2;
+                    pending.push((split..x.end, y.clone()));
+                    pending.push((x.start..split, y));
+                } else {
+                    let split = y.start + y.len() / 2;
+                    pending.push((x.clone(), split..y.end));
+                    pending.push((x, y.start..split));
+                }
+                continue;
+            }
+            let rgba = (self.decode)(&xs[x.clone()], &ys[y.clone()], cancelled)?;
+            let row_bytes = x.len() * 4;
+            for (line, row) in y.zip(rgba.chunks_exact(row_bytes)) {
+                let offset = (line * width + x.start) * 4;
+                pixels[offset..offset + row_bytes].copy_from_slice(row);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ReducedAxis {
+    samples: Vec<u32>,
+    nearest: Vec<usize>,
+}
+
+fn reduce_samples(xs: &[u32], ys: &[u32], limit: RegionChunks) -> (ReducedAxis, ReducedAxis) {
+    let thin = |axis: &[u32], step: usize| {
+        let indices: Vec<_> = (0..axis.len()).step_by(step).collect();
+        let samples: Vec<_> = indices.iter().map(|&i| axis[i]).collect();
+        (indices, samples)
+    };
+    let nearest = |indices: &[usize], length| {
+        (0..length)
+            .map(|i| {
+                let right = indices.partition_point(|&j| j < i);
+                if right == indices.len()
+                    || (right > 0 && i - indices[right - 1] <= indices[right] - i)
+                {
+                    right - 1
+                } else {
+                    right
+                }
+            })
+            .collect()
+    };
+    let mut step = 2;
+    loop {
+        let (x_indices, x_samples) = thin(xs, step);
+        let (y_indices, y_samples) = thin(ys, step);
+        if limit.fits(&x_samples, &y_samples) || step >= xs.len().max(ys.len()) {
+            return (
+                ReducedAxis {
+                    samples: x_samples,
+                    nearest: nearest(&x_indices, xs.len()),
+                },
+                ReducedAxis {
+                    samples: y_samples,
+                    nearest: nearest(&y_indices, ys.len()),
+                },
+            );
+        }
+        step *= 2;
     }
 }
 
@@ -167,6 +449,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compressed_interior_can_fall_back_to_one_native_chunk() {
+        let axis: Vec<_> = (0..512).map(|i| i * 8).collect();
+        let chunks = RegionChunks {
+            width: 64,
+            height: 64,
+            count: 1,
+        };
+        let (x, y) = reduce_samples(&axis, &axis, chunks);
+        assert!(chunks.fits(&x.samples, &y.samples));
+        assert_eq!(x.samples, [0]);
+        assert_eq!(y.samples, [0]);
+        assert_eq!(x.nearest[511], 0);
+    }
+
+    #[test]
     fn level_sprites_cut_from_their_levels() {
         let pyramid = Pyramid::new(600, 300, TileGrid::new(250, 1));
         let level0 = Bgra8Image::from_fn(600, 300, |x, _| {
@@ -269,23 +566,32 @@ impl LevelSprites {
     /// Panics if the pixel count does not match the non-zero dimensions.
     #[must_use]
     pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>, orientation: u8) -> Self {
-        let mut frame = image::DynamicImage::ImageRgba8(
-            image::RgbaImage::from_raw(width, height, pixels).expect("validated RGBA frame"),
-        );
-        if let Some(orientation) = image::metadata::Orientation::from_exif(orientation) {
-            frame.apply_orientation(orientation);
-        }
-        let frame = frame.into_rgba8();
-        let (width, height) = frame.dimensions();
-        let mut bytes = frame.into_raw();
-        for pixel in bytes.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        Self::new(
-            Bgra8Image::from_raw(width, height, bytes),
-            Pyramid::new(width, height, lt_core::pyramid::TileGrid::DEFAULT),
-        )
+        let frame = oriented_bgra(width, height, pixels, orientation);
+        let pyramid = Pyramid::new(frame.width(), frame.height(), TileGrid::DEFAULT);
+        Self::new(frame, pyramid)
     }
+}
+
+/// Applies an EXIF orientation and swaps the channels of a packed RGBA frame.
+///
+/// # Panics
+///
+/// Panics when the pixel count differs from the dimensions.
+#[must_use]
+pub fn oriented_bgra(width: u32, height: u32, pixels: Vec<u8>, orientation: u8) -> Bgra8Image {
+    let mut frame = image::DynamicImage::ImageRgba8(
+        image::RgbaImage::from_raw(width, height, pixels).expect("validated RGBA frame"),
+    );
+    if let Some(orientation) = image::metadata::Orientation::from_exif(orientation) {
+        frame.apply_orientation(orientation);
+    }
+    let frame = frame.into_rgba8();
+    let (width, height) = frame.dimensions();
+    let mut bytes = frame.into_raw();
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Bgra8Image::from_raw(width, height, bytes)
 }
 
 #[cfg(test)]

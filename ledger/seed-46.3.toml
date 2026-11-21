@@ -1151,6 +1151,14 @@ tests = [
 ids = [
     "cfg.Image.Standard.SupportFileTypesAdd",
     "cfg.Image.Standard.SupportFileTypesExcept",
+]
+tests = [
+    "test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect",
+    "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation",
+]
+
+[[rules]]
+ids = [
     "cfg.Image.Standard.IsAspectRatioEnabled",
     "cfg.Performance.MaximumSize",
     "cfg.Performance.IsLimitSourceSize",
@@ -1158,6 +1166,9 @@ ids = [
 tests = [
     "test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect",
     "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation",
+    "test:lt-format-host::local_tiff_samples_are_bound_to_the_preview_revision",
+    "test:lt-format-host::large_jpeg_preview_is_readable_before_full_refinement",
+    "test:lt-raster::large_tiff_preview_and_tiles_use_bounded_source_reads",
 ]
 
 [[rules]]
