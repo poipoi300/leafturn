@@ -17,6 +17,19 @@ The [first reader build](docs/kill-test/README.md) opens CBZ and CBR comics on L
 Leafturn is an independent project, compatible with and inspired by NeeView. It is not affiliated
 with or endorsed by NeeView's author.
 
+## Reader themes
+
+Choose Light or Dark in the reader toolbar, or press **T** to cycle themes.
+The Canvas controls select the theme colour, opaque black, or opaque white.
+Use **Tab** and **Shift+Tab** to move between controls and **Enter** or **Space** to activate them.
+
+Start with `--theme light` or `--theme dark`, or use `--theme-file PATH` to
+load the first variant of a GPUI Kit JSON or JSON5 file. Leafturn watches this file while
+it is selected. A rejected edit leaves the last valid theme on screen and shows the error.
+The [built-in theme file](crates/lt-ui/data/reader-themes.json) is an editable starting point.
+Press **Ctrl+Alt+Shift+T** or start with `--safe-theme` for a high-contrast black and white
+appearance with no transitions.
+
 ## Setup
 
 Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace build also

@@ -378,6 +378,7 @@ fn divided_reader_page_renders_only_the_selected_half() {
     const BG: [u8; 4] = [23, 25, 28, 255];
 
     let mut cx = context();
+    cx.update(|cx| cx.set_reduce_motion(true));
     let window = cx
         .open_window(window_size(), |window, cx| {
             cx.new(|cx| {
@@ -423,7 +424,7 @@ fn divided_reader_page_renders_only_the_selected_half() {
                 .expect("window is open");
         }
         let screenshot = capture(&mut cx, window);
-        for x in [400, 640, 880] {
+        for x in [480, 640, 800] {
             assert_eq!(screenshot.get_pixel(x, 360).0, color, "{key:?} at {x}");
         }
         for x in [350, 930] {
@@ -442,6 +443,7 @@ fn a_failed_page_leaves_its_side_empty_in_a_facing_frame() {
     const BG: [u8; 4] = [23, 25, 28, 255];
 
     let mut cx = context();
+    cx.update(|cx| cx.set_reduce_motion(true));
     for (failed, expected) in [(0, [PAPER, BG]), (1, [BG, PAPER])] {
         let window = cx
             .open_window(window_size(), |window, cx| {
@@ -484,9 +486,9 @@ fn a_failed_page_leaves_its_side_empty_in_a_facing_frame() {
                 .expect("window is open");
         }
         let screenshot = capture(&mut cx, window);
-        for (x, color) in [320, 960].into_iter().zip(expected) {
+        for (x, color) in [460, 820].into_iter().zip(expected) {
             assert_eq!(
-                screenshot.get_pixel(x, 360).0,
+                screenshot.get_pixel(x, 500).0,
                 color,
                 "failed {failed} at {x}"
             );
