@@ -8,6 +8,7 @@ use crate::{
         distant_seek_chunked, percentile,
     },
 };
+use lt_provider_zip::REMOTE_READ;
 use lt_source::LinkProfile;
 use std::{
     fmt::Write as _,
@@ -21,8 +22,12 @@ use std::{
 pub struct Config {
     /// A directory for archives, on the disk the cold lane should read from.
     pub scratch: PathBuf,
-    /// Directory sizes to measure.
+    /// Directory sizes of the PNG scaling rows.
     pub entries: Vec<usize>,
+    /// Entries of PLAN §12's gate fixture (stored 1 MiB JPEG pages); zero skips it.
+    pub gate_entries: usize,
+    /// Bytes of each filler page of the gate fixture, which sets the archive's size.
+    pub gate_filler: usize,
     /// Distant pages per directory size.
     pub samples: usize,
     /// Edge of the square noise page each sample fetches.
@@ -32,8 +37,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// Reads `--scratch DIR`, `--entries A,B`, `--samples N`, `--edge PX` and
-    /// `--grace-ms MS` from `args`, with the gate fixture as the default.
+    /// Reads `--scratch DIR`, `--entries A,B`, `--gate-entries N`,
+    /// `--gate-filler BYTES`, `--samples N`, `--edge PX` and `--grace-ms MS`
+    /// from `args`, with PLAN §12's gate fixture as the default.
     ///
     /// # Errors
     ///
@@ -42,6 +48,9 @@ impl Config {
         let mut config = Self {
             scratch: std::env::temp_dir(),
             entries: vec![10_000, 100_000],
+            // 3,600 megabyte pages: a 3.5 GiB archive with a 220 KiB directory.
+            gate_entries: 3600,
+            gate_filler: 1 << 20,
             samples: 12,
             edge: 1024,
             grace: Duration::from_millis(250),
@@ -58,19 +67,26 @@ impl Config {
                         .map(|part| part.parse().map_err(bad))
                         .collect::<Result<_, _>>()?;
                 }
+                "--gate-entries" => config.gate_entries = value.parse().map_err(bad)?,
+                "--gate-filler" => config.gate_filler = value.parse().map_err(bad)?,
                 "--samples" => config.samples = value.parse().map_err(bad)?,
                 "--edge" => config.edge = value.parse().map_err(bad)?,
                 "--grace-ms" => config.grace = Duration::from_millis(value.parse().map_err(bad)?),
                 other => return Err(format!("unknown argument {other}")),
             }
         }
+        if config.samples == 0 || config.edge == 0 || config.entries.contains(&0) {
+            return Err("--samples, --edge and every --entries value must be at least 1".into());
+        }
         Ok(config)
     }
 }
 
-/// The distant seeks of one directory size.
+/// The distant seeks of one fixture.
 #[derive(Clone, Debug)]
 pub struct SeekRow {
+    /// What the archive is.
+    pub label: &'static str,
     /// The archive they ran against.
     pub archive: Archive,
     /// One seek per sampled page, cold.
@@ -96,43 +112,71 @@ impl SeekRow {
     /// The same once the directory is already fetched: member and decode only.
     #[must_use]
     pub fn prefetched_p95(&self) -> Duration {
-        let times: Vec<_> = self
-            .seeks
-            .iter()
-            .map(|seek| seek.member.time + seek.decode_cpu)
-            .collect();
+        let times: Vec<_> = self.seeks.iter().map(Seek::prefetched).collect();
         percentile(&times, 95)
     }
 }
 
-fn archive_for(config: &Config, entries: usize) -> io::Result<Archive> {
-    let spec = ArchiveSpec {
-        entries,
-        targets: distant_ordinals(entries, config.samples, 7),
-        edge: config.edge,
-    };
+/// A fresh directory under the scratch location, removed when dropped, so a
+/// run never touches a file it did not make.
+fn workdir(config: &Config) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("remote-zip-")
+        .tempdir_in(&config.scratch)
+}
+
+fn png_archive(dir: &Path, config: &Config, entries: usize) -> io::Result<Archive> {
+    let targets = distant_ordinals(entries, config.samples, 7);
     build(
-        &config.scratch.join(format!("remote-zip-{entries}.zip")),
-        &spec,
+        &dir.join(format!("png-{entries}.zip")),
+        &ArchiveSpec::png(entries, targets, config.edge),
     )
 }
 
-/// Runs the distant seeks of every configured directory size on `profile`.
+fn gate_archive(dir: &Path, config: &Config) -> io::Result<Archive> {
+    let targets = distant_ordinals(config.gate_entries, config.samples, 7);
+    let spec = ArchiveSpec {
+        filler: config.gate_filler,
+        ..ArchiveSpec::gate(config.gate_entries, targets)
+    };
+    build(&dir.join("gate.zip"), &spec)
+}
+
+fn run_seeks(
+    label: &'static str,
+    archive: Archive,
+    profile: LinkProfile,
+) -> Result<SeekRow, String> {
+    let seeks = archive
+        .targets
+        .iter()
+        .map(|&target| distant_seek(&archive, profile, target).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    Ok(SeekRow {
+        label,
+        archive,
+        seeks,
+    })
+}
+
+/// Runs the distant seeks of PLAN §12's gate fixture, then of every
+/// configured PNG directory size, on `profile`.
 ///
 /// # Errors
 ///
 /// A fixture write or book failure.
 pub fn seek_rows(config: &Config, profile: LinkProfile) -> Result<Vec<SeekRow>, String> {
+    let dir = workdir(config).map_err(|error| error.to_string())?;
     let mut rows = Vec::new();
+    if config.gate_entries > 0 {
+        let archive = gate_archive(dir.path(), config).map_err(|error| error.to_string())?;
+        rows.push(run_seeks("PLAN §12: stored JPEG pages", archive, profile)?);
+        let _ = std::fs::remove_file(&rows[0].archive.path);
+    }
     for &entries in &config.entries {
-        let archive = archive_for(config, entries).map_err(|error| error.to_string())?;
-        let seeks = archive
-            .targets
-            .iter()
-            .map(|&target| distant_seek(&archive, profile, target).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
-        let _ = std::fs::remove_file(&archive.path);
-        rows.push(SeekRow { archive, seeks });
+        let archive = png_archive(dir.path(), config, entries).map_err(|e| e.to_string())?;
+        rows.push(run_seeks("scaling: stored PNG pages", archive, profile)?);
+        let _ = std::fs::remove_file(&rows.last().expect("just pushed").archive.path);
     }
     Ok(rows)
 }
@@ -154,9 +198,9 @@ pub fn render_seeks(rows: &[SeekRow], profile: LinkProfile) -> String {
         profile.bytes_per_second >> 20,
         profile.max_read >> 10,
     );
-    out.push_str("| entries | directory KiB | member KiB | seeks | directory prefetch read KiB | member read KiB | total read KiB (max) | allowance KiB (min) | reads (open/dir/member) | cold p50 ms | cold p95 ms | prefetched p95 ms | bytes | cold p95 |\n");
+    out.push_str("| fixture | entries | directory KiB | member KiB | seeks | directory prefetch read KiB | member read KiB | total read KiB (max) | allowance KiB (min) | reads (open/dir/member) | cold p50 ms | cold p95 ms | prefetched p95 ms | bytes | cold p95 |\n");
     out.push_str(
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
     );
     for row in rows {
         let first = &row.seeks[0];
@@ -182,7 +226,8 @@ pub fn render_seeks(rows: &[SeekRow], profile: LinkProfile) -> String {
             .unwrap_or(0);
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} | {} | {} | {} | {} | {} |",
+            row.label,
             row.archive.directory.entry_count,
             kib(row.archive.directory.size),
             kib(first.target.member_span),
@@ -215,6 +260,8 @@ pub fn render_seeks(rows: &[SeekRow], profile: LinkProfile) -> String {
 /// One read size's cancellation behaviour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CancelRow {
+    /// Whether the member is deflated rather than stored.
+    pub deflated: bool,
     /// Bytes fetched per read, and between cancellation checks.
     pub read: usize,
     /// Link time to fetch the member without a cancel.
@@ -234,18 +281,18 @@ pub struct CancelRow {
 ///
 /// A fixture or book failure.
 pub fn cancel_rows(
-    scratch: &Path,
+    dir: &Path,
     profile: LinkProfile,
     reads: &[usize],
     edge: u32,
+    deflate: bool,
 ) -> Result<Vec<CancelRow>, String> {
     let spec = ArchiveSpec {
-        entries: 1000,
-        targets: vec![900],
-        edge,
+        deflate,
+        ..ArchiveSpec::png(1000, vec![900], edge)
     };
-    let archive =
-        build(&scratch.join("remote-zip-cancel.zip"), &spec).map_err(|error| error.to_string())?;
+    let archive = build(&dir.join(format!("cancel-{deflate}.zip")), &spec)
+        .map_err(|error| error.to_string())?;
     let target = archive.targets[0];
     let mut rows = Vec::new();
     for &read in reads {
@@ -265,6 +312,7 @@ pub fn cancel_rows(
             after += Duration::from_millis(5);
         }
         rows.push(CancelRow {
+            deflated: deflate,
             read,
             member_time,
             raised: acks.len(),
@@ -280,12 +328,13 @@ pub fn cancel_rows(
 #[must_use]
 pub fn render_cancels(rows: &[CancelRow]) -> String {
     let mut out = String::from(
-        "| chunk KiB | member fetch ms | cancels raised | ack median ms | ack worst ms |\n| --- | --- | --- | --- | --- |\n",
+        "| members | chunk KiB | member fetch ms | cancels raised | ack median ms | ack worst ms |\n| --- | --- | --- | --- | --- | --- |\n",
     );
     for row in rows {
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} |",
+            if row.deflated { "deflated" } else { "stored" },
             row.read >> 10,
             ms(row.member_time),
             row.raised,
@@ -326,7 +375,7 @@ fn only_if_stuck(run: &BlockedRun, flag: bool) -> &'static str {
 pub fn render_blocked(runs: &[BlockedRun]) -> String {
     let yes = |flag: bool| if flag { "yes" } else { "no" };
     let mut out = String::from(
-        "| mount wait | page | decode stopped while blocked | quarantined after ms | subscribers failed | foreground elsewhere ran | mount demand refused | stale publish | recoverable error | recovered |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        "| mount wait | page | decode stopped while blocked | quarantined after ms | subscribers failed | foreground decoded elsewhere | mount demand refused | stale publish | recoverable error | fresh decode after release |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
     );
     for run in runs {
         let _ = writeln!(
@@ -354,25 +403,25 @@ pub fn render_blocked(runs: &[BlockedRun]) -> String {
 /// A fixture or book failure.
 pub fn render_direct(config: &Config) -> Result<String, String> {
     let entries = config.entries.first().copied().unwrap_or(10_000);
-    let archive = archive_for(config, entries).map_err(|error| error.to_string())?;
+    let dir = workdir(config).map_err(|error| error.to_string())?;
+    let archive = png_archive(dir.path(), config, entries).map_err(|error| error.to_string())?;
     let mut times = Vec::new();
     let mut bytes = 0;
-    let mut cold = false;
+    let mut evicted = true;
     for &target in &archive.targets {
         let seek = direct_seek(&archive, target).map_err(|error| error.to_string())?;
-        cold |= seek.evicted;
+        evicted &= seek.evicted;
         bytes = bytes.max(seek.bytes);
         times.push(seek.elapsed);
     }
-    let _ = std::fs::remove_file(&archive.path);
     Ok(format!(
         "| entries | seeks | page cache before each seek | max bytes read KiB | p50 ms | p95 ms |\n| --- | --- | --- | --- | --- | --- |\n| {} | {} | {} | {} | {} | {} |\n",
         entries,
         times.len(),
-        if cold {
-            "evicted (posix_fadvise DONTNEED)"
+        if evicted {
+            "eviction requested (posix_fadvise DONTNEED; residency not verified)"
         } else {
-            "not evicted"
+            "not evicted (no eviction on this filesystem)"
         },
         kib(bytes),
         ms(percentile(&times, 50)),
@@ -390,15 +439,22 @@ pub fn run(config: &Config) -> Result<String, String> {
     let mut out = String::from("## Distant seek on the shaped share\n\n");
     out.push_str(&render_seeks(&seek_rows(config, profile)?, profile));
     out.push_str("\n## Cancellation acknowledgement on a source that returns\n\n");
-    let cancels = cancel_rows(
-        &config.scratch,
+    let dir = workdir(config).map_err(|error| error.to_string())?;
+    let chunks = [64 << 10, 128 << 10, 256 << 10, 512 << 10];
+    let mut cancels = cancel_rows(dir.path(), profile, &chunks, config.edge, false)?;
+    // A deflated member is read through the decoder's own buffer, so the
+    // chunk does not apply: one row, at the shipped read size.
+    cancels.extend(cancel_rows(
+        dir.path(),
         profile,
-        &[64 << 10, 128 << 10, 256 << 10, 512 << 10],
+        &[REMOTE_READ],
         config.edge,
-    )?;
+        true,
+    )?);
     out.push_str(&render_cancels(&cancels));
     out.push_str("\n## Blocked mount\n\n");
-    let archive = archive_for(
+    let archive = png_archive(
+        dir.path(),
         &Config {
             samples: 1,
             ..config.clone()
@@ -407,7 +463,6 @@ pub fn run(config: &Config) -> Result<String, String> {
     )
     .map_err(|error| error.to_string())?;
     out.push_str(&render_blocked(&blocked_runs(&archive, config.grace)));
-    let _ = std::fs::remove_file(&archive.path);
     out.push_str("\n## Straight from the local disk\n\n");
     out.push_str(&render_direct(config)?);
     Ok(out)
@@ -421,6 +476,10 @@ mod tests {
         Config {
             scratch: dir.to_owned(),
             entries: vec![600],
+            // The gate's directory and pages at their real size, with small
+            // fillers so the archive is not gigabytes.
+            gate_entries: 3600,
+            gate_filler: 4096,
             samples: 3,
             edge: 128,
             grace: Duration::ZERO,
@@ -437,6 +496,10 @@ mod tests {
             "/x",
             "--entries",
             "5,6",
+            "--gate-entries",
+            "7",
+            "--gate-filler",
+            "8",
             "--samples",
             "2",
             "--edge",
@@ -447,70 +510,85 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.scratch, PathBuf::from("/x"));
         assert_eq!(parsed.entries, [5, 6]);
+        assert_eq!((parsed.gate_entries, parsed.gate_filler), (7, 8));
         assert_eq!((parsed.samples, parsed.edge), (2, 64));
         assert_eq!(parsed.grace, Duration::from_millis(9));
-        assert_eq!(Config::parse(args(&[])).unwrap().entries, [10_000, 100_000]);
-        assert!(
-            Config::parse(args(&["--bogus", "1"]))
-                .unwrap_err()
-                .contains("--bogus")
+        let defaults = Config::parse(args(&[])).unwrap();
+        assert_eq!(defaults.entries, [10_000, 100_000]);
+        assert_eq!(
+            (defaults.gate_entries, defaults.gate_filler),
+            (3600, 1 << 20)
         );
+        for bad in [["--bogus", "1"], ["--edge", "wide"]] {
+            assert!(Config::parse(args(&bad)).is_err());
+        }
         assert!(
             Config::parse(args(&["--edge"]))
                 .unwrap_err()
                 .contains("needs a value")
         );
-        assert!(
-            Config::parse(args(&["--edge", "wide"]))
-                .unwrap_err()
-                .contains("not a number")
-        );
-    }
-
-    #[test]
-    fn the_gate_fixture_holds_the_distant_seek_bounds() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config {
-            entries: vec![10_000],
-            edge: 1024,
-            ..config(dir.path())
-        };
-        let profile = LinkProfile::SHARE_40MS_20MIB;
-        let rows = seek_rows(&config, profile).unwrap();
-        let row = &rows[0];
-        assert!(row.bytes_within_bound(), "{}", render_seeks(&rows, profile));
-        assert!(
-            row.cold_p95() <= FIRST_PREVIEW_P95,
-            "{}",
-            render_seeks(&rows, profile)
-        );
-        assert!(row.prefetched_p95() < row.cold_p95());
-        let table = render_seeks(&rows, profile);
-        assert!(table.contains("| pass | pass |"), "{table}");
-    }
-
-    #[test]
-    fn smaller_reads_acknowledge_a_cancel_sooner() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = LinkProfile::SHARE_40MS_20MIB;
-        let rows = cancel_rows(dir.path(), profile, &[64 << 10, 512 << 10], 512).unwrap();
-        assert!(rows[0].worst < rows[1].worst);
-        for row in &rows {
-            assert!(row.raised > 0);
-            assert!(row.worst <= profile.read_cost(row.read), "{row:?}");
+        for zero in ["--samples", "--edge", "--entries"] {
+            let error = Config::parse(args(&[zero, "0"])).unwrap_err();
+            assert!(error.contains("at least 1"), "{zero}: {error}");
         }
+    }
+
+    #[test]
+    fn the_specified_fixture_holds_the_distant_seek_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LinkProfile::SHARE_40MS_20MIB;
+        let rows = seek_rows(&config(dir.path()), profile).unwrap();
+        let table = render_seeks(&rows, profile);
+        let gate = &rows[0];
+        assert_eq!(gate.label, "PLAN §12: stored JPEG pages");
+        assert!(
+            gate.archive.directory.size < 256 << 10,
+            "index under 256 KiB"
+        );
+        assert!(gate.bytes_within_bound(), "{table}");
+        assert!(gate.cold_p95() <= FIRST_PREVIEW_P95, "{table}");
+        assert!(gate.prefetched_p95() < gate.cold_p95());
+        // Every byte is read once: the 64 KiB head the registry probes, the end
+        // record, the directory and the member.
+        for seek in &gate.seeks {
+            let needed = 65_536 + 65_557 + gate.archive.directory.size + seek.target.member_span;
+            assert!(seek.bytes() <= needed, "{} > {needed}", seek.bytes());
+        }
+        assert!(table.contains("| pass | pass |"), "{table}");
+        assert_eq!(rows.len(), 2, "the PNG scaling row follows the gate row");
+        assert!(rows[1].bytes_within_bound(), "{table}");
+    }
+
+    #[test]
+    fn smaller_reads_acknowledge_a_cancel_sooner_for_stored_and_deflated_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LinkProfile::SHARE_40MS_20MIB;
+        let rows = cancel_rows(dir.path(), profile, &[64 << 10, 512 << 10], 512, false).unwrap();
+        assert!(rows[0].worst < rows[1].worst, "{rows:?}");
         assert!(
             rows[0].member_time > rows[1].member_time,
             "smaller reads cost more round trips"
         );
-        let table = render_cancels(&rows);
-        assert!(table.contains("| 64 |") && table.contains("| 512 |"));
+        for row in &rows {
+            assert!(row.raised > 0 && !row.deflated);
+            assert!(row.worst <= profile.read_cost(row.read), "{row:?}");
+        }
+        // A deflated member takes several input reads to fill one output
+        // chunk; a cancel must still stop it within one read. The fetch is
+        // 1 MiB, so it spans more than one 512 KiB read.
+        let deflated = cancel_rows(dir.path(), profile, &[REMOTE_READ], 1024, true).unwrap();
+        let row = deflated[0];
+        assert!(row.deflated && row.raised > 0);
+        assert!(row.member_time > profile.read_cost(REMOTE_READ), "{row:?}");
+        assert!(row.worst <= profile.read_cost(REMOTE_READ), "{row:?}");
+        let table = render_cancels(&deflated);
+        assert!(table.contains("| deflated | 512 |"), "{table}");
     }
 
     #[test]
     fn the_blocked_table_covers_every_wait() {
         let dir = tempfile::tempdir().unwrap();
-        let archive = archive_for(&config(dir.path()), 600).unwrap();
+        let archive = png_archive(dir.path(), &config(dir.path()), 600).unwrap();
         let runs = blocked_runs(&archive, Duration::ZERO);
         assert_eq!(runs.len(), if cfg!(unix) { 5 } else { 3 });
         let table = render_blocked(&runs);
@@ -523,10 +601,26 @@ mod tests {
     }
 
     #[test]
-    fn the_direct_lane_reads_the_same_bytes_as_the_member_and_directory_need() {
+    fn the_direct_lane_does_not_claim_an_eviction_it_cannot_make() {
         let dir = tempfile::tempdir().unwrap();
         let table = render_direct(&config(dir.path())).unwrap();
         assert!(table.contains("| 600 | 3 |"), "{table}");
+        assert!(
+            table.contains("eviction requested") || table.contains("not evicted"),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn a_run_leaves_the_scratch_directory_as_it_found_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file whose name a run might once have reused is left alone.
+        let sentinel = dir.path().join("remote-zip-600.zip");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+        run(&config(dir.path())).unwrap();
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep me");
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "only the sentinel remains");
     }
 
     #[test]

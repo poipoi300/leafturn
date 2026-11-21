@@ -120,6 +120,70 @@ impl Wait {
     }
 }
 
+#[cfg(unix)]
+type Peer = Arc<std::os::unix::net::UnixStream>;
+#[cfg(not(unix))]
+type Peer = Arc<()>;
+
+/// A medium whose reads wait as `wait` says, reported to `watch`.
+fn medium(
+    wait: Wait,
+    gate: &Arc<Gate>,
+    watch: &Arc<ReadWatch>,
+    armed: &Arc<AtomicBool>,
+    peer: Option<Peer>,
+) -> Medium {
+    let (gate, watch, armed) = (Arc::clone(gate), Arc::clone(watch), Arc::clone(armed));
+    Medium::new(move |path| {
+        let local = lt_source::ShapedSource::new(
+            FileSource::open(path)?,
+            lt_source::Link::new(LinkProfile::LOCAL),
+        );
+        let _ = (&armed, &peer);
+        let inner: Arc<dyn ByteSource> = match wait {
+            Wait::Held | Wait::Hung => Arc::new(GatedSource {
+                inner: local,
+                gate: Arc::clone(&gate),
+                interruptible: wait == Wait::Held,
+            }),
+            #[cfg(unix)]
+            Wait::Kernel => Arc::new(socket::SocketSource {
+                inner: local,
+                stream: peer
+                    .as_ref()
+                    .expect("kernel wait has a socket")
+                    .try_clone()?,
+                armed: Arc::clone(&armed),
+            }),
+            #[cfg(not(unix))]
+            Wait::Kernel => unreachable!("no socket pair on this platform"),
+        };
+        Ok(Arc::new(WatchedSource::new(inner, Arc::clone(&watch))) as Arc<dyn ByteSource>)
+    })
+}
+
+/// Opens the book through `options` and decodes one preview of its target page.
+fn decodes(archive: &Archive, options: &ZipOptions) -> bool {
+    let Ok(mut book) = Book::open_zip(&archive.path, stills(), options) else {
+        return false;
+    };
+    if book.finish_listing().is_err() {
+        return false;
+    }
+    book.order()
+        .request(archive.targets[0].ordinal)
+        .and_then(|request| book.page_decode(request).ok())
+        .is_some_and(|page| {
+            page.decode(
+                &mut stills(),
+                DecodeQuality::Preview,
+                DecodeBudget::default(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .is_ok()
+        })
+}
+
 /// What the harness holds to end a wait.
 enum Release {
     Gate(Arc<Gate>),
@@ -236,46 +300,17 @@ pub fn blocked_mount(archive: &Archive, wait: Wait, grace: Duration, wanted: boo
     #[cfg(unix)]
     let (peer, release) = if wait == Wait::Kernel {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
-        (Some(ours), Release::Socket(theirs))
+        (Some(Arc::new(ours)), Release::Socket(theirs))
     } else {
         (None, Release::Gate(Arc::clone(&gate)))
     };
     #[cfg(not(unix))]
-    let release = Release::Gate(Arc::clone(&gate));
-    #[cfg(unix)]
-    let peer = peer.map(Arc::new);
-    let medium = {
-        let (gate, watch, armed) = (Arc::clone(&gate), Arc::clone(&watch), Arc::clone(&armed));
-        Medium::new(move |path| {
-            let local = lt_source::ShapedSource::new(
-                FileSource::open(path)?,
-                lt_source::Link::new(LinkProfile::LOCAL),
-            );
-            let inner: Arc<dyn ByteSource> = match wait {
-                Wait::Held | Wait::Hung => Arc::new(GatedSource {
-                    inner: local,
-                    gate: Arc::clone(&gate),
-                    interruptible: wait == Wait::Held,
-                }),
-                #[cfg(unix)]
-                Wait::Kernel => Arc::new(socket::SocketSource {
-                    inner: local,
-                    stream: peer
-                        .as_ref()
-                        .expect("kernel wait has a socket")
-                        .try_clone()?,
-                    armed: Arc::clone(&armed),
-                }),
-                #[cfg(not(unix))]
-                Wait::Kernel => unreachable!("no socket pair on this platform"),
-            };
-            Ok(Arc::new(WatchedSource::new(inner, Arc::clone(&watch))) as Arc<dyn ByteSource>)
-        })
-    };
-    let options = ZipOptions {
-        medium: Some(medium),
+    let (peer, release) = (None, Release::Gate(Arc::clone(&gate)));
+    let options_for = |watch: &Arc<ReadWatch>| ZipOptions {
+        medium: Some(medium(wait, &gate, watch, &armed, peer.clone())),
         ..ZipOptions::default()
     };
+    let options = options_for(&watch);
     let target = archive.targets[0];
     let mut book = Book::open_zip(&archive.path, stills(), &options).expect("book opens");
     book.finish_listing().expect("directory reads");
@@ -359,7 +394,9 @@ pub fn blocked_mount(archive: &Archive, wait: Wait, grace: Duration, wanted: boo
         run.stale_publish = table
             .complete(first.attempt, Duration::ZERO, Some((1, 1)))
             .is_some();
-        run.recovered = !table.is_quarantined(mount);
+        gate.open();
+        run.recovered =
+            !table.is_quarantined(mount) && decodes(archive, &options_for(&ReadWatch::new()));
         return run;
     }
 
@@ -376,11 +413,36 @@ pub fn blocked_mount(archive: &Archive, wait: Wait, grace: Duration, wanted: boo
     run.quarantined = blocked.is_some();
     run.subscribers_failed = blocked.map_or(0, |blocked| blocked.subscribers.len());
 
-    // Foreground work elsewhere is not held up.
-    let elsewhere: Task = Arc::new(|_| Ok(()));
-    table.subscribe(moved, 2, demand(), work(elsewhere, Device::Local(u64::MAX)));
+    // Foreground work elsewhere is not held up: the same page, read from the
+    // disk itself, is decoded on the other worker while the mount is stuck.
+    let elsewhere = {
+        let mut book = Book::open_zip(&archive.path, stills(), &ZipOptions::default())
+            .expect("the disk copy opens");
+        book.finish_listing().expect("the disk copy lists");
+        let request = book.order().request(target.ordinal).expect("page exists");
+        let page = book.page_decode(request).expect("page capability");
+        assert!(!page.serial(), "a disk copy is not serial");
+        let task: Task = Arc::new(move |cancelled| {
+            page.decode(
+                &mut stills(),
+                DecodeQuality::Preview,
+                DecodeBudget::default(),
+                cancelled,
+            )
+            .map(|_| ())
+        });
+        task
+    };
+    table.subscribe(
+        moved,
+        2,
+        demand(),
+        work(Arc::clone(&elsewhere), Device::Local(1)),
+    );
     if let Some(local) = table.dispatch(Duration::ZERO) {
+        let decoded = (local.data)(Arc::clone(&local.cancelled)).is_ok();
         run.foreground_elsewhere_ran = local.key == 2
+            && decoded
             && table
                 .complete(local.attempt, Duration::ZERO, Some((2, 1)))
                 .is_some();
@@ -406,7 +468,9 @@ pub fn blocked_mount(archive: &Archive, wait: Wait, grace: Duration, wanted: boo
     run.stale_publish = table
         .complete(first.attempt, Duration::ZERO, Some((1, 1)))
         .is_some();
-    run.recovered = !table.is_quarantined(mount) && table.blocked_workers() == 0;
+    run.recovered = !table.is_quarantined(mount)
+        && table.blocked_workers() == 0
+        && decodes(archive, &options_for(&ReadWatch::new()));
     run
 }
 
@@ -416,11 +480,7 @@ mod tests {
     use crate::fixture::{ArchiveSpec, build};
 
     fn archive(dir: &std::path::Path) -> Archive {
-        let spec = ArchiveSpec {
-            entries: 200,
-            targets: vec![150],
-            edge: 256,
-        };
+        let spec = ArchiveSpec::png(200, vec![150], 256);
         build(&dir.join("a.zip"), &spec).unwrap()
     }
 

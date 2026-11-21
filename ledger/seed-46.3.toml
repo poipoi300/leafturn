@@ -1190,7 +1190,8 @@ tests = [
     "test:lt-provider-zip::a_remote_directory_is_read_in_growing_windows_that_stay_inside_it",
     "test:lt-provider-zip::a_remote_member_is_fetched_in_large_reads_that_stop_at_its_end",
     "test:lt-sched::blocked_zip_mount_keeps_foreground_work_available_elsewhere",
-    "test:lt-spike-c-remote-zip::the_gate_fixture_holds_the_distant_seek_bounds",
+    "test:lt-format-host::a_directory_longer_than_the_first_window_is_still_read_once",
+    "test:lt-spike-c-remote-zip::the_specified_fixture_holds_the_distant_seek_bounds",
 ]
 
 [[rules]]

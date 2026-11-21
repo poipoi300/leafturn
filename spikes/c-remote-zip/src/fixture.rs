@@ -1,8 +1,8 @@
-//! Generated archives: a long directory of one-pixel pages with a few full-size pages at chosen ordinals.
+//! Generated archives: a long directory of filler pages with a few full-size pages at chosen ordinals.
 
 use lt_provider_zip::{
     DirectoryLocation,
-    builder::{MemberSpec, Zip64, ZipBuilder},
+    builder::{MemberSpec, Storage, Zip64, ZipBuilder},
     locate_directory,
 };
 use std::{
@@ -11,17 +11,75 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The encoding of the pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// PNG pages, which the stored size follows from the pixel count.
+    Png,
+    /// JPEG pages at quality 90, as in PLAN §12's gate fixture.
+    Jpeg,
+}
+
+impl Format {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+        }
+    }
+}
+
 /// What to generate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveSpec {
-    /// Entries in the directory. Every entry is a PNG page.
+    /// Entries in the directory. Every entry is named as a page.
     pub entries: usize,
-    /// Ordinals that hold a full-size page instead of a one-pixel filler.
+    /// Ordinals that hold a full-size page instead of a filler.
     pub targets: Vec<usize>,
     /// Edge in pixels of the square noise image a target holds. Noise does
-    /// not compress, so the stored page is close to `edge * edge` bytes.
+    /// not compress, so a PNG is close to `edge * edge` bytes.
     pub edge: u32,
+    /// How the pages are encoded.
+    pub format: Format,
+    /// Bytes of each filler page. Zero makes the filler a one-pixel PNG,
+    /// which keeps a million-entry archive small; a megabyte makes an
+    /// archive as large as the pages it stands for. Fillers are never decoded.
+    pub filler: usize,
+    /// Deflate the members instead of storing them.
+    pub deflate: bool,
 }
+
+impl ArchiveSpec {
+    /// PNG pages with one-pixel fillers, stored.
+    #[must_use]
+    pub const fn png(entries: usize, targets: Vec<usize>, edge: u32) -> Self {
+        Self {
+            entries,
+            targets,
+            edge,
+            format: Format::Png,
+            filler: 0,
+            deflate: false,
+        }
+    }
+
+    /// PLAN §12's fixture: stored 1 MiB JPEG pages in a multi-GiB archive
+    /// whose directory stays under 256 KiB.
+    #[must_use]
+    pub const fn gate(entries: usize, targets: Vec<usize>) -> Self {
+        Self {
+            entries,
+            targets,
+            edge: GATE_JPEG_EDGE,
+            format: Format::Jpeg,
+            filler: 1 << 20,
+            deflate: false,
+        }
+    }
+}
+
+/// The edge of a noise JPEG at quality 90 that comes out close to 1 MiB.
+pub const GATE_JPEG_EDGE: u32 = 1155;
 
 /// One full-size page in a generated archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,8 +103,8 @@ pub struct Archive {
     pub targets: Vec<Target>,
 }
 
-fn name(ordinal: usize) -> String {
-    format!("page-{ordinal:07}.png")
+fn name(ordinal: usize, format: Format) -> String {
+    format!("page-{ordinal:07}.{}", format.extension())
 }
 
 fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
@@ -76,6 +134,29 @@ pub fn noise_png(edge: u32, seed: u64) -> Vec<u8> {
     png(edge, edge, &pixels)
 }
 
+/// A square image of deterministic noise as a JPEG at quality 90.
+///
+/// # Panics
+///
+/// If the encoder fails, which it does not for a well-formed buffer.
+#[must_use]
+pub fn noise_jpeg(edge: u32, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let pixels: Vec<u8> = (0..u64::from(edge) * u64::from(edge))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+        .encode(&pixels, edge, edge, image::ExtendedColorType::L8)
+        .expect("JPEG encodes");
+    out
+}
+
 /// Writes the archive `spec` describes to `path`.
 ///
 /// # Errors
@@ -91,16 +172,27 @@ pub fn build(path: &Path, spec: &ArchiveSpec) -> io::Result<Archive> {
             "a target lies past the last entry",
         ));
     }
-    let filler = png(1, 1, &[0]);
+    let filler = if spec.filler == 0 {
+        png(1, 1, &[0])
+    } else {
+        vec![0xA5; spec.filler]
+    };
     let mut zip = ZipBuilder::new(BufWriter::new(File::create(path)?));
     let mut spans = Vec::new();
     let mut next = targets.iter().copied().peekable();
     for ordinal in 0..spec.entries {
-        let name = name(ordinal);
+        let name = name(ordinal, spec.format);
         let mut member = MemberSpec::stored(name.as_bytes());
         member.utf8_flag = true;
+        if spec.deflate {
+            member.storage = Storage::Deflated;
+        }
         if next.next_if_eq(&ordinal).is_some() {
-            let page = noise_png(spec.edge, ordinal as u64 + 1);
+            let seed = ordinal as u64 + 1;
+            let page = match spec.format {
+                Format::Png => noise_png(spec.edge, seed),
+                Format::Jpeg => noise_jpeg(spec.edge, seed),
+            };
             spans.push(Target {
                 ordinal,
                 member_span: 30 + name.len() as u64 + page.len() as u64,
@@ -154,11 +246,7 @@ mod tests {
     #[test]
     fn a_built_archive_reports_its_directory_and_target_spans() {
         let dir = tempfile::tempdir().unwrap();
-        let spec = ArchiveSpec {
-            entries: 40,
-            targets: vec![30, 12, 12],
-            edge: 32,
-        };
+        let spec = ArchiveSpec::png(40, vec![30, 12, 12], 32);
         let archive = build(&dir.path().join("a.zip"), &spec).unwrap();
         assert_eq!(archive.directory.entry_count, 40);
         assert_eq!(archive.len, std::fs::metadata(&archive.path).unwrap().len());
@@ -178,13 +266,43 @@ mod tests {
     #[test]
     fn a_target_past_the_end_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let spec = ArchiveSpec {
-            entries: 3,
-            targets: vec![3],
-            edge: 8,
-        };
+        let spec = ArchiveSpec::png(3, vec![3], 8);
         let error = build(&dir.path().join("a.zip"), &spec).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_gate_fixture_has_megabyte_jpeg_pages_and_a_small_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ArchiveSpec {
+            filler: 4096,
+            ..ArchiveSpec::gate(300, vec![200])
+        };
+        let archive = build(&dir.path().join("g.zip"), &spec).unwrap();
+        let page = archive.targets[0].member_span;
+        assert!(
+            (900 << 10..1200 << 10).contains(&page),
+            "a page is about 1 MiB: {page}"
+        );
+        assert!(archive.directory.size < 62 * 300 + 1000);
+        assert_eq!(noise_jpeg(32, 3), noise_jpeg(32, 3));
+        assert_eq!(&noise_jpeg(32, 3)[..2], b"\xFF\xD8");
+    }
+
+    #[test]
+    fn deflated_archives_are_built_with_method_eight() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ArchiveSpec {
+            deflate: true,
+            ..ArchiveSpec::png(20, vec![10], 32)
+        };
+        let archive = build(&dir.path().join("d.zip"), &spec).unwrap();
+        let bytes = std::fs::read(&archive.path).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([bytes[8], bytes[9]]),
+            8,
+            "first local header's method"
+        );
     }
 
     #[test]

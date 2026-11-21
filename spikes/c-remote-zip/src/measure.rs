@@ -35,6 +35,13 @@ pub fn stills() -> Registry {
         })
         .expect("an empty registry takes the PNG provider");
     registry
+        .register(Registration {
+            provider: Box::new(lt_image::ImageProvider::default()),
+            executor: Executor::Builtin,
+            priority: 1,
+        })
+        .expect("the image provider has its own ID");
+    registry
 }
 
 /// ZIP options that read every file through a simulated link, fetching
@@ -74,8 +81,10 @@ pub struct Seek {
     pub directory: Phase,
     /// Fetching the page's member.
     pub member: Phase,
+    /// Wall-clock work of opening and listing the book, which the link does not model.
+    pub index_wall: Duration,
     /// Wall-clock decode of the preview, which the link does not model.
-    pub decode_cpu: Duration,
+    pub decode_wall: Duration,
 }
 
 impl Seek {
@@ -91,10 +100,17 @@ impl Seek {
         self.open.time + self.directory.time + self.member.time
     }
 
-    /// Time to the first preview: link time plus decode.
+    /// Time to the first preview: link time plus the wall-clock work of
+    /// opening, listing and decoding.
     #[must_use]
     pub fn first_preview(&self) -> Duration {
-        self.link_time() + self.decode_cpu
+        self.link_time() + self.index_wall + self.decode_wall
+    }
+
+    /// The same once the directory is already fetched: member and decode only.
+    #[must_use]
+    pub fn prefetched(&self) -> Duration {
+        self.member.time + self.decode_wall
     }
 
     /// What PLAN §12 permits for this seek: the member, the directory and the slack.
@@ -143,6 +159,7 @@ pub fn distant_seek_chunked(
     let link = Link::new(profile);
     let options = shaped(&link, chunk);
     let mut mark = (0, Duration::ZERO);
+    let indexing = Instant::now();
     let mut book = Book::open_zip(&archive.path, stills(), &options)?;
     let open = phase(&link, &mut mark);
     book.finish_listing()?;
@@ -153,6 +170,7 @@ pub fn distant_seek_chunked(
         .ok_or(BookError::Empty)?;
     let page = book.page_decode(request)?;
     let mut decoder = stills();
+    let index_wall = indexing.elapsed();
     let started = Instant::now();
     page.decode(
         &mut decoder,
@@ -160,14 +178,15 @@ pub fn distant_seek_chunked(
         DecodeBudget::default(),
         Arc::new(AtomicBool::new(false)),
     )?;
-    let decode_cpu = started.elapsed();
+    let decode_wall = started.elapsed();
     let member = phase(&link, &mut mark);
     Ok(Seek {
         target,
         open,
         directory,
         member,
-        decode_cpu,
+        index_wall,
+        decode_wall,
     })
 }
 
@@ -231,7 +250,8 @@ pub fn cancel_during_member(
 /// One seek straight from the file, with no model between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Direct {
-    /// Whether the OS page cache for the file was dropped first.
+    /// Whether the OS was asked to drop the file's page cache first, on a
+    /// filesystem where that can work. Residency is not verified.
     pub evicted: bool,
     /// Bytes the reader asked the file for.
     pub bytes: u64,
@@ -239,14 +259,19 @@ pub struct Direct {
     pub elapsed: Duration,
 }
 
-/// Asks the OS to drop the file's cached pages. Only Linux offers this
-/// without privileges, and a file on tmpfs has nothing to drop.
+/// Asks the OS to drop the file's cached pages, and reports whether that can
+/// have worked. Only Linux offers this without privileges; advice succeeds on
+/// a file in tmpfs, whose pages are the file, so that counts as not evicted.
+/// Residency is not verified.
 #[must_use]
 pub fn evict_cache(path: &std::path::Path) -> bool {
     #[cfg(target_os = "linux")]
     {
+        const TMPFS: i128 = 0x0102_1994;
         std::fs::File::open(path).is_ok_and(|file| {
-            rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).is_ok()
+            let on_disk = rustix::fs::fstatfs(&file)
+                .is_ok_and(|stat| i128::from(stat.f_type) & 0xFFFF_FFFF != TMPFS);
+            on_disk && rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).is_ok()
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -321,11 +346,7 @@ mod tests {
     use crate::fixture::{ArchiveSpec, build};
 
     fn archive(dir: &std::path::Path, entries: usize, edge: u32) -> Archive {
-        let spec = ArchiveSpec {
-            entries,
-            targets: vec![entries - 3],
-            edge,
-        };
+        let spec = ArchiveSpec::png(entries, vec![entries - 3], edge);
         build(&dir.join("a.zip"), &spec).unwrap()
     }
 
@@ -339,10 +360,13 @@ mod tests {
             seek.bytes(),
             seek.open.bytes + seek.directory.bytes + seek.member.bytes
         );
-        assert!(seek.open.reads > 0 && seek.directory.reads > 0 && seek.member.reads > 0);
+        // A 300-entry directory fits the windows the opening already fetched.
+        assert!(seek.open.reads > 0 && seek.member.reads > 0);
+        assert_eq!(seek.directory.reads, 0);
         assert!(seek.member.bytes > 0 && seek.member.bytes <= seek.target.member_span);
         assert!(seek.link_time() >= Duration::from_millis(40) * 3);
         assert!(seek.first_preview() >= seek.link_time());
+        assert!(seek.prefetched() < seek.first_preview());
         assert_eq!(
             seek.byte_allowance(&archive),
             seek.target.member_span + archive.directory.size + SLACK_BYTES
