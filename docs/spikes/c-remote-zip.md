@@ -73,7 +73,8 @@ member is 34 round trips and a 6 MiB directory 98.
   directory window; finishing the listing read them again, and a directory whose first hundred names run past the
   first window was read three times (a review found 842 KB spent against a 739 KB allowance on such a ZIP). A
   `SpanCache` now holds the spans the opening fetched, on a sequential source only, until the listing is done.
-  It never fetches ahead, so it can only lower the bytes served.
+  It never fetches ahead, so it can only lower the bytes served. It keeps at most 16 MiB (`SPAN_CACHE_BYTES`),
+  enough for a hundred-entry prefix of 40 KB names; a prefix larger than that is read again.
 - **A cancel is seen at every read of a member**, not only between 512 KiB output chunks. A deflated member takes
   several input reads to fill one chunk and acknowledged a cancel after 129 ms; it now stops within one read.
 - **A ZIP on a network mount takes the mount's single read slot** (`PageDecode::serial`), so a seek and the
@@ -122,12 +123,14 @@ measured here only as the prefetched lane.
 | deflated | 512 | 210 | 42 | 29 | 64 |
 
 A read in flight cannot be interrupted, so a cancel is acknowledged when the current read returns: at most
-`round trip + chunk / bandwidth`. At the shipped 512 KiB chunk the worst acknowledgement is **64 ms**, for stored
-and deflated members alike. Chunks of 64 and 128 KiB acknowledge within 50 ms (43 and 45 ms) and cost 770 and
-450 ms instead of 210 ms for a 1 MiB page. PLAN §12's "cancel acknowledged ≤ 50 ms" is a solid-group row; on this
-link it holds only with chunks of 128 KiB or less, at 2–4 times the member fetch time. Proposal, for sign-off
-(PLAN is unchanged): state the remote ZIP row as "acknowledged within one read, ≤ 65 ms at the reference share",
-or ship 128 KiB reads if 50 ms matters more than a 450 ms member fetch.
+`round trip + chunk / bandwidth`. At the shipped 512 KiB chunk that bound is **65 ms** (40 ms plus 25 ms of
+transfer); the sampled worst is 64 ms, for stored and deflated members alike. Chunks of 64 and 128 KiB bring the
+stored members' acknowledgement under 50 ms (43 and 45 ms sampled) and cost 770 and 450 ms instead of 210 ms for
+a 1 MiB page. A deflated member keeps the decoder's 512 KiB input buffer, which is a constant, not the
+configured chunk, so a 128 KiB policy would also have to shrink that buffer to promise 50 ms for both methods.
+PLAN §12's "cancel acknowledged ≤ 50 ms" is a solid-group row; on this link it needs reads of 128 KiB or less at
+2–4 times the member fetch time. Proposal, for sign-off (PLAN is unchanged): state the remote ZIP row as
+"acknowledged within one read, ≤ 65 ms at the reference share".
 
 ### A blocked mount
 
@@ -163,7 +166,7 @@ healthy device is kept when only one subscriber's mount is quarantined.
 | 10000 | 12 | eviction requested (posix_fadvise DONTNEED; residency not verified) | 1951 | 5 | 11 |
 
 The same seek reads the same 1,951 KiB (a local file is not cached, so the end record and first window are read
-twice) and returns in single-digit milliseconds. The cache was requested, not verified, to be evicted; the point
+twice) and returns in 5 ms at the median and 11 ms at p95. The cache was requested, not verified, to be evicted; the point
 is only that the local path is not the constraint, the share profile is.
 
 ## What NeeView 46.3 does here (read from source, commit `686a433`)
@@ -189,7 +192,7 @@ the Windows captures of #19 (replayed under #80).
 | --- | --- |
 | 1. Bytes ≤ member + directory + 512 KiB | **Pass** on PLAN's fixture and at 10k, 100k and 1M entries; ≥ 380 KiB headroom. |
 | 2. p95 first preview ≤ 1.5 s | **Pass** on PLAN's fixture (409 ms) and at 10k (452 ms) and 100k (934 ms) entries, including the wall-clock work of opening, listing and decoding. **Fails cold at 1M entries** (5.8 s); passes prefetched (214 ms). Simulated link. |
-| 3. Cancel acknowledgement | Source that returns: ≤ 64 ms (one read), stored and deflated. Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
+| 3. Cancel acknowledgement | Source that returns: within one read, ≤ 65 ms by the model (64 ms sampled), stored and deflated. Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
 | 4. `blocked_zip_mount_keeps_foreground_work_available_elsewhere` | **Pass.** |
 
 ## Not measured
@@ -213,4 +216,4 @@ the Windows captures of #19 (replayed under #80).
 | `lt-ui` after #33 | #98: watch each serial worker's `ReadWatch`, quarantine a stuck mount, fail its subscribers with a "retry / open elsewhere" notice, reopen the source for a retry | the scenario in `blocked.rs` passes through the reader's own loop |
 | Windows | #99: run this report against an SMB share and a UNC path; verify `seek_class` and the Windows quarantine behaviour | the shaped and real SMB rows agree or the model is corrected |
 | Reader | Keep directory prefetch ahead of a jump for million-entry archives | the cold 1M row meets 1.5 s whenever the book has been open for 3 s |
-| Maintainer | Decide the remote ZIP cancel row (≤ 65 ms at 512 KiB reads, or ≤ 50 ms at 128 KiB reads) | PLAN §12 states it |
+| Maintainer | Decide the remote ZIP cancel row (≤ 65 ms at 512 KiB reads, or ≤ 50 ms at 128 KiB reads with a matching decoder buffer) | PLAN §12 states it |

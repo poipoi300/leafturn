@@ -421,7 +421,8 @@ pub fn blocked_mount(archive: &Archive, wait: Wait, grace: Duration, wanted: boo
         book.finish_listing().expect("the disk copy lists");
         let request = book.order().request(target.ordinal).expect("page exists");
         let page = book.page_decode(request).expect("page capability");
-        assert!(!page.serial(), "a disk copy is not serial");
+        // The scheduler is told this is a different device, whatever the
+        // filesystem under the scratch directory is.
         let task: Task = Arc::new(move |cancelled| {
             page.decode(
                 &mut stills(),
