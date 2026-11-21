@@ -126,6 +126,20 @@ impl ZipBook {
         sorting: PageOrdering,
         prefix_order_bytes: usize,
     ) -> Result<Option<PageOrder>, BookError> {
+        let result = self.finish_listing(root, stills, generation, sorting, prefix_order_bytes);
+        // Whatever happened, the first pass's bytes are not needed again.
+        self.cache.clear();
+        result
+    }
+
+    fn finish_listing(
+        &mut self,
+        root: &RootLocator,
+        stills: &Registry,
+        generation: PageGeneration,
+        sorting: PageOrdering,
+        prefix_order_bytes: usize,
+    ) -> Result<Option<PageOrder>, BookError> {
         if self.complete {
             return Ok(None);
         }
@@ -134,8 +148,6 @@ impl ZipBook {
         let budget = DEFAULT_INDEX_BUDGET - retained;
         let cached = Cached::new(self.source.local(), &self.cache);
         let full = ZipIndex::open(reads(&self.source, &cached), budget);
-        // Whether it worked or not, the first pass's bytes have been used.
-        self.cache.clear();
         self.check_revision(root)?;
         let index = full?;
         let encoding = self.policy.resolve_index(&index);

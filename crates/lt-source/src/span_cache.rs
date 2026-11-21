@@ -2,8 +2,11 @@ use crate::byte_source::{ByteSource, SeekClass};
 use std::io;
 use std::sync::{Mutex, MutexGuard};
 
-/// The most bytes a [`SpanCache`] keeps. Reads past it are served but not kept.
-pub const SPAN_CACHE_BYTES: usize = 4 << 20;
+/// The most bytes a [`SpanCache`] keeps. Reads past it are served but not
+/// kept, so a book whose opening reads more than this (a hundred entries of
+/// about 170 KiB each at the extreme) fetches the excess again when it
+/// finishes its listing. It counts payload bytes, not the spans' bookkeeping.
+pub const SPAN_CACHE_BYTES: usize = 16 << 20;
 
 /// Spans a reader fetched, kept so a second look at the same bytes costs no read.
 ///
@@ -134,18 +137,22 @@ mod tests {
 
     #[test]
     fn the_cache_stops_keeping_at_its_budget_and_can_be_cleared() {
-        let big = vec![7_u8; SPAN_CACHE_BYTES + MAX_READ_AT];
-        let source = CountingSource::new(big);
+        let fits = SPAN_CACHE_BYTES / MAX_READ_AT;
+        let source = CountingSource::new(vec![7_u8; SPAN_CACHE_BYTES + MAX_READ_AT]);
         let cache = SpanCache::new();
         let cached = Cached::new(&source, &cache);
         let mut buf = vec![0_u8; MAX_READ_AT];
-        for read in 0..5_u64 {
-            cached.read_at(read * MAX_READ_AT as u64, &mut buf).unwrap();
+        for read in 0..=fits {
+            cached
+                .read_at((read * MAX_READ_AT) as u64, &mut buf)
+                .unwrap();
         }
         assert_eq!(cache.bytes(), SPAN_CACHE_BYTES);
-        // The fifth read was served but not kept, so it is read again.
-        cached.read_at(4 * MAX_READ_AT as u64, &mut buf).unwrap();
-        assert_eq!(source.stats().read_calls, 6);
+        // The last read was served but not kept, so it is read again.
+        cached
+            .read_at((fits * MAX_READ_AT) as u64, &mut buf)
+            .unwrap();
+        assert_eq!(source.stats().read_calls, fits as u64 + 2);
         cache.clear();
         assert_eq!(cache.bytes(), 0);
         assert_eq!(cached.len(), Some((SPAN_CACHE_BYTES + MAX_READ_AT) as u64));

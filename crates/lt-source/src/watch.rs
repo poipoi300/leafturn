@@ -85,16 +85,32 @@ impl ReadWatch {
         self.abandoned.load(Ordering::Acquire)
     }
 
-    fn enter(&self) -> u64 {
+    /// Registers a read until the returned guard is dropped, on every path
+    /// out of it, including a panic in the source.
+    fn enter(&self) -> InFlightRead<'_> {
         let mut reads = self.reads();
         reads.next += 1;
         let id = reads.next;
         reads.started.push((id, Instant::now()));
-        id
+        InFlightRead { watch: self, id }
     }
+}
 
-    fn leave(&self, id: u64) {
-        self.reads().started.retain(|&(read, _)| read != id);
+struct InFlightRead<'a> {
+    watch: &'a ReadWatch,
+    id: u64,
+}
+
+impl Drop for InFlightRead<'_> {
+    fn drop(&mut self) {
+        // A poisoned lock means another reader panicked mid-update; the
+        // list is still a list, so recover it rather than leak this entry.
+        let mut reads = self
+            .watch
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reads.started.retain(|&(read, _)| read != self.id);
     }
 }
 
@@ -123,9 +139,10 @@ impl<S: ByteSource> ByteSource for WatchedSource<S> {
         if self.watch.is_abandoned() {
             return Err(blocked());
         }
-        let read = self.watch.enter();
-        let result = self.inner.read_at(offset, buf);
-        self.watch.leave(read);
+        let result = {
+            let _in_flight = self.watch.enter();
+            self.inner.read_at(offset, buf)
+        };
         // Bytes that arrive after the abandonment belong to a job nobody waits for.
         if self.watch.is_abandoned() {
             return Err(blocked());
@@ -219,10 +236,30 @@ mod tests {
         let later = Instant::now() + Duration::from_secs(5);
         assert!(watch.blocked_for(later).unwrap() >= Duration::from_secs(5));
         // The younger read finishing leaves the older one visible.
-        watch.leave(second);
+        drop(second);
         assert!(watch.blocked_for(later).is_some());
-        watch.leave(first);
+        drop(first);
         assert_eq!(watch.blocked_for(later), None);
+    }
+
+    #[test]
+    fn a_panicking_read_does_not_leave_the_watchdog_active() {
+        struct Panics;
+        impl ByteSource for Panics {
+            fn len(&self) -> Option<u64> {
+                None
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<usize> {
+                panic!("the mount's driver failed");
+            }
+        }
+        let watch = ReadWatch::new();
+        let source = WatchedSource::new(Panics, Arc::clone(&watch));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            source.read_at(0, &mut [0; 1])
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(watch.blocked_for(Instant::now()), None);
     }
 
     #[test]

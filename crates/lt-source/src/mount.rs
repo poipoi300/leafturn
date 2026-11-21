@@ -57,16 +57,24 @@ fn on_network_mount(file: &File) -> bool {
 
     const DRIVE_REMOTE: u32 = 4;
     let mut path = vec![0_u16; 1024];
-    // SAFETY: the handle is owned by `file` for the call, and the buffer length passed is its own.
-    let written = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            path.as_mut_ptr(),
-            u32::try_from(path.len()).unwrap_or(u32::MAX),
-            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-        )
+    let written = loop {
+        // SAFETY: the handle is owned by `file` for the call, and the buffer length passed is its own.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                u32::try_from(path.len()).unwrap_or(u32::MAX),
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        } as usize;
+        // A result longer than the buffer is the capacity the path needs.
+        if written > path.len() {
+            path.resize(written, 0);
+        } else {
+            break written;
+        }
     };
-    let Some(path) = path.get(..written as usize).filter(|path| !path.is_empty()) else {
+    let Some(path) = path.get(..written).filter(|path| !path.is_empty()) else {
         return false;
     };
     let text = String::from_utf16_lossy(path);
@@ -107,13 +115,8 @@ mod tests {
 
     #[test]
     fn a_files_class_follows_the_type_of_its_filesystem() {
-        let dir = std::env::temp_dir().join(format!("lt-source-mount-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("probe");
-        std::fs::write(&path, b"x").unwrap();
-        let file = File::open(&path).unwrap();
+        let file = tempfile::tempfile().unwrap();
         let class = seek_class_of(&file);
-        std::fs::remove_dir_all(&dir).unwrap();
         // The temp directory may itself be a network or FUSE mount, so the
         // class is checked against the filesystem rather than assumed local.
         #[cfg(target_os = "linux")]

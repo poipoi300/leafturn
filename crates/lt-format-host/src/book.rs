@@ -292,10 +292,11 @@ impl Book {
                 })
             },
         );
-        // The provider boundary carries read errors as text; a mount that
-        // stopped answering on the first read is still recoverable.
+        // The provider boundary carries read errors as text. When the head
+        // read itself failed on a mount that stopped answering, the typed
+        // cause is recovered here; a later provider's failure keeps its own.
         let (_, contents) = opened.map_err(|failure| {
-            if source.mount_blocked() {
+            if matches!(failure, BookError::Open(OpenFailure::Head(_))) && source.mount_blocked() {
                 BookError::File(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     lt_source::MountBlocked,

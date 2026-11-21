@@ -555,10 +555,13 @@ fn a_zip_read_through_a_shaped_medium_is_serial_and_billed_to_the_link() {
     book.refresh_zip().unwrap();
     assert!(link.bytes() > before);
 
-    // The same archive straight from disk shares nothing.
+    // The same archive straight from disk is serial only if its filesystem is
+    // a network mount, which the temp directory might be.
     let local = local_zip(&path, &ZipOptions::default());
     let request = local.order().request(0).unwrap();
-    assert!(!local.page_decode(request).unwrap().serial());
+    let remote = lt_source::FileSource::open(&path).unwrap().seek_class()
+        == lt_source::SeekClass::Sequential;
+    assert_eq!(local.page_decode(request).unwrap().serial(), remote);
 }
 
 fn shaped_options(link: &Arc<lt_source::Link>) -> ZipOptions {
@@ -577,20 +580,31 @@ fn shaped_options(link: &Arc<lt_source::Link>) -> ZipOptions {
 
 #[test]
 fn a_directory_longer_than_the_first_window_is_still_read_once() {
-    use lt_source::{Link, LinkProfile};
-
     // Long names push the first hundred entries past the 64 KiB first
     // window, so opening reads past it and finishing the listing would read
     // it again without the span cache.
-    let names: Vec<&'static str> = (0..120)
-        .map(|n| &*Box::leak(format!("{n:0>1800}.png").into_boxed_str()))
+    read_a_long_directory_once(120, 1800, 200_000);
+}
+
+#[test]
+fn an_opening_prefix_of_several_megabytes_is_still_read_once() {
+    // A hundred names of 40 KB: the opening alone reads about 4 MB, which a
+    // four-megabyte cache could not hold.
+    read_a_long_directory_once(150, 40_000, 5_000_000);
+}
+
+fn read_a_long_directory_once(entries: usize, name_len: usize, min_directory: u64) {
+    use lt_source::{Link, LinkProfile};
+
+    let names: Vec<&'static str> = (0..entries)
+        .map(|n| &*Box::leak(format!("{n:0>name_len$}.png").into_boxed_str()))
         .collect();
     let members = names
         .iter()
         .map(|name| (MemberSpec::stored(name.as_bytes()), PNG));
     let bytes = fixture(members);
     let location = locate_directory(bytes.as_slice()).unwrap();
-    assert!(location.size > 200_000, "{}", location.size);
+    assert!(location.size > min_directory, "{}", location.size);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long.cbz");
     fs::write(&path, &bytes).unwrap();
@@ -598,7 +612,7 @@ fn a_directory_longer_than_the_first_window_is_still_read_once() {
     let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
     let mut book = Book::open_zip(&path, stills(), &shaped_options(&link)).unwrap();
     assert!(book.finish_listing().unwrap());
-    assert_eq!(book.decode(119).unwrap().frame.shape.width, 41);
+    assert_eq!(book.decode(entries - 1).unwrap().frame.shape.width, 41);
     let read = link.bytes();
     // The registry's 64 KiB head probe, the end record, the directory and
     // the member's header and data: each once.
