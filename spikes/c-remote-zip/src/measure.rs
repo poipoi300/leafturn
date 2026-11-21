@@ -84,6 +84,17 @@ fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, member: bool) -
         }
 }
 
+/// Whether the scheduler would admit a preview job with this input credit
+/// and scratch workspace (plus the 2 MiB of staging and 8 MiB of output the
+/// reader adds): a credit it would answer `TooLarge` is a preview the reader
+/// cannot show, however the decoder fares.
+#[must_use]
+pub fn reader_admits(input: u64, workspace: u64) -> bool {
+    let limits = lt_sched::still::Limits::default();
+    let scratch = workspace + 2 * MIB;
+    input <= limits.input && scratch <= limits.scratch && input + scratch + 8 * MIB <= limits.bytes
+}
+
 /// Decodes a preview as the reader does: with its input credit, and again
 /// with the credit the codec asked for when the first attempt was refused.
 /// A refused attempt must not cost a second fetch of the member.
@@ -105,6 +116,9 @@ pub fn decode_as_the_reader(
     // The reader resubmits a refused job with the credit that was named, for
     // input and then for scratch; the member must not be fetched again for it.
     for _ in 0..3 {
+        if !reader_admits(reserved, workspace) {
+            return Err(ProviderError::LimitExceeded(lt_format_api::Limit::Memory).into());
+        }
         let budget = DecodeBudget {
             input: encoded,
             codec_input: Some(CodecInputBudget {
@@ -458,6 +472,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(late, Cancel::Completed);
+    }
+
+    #[test]
+    fn the_reader_admits_only_credits_the_scheduler_would() {
+        // The reader's first preview reservation for a small member.
+        assert!(reader_admits(2 * MIB, 22 * MIB));
+        // An 8 MiB JPEG asks for 64 MiB and a little more of input credit.
+        assert!(!reader_admits(67_239_936, 22 * MIB));
+        assert!(!reader_admits(MIB, 127 * MIB));
     }
 
     #[test]

@@ -74,15 +74,18 @@ member is 34 round trips and a 6 MiB directory 98.
   first window was read three times (a review found 842 KB spent against a 739 KB allowance on such a ZIP). A
   `SpanCache` now holds the spans the opening fetched, on a sequential source only, until the listing is done.
   It never fetches ahead, so it can only lower the bytes served. It keeps at most 16 MiB (`SPAN_CACHE_BYTES`),
-  enough for a hundred-entry prefix of 40 KB names; a prefix larger than that is read again.
+  enough for a hundred-entry prefix of 40 KB names, and leases what it keeps from the same 32 MiB range pool as the
+  held members below; a prefix larger than either limit is read again.
 - **A member refused for credit is held for its resubmission.** The reader reserves input credit before it knows the
   codec, and scratch before the decoder has described the image. A JPEG's metadata credit always exceeds the first
   input reservation, and a large progressive JPEG exceeds the first scratch lease; each refusal came after the whole
   member had been fetched, and the resubmitted job fetched it again (a review measured 2,464,415 bytes against
   1,802,565 allowed for one JPEG, and 9.9 MB against 5.4 MB for a progressive one needing both retries). On a sequential
-  source the host now keeps the refused member, one at most per book, for the job that follows, and drops it when
-  used or replaced. The bytes are the member's own, not charged to a lease while they wait; a retry that never comes
-  leaves them until the next decode on that book or its close. The harness decodes the way the reader does: the
+  source the host now keeps the refused members, four at most per book and the oldest dropped first, for the jobs
+  that follow, and drops each when used. The bytes are the member's own but outside the scheduler's leases while they
+  wait, so they are leased from a process-wide range pool (`lt_source::RANGE_POOL`, 32 MiB for all books and span
+  caches together); a member the pool cannot spare is fetched again. A retry that never comes leaves its member
+  until the book closes or later refusals push it out. The harness decodes the way the reader does: the
   same credit functions, a 22 MiB scratch workspace and 4 MiB frame, and resubmission for each refusal.
 - **A cancel is seen at every read of a member**, not only between 512 KiB output chunks. A deflated member takes
   several input reads to fill one chunk and acknowledged a cancel after 129 ms; it now stops within one read.
@@ -134,7 +137,7 @@ measured here only as the prefetched lane.
 A read in flight cannot be interrupted, so a cancel is acknowledged when the current read returns: at most
 `round trip + chunk / bandwidth`. At the shipped 512 KiB chunk that bound is **65 ms** (40 ms plus 25 ms of
 transfer); the sampled worst is 64 ms, for stored and deflated members alike. Chunks of 64 and 128 KiB bring the
-stored members' acknowledgement under 50 ms (43 and 46 ms sampled) and cost 770 and 450 ms instead of 210 ms for
+stored members' acknowledgement under 50 ms (43 and 45 ms sampled) and cost 770 and 450 ms instead of 210 ms for
 a 1 MiB page. A deflated member keeps the decoder's 512 KiB input buffer, which is a constant, not the
 configured chunk, so a 128 KiB policy would also have to shrink that buffer to promise 50 ms for both methods.
 PLAN §12's "cancel acknowledged ≤ 50 ms" is a solid-group row; on this link it needs reads of 128 KiB or less at
@@ -203,7 +206,7 @@ the Windows captures of #19 (replayed under #80).
 | --- | --- |
 | 1. Bytes ≤ member + directory + 512 KiB | **Pass** on PLAN's fixture (1,377 KiB against 1,760) and at 10k, 100k and 1M entries; ≥ 383 KiB headroom, measured through the reader's credit and retry path. |
 | 2. p95 first preview ≤ 1.5 s | **Pass** on PLAN's fixture (403 ms) and at 10k (449 ms) and 100k (927 ms) entries, including the wall-clock work of opening, listing and decoding. **Fails cold at 1M entries** (5.8 s); passes prefetched (213 ms). Simulated link. |
-| 3. Cancel acknowledgement | Source that returns: within one read, ≤ 65 ms by the model (62 and 64 ms sampled), stored and deflated. Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
+| 3. Cancel acknowledgement | Source that returns: within one read, ≤ 65 ms by the model (64 ms sampled), stored and deflated. Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
 | 4. `blocked_zip_mount_keeps_foreground_work_available_elsewhere` | **Pass.** |
 
 ## Not measured
