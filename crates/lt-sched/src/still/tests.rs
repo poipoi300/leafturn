@@ -960,3 +960,104 @@ fn a_quarantined_route_does_not_drop_a_subscriber_with_a_healthy_one() {
     table.complete(running.remove(0).attempt, Duration::ZERO, None);
     assert_eq!(table.dispatch(Duration::ZERO).unwrap().key, 2);
 }
+
+#[test]
+fn a_read_still_in_flight_on_a_stuck_device_counts_against_the_retry_cap() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    let disk = Device::Local(10);
+    let mut running = Vec::new();
+    for (key, device) in [
+        (1, disk),
+        (2, disk),
+        (3, Device::Serial(1)),
+        (4, Device::Serial(2)),
+    ] {
+        on(&mut table, reader, key, device, Group::VisiblePreview);
+        running.push(table.dispatch(Duration::ZERO).unwrap());
+    }
+    // One disk read and both shares are stuck; the other disk read could be too.
+    for work in [&running[0], &running[2], &running[3]] {
+        table.quarantine(work.attempt).unwrap();
+    }
+    assert_eq!(table.blocked_workers(), 3);
+    assert!(
+        !table.retry_device(Device::Serial(1)),
+        "a retry could make five stuck workers"
+    );
+    table.complete(running[1].attempt, Duration::ZERO, None);
+    assert!(table.retry_device(Device::Serial(1)));
+}
+
+#[test]
+fn quarantining_a_shared_running_job_fails_only_the_subscribers_of_its_mount() {
+    let mut table = Table::new(Limits::default());
+    let (first, second) = (subscriber(1, 0), subscriber(2, 0));
+    table.advance(first);
+    table.advance(second);
+    on(
+        &mut table,
+        first,
+        5,
+        Device::Serial(1),
+        Group::VisiblePreview,
+    );
+    let stuck = table.dispatch(Duration::ZERO).unwrap();
+    // A second window joins the running job through a healthy disk.
+    on(
+        &mut table,
+        second,
+        5,
+        Device::Local(7),
+        Group::VisiblePreview,
+    );
+    let blocked = table.quarantine(stuck.attempt).unwrap();
+    assert_eq!(blocked.subscribers, [first]);
+    let rerun = table.dispatch(Duration::ZERO).unwrap();
+    assert_eq!((rerun.key, rerun.subscribers), (5, vec![second]));
+    assert_ne!(rerun.attempt, stuck.attempt);
+    let published = table
+        .complete(rerun.attempt, Duration::ZERO, Some((55, MIB)))
+        .unwrap();
+    assert_eq!(published.subscribers, [second]);
+    assert!(
+        table
+            .complete(stuck.attempt, Duration::ZERO, Some((99, MIB)))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_mount_failure_is_not_rejected_as_a_budget_failure() {
+    let mut table = Table::new(Limits {
+        bytes: 12 * MIB,
+        decoded: 12 * MIB,
+        ..Limits::default()
+    });
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    on(
+        &mut table,
+        reader,
+        1,
+        Device::Serial(1),
+        Group::VisiblePreview,
+    );
+    let work = table.dispatch(Duration::ZERO).unwrap();
+    table.quarantine(work.attempt).unwrap();
+    on(
+        &mut table,
+        reader,
+        2,
+        Device::Serial(1),
+        Group::VisiblePreview,
+    );
+    assert!(table.dispatch(Duration::ZERO).is_none());
+    assert_eq!(
+        table.reject_pinned(Duration::ZERO, |_| true),
+        None,
+        "the stuck mount owns this failure"
+    );
+    assert_eq!(table.reject_quarantined(), Some((2, vec![reader])));
+}

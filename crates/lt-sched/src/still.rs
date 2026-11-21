@@ -745,6 +745,12 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         }
         let row = self.jobs.iter().position(|job| {
             reject(&job.key)
+                // A job waiting on a stuck mount failed because of the mount,
+                // not the budget: `reject_quarantined` owns it.
+                && !job
+                    .subscribers
+                    .iter()
+                    .all(|interest| self.is_quarantined(interest.work.device))
                 && job.subscribers.iter().any(|interest| {
                     let demand = &interest.demand;
                     demand.group.foreground()
@@ -873,15 +879,27 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         let record = self.quarantine.entry(device).or_default();
         record.blocked += 1;
         record.open = false;
-        let wanted = match self.job_index.get(&key) {
-            Some(&row) if self.jobs[row].attempt == Some(attempt) => self
-                .remove_job(row)
-                .subscribers
-                .into_iter()
-                .map(|interest| interest.id)
-                .collect(),
-            _ => Vec::new(),
-        };
+        let mut wanted = Vec::new();
+        if let Some(&row) = self.job_index.get(&key)
+            && self.jobs[row].attempt == Some(attempt)
+        {
+            // Only the subscribers who read this mount fail. One that can
+            // run the content on a healthy device keeps its place in the
+            // queue, with the stuck execution detached from the job.
+            let job = &mut self.jobs[row];
+            job.subscribers.retain(|interest| {
+                let stuck = interest.work.device == device;
+                if stuck {
+                    wanted.push(interest.id);
+                }
+                !stuck
+            });
+            if job.subscribers.is_empty() {
+                self.remove_job(row);
+            } else {
+                job.attempt = None;
+            }
+        }
         Some(Blocked {
             key,
             subscribers: wanted,
@@ -920,14 +938,26 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     /// stuck anywhere, so a mount that never answers cannot consume threads
     /// without limit. Returns whether work for the mount may now start.
     pub fn retry_device(&mut self, device: Device) -> bool {
-        // A mount that is open may still get one more worker stuck, so
-        // count it against the total before another retry is granted.
+        // Every worker that may yet get stuck counts against the total: the
+        // stuck ones, the reads still in flight on a mount that already has
+        // one, and the slots a reopened mount may fill.
         let committed = self.blocked_workers()
             + self
                 .quarantine
-                .values()
-                .filter(|record| record.open)
-                .count();
+                .iter()
+                .map(|(&mount, record)| {
+                    let in_flight = self
+                        .active
+                        .values()
+                        .filter(|running| !running.blocked && running.device == mount)
+                        .count();
+                    if record.open {
+                        in_flight.max(self.device_slots(mount))
+                    } else {
+                        in_flight
+                    }
+                })
+                .sum::<usize>();
         let Some(record) = self.quarantine.get_mut(&device) else {
             return true;
         };
