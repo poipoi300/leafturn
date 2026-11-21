@@ -170,6 +170,13 @@ impl ViewTransform {
     /// Manual rotation as a view-space operation, with NeeView's minimum
     /// command increment followed by absolute-angle snapping.
     pub fn rotate(&mut self, degrees: f64, snap: f64, frame: Point, pivot: Point) {
+        // NeeView's ViewConfig uses five decimal places. Above this range
+        // f64 has no fractional steps of that precision.
+        let snap = if (0.0..1e11).contains(&snap) {
+            (snap * 100_000.0).round_ties_even() / 100_000.0
+        } else {
+            snap
+        };
         let delta = degrees.abs().max(snap).copysign(degrees);
         let angle = normalize(self.angle + if degrees == 0.0 { 0.0 } else { delta });
         let angle = if snap > 0.0 {
@@ -235,6 +242,11 @@ impl ViewTransform {
         }
     }
 
+    /// Returns the frame to its normal centre without changing its orientation.
+    pub fn recenter(&mut self) {
+        self.offset = Point::new(0.0, 0.0);
+    }
+
     /// Clears or carries the stored flags when changing page frames or books.
     pub fn change_frame(&mut self, preferences: TransformPreferences, new_book: bool) {
         if !preferences.keep_angle || (new_book && !preferences.keep_angle_books) {
@@ -244,7 +256,7 @@ impl ViewTransform {
             self.horizontal = false;
             self.vertical = false;
         }
-        self.offset = Point::new(0.0, 0.0);
+        self.recenter();
     }
 
     /// View map about the original frame centre, in display coordinates.

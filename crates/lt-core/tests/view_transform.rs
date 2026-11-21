@@ -63,6 +63,19 @@ fn rotate_manual_uses_reference_increments_centres_and_retention() {
     );
     assert_eq!(independent, ViewTransform::default());
 
+    let mut angle_only = transform;
+    angle_only.change_frame(
+        TransformPreferences {
+            keep_angle_books: true,
+            keep_flip_books: false,
+            ..settings
+        },
+        true,
+    );
+    assert_eq!(angle_only.angle(), -90.0);
+    assert!(!angle_only.flipped(FlipAxis::Horizontal));
+    assert!(!angle_only.flipped(FlipAxis::Vertical));
+
     transform.change_frame(settings, true);
     assert_eq!(transform.angle(), 0.0);
     assert!(transform.flipped(FlipAxis::Horizontal));
@@ -199,4 +212,14 @@ fn rotation_rounds_the_offset_and_snaps_the_absolute_angle() {
     assert_eq!(transform.angle(), 90.0);
     assert!(!transform.flipped(FlipAxis::Horizontal));
     assert_eq!(transform.target(center), position);
+}
+
+#[test]
+fn subnormal_angle_frequency_rounds_to_disabled_before_snapping() {
+    let frame = Point::new(100.0, 100.0);
+    let mut transform = ViewTransform::default();
+    transform.rotate(45.0, 1e-308, frame, frame);
+    assert_eq!(transform.angle(), 45.0);
+    assert_eq!(transform.target(frame), frame);
+    assert_eq!(transform.map(frame, 0.0).apply(frame), frame);
 }

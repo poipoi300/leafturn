@@ -6,11 +6,12 @@ use lt_core::book_setting::{
     AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
     SelectMode,
 };
+use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use lt_settings::native::{
     DecodeError, LoadError, LoadOutcome, NativeSettings, SaveError, SettingIssue, SettingsFile,
     UnreadableSettings,
 };
-use toml::Table;
+use toml::{Table, Value};
 
 const VERSION: &str = "schema_version = 1\n";
 const BOOK_SOURCE: &str = "default_source = 'neeview-46.3-book-setting-config'";
@@ -60,6 +61,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
     );
 
     let expected = NativeSettings {
+        view_transforms: TransformPreferences::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -344,4 +346,62 @@ fn validation(file: &SettingsFile, path: &Path, text: &str) -> Vec<SettingIssue>
         panic!("expected schema validation errors");
     };
     issues
+}
+
+#[test]
+fn native_view_transform_settings_round_trip_against_neeview_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    fs::write(&path, VERSION).unwrap();
+    assert_eq!(
+        file.load().unwrap().settings().view_transforms,
+        TransformPreferences::default()
+    );
+
+    let settings = NativeSettings {
+        view_transforms: TransformPreferences {
+            rotate_center: TransformCenter::Cursor,
+            flip_center: TransformCenter::Target,
+            keep_angle: true,
+            keep_angle_books: true,
+            keep_flip: true,
+            keep_flip_books: true,
+            angle_frequency: 22.5,
+            allow_file_content_auto_rotate: true,
+            rotate_stretch_enabled: false,
+            auto_rotate_policy: AutoRotatePolicy::ToPortrait,
+        },
+        ..NativeSettings::default()
+    };
+    file.save(&settings).unwrap();
+    assert_eq!(file.load().unwrap().settings(), &settings);
+    let document = fs::read_to_string(&path).unwrap();
+    for (key, value) in [
+        ("RotateCenter", Value::from("Cursor")),
+        ("FlipCenter", Value::from("Target")),
+        ("AngleFrequency", Value::from(22.5)),
+        ("AutoRotatePolicy", Value::from("ToPortrait")),
+        ("IsRotateStretchEnabled", Value::from(false)),
+    ] {
+        let table: Table = document.parse().unwrap();
+        assert_eq!(table["View"][key], value);
+    }
+}
+
+#[test]
+fn native_view_rejects_invalid_snap_on_load_and_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    let mut settings = NativeSettings::default();
+    settings.view_transforms.angle_frequency = f64::INFINITY;
+    assert!(matches!(file.save(&settings), Err(SaveError::Encode(_))));
+    fs::write(&path, format!("{VERSION}\n[View]\ndefault_source = 'neeview-46.3-view-config'\nAngleFrequency = -1.0\n")).unwrap();
+    assert!(
+        matches!(file.load(), Err(LoadError::Primary(UnreadableSettings::Decode {
+        source: DecodeError::Validation(issues),
+        ..
+    })) if matches!(&issues[..], [SettingIssue::InvalidValue { table: "View", .. }]))
+    );
 }
