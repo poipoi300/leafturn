@@ -19,7 +19,10 @@ fn check_len(buf: &[u8]) -> Result<(), ReadError> {
 /// that book goes through. A simulated share, a read meter or a cache sits in
 /// it; the file's identity and revision are still taken from the file itself.
 #[derive(Clone)]
-pub struct Medium(Arc<MediumOpener>);
+pub struct Medium {
+    open: Arc<MediumOpener>,
+    remote_read: usize,
+}
 
 type MediumOpener =
     dyn Fn(&std::path::Path) -> std::io::Result<Arc<dyn lt_source::ByteSource>> + Send + Sync;
@@ -32,7 +35,20 @@ impl Medium {
         + Sync
         + 'static,
     ) -> Self {
-        Self(Arc::new(open))
+        Self {
+            open: Arc::new(open),
+            remote_read: lt_provider_zip::REMOTE_READ,
+        }
+    }
+
+    /// Reads archive members from a sequential source in chunks of `bytes`
+    /// instead of the default. A chunk is one read, and a cancelled decode
+    /// stops at the next chunk boundary, so a smaller chunk acknowledges a
+    /// cancel sooner and costs more round trips.
+    #[must_use]
+    pub const fn with_remote_read(mut self, bytes: usize) -> Self {
+        self.remote_read = bytes;
+        self
     }
 }
 
@@ -46,6 +62,7 @@ impl std::fmt::Debug for Medium {
 pub struct FileSource {
     inner: lt_source::FileSource,
     medium: Option<Arc<dyn lt_source::ByteSource>>,
+    remote_read: usize,
 }
 
 impl std::fmt::Debug for FileSource {
@@ -74,8 +91,13 @@ impl FileSource {
     /// The open or metadata failure, or the medium's.
     pub fn open_through(path: &std::path::Path, medium: Option<&Medium>) -> std::io::Result<Self> {
         let inner = lt_source::FileSource::open(path)?;
-        let medium = medium.map(|medium| (medium.0)(path)).transpose()?;
-        Ok(Self { inner, medium })
+        let remote_read = medium.map_or(lt_provider_zip::REMOTE_READ, |medium| medium.remote_read);
+        let medium = medium.map(|medium| (medium.open)(path)).transpose()?;
+        Ok(Self {
+            inner,
+            medium,
+            remote_read,
+        })
     }
 
     /// Wraps a file already opened and verified by the source layer.
@@ -84,7 +106,13 @@ impl FileSource {
         Self {
             inner,
             medium: None,
+            remote_read: lt_provider_zip::REMOTE_READ,
         }
+    }
+
+    /// Bytes of one read when a member is fetched from a sequential source.
+    pub(crate) const fn remote_read(&self) -> usize {
+        self.remote_read
     }
 
     /// The source a ZIP reads through: the medium when one was given, else the file.
@@ -304,6 +332,7 @@ mod tests {
         let source = FileSource {
             inner: lt_source::FileSource::from_file(write_only).unwrap(),
             medium: None,
+            remote_read: 0,
         };
         assert!(matches!(
             source.read_at(0, &mut [0; 4]),

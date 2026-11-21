@@ -367,7 +367,7 @@ impl PageDecode {
                 let mut bytes = vec![0; len];
                 // A chunk is one read, and cancellation is checked between chunks.
                 let chunk = if source.seek_class() == lt_source::SeekClass::Sequential {
-                    lt_provider_zip::REMOTE_READ
+                    source.remote_read()
                 } else {
                     ARCHIVE_CHUNK
                 };

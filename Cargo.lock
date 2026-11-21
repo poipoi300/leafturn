@@ -5197,6 +5197,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lt-spike-c-remote-zip"
+version = "0.1.0"
+dependencies = [
+ "lt-format-api",
+ "lt-format-host",
+ "lt-png",
+ "lt-provider-zip",
+ "lt-sched",
+ "lt-source",
+ "png 0.18.1",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "lt-theme"
 version = "0.1.0"
 dependencies = [
