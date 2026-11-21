@@ -40,6 +40,7 @@ rustix = { version = "1.1.6", features = ["event", "fs", "process", "std", "time
 lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
+serde_json.workspace = true
 tempfile = "3.27.0"
 wasmtime = { version = "50.0.2", default-features = false, features = ["wat"] }
 

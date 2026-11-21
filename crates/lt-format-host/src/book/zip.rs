@@ -324,17 +324,13 @@ fn compare_slots(
     if sorting == PageOrdering::Entry {
         return a.cmp(&b);
     }
-    let name = |slot: u32| {
-        label(
-            index.get(slot as usize).expect("slot is in the index"),
-            encoding,
-        )
-    };
-    let order = compare_entry_paths(&name(a), &name(b));
+    let left = index.get(a as usize).expect("slot is in the index");
+    let right = index.get(b as usize).expect("slot is in the index");
+    let order = compare_entry_paths(&label(left, encoding), &label(right, encoding));
     let order = if sorting == PageOrdering::FileNameDescending {
         order.reverse()
     } else {
         order
     };
-    order.then(a.cmp(&b))
+    compare_page_entries(order, (a, left.entry.name), (b, right.entry.name))
 }

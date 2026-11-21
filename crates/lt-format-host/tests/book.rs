@@ -118,6 +118,12 @@ fn folder_book_excludes_junk_and_keeps_occurrence_identity() {
         ..FolderOptions::default()
     };
     let mut book = Book::open_folder(&root, stills(), &options).unwrap();
+    let first = book.order().request(0).unwrap().handle();
+    assert_eq!(
+        book.locator(first).unwrap().occurrence.selector,
+        PageSelector::File("chapter 10/cover.png".into())
+    );
+    book.sort(PageOrdering::FileName);
     assert_eq!(
         (0..book.count())
             .map(|i| book.name(i).unwrap())
