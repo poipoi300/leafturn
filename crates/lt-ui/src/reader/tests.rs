@@ -2352,10 +2352,17 @@ mod viewport {
         window.read(|view, _| view.transforms.manual.scale())
     }
 
+    /// The lines the platform reports for one notch, so these interaction
+    /// tests do not depend on a Windows user's scroll-lines setting. The `y`
+    /// of [`lines`] is in the three-line notches of Wayland and X11.
+    fn lines_per_notch() -> f32 {
+        lt_platform::wheel_scroll_lines().map_or(3.0, |setting| setting as f32)
+    }
+
     fn lines(window: &mut TestAppWindow<ReaderView>, y: f32) {
         window.simulate_event(ScrollEvent {
             position: point(px(300.0), px(250.0)),
-            delta: ScrollDelta::Lines(point(0.0, y)),
+            delta: ScrollDelta::Lines(point(0.0, y * lines_per_notch() / 3.0)),
             modifiers: Default::default(),
             touch_phase: gpui_kit::TouchPhase::Moved,
             source: gpui_kit::ScrollSource::Pointer,
@@ -2488,7 +2495,7 @@ mod viewport {
         let before = geometry(&window).content;
         window.simulate_event(ScrollEvent {
             position,
-            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            delta: ScrollDelta::Lines(point(0.0, -lines_per_notch())),
             modifiers: gpui_kit::Modifiers::control(),
             touch_phase: gpui_kit::TouchPhase::Moved,
             source: gpui_kit::ScrollSource::Pointer,
