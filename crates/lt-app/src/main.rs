@@ -11,7 +11,10 @@ use std::{
 use gpui_kit::{
     AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use lt_core::{book_setting::PageSortMode, page_order::PageRequest};
+use lt_core::{
+    book_setting::PageSortMode,
+    page_order::{PageListing, PageRequest},
+};
 use lt_format_api::{FormatProvider, PixelFormat};
 use lt_format_host::{
     book::{Book, FolderOptions, FolderRecursion, PageOrdering, ZipOptions, is_still},
@@ -26,7 +29,7 @@ fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
         .override_usage("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]")
-        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
+        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
                 .required(true)
@@ -326,6 +329,10 @@ fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, St
 struct ReaderBook(Book);
 
 impl PageLoader for ReaderBook {
+    fn listing(&self) -> Option<Arc<dyn PageListing>> {
+        Some(Arc::new(self.0.listing()))
+    }
+
     fn decode(&mut self, index: usize) -> Result<LoadedPage, String> {
         let request = self
             .0

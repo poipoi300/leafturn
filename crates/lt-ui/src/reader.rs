@@ -12,6 +12,7 @@ use lt_core::{
     book_setting::{BookSetting, PageMode, PageSortMode},
     frame::View,
     geom::{Affine, Rect},
+    page_order::{PageListing, PageRequest},
     reading::Turn,
     spread::{FrameAnchor, FrameConfig, PageFrame, PagePlacement, TurnUnit},
     stretch::{
@@ -23,6 +24,7 @@ use lt_theme::LengthToken;
 
 use crate::page::{AtlasState, PageElement, PageModel, PageSettings};
 
+mod page_list;
 mod theme;
 
 pub use theme::ThemeSource;
@@ -144,6 +146,7 @@ impl ReaderSizing {
 
 enum Command {
     Turn(Turn, TurnUnit),
+    Jump(usize, Option<PageRequest>),
     TogglePageMode,
     Sort(SortCommand),
 }
@@ -163,6 +166,11 @@ pub trait PageLoader: Send + 'static {
     ///
     /// Returns the error to display for this page.
     fn decode(&mut self, index: usize) -> Result<LoadedPage, String>;
+
+    /// Shares the current metadata and order when the loader supports page lists.
+    fn listing(&self) -> Option<Arc<dyn PageListing>> {
+        None
+    }
 
     /// Changes traversal order and returns the anchor's new ordinal.
     /// Returns None for a loader without page sorting.
@@ -194,9 +202,11 @@ const TOOLBAR_HEIGHT: f32 = 48.0;
 
 struct LoadedFrame {
     frame: PageFrame,
+    anchor: usize,
     count: NonZeroUsize,
     pages: Vec<(PagePlacement, PageResult)>,
     sort_mode: Option<PageSortMode>,
+    listing: Option<Arc<dyn PageListing>>,
 }
 
 struct FrameLoader<F> {
@@ -205,6 +215,7 @@ struct FrameLoader<F> {
     decode: F,
     cache: VecDeque<(usize, PageResult)>,
     sortable: bool,
+    listing: Option<Arc<dyn PageListing>>,
 }
 
 impl<F: PageLoader> FrameLoader<F> {
@@ -215,6 +226,7 @@ impl<F: PageLoader> FrameLoader<F> {
             decode,
             cache,
             sortable,
+            listing,
         } = self;
         let mut decode = |index| decode.decode(index);
         let frame =
@@ -244,9 +256,11 @@ impl<F: PageLoader> FrameLoader<F> {
         cache.retain(|(_, page)| page.is_ok());
         LoadedFrame {
             frame,
+            anchor: anchor.index(),
             count: *count,
             pages,
             sort_mode: sortable.then_some(options.book.sort_mode),
+            listing: listing.clone(),
         }
     }
 
@@ -258,6 +272,19 @@ impl<F: PageLoader> FrameLoader<F> {
     ) -> Option<FrameAnchor> {
         match command {
             Command::Turn(turn, unit) => frame.step(turn, unit, self.count),
+            Command::Jump(index, occurrence) => {
+                let index = if let Some(occurrence) = occurrence {
+                    let order = self.listing.as_ref()?.order();
+                    if order.owns(occurrence) {
+                        index
+                    } else {
+                        order.ordinal(occurrence.handle())?
+                    }
+                } else {
+                    index
+                };
+                (index < self.count.get()).then(|| FrameAnchor::at(index))
+            }
             Command::TogglePageMode => {
                 self.options.book.page_mode = match self.options.book.page_mode {
                     PageMode::SinglePage => PageMode::WidePage,
@@ -280,6 +307,7 @@ impl<F: PageLoader> FrameLoader<F> {
                 let index = self.decode.sort(mode, anchor.index())?;
                 self.options.book.sort_mode = mode;
                 self.cache.clear();
+                self.listing = self.decode.listing();
                 Some(anchor.with_index(index))
             }
         }
@@ -381,6 +409,7 @@ pub struct ReaderView {
     appearance: theme::Appearance,
     focus: FocusHandle,
     sort_focus: FocusHandle,
+    page_list: page_list::PageList,
     commands: async_channel::Sender<Command>,
     sort_mode: Option<PageSortMode>,
     frames: FrameConfig,
@@ -389,6 +418,7 @@ pub struct ReaderView {
     visible: Vec<Option<VisiblePage>>,
     status: Option<String>,
     progress: String,
+    viewport_name: Option<String>,
     frame_revision: u64,
 }
 
@@ -451,12 +481,14 @@ impl ReaderView {
             let mut options = options;
             options.book.sort_mode = options.book.sort_mode.reader_mode();
             let sortable = decode.sort(options.book.sort_mode, 0).is_some();
+            let listing = decode.listing();
             let mut loader = FrameLoader {
                 count,
                 decode,
                 options,
                 cache: VecDeque::new(),
                 sortable,
+                listing,
             };
             let mut anchor = FrameAnchor::at(0);
             let preview = loader.load(anchor);
@@ -468,6 +500,7 @@ impl ReaderView {
                 Ok(Some((count, index))) => {
                     loader.count = count;
                     loader.cache.clear();
+                    loader.listing = loader.decode.listing();
                     anchor = FrameAnchor::at(index);
                     let loaded = loader.load(anchor);
                     frame = loaded.frame;
@@ -517,6 +550,7 @@ impl ReaderView {
             appearance: theme::Appearance::new(cx),
             focus,
             sort_focus: cx.focus_handle().tab_stop(true),
+            page_list: page_list::PageList::new(cx),
             commands,
             sort_mode: None,
             frames,
@@ -525,6 +559,7 @@ impl ReaderView {
             visible: Vec::new(),
             status: Some("Opening archive…".into()),
             progress: String::new(),
+            viewport_name: None,
             frame_revision: 0,
         }
     }
@@ -555,6 +590,24 @@ impl ReaderView {
         }
         cx.notify();
         true
+    }
+
+    /// Queues a one-based jump in the reader's ordered book.
+    pub fn dispatch_jump(&self, command: Invocation) -> bool {
+        self.queue_jump(command, None)
+    }
+
+    fn queue_jump(&self, command: Invocation, occurrence: Option<PageRequest>) -> bool {
+        let (CommandId::JumpPage, Some(Argument::PageNumber(number))) =
+            (command.id(), command.argument())
+        else {
+            return false;
+        };
+        number.checked_sub(1).is_some_and(|index| {
+            self.commands
+                .try_send(Command::Jump(index, occurrence))
+                .is_ok()
+        })
     }
 
     /// Queues an MVP page order command for the active book.
@@ -619,6 +672,7 @@ impl ReaderView {
         let first = loaded.frame.first();
         let last = loaded.frame.last();
         self.sort_mode = loaded.sort_mode;
+        self.page_list.follow(loaded.listing, loaded.anchor);
         let range = if first == last {
             (first + 1).to_string()
         } else {
@@ -631,6 +685,7 @@ impl ReaderView {
             self.frame_revision += 1;
         }
         self.status = None;
+        self.viewport_name = None;
         self.sizing.view_scale = 1.0;
         let id = window.window_handle().window_id().as_u64();
         let defaults = PageSettings::default();
@@ -658,6 +713,14 @@ impl ReaderView {
             if placement.index == first {
                 title.push_str(" — ");
                 title.push_str(&page.name.replace(char::is_control, "�"));
+            }
+            if placement.index == loaded.anchor {
+                self.viewport_name = Some(format!(
+                    "Page {} of {}, {}",
+                    loaded.anchor + 1,
+                    loaded.count,
+                    page.name.replace(char::is_control, "�"),
+                ));
             }
             let settings = PageSettings {
                 pixel_aspect: page.pixel_aspect,
@@ -720,6 +783,26 @@ impl ReaderView {
             return;
         }
         if !event.is_held && !modifiers.shift {
+            if key == "p"
+                && self.dispatch_page_list(
+                    page_list::toggle(lt_command::ToggleMode::Toggle),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+                return;
+            }
+            if key == "f6" && self.page_list.open {
+                if self.page_list.focus.is_focused(window) {
+                    self.focus.focus(window, cx);
+                } else {
+                    self.page_list.focus(window, cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             let sort = match key {
                 "o" => Some(CommandId::TogglePageSort),
                 "1" => Some(CommandId::SortPagesByEntry),
@@ -796,7 +879,12 @@ impl Render for ReaderView {
         let appearance = &self.appearance;
         let theme = &appearance.theme;
         let ink = appearance.foreground();
-        let mut root = div()
+        let panel_width = if self.page_list.open {
+            page_list::WIDTH
+        } else {
+            0.0
+        };
+        let root = div()
             .id("reader")
             .relative()
             .size_full()
@@ -805,14 +893,28 @@ impl Render for ReaderView {
                 theme.background(appearance.background),
             )))
             .text_color(ink)
-            .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down));
+        let mut viewport_element = div()
+            .id("reader-viewport")
+            .relative()
+            .size_full()
+            .track_focus(&self.focus)
+            .role(if self.viewport_name.is_some() {
+                Role::Image
+            } else {
+                Role::Group
+            })
+            .aria_label(
+                self.viewport_name
+                    .clone()
+                    .unwrap_or_else(|| "Reader".into()),
+            );
         let size = window.viewport_size();
         let scale = f64::from(window.scale_factor());
         let viewport = Rect::new(
             0.0,
             f64::from(TOOLBAR_HEIGHT) * scale,
-            f64::from(f32::from(size.width)) * scale,
+            f64::from(f32::from(size.width) - panel_width) * scale,
             f64::from(f32::from(size.height)) * scale,
         );
         let mode = self.sizing.selection.mode();
@@ -858,21 +960,26 @@ impl Render for ReaderView {
                 }
             }
             let transition = self.transition(cx);
-            root = if self.frame_revision > 0 && !transition.is_zero() {
-                root.child(content.with_animation(
+            viewport_element = if self.frame_revision > 0 && !transition.is_zero() {
+                viewport_element.child(content.with_animation(
                     ElementId::NamedInteger("page-turn".into(), self.frame_revision),
                     Animation::new(transition),
                     |page, progress| page.opacity(0.92 + 0.08 * progress),
                 ))
             } else {
-                root.child(content)
+                viewport_element.child(content)
             };
         }
+        let mut reader = div()
+            .absolute()
+            .inset_0()
+            .right(px(panel_width))
+            .child(viewport_element);
         if let Some(error) = &appearance.diagnostic {
-            root = root.child(theme_diagnostic(error, ink, appearance.surface()));
+            reader = reader.child(theme_diagnostic(error, ink, appearance.surface()));
         }
         if let Some(status) = &self.status {
-            root = root.child(
+            reader = reader.child(
                 div()
                     .absolute()
                     .top(px(TOOLBAR_HEIGHT))
@@ -885,11 +992,14 @@ impl Render for ReaderView {
                     .child(div().bg(appearance.surface()).p_3().child(status.clone())),
             );
         }
-        root.child(
-            appearance
-                .toolbar(&self.title, &self.progress, cx)
-                .children(self.sort_button(ink, cx)),
-        )
+        root.child(reader)
+            .child(
+                appearance
+                    .toolbar(&self.title, &self.progress, size.width, cx)
+                    .children(self.sort_button(ink, cx))
+                    .children(self.page_list.button(ink, cx)),
+            )
+            .children(self.page_list.render(ink, appearance.surface(), window, cx))
     }
 }
 

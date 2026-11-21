@@ -9,7 +9,7 @@ use std::{
 use async_channel::{Receiver, Sender};
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, ParentElement as _, Role, StatefulInteractiveElement as _,
+    InteractiveElement as _, ParentElement as _, Pixels, Role, StatefulInteractiveElement as _,
     Styled as _, Task, Toggled, Window, div, px, rgba,
 };
 use lt_command::{Argument, Background, CommandId, Invocation};
@@ -196,8 +196,16 @@ impl Appearance {
         .into()
     }
 
-    pub fn toolbar(&self, title: &str, progress: &str, cx: &Context<ReaderView>) -> Div {
+    pub fn toolbar(
+        &self,
+        title: &str,
+        progress: &str,
+        width: Pixels,
+        cx: &Context<ReaderView>,
+    ) -> Div {
         let ink = self.foreground();
+        // The full toolbar must fit the File button, Safe theme heading and Filename order.
+        let compact = width < px(800.0);
         let mut theme = group(
             "theme-controls",
             if self.choice == Choice::Safe {
@@ -205,20 +213,24 @@ impl Appearance {
             } else {
                 "Theme"
             },
+            !compact,
         );
         for button in &self.theme_buttons {
             if !matches!(button.control, Control::Theme(Choice::File)) || self.file.is_some() {
                 theme = theme.child(button.render(self, ink, cx));
             }
         }
-        let mut canvas = group("canvas-controls", "Canvas")
+        let mut canvas = group("canvas-controls", "Canvas", !compact)
             .border_l_1()
             .border_color(ink.opacity(0.22))
             .pl_4();
+        if compact {
+            canvas = canvas.pl_2();
+        }
         for button in &self.canvas_buttons {
             canvas = canvas.child(button.render(self, ink, cx));
         }
-        div()
+        let toolbar = div()
             .absolute()
             .top_0()
             .left_0()
@@ -248,7 +260,12 @@ impl Appearance {
                     .child(div().flex_shrink_0().child(progress.to_owned())),
             )
             .child(theme)
-            .child(canvas)
+            .child(canvas);
+        if compact {
+            toolbar.gap_2().px_3()
+        } else {
+            toolbar
+        }
     }
 }
 
@@ -259,16 +276,20 @@ fn canvas_mode(color: Background) -> BackgroundMode {
     }
 }
 
-fn group(id: &'static str, label: &'static str) -> gpui_kit::Stateful<Div> {
-    div()
+fn group(id: &'static str, label: &'static str, show_heading: bool) -> gpui_kit::Stateful<Div> {
+    let group = div()
         .id(id)
         .role(Role::Group)
         .aria_label(label)
         .flex()
         .flex_shrink_0()
         .items_center()
-        .gap_1()
-        .child(div().mr_1().font_weight(FontWeight::MEDIUM).child(label))
+        .gap_1();
+    if show_heading {
+        group.child(div().mr_1().font_weight(FontWeight::MEDIUM).child(label))
+    } else {
+        group
+    }
 }
 
 impl Button {

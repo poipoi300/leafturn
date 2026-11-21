@@ -8,7 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use lt_core::locator::{PageSelector, Resolution};
+use lt_core::{
+    locator::{PageSelector, Resolution},
+    page_order::PageListing as _,
+};
 use lt_format_api::{Limit, ProviderError};
 use lt_format_host::{
     book::{
@@ -188,6 +191,7 @@ fn zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity() {
     assert_eq!(book.name(0).as_deref(), Some("page 10.png"));
     assert!(book.select(1));
     let prefix = book.order().request(1).unwrap();
+    let provisional = book.listing();
     let saved = book.locator(prefix.handle()).unwrap();
     assert!(book.accepts_completion(prefix));
     assert_eq!(book.decode_request(prefix).unwrap().frame.shape.width, 64);
@@ -204,6 +208,14 @@ fn zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity() {
     assert_eq!(book.resolve(&saved), Resolution::Exact(prefix.handle()));
 
     let later = book.order().request(2).unwrap().handle();
+    let complete = book.listing();
+    assert_eq!(provisional.order().len(), 2);
+    assert_eq!(
+        provisional.label(prefix.handle()).as_deref(),
+        Some("page 2.png")
+    );
+    assert_eq!(provisional.label(later), None);
+    assert_eq!(complete.label(later), complete.label(prefix.handle()));
     let saved_later = book.locator(later).unwrap();
     assert_eq!(
         saved_later.occurrence.selector,
@@ -214,6 +226,7 @@ fn zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity() {
     );
     assert_eq!(book.resolve(&saved_later), Resolution::Exact(later));
     book.sort(PageOrdering::FileName);
+    assert_eq!(complete.order().request(2).unwrap().handle(), later);
     assert_eq!(book.order().ordinal(prefix.handle()), Some(0));
     assert_eq!(book.order().ordinal(later), Some(1));
     book.sort(PageOrdering::FileNameDescending);
@@ -230,6 +243,7 @@ fn zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity() {
     assert!(matches!(book.decode_request(old), Err(BookError::Changed)));
     book.refresh_zip().unwrap();
     assert!(!book.accepts_completion(old));
+    assert_eq!(book.listing().label(later), None);
     assert_eq!(book.selection(), Some(Resolution::Ambiguous));
     assert!(book.locator(old.handle()).is_none());
     assert!(book.select(2));

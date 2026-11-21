@@ -1365,8 +1365,8 @@ source = "NeeView/Command/Commands/ToggleVisiblePageListCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle PageList panel: Toggle visible / hide of the PageList panel."
-tests = []
+expected = "Toggle PageList panel: Toggle visible / hide of the PageList panel. The MVP uses the source-derived P shortcut and tests keyboard opening and focus return. The Windows reference replay remains pending."
+tests = ["test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns"]
 
 [rows.defaults]
 group = "Panel"
@@ -1382,7 +1382,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleVisibleBookmarkList"
@@ -2766,8 +2765,8 @@ source = "NeeView/Command/Commands/JumpPageCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Jump page: Enter the page number and move."
-tests = []
+expected = "Jump page: Enter the page number and move. List activation dispatches the one-based command and returns focus to the reader. The Windows reference replay remains pending."
+tests = ["test:lt-ui::registered_jump_uses_one_based_positions_and_keeps_book_bounds", "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns"]
 
 [rows.defaults]
 group = "Move"
@@ -2781,7 +2780,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.JumpRandomPage"
@@ -18220,7 +18218,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageSortMode.FileName` is accepted wherever upstream stores it and selects the 46.3 behaviour. Managed natural-sort orders are replayed from the source-derived corpus through the folder and ZIP readers. Windows collation capture remains pending."
-tests = ["test:lt-core::book_sort_is_total_and_keeps_the_current_occurrence", "test:lt-core::reader_sort_cycle_skips_every_other_upstream_mode", "test:lt-format-host::replay_sort_natural_corpus", "test:lt-format-host::replay_sort_jp_names", "test:lt-format-host::million_zip64_pages_publish_the_first_hundred_within_the_reader_budget"]
+tests = ["test:lt-core::book_sort_is_total_and_keeps_the_current_occurrence", "test:lt-core::reader_sort_cycle_skips_every_other_upstream_mode", "test:lt-format-host::replay_sort_natural_corpus", "test:lt-format-host::replay_sort_jp_names", "test:lt-format-host::million_zip64_pages_publish_the_first_hundred_within_the_reader_budget", "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns"]
 
 [rows.defaults]
 enum = "PageSortMode"
@@ -18371,7 +18369,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageSortMode.Entry` is accepted wherever upstream stores it and selects the 46.3 behaviour. Managed natural-sort orders are replayed from the source-derived corpus through the folder and ZIP readers. Windows collation capture remains pending."
-tests = ["test:lt-core::book_sort_is_total_and_keeps_the_current_occurrence", "test:lt-core::reader_sort_cycle_skips_every_other_upstream_mode", "test:lt-format-host::replay_sort_natural_corpus", "test:lt-format-host::replay_sort_jp_names", "test:lt-format-host::million_zip64_pages_publish_the_first_hundred_within_the_reader_budget"]
+tests = ["test:lt-core::book_sort_is_total_and_keeps_the_current_occurrence", "test:lt-core::reader_sort_cycle_skips_every_other_upstream_mode", "test:lt-format-host::replay_sort_natural_corpus", "test:lt-format-host::replay_sort_jp_names", "test:lt-format-host::million_zip64_pages_publish_the_first_hundred_within_the_reader_budget", "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns"]
 
 [rows.defaults]
 enum = "PageSortMode"
@@ -19841,8 +19839,8 @@ source = "NeeView/SidePanels/PageList/PageListPanel.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`PageListPanel` can be shown, hidden, docked on either side and floated, and keeps its place in the saved layout under that key."
-tests = []
+expected = "`PageListPanel` can be shown, hidden, docked on either side and floated, and keeps its place in the saved layout under that key. The reader MVP uses a pinned, virtualized list. The Windows selection and reveal replay remains pending."
+tests = ["test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns", "test:lt-ui::a_large_page_list_only_requests_viewport_rows_and_leaves_decoding_idle"]
 
 [rows.defaults]
 
@@ -19850,7 +19848,6 @@ tests = []
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "panel.PlaylistPanel"

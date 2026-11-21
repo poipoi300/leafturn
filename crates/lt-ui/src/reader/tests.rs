@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn page(index: usize) -> LoadedPage {
+pub(super) fn page(index: usize) -> LoadedPage {
     picture(index, 400, 560)
 }
 
@@ -32,7 +32,7 @@ fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
     }
 }
 
-fn indices(view: &ReaderView) -> Vec<usize> {
+pub(super) fn indices(view: &ReaderView) -> Vec<usize> {
     view.visible
         .iter()
         .flatten()
@@ -59,6 +59,39 @@ fn keys_turn_single_pages_and_stop_at_book_ends() {
     window.read(|view, _| assert_eq!(indices(view), [1]));
     window.simulate_keystroke("left");
     window.read(|view, _| assert_eq!(indices(view), [0]));
+}
+
+#[test]
+fn registered_jump_uses_one_based_positions_and_keeps_book_bounds() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((4.try_into().unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    let jump = |number| {
+        CommandId::JumpPage
+            .spec()
+            .invocation(Some(Argument::PageNumber(number)))
+            .unwrap()
+    };
+    window.update(|view, _, _| {
+        assert!(!view.dispatch_jump(sort_invocation(CommandId::TogglePageSort)));
+        assert!(!view.dispatch_jump(jump(0)));
+        assert!(view.dispatch_jump(jump(4)));
+    });
+    window.update(|view, _, _| {
+        assert_eq!(indices(view), [3]);
+        assert!(view.dispatch_jump(jump(2)));
+    });
+    window.update(|view, _, _| {
+        assert_eq!(indices(view), [1]);
+        assert!(view.dispatch_jump(jump(5)));
+    });
+    window.read(|view, _| assert_eq!(indices(view), [1]));
 }
 
 #[test]
@@ -601,6 +634,7 @@ fn sort_commands_keep_the_occurrence_and_decode_in_the_new_order() {
         decode: Listing([0, 1, 2]),
         cache: VecDeque::new(),
         sortable: true,
+        listing: None,
     };
     let spread = loader.load(anchor).frame;
     assert_eq!((spread.first(), spread.last()), (0, 1));

@@ -8,6 +8,7 @@ use std::{
 use lt_core::{
     book_setting::ReadOrder,
     locator::{PageSelector, Resolution},
+    page_order::PageListing as _,
 };
 
 use lt_format_host::book::{
@@ -119,11 +120,14 @@ fn folder_book_excludes_junk_and_keeps_occurrence_identity() {
     };
     let mut book = Book::open_folder(&root, stills(), &options).unwrap();
     let first = book.order().request(0).unwrap().handle();
+    let listing = book.listing();
     assert_eq!(
         book.locator(first).unwrap().occurrence.selector,
         PageSelector::File("chapter 10/cover.png".into())
     );
     book.sort(PageOrdering::FileName);
+    assert_eq!(listing.order().request(0).unwrap().handle(), first);
+    assert_eq!(listing.label(first).as_deref(), Some("cover.png"));
     assert_eq!(
         (0..book.count())
             .map(|i| book.name(i).unwrap())

@@ -1,0 +1,330 @@
+//! The reader's fixed-height, viewport-virtualized page list.
+
+use std::sync::Arc;
+
+use gpui_kit::{
+    AccessibleAction, App, ClickEvent, Context, CursorStyle, Div, ElementId, FocusHandle,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Pixels, Role, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
+    UniformListScrollHandle, Window, div, px, uniform_list,
+};
+use lt_command::{Argument, CommandId, Invocation, ToggleMode};
+use lt_core::page_order::{PageListing, PageRequest};
+
+use super::{ReaderView, TOOLBAR_HEIGHT};
+
+pub(super) const WIDTH: f32 = 296.0;
+const ROW_HEIGHT: f32 = 32.0;
+
+pub(super) struct PageList {
+    pub listing: Option<Arc<dyn PageListing>>,
+    pub open: bool,
+    pub focus: FocusHandle,
+    button_focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    selected: usize,
+    cursor: usize,
+}
+
+impl PageList {
+    pub fn new(cx: &mut Context<ReaderView>) -> Self {
+        Self {
+            listing: None,
+            open: false,
+            focus: cx.focus_handle().tab_stop(true),
+            button_focus: cx.focus_handle().tab_stop(true),
+            scroll: UniformListScrollHandle::new(),
+            selected: 0,
+            cursor: 0,
+        }
+    }
+
+    pub fn follow(&mut self, listing: Option<Arc<dyn PageListing>>, selected: usize) {
+        let same_order = match (&self.listing, &listing) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        self.listing = listing;
+        if !same_order || self.selected != selected {
+            self.selected = selected;
+            self.reveal(selected);
+        }
+    }
+
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<ReaderView>) {
+        self.reveal(self.selected);
+        self.focus.focus(window, cx);
+    }
+
+    fn reveal(&mut self, index: usize) {
+        self.cursor = index;
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+    }
+
+    fn viewport_height(&self) -> Pixels {
+        self.scroll
+            .0
+            .borrow()
+            .last_item_size
+            .map_or(px(0.0), |size| size.item.height)
+    }
+
+    pub fn render(
+        &self,
+        ink: Hsla,
+        surface: Hsla,
+        window: &Window,
+        cx: &Context<ReaderView>,
+    ) -> Option<impl IntoElement> {
+        if !self.open {
+            return None;
+        }
+        let listing = Arc::clone(self.listing.as_ref()?);
+        let count = listing.order().len();
+        let selected = self.selected;
+        let cursor = self.focus.is_focused(window).then_some(self.cursor);
+        let reader = cx.entity().downgrade();
+        let list = uniform_list("page-rows", count, move |range, _, _| {
+            range
+                .map(|index| {
+                    let request = listing
+                        .order()
+                        .request(index)
+                        .expect("visible ordinal is in the order");
+                    let name = listing
+                        .label(request.handle())
+                        .expect("an ordered occurrence has a label");
+                    let name = name.replace(char::is_control, "�");
+                    let selected = index == selected;
+                    let focused = Some(index) == cursor;
+                    let activate = {
+                        let reader = reader.clone();
+                        move |window: &mut Window, cx: &mut App| {
+                            let _ = reader.update(cx, |reader, cx| {
+                                reader.activate_page(index, request, window, cx);
+                            });
+                        }
+                    };
+                    let mut row = div()
+                        .id(ElementId::NamedInteger(
+                            "page-row".into(),
+                            request.handle().key(),
+                        ))
+                        .role(Role::ListBoxOption)
+                        .aria_label(format!("{name}, page {} of {count}", index + 1))
+                        .aria_position_in_set(index + 1)
+                        .aria_size_of_set(count)
+                        .aria_selected(selected)
+                        .cursor(CursorStyle::PointingHand)
+                        .h(px(ROW_HEIGHT))
+                        .w_full()
+                        .px_3()
+                        .gap_3()
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(ink.opacity(if focused { 0.9 } else { 0.0 }))
+                        .bg(ink.opacity(if selected { 0.16 } else { 0.0 }))
+                        .hover(move |style| style.bg(ink.opacity(0.21)))
+                        .on_click({
+                            let activate = activate.clone();
+                            move |_: &ClickEvent, window, cx| activate(window, cx)
+                        })
+                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                            activate(window, cx);
+                        })
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(ink.opacity(0.76))
+                                .child((index + 1).to_string()),
+                        );
+                    if focused {
+                        row = row.aria_active_descendant();
+                    }
+                    row
+                })
+                .collect()
+        })
+        .track_scroll(&self.scroll)
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        Some(
+            div()
+                .id("page-list")
+                .role(Role::ListBox)
+                .aria_label("Page list")
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(ReaderView::page_list_key))
+                .absolute()
+                .top(px(TOOLBAR_HEIGHT))
+                .right_0()
+                .bottom_0()
+                .w(px(WIDTH))
+                .flex()
+                .flex_col()
+                .text_size(px(13.0))
+                .bg(surface)
+                .border_l_1()
+                .border_color(ink.opacity(0.22))
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Page list"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .px_2()
+                        .pb_2()
+                        .child(list),
+                ),
+        )
+    }
+
+    pub fn button(&self, ink: Hsla, cx: &Context<ReaderView>) -> Option<gpui_kit::Stateful<Div>> {
+        self.listing.as_ref()?;
+        let open = self.open;
+        Some(
+            div()
+                .id("toggle-page-list")
+                .track_focus(&self.button_focus)
+                .role(Role::Button)
+                .aria_label("Page list")
+                .aria_expanded(open)
+                .aria_keyshortcuts("P")
+                .cursor(CursorStyle::PointingHand)
+                .flex_shrink_0()
+                .px_2()
+                .h_8()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border_2()
+                .border_color(ink.opacity(0.22))
+                .bg(ink.opacity(if open { 0.16 } else { 0.0 }))
+                .hover(move |style| style.border_color(ink.opacity(0.65)))
+                .focus_visible(move |style| style.border_color(ink))
+                .on_click(cx.listener(|reader, _: &ClickEvent, window, cx| {
+                    reader.dispatch_page_list(toggle(ToggleMode::Toggle), window, cx);
+                }))
+                .child("Pages"),
+        )
+    }
+}
+
+pub(super) fn toggle(mode: ToggleMode) -> Invocation {
+    CommandId::TogglePageList
+        .spec()
+        .invocation(Some(Argument::Toggle(mode)))
+        .expect("page list accepts a toggle")
+}
+
+impl ReaderView {
+    /// Shows, hides or toggles the page list through the registered panel command.
+    pub fn dispatch_page_list(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (CommandId::TogglePageList, Some(Argument::Toggle(mode))) =
+            (command.id(), command.argument())
+        else {
+            return false;
+        };
+        if self.page_list.listing.is_none() {
+            return false;
+        }
+        let open = match mode {
+            ToggleMode::Toggle => !self.page_list.open,
+            ToggleMode::On => true,
+            ToggleMode::Off => false,
+        };
+        if open != self.page_list.open {
+            self.page_list.open = open;
+            if open {
+                self.page_list.focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+        true
+    }
+
+    fn activate_page(
+        &self,
+        index: usize,
+        request: PageRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let jump = CommandId::JumpPage
+            .spec()
+            .invocation(Some(Argument::PageNumber(index + 1)))
+            .expect("page jumps use one-based positions");
+        if self.queue_jump(jump, Some(request)) {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    fn page_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let list = &mut self.page_list;
+        let Some(listing) = &list.listing else { return };
+        let index = list.cursor;
+        let last = listing.order().len() - 1;
+        let next = match event.keystroke.key.as_str() {
+            "up" => index.saturating_sub(1),
+            "down" => (index + 1).min(last),
+            "home" => 0,
+            "end" => last,
+            "pageup" | "pagedown" => {
+                let rows = (list.viewport_height() / px(ROW_HEIGHT)).floor();
+                // The list's height is bounded by the window and the row height is positive.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let step = (rows as usize).max(1);
+                if event.keystroke.key.as_str() == "pageup" {
+                    index.saturating_sub(step)
+                } else {
+                    (index + step).min(last)
+                }
+            }
+            "enter" | "space" => {
+                if !event.is_held {
+                    let request = listing
+                        .order()
+                        .request(index)
+                        .expect("cursor is in the order");
+                    self.activate_page(index, request, window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "escape" => {
+                self.dispatch_page_list(toggle(ToggleMode::Off), window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        };
+        list.reveal(next);
+        cx.notify();
+        cx.stop_propagation();
+    }
+}
+
+#[cfg(test)]
+mod tests;
