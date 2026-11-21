@@ -1,0 +1,12 @@
+{
+  "Format": "NeeView/46.3.0",
+  "Config": {
+    "StartUp": {
+      "IsSplashScreenEnabled": false,
+      "IsRestoreWindowPlacement": false
+    },
+    "Script": {
+      "IsScriptFolderEnabled": true
+    }
+  }
+}

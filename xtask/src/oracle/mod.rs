@@ -1,6 +1,8 @@
 //! Synthetic books and evidence for the NeeView reading oracle.
 
 pub mod fixtures;
+pub mod shot;
+pub mod trace;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,6 +29,24 @@ pub enum Error {
     /// The fixture revision could not be read.
     #[error("could not read the fixture generator revision in {0}")]
     Revision(PathBuf),
+    /// A trace or its associated evidence is invalid.
+    #[error("{0}")]
+    Trace(String),
+    /// A PNG did not yield an unambiguous observation.
+    #[error("{0}")]
+    Shot(String),
+    /// The first observation that differed during replay.
+    #[error("step {step}: {field} differs (expected {expected}, got {actual})")]
+    Mismatch {
+        /// One-based input position.
+        step: usize,
+        /// Field path, including array indices.
+        field: String,
+        /// Recorded value as JSON or `<missing>`.
+        expected: String,
+        /// Replayed value as JSON or `<missing>`.
+        actual: String,
+    },
 }
 
 fn at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {

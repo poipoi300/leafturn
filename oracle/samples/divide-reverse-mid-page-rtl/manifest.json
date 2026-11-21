@@ -1,0 +1,779 @@
+{
+  "schema": "leafturn.oracle.fixtures/1",
+  "generator": "xtask oracle-fixtures c0467026b745f039375b9193f42188c5499c03e6",
+  "books": [
+    {
+      "name": "even-10",
+      "forms": {
+        "folder": {
+          "path": "folder/even-10",
+          "tree_sha256": "7da9291f05f0e5417fc227f801e4657f341e1adcd130b4c82d7c571701a79c70"
+        },
+        "zip": {
+          "path": "zip/even-10.zip",
+          "sha256": "ba2330a267d78072f709006e5f8e18759d855cf572833e0a883d3bcd64a3cb8e"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "823d0bef20a9dc27e0730c687afb3f95eded1a86aa044553c489b94f670c94cd"
+        },
+        {
+          "id": 2,
+          "entry": "002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "004.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        },
+        {
+          "id": 5,
+          "entry": "005.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c510d8a8e2ca5775d00df31993edb80566806deee5f73bf2c1d01fbbada8c6ca"
+        },
+        {
+          "id": 6,
+          "entry": "006.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "205d4dd7d7f339ead88dabac517474c1fd0c6144cff7ff2c919dab1d9391bc2d"
+        },
+        {
+          "id": 7,
+          "entry": "007.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "dec65c93c1419b27c2ce699abbda637b68f167ca8a92408a96555cd2034aeaf7"
+        },
+        {
+          "id": 8,
+          "entry": "008.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c506f851eba30c567e0116931b129b16c3f09b82cc128d3e99712ecd5535c431"
+        },
+        {
+          "id": 9,
+          "entry": "009.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "2f2aea1986d156fab2c7650e36a8efc03eb5f708168fadbf45c6befc69f46d6c"
+        },
+        {
+          "id": 10,
+          "entry": "010.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "fd7d1284ad13f82600ca551bcb3fa875ec2d467eaf091565a5486d52ec534291"
+        }
+      ]
+    },
+    {
+      "name": "odd-9",
+      "forms": {
+        "folder": {
+          "path": "folder/odd-9",
+          "tree_sha256": "b2770a1c3fee89bb774a00f1ba9a21fbf8b94f23efbfb3b56e3cce5918ed7ae1"
+        },
+        "zip": {
+          "path": "zip/odd-9.zip",
+          "sha256": "e05491801eb9acd3f2562b7caeff00caac14604b7a38a4ec982a36116fa6d45e"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "823d0bef20a9dc27e0730c687afb3f95eded1a86aa044553c489b94f670c94cd"
+        },
+        {
+          "id": 2,
+          "entry": "002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "004.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        },
+        {
+          "id": 5,
+          "entry": "005.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c510d8a8e2ca5775d00df31993edb80566806deee5f73bf2c1d01fbbada8c6ca"
+        },
+        {
+          "id": 6,
+          "entry": "006.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "205d4dd7d7f339ead88dabac517474c1fd0c6144cff7ff2c919dab1d9391bc2d"
+        },
+        {
+          "id": 7,
+          "entry": "007.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "dec65c93c1419b27c2ce699abbda637b68f167ca8a92408a96555cd2034aeaf7"
+        },
+        {
+          "id": 8,
+          "entry": "008.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c506f851eba30c567e0116931b129b16c3f09b82cc128d3e99712ecd5535c431"
+        },
+        {
+          "id": 9,
+          "entry": "009.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "2f2aea1986d156fab2c7650e36a8efc03eb5f708168fadbf45c6befc69f46d6c"
+        }
+      ]
+    },
+    {
+      "name": "wide-insert-12",
+      "forms": {
+        "folder": {
+          "path": "folder/wide-insert-12",
+          "tree_sha256": "8d65cc4146f7d8989b72d8e995a19620529eb27acc197930ef8229bef9965b62"
+        },
+        "zip": {
+          "path": "zip/wide-insert-12.zip",
+          "sha256": "953cf037acbe8897376034a5f0a43571023ad281031551089046500966818133"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "823d0bef20a9dc27e0730c687afb3f95eded1a86aa044553c489b94f670c94cd"
+        },
+        {
+          "id": 2,
+          "entry": "002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "004.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        },
+        {
+          "id": 5,
+          "entry": "005.png",
+          "width": 1600,
+          "height": 1200,
+          "sha256": "788056a15282718291b147c392fe09e8846d089b90c2647a2651b213a07ffb88"
+        },
+        {
+          "id": 6,
+          "entry": "006.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "205d4dd7d7f339ead88dabac517474c1fd0c6144cff7ff2c919dab1d9391bc2d"
+        },
+        {
+          "id": 7,
+          "entry": "007.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "dec65c93c1419b27c2ce699abbda637b68f167ca8a92408a96555cd2034aeaf7"
+        },
+        {
+          "id": 8,
+          "entry": "008.png",
+          "width": 1600,
+          "height": 1200,
+          "sha256": "581e269eaf8ceb360ff7f3e1b74a4d61818ba9a2e827c95ca7bc52dddc7442cb"
+        },
+        {
+          "id": 9,
+          "entry": "009.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "2f2aea1986d156fab2c7650e36a8efc03eb5f708168fadbf45c6befc69f46d6c"
+        },
+        {
+          "id": 10,
+          "entry": "010.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "fd7d1284ad13f82600ca551bcb3fa875ec2d467eaf091565a5486d52ec534291"
+        },
+        {
+          "id": 11,
+          "entry": "011.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "7c2a2a320e8ce1fcbdbcb62f982d916b14ff1f00fd120da59a39c9353e9bc68d"
+        },
+        {
+          "id": 12,
+          "entry": "012.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "2f1276ef2b23f331604a7ccf72ab6db922f16c30763f69922f956d7192d1c24a"
+        }
+      ]
+    },
+    {
+      "name": "wide-first-last-6",
+      "forms": {
+        "folder": {
+          "path": "folder/wide-first-last-6",
+          "tree_sha256": "0b5ebfe03c23c6b8461f3afadc704cebe395bc9e59b1408095c42d56937c52e9"
+        },
+        "zip": {
+          "path": "zip/wide-first-last-6.zip",
+          "sha256": "11ce369a222f09c2bd237e91647cd0658a5fbf148812c532286d04c5f478a0e4"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "001.png",
+          "width": 1600,
+          "height": 1200,
+          "sha256": "d2173e59f2bedef36917b110e7bf6e6caa21b328024b81456932ce625b461d28"
+        },
+        {
+          "id": 2,
+          "entry": "002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "004.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        },
+        {
+          "id": 5,
+          "entry": "005.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c510d8a8e2ca5775d00df31993edb80566806deee5f73bf2c1d01fbbada8c6ca"
+        },
+        {
+          "id": 6,
+          "entry": "006.png",
+          "width": 1600,
+          "height": 1200,
+          "sha256": "0fb1e7b82bcb34ff3249f919c95923b2fcdb8b381082409bca0e54724f636f10"
+        }
+      ]
+    },
+    {
+      "name": "landscape-4",
+      "forms": {
+        "folder": {
+          "path": "folder/landscape-4",
+          "tree_sha256": "35c32ef627a00c97b1379859ede559b7d90f50690b2be022ba6b205ba8115086"
+        },
+        "zip": {
+          "path": "zip/landscape-4.zip",
+          "sha256": "c1a494a3ff32bd9b5c8b616124e9d00f7e4c22bafc44c97a922f72cdde700186"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "001.png",
+          "width": 1200,
+          "height": 800,
+          "sha256": "d5a9d38cf3916cbdb69de03f565aae5546a60b575383bbe56ecfb33dc7761cb0"
+        },
+        {
+          "id": 2,
+          "entry": "002.png",
+          "width": 1200,
+          "height": 800,
+          "sha256": "10582b9e32a361c81d3d4e7f12371d69ef371719e4edeace7fd3a8d0e224b6b0"
+        },
+        {
+          "id": 3,
+          "entry": "003.png",
+          "width": 1200,
+          "height": 800,
+          "sha256": "feedf35fa388e490af4f8eb3446370835725a139d06ff98090ff88a9b751434a"
+        },
+        {
+          "id": 4,
+          "entry": "004.png",
+          "width": 1200,
+          "height": 800,
+          "sha256": "7faa3a597182e5685b225c4a5900b8a3728e115159de97ef41be3b3f8c0f12e2"
+        }
+      ]
+    },
+    {
+      "name": "jp-names-8",
+      "forms": {
+        "folder": {
+          "path": "folder/jp-names-8",
+          "tree_sha256": "81cdde20dc3049f8d58ffc55170cb1e08a59fe2e977463fadfd911910d8bdca7"
+        },
+        "zip": {
+          "path": "zip/jp-names-8.zip",
+          "sha256": "fc83537478d98720a3da483bd39839ae1ba6cf2427ab4375e683863a722814a3"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "表紙.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "823d0bef20a9dc27e0730c687afb3f95eded1a86aa044553c489b94f670c94cd"
+        },
+        {
+          "id": 2,
+          "entry": "第１話.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "第２話.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "第10話.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        },
+        {
+          "id": 5,
+          "entry": "第2話.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c510d8a8e2ca5775d00df31993edb80566806deee5f73bf2c1d01fbbada8c6ca"
+        },
+        {
+          "id": 6,
+          "entry": "あとがき.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "205d4dd7d7f339ead88dabac517474c1fd0c6144cff7ff2c919dab1d9391bc2d"
+        },
+        {
+          "id": 7,
+          "entry": "ｶﾊﾞｰ.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "dec65c93c1419b27c2ce699abbda637b68f167ca8a92408a96555cd2034aeaf7"
+        },
+        {
+          "id": 8,
+          "entry": "目次.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c506f851eba30c567e0116931b129b16c3f09b82cc128d3e99712ecd5535c431"
+        }
+      ]
+    },
+    {
+      "name": "sort-corpus-16",
+      "forms": {
+        "folder": {
+          "path": "folder/sort-corpus-16",
+          "tree_sha256": "137fde49ee13acbb54a0afa8839bbe112ea521b27092f2bbafacd24132fe1095"
+        },
+        "zip": {
+          "path": "zip/sort-corpus-16.zip",
+          "sha256": "a3c4d722cd2ed8f3ea5851b5af1bd3652d2a692c4d69c7fbf8ceaa7e316e20e0"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "1.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "823d0bef20a9dc27e0730c687afb3f95eded1a86aa044553c489b94f670c94cd"
+        },
+        {
+          "id": 2,
+          "entry": "01.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "2.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        },
+        {
+          "id": 5,
+          "entry": "10.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c510d8a8e2ca5775d00df31993edb80566806deee5f73bf2c1d01fbbada8c6ca"
+        },
+        {
+          "id": 6,
+          "entry": "a1.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "205d4dd7d7f339ead88dabac517474c1fd0c6144cff7ff2c919dab1d9391bc2d"
+        },
+        {
+          "id": 7,
+          "entry": "A1.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "dec65c93c1419b27c2ce699abbda637b68f167ca8a92408a96555cd2034aeaf7"
+        },
+        {
+          "id": 8,
+          "entry": "a01.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c506f851eba30c567e0116931b129b16c3f09b82cc128d3e99712ecd5535c431"
+        },
+        {
+          "id": 9,
+          "entry": "a2.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "2f2aea1986d156fab2c7650e36a8efc03eb5f708168fadbf45c6befc69f46d6c"
+        },
+        {
+          "id": 10,
+          "entry": "a10.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "fd7d1284ad13f82600ca551bcb3fa875ec2d467eaf091565a5486d52ec534291"
+        },
+        {
+          "id": 11,
+          "entry": "ａ１.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "7c2a2a320e8ce1fcbdbcb62f982d916b14ff1f00fd120da59a39c9353e9bc68d"
+        },
+        {
+          "id": 12,
+          "entry": "page-2.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "2f1276ef2b23f331604a7ccf72ab6db922f16c30763f69922f956d7192d1c24a"
+        },
+        {
+          "id": 13,
+          "entry": "page-10.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "895873d58340a9c94b4415721c359f25bf0c6f4a08c7c30a63373a2a0894bba0"
+        },
+        {
+          "id": 14,
+          "entry": "page_2.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "dae3bd8183b33fb0e857c441b18a4d1e38c71efb2974a554ceebdf218653d62d"
+        },
+        {
+          "id": 15,
+          "entry": "b.PNG",
+          "width": 800,
+          "height": 1200,
+          "sha256": "351c60670de3b930b47807b9efece3ab669081c0449822862fbe314fdb4717ac"
+        },
+        {
+          "id": 16,
+          "entry": "b.png.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "6f9c79f1ae1ddf667b2e17ec768e6a37bbe2b10cac6e9214d1d96fddd6dffd60"
+        }
+      ]
+    },
+    {
+      "name": "dup-names-4",
+      "forms": {
+        "zip": {
+          "path": "zip/dup-names-4.zip",
+          "sha256": "ce4af8a6179e65fd85e1c4b3acc9ba8b192851fcbb685cddea1ba1358a3cd805"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "823d0bef20a9dc27e0730c687afb3f95eded1a86aa044553c489b94f670c94cd"
+        },
+        {
+          "id": 2,
+          "entry": "001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "sub/001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        }
+      ]
+    },
+    {
+      "name": "macosx-junk-5",
+      "forms": {
+        "zip": {
+          "path": "zip/macosx-junk-5.zip",
+          "sha256": "b5d351486fce4973f8b39b43a05d5625b53e8a11a36ea65b3061f58b677c4f32"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "823d0bef20a9dc27e0730c687afb3f95eded1a86aa044553c489b94f670c94cd"
+        },
+        {
+          "id": 2,
+          "entry": "002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "__MACOSX/001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        }
+      ]
+    },
+    {
+      "name": "nested-2x3",
+      "forms": {
+        "folder": {
+          "path": "folder/nested-2x3",
+          "tree_sha256": "0815a928ab4735d9882701269fae4697d5d0e04e6a3c32933c96adbd955a4007"
+        },
+        "zip": {
+          "path": "zip/nested-2x3.zip",
+          "sha256": "cb1afb702b74d7ee1b5bdd32270a5aeb1dc2f0d11e283cab4390daf2a3ade7f8"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "a/book.zip/001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "823d0bef20a9dc27e0730c687afb3f95eded1a86aa044553c489b94f670c94cd"
+        },
+        {
+          "id": 2,
+          "entry": "a/book.zip/002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "a/book.zip/003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "b/book.zip/001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        },
+        {
+          "id": 5,
+          "entry": "b/book.zip/002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c510d8a8e2ca5775d00df31993edb80566806deee5f73bf2c1d01fbbada8c6ca"
+        },
+        {
+          "id": 6,
+          "entry": "b/book.zip/003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "205d4dd7d7f339ead88dabac517474c1fd0c6144cff7ff2c919dab1d9391bc2d"
+        }
+      ]
+    },
+    {
+      "name": "subfolders-9",
+      "forms": {
+        "folder": {
+          "path": "folder/subfolders-9",
+          "tree_sha256": "0b40e844a1746b5df21a5b4dfc9e7928fcfa8b50ab61b03d97e839341a19db28"
+        },
+        "zip": {
+          "path": "zip/subfolders-9.zip",
+          "sha256": "a8a228c33bb567bbab7a53d6ea74b951fa98df90a19fa4ea53399b9da163a64b"
+        }
+      },
+      "pages": [
+        {
+          "id": 1,
+          "entry": "ch1/001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "823d0bef20a9dc27e0730c687afb3f95eded1a86aa044553c489b94f670c94cd"
+        },
+        {
+          "id": 2,
+          "entry": "ch1/002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "d046e8f0ef2d16f45a3452a43313d22f79d4ec5427f64584bfaf078f3b45823c"
+        },
+        {
+          "id": 3,
+          "entry": "ch1/003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c09148175b753437c4d426906539f56a8aeada5e834ad6ca0af3d52a474199db"
+        },
+        {
+          "id": 4,
+          "entry": "ch2/001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "1945a4556edb9446950d5f13d75ad3bf19366e342a211e7c5ab5a82593c52703"
+        },
+        {
+          "id": 5,
+          "entry": "ch2/002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c510d8a8e2ca5775d00df31993edb80566806deee5f73bf2c1d01fbbada8c6ca"
+        },
+        {
+          "id": 6,
+          "entry": "ch2/003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "205d4dd7d7f339ead88dabac517474c1fd0c6144cff7ff2c919dab1d9391bc2d"
+        },
+        {
+          "id": 7,
+          "entry": "ch3/001.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "dec65c93c1419b27c2ce699abbda637b68f167ca8a92408a96555cd2034aeaf7"
+        },
+        {
+          "id": 8,
+          "entry": "ch3/002.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "c506f851eba30c567e0116931b129b16c3f09b82cc128d3e99712ecd5535c431"
+        },
+        {
+          "id": 9,
+          "entry": "ch3/003.png",
+          "width": 800,
+          "height": 1200,
+          "sha256": "2f2aea1986d156fab2c7650e36a8efc03eb5f708168fadbf45c6befc69f46d6c"
+        }
+      ]
+    }
+  ]
+}

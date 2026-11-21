@@ -21,6 +21,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- ledger registered <nextest list>
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
        cargo run -p xtask -- oracle-fixtures [output directory]
+       cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
 
   ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
   ledger check      regenerate in memory and fail if the checked-in files differ
@@ -28,6 +29,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   ledger registered check the ledger's test IDs against `cargo nextest list --message-format json`
   import-dry-run    stage a NeeView profile or backup and print what an import would do
   oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
+  oracle-decode     check capture fingerprints and decode the visible pages to decoded.json
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
 
@@ -139,6 +141,17 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
             report(
                 out,
                 format!("wrote {}", dest.join("manifest.json").display()),
+            )
+        }
+        ["oracle-decode", dir, manifest] => {
+            let dir = root.join(dir);
+            let count = oracle::trace::decode_directory(&dir, &root.join(manifest))?;
+            report(
+                out,
+                format!(
+                    "decoded {count} shot(s) to {}",
+                    dir.join("decoded.json").display()
+                ),
             )
         }
         ["ledger", "generate"] => {

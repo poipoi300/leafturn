@@ -1,0 +1,5 @@
+# The synthetic trace fingerprints these fixture bytes.
+oracle/samples/**/manifest.json text eol=lf
+oracle/samples/**/initial/*.json text eol=lf
+oracle/samples/**/final/*.json text eol=lf
+oracle/cases/*.json text eol=lf
