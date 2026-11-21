@@ -868,3 +868,95 @@ fn a_stuck_worker_does_not_block_rejecting_pinned_demand() {
     let (key, subscribers) = table.reject_pinned(Duration::ZERO, |_| true).unwrap();
     assert_eq!((key, subscribers), (2, vec![reader]));
 }
+
+#[test]
+fn overlapping_retries_never_exceed_the_stuck_worker_caps() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    for mount in 0..3_u32 {
+        on(
+            &mut table,
+            reader,
+            mount,
+            Device::Serial(u64::from(mount)),
+            Group::VisiblePreview,
+        );
+        let work = table.dispatch(Duration::ZERO).unwrap();
+        table.quarantine(work.attempt).unwrap();
+    }
+    // One granted retry may add a fourth stuck worker, so a second is refused
+    // until the first replacement is resolved.
+    assert!(table.retry_device(Device::Serial(0)));
+    assert!(!table.retry_device(Device::Serial(1)));
+    on(
+        &mut table,
+        reader,
+        10,
+        Device::Serial(0),
+        Group::VisiblePreview,
+    );
+    let probe = table.dispatch(Duration::ZERO).unwrap();
+    table.quarantine(probe.attempt).unwrap();
+    assert_eq!(table.blocked_workers(), MAX_BLOCKED_TOTAL);
+    assert!(!table.retry_device(Device::Serial(1)));
+}
+
+#[test]
+fn a_reopened_device_offers_only_the_slots_its_cap_leaves() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    let disk = Device::Local(77);
+    on(&mut table, reader, 20, disk, Group::VisiblePreview);
+    let stuck = table.dispatch(Duration::ZERO).unwrap();
+    table.quarantine(stuck.attempt).unwrap();
+    assert!(table.retry_device(disk));
+    for key in 21..23 {
+        on(&mut table, reader, key, disk, Group::VisiblePreview);
+    }
+    // A disk has two read slots, but one stuck worker leaves room for one more.
+    assert_eq!(table.dispatch(Duration::ZERO).unwrap().key, 21);
+    assert!(
+        table.dispatch(Duration::ZERO).is_none(),
+        "one slot stays closed"
+    );
+}
+
+#[test]
+fn a_quarantined_route_does_not_drop_a_subscriber_with_a_healthy_one() {
+    let mut table = Table::new(Limits::default());
+    let (first, second) = (subscriber(1, 0), subscriber(2, 0));
+    table.advance(first);
+    table.advance(second);
+    on(
+        &mut table,
+        first,
+        1,
+        Device::Serial(1),
+        Group::VisiblePreview,
+    );
+    let stuck = table.dispatch(Duration::ZERO).unwrap();
+    table.quarantine(stuck.attempt).unwrap();
+    // Key 2 wants the stuck mount from one reader and a busy disk from another.
+    let busy = Device::Local(5);
+    let mut running = Vec::new();
+    for key in [3, 4] {
+        on(&mut table, second, key, busy, Group::VisiblePreview);
+        running.push(table.dispatch(Duration::ZERO).unwrap());
+    }
+    on(
+        &mut table,
+        first,
+        2,
+        Device::Serial(1),
+        Group::VisiblePreview,
+    );
+    on(&mut table, second, 2, busy, Group::VisiblePreview);
+    assert!(table.dispatch(Duration::ZERO).is_none());
+    assert_eq!(table.reject_quarantined(), Some((2, vec![first])));
+    assert_eq!(table.reject_quarantined(), None);
+    // The second reader's demand survived and runs once the disk has a slot.
+    table.complete(running.remove(0).attempt, Duration::ZERO, None);
+    assert_eq!(table.dispatch(Duration::ZERO).unwrap().key, 2);
+}

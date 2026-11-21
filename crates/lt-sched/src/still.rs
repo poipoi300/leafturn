@@ -660,8 +660,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     .values()
                     .filter(|active| !active.blocked && active.device == work.device)
                     .count();
-                if self.is_quarantined(work.device)
-                    || reads >= work.device.slots()
+                if reads >= self.device_slots(work.device)
                     || occupied + work.cpu > self.limits.workers
                     || work.bytes.input > self.limits.input - self.input
                     || work.bytes.scratch > self.limits.scratch - self.scratch
@@ -889,6 +888,20 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         })
     }
 
+    /// Read slots a device offers now. A mount with stuck workers offers
+    /// none until a retry opens it, and then only as many as would keep its
+    /// stuck workers within [`MAX_BLOCKED_PER_DEVICE`] if every execution
+    /// started on it got stuck too.
+    fn device_slots(&self, device: Device) -> usize {
+        match self.quarantine.get(&device) {
+            None => device.slots(),
+            Some(record) if record.open => device
+                .slots()
+                .min(MAX_BLOCKED_PER_DEVICE.saturating_sub(record.blocked)),
+            Some(_) => 0,
+        }
+    }
+
     /// Whether the mount takes no new work because a worker is stuck on it.
     pub fn is_quarantined(&self, device: Device) -> bool {
         self.quarantine
@@ -907,23 +920,32 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     /// stuck anywhere, so a mount that never answers cannot consume threads
     /// without limit. Returns whether work for the mount may now start.
     pub fn retry_device(&mut self, device: Device) -> bool {
-        let total = self.blocked_workers();
+        // A mount that is open may still get one more worker stuck, so
+        // count it against the total before another retry is granted.
+        let committed = self.blocked_workers()
+            + self
+                .quarantine
+                .values()
+                .filter(|record| record.open)
+                .count();
         let Some(record) = self.quarantine.get_mut(&device) else {
             return true;
         };
         if record.open {
             return true;
         }
-        if record.blocked >= MAX_BLOCKED_PER_DEVICE || total >= MAX_BLOCKED_TOTAL {
+        if record.blocked >= MAX_BLOCKED_PER_DEVICE || committed >= MAX_BLOCKED_TOTAL {
             return false;
         }
         record.open = true;
         true
     }
 
-    /// Takes a queued job off a quarantined mount, so its subscribers can be
-    /// told at once instead of waiting behind a read that may never return.
-    /// Call after dispatch has exhausted runnable work.
+    /// Takes the demand that waits on a quarantined mount, so its
+    /// subscribers can be told at once instead of waiting behind a read that
+    /// may never return. A job another subscriber can still run on a healthy
+    /// device stays queued for them. Call after dispatch has exhausted
+    /// runnable work.
     pub fn reject_quarantined(&mut self) -> Option<(K, Vec<Subscriber>)> {
         let row = self.jobs.iter().position(|job| {
             job.attempt.is_none()
@@ -932,14 +954,32 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     .iter()
                     .any(|interest| self.is_quarantined(interest.work.device))
         })?;
-        let job = self.remove_job(row);
-        Some((
-            job.key,
-            job.subscribers
-                .into_iter()
-                .map(|interest| interest.id)
-                .collect(),
-        ))
+        let blocked: Vec<bool> = self.jobs[row]
+            .subscribers
+            .iter()
+            .map(|interest| self.is_quarantined(interest.work.device))
+            .collect();
+        if blocked.iter().all(|&blocked| blocked) {
+            let job = self.remove_job(row);
+            return Some((
+                job.key,
+                job.subscribers
+                    .into_iter()
+                    .map(|interest| interest.id)
+                    .collect(),
+            ));
+        }
+        let job = &mut self.jobs[row];
+        let mut flags = blocked.into_iter();
+        let mut refused = Vec::new();
+        job.subscribers.retain(|interest| {
+            let drop = flags.next().expect("one flag per subscriber");
+            if drop {
+                refused.push(interest.id);
+            }
+            !drop
+        });
+        Some((job.key.clone(), refused))
     }
 
     fn next_serial(&mut self) -> u64 {
