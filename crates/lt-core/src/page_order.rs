@@ -64,36 +64,38 @@ impl PageRequest {
 #[derive(Clone, Debug)]
 pub struct PageOrder {
     revision: PageGeneration,
-    pages: Arc<[PageHandle]>,
+    generation: PageGeneration,
+    slots: Arc<Vec<u32>>,
 }
 
 impl PageOrder {
     /// Publishes a new order over existing handles.
     #[must_use]
-    pub fn new(pages: Vec<PageHandle>) -> Self {
+    pub fn new(generation: PageGeneration, slots: Vec<u32>) -> Self {
         Self {
             revision: PageGeneration::fresh(),
-            pages: pages.into(),
+            generation,
+            slots: Arc::new(slots),
         }
     }
 
     /// Number of occurrences in this order.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.pages.len()
+        self.slots.len()
     }
 
     /// Whether the order contains any occurrences.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+        self.slots.is_empty()
     }
 
     /// Converts an ordinal in this revision to an asynchronous request.
     #[must_use]
     pub fn request(&self, index: usize) -> Option<PageRequest> {
-        self.pages.get(index).map(|&handle| PageRequest {
-            handle,
+        self.slots.get(index).map(|&slot| PageRequest {
+            handle: self.generation.handle(slot),
             order: self.revision,
         })
     }
@@ -101,7 +103,22 @@ impl PageOrder {
     /// The current ordinal of a handle, if it is visible in this order.
     #[must_use]
     pub fn ordinal(&self, handle: PageHandle) -> Option<usize> {
-        self.pages.iter().position(|page| *page == handle)
+        let slot = self.generation.slot(handle)?;
+        self.slots
+            .iter()
+            .position(|&current| current as usize == slot)
+    }
+
+    /// Heap bytes reserved for the traversal slots, shared by all clones.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<u32>()
+    }
+
+    /// Permutes existing slots and publishes a new traversal revision.
+    pub fn reorder(&mut self, compare: impl FnMut(&u32, &u32) -> std::cmp::Ordering) {
+        Arc::make_mut(&mut self.slots).sort_unstable_by(compare);
+        self.revision = PageGeneration::fresh();
     }
 
     /// Whether this order issued the request.

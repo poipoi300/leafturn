@@ -50,6 +50,23 @@ impl FileSource {
         Ok(metadata_stamp(&Metadata::from_file(&self.file)?))
     }
 
+    /// Samples the object currently named by a local file path, including its ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from accessing the path or its metadata.
+    pub fn path_stamp(path: &Path) -> io::Result<FileStamp> {
+        use cap_std::{ambient_authority, fs::Dir};
+
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let directory =
+            Dir::open_ambient_dir(parent.unwrap_or(Path::new(".")), ambient_authority())?;
+        Ok(metadata_stamp(&directory.metadata(name)?))
+    }
+
     /// Wraps an already open file.
     ///
     /// # Errors

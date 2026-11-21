@@ -36,6 +36,10 @@ impl FileSource {
         Self { inner }
     }
 
+    pub(crate) const fn local(&self) -> &lt_source::FileSource {
+        &self.inner
+    }
+
     /// Evidence captured when the file was opened.
     #[must_use]
     pub const fn stamp(&self) -> lt_core::locator::FileStamp {

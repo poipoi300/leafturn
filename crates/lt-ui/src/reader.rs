@@ -46,6 +46,32 @@ enum Command {
 
 type PageResult = Result<LoadedPage, String>;
 
+/// Background page access for a reader, optionally with a provisional first listing.
+pub trait PageLoader: Send + 'static {
+    /// Loads a page at its ordinal in the current listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error to display for this page.
+    fn decode(&mut self, index: usize) -> Result<LoadedPage, String>;
+
+    /// Publishes the complete listing after the initial frame. Returns the
+    /// final count and where the provisional first page now appears.
+    ///
+    /// # Errors
+    ///
+    /// Returns a book-level error when the listing fails.
+    fn finish_listing(&mut self) -> Result<Option<(NonZeroUsize, usize)>, String> {
+        Ok(None)
+    }
+}
+
+impl<F: FnMut(usize) -> PageResult + Send + 'static> PageLoader for F {
+    fn decode(&mut self, index: usize) -> PageResult {
+        self(index)
+    }
+}
+
 // NeeView's PageContent.DefaultSize is the initial fallback for a page
 // whose decoder supplies no dimensions.
 const FAILED_PAGE_SIZE: (u32, u32) = (480, 640);
@@ -63,7 +89,7 @@ struct FrameLoader<F> {
     cache: VecDeque<(usize, PageResult)>,
 }
 
-impl<F: FnMut(usize) -> PageResult> FrameLoader<F> {
+impl<F: PageLoader> FrameLoader<F> {
     fn load(&mut self, anchor: FrameAnchor) -> LoadedFrame {
         let Self {
             count,
@@ -71,9 +97,10 @@ impl<F: FnMut(usize) -> PageResult> FrameLoader<F> {
             decode,
             cache,
         } = self;
+        let mut decode = |index| decode.decode(index);
         let frame =
             PageFrame::resolve_display(anchor, *count, &options.book, options.frames, |index| {
-                let dimensions = match cached_page(cache, decode, index) {
+                let dimensions = match cached_page(cache, &mut decode, index) {
                     Ok(page) => {
                         let pyramid = page.sprites.pyramid();
                         (
@@ -91,7 +118,7 @@ impl<F: FnMut(usize) -> PageResult> FrameLoader<F> {
             .map(|placement| {
                 (
                     placement,
-                    cached_page(cache, decode, placement.index).clone(),
+                    cached_page(cache, &mut decode, placement.index).clone(),
                 )
             })
             .collect();
@@ -227,6 +254,20 @@ impl ReaderView {
     where
         F: FnMut(usize) -> Result<LoadedPage, String> + Send + 'static,
     {
+        Self::with_loader(title, options, open, window, cx)
+    }
+
+    /// Opens a reader with a loader that can publish a completed listing.
+    pub fn with_loader<F>(
+        title: String,
+        options: ReaderOptions,
+        open: impl FnOnce() -> Result<(NonZeroUsize, F), String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self
+    where
+        F: PageLoader,
+    {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         window.set_window_title(&title);
@@ -248,23 +289,42 @@ impl ReaderView {
                 options,
                 cache: VecDeque::new(),
             };
-            let mut anchor = FrameAnchor::at(0);
-            loop {
-                let loaded = loader.load(anchor);
-                let frame = loaded.frame;
-                if completed.send(Ok(loaded)).await.is_err() {
-                    return;
+            let preview = loader.load(FrameAnchor::at(0));
+            let mut frame = preview.frame;
+            if completed.send(Ok(preview)).await.is_err() {
+                return;
+            }
+            match loader.decode.finish_listing() {
+                Ok(Some((count, index))) => {
+                    loader.count = count;
+                    loader.cache.clear();
+                    let loaded = loader.load(FrameAnchor::at(index));
+                    frame = loaded.frame;
+                    if completed.send(Ok(loaded)).await.is_err() {
+                        return;
+                    }
                 }
+                Ok(None) => {}
+                Err(error) => {
+                    loader.cache.clear();
+                    if completed.send(Err(error)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            loop {
                 // Every step uses the result of the previous command. This matters
                 // when a shift or a direction change regroups a spread.
-                loop {
-                    let Ok(command) = input.recv().await else {
-                        return;
-                    };
-                    if let Some(next) = loader.command(frame, command) {
-                        anchor = next;
-                        break;
-                    }
+                let Ok(command) = input.recv().await else {
+                    return;
+                };
+                let Some(next) = loader.command(frame, command) else {
+                    continue;
+                };
+                let loaded = loader.load(next);
+                frame = loaded.frame;
+                if completed.send(Ok(loaded)).await.is_err() {
+                    return;
                 }
             }
         })

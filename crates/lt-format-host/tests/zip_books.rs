@@ -1,0 +1,373 @@
+//! ZIP and CBZ through the reader's bounded directory and page decode path.
+
+use std::{
+    fs,
+    io::{BufWriter, Cursor},
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use lt_core::locator::{PageSelector, Resolution};
+use lt_format_api::{Limit, ProviderError};
+use lt_format_host::{
+    book::{Book, BookError, MEMBER_BYTES, PageOrdering, ZipOptions},
+    registry::{Executor, Registration, Registry},
+};
+use lt_provider_zip::{
+    DEFAULT_INDEX_BUDGET, Encoding, NamePolicy, ZipError,
+    builder::{MemberSpec, Storage, Zip64, ZipBuilder},
+    locate_directory,
+};
+
+const PNG: &[u8] = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
+const WIDE: &[u8] = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-64-adam7.png");
+const SJIS: &[u8] = b"\x89\xe6\x91\x9c.png"; // 画像.png in Windows-31J.
+
+fn stills() -> Registry {
+    let mut registry = Registry::default();
+    registry
+        .register(Registration {
+            provider: Box::new(lt_png::PngProvider::default()),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+    registry
+}
+
+fn local_zip(path: &Path, options: &ZipOptions) -> Book {
+    Book::open_zip(path, stills(), options).unwrap()
+}
+
+fn fixture(members: impl IntoIterator<Item = (MemberSpec<'static>, &'static [u8])>) -> Vec<u8> {
+    let mut zip = ZipBuilder::new(Cursor::new(Vec::new()));
+    for (spec, bytes) in members {
+        zip.add(spec, bytes).unwrap();
+    }
+    zip.finish(b"", Zip64::Always).unwrap().into_inner()
+}
+
+#[test]
+fn zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.CBZ");
+    let duplicate = MemberSpec {
+        zip64: Zip64::Always,
+        ..MemberSpec::stored(b"page 2.png")
+    };
+    let filler = (0..98).map(|_| (MemberSpec::stored(b"note.txt"), b"".as_slice()));
+    let bytes = fixture(
+        [(MemberSpec::stored(b"page 10.png"), PNG), (duplicate, WIDE)]
+            .into_iter()
+            .chain(filler)
+            .chain([(duplicate, WIDE)]),
+    );
+    fs::write(&path, &bytes).unwrap();
+    assert!(locate_directory(bytes.as_slice()).unwrap().zip64);
+    let mut book = local_zip(&path, &ZipOptions::default());
+    assert_eq!(book.count(), 2);
+    assert_eq!(book.name(0).as_deref(), Some("page 10.png"));
+    assert!(book.select(1));
+    let prefix = book.order().request(1).unwrap();
+    let saved = book.locator(prefix.handle()).unwrap();
+    assert!(book.accepts_completion(prefix));
+    assert_eq!(book.decode_request(prefix).unwrap().frame.shape.width, 64);
+
+    assert!(book.finish_listing().unwrap());
+    assert!(!book.finish_listing().unwrap());
+    assert_eq!(book.count(), 3);
+    assert_eq!(book.active(), Some(prefix.handle()));
+    assert!(!book.accepts_completion(prefix));
+    assert!(matches!(
+        book.decode_request(prefix),
+        Err(BookError::Changed)
+    ));
+    assert_eq!(book.resolve(&saved), Resolution::Exact(prefix.handle()));
+
+    let later = book.order().request(2).unwrap().handle();
+    let saved_later = book.locator(later).unwrap();
+    assert_eq!(
+        saved_later.occurrence.selector,
+        PageSelector::Member {
+            raw_name: Arc::from(b"page 2.png".as_slice()),
+            duplicate: 1
+        },
+    );
+    assert_eq!(book.resolve(&saved_later), Resolution::Exact(later));
+    book.sort(PageOrdering::FileName);
+    assert_eq!(book.order().ordinal(prefix.handle()), Some(0));
+    assert_eq!(book.order().ordinal(later), Some(1));
+    book.sort(PageOrdering::FileNameDescending);
+    assert_eq!(book.order().ordinal(later), Some(2));
+    book.sort(PageOrdering::Entry);
+    let old = book.order().request(1).unwrap();
+    assert_eq!(old.handle(), prefix.handle());
+    book.refresh_zip().unwrap();
+    assert!(book.accepts_completion(old));
+
+    let replacement = dir.path().join("replacement.cbz");
+    fs::write(&replacement, &bytes).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert!(matches!(book.decode_request(old), Err(BookError::Changed)));
+    book.refresh_zip().unwrap();
+    assert!(!book.accepts_completion(old));
+    assert_eq!(book.selection(), Some(Resolution::Ambiguous));
+    assert!(book.locator(old.handle()).is_none());
+    assert!(book.select(2));
+    assert_eq!(book.decode(2).unwrap().frame.shape.width, 64);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn zip_reader_applies_name_policy_and_surfaces_typed_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("names.zip");
+    let flagged = MemberSpec {
+        utf8_flag: true,
+        storage: Storage::Deflated,
+        ..MemberSpec::stored("漫画.png".as_bytes())
+    };
+    let valid = MemberSpec::stored("é.png".as_bytes());
+    let sjis = MemberSpec::stored(SJIS);
+    let page = MemberSpec::stored(b"page.png");
+    let windows_1252 = MemberSpec::stored(b"caf\xe9.png");
+    let names = |policy, expected: &[&str]| {
+        let options = ZipOptions {
+            names: policy,
+            ..ZipOptions::default()
+        };
+        let book = local_zip(&path, &options);
+        let actual: Vec<_> = (0..book.count()).map(|i| book.name(i).unwrap()).collect();
+        assert_eq!(actual, expected);
+    };
+    let japanese = Encoding::for_label(b"shift_jis").unwrap();
+    let auto = NamePolicy::Auto { fallback: japanese };
+    fs::write(&path, fixture([(flagged, PNG), (valid, PNG)])).unwrap();
+    names(auto, &["漫画.png", "é.png"]);
+    fs::write(&path, fixture([(flagged, PNG), (valid, PNG), (sjis, PNG)])).unwrap();
+    for policy in [auto, NamePolicy::Legacy(japanese)] {
+        names(policy, &["漫画.png", "ﾃｩ.png", "画像.png"]);
+    }
+    names(NamePolicy::Utf8, &["漫画.png", "é.png", "�摜.png"]);
+    fs::write(&path, fixture([(windows_1252, PNG)])).unwrap();
+    let default_book = local_zip(&path, &ZipOptions::default());
+    assert_eq!(default_book.name(0).as_deref(), Some("café.png"));
+
+    let mut bytes = fixture([
+        (flagged, PNG),
+        (MemberSpec::stored(b"bad.png"), PNG),
+        (MemberSpec::stored(b"password.png"), PNG),
+        (MemberSpec::stored(b"method.png"), PNG),
+        (page, WIDE),
+    ]);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    let central: Vec<_> = bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(at, signature)| (signature == b"PK\x01\x02").then_some(at))
+        .collect();
+    assert_eq!(central.len(), 5);
+    bytes[central[1] + 16] ^= 1; // CRC.
+    bytes[central[2] + 8] |= 1; // Encryption.
+    bytes[central[3] + 10] = 9; // Deflate64.
+    fs::write(&path, &bytes).unwrap();
+    let mut book = local_zip(&path, &ZipOptions::default());
+    assert_eq!(book.count(), 5);
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
+    assert!(matches!(
+        book.decode(1),
+        Err(BookError::Zip(ZipError::Corrupt(_)))
+    ));
+    assert!(matches!(
+        book.decode(2),
+        Err(BookError::Zip(ZipError::PasswordRequired))
+    ));
+    assert!(
+        matches!(book.decode(3), Err(BookError::Zip(ZipError::Unsupported(method))) if method == "compression method 9")
+    );
+    assert_eq!(book.decode(4).unwrap().frame.shape.width, 64);
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
+    drop(book);
+
+    for (bad, error) in [
+        (b"not a ZIP".as_slice(), "not_zip"),
+        (
+            &bytes[..usize::try_from(location.offset).unwrap()],
+            "truncated",
+        ),
+    ] {
+        fs::write(&path, bad).unwrap();
+        let result = Book::open_zip(&path, stills(), &ZipOptions::default());
+        assert!(match error {
+            "not_zip" => matches!(result, Err(BookError::Zip(ZipError::NotZip))),
+            _ => matches!(result, Err(BookError::Zip(ZipError::Truncated(_)))),
+        });
+    }
+    bytes[central[0]] = 0;
+    fs::write(&path, bytes).unwrap();
+    assert!(matches!(
+        Book::open_zip(&path, stills(), &ZipOptions::default()),
+        Err(BookError::Zip(ZipError::Corrupt(_))),
+    ));
+
+    let mut large = ZipBuilder::new(Cursor::new(Vec::<u8>::new()));
+    large
+        .add_hole(page, u64::from(MEMBER_BYTES) + 1, 0)
+        .unwrap();
+    fs::write(&path, large.finish(b"", Zip64::Auto).unwrap().into_inner()).unwrap();
+    assert!(matches!(
+        local_zip(&path, &ZipOptions::default()).decode(0),
+        Err(BookError::Provider(ProviderError::LimitExceeded(
+            Limit::OutputBytes
+        )))
+    ));
+}
+
+#[test]
+fn auto_reapplies_filtering_and_preserves_the_first_page_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auto.cbz");
+    let alias = MemberSpec::stored(b"\xc2\x95\\__MACOSX/page.png");
+    let bytes = fixture(
+        [(alias, WIDE), (MemberSpec::stored(b"first.png"), PNG)]
+            .into_iter()
+            .chain((0..98).map(|_| (MemberSpec::stored(b"note.txt"), b"".as_slice())))
+            .chain([(MemberSpec::stored(SJIS), PNG)]),
+    );
+    fs::write(&path, bytes).unwrap();
+    let mut book = local_zip(
+        &path,
+        &ZipOptions {
+            names: NamePolicy::Auto {
+                fallback: Encoding::for_label(b"shift_jis").unwrap(),
+            },
+            ..ZipOptions::default()
+        },
+    );
+    assert_eq!(book.count(), 1);
+    assert!(book.select(0));
+    let first = book.active().unwrap();
+    assert!(book.finish_listing().unwrap());
+    assert_eq!(book.count(), 3);
+    assert_eq!(book.order().ordinal(first), Some(1));
+    assert_eq!(book.active(), Some(first));
+    assert_eq!(book.name(2).as_deref(), Some("画像.png"));
+}
+
+#[test]
+fn listing_searches_past_non_pages_and_rejects_a_changed_or_corrupt_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.cbz");
+    let irrelevant = MemberSpec::stored(b"note.txt");
+    let page = MemberSpec::stored(b"page.png");
+    let build = |first| {
+        fixture(
+            std::iter::once((first, PNG))
+                .chain((0..100).map(|_| (irrelevant, b"".as_slice())))
+                .chain([(page, WIDE), (MemberSpec::stored(b"tail.png"), PNG)]),
+        )
+    };
+    fs::write(&path, fixture([(irrelevant, PNG)])).unwrap();
+    assert!(matches!(
+        Book::open_zip(&path, stills(), &ZipOptions::default()),
+        Err(BookError::Empty)
+    ));
+    fs::write(&path, build(irrelevant)).unwrap();
+    let mut book = local_zip(&path, &ZipOptions::default());
+    assert_eq!(book.count(), 1);
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 64);
+    assert!(book.finish_listing().unwrap());
+    assert_eq!(book.count(), 2);
+    drop(book);
+
+    let mut bytes = build(page);
+    fs::write(&path, &bytes).unwrap();
+    let mut book = local_zip(&path, &ZipOptions::default());
+    let last = bytes
+        .windows(4)
+        .rposition(|signature| signature == b"PK\x01\x02")
+        .unwrap();
+    bytes[last] = 0;
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(book.finish_listing(), Err(BookError::Changed)));
+    let mut book = local_zip(&path, &ZipOptions::default());
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
+    assert!(matches!(
+        book.finish_listing(),
+        Err(BookError::Zip(ZipError::Corrupt(_)))
+    ));
+    fs::remove_file(&path).unwrap();
+    assert!(matches!(book.decode(0), Err(BookError::Changed)));
+
+    let mut bytes = build(irrelevant);
+    let tail = bytes
+        .windows(4)
+        .rposition(|signature| signature == b"PK\x01\x02")
+        .unwrap();
+    bytes[tail] = 0;
+    fs::write(&path, bytes).unwrap();
+    let mut book = local_zip(&path, &ZipOptions::default());
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 64);
+    assert!(matches!(
+        book.finish_listing(),
+        Err(BookError::Zip(ZipError::Corrupt(_)))
+    ));
+}
+
+#[test]
+fn a_replacement_archive_without_pages_fails_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.cbz");
+    fs::write(&path, fixture([(MemberSpec::stored(b"page.png"), PNG)])).unwrap();
+    let mut book = local_zip(&path, &ZipOptions::default());
+    fs::write(
+        &path,
+        fixture([(MemberSpec::stored(b"note.txt"), b"".as_slice())]),
+    )
+    .unwrap();
+    assert!(matches!(book.refresh_zip(), Err(BookError::Empty)));
+    assert_eq!(book.count(), 1);
+    assert!(matches!(book.decode(0), Err(BookError::Changed)));
+}
+
+#[test]
+fn million_zip64_pages_publish_the_first_hundred_within_the_reader_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("million.cbz");
+    const ENTRIES: usize = 1_000_000;
+    let mut zip = ZipBuilder::new(BufWriter::new(fs::File::create(&path).unwrap()));
+    for index in 0..ENTRIES {
+        let name = format!("volume/chapter/page-{index:08}.png");
+        assert_eq!(name.len(), 32);
+        let body = if index == 0 { PNG } else { b"" };
+        zip.add(MemberSpec::stored(name.as_bytes()), body).unwrap();
+    }
+    zip.finish(b"", Zip64::Auto).unwrap().into_inner().unwrap();
+
+    let options = ZipOptions::default();
+    let registry = stills();
+    let start = Instant::now();
+    let mut book = Book::open_zip(&path, registry, &options).unwrap();
+    let first = start.elapsed();
+    assert_eq!(book.count(), 100);
+    assert_eq!(
+        book.name(99).as_deref(),
+        Some("volume/chapter/page-00000099.png")
+    );
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
+    assert!(first <= Duration::from_millis(500), "prefix {first:?}");
+    assert!(book.finish_listing().unwrap());
+    assert_eq!(book.count(), ENTRIES);
+    let metadata = book.zip_metadata_bytes().unwrap();
+    assert!(metadata <= DEFAULT_INDEX_BUDGET, "{metadata} bytes");
+    assert!(metadata + book.order().resident_bytes() > DEFAULT_INDEX_BUDGET);
+    let original = book.order().request(0).unwrap();
+    book.sort(PageOrdering::FileName);
+    assert!(!book.order().owns(original));
+    assert_eq!(book.order().request(0).unwrap().handle(), original.handle());
+    assert_eq!(book.zip_metadata_bytes(), Some(metadata));
+    eprintln!(
+        "ZIP64 reader: first 100 {first:?}, {ENTRIES} pages, {metadata} resident metadata bytes"
+    );
+}

@@ -1114,4 +1114,18 @@ ids = ["archive.ZipArchive"]
 tests = [
     "test:lt-core::locator_resolution_refuses_ambiguous_matches",
     "test:lt-format-host::cbz_follows_central_directory_order_and_decodes_each_duplicate",
+    "test:lt-format-host::zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity",
+    "test:lt-format-host::zip_reader_applies_name_policy_and_surfaces_typed_errors",
 ]
+
+[[rules]]
+ids = ["mode.PageType.Archive"]
+tests = ["test:lt-format-host::zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity"]
+
+[[rules]]
+ids = ["cfg.Archive.Zip.Encoding"]
+tests = ["test:lt-format-host::zip_reader_applies_name_policy_and_surfaces_typed_errors"]
+
+[[rules]]
+ids = ["cfg.Archive.Zip.IsEnabled", "cfg.Archive.Zip.SupportFileTypes"]
+tests = ["test:lt-app::zip_options_choose_the_archive_extensions_and_name_policy"]

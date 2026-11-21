@@ -26,6 +26,8 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
 - `crates/lt-core/src/spread.rs` follows frame composition, sizing and navigation
   from `NeeView/PageFrames/` and `NeeView/Book/PageRange.cs`.
 - `crates/lt-ui/src/reader.rs` uses the page size fallback from `NeeView/Page/PageContent.cs`.
+- ZIP directory order and filename policy follow `NeeView/Archiver/ZipArchive.cs`
+  and `NeeView/Config/ZipArchiveConfig.cs`. Leafturn defaults to Auto.
 - `crates/lt-settings/src/neeview/` reimplements the save-file readers and version migrations
   (`NeeView/SaveData/`, `NeeView/Config/`, `NeeView/Book/BookMemento.cs`, `NeeView/Playlist/`,
   `NeeView/Command/`); each module names the upstream files it follows.

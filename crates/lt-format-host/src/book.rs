@@ -1,6 +1,6 @@
 //! Dispatches folder files, loose images and archive members through still-image providers.
 
-use std::{collections::HashMap, ffi::OsStr, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, ffi::OsStr, path::Path, sync::Arc};
 
 use encoding_rs::Encoding;
 use lt_core::{
@@ -16,13 +16,18 @@ use lt_format_api::{
     DecodeRequest, DecodeTarget, EntryKind, Frame, FrameBuf, Limit, MediaClass, OutputContract,
     ProviderError, Session,
 };
+use lt_provider_zip::{ZipError, ZipProvider};
 use lt_source::{FolderSnapshot, SnapshotError};
 use regex::{RegexSet, RegexSetBuilder};
 
 pub use lt_source::{FolderLimits, FolderRecursion};
+use zip::ZipBook;
+pub use zip::ZipOptions;
+
+mod zip;
 
 use crate::{
-    registry::{OpenFailure, Registry},
+    registry::{Executor, OpenAttempt, OpenFailure, Registry},
     source::{FileSource, MemorySource},
 };
 
@@ -49,6 +54,9 @@ pub enum BookError {
     /// The provider could not complete the operation.
     #[error(transparent)]
     Provider(#[from] ProviderError),
+    /// A ZIP archive or member failed validation.
+    #[error(transparent)]
+    Zip(#[from] ZipError),
     /// An archive has no entries with an installed still-image extension.
     #[error("the archive has no supported image pages")]
     Empty,
@@ -122,6 +130,7 @@ struct Page {
 }
 
 enum Contents {
+    Zip(Box<ZipBook>),
     Archive {
         session: Box<dyn Session>,
         source: Arc<FileSource>,
@@ -181,8 +190,35 @@ impl Book {
                 PageOrdering::Entry,
             ));
         }
-        let (_, mut session) =
-            archives.open(name.to_str(), || Box::new(ArcFile(Arc::clone(&source))))?;
+        let zip_names = archives.zip_names;
+        let (_, contents) = archives.open_using(
+            name.to_str(),
+            || Box::new(ArcFile(Arc::clone(&source))),
+            |candidate, provider, provider_source| {
+                if let Some(policy) = zip_names
+                    && candidate.id == ZipProvider::ID
+                    && candidate.executor == Executor::Builtin
+                {
+                    let zip = ZipBook::open(&root, Arc::clone(&source), policy, &stills)
+                        .map_err(OpenAttempt::Terminal)?;
+                    return Ok(Contents::Zip(Box::new(zip)));
+                }
+                let session = provider
+                    .open(provider_source)
+                    .map_err(OpenAttempt::Provider)?;
+                Ok(Contents::Archive {
+                    session,
+                    source: Arc::clone(&source),
+                })
+            },
+        )?;
+        let Contents::Archive {
+            mut session,
+            source,
+        } = contents
+        else {
+            return Self::from_zip(root, stills, contents);
+        };
         let pages = list_pages(&mut *session, &stills, &FolderOptions::default().exclusions)?;
         if source.current_stamp()? != root.stamp {
             return Err(BookError::Changed);
@@ -217,6 +253,74 @@ impl Book {
             pages,
             PageOrdering::FileName,
         ))
+    }
+
+    /// Opens the built-in ZIP reader with a directory-order preview.
+    /// Use [`Self::finish_listing`] to publish the full directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an open or directory error, or an empty result if there are no image pages.
+    pub fn open_zip(
+        path: &Path,
+        stills: Registry,
+        options: &ZipOptions,
+    ) -> Result<Self, BookError> {
+        if !options.matches(path) {
+            return Err(ProviderError::Unsupported.into());
+        }
+        let mut archives = Registry::default();
+        archives
+            .register_zip(options)
+            .expect("registry starts empty");
+        Self::open(path, &mut archives, stills)
+    }
+
+    fn from_zip(
+        root: RootLocator,
+        stills: Registry,
+        contents: Contents,
+    ) -> Result<Self, BookError> {
+        let mut book = Self::from_parts(root, contents, stills, Vec::new(), PageOrdering::Entry);
+        let Contents::Zip(zip) = &book.contents else {
+            unreachable!("contents is a ZIP");
+        };
+        book.order = zip.order(&book.stills, book.generation, book.sorting)?;
+        Ok(book)
+    }
+
+    /// Publishes the completed ZIP listing. A new order invalidates old
+    /// decode requests, and slots observed in the prefix retain their handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns an index, revision or empty archive error.
+    pub fn finish_listing(&mut self) -> Result<bool, BookError> {
+        let Contents::Zip(zip) = &mut self.contents else {
+            return Ok(false);
+        };
+        let Some(order) = zip.finish(
+            &self.root,
+            &self.stills,
+            self.generation,
+            self.sorting,
+            self.order.resident_bytes(),
+        )?
+        else {
+            return Ok(false);
+        };
+        self.order = order;
+        self.reconcile_anchor();
+        Ok(true)
+    }
+
+    /// Heap bytes reserved for ZIP directory columns and traversal slots.
+    #[must_use]
+    pub fn zip_metadata_bytes(&self) -> Option<usize> {
+        match &self.contents {
+            Contents::Zip(zip) => Some(zip.bytes() + self.order.resident_bytes()),
+            _ => None,
+        }
     }
 
     fn from_parts(
@@ -257,6 +361,44 @@ impl Book {
         self.pages = pages;
         self.generation = PageGeneration::fresh();
         self.order = ordered(&self.pages, self.generation, self.sorting);
+        self.reconcile_anchor();
+        Ok(())
+    }
+
+    /// Rebuilds the ZIP listing for a changed root and reconciles the anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns the open or index failure, or an error if this book is not a ZIP.
+    pub fn refresh_zip(&mut self) -> Result<(), BookError> {
+        let Contents::Zip(current) = &self.contents else {
+            return Err(ProviderError::Unsupported.into());
+        };
+        match current.check_revision(&self.root) {
+            Ok(()) => return Ok(()),
+            Err(BookError::Changed) => {}
+            Err(error) => return Err(error),
+        }
+        let source = Arc::new(FileSource::open(&self.root.path)?);
+        let root = RootLocator {
+            path: self.root.path.clone(),
+            stamp: source.stamp(),
+        };
+        let mut zip = ZipBook::open(&root, source, current.policy(), &self.stills)?;
+        let generation = PageGeneration::fresh();
+        let order = match zip.finish(&root, &self.stills, generation, self.sorting, 0)? {
+            Some(order) => order,
+            None => zip.order(&self.stills, generation, self.sorting)?,
+        };
+        self.root = root;
+        self.contents = Contents::Zip(Box::new(zip));
+        self.generation = generation;
+        self.order = order;
+        self.reconcile_anchor();
+        Ok(())
+    }
+
+    fn reconcile_anchor(&mut self) {
         if let Some((saved, _)) = self.anchor.take() {
             let resolution = self.resolve(&saved);
             let locator = match resolution {
@@ -267,7 +409,6 @@ impl Book {
             };
             self.anchor = Some((locator, resolution));
         }
-        Ok(())
     }
 
     /// Shares the immutable order with a reader window.
@@ -284,8 +425,12 @@ impl Book {
 
     /// Reorders the current table without moving its anchored occurrence.
     pub fn sort(&mut self, sorting: PageOrdering) {
+        if let Contents::Zip(zip) = &self.contents {
+            zip.sort(&mut self.order, sorting);
+        } else {
+            self.order = ordered(&self.pages, self.generation, sorting);
+        }
         self.sorting = sorting;
-        self.order = ordered(&self.pages, self.generation, sorting);
     }
 
     /// Changes physical left/right navigation without reordering the book.
@@ -344,15 +489,22 @@ impl Book {
     /// Saves the durable locator of a live page.
     #[must_use]
     pub fn locator(&self, handle: PageHandle) -> Option<PageLocator> {
+        let occurrence = match &self.contents {
+            Contents::Zip(zip) => zip.locator(self.generation.slot(handle)?)?,
+            _ => self.page(handle)?.locator.clone(),
+        };
         Some(PageLocator {
             root: self.root.clone(),
-            occurrence: self.page(handle)?.locator.clone(),
+            occurrence,
         })
     }
 
     /// Reconciles a durable locator with this snapshot.
     #[must_use]
     pub fn resolve(&self, locator: &PageLocator) -> Resolution<PageHandle> {
+        if let Contents::Zip(zip) = &self.contents {
+            return zip.resolve(&self.root, locator, self.generation);
+        }
         locator.resolve(
             &self.root,
             self.pages
@@ -364,14 +516,19 @@ impl Book {
 
     /// The entry label at an ordinal in the current order.
     #[must_use]
-    pub fn name(&self, index: usize) -> Option<&str> {
+    pub fn name(&self, index: usize) -> Option<Cow<'_, str>> {
         self.label(self.order.request(index)?.handle())
     }
 
     /// The entry label of a live handle from this book.
     #[must_use]
-    pub fn label(&self, handle: PageHandle) -> Option<&str> {
-        self.page(handle).map(|page| page.name.as_str())
+    pub fn label(&self, handle: PageHandle) -> Option<Cow<'_, str>> {
+        match &self.contents {
+            Contents::Zip(zip) => zip.label(self.generation.slot(handle)?),
+            _ => self
+                .page(handle)
+                .map(|page| Cow::Borrowed(page.name.as_str())),
+        }
     }
 
     fn page(&self, handle: PageHandle) -> Option<&Page> {
@@ -400,11 +557,16 @@ impl Book {
         if !self.order.owns(request) {
             return Err(BookError::Changed);
         }
-        let page = &self.pages[self
+        let slot = self
             .generation
             .slot(request.handle())
-            .expect("request belongs to the order")];
+            .expect("request belongs to the order");
+        if let Contents::Zip(zip) = &self.contents {
+            return zip.decode(&self.root, &mut self.stills, slot);
+        }
+        let page = &self.pages[slot];
         match &mut self.contents {
+            Contents::Zip(_) => unreachable!("ZIP decoded above"),
             Contents::Archive { session, source } => {
                 let bytes = session.read_member(page.member, MEMBER_BYTES)?;
                 if source.current_stamp()? != source.stamp() {
@@ -557,9 +719,10 @@ fn ordered(pages: &[Page], generation: PageGeneration, sorting: PageOrdering) ->
         });
     }
     PageOrder::new(
+        generation,
         slots
             .into_iter()
-            .map(|slot| handle(generation, slot))
+            .map(|slot| u32::try_from(slot).expect("book listing is bounded"))
             .collect(),
     )
 }
@@ -627,14 +790,7 @@ fn list_pages(
                 .unwrap_or(encoding_rs::UTF_8);
             let name = encoding.decode_without_bom_handling(&raw_name).0;
             let name = name.trim_end();
-            let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
-            if name
-                .split(['/', '\\'])
-                .any(|part| exclusions.is_match(part))
-                || !last
-                    .rsplit_once('.')
-                    .is_some_and(|(_, ext)| stills.supports_extension(MediaClass::Still, ext))
-            {
+            if !archive_image(stills, exclusions, name) {
                 continue;
             }
             names += name.len();
@@ -661,6 +817,17 @@ fn list_pages(
         };
         cursor = next;
     }
+}
+
+fn archive_image(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {
+    !name
+        .split(['/', '\\'])
+        .any(|part| exclusions.is_match(part))
+        && name
+            .rsplit(['/', '\\'])
+            .next()
+            .and_then(|last| last.rsplit_once('.'))
+            .is_some_and(|(_, ext)| stills.supports_extension(MediaClass::Still, ext))
 }
 
 struct ArcFile(Arc<FileSource>);

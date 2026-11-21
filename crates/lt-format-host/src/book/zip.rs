@@ -1,0 +1,340 @@
+use std::{borrow::Cow, ffi::OsStr, io::Read as _, mem::size_of, path::Path, sync::Arc};
+
+use super::*;
+use lt_provider_zip::{
+    DEFAULT_INDEX_BUDGET, Encoding, EntryView, NameEncoding, NamePolicy, ZipError, ZipIndex,
+    decode_name,
+};
+
+const FIRST_ROWS: usize = 100;
+
+/// Built-in ZIP discovery and filename policy.
+#[derive(Clone, Debug)]
+pub struct ZipOptions {
+    /// Whether ZIP dispatch is enabled.
+    pub enabled: bool,
+    /// File extensions that open as ZIP books, with or without a leading dot.
+    pub extensions: Vec<String>,
+    /// Name policy for the central directory.
+    pub names: NamePolicy,
+}
+
+impl Default for ZipOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            extensions: vec!["zip".into(), "cbz".into()],
+            names: NamePolicy::Auto {
+                fallback: Encoding::for_label(b"windows-1252").expect("Windows-1252 is supported"),
+            },
+        }
+    }
+}
+
+impl ZipOptions {
+    /// Whether this path should be dispatched to the built-in ZIP reader.
+    #[must_use]
+    pub fn matches(&self, path: &Path) -> bool {
+        self.enabled
+            && path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+                self.extensions
+                    .iter()
+                    .any(|candidate| ext.eq_ignore_ascii_case(candidate.trim_start_matches('.')))
+            })
+    }
+}
+
+pub(super) struct ZipBook {
+    source: Arc<crate::source::FileSource>,
+    index: ZipIndex,
+    policy: NamePolicy,
+    encoding: NameEncoding,
+    complete: bool,
+}
+
+impl ZipBook {
+    pub(super) fn open(
+        root: &RootLocator,
+        source: Arc<crate::source::FileSource>,
+        policy: NamePolicy,
+        stills: &Registry,
+    ) -> Result<Self, BookError> {
+        let exclusions = &FolderOptions::default().exclusions;
+        let mut encoding = policy.resolve([]);
+        let mut pending_fallback = match policy {
+            NamePolicy::Auto { fallback } => Some(NameEncoding::Legacy(fallback)),
+            _ => None,
+        };
+        let mut has_page = false;
+        let mut has_legacy_page = false;
+        let prefix = ZipIndex::open_prefix_until(
+            source.local(),
+            DEFAULT_INDEX_BUDGET,
+            FIRST_ROWS,
+            |entry| {
+                // A later invalid name can change how any preceding unflagged row is filtered.
+                if let Some(fallback) = pending_fallback {
+                    has_legacy_page =
+                        has_legacy_page || is_page(stills, exclusions, entry, fallback);
+                    if policy.resolve([(entry.name_is_utf8(), entry.entry.name)]) == fallback {
+                        encoding = fallback;
+                        pending_fallback = None;
+                        has_page = has_legacy_page;
+                    }
+                }
+                has_page = has_page || is_page(stills, exclusions, entry, encoding);
+                has_page
+            },
+        );
+        check_revision(&source, root)?;
+        let (index, complete) = prefix?;
+        if !has_page {
+            return Err(BookError::Empty);
+        }
+        let book = Self {
+            source,
+            index,
+            policy,
+            encoding,
+            complete,
+        };
+        Ok(book)
+    }
+
+    pub(super) fn check_revision(&self, root: &RootLocator) -> Result<(), BookError> {
+        check_revision(&self.source, root)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        root: &RootLocator,
+        stills: &Registry,
+        generation: PageGeneration,
+        sorting: PageOrdering,
+        prefix_order_bytes: usize,
+    ) -> Result<Option<PageOrder>, BookError> {
+        if self.complete {
+            return Ok(None);
+        }
+        self.check_revision(root)?;
+        let retained = self.index.resident_bytes() + prefix_order_bytes;
+        let budget = DEFAULT_INDEX_BUDGET - retained;
+        let full = ZipIndex::open(self.source.local(), budget);
+        self.check_revision(root)?;
+        let index = full?;
+        let encoding = self.policy.resolve_index(&index);
+        let order = zip_order(&index, encoding, stills, generation, sorting, budget)?;
+        self.check_revision(root)?;
+        if order.is_empty() {
+            return Err(BookError::Empty);
+        }
+        self.index = index;
+        self.encoding = encoding;
+        self.complete = true;
+        Ok(Some(order))
+    }
+
+    pub(super) fn order(
+        &self,
+        stills: &Registry,
+        generation: PageGeneration,
+        sorting: PageOrdering,
+    ) -> Result<PageOrder, BookError> {
+        zip_order(
+            &self.index,
+            self.encoding,
+            stills,
+            generation,
+            sorting,
+            DEFAULT_INDEX_BUDGET,
+        )
+    }
+
+    pub(super) fn sort(&self, order: &mut PageOrder, sorting: PageOrdering) {
+        order.reorder(|&a, &b| compare_slots(&self.index, self.encoding, sorting, a, b));
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.index.resident_bytes()
+    }
+
+    pub(super) fn label(&self, slot: usize) -> Option<Cow<'_, str>> {
+        self.index
+            .get(slot)
+            .map(|entry| label(entry, self.encoding))
+    }
+
+    pub(super) fn locator(&self, slot: usize) -> Option<OccurrenceLocator> {
+        let entry = self.index.get(slot)?;
+        let raw_name = entry.entry.name;
+        let preceding = (0..slot)
+            .filter(|&other| self.index.raw_name(other) == Some(raw_name))
+            .count();
+        Some(occurrence(
+            Arc::from(raw_name),
+            u32::try_from(preceding).expect("ZIP index is bounded"),
+            entry.entry.uncompressed_size,
+        ))
+    }
+
+    pub(super) fn resolve(
+        &self,
+        root: &RootLocator,
+        target: &PageLocator,
+        generation: PageGeneration,
+    ) -> Resolution<PageHandle> {
+        let PageSelector::Member { raw_name, .. } = &target.occurrence.selector else {
+            return Resolution::Missing;
+        };
+        let candidates = (0..self.index.len())
+            .filter(|&slot| self.index.raw_name(slot) == Some(raw_name))
+            .enumerate()
+            .map(|(duplicate, slot)| {
+                let entry = self.index.get(slot).expect("slot is within the index");
+                (
+                    handle(generation, slot),
+                    occurrence(
+                        Arc::clone(raw_name),
+                        u32::try_from(duplicate).expect("ZIP index is bounded"),
+                        entry.entry.uncompressed_size,
+                    ),
+                )
+            });
+        target.resolve(root, candidates)
+    }
+
+    pub(super) fn decode(
+        &self,
+        root: &RootLocator,
+        stills: &mut Registry,
+        slot: usize,
+    ) -> Result<DecodedPage, BookError> {
+        self.check_revision(root)?;
+        let result = (|| {
+            let entry = self.index.get(slot).expect("slot is within the index");
+            if entry.entry.uncompressed_size > u64::from(MEMBER_BYTES) {
+                return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+            }
+            let mut bytes = Vec::new();
+            self.index
+                .open_member(self.source.local(), slot)?
+                .read_to_end(&mut bytes)
+                .map_err(ZipError::from_member_io)?;
+            let bytes: Arc<[u8]> = bytes.into();
+            decode_still(stills, &label(entry, self.encoding), || {
+                Box::new(MemorySource(Arc::clone(&bytes)))
+            })
+        })();
+        self.check_revision(root)?;
+        result
+    }
+
+    pub(super) fn policy(&self) -> NamePolicy {
+        self.policy
+    }
+}
+
+fn check_revision(source: &crate::source::FileSource, root: &RootLocator) -> Result<(), BookError> {
+    let named = match lt_source::FileSource::path_stamp(&root.path) {
+        Ok(named) => named,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(BookError::Changed);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if named != root.stamp || source.current_stamp()? != root.stamp {
+        return Err(BookError::Changed);
+    }
+    Ok(())
+}
+
+fn occurrence(raw_name: Arc<[u8]>, duplicate: u32, size: u64) -> OccurrenceLocator {
+    OccurrenceLocator {
+        selector: PageSelector::Member {
+            raw_name,
+            duplicate,
+        },
+        evidence: PageEvidence::Member {
+            size: Some(size),
+            digest: None,
+        },
+    }
+}
+
+fn label(entry: EntryView<'_>, encoding: NameEncoding) -> Cow<'_, str> {
+    match decode_name(entry.entry.name, entry.name_is_utf8(), encoding) {
+        Cow::Borrowed(text) => Cow::Borrowed(text.trim_end()),
+        Cow::Owned(mut text) => {
+            text.truncate(text.trim_end().len());
+            Cow::Owned(text)
+        }
+    }
+}
+
+fn is_page(
+    stills: &Registry,
+    exclusions: &RegexSet,
+    entry: EntryView<'_>,
+    encoding: NameEncoding,
+) -> bool {
+    !entry.is_directory(encoding) && archive_image(stills, exclusions, &label(entry, encoding))
+}
+
+fn zip_order(
+    index: &ZipIndex,
+    encoding: NameEncoding,
+    stills: &Registry,
+    generation: PageGeneration,
+    sorting: PageOrdering,
+    budget: usize,
+) -> Result<PageOrder, BookError> {
+    let exclusions = &FolderOptions::default().exclusions;
+    let candidates = || {
+        index
+            .iter()
+            .filter(|&entry| is_page(stills, exclusions, entry, encoding))
+    };
+    let room = (budget - index.resident_bytes()) / size_of::<u32>();
+    let capacity = if index.len() <= room {
+        index.len()
+    } else {
+        let count = candidates().count();
+        if count > room {
+            return Err(ProviderError::LimitExceeded(Limit::Memory).into());
+        }
+        count
+    };
+    let mut slots = Vec::with_capacity(capacity);
+    slots.extend(
+        candidates().map(|entry| u32::try_from(entry.ordinal).expect("ZIP index is bounded")),
+    );
+    if sorting != PageOrdering::Entry {
+        slots.sort_unstable_by(|&a, &b| compare_slots(index, encoding, sorting, a, b));
+    }
+    Ok(PageOrder::new(generation, slots))
+}
+
+fn compare_slots(
+    index: &ZipIndex,
+    encoding: NameEncoding,
+    sorting: PageOrdering,
+    a: u32,
+    b: u32,
+) -> std::cmp::Ordering {
+    if sorting == PageOrdering::Entry {
+        return a.cmp(&b);
+    }
+    let name = |slot: u32| {
+        label(
+            index.get(slot as usize).expect("slot is in the index"),
+            encoding,
+        )
+    };
+    let order = compare_entry_paths(&name(a), &name(b));
+    let order = if sorting == PageOrdering::FileNameDescending {
+        order.reverse()
+    } else {
+        order
+    };
+    order.then(a.cmp(&b))
+}

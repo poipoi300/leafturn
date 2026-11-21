@@ -16,15 +16,24 @@ pub struct ZipProvider {
 }
 
 impl ZipProvider {
+    /// Registry ID of Leafturn's bundled ZIP provider.
+    pub const ID: &str = "org.leafturn.zip";
+
     /// Uses a fixed policy for the names of entries without the UTF-8 flag.
     #[must_use]
     pub fn new(policy: NamePolicy) -> Self {
+        Self::with_extensions(policy, vec!["zip".into(), "cbz".into()])
+    }
+
+    /// Uses the configured ZIP extensions for extension-based probes.
+    #[must_use]
+    pub fn with_extensions(policy: NamePolicy, extensions: Vec<String>) -> Self {
         Self {
             info: ProviderInfo {
-                id: "org.leafturn.zip".into(),
+                id: Self::ID.into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 media: vec![MediaClass::Archive],
-                extensions: vec!["zip".into(), "cbz".into()],
+                extensions,
             },
             policy,
         }

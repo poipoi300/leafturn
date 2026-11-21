@@ -14,8 +14,20 @@ Substitute a comic path to try your own archive. **Left** and **Page Up** go bac
 Facing pages are laid out right to left. Hold **Shift** with a navigation key to shift the
 spread by one page. JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, DDS and QOI pages appear in
 NeeView 46.3's **Entry** order. Exact duplicate names keep separate positions.
-ZIP names use UTF-8 when flagged or valid throughout the archive and Windows-1252
-as the legacy fallback.
+The built-in reader also opens `.zip` files. It displays an early frame from the
+first central-directory rows and then publishes the full listing. ZIP and CBZ
+members are read-only. A corrupt member, unsupported compression method or
+encrypted member displays an error on its page. The navigation keys still work.
+
+`--zip-encoding auto` is the default. UTF-8 flags always take precedence. Auto
+uses UTF-8 if all unflagged names are valid UTF-8 and applies the configured code
+page to all unflagged names otherwise. The first frame's label can change when
+indexing finds a later name that requires fallback. Use `--zip-encoding utf8` to
+always decode names as UTF-8, or `--zip-encoding legacy` to always use the code
+page for unflagged names. The default is Windows-1252. For Japanese archives,
+pass `--zip-code-page shift_jis`. `--zip-extension EXT` can be repeated to
+replace the default `zip` and `cbz` extensions. `--no-zip` disables the built-in
+ZIP reader.
 
 The reader uses the first frame or fallback image for animated files.
 `--add-extension scan` admits renamed images to the listing, and
@@ -45,6 +57,13 @@ repeated image name. The CBZ listing was checked against .NET
 The CBR listing was checked against `7z l -slt`, which uses the same
 archive backend family as NeeView's `7z.dll`. The image sequence was
 cream, blue, pink in both archives.
+
+To measure the first 100 rows and resident metadata of a one-million-entry
+ZIP64 book through the reader, run:
+
+```sh
+cargo test --locked -p lt-format-host --test zip_books million_zip64_pages -- --nocapture
+```
 
 To capture the single and facing modes and check the navigation keys, use sway,
 grim, jq and xkbcli. The script starts its own Wayland session, verifies the

@@ -81,7 +81,7 @@ fn baseline_stills_open_with_bounded_correct_orientation_and_aspect() {
     ];
     assert_eq!(native.count(), names.len() + 2);
     for (index, name) in names.into_iter().enumerate() {
-        assert_eq!(native.name(index), Some(name));
+        assert_eq!(native.name(index).as_deref(), Some(name));
         let page = native
             .decode(index)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -100,7 +100,7 @@ fn baseline_stills_open_with_bounded_correct_orientation_and_aspect() {
     policy.maximum_source_size = Some((8.try_into().unwrap(), 7.try_into().unwrap()));
     let mut configured = book(policy);
     let names: Vec<_> = (0..configured.count())
-        .map(|i| configured.name(i).unwrap().to_owned())
+        .map(|i| configured.name(i).unwrap().into_owned())
         .collect();
     assert!(!names.iter().any(|n| n == "page.bmp"));
     for name in ["custom.scan", "first.gif", "wide.png", "turn.tiff"] {
@@ -209,7 +209,7 @@ fn still_decode_rejects_damage_and_oversize_before_allocation() {
     ));
     let mut native = book(StillPolicy::default());
     let broken = native.count() - 2;
-    assert_eq!(native.name(broken), Some("broken.png"));
+    assert_eq!(native.name(broken).as_deref(), Some("broken.png"));
     assert!(matches!(
         native.decode(broken),
         Err(BookError::Open(OpenFailure::Provider {

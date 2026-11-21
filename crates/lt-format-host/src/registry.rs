@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 use lt_format_api::{
     ByteSource, FormatProvider, MAX_PROBE_HEAD, MediaClass, ProbeResult, ProviderError, Session,
 };
+use lt_provider_zip::{NamePolicy, ZipProvider};
+
+use crate::book::ZipOptions;
 
 /// How a provider executes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -89,6 +92,11 @@ pub enum OpenFailure {
     },
 }
 
+pub(crate) enum OpenAttempt<E> {
+    Provider(ProviderError),
+    Terminal(E),
+}
+
 /// The set of installed providers.
 #[derive(Default)]
 pub struct Registry {
@@ -97,9 +105,33 @@ pub struct Registry {
     entries: BTreeMap<String, Registration>,
     pins: BTreeMap<String, String>,
     probe_failures: Vec<(String, ProviderError)>,
+    pub(crate) zip_names: Option<NamePolicy>,
 }
 
 impl Registry {
+    /// Installs the built-in ZIP provider and its local book reader policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns a duplicate ID if a provider was already registered under that ID.
+    pub fn register_zip(&mut self, options: &ZipOptions) -> Result<(), RegistryError> {
+        if !options.enabled {
+            return Ok(());
+        }
+        let extensions = options
+            .extensions
+            .iter()
+            .map(|extension| extension.trim_start_matches('.').to_owned())
+            .collect();
+        self.register(Registration {
+            provider: Box::new(ZipProvider::with_extensions(options.names, extensions)),
+            executor: Executor::Builtin,
+            priority: 0,
+        })?;
+        self.zip_names = Some(options.names);
+        Ok(())
+    }
+
     /// Adds a provider under its own ID.
     ///
     /// # Errors
@@ -189,8 +221,23 @@ impl Registry {
     pub fn open(
         &mut self,
         name_hint: Option<&str>,
-        mut source: impl FnMut() -> Box<dyn ByteSource>,
+        source: impl FnMut() -> Box<dyn ByteSource>,
     ) -> Result<(Candidate, Box<dyn Session>), OpenFailure> {
+        self.open_using(name_hint, source, |_, provider, source| {
+            provider.open(source).map_err(OpenAttempt::Provider)
+        })
+    }
+
+    pub(crate) fn open_using<T, E: From<OpenFailure>>(
+        &mut self,
+        name_hint: Option<&str>,
+        mut source: impl FnMut() -> Box<dyn ByteSource>,
+        mut open: impl FnMut(
+            &Candidate,
+            &mut dyn FormatProvider,
+            Box<dyn ByteSource>,
+        ) -> Result<T, OpenAttempt<E>>,
+    ) -> Result<(Candidate, T), E> {
         let mut head = vec![0; MAX_PROBE_HEAD];
         let read = source()
             .read_at(0, &mut head)
@@ -202,23 +249,25 @@ impl Registry {
                 .entries
                 .get_mut(&candidate.id)
                 .expect("candidates come from entries");
-            match registration.provider.open(source()) {
+            match open(&candidate, &mut *registration.provider, source()) {
                 Ok(session) => return Ok((candidate, session)),
-                Err(ProviderError::Unsupported) => {
+                Err(OpenAttempt::Provider(ProviderError::Unsupported)) => {
                     last = OpenFailure::Provider {
                         id: candidate.id,
                         error: ProviderError::Unsupported,
                     };
                 }
-                Err(error) => {
+                Err(OpenAttempt::Terminal(error)) => return Err(error),
+                Err(OpenAttempt::Provider(error)) => {
                     return Err(OpenFailure::Provider {
                         id: candidate.id,
                         error,
-                    });
+                    }
+                    .into());
                 }
             }
         }
-        Err(last)
+        Err(last.into())
     }
 }
 

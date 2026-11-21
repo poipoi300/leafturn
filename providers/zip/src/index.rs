@@ -1,6 +1,6 @@
 use crate::directory::{EntryIter, RawEntry};
 use crate::error::ZipError;
-use crate::location::{MIN_ENTRY_LEN, locate_directory};
+use crate::location::{DirectoryLocation, MIN_ENTRY_LEN, locate_directory};
 use crate::name::{NameEncoding, decode_name};
 use lt_source::ByteSource;
 use std::mem::size_of;
@@ -114,6 +114,17 @@ fn a_prefix_preserves_directory_ordinals_without_charging_for_unread_rows() {
     assert_eq!(prefix.raw_name(0), Some(b"p2".as_slice()));
     assert_eq!(prefix.raw_name(1), Some(b"p1".as_slice()));
     assert_eq!(prefix.raw_name(2), None);
+    let (same_prefix, complete) =
+        ZipIndex::open_prefix_until(&memory, budget, 1, |view| view.entry.name == b"p1").unwrap();
+    assert!(!complete);
+    assert_eq!(
+        same_prefix.iter().collect::<Vec<_>>(),
+        prefix.iter().collect::<Vec<_>>()
+    );
+    assert!(matches!(
+        ZipIndex::open_prefix_until(&memory, budget, 3, |_| true),
+        Err(ZipError::LimitExceeded(_))
+    ));
     assert!(matches!(
         ZipIndex::open(&memory, budget),
         Err(ZipError::LimitExceeded(_))
@@ -206,6 +217,53 @@ impl ZipIndex {
         limit: usize,
     ) -> Result<(Self, bool), ZipError> {
         let location = locate_directory(source)?;
+        Self::read_prefix(source, location, budget, limit)
+    }
+
+    /// Streams directory rows through `ready` until the minimum number has
+    /// been observed and the callback reports the prefix is ready. Materializes
+    /// only the observed rows, or the whole directory if it ends first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a directory error or a limit error if the observed rows
+    /// exceed the index budget.
+    pub fn open_prefix_until<S: ByteSource + ?Sized>(
+        source: &S,
+        budget: usize,
+        minimum: usize,
+        mut ready: impl FnMut(EntryView<'_>) -> bool,
+    ) -> Result<(Self, bool), ZipError> {
+        let location = locate_directory(source)?;
+        let mut entries = EntryIter::new(source, location)?;
+        let mut room = budget;
+        let mut rows = 0;
+        while let Some(entry) = entries.next_entry()? {
+            let bytes = ROW_BYTES
+                + entry.name.len()
+                + usize::from(narrow_values(&entry).is_none()) * size_of::<Wide>();
+            room = room
+                .checked_sub(bytes)
+                .ok_or_else(|| budget_error(budget))?;
+            let ready = ready(EntryView {
+                ordinal: rows,
+                entry,
+            });
+            rows += 1;
+            if ready && rows >= minimum {
+                break;
+            }
+        }
+        drop(entries);
+        Self::read_prefix(source, location, budget, rows)
+    }
+
+    fn read_prefix<S: ByteSource + ?Sized>(
+        source: &S,
+        location: DirectoryLocation,
+        budget: usize,
+        limit: usize,
+    ) -> Result<(Self, bool), ZipError> {
         let rows = usize::try_from(location.entry_count)
             .unwrap_or(usize::MAX)
             .min(limit);
@@ -244,9 +302,7 @@ impl ZipIndex {
                 .expect("the iterator has announced rows");
             let wide_after = index.wide.len() + usize::from(narrow_values(&entry).is_none());
             if index.names.len() + entry.name.len() + wide_after * size_of::<Wide>() > names_room {
-                return Err(ZipError::LimitExceeded(format!(
-                    "names and rows need more than the {budget}-byte index budget"
-                )));
+                return Err(budget_error(budget));
             }
             index.push(&entry)?;
         }
@@ -366,4 +422,10 @@ impl ZipIndex {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = EntryView<'_>> {
         (0..self.len()).map(|ordinal| self.view(ordinal))
     }
+}
+
+fn budget_error(budget: usize) -> ZipError {
+    ZipError::LimitExceeded(format!(
+        "names and rows need more than the {budget}-byte index budget"
+    ))
 }
