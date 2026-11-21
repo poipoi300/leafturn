@@ -1,4 +1,5 @@
 use crate::byte_source::{ByteSource, SeekClass};
+use crate::pool::{GLOBAL, RangeLease, RangePool};
 use std::io;
 use std::sync::{Mutex, MutexGuard};
 
@@ -15,26 +16,50 @@ pub const SPAN_CACHE_BYTES: usize = 16 << 20;
 /// start of the directory to finish its listing. The cache holds what the
 /// first pass fetched until the second asks. It never fetches more than it
 /// is asked for, so it can only lower the bytes a source serves.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SpanCache {
-    spans: Mutex<Vec<(u64, Vec<u8>)>>,
+    spans: Mutex<Vec<Span>>,
+    pool: &'static RangePool,
+}
+
+#[derive(Debug)]
+struct Span {
+    offset: u64,
+    bytes: Vec<u8>,
+    _lease: Option<RangeLease>,
+}
+
+impl Default for SpanCache {
+    fn default() -> Self {
+        Self::in_pool(&GLOBAL)
+    }
 }
 
 impl SpanCache {
-    /// An empty cache.
+    /// An empty cache drawing on the process-wide range pool.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn spans(&self) -> MutexGuard<'_, Vec<(u64, Vec<u8>)>> {
+    /// An empty cache drawing on `pool`. A span the pool cannot spare is
+    /// served but not kept.
+    #[must_use]
+    pub const fn in_pool(pool: &'static RangePool) -> Self {
+        Self {
+            spans: Mutex::new(Vec::new()),
+            pool,
+        }
+    }
+
+    fn spans(&self) -> MutexGuard<'_, Vec<Span>> {
         self.spans.lock().expect("span cache is never poisoned")
     }
 
     /// Bytes held.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.spans().iter().map(|(_, span)| span.len()).sum()
+        self.spans().iter().map(|span| span.bytes.len()).sum()
     }
 
     /// Drops everything held, and the room kept for the bookkeeping.
@@ -66,9 +91,11 @@ impl<S: ByteSource + ?Sized> ByteSource for Cached<'_, S> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         {
             let spans = self.cache.spans();
-            let hit = spans.iter().find_map(|(start, span)| {
-                let within = usize::try_from(offset.checked_sub(*start)?).ok()?;
-                span.get(within..).filter(|rest| !<[u8]>::is_empty(rest))
+            let hit = spans.iter().find_map(|span| {
+                let within = usize::try_from(offset.checked_sub(span.offset)?).ok()?;
+                span.bytes
+                    .get(within..)
+                    .filter(|rest| !<[u8]>::is_empty(rest))
             });
             if let Some(rest) = hit {
                 let count = rest.len().min(buf.len());
@@ -78,9 +105,16 @@ impl<S: ByteSource + ?Sized> ByteSource for Cached<'_, S> {
         }
         let count = self.inner.read_at(offset, buf)?;
         let mut spans = self.cache.spans();
-        let held: usize = spans.iter().map(|(_, span)| span.len()).sum();
-        if count > 0 && held + count <= SPAN_CACHE_BYTES {
-            spans.push((offset, buf[..count].to_vec()));
+        let held: usize = spans.iter().map(|span| span.bytes.len()).sum();
+        if count > 0
+            && held + count <= SPAN_CACHE_BYTES
+            && let Some(lease) = self.cache.pool.lease(count)
+        {
+            spans.push(Span {
+                offset,
+                bytes: buf[..count].to_vec(),
+                _lease: Some(lease),
+            });
         }
         Ok(count)
     }
@@ -139,7 +173,9 @@ mod tests {
     fn the_cache_stops_keeping_at_its_budget_and_can_be_cleared() {
         let fits = SPAN_CACHE_BYTES / MAX_READ_AT;
         let source = CountingSource::new(vec![7_u8; SPAN_CACHE_BYTES + MAX_READ_AT]);
-        let cache = SpanCache::new();
+        // Its own pool, so the cap under test is the cache's, not a neighbour's.
+        let pool: &'static RangePool = Box::leak(Box::new(RangePool::new(1 << 30)));
+        let cache = SpanCache::in_pool(pool);
         let cached = Cached::new(&source, &cache);
         let mut buf = vec![0_u8; MAX_READ_AT];
         for read in 0..=fits {
@@ -157,6 +193,23 @@ mod tests {
         assert_eq!(cache.bytes(), 0);
         assert_eq!(cached.len(), Some((SPAN_CACHE_BYTES + MAX_READ_AT) as u64));
         assert_eq!(cached.seek_class(), SeekClass::Random);
+    }
+
+    #[test]
+    fn a_span_the_pool_cannot_spare_is_served_but_not_kept() {
+        let pool: &'static RangePool = Box::leak(Box::new(RangePool::new(150)));
+        let source = source();
+        let cache = SpanCache::in_pool(pool);
+        let cached = Cached::new(&source, &cache);
+        let mut buf = [0_u8; 100];
+        cached.read_at(0, &mut buf).unwrap();
+        cached.read_at(200, &mut buf).unwrap();
+        assert_eq!((cache.bytes(), pool.used()), (100, 100));
+        // The second span did not fit the pool, so asking again reads again.
+        cached.read_at(200, &mut buf).unwrap();
+        assert_eq!(source.stats().read_calls, 3);
+        cache.clear();
+        assert_eq!(pool.used(), 0, "clearing returns the lease");
     }
 
     #[test]

@@ -26,11 +26,12 @@ pub const MAX_BLOCKED_PER_DEVICE: usize = 2;
 
 /// Stuck worker threads across all mounts that retries may add to. A retry
 /// is granted only if the stuck workers, the reads in flight that could get
-/// stuck, and the slot it opens fit within it, and a reopened mount starts
-/// no read while they would not. Fresh demand on a mount that has no stuck
-/// worker is never refused, so stuck workers across all mounts are bounded
-/// by [`MAX_BLOCKED_PER_DEVICE`] times the number of mounts, and by this
-/// total once any mount has been retried.
+/// stuck, and the slot it opens fit within it, and a reopened mount closes
+/// again, refusing its demand, while the stuck workers fill it. It limits
+/// retries only: fresh demand on a mount that has no stuck worker is never
+/// refused, so a mount can still get its first worker stuck after a retry
+/// began, and across all mounts the stuck workers are bounded by
+/// [`MAX_BLOCKED_PER_DEVICE`] per mount, not by this total.
 pub const MAX_BLOCKED_TOTAL: usize = 4;
 
 /// Dispatch priority groups.
@@ -1006,7 +1007,8 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             return true;
         };
         if record.open {
-            return true;
+            // Already reopened, but closed again once the total is full.
+            return self.blocked_workers() < MAX_BLOCKED_TOTAL;
         }
         // Opening the mount lets as many reads start as its cap leaves.
         let added = device

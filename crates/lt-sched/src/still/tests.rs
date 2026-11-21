@@ -670,7 +670,9 @@ fn blocked_zip_mount_keeps_foreground_work_available_elsewhere() {
     let reader = subscriber(1, 1);
     table.advance(reader);
     assert!(work.cancelled.load(Ordering::Acquire));
-    chunks.send(()).unwrap();
+    // The worker may already have seen the cancel at the first chunk and
+    // gone; a chunk after the cancel is all that is needed to reach it.
+    let _ = chunks.send(());
     assert_eq!(worker.join().unwrap(), Err("cancelled"));
     assert!(
         table
