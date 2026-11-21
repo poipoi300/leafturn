@@ -32,14 +32,14 @@ pub fn stills() -> Registry {
     let mut registry = Registry::default();
     registry
         .register(Registration {
-            provider: Box::new(lt_png::PngProvider::default()),
+            provider: Box::new(lt_png::PngProvider::reader()),
             executor: Executor::Builtin,
             priority: 0,
         })
         .expect("an empty registry takes the PNG provider");
     registry
         .register(Registration {
-            provider: Box::new(lt_image::ImageProvider::default()),
+            provider: Box::new(lt_image::ImageProvider::reader()),
             executor: Executor::Builtin,
             priority: 1,
         })

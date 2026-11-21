@@ -447,7 +447,7 @@ pub fn blocked_mount(archive: &Archive, wait: Wait, grace: Duration, wanted: boo
         moved,
         2,
         demand(),
-        work(Arc::clone(&elsewhere), Device::Local(1)),
+        work(Arc::clone(&elsewhere), Device::Local(u64::MAX)),
     );
     if let Some(local) = table.dispatch(Duration::ZERO) {
         let decoded = (local.data)(Arc::clone(&local.cancelled)).is_ok();
