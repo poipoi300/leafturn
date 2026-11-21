@@ -9,6 +9,11 @@ import pytest
 
 from tests.spike_a import load
 
+# wl_input is a Wayland client and its tests use Linux and Unix calls (memfd_create,
+# getuid, mkfifo). The lanes' coverage is merged, so the Linux lane covers it.
+if sys.platform != "linux":
+    pytest.skip("the spike A input driver runs only on Linux", allow_module_level=True)
+
 wl = load("wl_input")
 
 

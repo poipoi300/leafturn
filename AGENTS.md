@@ -53,11 +53,14 @@ both lockfiles. See the README setup section for dependencies and hook installat
 ## Gate registry and review
 
 The dashboard's `forge.project.toml` checks are the gate registry. Each entry
-invokes a named hook at its declared stage. The hook owns the command. Linux CI
-runs the commit stage, audit and nextest on every push and PR. Every lane also
-holds the ledger's test IDs to the tests its own harness lists. PRs and pushes to
-main combine Linux, macOS and Windows coverage. A main push compares its two tips. `tests/test_registry.py` compares the registry, hook stages
-and executable workflow steps. Change these together.
+invokes a named hook at its declared stage. The hook owns the command. The
+generic gates (repo hygiene, the TODO gate, tests under coverage) are forge's,
+referenced at the forge commit `.pre-commit-config.yaml` pins; the Rust lint,
+crate boundaries, dependency audit and ledger checks are Leafturn's own hooks.
+CI calls forge's reusable workflow at the same commit: every lane (Linux, macOS,
+Windows) runs both stages, and one coverage gate merges every lane's reports.
+`tests/test_registry.py` compares the registry, the hook stages, the forge pins
+and the workflow. Change these together, and move both forge pins at once.
 
 Push tests run under LLVM instrumentation. The Rust and Python gate suites each
 require at least 90% coverage on changed executable lines against `origin/main`.
@@ -65,9 +68,8 @@ For a different base set `DIFF_COVER_COMPARE_BRANCH` to a fetched ref or commit.
 Never lower a threshold, disable a check or expand an exclusion to land a change.
 The one exclusion is spike binary entry points, `spikes/<name>/src/main.rs` and
 files under `spikes/<name>/src/bin/`, where `<name>` is a single spike directory
-(`tools/spike_coverage_excludes.sh` lists them literally). Spike library code,
-tests and everything under `crates/` stay covered, and every other gate applies
-to spikes.
+(the coverage hook's `--exclude-glob` arguments). Spike library code, tests and
+everything under `crates/` stay covered, and every other gate applies to spikes.
 
 Clippy warnings fail the build. We opt into the pedantic narrowing and sign-loss
 lints because page geometry and byte budgets cross integer widths. Other
@@ -77,48 +79,11 @@ Open small PRs with the test evidence a reviewer can reproduce. Sign off commits
 for the DCO. A change to WIT, theme tokens, command IDs or the config schema
 requires the lightweight RFC described in PLAN §11.
 
-## A note from the maintainer
+## Working rules from forge
 
-I like broad, general solutions — but never at the cost of design,
-performance, or flexibility. Write structure, not quick fixes. Never implement
-"for simplicity" or "defensively"; handle what the spec requires and fail
-loudly otherwise. Use the existing, correct tool instead of hand-rolling one.
-Never assume data shape or content — verify. No fragile systems: no reliance
-on undefined ordering, and every field is identifiable at every point in the
-program.
+Leafturn follows forge's working rules, at the forge commit the gates pin:
 
-Treat the rest of this document as good defaults, not hard rules. If a rule
-here fights the task in front of you, say so loudly and get sign-off before
-breaking it.
-
-## Verifying
-
-- A task is done when the gates pass, not when the edit is written. Run the
-  relevant commands and report their real output — never declare success from
-  the diff.
-- Smallest proof first: the tests you touched, then the commit-stage gates.
-- Bug fixes ship with the regression test that would have caught them.
-- Test names state the behavior pinned, not the function called.
-
-## Commits
-
-- Small, complete increments: each commit passes all commit-stage gates and
-  contains one coherent change with its tests. No WIP commits, no giant final
-  commit.
-- Imperative mood, capitalized subject, ≤50 chars, no trailing punctuation.
-  Body only when it adds what the subject can't: wrap at 72, blank line after
-  the subject, explain why rather than what.
-
-## Taste
-
-- Guard clauses first; handle edge cases early and exit.
-- Abstract only when there is churn, or when one logical change would
-  otherwise require edits in multiple files. Premature abstraction is a
-  defect.
-- Prefer renaming to explaining. Comments carry constraints the code can't
-  say — invariants, external contracts, non-obvious "why". Never narrate the
-  change you just made or reference the session that produced it.
-- Types exhaustive but non-restrictive: `Iterable` over `list` for
-  parameters, Python 3.12+ syntax.
-- No `try/except` that swallows errors, no dead config knobs, no
-  commented-out code, no debug statements.
+- [A note from the maintainer](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#a-note-from-the-maintainer)
+- [Verifying](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#verifying)
+- [Commits](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#commits)
+- [Taste](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#taste)

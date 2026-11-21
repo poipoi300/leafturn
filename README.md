@@ -49,7 +49,9 @@ cargo build --locked --workspace
 cargo nextest run --locked --workspace
 ```
 
-The pre-push hook is a self-contained copy, so rerun the `install` line after
-`tools/pre_push.sh` changes. The workspace pins Rust 1.100.0. See [AGENTS.md](AGENTS.md) for gate commands,
+The generic gate hooks come from forge (`poipoi300/forge`, public) at the
+commit `.pre-commit-config.yaml` pins; pre-commit clones it with no
+credentials. The pre-push hook is a self-contained copy, so rerun the `install`
+line after `tools/pre_push.sh` changes. The workspace pins Rust 1.100.0. See [AGENTS.md](AGENTS.md) for gate commands,
 [the parity ledger](ledger/README.md) for row ownership and verification, and
 [the spike report template](docs/spikes/README.md) for Phase 0 measurements.

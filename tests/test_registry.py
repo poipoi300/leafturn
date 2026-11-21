@@ -1,5 +1,6 @@
-"""The dashboard registry names executable hooks and CI runs them as blocking gates."""
+"""The dashboard registry names executable hooks, and CI runs them through forge's workflow."""
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -7,11 +8,27 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+FORGE = "https://github.com/poipoi300/forge"
+FORGE_WORKFLOW = "poipoi300/forge/.github/workflows/gates.yml"
+
+
+def load_config():
+    return yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
+
+
+def load_ci():
+    # BaseLoader keeps GitHub's "on" key and expressions as strings.
+    return yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+
+
+def forge_rev(config):
+    (repo,) = (repo for repo in config["repos"] if repo["repo"] == FORGE)
+    return repo["rev"]
 
 
 def test_dashboard_can_run_every_hook_at_its_configured_stage():
     registry = tomllib.loads((ROOT / "forge.project.toml").read_text())["checks"]
-    config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
+    config = load_config()
     hooks = {
         hook["id"]: hook.get("stages", config["default_stages"])
         for repo in config["repos"]
@@ -34,134 +51,135 @@ def test_dashboard_can_run_every_hook_at_its_configured_stage():
         ]
 
 
-def load_ci():
-    # BaseLoader keeps GitHub's "on" key and expressions as strings.
-    return yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+def test_hooks_and_ci_pin_the_same_forge_commit():
+    rev = forge_rev(load_config())
+    assert re.fullmatch(r"[0-9a-f]{40}", rev)
+    gates = load_ci()["jobs"]["gates"]
+    assert gates["uses"] == f"{FORGE_WORKFLOW}@{rev}"
 
 
-def test_ci_runs_the_commit_stage_and_each_registered_push_gate():
-    check_ci(load_ci())
+GATE_COMMANDS = ("pre-commit", "cargo deny", "cargo clippy", "cargo fmt", "nextest", "llvm-cov", "pytest")
 
 
 def check_ci(workflow):
     assert set(workflow["on"]) == {"push", "pull_request"} and isinstance(workflow["on"], list)
-    assert "if" not in workflow["jobs"]["linux"]
-    for job in workflow["jobs"].values():
-        for scope in (workflow, job, *job["steps"]):
-            assert scope.get("continue-on-error", "false") == "false"
-            assert "SKIP" not in scope.get("env", {})
-            assert "shell" not in scope.get("defaults", {}).get("run", {})
-            assert scope.get("shell", "bash") == "bash"
-    steps = workflow["jobs"]["linux"]["steps"]
-    commands = {step["run"]: step.get("if") for step in steps if "run" in step}
-    assert (
-        commands["uv run --locked pre-commit run --hook-stage pre-commit --all-files"]
-        is None
-    )
-    registry = tomllib.loads((ROOT / "forge.project.toml").read_text())["checks"]
-    for check in registry:
-        if check["stage"] == "push":
-            job = "coverage" if check["id"] == "tests-and-diff-coverage" else "linux"
-            step, = (s for s in workflow["jobs"][job]["steps"] if s.get("run") == " ".join(check["argv"]))
-            assert "if" not in step
-    assert (
-        commands["cargo nextest run --locked --workspace"]
-        == "github.event_name == 'push' && github.ref != 'refs/heads/main'"
-    )
+    # Pull requests cancel their superseded runs; every push to main keeps its own run.
+    assert workflow["concurrency"] == {
+        "group": "ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}",
+        "cancel-in-progress": "true",
+    }
+    gates = workflow["jobs"]["gates"]
+    assert gates["uses"].startswith(f"{FORGE_WORKFLOW}@")
+    # forge is public, so the call passes no secret.
+    assert set(gates) == {"uses", "with"}
+    inputs = gates["with"]
+    # forge's default lanes are Linux, macOS and Windows; Leafturn ships on all three.
+    assert "os" not in inputs
+    # The pixel tests draw through Mesa's software Vulkan driver.
+    assert {"mesa-vulkan-drivers", "libvulkan1"} <= set(inputs["apt-packages"].split())
+    assert inputs["rust"] == "true"
+    # Every gate runs in forge's workflow; this file adds no gate steps of its own.
+    for name, job in workflow["jobs"].items():
+        if name == "gates":
+            continue
+        for step in job["steps"]:
+            for command in GATE_COMMANDS:
+                assert command not in step.get("run", ""), (name, command)
 
 
-@pytest.mark.parametrize("bypass", ["missing-pr", "soft-job", "soft-step", "skip-job", "always", "ignore-exit"])
-def test_registry_rejects_nonblocking_workflows(bypass):
+def test_ci_runs_every_registered_gate_through_forge():
+    check_ci(load_ci())
+
+
+def linux_only(workflow):
+    workflow["jobs"]["gates"]["with"]["os"] = '["ubuntu-24.04"]'
+
+
+def drop_vulkan(workflow):
+    inputs = workflow["jobs"]["gates"]["with"]
+    inputs["apt-packages"] = inputs["apt-packages"].replace("mesa-vulkan-drivers", "")
+
+
+def pass_secret(workflow):
+    workflow["jobs"]["gates"]["secrets"] = {"forge-token": "${{ secrets.FORGE_TOKEN }}"}
+
+
+def cancel_main(workflow):
+    workflow["concurrency"]["group"] = "ci-${{ github.ref }}"
+
+
+@pytest.mark.parametrize(
+    "bypass",
+    [
+        lambda workflow: workflow["on"].remove("pull_request"),
+        lambda workflow: workflow["jobs"]["gates"].__setitem__("if", "false"),
+        lambda workflow: workflow["jobs"]["spike-a"]["steps"].append(
+            {"run": "uv run --locked pre-commit run --hook-stage pre-push --all-files || true"}
+        ),
+        lambda workflow: workflow["jobs"]["spike-a"]["steps"].append({"run": "cargo deny check"}),
+        linux_only,
+        drop_vulkan,
+        pass_secret,
+        cancel_main,
+    ],
+    ids=["missing-pr", "skip-job", "local-gate", "local-deny", "linux-only", "no-vulkan", "pass-secret", "cancel-main"],
+)
+def test_registry_rejects_workflows_that_bypass_forge(bypass):
     workflow = load_ci()
-    linux = workflow["jobs"]["linux"]
-    gate = next(s for s in linux["steps"] if "--hook-stage pre-commit" in s.get("run", ""))
-    if bypass == "missing-pr":
-        workflow["on"].remove("pull_request")
-    elif bypass == "soft-job":
-        linux["continue-on-error"] = "true"
-    elif bypass == "soft-step":
-        gate["continue-on-error"] = "true"
-    elif bypass == "skip-job":
-        linux["if"] = "false"
-    elif bypass == "always":
-        gate["if"] = "always()"
-    else:
-        gate["run"] += " || true"
-    with pytest.raises((AssertionError, KeyError)):
+    bypass(workflow)
+    with pytest.raises(AssertionError):
         check_ci(workflow)
 
 
-def test_all_native_reports_feed_the_diff_gate():
-    jobs = load_ci()["jobs"]
-    coverage = jobs["coverage"]
-    assert set(coverage["needs"]) == {"linux", "portable"}
-    portable = jobs["portable"]
-    assert portable["runs-on"] == "${{ matrix.os }}"
-    assert set(portable["strategy"]["matrix"]["os"]) == {"macos-latest", "windows-latest"}
-    assert portable["if"] == coverage["if"] == "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
-    for job, condition in [(jobs["linux"], coverage["if"]), (portable, None)]:
-        collect, = (s for s in job["steps"] if s.get("run") == "bash tools/collect_rust_coverage.sh")
-        upload, = (s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
-        assert collect.get("if") == upload.get("if") == condition
-        assert upload["with"]["name"] == "lcov-${{ runner.os }}"
-        assert upload["with"]["if-no-files-found"] == "error"
-    download, = (s for s in coverage["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
-    gate, = (s for s in coverage["steps"] if "tests-and-diff-coverage" in s.get("run", ""))
-    assert gate["env"]["NATIVE_COVERAGE_DIR"] == download["with"]["path"]
-    assert "if" not in download
-    assert download["with"] == {"pattern": "lcov-*", "path": "target/coverage"}
+def test_every_lane_links_every_workspace_binary():
+    (hook,) = (h for repo in load_config()["repos"] for h in repo["hooks"] if h["id"] == "workspace-build")
+    assert hook["entry"] == "cargo build --locked --workspace"
+    assert hook["stages"] == ["pre-push"]
 
 
 def test_every_lane_holds_the_ledger_to_the_tests_nextest_lists():
-    # What registers a test differs by platform, so each lane asks its own harness.
-    config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())
-    hook, = (h for repo in config["repos"] for h in repo["hooks"] if h["id"] == "ledger-tests-registered")
+    # What registers a test differs by platform; forge's workflow runs every
+    # push-stage hook on each lane, so each lane asks its own harness.
+    (hook,) = (h for repo in load_config()["repos"] for h in repo["hooks"] if h["id"] == "ledger-tests-registered")
     assert hook["entry"] == "bash tools/ledger_tests_gate.sh"
+    assert hook["stages"] == ["pre-push"]
     script = (ROOT / "tools/ledger_tests_gate.sh").read_text()
     listed = "cargo nextest list --locked --workspace --message-format json > target/nextest-list.json"
     checked = "cargo run --locked --quiet -p xtask -- ledger registered target/nextest-list.json"
     assert script.index(listed) < script.index(checked)
     assert "set -euo pipefail" in script
-    jobs = load_ci()["jobs"]
-    registered = " ".join(
-        next(c for c in tomllib.loads((ROOT / "forge.project.toml").read_text())["checks"] if c["id"] == hook["id"])["argv"]
-    )
-    for job, command in [(jobs["linux"], registered), (jobs["portable"], hook["entry"])]:
-        step, = (s for s in job["steps"] if s.get("run") == command)
-        assert "if" not in step
 
 
-def test_main_push_coverage_compares_the_two_pushed_trees():
+def test_coverage_covers_python_and_rust_and_exempts_only_spike_entry_points():
+    (hook,) = (h for repo in load_config()["repos"] for h in repo["hooks"] if h["id"] == "tests-and-diff-coverage")
+    assert hook["args"] == [
+        "--python",
+        "--rust",
+        "--exclude-glob",
+        "spikes/*/src/main.rs",
+        "--exclude-glob",
+        "spikes/*/src/bin/**/*",
+    ]
+
+
+@pytest.mark.parametrize("document", ["AGENTS.md", "docs/spikes/README.md"])
+def test_spike_exemption_is_documented_where_authors_look(document):
+    text = (ROOT / document).read_text()
+    for pattern in ["spikes/<name>/src/main.rs", "spikes/<name>/src/bin/"]:
+        assert f"`{pattern}`" in text
+
+
+def test_ci_builds_lean_and_frees_disk_between_the_heavy_builds():
     workflow = load_ci()
-    # Consecutive main pushes have different before SHAs; each diff needs its own run.
-    assert "github.ref == 'refs/heads/main' && github.run_id" in workflow["concurrency"]["group"]
-    job = workflow["jobs"]["coverage"]
-    assert job["if"] == "github.event_name == 'pull_request' || github.ref == 'refs/heads/main'"
-    gate, = (s for s in job["steps"] if "tests-and-diff-coverage" in s.get("run", ""))
-    assert gate["env"]["DIFF_COVER_COMPARE_BRANCH"] == "${{ github.event.pull_request.base.sha || github.event.before }}"
-
-
-def test_ci_builds_lean_and_reports_disk_before_and_after_the_heavy_steps():
-    workflow = load_ci()
-    assert workflow["env"] == {
-        "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
-        "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
-        "CARGO_INCREMENTAL": "0",
-    }
-    for name in ("linux", "spike-a"):
-        step = workflow["jobs"][name]["steps"][0]
-        assert step["name"] == "Free runner disk space"
-        assert "sudo rm -rf" in step["run"] and "/usr/share/dotnet" in step["run"]
-        assert "df -h /" in step["run"]
-    linux = [step.get("run", "") for step in workflow["jobs"]["linux"]["steps"]]
-    # The lint and test build is dropped before the coverage build, and the
-    # coverage build before the upload, so the two never share the disk.
-    drop_debug = next(i for i, run in enumerate(linux) if "rm -rf target/debug" in run)
-    coverage = linux.index("bash tools/collect_rust_coverage.sh")
-    drop_coverage = next(i for i, run in enumerate(linux) if "rm -rf target/llvm-cov-target" in run)
-    lint = next(i for i, run in enumerate(linux) if "--hook-stage pre-commit" in run)
-    ledger = next(i for i, run in enumerate(linux) if "ledger-tests-registered" in run)
-    assert lint < ledger < drop_debug < coverage < drop_coverage
-    portable = [step.get("run", "") for step in workflow["jobs"]["portable"]["steps"]]
-    assert any("rm -rf target/debug" in run and "df -h" in run for run in portable)
-    assert any("rm -rf target/llvm-cov-target" in run and "df -h" in run for run in portable)
+    inputs = workflow["jobs"]["gates"]["with"]
+    assert inputs["env"].split() == [
+        "CARGO_PROFILE_DEV_DEBUG=line-tables-only",
+        "CARGO_PROFILE_TEST_DEBUG=line-tables-only",
+        "CARGO_INCREMENTAL=0",
+    ]
+    assert inputs["free-disk-space"] == "true"
+    # The lint and ledger builds are dropped before forge's coverage build.
+    assert inputs["prune-paths"] == "target/debug"
+    step = workflow["jobs"]["spike-a"]["steps"][0]
+    assert step["name"] == "Free runner disk space"
+    assert "sudo rm -rf" in step["run"] and "/usr/share/dotnet" in step["run"]
