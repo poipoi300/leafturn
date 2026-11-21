@@ -1061,3 +1061,97 @@ fn a_mount_failure_is_not_rejected_as_a_budget_failure() {
     );
     assert_eq!(table.reject_quarantined(), Some((2, vec![reader])));
 }
+
+#[test]
+fn a_retry_is_refused_while_a_fourth_mount_could_still_get_stuck() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    let mut running = Vec::new();
+    for mount in 0..4_u32 {
+        on(
+            &mut table,
+            reader,
+            mount,
+            Device::Serial(u64::from(mount)),
+            Group::VisiblePreview,
+        );
+        running.push(table.dispatch(Duration::ZERO).unwrap());
+    }
+    for work in &running[..3] {
+        table.quarantine(work.attempt).unwrap();
+    }
+    // Three are stuck and the fourth read is in flight: a retry could make five.
+    assert!(!table.retry_device(Device::Serial(0)));
+    table.complete(running[3].attempt, Duration::ZERO, None);
+    assert!(table.retry_device(Device::Serial(0)));
+    on(
+        &mut table,
+        reader,
+        10,
+        Device::Serial(0),
+        Group::VisiblePreview,
+    );
+    let probe = table.dispatch(Duration::ZERO).unwrap();
+    table.quarantine(probe.attempt).unwrap();
+    assert_eq!(table.blocked_workers(), MAX_BLOCKED_TOTAL);
+}
+
+#[test]
+fn a_pinned_budget_rejects_only_the_subscribers_on_healthy_mounts() {
+    let mut table = Table::new(Limits {
+        bytes: 12 * MIB,
+        decoded: 12 * MIB,
+        ..Limits::default()
+    });
+    let (first, second) = (subscriber(1, 0), subscriber(2, 0));
+    table.advance(first);
+    table.advance(second);
+    on(
+        &mut table,
+        first,
+        1,
+        Device::Serial(1),
+        Group::VisiblePreview,
+    );
+    let stuck = table.dispatch(Duration::ZERO).unwrap();
+    table.quarantine(stuck.attempt).unwrap();
+    // Key 2 is wanted from the stuck mount now and from a healthy disk later.
+    on(
+        &mut table,
+        first,
+        2,
+        Device::Serial(1),
+        Group::VisiblePreview,
+    );
+    table.subscribe(
+        second,
+        2,
+        Demand {
+            group: Group::VisiblePreview,
+            deadline: Duration::ZERO,
+            earliest: Duration::from_secs(1),
+            after: vec![],
+            distance: 0,
+        },
+        Work {
+            data: 2,
+            device: Device::Local(3),
+            service: 0,
+            cpu: 1,
+            bytes: Bytes {
+                input: 2 * MIB,
+                scratch: 4 * MIB,
+                output: 6 * MIB,
+            },
+        },
+    );
+    // At time zero only the stuck subscriber is eligible, and it is not the budget's to reject.
+    assert_eq!(table.reject_pinned(Duration::ZERO, |_| true), None);
+    // Once the healthy one is eligible and the budget pins it, only it is rejected.
+    assert_eq!(
+        table.reject_pinned(Duration::from_secs(1), |_| true),
+        Some((2, vec![second]))
+    );
+    assert_eq!(table.reject_quarantined(), Some((2, vec![first])));
+}

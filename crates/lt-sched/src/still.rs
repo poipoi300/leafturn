@@ -745,15 +745,12 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         }
         let row = self.jobs.iter().position(|job| {
             reject(&job.key)
-                // A job waiting on a stuck mount failed because of the mount,
-                // not the budget: `reject_quarantined` owns it.
-                && !job
-                    .subscribers
-                    .iter()
-                    .all(|interest| self.is_quarantined(interest.work.device))
                 && job.subscribers.iter().any(|interest| {
+                    // A subscriber on a stuck mount failed because of the
+                    // mount, not the budget: `reject_quarantined` owns it.
                     let demand = &interest.demand;
-                    demand.group.foreground()
+                    !self.is_quarantined(interest.work.device)
+                        && demand.group.foreground()
                         && demand.earliest <= now
                         && demand
                             .after
@@ -761,6 +758,26 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                             .all(|key| self.cache_index.contains_key(key))
                 })
         })?;
+        let stuck: Vec<bool> = self.jobs[row]
+            .subscribers
+            .iter()
+            .map(|interest| self.is_quarantined(interest.work.device))
+            .collect();
+        if stuck.iter().any(|&stuck| stuck) {
+            let job = &mut self.jobs[row];
+            let mut flags = stuck.into_iter();
+            let mut refused = Vec::new();
+            let mut kept = Vec::new();
+            for interest in std::mem::take(&mut job.subscribers) {
+                if flags.next().expect("one flag per subscriber") {
+                    kept.push(interest);
+                } else {
+                    refused.push(interest.id);
+                }
+            }
+            job.subscribers = kept;
+            return Some((job.key.clone(), refused));
+        }
         let job = self.remove_job(row);
         Some((
             job.key,
@@ -939,32 +956,37 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     /// without limit. Returns whether work for the mount may now start.
     pub fn retry_device(&mut self, device: Device) -> bool {
         // Every worker that may yet get stuck counts against the total: the
-        // stuck ones, the reads still in flight on a mount that already has
-        // one, and the slots a reopened mount may fill.
-        let committed = self.blocked_workers()
-            + self
-                .quarantine
-                .iter()
-                .map(|(&mount, record)| {
-                    let in_flight = self
-                        .active
-                        .values()
-                        .filter(|running| !running.blocked && running.device == mount)
-                        .count();
-                    if record.open {
-                        in_flight.max(self.device_slots(mount))
-                    } else {
-                        in_flight
-                    }
-                })
-                .sum::<usize>();
+        // stuck ones, every read now in flight that could get stuck, and the
+        // slots a reopened mount may still fill.
+        let in_flight = |mount: Device| {
+            self.active
+                .values()
+                .filter(|running| !running.blocked && running.device == mount)
+                .count()
+        };
+        let reading = self
+            .active
+            .values()
+            .filter(|running| !running.blocked && running.device != Device::Memory)
+            .count();
+        let reopened: usize = self
+            .quarantine
+            .iter()
+            .filter(|(_, record)| record.open)
+            .map(|(&mount, _)| self.device_slots(mount).saturating_sub(in_flight(mount)))
+            .sum();
+        let committed = self.blocked_workers() + reading + reopened;
         let Some(record) = self.quarantine.get_mut(&device) else {
             return true;
         };
         if record.open {
             return true;
         }
-        if record.blocked >= MAX_BLOCKED_PER_DEVICE || committed >= MAX_BLOCKED_TOTAL {
+        // Opening the mount lets as many reads start as its cap leaves.
+        let added = device
+            .slots()
+            .min(MAX_BLOCKED_PER_DEVICE.saturating_sub(record.blocked));
+        if record.blocked >= MAX_BLOCKED_PER_DEVICE || committed + added > MAX_BLOCKED_TOTAL {
             return false;
         }
         record.open = true;
