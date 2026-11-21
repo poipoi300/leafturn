@@ -5081,7 +5081,6 @@ dependencies = [
  "lt-format-api",
  "lt-format-host",
  "lt-raster",
- "lt-sched",
  "lt-theme",
  "rustix",
  "serde_json",

@@ -1,38 +1,168 @@
-//! The reader window. Page IO and preparation run on GPUI's background executor.
+//! The reader window. Frame preparation runs on GPUI's background executor.
 
-use std::{cell::RefCell, num::NonZeroUsize, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::VecDeque, num::NonZeroUsize, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, Render, Styled as _, Window, div, rgba,
 };
 use lt_core::{
-    geom::Point,
-    reading::{PageCursor, Turn},
+    book_setting::{BookSetting, PageMode},
+    geom::Rect,
+    reading::Turn,
+    spread::{FittedPage, FrameAnchor, FrameConfig, PageFrame, PagePlacement, TurnUnit, fit_frame},
 };
 use lt_raster::source::SpriteSource;
-use lt_sched::Latest;
 use lt_theme::{BackgroundMode, ColorToken, LengthToken, ReaderTheme};
 
-use crate::page::{AtlasState, Camera, PageElement, PageModel, PageSettings};
+use crate::page::{AtlasState, Camera, PageElement, PageModel, PageSettings, logical_bounds};
 
 /// A page prepared by the background loader.
+#[derive(Clone)]
 pub struct LoadedPage {
     /// The archive member's display name.
     pub name: String,
-    /// The image pyramid behind the stock atlas element.
+    /// The oriented image pyramid behind the stock atlas element.
     pub sprites: Arc<dyn SpriteSource>,
 }
 
-enum Update {
-    Opened(NonZeroUsize),
-    OpenFailed(String),
-    Loaded(usize, Result<LoadedPage, String>),
+/// Initial reader settings for one book.
+#[derive(Clone, Debug, Default)]
+pub struct ReaderOptions {
+    /// Page mode, reading direction and per-book spread settings.
+    pub book: BookSetting,
+    /// Book-wide sizing policy.
+    pub frames: FrameConfig,
+    /// The step for ordinary next and previous keys.
+    pub turn_unit: TurnUnit,
+}
+
+enum Command {
+    Turn(Turn, TurnUnit),
+    TogglePageMode,
+}
+
+type PageResult = Result<LoadedPage, String>;
+
+// NeeView's PageContent.DefaultSize is the initial fallback for a page
+// whose decoder supplies no dimensions.
+const FAILED_PAGE_SIZE: (u32, u32) = (480, 640);
+
+struct LoadedFrame {
+    frame: PageFrame,
+    count: NonZeroUsize,
+    pages: Vec<(PagePlacement, PageResult)>,
+}
+
+struct FrameLoader<F> {
+    count: NonZeroUsize,
+    options: ReaderOptions,
+    decode: F,
+    cache: VecDeque<(usize, PageResult)>,
+}
+
+impl<F: FnMut(usize) -> PageResult> FrameLoader<F> {
+    fn load(&mut self, anchor: FrameAnchor) -> LoadedFrame {
+        let Self {
+            count,
+            options,
+            decode,
+            cache,
+        } = self;
+        let frame = PageFrame::resolve(anchor, *count, &options.book, options.frames, |index| {
+            let dimensions = match cached_page(cache, decode, index) {
+                Ok(page) => {
+                    let pyramid = page.sprites.pyramid();
+                    (pyramid.width(), pyramid.height())
+                }
+                Err(_) => FAILED_PAGE_SIZE,
+            };
+            Some(dimensions)
+        })
+        .expect("reader anchors stay in the book");
+        let pages = frame
+            .placements(options.book.read_order)
+            .map(|placement| {
+                (
+                    placement,
+                    cached_page(cache, decode, placement.index).clone(),
+                )
+            })
+            .collect();
+        cache.retain(|(_, page)| page.is_ok());
+        LoadedFrame {
+            frame,
+            count: *count,
+            pages,
+        }
+    }
+
+    fn command(&mut self, frame: PageFrame, command: Command) -> Option<FrameAnchor> {
+        match command {
+            Command::Turn(turn, unit) => frame.step(turn, unit, self.count),
+            Command::TogglePageMode => {
+                self.options.book.page_mode = match self.options.book.page_mode {
+                    PageMode::SinglePage => PageMode::WidePage,
+                    PageMode::WidePage => PageMode::SinglePage,
+                };
+                Some(frame.restart())
+            }
+        }
+    }
+}
+
+fn cached_page<'a>(
+    cache: &'a mut VecDeque<(usize, PageResult)>,
+    decode: &mut impl FnMut(usize) -> PageResult,
+    index: usize,
+) -> &'a PageResult {
+    let slot = cache.iter().position(|(key, _)| *key == index);
+    let entry = if let Some(slot) = slot {
+        cache.remove(slot).expect("slot is in cache")
+    } else {
+        // Composition consults at most the anchor and one neighbor. Keep
+        // their results so a split half or the next frame can reuse the source.
+        if cache.len() == 2 {
+            cache.pop_front();
+        }
+        (index, decode(index))
+    };
+    cache.push_back(entry);
+    &cache.back().expect("the requested page was inserted").1
 }
 
 struct VisiblePage {
+    placement: PagePlacement,
     model: gpui_kit::Entity<PageModel>,
     atlas: Rc<RefCell<AtlasState>>,
+}
+
+impl VisiblePage {
+    fn source_rect(&self, config: FrameConfig, cx: &gpui_kit::App) -> Rect {
+        let pyramid = self.model.read(cx).source().pyramid();
+        self.placement
+            .portion
+            .source_rect(pyramid.width(), pyramid.height(), config)
+    }
+
+    fn element(&self, source: Rect, fitted: FittedPage, device_scale: f64) -> impl IntoElement {
+        let bounds = logical_bounds(fitted.destination, 1.0);
+        let camera = Camera {
+            center: source.center(),
+            device_per_source: fitted.scale * device_scale,
+        };
+        div()
+            .absolute()
+            .left(bounds.origin.x)
+            .top(bounds.origin.y)
+            .w(bounds.size.width)
+            .h(bounds.size.height)
+            .child(PageElement::new(
+                self.model.clone(),
+                self.atlas.clone(),
+                camera,
+            ))
+    }
 }
 
 /// A focusable single-book reading window.
@@ -41,17 +171,32 @@ pub struct ReaderView {
     theme: ReaderTheme,
     background_mode: BackgroundMode,
     focus: FocusHandle,
-    requests: Latest<usize>,
-    selection: Option<PageCursor>,
-    visible: Option<VisiblePage>,
+    commands: async_channel::Sender<Command>,
+    frames: FrameConfig,
+    turn_unit: TurnUnit,
+    visible: Vec<Option<VisiblePage>>,
     status: Option<String>,
 }
 
 impl ReaderView {
-    /// Opens a book and installs its loader. Both callbacks run off the
-    /// foreground thread, and at most one page is decoded at a time.
+    /// Opens a book with the default reading settings.
     pub fn new<F>(
         title: String,
+        open: impl FnOnce() -> Result<(NonZeroUsize, F), String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self
+    where
+        F: FnMut(usize) -> Result<LoadedPage, String> + Send + 'static,
+    {
+        Self::with_options(title, ReaderOptions::default(), open, window, cx)
+    }
+
+    /// Opens a book and installs its loader. Both callbacks run off the
+    /// foreground thread, and at most one page is decoded at a time.
+    pub fn with_options<F>(
+        title: String,
+        options: ReaderOptions,
         open: impl FnOnce() -> Result<(NonZeroUsize, F), String> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -62,26 +207,41 @@ impl ReaderView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         window.set_window_title(&title);
-        let (requests, demand) = Latest::channel();
+        let frames = options.frames;
+        let turn_unit = options.turn_unit;
+        let (commands, input) = async_channel::unbounded();
         let (completed, updates) = async_channel::bounded(1);
         cx.background_spawn(async move {
-            let (count, mut decode) = match open() {
+            let (count, decode) = match open() {
                 Ok(opened) => opened,
                 Err(error) => {
-                    let _ = completed.send(Update::OpenFailed(error)).await;
+                    let _ = completed.send(Err(error)).await;
                     return;
                 }
             };
-            if completed.send(Update::Opened(count)).await.is_err() {
-                return;
-            }
-            while let Ok(index) = demand.recv().await {
-                if completed
-                    .send(Update::Loaded(index, decode(index)))
-                    .await
-                    .is_err()
-                {
+            let mut loader = FrameLoader {
+                count,
+                decode,
+                options,
+                cache: VecDeque::new(),
+            };
+            let mut anchor = FrameAnchor::at(0);
+            loop {
+                let loaded = loader.load(anchor);
+                let frame = loaded.frame;
+                if completed.send(Ok(loaded)).await.is_err() {
                     return;
+                }
+                // Every step uses the result of the previous command. This matters
+                // when a shift or a direction change regroups a spread.
+                loop {
+                    let Ok(command) = input.recv().await else {
+                        return;
+                    };
+                    if let Some(next) = loader.command(frame, command) {
+                        anchor = next;
+                        break;
+                    }
                 }
             }
         })
@@ -102,9 +262,10 @@ impl ReaderView {
             theme: ReaderTheme::default(),
             background_mode: BackgroundMode::Themed,
             focus,
-            requests,
-            selection: None,
-            visible: None,
+            commands,
+            frames,
+            turn_unit,
+            visible: Vec::new(),
             status: Some("Opening archive…".into()),
         }
     }
@@ -116,67 +277,112 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
-        match update {
-            Update::Opened(count) => {
-                self.selection = Some(PageCursor::new(count));
-                self.request(0);
+    fn apply(
+        &mut self,
+        update: Result<LoadedFrame, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loaded = match update {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                return;
             }
-            Update::OpenFailed(error) => self.status = Some(error),
-            Update::Loaded(index, result) => {
-                let Some(selection) = self.selection.filter(|cursor| cursor.index() == index)
-                else {
-                    return;
-                };
-                if let Some(page) = self.visible.take() {
-                    page.atlas.borrow_mut().release(window);
+        };
+        let first = loaded.frame.first();
+        let last = loaded.frame.last();
+        let range = if first == last {
+            (first + 1).to_string()
+        } else {
+            format!("{}–{}", first + 1, last + 1)
+        };
+        let mut title = format!("{} — {range}/{}", self.title, loaded.count);
+        let mut previous = std::mem::take(&mut self.visible);
+        self.status = None;
+        let id = window.window_handle().window_id().as_u64();
+        let defaults = PageSettings::default();
+        let settings =
+            if loaded.pages.len() == 2 && loaded.pages.iter().all(|(_, page)| page.is_ok()) {
+                PageSettings {
+                    cpu_bytes: defaults.cpu_bytes / 2,
+                    atlas_bytes: defaults.atlas_bytes / 2,
+                    upload_bytes_per_frame: defaults.upload_bytes_per_frame / 2,
+                    max_in_flight: defaults.max_in_flight / 2,
+                    ..defaults
                 }
-                let position = format!("{} — {}/{}", self.title, index + 1, selection.count());
-                match result {
-                    Ok(page) => {
-                        let name = page.name.replace(char::is_control, "�");
-                        window.set_window_title(&format!("{position} — {name}"));
-                        let settings = PageSettings::default();
-                        let model = cx.new(|_| PageModel::new(page.sprites, settings));
-                        cx.observe(&model, |_, _, cx| cx.notify()).detach();
-                        let atlas = Rc::new(RefCell::new(AtlasState::new(
-                            window.window_handle().window_id().as_u64(),
-                            settings,
-                        )));
-                        self.status = None;
-                        self.visible = Some(VisiblePage { model, atlas });
-                    }
-                    Err(error) => {
-                        window.set_window_title(&position);
-                        self.status = Some(format!("Page {} — {error}", index + 1));
-                    }
+            } else {
+                defaults
+            };
+        for (placement, result) in loaded.pages {
+            let page = match result {
+                Ok(page) => page,
+                Err(error) => {
+                    self.status = Some(format!("Page {} — {error}", placement.index + 1));
+                    self.visible.push(None);
+                    continue;
                 }
+            };
+            if placement.index == first {
+                title.push_str(" — ");
+                title.push_str(&page.name.replace(char::is_control, "�"));
             }
+            let retained = previous.iter().position(|p| {
+                p.as_ref().is_some_and(|p| {
+                    let model = p.model.read(cx);
+                    p.placement.index == placement.index
+                        && model.settings() == settings
+                        && Arc::ptr_eq(model.source(), &page.sprites)
+                })
+            });
+            let visible = if let Some(retained) = retained {
+                let mut page = previous
+                    .swap_remove(retained)
+                    .expect("retained slot has a model");
+                page.placement = placement;
+                page
+            } else {
+                let model = cx.new(|_| PageModel::new(page.sprites, settings));
+                cx.observe(&model, |_, _, cx| cx.notify()).detach();
+                let atlas = Rc::new(RefCell::new(AtlasState::new(id, settings)));
+                VisiblePage {
+                    placement,
+                    model,
+                    atlas,
+                }
+            };
+            self.visible.push(Some(visible));
         }
+        for page in previous.into_iter().flatten() {
+            page.model.update(cx, |model, _| model.release_window(id));
+            page.atlas.borrow_mut().release(window);
+        }
+        window.set_window_title(&title);
         cx.notify();
     }
 
-    fn request(&mut self, index: usize) {
-        self.status = Some(if self.requests.request(index) {
-            format!("Loading page {}…", index + 1)
-        } else {
-            "Page loader stopped".into()
-        });
+    fn visible_page(&self, slot: usize) -> Option<&VisiblePage> {
+        self.visible.get(slot).and_then(Option::as_ref)
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let turn = match event.keystroke.key.as_str() {
-            "left" | "pageup" => Turn::Previous,
-            "right" | "pagedown" => Turn::Next,
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        let unit = if modifiers.shift {
+            TurnUnit::Page
+        } else {
+            self.turn_unit
+        };
+        let command = match event.keystroke.key.as_str() {
+            "left" | "pageup" => Command::Turn(Turn::Previous, unit),
+            "right" | "pagedown" => Command::Turn(Turn::Next, unit),
+            "s" if !event.is_held && !modifiers.shift => Command::TogglePageMode,
             _ => return,
         };
-        if let Some(cursor) = &mut self.selection
-            && cursor.turn(turn)
-        {
-            let index = cursor.index();
-            self.request(index);
-            cx.notify();
-        }
+        let _ = self.commands.try_send(command);
         cx.stop_propagation();
     }
 }
@@ -191,25 +397,40 @@ impl Render for ReaderView {
             .text_color(paint(self.theme.color(ColorToken::OsdForeground)))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down));
-        if let Some(page) = &self.visible {
-            let pyramid = page.model.read(cx).source().pyramid();
-            let width = f64::from(pyramid.width());
-            let height = f64::from(pyramid.height());
-            let viewport = window.viewport_size();
+        let size = window.viewport_size();
+        let viewport = Rect::from_size(
+            f64::from(f32::from(size.width)),
+            f64::from(f32::from(size.height)),
+        );
+        let pages = [self.visible_page(0), self.visible_page(1)];
+        let [left, right] = pages.map(|page| page.map(|page| page.source_rect(self.frames, cx)));
+        if (left.is_some() || right.is_some()) && !viewport.is_empty() {
             let gutter = self.theme.length(LengthToken::ViewerGutter);
-            let fit = |axis| (f64::from(f32::from(axis)) - 2.0 * gutter).max(1.0);
-            let device_per_source = (fit(viewport.width) / width)
-                .min(fit(viewport.height) / height)
-                * f64::from(window.scale_factor());
-            let camera = Camera {
-                center: Point::new(width / 2.0, height / 2.0),
-                device_per_source,
-            };
-            root = root.child(PageElement::new(
-                page.model.clone(),
-                page.atlas.clone(),
-                camera,
-            ));
+            let center = viewport.center();
+            let half_width = (viewport.width() * 0.5 - gutter).max(0.5);
+            let half_height = (viewport.height() * 0.5 - gutter).max(0.5);
+            let padded = Rect::new(
+                center.x - half_width,
+                center.y - half_height,
+                center.x + half_width,
+                center.y + half_height,
+            );
+            let (width, height) = FAILED_PAGE_SIZE;
+            let failed = Rect::from_size(f64::from(width), f64::from(height));
+            let (left_fit, right_fit) = fit_frame(
+                left.unwrap_or(failed),
+                (self.visible.len() == 2).then_some(right.unwrap_or(failed)),
+                padded,
+            );
+            let scale = f64::from(window.scale_factor());
+            for (page, source, fit) in [
+                (pages[0], left, Some(left_fit)),
+                (pages[1], right, right_fit),
+            ] {
+                if let (Some(page), Some(source), Some(fit)) = (page, source, fit) {
+                    root = root.child(page.element(source, fit, scale));
+                }
+            }
         }
         if let Some(status) = &self.status {
             root = root.child(
@@ -232,104 +453,4 @@ impl Render for ReaderView {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui_kit::TestApp;
-    use lt_core::pyramid::{Pyramid, TileGrid};
-    use lt_raster::source::{Pattern, TestCard};
-    use std::{sync::Mutex, time::Duration};
-
-    fn page(index: usize) -> LoadedPage {
-        LoadedPage {
-            name: format!("page {index}"),
-            sprites: Arc::new(TestCard::new(
-                Pyramid::new(400, 560, TileGrid::DEFAULT),
-                Pattern::Scene,
-                Duration::ZERO,
-            )),
-        }
-    }
-
-    #[test]
-    fn keys_turn_the_selected_page_and_ignore_outdated_completions() {
-        let mut app = TestApp::new();
-        let selected = Arc::new(Mutex::new(Vec::new()));
-        let record = Arc::clone(&selected);
-        let mut window = app.open_window(|window, cx| {
-            ReaderView::new(
-                "Sample".into(),
-                move || {
-                    Ok((2.try_into().unwrap(), move |index| {
-                        record.lock().unwrap().push(index);
-                        Ok(page(index))
-                    }))
-                },
-                window,
-                cx,
-            )
-        });
-        window.read(|view, _| {
-            assert_eq!(view.selection.unwrap().index(), 0);
-            assert!(view.visible.is_some());
-            assert!(view.status.is_none());
-        });
-        window.simulate_keystrokes("pageup right pagedown escape");
-        window.read(|view, _| {
-            assert_eq!(view.selection.unwrap().index(), 1);
-            assert!(view.visible.is_some());
-        });
-        let keep = window.read(|view, _| view.visible.as_ref().unwrap().model.clone());
-        window.update(|view, window, cx| {
-            let set = lt_theme::ThemeSet::load(br#"{"themes":[{"mode":"dark"}]}"#).unwrap();
-            view.set_theme(set.variants()[0].clone(), BackgroundMode::White, cx);
-            assert_eq!(view.theme.background(view.background_mode), [255; 4]);
-            view.apply(Update::Loaded(0, Ok(page(0))), window, cx);
-            assert_eq!(view.visible.as_ref().unwrap().model, keep);
-        });
-        window.simulate_keystroke("left");
-        assert_eq!(*selected.lock().unwrap(), [0, 1, 0]);
-    }
-
-    #[test]
-    fn an_open_or_decode_error_is_visible_and_page_turns_can_recover() {
-        let mut app = TestApp::new();
-        let failed = app.open_window(|window, cx| {
-            ReaderView::new(
-                "Missing".into(),
-                || {
-                    Err::<(NonZeroUsize, fn(usize) -> Result<LoadedPage, String>), _>(
-                        "could not open".into(),
-                    )
-                },
-                window,
-                cx,
-            )
-        });
-        failed.read(|view, _| assert_eq!(view.status.as_deref(), Some("could not open")));
-        let mut window = app.open_window(|window, cx| {
-            ReaderView::new(
-                "Sample".into(),
-                || {
-                    Ok((2.try_into().unwrap(), |index| {
-                        if index == 0 {
-                            Err("damaged image".into())
-                        } else {
-                            Ok(page(index))
-                        }
-                    }))
-                },
-                window,
-                cx,
-            )
-        });
-        window.read(|view, _| {
-            assert_eq!(view.status.as_deref(), Some("Page 1 — damaged image"));
-            assert!(view.visible.is_none());
-        });
-        window.simulate_keystroke("pagedown");
-        window.read(|view, _| {
-            assert!(view.visible.is_some());
-            assert!(view.status.is_none());
-        });
-    }
-}
+mod tests;

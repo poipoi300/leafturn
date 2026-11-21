@@ -2613,8 +2613,8 @@ source = "NeeView/Command/Commands/PrevPageCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Prev: Move to the previous page. If it is 2 pages display, it moves by 2 pages."
-tests = []
+expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends."
+tests = ["test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
 group = "Move"
@@ -2633,7 +2633,6 @@ touch = "TouchR1,TouchR2"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.NextPage"
@@ -2641,8 +2640,8 @@ source = "NeeView/Command/Commands/NextPageCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Next: Move to next page direction. If it is 2 page display, it moves by 2 pages."
-tests = []
+expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends."
+tests = ["test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
 group = "Move"
@@ -2662,7 +2661,6 @@ touch = "TouchL1,TouchL2"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.PrevOnePage"
@@ -2670,8 +2668,8 @@ source = "NeeView/Command/Commands/PrevOnePageCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Prev One: Move previous one page only."
-tests = []
+expected = "In facing mode, move the approached edge by one page and rebuild the frame in the movement direction. In single-page mode, move one frame."
+tests = ["test:lt-core::one_page_commands_shift_the_approached_edge_of_a_spread", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
 group = "Move"
@@ -2688,7 +2686,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.NextOnePage"
@@ -2696,8 +2693,8 @@ source = "NeeView/Command/Commands/NextOnePageCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Next One: Only one page will move in the next direction."
-tests = []
+expected = "In facing mode, move the approached edge by one page and rebuild the frame in the movement direction. In single-page mode, move one frame."
+tests = ["test:lt-core::one_page_commands_shift_the_approached_edge_of_a_spread", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
 group = "Move"
@@ -2715,7 +2712,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.PrevScrollPage"
@@ -3658,7 +3654,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Toggle page mode: Toggle page mode in sequance"
-tests = []
+tests = ["test:lt-core::changing_page_mode_starts_at_the_lowest_visible_ordinal", "test:lt-ui::facing_toggle_and_shift_arrows_build_the_requested_spread"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -3674,7 +3670,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.TogglePageModeReverse"
@@ -16103,7 +16098,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Book.WideRatio` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`."
-tests = []
+tests = ["test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::wide_threshold_is_strict_and_late_dimensions_keep_the_anchor"]
 
 [rows.defaults]
 default = 1.0
@@ -16113,7 +16108,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Book.ExcludeRegexes"
@@ -16501,7 +16495,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Book.DividePageRate` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `0.5`."
-tests = []
+tests = ["test:lt-core::each_divided_portion_is_measured_from_its_outer_edge"]
 
 [rows.defaults]
 default = 0.5
@@ -16511,7 +16505,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Book.IsStaticWidePage"
@@ -17204,7 +17197,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.PageMode` (PageMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `SinglePage`."
-tests = []
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order"]
 
 [rows.defaults]
 default = "SinglePage"
@@ -17214,7 +17207,6 @@ type = "PageMode"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.BookReadOrder"
@@ -17223,7 +17215,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.BookReadOrder` (PageReadOrder) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RightToLeft`."
-tests = []
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
 default = "RightToLeft"
@@ -17233,7 +17225,6 @@ type = "PageReadOrder"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.IsSupportedDividePage"
@@ -17242,7 +17233,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.IsSupportedDividePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
 default = false
@@ -17252,7 +17243,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.IsSupportedSingleFirstPage"
@@ -17261,7 +17251,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.IsSupportedSingleFirstPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::cover_alone_restarts_the_facing_pairs_after_the_first_page"]
 
 [rows.defaults]
 default = false
@@ -17271,7 +17261,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.IsSupportedSingleLastPage"
@@ -17280,7 +17269,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.IsSupportedSingleLastPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::last_page_alone_prevents_pairing_from_either_side"]
 
 [rows.defaults]
 default = false
@@ -17290,7 +17279,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.IsSupportedWidePage"
@@ -17299,7 +17287,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.IsSupportedWidePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::a_wide_insert_breaks_pairing_only_when_wide_pages_count_as_two"]
 
 [rows.defaults]
 default = true
@@ -17309,7 +17297,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.IsRecursiveFolder"
@@ -17432,7 +17419,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingDefault.PageMode` (PageMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `SinglePage`. Native settings.toml defaults and round trip are tested at the schema boundary."
-tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order"]
 
 [rows.defaults]
 default = "SinglePage"
@@ -17450,7 +17437,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingDefault.BookReadOrder` (PageReadOrder) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RightToLeft`. Native settings.toml defaults and round trip are tested at the schema boundary."
-tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
 default = "RightToLeft"
@@ -17468,7 +17455,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingDefault.IsSupportedDividePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
-tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
 default = false
@@ -17486,7 +17473,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingDefault.IsSupportedSingleFirstPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
-tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::cover_alone_restarts_the_facing_pairs_after_the_first_page"]
 
 [rows.defaults]
 default = false
@@ -17504,7 +17491,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingDefault.IsSupportedSingleLastPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
-tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::last_page_alone_prevents_pairing_from_either_side"]
 
 [rows.defaults]
 default = false
@@ -17522,7 +17509,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingDefault.IsSupportedWidePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native settings.toml defaults and round trip are tested at the schema boundary."
-tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::a_wide_insert_breaks_pairing_only_when_wide_pages_count_as_two"]
 
 [rows.defaults]
 default = true
@@ -18157,7 +18144,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageMode.SinglePage` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order"]
 
 [rows.defaults]
 enum = "PageMode"
@@ -18167,7 +18154,6 @@ value = 0
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageMode.WidePage"
@@ -18176,7 +18162,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageMode.WidePage` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end"]
 
 [rows.defaults]
 enum = "PageMode"
@@ -18186,7 +18172,6 @@ value = 1
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageReadOrder.RightToLeft"
@@ -18195,7 +18180,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageReadOrder.RightToLeft` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order"]
 
 [rows.defaults]
 enum = "PageReadOrder"
@@ -18205,7 +18190,6 @@ value = 0
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageReadOrder.LeftToRight"
@@ -18214,7 +18198,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageReadOrder.LeftToRight` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
 enum = "PageReadOrder"
@@ -18224,7 +18208,6 @@ value = 1
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageFrameOrientation.Horizontal"
@@ -18594,7 +18577,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageStretchMode.Uniform` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::facing_pages_share_height_and_fit_as_a_single_frame"]
 
 [rows.defaults]
 enum = "PageStretchMode"
@@ -18604,7 +18587,6 @@ value = 1
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageStretchMode.UniformToFill"

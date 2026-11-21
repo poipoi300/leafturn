@@ -1,0 +1,262 @@
+use super::*;
+
+use gpui_kit::{KeyDownEvent, Keystroke, TestApp};
+use lt_core::{
+    book_setting::ReadOrder,
+    pyramid::{Pyramid, TileGrid},
+    spread::PagePortion,
+};
+use lt_raster::source::{Pattern, TestCard};
+use std::{sync::Mutex, time::Duration};
+
+fn page(index: usize) -> LoadedPage {
+    picture(index, 400, 560)
+}
+
+fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
+    LoadedPage {
+        name: format!("page {index}"),
+        sprites: Arc::new(TestCard::new(
+            Pyramid::new(width, height, TileGrid::DEFAULT),
+            Pattern::Scene,
+            Duration::ZERO,
+        )),
+    }
+}
+
+fn indices(view: &ReaderView) -> Vec<usize> {
+    view.visible
+        .iter()
+        .flatten()
+        .map(|p| p.placement.index)
+        .collect()
+}
+
+#[test]
+fn keys_turn_single_pages_and_stop_at_book_ends() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((2.try_into().unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| {
+        assert_eq!(indices(view), [0]);
+        assert!(view.status.is_none());
+    });
+    window.simulate_keystrokes("pageup right pagedown escape");
+    window.read(|view, _| assert_eq!(indices(view), [1]));
+    window.simulate_keystroke("left");
+    window.read(|view, _| assert_eq!(indices(view), [0]));
+}
+
+#[test]
+fn facing_toggle_and_shift_arrows_build_the_requested_spread() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((5.try_into().unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.read(|view, cx| {
+        assert_eq!(
+            view.visible_page(0).unwrap().model.read(cx).settings(),
+            PageSettings::default(),
+        );
+    });
+    window.simulate_keystroke("s");
+    window.update(|view, _, cx| {
+        let pages = [0, 1].map(|slot| view.visible_page(slot).unwrap().model.clone());
+        let themes = lt_theme::ThemeSet::load(br#"{"themes":[{"mode":"dark"}]}"#).unwrap();
+        view.set_theme(themes.variants()[0].clone(), BackgroundMode::White, cx);
+        assert_eq!(view.theme.background(view.background_mode), [255; 4]);
+        assert_eq!(
+            [0, 1].map(|slot| view.visible_page(slot).unwrap().model.clone()),
+            pages,
+        );
+    });
+    window.read(|view, cx| {
+        assert_eq!(indices(view), [1, 0]);
+        let solo = PageSettings::default();
+        for page in view.visible.iter().flatten() {
+            let settings = page.model.read(cx).settings();
+            assert_eq!(settings.cpu_bytes, solo.cpu_bytes / 2);
+            assert_eq!(settings.atlas_bytes, solo.atlas_bytes / 2);
+            assert_eq!(
+                settings.upload_bytes_per_frame,
+                solo.upload_bytes_per_frame / 2
+            );
+            assert_eq!(settings.max_in_flight, solo.max_in_flight / 2);
+        }
+    });
+    window.simulate_keystroke("right");
+    let retained = window.read(|view, _| {
+        assert_eq!(indices(view), [3, 2]);
+        view.visible_page(1).unwrap().model.clone()
+    });
+    window.simulate_keystroke("shift-left");
+    window.read(|view, _| {
+        assert_eq!(indices(view), [2, 1]);
+        assert_eq!(view.visible_page(0).unwrap().model, retained);
+    });
+    window.simulate_keystroke("shift-right");
+    window.read(|view, _| assert_eq!(indices(view), [3, 2]));
+    window.simulate_keystroke("s");
+    window.read(|view, _| assert_eq!(indices(view), [2]));
+}
+
+#[test]
+fn queued_turns_use_the_latest_frame_and_the_configured_step() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Sample".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    page_mode: PageMode::WidePage,
+                    read_order: ReadOrder::LeftToRight,
+                    ..BookSetting::default()
+                },
+                turn_unit: TurnUnit::Page,
+                ..ReaderOptions::default()
+            },
+            || Ok((6.try_into().unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| assert_eq!(indices(view), [0, 1]));
+    window.update(|view, window, cx| {
+        for (key, is_held) in [
+            ("right", false),
+            ("right", true),
+            ("left", false),
+            ("ctrl-s", false),
+            ("s", true),
+            ("shift-s", false),
+        ] {
+            let event = KeyDownEvent {
+                keystroke: Keystroke::parse(key).unwrap(),
+                is_held,
+                prefer_character_input: false,
+            };
+            view.key_down(&event, window, cx);
+        }
+    });
+    window.read(|view, _| assert_eq!(indices(view), [1, 2]));
+}
+
+#[test]
+fn a_wide_neighbor_is_reused_and_divided_halves_share_one_page_model() {
+    let mut app = TestApp::new();
+    let selected = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&selected);
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Sample".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    page_mode: PageMode::WidePage,
+                    divide_page: true,
+                    ..BookSetting::default()
+                },
+                ..ReaderOptions::default()
+            },
+            move || {
+                Ok((2.try_into().unwrap(), move |index| {
+                    record.lock().unwrap().push(index);
+                    Ok(if index == 0 {
+                        page(index)
+                    } else {
+                        picture(index, 801, 560)
+                    })
+                }))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| assert_eq!(indices(view), [0]));
+    window.simulate_keystroke("right");
+    let model = window.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        assert_eq!(
+            view.visible_page(0).unwrap().placement.portion,
+            PagePortion::Whole
+        );
+        view.visible_page(0).unwrap().model.clone()
+    });
+    window.simulate_keystroke("s");
+    window.read(|view, cx| {
+        let visible = view.visible_page(0).unwrap();
+        assert_eq!(visible.placement.portion, PagePortion::Right);
+        assert_eq!(
+            visible.source_rect(view.frames, cx),
+            Rect::new(400.5, 0.0, 801.0, 560.0)
+        );
+        assert_eq!(visible.model, model);
+    });
+    window.simulate_keystroke("right");
+    window.read(|view, _| {
+        assert_eq!(
+            view.visible_page(0).unwrap().placement.portion,
+            PagePortion::Left
+        );
+        assert_eq!(view.visible_page(0).unwrap().model, model);
+    });
+    assert_eq!(*selected.lock().unwrap(), [0, 1]);
+}
+
+#[test]
+fn an_open_or_decode_error_is_visible_and_page_turns_can_recover() {
+    let mut app = TestApp::new();
+    let mut failed = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Missing".into(),
+            || Err::<(NonZeroUsize, fn(usize) -> PageResult), _>("could not open".into()),
+            window,
+            cx,
+        )
+    });
+    failed.simulate_keystroke("right");
+    failed.read(|view, _| assert_eq!(view.status.as_deref(), Some("could not open")));
+    let mut attempts = 0;
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            move || {
+                Ok((2.try_into().unwrap(), move |index| {
+                    if index == 0 {
+                        attempts += 1;
+                        if attempts == 1 {
+                            return Err("damaged image".into());
+                        }
+                    }
+                    Ok(page(index))
+                }))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| {
+        assert_eq!(view.status.as_deref(), Some("Page 1 — damaged image"));
+        assert!(view.visible_page(0).is_none());
+    });
+    window.simulate_keystroke("pagedown");
+    window.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        assert!(view.status.is_none());
+    });
+    window.simulate_keystroke("left");
+    window.read(|view, _| {
+        assert_eq!(indices(view), [0]);
+        assert!(view.status.is_none());
+    });
+}

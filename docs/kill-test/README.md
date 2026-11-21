@@ -9,8 +9,10 @@ target/debug/lt-app fixtures/kill-test/sample.cbz
 target/debug/lt-app fixtures/kill-test/sample.cbr
 ```
 
-Substitute a comic path to try your own archive. **Left** and **Page Up** go back.
-**Right** and **Page Down** advance. JPEG, PNG and still WebP pages appear in
+Substitute a comic path to try your own archive. **Left** and **Page Up** go back a frame.
+**Right** and **Page Down** advance a frame. Press **S** to switch between single and facing pages.
+Facing pages are laid out right to left. Hold **Shift** with a navigation key to shift the
+spread by one page. JPEG, PNG and still WebP pages appear in
 NeeView 46.3's **Entry** order. Exact duplicate names keep separate positions.
 ZIP names use UTF-8 when flagged or valid throughout the archive and Windows-1252
 as the legacy fallback.
@@ -30,9 +32,10 @@ The CBR listing was checked against `7z l -slt`, which uses the same
 archive backend family as NeeView's `7z.dll`. The image sequence was
 cream, blue, pink in both archives.
 
-To capture both opening pages and check next and previous keys, use sway,
+To capture the single and facing modes and check the navigation keys, use sway,
 grim, jq and xkbcli. The script starts its own Wayland session, verifies the
-reader process environment, and checks the drawn pixels as well as page titles.
+reader process environment, and checks page titles, colors and the physical
+left-to-right order of both pages in a spread.
 
 ```sh
 uv sync --locked --group dev

@@ -16,6 +16,8 @@ fn help_prints_the_invocation_and_controls() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("lt-app <file.cbz|file.cbr>"));
     assert!(help.contains("Page Down"));
+    assert!(help.contains("Hold Shift to step one page"));
+    assert!(help.contains("Press S to switch between single and facing pages"));
 }
 
 #[test]
