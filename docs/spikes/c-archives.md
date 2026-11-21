@@ -758,7 +758,7 @@ about PLAN text are proposals; `PLAN.md` is unchanged.
 | Phase 2 | Verify `sevenz-rust2` on PPMd, bzip2, BCJ2 and AES-protected 7z, and enable the cargo features after a dependency review | a fixture per method reads correctly or falls back to libarchive |
 | Phase 2 | Spill-to-disk index pages for archives beyond ~1.15M entries | a 5M-entry ZIP stays under the budget |
 | Phase 2 | A recovery mode for ZIPs with a missing or lying directory via libarchive's streaming reader (libarchive opened 5 of 6 such files here) | the product decision on recovery is made |
-| Phase 1/2 | OS-cold NVMe, SMB and 40 ms RTT runs of `index`, `random-member` and `nested`, with directory prefetch, and a source that blocks, for the cancel gate | the §12 distant-seek and cancel gates are measured |
+| Phase 1/2 | OS-cold NVMe, SMB and 40 ms RTT runs of `index`, `random-member` and `nested`, with directory prefetch, and a source that blocks, for the cancel gate | the §12 distant-seek and cancel gates are measured. Distant seek and blocked mount: [c-remote-zip.md](c-remote-zip.md) (simulated share; real SMB: #99; `index` and `nested` still open) |
 | Phase 2 | Fuzz `lt-provider-zip` (directory, extra fields, member readers) and the archive worker | PLAN §11 smoke fuzz job exists |
 | Every upgrade of `sevenz-rust2`, libarchive, `flate2` or the Rust toolchain | Re-run the matrix (`driver`) | numbers within 15 % or the report is updated |
 | Maintainer | Decide how this branch integrates (the PR route was blocked for this session) | branch merged or a PR opened |

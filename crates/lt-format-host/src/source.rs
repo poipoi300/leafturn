@@ -1,7 +1,7 @@
 //! Provider-facing byte sources and per-session read metering.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use lt_format_api::{ByteSource, MAX_READ_BYTES, ReadError};
 
@@ -13,10 +13,78 @@ fn check_len(buf: &[u8]) -> Result<(), ReadError> {
     }
 }
 
+/// How a book's file is reached when it is not read straight from disk.
+///
+/// The opener receives the file's path and returns the source every read of
+/// that book goes through. A simulated share, a read meter or a cache sits in
+/// it; the file's identity and revision are still taken from the file itself.
+#[derive(Clone)]
+pub struct Medium {
+    open: Arc<MediumOpener>,
+    remote_read: usize,
+}
+
+type MediumOpener =
+    dyn Fn(&std::path::Path) -> std::io::Result<Arc<dyn lt_source::ByteSource>> + Send + Sync;
+
+impl Medium {
+    /// Reaches files through the sources `open` builds.
+    pub fn new(
+        open: impl Fn(&std::path::Path) -> std::io::Result<Arc<dyn lt_source::ByteSource>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            open: Arc::new(open),
+            remote_read: lt_provider_zip::REMOTE_READ,
+        }
+    }
+
+    /// Reads archive members from a sequential source in chunks of `bytes`
+    /// instead of the default. A chunk is one read, and a cancelled decode
+    /// stops at the next chunk boundary, so a smaller chunk acknowledges a
+    /// cancel sooner and costs more round trips.
+    #[must_use]
+    pub const fn with_remote_read(mut self, bytes: usize) -> Self {
+        // A zero chunk would never advance a read.
+        self.remote_read = if bytes == 0 { 1 } else { bytes };
+        self
+    }
+}
+
+impl std::fmt::Debug for Medium {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Medium")
+    }
+}
+
 /// A read-only file.
-#[derive(Debug)]
 pub struct FileSource {
     inner: lt_source::FileSource,
+    medium: Option<Arc<dyn lt_source::ByteSource>>,
+    remote_read: usize,
+    /// ZIP members refused for want of credit, held for their resubmission.
+    refused: Mutex<Vec<HeldMember>>,
+}
+
+/// A refused member and its place in the range pool.
+struct HeldMember {
+    slot: usize,
+    bytes: Arc<[u8]>,
+    _lease: lt_source::RangeLease,
+}
+
+/// Members one book holds at once, oldest dropped first.
+const HELD_MEMBERS: usize = 4;
+
+impl std::fmt::Debug for FileSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileSource")
+            .field("inner", &self.inner)
+            .field("through_medium", &self.medium.is_some())
+            .finish()
+    }
 }
 
 impl FileSource {
@@ -26,18 +94,138 @@ impl FileSource {
     ///
     /// The open or metadata failure.
     pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self::from_local(lt_source::FileSource::open(path)?))
+    }
+
+    /// Opens `path` with its reads going through `medium`, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// The open or metadata failure, or the medium's.
+    pub fn open_through(path: &std::path::Path, medium: Option<&Medium>) -> std::io::Result<Self> {
+        let inner = lt_source::FileSource::open(path)?;
+        let remote_read = medium.map_or(lt_provider_zip::REMOTE_READ, |medium| medium.remote_read);
+        let medium = medium.map(|medium| (medium.open)(path)).transpose()?;
         Ok(Self {
-            inner: lt_source::FileSource::open(path)?,
+            inner,
+            medium,
+            remote_read,
+            refused: Mutex::new(Vec::new()),
         })
     }
+
     /// Wraps a file already opened and verified by the source layer.
     #[must_use]
     pub const fn from_local(inner: lt_source::FileSource) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            medium: None,
+            remote_read: lt_provider_zip::REMOTE_READ,
+            refused: Mutex::new(Vec::new()),
+        }
     }
 
-    pub(crate) const fn local(&self) -> &lt_source::FileSource {
-        &self.inner
+    /// Bytes of one read when a member is fetched from a sequential source.
+    pub(crate) const fn remote_read(&self) -> usize {
+        self.remote_read
+    }
+
+    /// Takes the member held for `slot`, if one is.
+    pub(crate) fn take_refused(&self, slot: usize) -> Option<Arc<[u8]>> {
+        let mut held = self.refused.lock().expect("refused member lock");
+        let at = held.iter().position(|member| member.slot == slot)?;
+        Some(held.remove(at).bytes)
+    }
+
+    /// Holds a member refused for want of credit until its resubmission asks
+    /// for it. The bytes are the member's own, which the retry would have
+    /// fetched again; they are leased from the process-wide range pool, so
+    /// all books together hold at most [`lt_source::RANGE_POOL_BYTES`], and
+    /// a member the pool cannot spare is simply fetched again.
+    pub(crate) fn keep_refused(&self, slot: usize, bytes: Arc<[u8]>) {
+        self.keep_refused_in(&lt_source::RANGE_POOL, slot, bytes);
+    }
+
+    fn keep_refused_in(&self, pool: &'static lt_source::RangePool, slot: usize, bytes: Arc<[u8]>) {
+        if bytes.len() > pool.capacity() {
+            // No amount of rotation would make room; keep what is held.
+            return;
+        }
+        let mut held = self.refused.lock().expect("refused member lock");
+        held.retain(|member| member.slot != slot);
+        // The book's own older members make room first: it may rotate its
+        // oldest out for its newest, and never be pinned by them.
+        while held.len() >= HELD_MEMBERS {
+            held.remove(0);
+        }
+        let lease = loop {
+            match pool.lease(bytes.len()) {
+                Some(lease) => break lease,
+                None if held.is_empty() => return,
+                None => {
+                    held.remove(0);
+                }
+            }
+        };
+        held.push(HeldMember {
+            slot,
+            bytes,
+            _lease: lease,
+        });
+    }
+
+    /// The source a ZIP reads through: the medium when one was given, else the file.
+    pub(crate) fn local(&self) -> &dyn lt_source::ByteSource {
+        self.medium
+            .as_deref()
+            .unwrap_or(&self.inner as &dyn lt_source::ByteSource)
+    }
+
+    /// A provider-facing read. The provider boundary carries errors as text,
+    /// so `blocked` receives the offset at which the mount stopped answering,
+    /// and `answered` the offsets this read got an answer for: every byte it
+    /// returned, and everything from the end of the file on when it stopped
+    /// short there.
+    pub(crate) fn read_providing(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        blocked: &mut Option<u64>,
+        answered: &mut std::ops::Range<u64>,
+    ) -> Result<usize, ReadError> {
+        check_len(buf)?;
+        let mut filled = 0;
+        *answered = offset..offset;
+        while filled < buf.len() {
+            let position = offset
+                .checked_add(filled as u64)
+                .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
+            match lt_source::ByteSource::read_at(self.local(), position, &mut buf[filled..]) {
+                Ok(0) => {
+                    // End of file answers everything from here on.
+                    answered.end = u64::MAX;
+                    break;
+                }
+                Ok(count) => {
+                    filled += count;
+                    answered.end = offset + filled as u64;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    if lt_source::is_mount_blocked(&error) {
+                        *blocked = Some(position);
+                    }
+                    return Err(ReadError::Io(error.to_string()));
+                }
+            }
+        }
+        Ok(filled)
+    }
+
+    /// Whether distant reads from this file are expensive, as on a network mount.
+    #[must_use]
+    pub fn seek_class(&self) -> lt_source::SeekClass {
+        lt_source::ByteSource::seek_class(self.local())
     }
 
     /// Evidence captured when the file was opened.
@@ -62,20 +250,7 @@ impl ByteSource for FileSource {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
-        check_len(buf)?;
-        let mut filled = 0;
-        while filled < buf.len() {
-            let position = offset
-                .checked_add(filled as u64)
-                .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
-            match lt_source::ByteSource::read_at(&self.inner, position, &mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(count) => filled += count,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(ReadError::Io(error.to_string())),
-            }
-        }
-        Ok(filled)
+        self.read_providing(offset, buf, &mut None, &mut (0..0))
     }
 
     #[cfg(unix)]
@@ -243,10 +418,35 @@ mod tests {
             .unwrap();
         let source = FileSource {
             inner: lt_source::FileSource::from_file(write_only).unwrap(),
+            medium: None,
+            remote_read: 0,
+            refused: Mutex::new(Vec::new()),
         };
         assert!(matches!(
             source.read_at(0, &mut [0; 4]),
             Err(ReadError::Io(_))
         ));
+    }
+
+    #[test]
+    fn a_full_pool_rotates_a_books_oldest_member_out_for_its_newest() {
+        let pool: &'static lt_source::RangePool =
+            Box::leak(Box::new(lt_source::RangePool::new(40)));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let source = FileSource::open(file.path()).unwrap();
+        let member = |byte: u8, len: usize| -> Arc<[u8]> { vec![byte; len].into() };
+        for slot in 0..4 {
+            source.keep_refused_in(pool, slot, member(1, 10));
+        }
+        assert_eq!(pool.used(), 40);
+        // Four are held and the pool is full: the newest still gets in.
+        source.keep_refused_in(pool, 9, member(9, 10));
+        assert!(source.take_refused(0).is_none(), "the oldest went");
+        assert_eq!(source.take_refused(9).unwrap()[0], 9);
+        // Taking returns the lease; a member larger than the pool is not kept.
+        source.keep_refused_in(pool, 10, member(2, 41));
+        assert!(source.take_refused(10).is_none());
+        assert_eq!(pool.used(), 30, "an oversized member evicts nothing");
+        assert!(source.take_refused(1).is_some() && source.take_refused(3).is_some());
     }
 }

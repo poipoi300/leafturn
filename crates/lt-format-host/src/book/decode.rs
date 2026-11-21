@@ -223,9 +223,15 @@ impl PageDecode {
         self.size
     }
 
-    /// The current archive worker exposes a single seek cursor.
-    pub const fn serial(&self) -> bool {
-        matches!(self.input, Input::Archive { .. })
+    /// Whether reads for this page share one seek-sensitive resource: the
+    /// archive worker's single cursor, or a ZIP on a mount where a distant
+    /// read costs a round trip.
+    pub fn serial(&self) -> bool {
+        match &self.input {
+            Input::Archive { .. } => true,
+            Input::Zip { source, .. } => source.seek_class() == lt_source::SeekClass::Sequential,
+            Input::Folder { .. } | Input::Loose(_) => false,
+        }
     }
 
     /// Validates this capability against the filesystem before a cache hit
@@ -335,7 +341,7 @@ impl PageDecode {
                     budget,
                     cancelled,
                     self.size,
-                    || Box::new(ArcFile(Arc::clone(&file))),
+                    || Box::new(ArcFile::plain(Arc::clone(&file))),
                     decode,
                 )
             }
@@ -346,7 +352,7 @@ impl PageDecode {
                     budget,
                     cancelled,
                     self.size,
-                    || Box::new(ArcFile(Arc::clone(file))),
+                    || Box::new(ArcFile::plain(Arc::clone(file))),
                     decode,
                 )
             }
@@ -356,16 +362,51 @@ impl PageDecode {
                 slot,
             } => {
                 self.validate()?;
-                let mut reader = index.open_member(source.local(), *slot)?;
-                let len = usize::try_from(self.size).expect("member size is bounded");
-                let mut bytes = vec![0; len];
-                for chunk in bytes.chunks_mut(ARCHIVE_CHUNK) {
-                    check_cancel(cancelled)?;
-                    reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
+                // Reading the member goes through a flag check, so a cancel is
+                // seen at every read of the source, not only between output chunks.
+                let guarded = FlagSource {
+                    inner: source.local(),
+                    cancelled,
+                };
+                // A member the reader refused for want of credit is held for its
+                // resubmission, so the retry costs no second fetch of the member.
+                let sequential = source.seek_class() == lt_source::SeekClass::Sequential;
+                let held = if sequential {
+                    source.take_refused(*slot)
+                } else {
+                    None
+                };
+                let bytes = if let Some(held) = held {
+                    held
+                } else {
+                    let mut reader = index.open_member(&guarded, *slot)?;
+                    let len = usize::try_from(self.size).expect("member size is bounded");
+                    let mut bytes = vec![0; len];
+                    // A chunk is one read, and cancellation is checked between chunks.
+                    let chunk = if sequential {
+                        source.remote_read()
+                    } else {
+                        ARCHIVE_CHUNK
+                    };
+                    for chunk in bytes.chunks_mut(chunk) {
+                        check_cancel(cancelled)?;
+                        reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
+                    }
+                    // Check empty members and confirm that the stream ended.
+                    reader.read(&mut [0]).map_err(ZipError::from_member_io)?;
+                    Arc::from(bytes)
+                };
+                let result =
+                    self.decode_memory(stills, budget, cancelled, Arc::clone(&bytes), decode);
+                if sequential
+                    && matches!(
+                        result,
+                        Err(BookError::InputRequired(_) | BookError::ScratchRequired(_))
+                    )
+                {
+                    source.keep_refused(*slot, bytes);
                 }
-                // Check empty members and confirm that the stream ended.
-                reader.read(&mut [0]).map_err(ZipError::from_member_io)?;
-                self.decode_memory(stills, budget, cancelled, bytes, decode)
+                result
             }
             Input::Archive { session, token, .. } => {
                 self.validate()?;
@@ -374,7 +415,7 @@ impl PageDecode {
                 let cap = u32::try_from(self.size).expect("member size is bounded");
                 let bytes = session.read_member(*token, cap)?;
                 drop(session);
-                self.decode_memory(stills, budget, cancelled, bytes, decode)
+                self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
             }
         })();
         check_cancel(cancelled)?;
@@ -387,12 +428,11 @@ impl PageDecode {
         stills: &mut Registry,
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
-        bytes: Vec<u8>,
+        bytes: Arc<[u8]>,
         decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
     ) -> Result<T, BookError> {
         check_cancel(cancelled)?;
         let encoded = bytes.len() as u64;
-        let bytes: Arc<[u8]> = bytes.into();
         self.decode_source(
             stills,
             budget,
@@ -552,6 +592,30 @@ fn check_cancel(cancelled: &AtomicBool) -> Result<(), ProviderError> {
         Err(ProviderError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+/// Fails every read once the flag is set, which stops a deflating reader
+/// that takes several compressed reads to produce one output chunk.
+struct FlagSource<'a> {
+    inner: &'a dyn lt_source::ByteSource,
+    cancelled: &'a AtomicBool,
+}
+
+impl lt_source::ByteSource for FlagSource<'_> {
+    fn len(&self) -> Option<u64> {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(lt_source::Cancelled));
+        }
+        self.inner.read_at(offset, buf)
+    }
+
+    fn seek_class(&self) -> lt_source::SeekClass {
+        self.inner.seek_class()
     }
 }
 

@@ -1,9 +1,11 @@
 use std::{borrow::Cow, ffi::OsStr, mem::size_of, path::Path, sync::Arc};
 
 use super::*;
+use crate::source::Medium;
 use lt_provider_zip::{
     DEFAULT_INDEX_BUDGET, Encoding, EntryView, NameEncoding, NamePolicy, ZipIndex, decode_name,
 };
+use lt_source::{Cached, SpanCache};
 
 const FIRST_ROWS: usize = 100;
 
@@ -16,6 +18,8 @@ pub struct ZipOptions {
     pub extensions: Vec<String>,
     /// Name policy for the central directory.
     pub names: NamePolicy,
+    /// Where the archive's bytes come from, when not straight from the file.
+    pub medium: Option<Medium>,
 }
 
 impl Default for ZipOptions {
@@ -26,6 +30,7 @@ impl Default for ZipOptions {
             names: NamePolicy::Auto {
                 fallback: Encoding::for_label(b"windows-1252").expect("Windows-1252 is supported"),
             },
+            medium: None,
         }
     }
 }
@@ -49,6 +54,10 @@ pub(super) struct ZipBook {
     policy: NamePolicy,
     encoding: NameEncoding,
     complete: bool,
+    medium: Option<Medium>,
+    /// What opening fetched from a source where reads cost round trips, kept
+    /// until the listing is finished so the directory is not fetched twice.
+    cache: SpanCache,
 }
 
 impl ZipBook {
@@ -56,6 +65,7 @@ impl ZipBook {
         root: &RootLocator,
         source: Arc<crate::source::FileSource>,
         policy: NamePolicy,
+        medium: Option<Medium>,
         stills: &Registry,
     ) -> Result<Self, BookError> {
         let exclusions = &FolderOptions::default().exclusions;
@@ -66,11 +76,11 @@ impl ZipBook {
         };
         let mut has_page = false;
         let mut has_legacy_page = false;
-        let prefix = ZipIndex::open_prefix_until(
-            source.local(),
-            DEFAULT_INDEX_BUDGET,
-            FIRST_ROWS,
-            |entry| {
+        let cache = SpanCache::new();
+        let cached = Cached::new(source.local(), &cache);
+        let reads = reads(&source, &cached);
+        let prefix =
+            ZipIndex::open_prefix_until(reads, DEFAULT_INDEX_BUDGET, FIRST_ROWS, |entry| {
                 // A later invalid name can change how any preceding unflagged row is filtered.
                 if let Some(fallback) = pending_fallback {
                     has_legacy_page =
@@ -83,10 +93,12 @@ impl ZipBook {
                 }
                 has_page = has_page || is_page(stills, exclusions, entry, encoding);
                 has_page
-            },
-        );
+            });
         check_revision(&source, root)?;
         let (index, complete) = prefix?;
+        if complete {
+            cache.clear();
+        }
         if !has_page {
             return Err(BookError::Empty);
         }
@@ -96,6 +108,8 @@ impl ZipBook {
             policy,
             encoding,
             complete,
+            medium,
+            cache,
         };
         Ok(book)
     }
@@ -112,13 +126,28 @@ impl ZipBook {
         sorting: PageOrdering,
         prefix_order_bytes: usize,
     ) -> Result<Option<PageOrder>, BookError> {
+        let result = self.finish_listing(root, stills, generation, sorting, prefix_order_bytes);
+        // Whatever happened, the first pass's bytes are not needed again.
+        self.cache.clear();
+        result
+    }
+
+    fn finish_listing(
+        &mut self,
+        root: &RootLocator,
+        stills: &Registry,
+        generation: PageGeneration,
+        sorting: PageOrdering,
+        prefix_order_bytes: usize,
+    ) -> Result<Option<PageOrder>, BookError> {
         if self.complete {
             return Ok(None);
         }
         self.check_revision(root)?;
         let retained = self.index.resident_bytes() + prefix_order_bytes;
         let budget = DEFAULT_INDEX_BUDGET - retained;
-        let full = ZipIndex::open(self.source.local(), budget);
+        let cached = Cached::new(self.source.local(), &self.cache);
+        let full = ZipIndex::open(reads(&self.source, &cached), budget);
         self.check_revision(root)?;
         let index = full?;
         let encoding = self.policy.resolve_index(&index);
@@ -218,6 +247,22 @@ impl ZipBook {
 
     pub(super) fn policy(&self) -> NamePolicy {
         self.policy
+    }
+
+    pub(super) const fn medium(&self) -> Option<&Medium> {
+        self.medium.as_ref()
+    }
+}
+
+/// The source a listing reads through: the cache over a sequential one, else the file.
+fn reads<'a>(
+    source: &'a crate::source::FileSource,
+    cached: &'a Cached<'a, dyn lt_source::ByteSource + 'a>,
+) -> &'a dyn lt_source::ByteSource {
+    if source.seek_class() == lt_source::SeekClass::Sequential {
+        cached
+    } else {
+        source.local()
     }
 }
 

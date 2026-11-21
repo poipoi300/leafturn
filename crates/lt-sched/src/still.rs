@@ -18,6 +18,25 @@ use std::{
 
 const MIB: u64 = 1 << 20;
 
+/// Worker threads one mount may leave stuck in reads before retries stop.
+/// The first stuck worker quarantines the mount's volume; one probe may
+/// follow a user's retry, and a second stuck worker closes the volume to
+/// replacements until a stuck one returns. The cap holds from the first
+/// quarantine on and across a volume's read-slot classes. Before it, each
+/// class fills its own slots (one serial and two local reads), so up to
+/// three reads of a volume that has both can be in flight, and stuck, at once.
+pub const MAX_BLOCKED_PER_DEVICE: usize = 2;
+
+/// Stuck worker threads across all mounts that retries may add to. A retry
+/// is granted only if the stuck workers, the reads in flight that could get
+/// stuck, and the slot it opens fit within it, and a reopened mount closes
+/// again, refusing its demand, while the stuck workers fill it. It limits
+/// retries only: fresh demand on a mount that has no stuck worker is never
+/// refused, so a mount can still get its first worker stuck after a retry
+/// began, and across all mounts the stuck workers are bounded by
+/// [`MAX_BLOCKED_PER_DEVICE`] per mount, not by this total.
+pub const MAX_BLOCKED_TOTAL: usize = 4;
+
 /// Dispatch priority groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
@@ -74,6 +93,15 @@ pub enum Device {
 }
 
 impl Device {
+    /// The volume a read bucket lives on. A mount that stops answering stops
+    /// every bucket on it, whatever its read-slot class.
+    const fn volume(self) -> Option<u64> {
+        match self {
+            Self::Local(volume) | Self::Serial(volume) => Some(volume),
+            Self::Memory => None,
+        }
+    }
+
     fn slots(self) -> usize {
         match self {
             Self::Local(_) => 2,
@@ -210,6 +238,17 @@ pub struct Publication<V> {
     pub value: Option<Lease<V>>,
 }
 
+/// What a quarantine took from the tables.
+#[derive(Debug)]
+pub struct Blocked<K> {
+    /// Content the stuck execution was producing.
+    pub key: K,
+    /// Subscribers that still wanted it. Fail their demand with a recoverable
+    /// error that offers retry or opening the book elsewhere. Empty when the
+    /// demand had already been cancelled.
+    pub subscribers: Vec<Subscriber>,
+}
+
 /// A pin on a charged decoded allocation. The last external pin must go
 /// away before its cache row can be reclaimed.
 #[derive(Debug)]
@@ -258,6 +297,17 @@ struct Running<K> {
     speculative: bool,
     started: Duration,
     cancelled: Arc<AtomicBool>,
+    /// Stuck in a read: it holds its byte credit but no CPU or read slot.
+    blocked: bool,
+}
+
+/// A mount with workers stuck in reads.
+#[derive(Default)]
+struct Quarantine {
+    /// Stuck workers that have not returned.
+    blocked: usize,
+    /// A retry was granted and replacement work may run.
+    open: bool,
 }
 
 struct Resident<K, V> {
@@ -301,6 +351,8 @@ pub struct Scheduler<K, W, V> {
     output: u64,
     speculation: u64,
     speculative_resident: u64,
+    /// Keyed by volume, so a loose file and a ZIP on one mount share a verdict.
+    quarantine: HashMap<u64, Quarantine>,
 }
 
 #[derive(Default)]
@@ -353,6 +405,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             output: 0,
             speculation: 0,
             speculative_resident: 0,
+            quarantine: HashMap::new(),
         }
     }
 
@@ -471,14 +524,14 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             let cpu: usize = self
                 .active
                 .values()
-                .filter(|run| run.speculative)
+                .filter(|run| run.speculative && !run.blocked)
                 .map(|run| run.cpu)
                 .sum();
             let shared_device = matches!(running.device, Device::Local(_))
                 && self
                     .active
                     .values()
-                    .any(|run| run.speculative && run.device == running.device);
+                    .any(|run| run.speculative && !run.blocked && run.device == running.device);
             if cpu + running.cpu >= self.limits.workers
                 || shared_device
                 || bytes > self.limits.prefetch - self.speculation - self.speculative_resident
@@ -604,9 +657,19 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     /// Starts the highest priority job that can obtain all its resources now.
     pub fn dispatch(&mut self, now: Duration) -> Option<Dispatch<K, W>> {
         let mut candidates = Vec::new();
-        let occupied: usize = self.active.values().map(|running| running.cpu).sum();
+        let occupied: usize = self
+            .active
+            .values()
+            .filter(|running| !running.blocked)
+            .map(|running| running.cpu)
+            .sum();
         for (row, job) in self.jobs.iter().enumerate() {
-            if job.attempt.is_some() || self.active.values().any(|running| running.key == job.key) {
+            if job.attempt.is_some()
+                || self
+                    .active
+                    .values()
+                    .any(|running| !running.blocked && running.key == job.key)
+            {
                 continue;
             }
             for (index, interest) in job.subscribers.iter().enumerate() {
@@ -615,9 +678,10 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 let reads = self
                     .active
                     .values()
-                    .filter(|active| active.device == work.device)
+                    .filter(|active| !active.blocked && self.same_reads(active.device, work.device))
                     .count();
-                if reads >= work.device.slots()
+                if reads >= self.device_slots(work.device)
+                    || self.reopened_read_would_exceed_the_total(work.device)
                     || occupied + work.cpu > self.limits.workers
                     || work.bytes.input > self.limits.input - self.input
                     || work.bytes.scratch > self.limits.scratch - self.scratch
@@ -673,6 +737,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     speculative,
                     started: now,
                     cancelled: Arc::clone(&cancelled),
+                    blocked: false,
                 },
             );
             return Some(Dispatch {
@@ -695,14 +760,18 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         now: Duration,
         reject: impl Fn(&K) -> bool,
     ) -> Option<(K, Vec<Subscriber>)> {
-        if !self.active.is_empty() {
+        // A stuck worker never frees its credit on its own, so only the others can.
+        if self.active.values().any(|running| !running.blocked) {
             return None;
         }
         let row = self.jobs.iter().position(|job| {
             reject(&job.key)
                 && job.subscribers.iter().any(|interest| {
+                    // A subscriber on a stuck mount failed because of the
+                    // mount, not the budget: `reject_quarantined` owns it.
                     let demand = &interest.demand;
-                    demand.group.foreground()
+                    !self.is_quarantined(interest.work.device)
+                        && demand.group.foreground()
                         && demand.earliest <= now
                         && demand
                             .after
@@ -710,6 +779,26 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                             .all(|key| self.cache_index.contains_key(key))
                 })
         })?;
+        let stuck: Vec<bool> = self.jobs[row]
+            .subscribers
+            .iter()
+            .map(|interest| self.is_quarantined(interest.work.device))
+            .collect();
+        if stuck.iter().any(|&stuck| stuck) {
+            let job = &mut self.jobs[row];
+            let mut flags = stuck.into_iter();
+            let mut refused = Vec::new();
+            let mut kept = Vec::new();
+            for interest in std::mem::take(&mut job.subscribers) {
+                if flags.next().expect("one flag per subscriber") {
+                    kept.push(interest);
+                } else {
+                    refused.push(interest.id);
+                }
+            }
+            job.subscribers = kept;
+            return Some((job.key.clone(), refused));
+        }
         let job = self.remove_job(row);
         Some((
             job.key,
@@ -735,6 +824,19 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         self.output -= running.bytes.output;
         if running.speculative {
             self.speculation -= running.bytes.reserved();
+        }
+        if running.blocked {
+            // The read finally returned. Its demand was failed when it was
+            // quarantined, so nothing is published and no service time is learned.
+            if let Some(volume) = running.device.volume()
+                && let Some(record) = self.quarantine.get_mut(&volume)
+            {
+                record.blocked -= 1;
+                if record.blocked == 0 {
+                    self.quarantine.remove(&volume);
+                }
+            }
+            return None;
         }
         let row = *self.job_index.get(&running.key)?;
         if self.jobs[row].attempt != Some(attempt) {
@@ -794,6 +896,202 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 .collect(),
             value,
         })
+    }
+
+    /// Quarantines the mount of an execution stuck inside a read.
+    ///
+    /// The caller knows the execution is stuck, not merely busy decoding: a
+    /// cancelled worker that has not returned, or a read that has run past
+    /// the mount's patience. The execution keeps its byte credit, which a
+    /// kernel read may still be writing into, but gives up its CPU and read
+    /// slots so foreground work elsewhere runs. Its job leaves the tables, so
+    /// a late result is dropped, never published. The mount takes no new
+    /// work until [`Self::retry_device`] grants a probe or the stuck worker
+    /// returns. Returns `None` for an unknown, finished or CPU-only execution.
+    pub fn quarantine(&mut self, attempt: Attempt) -> Option<Blocked<K>> {
+        let running = self.active.get_mut(&attempt)?;
+        if running.blocked || running.device == Device::Memory {
+            return None;
+        }
+        running.blocked = true;
+        let key = running.key.clone();
+        let device = running.device;
+        let volume = device.volume().expect("a read bucket has a volume");
+        let record = self.quarantine.entry(volume).or_default();
+        record.blocked += 1;
+        record.open = false;
+        let mut wanted = Vec::new();
+        if let Some(&row) = self.job_index.get(&key)
+            && self.jobs[row].attempt == Some(attempt)
+        {
+            // Only the subscribers who read this mount fail. One that can
+            // run the content on a healthy device keeps its place in the
+            // queue, with the stuck execution detached from the job.
+            let job = &mut self.jobs[row];
+            job.subscribers.retain(|interest| {
+                let stuck = interest.work.device.volume() == device.volume();
+                if stuck {
+                    wanted.push(interest.id);
+                }
+                !stuck
+            });
+            if job.subscribers.is_empty() {
+                self.remove_job(row);
+            } else {
+                job.attempt = None;
+            }
+        }
+        Some(Blocked {
+            key,
+            subscribers: wanted,
+        })
+    }
+
+    /// Read slots a device offers now. A mount with stuck workers offers
+    /// none until a retry opens it, and then only as many as would keep its
+    /// stuck workers within [`MAX_BLOCKED_PER_DEVICE`] if every execution
+    /// started on it got stuck too.
+    fn device_slots(&self, device: Device) -> usize {
+        match device
+            .volume()
+            .and_then(|volume| self.quarantine.get(&volume))
+        {
+            None => device.slots(),
+            Some(record) if record.open && self.blocked_workers() < MAX_BLOCKED_TOTAL => device
+                .slots()
+                .min(MAX_BLOCKED_PER_DEVICE.saturating_sub(record.blocked)),
+            Some(_) => 0,
+        }
+    }
+
+    /// Whether starting a read on a reopened mount could, if it and every
+    /// read now in flight got stuck, put more than [`MAX_BLOCKED_TOTAL`]
+    /// workers out of service. The demand waits for a read to return.
+    fn reopened_read_would_exceed_the_total(&self, device: Device) -> bool {
+        self.record(device).is_some_and(|record| record.open)
+            && self.blocked_workers()
+                + self
+                    .active
+                    .values()
+                    .filter(|running| !running.blocked && running.device != Device::Memory)
+                    .count()
+                + 1
+                > MAX_BLOCKED_TOTAL
+    }
+
+    /// Whether the mount takes no new work because a worker is stuck on it,
+    /// or because stuck workers elsewhere already fill the total a retry
+    /// may add to.
+    pub fn is_quarantined(&self, device: Device) -> bool {
+        self.record(device)
+            .is_some_and(|record| !record.open || self.blocked_workers() >= MAX_BLOCKED_TOTAL)
+    }
+
+    fn record(&self, device: Device) -> Option<&Quarantine> {
+        self.quarantine.get(&device.volume()?)
+    }
+
+    /// Whether two buckets share one mount's reads: the same bucket, or
+    /// another on a volume that has a stuck worker.
+    fn same_reads(&self, a: Device, b: Device) -> bool {
+        a == b || (a.volume().is_some() && a.volume() == b.volume() && self.record(a).is_some())
+    }
+
+    /// Stuck workers that still hold byte credit.
+    pub fn blocked_workers(&self) -> usize {
+        self.quarantine.values().map(|record| record.blocked).sum()
+    }
+
+    /// Lets one replacement run on a quarantined mount after the user asked
+    /// to retry. Refused once the mount already has
+    /// [`MAX_BLOCKED_PER_DEVICE`] stuck workers or [`MAX_BLOCKED_TOTAL`] are
+    /// stuck anywhere, so a mount that never answers cannot consume threads
+    /// without limit. Returns whether work for the mount may now start.
+    pub fn retry_device(&mut self, device: Device) -> bool {
+        // Every worker that may yet get stuck counts against the total: the
+        // stuck ones, every read now in flight that could get stuck, and the
+        // slots a reopened mount may still fill.
+        let in_flight = |volume: u64| {
+            self.active
+                .values()
+                .filter(|running| !running.blocked && running.device.volume() == Some(volume))
+                .count()
+        };
+        let reading = self
+            .active
+            .values()
+            .filter(|running| !running.blocked && running.device != Device::Memory)
+            .count();
+        let reopened: usize = self
+            .quarantine
+            .iter()
+            .filter(|(_, record)| record.open)
+            .map(|(&volume, _)| {
+                self.device_slots(Device::Local(volume))
+                    .saturating_sub(in_flight(volume))
+            })
+            .sum();
+        let committed = self.blocked_workers() + reading + reopened;
+        let Some(record) = device
+            .volume()
+            .and_then(|volume| self.quarantine.get_mut(&volume))
+        else {
+            return true;
+        };
+        if record.open {
+            // Already reopened, but closed again once the total is full.
+            return self.blocked_workers() < MAX_BLOCKED_TOTAL;
+        }
+        // Opening the mount lets as many reads start as its cap leaves.
+        let added = device
+            .slots()
+            .min(MAX_BLOCKED_PER_DEVICE.saturating_sub(record.blocked));
+        if record.blocked >= MAX_BLOCKED_PER_DEVICE || committed + added > MAX_BLOCKED_TOTAL {
+            return false;
+        }
+        record.open = true;
+        true
+    }
+
+    /// Takes the demand that waits on a quarantined mount, so its
+    /// subscribers can be told at once instead of waiting behind a read that
+    /// may never return. A job another subscriber can still run on a healthy
+    /// device stays queued for them. Call after dispatch has exhausted
+    /// runnable work.
+    pub fn reject_quarantined(&mut self) -> Option<(K, Vec<Subscriber>)> {
+        let row = self.jobs.iter().position(|job| {
+            job.attempt.is_none()
+                && job
+                    .subscribers
+                    .iter()
+                    .any(|interest| self.is_quarantined(interest.work.device))
+        })?;
+        let blocked: Vec<bool> = self.jobs[row]
+            .subscribers
+            .iter()
+            .map(|interest| self.is_quarantined(interest.work.device))
+            .collect();
+        if blocked.iter().all(|&blocked| blocked) {
+            let job = self.remove_job(row);
+            return Some((
+                job.key,
+                job.subscribers
+                    .into_iter()
+                    .map(|interest| interest.id)
+                    .collect(),
+            ));
+        }
+        let job = &mut self.jobs[row];
+        let mut flags = blocked.into_iter();
+        let mut refused = Vec::new();
+        job.subscribers.retain(|interest| {
+            let drop = flags.next().expect("one flag per subscriber");
+            if drop {
+                refused.push(interest.id);
+            }
+            !drop
+        });
+        Some((job.key.clone(), refused))
     }
 
     fn next_serial(&mut self) -> u64 {

@@ -993,3 +993,123 @@ fn a_count_check_that_fails_keeps_failing_on_the_next_call() {
         assert!(matches!(entries.next_entry(), Err(ZipError::Corrupt(_))));
     }
 }
+
+/// Records what a ZIP reader asked of a source that charges a round trip per read.
+mod remote {
+    use super::*;
+    use crate::REMOTE_READ;
+    use lt_source::{Link, LinkProfile, ShapedSource};
+    use std::sync::Arc;
+
+    fn shaped(bytes: Vec<u8>) -> (ShapedSource<Vec<u8>>, Arc<Link>) {
+        let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+        (ShapedSource::new(bytes, Arc::clone(&link)), link)
+    }
+
+    /// Enough entries for the directory to span several megabytes.
+    fn long_directory() -> (Vec<u8>, usize) {
+        let names: Vec<String> = (0..40_000).map(|n| format!("page-{n:07}.png")).collect();
+        let members: Vec<_> = names
+            .iter()
+            .map(|name| (spec(name.as_bytes()), b"x".as_slice()))
+            .collect();
+        (build(&members), names.len())
+    }
+
+    #[test]
+    fn a_remote_directory_is_read_in_growing_windows_that_stay_inside_it() {
+        let (bytes, count) = long_directory();
+        let location = locate_directory(bytes.as_slice()).unwrap();
+        assert!(
+            location.size > 2 << 20,
+            "the directory spans several windows"
+        );
+        let (source, link) = shaped(bytes.clone());
+        let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).unwrap();
+        assert_eq!(index.len(), count);
+        let local = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+        assert!(
+            index
+                .iter()
+                .map(|v| v.entry.name)
+                .eq(local.iter().map(|v| v.entry.name))
+        );
+
+        let directory_reads: Vec<_> = link
+            .reads()
+            .into_iter()
+            .filter(|read| {
+                let end = read.offset + read.bytes as u64;
+                read.offset >= location.offset && end <= location.offset + location.size
+            })
+            .collect();
+        let sizes: Vec<_> = directory_reads.iter().map(|read| read.bytes).collect();
+        // A window refills what the previous one left, so sizes are a little under 64 KiB, 256 KiB, 1 MiB.
+        assert_eq!(sizes[0], 64 << 10);
+        assert!((200 << 10..=256 << 10).contains(&sizes[1]), "{sizes:?}");
+        assert!((900 << 10..=1 << 20).contains(&sizes[2]), "{sizes:?}");
+        assert!(sizes.iter().all(|&size| size <= 1 << 20));
+        // Windows tile the directory without re-reading or reading past it.
+        assert_eq!(sizes.iter().sum::<usize>() as u64, location.size);
+        assert!(
+            directory_reads.len() < 10,
+            "a handful of round trips: {}",
+            directory_reads.len()
+        );
+    }
+
+    #[test]
+    fn a_local_directory_keeps_the_constant_window() {
+        let (bytes, _) = long_directory();
+        let location = locate_directory(bytes.as_slice()).unwrap();
+        let mut entries = EntryIter::new(&bytes, location).unwrap();
+        let mut count = 0;
+        while entries.next_entry().unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 40_000);
+    }
+
+    #[test]
+    fn a_remote_member_is_fetched_in_large_reads_that_stop_at_its_end() {
+        let page = vec![0xA5_u8; 3 * REMOTE_READ + 1000];
+        let bytes = build(&[
+            (spec(b"before"), b"x"),
+            (spec(b"stored"), &page),
+            (deflated(b"deflated"), &page),
+        ]);
+        let (source, link) = shaped(bytes.clone());
+        let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).unwrap();
+        for ordinal in [1, 2] {
+            link.reset();
+            let location = index.locate_member(&source, ordinal).unwrap();
+            let mut reader = index.open_member(&source, ordinal).unwrap();
+            let mut out = vec![0; page.len()];
+            // The caller's buffer sets the stored read size, as the host's chunk does.
+            for chunk in out.chunks_mut(REMOTE_READ) {
+                reader.read_exact(chunk).unwrap();
+            }
+            assert!(reader.read(&mut [0]).unwrap() == 0);
+            assert_eq!(out, page);
+            let reads = link.reads();
+            let data_reads: Vec<_> = reads
+                .iter()
+                .filter(|read| read.offset >= location.data_offset)
+                .collect();
+            let fetched: u64 = data_reads.iter().map(|read| read.bytes as u64).sum();
+            assert!(
+                fetched <= location.compressed_size,
+                "no byte past the member: {fetched}"
+            );
+            assert!(data_reads.iter().all(|read| read.bytes <= REMOTE_READ));
+            assert!(
+                reads.len()
+                    <= 2 + usize::try_from(location.compressed_size)
+                        .unwrap()
+                        .div_ceil(REMOTE_READ),
+                "ordinal {ordinal}: {} reads",
+                reads.len()
+            );
+        }
+    }
+}

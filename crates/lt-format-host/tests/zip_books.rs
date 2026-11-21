@@ -517,3 +517,469 @@ fn million_zip64_pages_publish_the_first_hundred_within_the_reader_budget() {
         "ZIP64 reader: first 100 {first:?}, {ENTRIES} pages, {metadata} resident metadata bytes, natural sort {sort:?}"
     );
 }
+
+#[test]
+fn a_zip_read_through_a_shaped_medium_is_serial_and_billed_to_the_link() {
+    use lt_format_host::source::Medium;
+    use lt_source::{ByteSource, FileSource, Link, LinkProfile, ShapedSource};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote.cbz");
+    let bytes = fixture([(MemberSpec::stored(b"page 1.png"), PNG)]);
+    fs::write(&path, &bytes).unwrap();
+    let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let medium = {
+        let link = Arc::clone(&link);
+        Medium::new(move |path| {
+            let source = ShapedSource::new(FileSource::open(path)?, Arc::clone(&link));
+            Ok(Arc::new(source) as Arc<dyn ByteSource>)
+        })
+    };
+    let options = ZipOptions {
+        medium: Some(medium),
+        ..ZipOptions::default()
+    };
+    let mut book = local_zip(&path, &options);
+    let opened = link.bytes();
+    assert!(opened > 0, "opening reads through the medium");
+    let request = book.order().request(0).unwrap();
+    assert!(book.page_decode(request).unwrap().serial());
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
+    assert!(link.bytes() > opened, "the member is read through it too");
+
+    // A refresh reopens the file through the same medium.
+    let replacement = dir.path().join("replacement.cbz");
+    fs::write(&replacement, &bytes).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    let before = link.bytes();
+    book.refresh_zip().unwrap();
+    assert!(link.bytes() > before);
+
+    // The same archive straight from disk is serial only if its filesystem is
+    // a network mount, which the temp directory might be.
+    let local = local_zip(&path, &ZipOptions::default());
+    let request = local.order().request(0).unwrap();
+    let remote = lt_source::FileSource::open(&path).unwrap().seek_class()
+        == lt_source::SeekClass::Sequential;
+    assert_eq!(local.page_decode(request).unwrap().serial(), remote);
+}
+
+fn shaped_options(link: &Arc<lt_source::Link>) -> ZipOptions {
+    use lt_format_host::source::Medium;
+    use lt_source::{ByteSource, FileSource, ShapedSource};
+
+    let link = Arc::clone(link);
+    ZipOptions {
+        medium: Some(Medium::new(move |path| {
+            let source = ShapedSource::new(FileSource::open(path)?, Arc::clone(&link));
+            Ok(Arc::new(source) as Arc<dyn ByteSource>)
+        })),
+        ..ZipOptions::default()
+    }
+}
+
+#[test]
+fn a_directory_longer_than_the_first_window_is_still_read_once() {
+    // Long names push the first hundred entries past the 64 KiB first
+    // window, so opening reads past it and finishing the listing would read
+    // it again without the span cache.
+    read_a_long_directory_once(120, 1800, 200_000);
+}
+
+#[test]
+fn an_opening_prefix_of_several_megabytes_is_still_read_once() {
+    // A hundred names of 40 KB: the opening alone reads about 4 MB, which a
+    // four-megabyte cache could not hold.
+    read_a_long_directory_once(150, 40_000, 5_000_000);
+}
+
+fn read_a_long_directory_once(entries: usize, name_len: usize, min_directory: u64) {
+    use lt_source::{Link, LinkProfile};
+
+    let names: Vec<&'static str> = (0..entries)
+        .map(|n| &*Box::leak(format!("{n:0>name_len$}.png").into_boxed_str()))
+        .collect();
+    let members = names
+        .iter()
+        .map(|name| (MemberSpec::stored(name.as_bytes()), PNG));
+    let bytes = fixture(members);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    assert!(location.size > min_directory, "{}", location.size);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.cbz");
+    fs::write(&path, &bytes).unwrap();
+
+    let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let mut book = Book::open_zip(&path, stills(), &shaped_options(&link)).unwrap();
+    assert!(book.finish_listing().unwrap());
+    assert_eq!(book.decode(entries - 1).unwrap().frame.shape.width, 41);
+    let read = link.bytes();
+    // The registry's 64 KiB head probe, the end record, the directory and
+    // the member's header and data: each once.
+    let once = 65_536 + 65_557 + location.size + 30 + PNG.len() as u64;
+    assert!(read <= once, "{read} > {once}");
+    assert!(read <= PNG.len() as u64 + location.size + (512 << 10));
+}
+
+#[test]
+fn a_mount_that_stops_answering_on_the_first_read_is_reported_as_blocked() {
+    use lt_format_host::source::Medium;
+    use lt_source::{ByteSource, FileSource, ReadWatch, WatchedSource};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hung.cbz");
+    fs::write(&path, fixture([(MemberSpec::stored(b"page 1.png"), PNG)])).unwrap();
+    let watch = ReadWatch::new();
+    watch.abandon();
+    let medium = {
+        let watch = Arc::clone(&watch);
+        Medium::new(move |path| {
+            let source = WatchedSource::new(FileSource::open(path)?, Arc::clone(&watch));
+            Ok(Arc::new(source) as Arc<dyn ByteSource>)
+        })
+    };
+    let options = ZipOptions {
+        medium: Some(medium),
+        ..ZipOptions::default()
+    };
+    let error = Book::open_zip(&path, stills(), &options).err().unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+    // A zero-sized chunk is raised to one byte rather than looping or panicking.
+    let _ = Medium::new(|_| unreachable!("never opened")).with_remote_read(0);
+}
+
+type OpenFn = fn(
+    Box<dyn lt_format_api::ByteSource>,
+) -> Result<Box<dyn lt_format_api::Session>, lt_format_api::ProviderError>;
+
+/// Opens `path` with an archive provider that runs `open` against a source
+/// whose reads at the listed offsets fail once with a blocked mount.
+fn open_with_archive_provider(
+    path: &Path,
+    fail_once: &[u64],
+    open: OpenFn,
+) -> Result<Book, BookError> {
+    use lt_format_api::{
+        AccessClass, ByteSource as ProviderSource, FormatProvider, MediaClass, ProbeResult,
+        ProviderError, ProviderInfo, Session,
+    };
+    use lt_format_host::source::Medium;
+    use lt_source::{ByteSource, FileSource};
+    use std::sync::Mutex;
+
+    /// Fails the listed offsets once each with a mount not answering.
+    struct Flaky {
+        inner: FileSource,
+        fail_once: Mutex<Vec<u64>>,
+    }
+
+    impl ByteSource for Flaky {
+        fn len(&self) -> Option<u64> {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut pending = self.fail_once.lock().unwrap();
+            if let Some(at) = pending.iter().position(|&listed| listed == offset) {
+                pending.remove(at);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    lt_source::MountBlocked,
+                ));
+            }
+            drop(pending);
+            // A short read, as a share returns: two bytes at this offset.
+            let take = if offset == 7777 {
+                buf.len().min(2)
+            } else {
+                buf.len()
+            };
+            self.inner.read_at(offset, &mut buf[..take])
+        }
+    }
+
+    /// An archive provider that reads past the head when it opens, as most do.
+    struct Reads(ProviderInfo, OpenFn);
+
+    impl FormatProvider for Reads {
+        fn info(&self) -> &ProviderInfo {
+            &self.0
+        }
+
+        fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+            Ok(ProbeResult {
+                score: 100,
+                media: MediaClass::Archive,
+                access: AccessClass::Random,
+            })
+        }
+
+        fn open(
+            &mut self,
+            source: Box<dyn ProviderSource>,
+        ) -> Result<Box<dyn Session>, ProviderError> {
+            (self.1)(source)
+        }
+    }
+
+    let fail_once = fail_once.to_vec();
+    let mut archives = Registry::default();
+    archives
+        .register_zip(&ZipOptions {
+            medium: Some(Medium::new(move |path| {
+                Ok(Arc::new(Flaky {
+                    inner: FileSource::open(path)?,
+                    fail_once: Mutex::new(fail_once.clone()),
+                }) as Arc<dyn ByteSource>)
+            })),
+            ..ZipOptions::default()
+        })
+        .unwrap();
+    archives
+        .register(Registration {
+            provider: Box::new(Reads(
+                ProviderInfo {
+                    id: "test.archive".into(),
+                    version: "1".into(),
+                    media: vec![MediaClass::Archive],
+                    extensions: vec!["cbz".into()],
+                },
+                open,
+            )),
+            executor: Executor::Builtin,
+            priority: 1,
+        })
+        .unwrap();
+    Book::open(path, &mut archives, stills())
+}
+
+#[test]
+fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque.cbz");
+    fs::write(&path, vec![0_u8; 100_000]).unwrap();
+    // The provider propagates the failed read.
+    let error = open_with_archive_provider(&path, &[70_000], |source| {
+        source.read_at(70_000, &mut [0; 16])?;
+        Err(lt_format_api::ProviderError::Unsupported)
+    })
+    .err()
+    .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+    // The provider keeps the failure, reads elsewhere successfully, then
+    // reports the failure: the other read proves nothing about the first.
+    let error = open_with_archive_provider(&path, &[70_000], |source| {
+        let failed = source.read_at(70_000, &mut [0; 16]).unwrap_err();
+        source.read_at(80_000, &mut [0; 16]).unwrap();
+        Err(failed.into())
+    })
+    .err()
+    .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+    // Two blocked reads, only the second retried: the first is still unanswered.
+    let error = open_with_archive_provider(&path, &[70_000, 80_000], |source| {
+        let failed = source.read_at(70_000, &mut [0; 16]).unwrap_err();
+        source.read_at(80_000, &mut [0; 16]).unwrap_err();
+        source.read_at(80_000, &mut [0; 16]).unwrap();
+        Err(failed.into())
+    })
+    .err()
+    .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+    // A short read that stopped where the mount blocked: the retry that
+    // stops short of that offset has not answered it.
+    let error = open_with_archive_provider(&path, &[7779], |source| {
+        let failed = source.read_at(7777, &mut [0; 8]).unwrap_err();
+        assert_eq!(source.read_at(7777, &mut [0; 1]).unwrap(), 1);
+        Err(failed.into())
+    })
+    .err()
+    .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+    // A retry that reaches it has; a provider's own unrelated failure is its own.
+    let error = open_with_archive_provider(&path, &[7779], |source| {
+        source.read_at(7777, &mut [0; 8]).unwrap_err();
+        source.read_at(7777, &mut [0; 8]).unwrap();
+        Err(lt_format_api::ProviderError::OutputRejected(
+            "not a read".into(),
+        ))
+    })
+    .err()
+    .unwrap();
+    assert!(!error.is_mount_blocked(), "{error:?}");
+    // A read that asks for nothing is not an answer to the one that failed.
+    let error = open_with_archive_provider(&path, &[70_000], |source| {
+        let failed = source.read_at(70_000, &mut [0; 16]).unwrap_err();
+        source.read_at(70_000, &mut []).unwrap();
+        Err(failed.into())
+    })
+    .err()
+    .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+}
+
+#[test]
+fn a_blocked_read_while_listing_an_opened_archive_is_recoverable() {
+    use lt_format_api::{Description, ListPage, ProviderError, Session};
+
+    struct Lists(Box<dyn lt_format_api::ByteSource>);
+
+    impl Session for Lists {
+        fn describe(&mut self) -> Result<Description, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn decode(
+            &mut self,
+            _: &lt_format_api::DecodeRequest,
+            _: &mut dyn lt_format_api::FrameSink,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn list(&mut self, _: u64, _: u32) -> Result<ListPage, ProviderError> {
+            self.0.read_at(70_000, &mut [0; 16])?;
+            Err(ProviderError::Unsupported)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque.cbz");
+    fs::write(&path, vec![0_u8; 100_000]).unwrap();
+    let error = open_with_archive_provider(&path, &[70_000], |source| Ok(Box::new(Lists(source))))
+        .err()
+        .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+
+    // A blocked optional read the provider ignored does not make its own
+    // invalid listing a mount problem.
+    struct Rejects;
+
+    impl Session for Rejects {
+        fn describe(&mut self) -> Result<Description, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn decode(
+            &mut self,
+            _: &lt_format_api::DecodeRequest,
+            _: &mut dyn lt_format_api::FrameSink,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn list(&mut self, _: u64, _: u32) -> Result<ListPage, ProviderError> {
+            Err(ProviderError::OutputRejected(
+                "cursor did not advance".into(),
+            ))
+        }
+    }
+
+    let error = open_with_archive_provider(&path, &[70_000], |source| {
+        let _ = source.read_at(70_000, &mut [0; 16]);
+        Ok(Box::new(Rejects))
+    })
+    .err()
+    .unwrap();
+    assert!(!error.is_mount_blocked(), "{error:?}");
+}
+
+#[test]
+fn a_provider_whose_blocked_read_recovered_on_retry_still_falls_back_to_zip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fine.cbz");
+    fs::write(&path, fixture([(MemberSpec::stored(b"page.png"), PNG)])).unwrap();
+    // The same offset answers on retry, with bytes or with end of file.
+    for offset in [64, 1_000_000] {
+        let book = open_with_archive_provider(&path, &[offset], |source| {
+            for at in [64, 1_000_000] {
+                // Each offset may fail once; its retry answers, with bytes or end of file.
+                if source.read_at(at, &mut [0; 8]).is_err() {
+                    source.read_at(at, &mut [0; 8])?;
+                }
+            }
+            Err(lt_format_api::ProviderError::Unsupported)
+        })
+        .unwrap_or_else(|error| panic!("offset {offset}: {error:?}"));
+        assert_eq!(book.count(), 1);
+    }
+}
+
+#[test]
+fn a_member_refused_for_credit_is_not_fetched_again_on_resubmission() {
+    use lt_format_host::book::{CodecInputBudget, DecodeBudget, DecodeQuality};
+    use lt_source::{Link, LinkProfile};
+    use std::sync::atomic::AtomicBool;
+
+    fn required(_: &str, _: &[u8], _: u64, _: bool) -> u64 {
+        10 << 20
+    }
+
+    for storage in [Storage::Stored, Storage::Deflated] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refused.cbz");
+        let member = MemberSpec {
+            storage,
+            ..MemberSpec::stored(b"page.png")
+        };
+        fs::write(&path, fixture([(member, WIDE), (member, PNG)])).unwrap();
+        let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+        let mut book = Book::open_zip(&path, stills(), &shaped_options(&link)).unwrap();
+        book.finish_listing().unwrap();
+        let request = book.order().request(0).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let budget = |reserved, scratch| DecodeBudget {
+            codec_input: Some(CodecInputBudget { reserved, required }),
+            scratch,
+            ..DecodeBudget::default()
+        };
+        let decode = |reserved, scratch| {
+            book.page_decode(request).unwrap().decode(
+                &mut stills(),
+                DecodeQuality::Preview,
+                budget(reserved, scratch),
+                Arc::clone(&cancelled),
+            )
+        };
+
+        // The first reservation is too small for the codec's input credit.
+        let refused = decode(1 << 20, 128 << 20).err().unwrap();
+        assert!(
+            matches!(refused, BookError::InputRequired(n) if n == 10 << 20),
+            "{refused:?}"
+        );
+        // Another page is refused in between, as a single read slot allows.
+        let other = book.order().request(1).unwrap();
+        let refused = book
+            .page_decode(other)
+            .unwrap()
+            .decode(
+                &mut stills(),
+                DecodeQuality::Preview,
+                budget(1 << 20, 128 << 20),
+                Arc::clone(&cancelled),
+            )
+            .err()
+            .unwrap();
+        assert!(
+            matches!(refused, BookError::InputRequired(_)),
+            "{refused:?}"
+        );
+        let fetched = link.bytes();
+        // Then too small for its scratch; neither resubmission reads the source.
+        let refused = decode(10 << 20, 0).err().unwrap();
+        assert!(
+            matches!(refused, BookError::ScratchRequired(_)),
+            "{refused:?}"
+        );
+        assert!(decode(10 << 20, 128 << 20).is_ok());
+        assert_eq!(
+            link.bytes(),
+            fetched,
+            "{storage:?}: the member is held, not refetched"
+        );
+        // A decode that needed no refusal holds nothing: the next one reads again.
+        assert!(decode(10 << 20, 128 << 20).is_ok());
+        assert!(link.bytes() > fetched, "{storage:?}");
+    }
+}

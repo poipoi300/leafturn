@@ -106,6 +106,7 @@ pub struct Registry {
     pins: BTreeMap<String, String>,
     probe_failures: Vec<(String, ProviderError)>,
     pub(crate) zip_names: Option<NamePolicy>,
+    pub(crate) zip_medium: Option<crate::source::Medium>,
 }
 
 impl Registry {
@@ -129,6 +130,7 @@ impl Registry {
             priority: 0,
         })?;
         self.zip_names = Some(options.names);
+        self.zip_medium.clone_from(&options.medium);
         Ok(())
     }
 

@@ -5175,6 +5175,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "lt-core",
+ "rustix",
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -5193,6 +5194,23 @@ dependencies = [
  "sevenz-rust2",
  "sha2 0.11.1",
  "zip",
+]
+
+[[package]]
+name = "lt-spike-c-remote-zip"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "lt-format-api",
+ "lt-format-host",
+ "lt-image",
+ "lt-png",
+ "lt-provider-zip",
+ "lt-sched",
+ "lt-source",
+ "png 0.18.1",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]

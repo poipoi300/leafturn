@@ -80,6 +80,27 @@ pub enum BookError {
     Changed,
 }
 
+/// The recoverable error for a mount that stopped answering reads.
+fn blocked_mount() -> BookError {
+    BookError::File(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        lt_source::MountBlocked,
+    ))
+}
+
+impl BookError {
+    /// Whether the book's mount stopped answering reads. The failure is
+    /// recoverable: the user can retry or open the book from elsewhere.
+    #[must_use]
+    pub fn is_mount_blocked(&self) -> bool {
+        match self {
+            Self::Zip(error) => error.is_mount_blocked(),
+            Self::File(error) => lt_source::is_mount_blocked(error),
+            _ => false,
+        }
+    }
+}
+
 /// Book filtering and folder recursion policy.
 #[derive(Clone, Debug)]
 pub struct FolderOptions {
@@ -217,7 +238,10 @@ impl Book {
         if path.is_dir() {
             return Self::open_folder(&path, stills, &FolderOptions::default());
         }
-        let source = Arc::new(FileSource::open(&path)?);
+        let source = Arc::new(FileSource::open_through(
+            &path,
+            archives.zip_medium.as_ref(),
+        )?);
         let root = RootLocator {
             path,
             stamp: source.stamp(),
@@ -245,30 +269,65 @@ impl Book {
             ));
         }
         let zip_names = archives.zip_names;
-        let (_, contents) = archives.open_using(
+        let zip_medium = archives.zip_medium.clone();
+        // Each provider attempt reads through its own `ArcFile`; the latest is
+        // the attempt whose failure is being judged.
+        let latest = Mutex::new(Arc::new(BlockedAt::default()));
+        let opened = archives.open_using(
             name.to_str(),
-            || Box::new(ArcFile(Arc::clone(&source))),
+            || {
+                let blocked = Arc::new(BlockedAt::default());
+                *latest.lock().expect("attempt lock") = Arc::clone(&blocked);
+                Box::new(ArcFile(Arc::clone(&source), blocked))
+            },
             |candidate, _, provider, provider_source| {
                 if let Some(policy) = zip_names
                     && candidate.id == ZipProvider::ID
                     && candidate.executor == Executor::Builtin
                 {
-                    let zip = ZipBook::open(&root, Arc::clone(&source), policy, &stills)
-                        .map_err(OpenAttempt::Terminal)?;
+                    let zip = ZipBook::open(
+                        &root,
+                        Arc::clone(&source),
+                        policy,
+                        zip_medium.clone(),
+                        &stills,
+                    )
+                    .map_err(OpenAttempt::Terminal)?;
                     return Ok(Contents::Zip(Box::new(zip)));
                 }
                 let identity: Arc<str> =
                     format!("{}@{}", provider.info().id, provider.info().version).into();
-                let session = provider
-                    .open(provider_source)
-                    .map_err(OpenAttempt::Provider)?;
+                // The provider boundary carries read errors as text. A read of
+                // this attempt that met a mount not answering is still
+                // recoverable, so it ends the search with that cause.
+                let attempt = Arc::clone(&latest.lock().expect("attempt lock"));
+                let session = provider.open(provider_source).map_err(|error| {
+                    // A read that failed reaches the provider as `Truncated`.
+                    if error == ProviderError::Truncated && attempt.is_blocked() {
+                        OpenAttempt::Terminal(blocked_mount())
+                    } else {
+                        OpenAttempt::Provider(error)
+                    }
+                })?;
                 Ok(Contents::Archive {
                     session: Arc::new(Mutex::new(session)),
                     source: Arc::clone(&source),
                     provider: identity,
                 })
             },
-        )?;
+        );
+        // The provider boundary carries read errors as text. When the head
+        // read itself failed on a mount that stopped answering, the typed
+        // cause is recovered here; a later provider's failure keeps its own.
+        let (_, contents) = opened.map_err(|failure| {
+            if matches!(failure, BookError::Open(OpenFailure::Head(_)))
+                && latest.lock().expect("attempt lock").is_blocked()
+            {
+                blocked_mount()
+            } else {
+                failure
+            }
+        })?;
         let Contents::Archive {
             ref session,
             ref source,
@@ -281,7 +340,18 @@ impl Book {
             &mut **session.lock().unwrap(),
             &stills,
             &FolderOptions::default().exclusions,
-        )?;
+        )
+        // The session keeps reading through the attempt that opened it; a
+        // blocked read while listing is as recoverable as one while opening.
+        .map_err(|error| {
+            if error == ProviderError::Truncated
+                && latest.lock().expect("attempt lock").is_blocked()
+            {
+                blocked_mount()
+            } else {
+                BookError::from(error)
+            }
+        })?;
         if source.current_stamp()? != root.stamp {
             return Err(BookError::Changed);
         }
@@ -441,12 +511,18 @@ impl Book {
             Err(BookError::Changed) => {}
             Err(error) => return Err(error),
         }
-        let source = Arc::new(FileSource::open(&self.root.path)?);
+        let source = Arc::new(FileSource::open_through(&self.root.path, current.medium())?);
         let root = RootLocator {
             path: self.root.path.clone(),
             stamp: source.stamp(),
         };
-        let mut zip = ZipBook::open(&root, source, current.policy(), &self.stills)?;
+        let mut zip = ZipBook::open(
+            &root,
+            source,
+            current.policy(),
+            current.medium().cloned(),
+            &self.stills,
+        )?;
         let generation = PageGeneration::fresh();
         let order = match zip.finish(&root, &self.stills, generation, self.sorting, 0)? {
             Some(order) => order,
@@ -852,7 +928,26 @@ fn archive_image(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {
             .is_some_and(|(_, ext)| stills.supports_extension(MediaClass::Still, ext))
 }
 
-struct ArcFile(Arc<FileSource>);
+/// One provider attempt's view of the file, which remembers the reads that
+/// met a mount not answering and have not since been retried successfully.
+struct ArcFile(Arc<FileSource>, Arc<BlockedAt>);
+
+impl ArcFile {
+    /// A view whose blocked reads nobody asks about.
+    fn plain(file: Arc<FileSource>) -> Self {
+        Self(file, Arc::default())
+    }
+}
+
+/// Offsets of an attempt's blocked reads that no read at the same offset has since answered.
+#[derive(Default)]
+struct BlockedAt(Mutex<Vec<u64>>);
+
+impl BlockedAt {
+    fn is_blocked(&self) -> bool {
+        !self.0.lock().expect("blocked offsets lock").is_empty()
+    }
+}
 
 impl lt_format_api::ByteSource for ArcFile {
     fn len(&self) -> Option<u64> {
@@ -860,7 +955,20 @@ impl lt_format_api::ByteSource for ArcFile {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, lt_format_api::ReadError> {
-        self.0.read_at(offset, buf)
+        let (mut blocked, mut answered) = (None, 0..0);
+        let result = self
+            .0
+            .read_providing(offset, buf, &mut blocked, &mut answered);
+        let mut at = self.1.0.lock().expect("blocked offsets lock");
+        // A read answers the offsets it returned bytes for, or runs to the
+        // end of the file; a read elsewhere, or for nothing, answers none.
+        at.retain(|listed| !answered.contains(listed));
+        if let Some(position) = blocked
+            && !at.contains(&position)
+        {
+            at.push(position);
+        }
+        result
     }
 
     #[cfg(unix)]
