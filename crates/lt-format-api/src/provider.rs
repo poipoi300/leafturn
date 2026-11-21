@@ -7,8 +7,8 @@
 //! `Result`.
 
 use crate::types::{
-    DecodeRequest, Description, FrameShape, ListPage, ProbeResult, ProviderError, ProviderInfo,
-    ReadError,
+    DecodeRequest, DecodeTarget, Description, FrameShape, ListPage, ProbeResult, ProviderError,
+    ProviderInfo, ReadError,
 };
 
 /// The largest `read-at` a provider may request.
@@ -89,6 +89,12 @@ pub trait FormatProvider: Send {
     fn probe(&mut self, head: &[u8], name_hint: Option<&str>)
     -> Result<ProbeResult, ProviderError>;
 
+    /// Whether the native provider can open a large source without staging
+    /// the encoded file in memory. Archive expansion limits still apply.
+    fn supports_large_source(&self, _head: &[u8]) -> bool {
+        false
+    }
+
     /// Opens a session that owns `source` until it is dropped.
     ///
     /// # Errors
@@ -106,6 +112,34 @@ pub trait Session: Send {
     ///
     /// Typed failures.
     fn describe(&mut self) -> Result<Description, ProviderError>;
+
+    /// A native provider's workspace for a particular target. Other executors
+    /// use the conservative peak reported by the description.
+    fn working_set(&self, _target: DecodeTarget) -> Option<u64> {
+        None
+    }
+
+    /// Peak workspace for native Cartesian sampling up to 512 × 512 pixels.
+    /// Only adapters implementing `decode_samples` advertise this capability.
+    fn sampled_region_workspace(&self) -> Option<u64> {
+        None
+    }
+
+    /// Writes the Cartesian product of these nondecreasing native x and y
+    /// sample coordinates. This is a native extension of region decode.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed failure for unsupported sampling, invalid coordinates,
+    /// source errors, or output the sink cannot admit.
+    fn decode_samples(
+        &mut self,
+        _xs: &[u32],
+        _ys: &[u32],
+        _sink: &mut dyn FrameSink,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
 
     /// Physical pixel width and height in source coordinates, when provided
     /// by a native decoder. The current component contract assumes square pixels.

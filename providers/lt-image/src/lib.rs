@@ -1,6 +1,7 @@
 //! Built-in standard raster stills over the format provider contract.
 
 mod ico;
+mod tiled_tiff;
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 
@@ -10,7 +11,7 @@ use image_webp::{DecodingError as WebpError, WebPDecoder};
 use lt_format_api::{
     AccessClass, AlphaMode, ByteSource, DecodeModes, DecodeRequest, DecodeTarget, Description,
     FormatProvider, FrameShape, FrameSink, Limit, MediaClass, PixelFormat, ProbeResult,
-    ProviderError, ProviderInfo, Session, SourceReader,
+    ProviderError, ProviderInfo, ReadError, Session, SourceReader,
 };
 
 const CHUNK: u32 = 64 << 10;
@@ -48,6 +49,9 @@ impl ImageProvider {
     /// Upper bound for retained metadata and descriptor growth during open.
     #[must_use]
     pub fn metadata_credit(head: &[u8], encoded: u64) -> u64 {
+        if format(head) == Some(ImageFormat::Tiff) {
+            return 8 << 20;
+        }
         if format(head) == Some(ImageFormat::Jpeg) {
             // An ICC segment occupies at least 19 encoded bytes. A 32-byte
             // descriptor may coexist with its copy while the table expands.
@@ -68,6 +72,9 @@ impl ImageProvider {
 }
 
 fn format(head: &[u8]) -> Option<ImageFormat> {
+    if head.starts_with(b"II\x2b\0") || head.starts_with(b"MM\0\x2b") {
+        return Some(ImageFormat::Tiff);
+    }
     match image::guess_format(head).ok()? {
         format @ (ImageFormat::Jpeg
         | ImageFormat::WebP
@@ -98,10 +105,22 @@ impl FormatProvider for ImageProvider {
         })
     }
 
+    fn supports_large_source(&self, head: &[u8]) -> bool {
+        format(head) == Some(ImageFormat::Tiff)
+    }
+
     fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
         let mut head = [0; 16];
         let read = source.read_at(0, &mut head)?;
         let format = format(&head[..read]).ok_or(ProviderError::Unsupported)?;
+        let source = if format == ImageFormat::Tiff {
+            match tiled_tiff::TiledTiff::open(source, self.reader)? {
+                Ok(session) => return Ok(Box::new(session)),
+                Err(source) => source,
+            }
+        } else {
+            source
+        };
         let description = match format {
             ImageFormat::WebP => {
                 let mut decoder = webp_decoder(&*source, MAX_METADATA_BYTES)?;
@@ -125,21 +144,22 @@ impl FormatProvider for ImageProvider {
                 let mut decoder = raster_decoder(&*source, format)?;
                 let dimensions = decoder.dimensions();
                 let bytes = rgba_bytes(dimensions)?.max(decoder.total_bytes());
-                let orientation = if format == ImageFormat::Tiff {
-                    tiff::decoder::Decoder::new(SourceReader::new(&*source, CHUNK))
-                        .and_then(|mut tiff| {
-                            tiff.find_tag_unsigned::<u8>(tiff::tags::Tag::Orientation)
-                        })
-                        .map_err(|e| ProviderError::Corrupt(e.to_string()))?
-                        .filter(|tag| (1..=8).contains(tag))
-                        .unwrap_or(0)
+                let (orientation, profile) = if format == ImageFormat::Tiff {
+                    let mut tiff = tiled_tiff::decoder(&*source)?;
+                    (
+                        tiled_tiff::orientation(&mut tiff)?,
+                        tiled_tiff::profile(&mut tiff, self.reader)?,
+                    )
                 } else {
-                    orientation(decoder.exif_metadata().map_err(image_error)?)
-                };
-                let profile = if self.reader {
-                    None
-                } else {
-                    decoder.icc_profile().map_err(image_error)?
+                    let profile = if self.reader {
+                        None
+                    } else {
+                        decoder.icc_profile().map_err(image_error)?
+                    };
+                    (
+                        orientation(decoder.exif_metadata().map_err(image_error)?),
+                        profile,
+                    )
                 };
                 describe(
                     dimensions,
@@ -226,6 +246,16 @@ fn raster_decoder(
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     if format == ImageFormat::Ico {
         return ico::decoder(source, limits);
+    }
+    if format == ImageFormat::Tiff {
+        let input = std::io::BufReader::new(tiled_tiff::CheckedInput::new(source)?);
+        let mut decoder = image::codecs::tiff::TiffDecoder::new(input).map_err(image_error)?;
+        decoder.set_limits(limits).map_err(image_error)?;
+        rgba_bytes(decoder.dimensions())?;
+        if decoder.total_bytes() > MAX_DECODE_BYTES {
+            return Err(ProviderError::LimitExceeded(Limit::Memory));
+        }
+        return Ok(Box::new(decoder));
     }
     reader.limits(limits);
     let decoder = reader.into_decoder().map_err(image_error)?;
@@ -337,6 +367,12 @@ fn check_webp_frame(
 }
 
 fn io_error(error: std::io::Error) -> ProviderError {
+    if let Some(source) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<ReadError>())
+    {
+        return source.clone().into();
+    }
     if error.kind() == std::io::ErrorKind::UnexpectedEof {
         ProviderError::Truncated
     } else {
@@ -444,9 +480,7 @@ fn image_error(error: ImageError) -> ProviderError {
     match error {
         ImageError::Limits(_) => ProviderError::LimitExceeded(Limit::Memory),
         ImageError::Unsupported(_) => ProviderError::Unsupported,
-        ImageError::IoError(ref error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-            ProviderError::Truncated
-        }
+        ImageError::IoError(error) => io_error(error),
         other => ProviderError::Corrupt(other.to_string()),
     }
 }
@@ -454,7 +488,7 @@ fn image_error(error: ImageError) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lt_format_api::{FrameBuf, OutputContract, ReadError};
+    use lt_format_api::{FrameBuf, OutputContract};
     use std::io::Cursor;
 
     pub(super) struct Bytes(pub(super) Vec<u8>);
