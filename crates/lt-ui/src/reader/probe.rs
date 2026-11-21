@@ -181,8 +181,10 @@ pub(crate) fn steps(
                 due.push((at, Step::Fit));
                 due.push((at, Step::ActualSize));
             }
-        } else if within == across + down {
-            due.push((at, Step::Rest));
+            // Motion ends with the last step down, and the rest is timed from it.
+            if within == across + down - 1 {
+                due.push((at, Step::Rest));
+            }
         }
     }
     if scenario == ReaderScenario::Churn {
@@ -191,7 +193,7 @@ pub(crate) fn steps(
         for index in before.as_millis() / cycle..=t.as_millis() / cycle {
             for (offset, zoom_in) in [(0, false), (cycle / 2, true)] {
                 for step in 0..u128::from(ZOOM_STEPS) {
-                    let at = index * cycle + offset + step * ZOOM_SPACING.as_millis();
+                    let at = index * cycle + offset + (step + 1) * ZOOM_SPACING.as_millis();
                     if before.as_millis() < at && at <= t.as_millis() {
                         due.push((at, Step::Zoom(zoom_in)));
                     }
@@ -671,7 +673,7 @@ mod tests {
                 .iter()
                 .all(|s| *s == Step::Pan(Direction::Down, 0.25))
         );
-        assert_eq!(leg[across + 4], Step::Rest);
+        assert_eq!(leg[across + 4], Step::Rest, "timed from the last step down");
         assert_eq!(
             leg[across + 5],
             Step::Pan(Direction::Right, 0.1),
@@ -686,22 +688,16 @@ mod tests {
 
     #[test]
     fn churn_zooms_out_then_back_in_each_cycle() {
-        // The second cycle's first zoom out falls on the window's last
-        // millisecond, so a window of one cycle holds it.
+        // Eight steps out at the start of a cycle and eight back at its middle,
+        // so the view returns to where it began; none falls on time zero.
         let zooms: Vec<_> = steps(ReaderScenario::Churn, SETTLE, SETTLE + ZOOM_CYCLE, PAN)
             .into_iter()
             .filter(|step| matches!(step, Step::Zoom(_)))
             .collect();
         let steps = ZOOM_STEPS as usize;
-        // The first cycle's step at time zero precedes the window.
         assert_eq!(zooms.len(), 2 * steps);
-        assert!(zooms[..steps - 1].iter().all(|s| *s == Step::Zoom(false)));
-        assert!(
-            zooms[steps - 1..2 * steps - 1]
-                .iter()
-                .all(|s| *s == Step::Zoom(true))
-        );
-        assert_eq!(zooms[2 * steps - 1], Step::Zoom(false));
+        assert!(zooms[..steps].iter().all(|s| *s == Step::Zoom(false)));
+        assert!(zooms[steps..].iter().all(|s| *s == Step::Zoom(true)));
     }
 
     #[test]
@@ -727,6 +723,7 @@ mod tests {
             uploads: 1,
             upload_bytes: 1 << 20,
             deferred: 2,
+            allowance: 8 << 20,
             evicted: 0,
             missing_detail: missing,
             uncovered_detail: 0,
@@ -737,10 +734,12 @@ mod tests {
     #[test]
     fn paints_answer_the_commands_and_rests_that_precede_them() {
         let start = Instant::now();
-        let mut totals = Totals::default();
-        totals.commands = vec![start + ms(10), start + ms(60)];
         // A rest begins while detail is missing, and another once refined.
-        totals.rests = vec![start + ms(20)];
+        let mut totals = Totals {
+            commands: vec![start + ms(10), start + ms(60)],
+            rests: vec![start + ms(20)],
+            ..Totals::default()
+        };
         let report = AtlasReport {
             frames: vec![
                 frame(start + ms(30), 2),
@@ -777,8 +776,10 @@ mod tests {
     #[test]
     fn a_rest_with_detail_still_missing_waits_for_a_later_paint() {
         let start = Instant::now();
-        let mut totals = Totals::default();
-        totals.rests = vec![start];
+        let mut totals = Totals {
+            rests: vec![start],
+            ..Totals::default()
+        };
         let first = totals.add(&AtlasReport {
             frames: vec![frame(start + ms(5), 1)],
             ..AtlasReport::default()
@@ -834,7 +835,7 @@ mod tests {
                 ReaderProbeConfig {
                     scenario: ReaderScenario::Churn,
                     seconds: 30.0,
-                    speed: 1500.0,
+                    ..ReaderProbeConfig::default()
                 },
                 Box::new(sink.clone()),
                 cx,

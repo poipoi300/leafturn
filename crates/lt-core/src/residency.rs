@@ -170,6 +170,12 @@ impl UploadMeter {
         self.limit_bytes = limit_bytes;
     }
 
+    /// The bytes allowed per frame.
+    #[must_use]
+    pub const fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
     /// Resets the per-frame counters.
     pub fn begin_frame(&mut self) {
         self.spent_bytes = 0;

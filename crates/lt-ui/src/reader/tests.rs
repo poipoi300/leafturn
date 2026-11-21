@@ -3540,7 +3540,7 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
         let mut app = HeadlessAppContext::with_platform(
             Arc::new(NoopTextSystem::new()),
             Arc::new(()),
-            || gpui_kit::platform::current_headless_renderer(),
+            gpui_kit::platform::current_headless_renderer,
         );
         app.update(|cx| cx.set_reduce_motion(true));
         // 1200 × 720 device pixels, whole in logical pixels at both scales.
@@ -3603,10 +3603,29 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
                 })
                 .unwrap()
         };
-        let toolbar = (f64::from(TOOLBAR_HEIGHT) * f64::from(scale)).ceil() as u32 + 1;
+        let toolbar =
+            lt_core::geom::ceil_clamped(f64::from(TOOLBAR_HEIGHT) * f64::from(scale), u32::MAX) + 1;
         let check = |app: &mut HeadlessAppContext, pages: usize, what: &str| {
             let bg = background(app);
             for window in &windows {
+                // The top tile stays in every page's atlas whether or not
+                // anything draws it, so a gap never has to wait for it.
+                window
+                    .read_with(app, |view, cx| {
+                        for page in view.visible.iter().flatten() {
+                            let top = page.model.read(cx).source().pyramid().top_level();
+                            let top = lt_core::pyramid::TileKey {
+                                level: top,
+                                col: 0,
+                                row: 0,
+                            };
+                            assert!(
+                                page.atlas.borrow().holds(top),
+                                "{what} at {scale}: top tile"
+                            );
+                        }
+                    })
+                    .unwrap();
                 let shot = app.capture_screenshot((*window).into()).unwrap();
                 let (found, holes) = holes_in_pages(&shot, bg, toolbar, (1200, 720));
                 assert_eq!(found, pages, "{what} at {scale}: pages on screen");
@@ -3709,8 +3728,11 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
             let frames = &report.frames;
             assert!(!frames.is_empty());
             assert!(
-                frames.iter().all(|frame| frame.upload_bytes <= cap(2, 1)),
-                "window {index} uploads stay inside the paced allowance at {scale}"
+                frames.iter().all(|frame| frame.allowance <= cap(1, 1)
+                    && frame.upload_bytes <= frame.allowance.max(sprite)),
+                "window {index} uploads stay inside the paced allowance at {scale}: no paint \
+                 gets more than the credit ceiling, even in the instants when the other window \
+                 holds no page and this one is the only holder"
             );
             assert!(
                 frames.iter().any(|frame| frame.evicted > 0),

@@ -44,16 +44,18 @@ pub struct AtlasLimits {
 }
 
 impl AtlasLimits {
-    /// The default profile: 256 MiB tracked, 8 MiB of uploads per frame.
+    /// The default profile: 256 MiB tracked, 32 MiB of uploads per refresh.
+    /// PLAN §5.1 started at 8 MiB per frame; at two 4K windows that floor
+    /// deferred decoded tiles for whole seconds (see `docs/atlas-budget`).
     pub const DEFAULT: Self = Self {
         tracked_bytes: 256 * MIB,
-        upload_bytes_per_frame: 8 * MIB,
+        upload_bytes_per_frame: 32 * MIB,
     };
 
     /// The 192 MiB host profile: 96 MiB tracked.
     pub const LOW_MEMORY: Self = Self {
         tracked_bytes: 96 * MIB,
-        upload_bytes_per_frame: 8 * MIB,
+        upload_bytes_per_frame: 32 * MIB,
     };
 }
 
@@ -201,22 +203,40 @@ impl AtlasBudget {
     }
 }
 
-/// Share of a holder's bytes the visible detail tiles may take. The rest
-/// holds the pinned top tile and the fallbacks standing in for gaps.
+/// Share of a holder's bytes the visible detail tiles may take when a level
+/// is first given up for a coarser one. The rest holds the pinned top tile and
+/// the fallbacks standing in for gaps.
 const DETAIL_PERCENT: u64 = 80;
+/// Share the finer level must fit in before a holder returns to it, so a pan
+/// that changes the tile count by one cannot flip the level every frame.
+const RETURN_PERCENT: u64 = 60;
 
 /// The finest level at or above `level` whose tiles over `visible` (a source
 /// rectangle) fit a holder's `share` of the cap, so one frame's working set,
-/// which eviction cannot touch, stays inside it. The top level is always
-/// allowed: it is one tile.
+/// which eviction cannot touch, stays inside it. `held` is the level this
+/// returned last time it gave one up: a level finer than it must fit with
+/// margin ([`RETURN_PERCENT`]) before it is drawn again. The top level is
+/// always allowed: it is one tile.
 #[must_use]
-pub fn level_within_share(pyramid: &Pyramid, visible: &Rect, level: u8, share: u64) -> u8 {
-    let allowed = u128::from(share) * u128::from(DETAIL_PERCENT) / 100;
+pub fn level_within_share(
+    pyramid: &Pyramid,
+    visible: &Rect,
+    level: u8,
+    share: u64,
+    held: Option<u8>,
+) -> u8 {
     let sprite = u128::from(pyramid.grid().sprite_bytes());
+    let allowed = |candidate: u8| {
+        let percent = if held.is_some_and(|held| candidate < held) {
+            RETURN_PERCENT
+        } else {
+            DETAIL_PERCENT
+        };
+        u128::from(share) * u128::from(percent) / 100
+            >= pyramid.tiles_covering(candidate, visible).len() as u128 * sprite
+    };
     (level..pyramid.top_level())
-        .find(|&candidate| {
-            pyramid.tiles_covering(candidate, visible).len() as u128 * sprite <= allowed
-        })
+        .find(|&candidate| allowed(candidate))
         .unwrap_or_else(|| pyramid.top_level())
 }
 
@@ -226,13 +246,38 @@ mod tests {
     use crate::pyramid::TileGrid;
 
     #[test]
+    fn a_level_given_up_returns_only_with_margin_so_a_pan_cannot_flip_it() {
+        let pyramid = Pyramid::new(24_000, 16_000, TileGrid::DEFAULT);
+        let visible = Rect::new(5000.0, 5000.0, 8840.0, 7160.0);
+        // 54 tiles at level 0: over 80% of 64 MiB, so level 1 is drawn.
+        assert_eq!(level_within_share(&pyramid, &visible, 0, 64 << 20, None), 1);
+        // At 68 MiB level 0 fits with the first rule (54 ≤ 54.4) but not with
+        // the return margin (54 > 40.8): a holder that gave it up stays coarse.
+        assert_eq!(level_within_share(&pyramid, &visible, 0, 68 << 20, None), 0);
+        assert_eq!(
+            level_within_share(&pyramid, &visible, 0, 68 << 20, Some(1)),
+            1
+        );
+        // With room to spare it returns to level 0.
+        assert_eq!(
+            level_within_share(&pyramid, &visible, 0, 128 << 20, Some(1)),
+            0
+        );
+        // The margin applies only to levels finer than the one held.
+        assert_eq!(
+            level_within_share(&pyramid, &visible, 1, 68 << 20, Some(1)),
+            1
+        );
+    }
+
+    #[test]
     fn a_working_set_over_the_share_steps_to_a_coarser_level() {
         let pyramid = Pyramid::new(24_000, 16_000, TileGrid::DEFAULT);
         // A 4K viewport at 100% covers 9 × 6 tiles of level 0, and fewer above.
         let visible = Rect::new(5000.0, 5000.0, 8840.0, 7160.0);
         let tiles = |level| pyramid.tiles_covering(level, &visible).len() as u64;
         assert_eq!((tiles(0), tiles(1)), (54, 20));
-        let at = |share_mib: u64| level_within_share(&pyramid, &visible, 0, share_mib << 20);
+        let at = |share_mib: u64| level_within_share(&pyramid, &visible, 0, share_mib << 20, None);
         assert_eq!(at(256), 0);
         assert_eq!(at(68), 0, "54 MiB is within 80% of 68");
         assert_eq!(at(64), 1, "54 MiB is over 80% of 64; level 1 needs 20 MiB");
@@ -242,7 +287,7 @@ mod tests {
             "nothing fits: the single top tile"
         );
         assert_eq!(
-            level_within_share(&pyramid, &visible, 2, 1 << 30),
+            level_within_share(&pyramid, &visible, 2, 1 << 30, None),
             2,
             "never finer than the quality level asked for"
         );
@@ -253,6 +298,7 @@ mod tests {
         assert_eq!(AtlasLimits::default(), AtlasLimits::DEFAULT);
         assert_eq!(AtlasLimits::DEFAULT.tracked_bytes, 256 << 20);
         assert_eq!(AtlasLimits::LOW_MEMORY.tracked_bytes, 96 << 20);
+        assert_eq!(AtlasLimits::DEFAULT.upload_bytes_per_frame, 32 << 20);
     }
 
     #[test]
@@ -313,11 +359,16 @@ mod tests {
         assert_eq!(budget.windows(), 1);
     }
 
+    /// The pacer's arithmetic is checked at 8 MiB per frame, as PLAN §5.1 began.
+    const PACED: AtlasLimits = AtlasLimits {
+        tracked_bytes: 256 << 20,
+        upload_bytes_per_frame: 8 << 20,
+    };
     const FRAME: Duration = Duration::from_nanos(16_666_667);
 
     #[test]
     fn a_paint_always_gets_one_frames_allowance_and_a_stranger_is_unpaced() {
-        let mut budget = AtlasBudget::new(AtlasLimits::DEFAULT);
+        let mut budget = AtlasBudget::new(PACED);
         assert_eq!(budget.begin_upload(9, Duration::ZERO), 8 << 20);
         budget.enrol(1, 10);
         assert_eq!(budget.begin_upload(1, Duration::ZERO), 8 << 20);
@@ -325,12 +376,12 @@ mod tests {
         assert_eq!(budget.begin_upload(1, Duration::ZERO), 4 << 20);
         budget.enrol(3, 20);
         assert_eq!(budget.begin_upload(3, Duration::ZERO), 2 << 20);
-        assert_eq!(budget.limits(), AtlasLimits::DEFAULT);
+        assert_eq!(budget.limits(), PACED);
     }
 
     #[test]
     fn a_late_frame_collects_the_credit_it_missed_up_to_four_frames() {
-        let mut budget = AtlasBudget::new(AtlasLimits::DEFAULT);
+        let mut budget = AtlasBudget::new(PACED);
         budget.enrol(1, 10);
         let mut now = Duration::ZERO;
         budget.begin_upload(1, now);
@@ -344,7 +395,7 @@ mod tests {
 
     #[test]
     fn credit_is_spent_by_every_window_and_debt_is_repaid_by_time() {
-        let mut budget = AtlasBudget::new(AtlasLimits::DEFAULT);
+        let mut budget = AtlasBudget::new(PACED);
         budget.enrol(1, 10);
         budget.enrol(2, 20);
         let mut now = Duration::ZERO;
@@ -363,7 +414,7 @@ mod tests {
 
     #[test]
     fn an_earlier_clock_reading_earns_nothing() {
-        let mut budget = AtlasBudget::new(AtlasLimits::DEFAULT);
+        let mut budget = AtlasBudget::new(PACED);
         budget.enrol(1, 10);
         budget.begin_upload(1, FRAME * 10);
         assert_eq!(budget.begin_upload(1, FRAME), 8 << 20);

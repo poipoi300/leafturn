@@ -159,7 +159,7 @@ fn arguments() -> clap::Command {
         .arg(
             Arg::new("probe")
                 .long("probe")
-                .value_name("SCENARIO[:SECONDS]")
+                .value_name("SCENARIO[:SECONDS[:trace]]")
                 .hide(true)
                 .value_parser(|text: &str| ReaderProbeConfig::parse(text))
                 .requires("probe-out")
@@ -414,6 +414,7 @@ fn run(path: PathBuf, launch: ReaderLaunch, probe: Option<Probing>) -> ExitCode 
     }
 }
 
+#[cfg(test)]
 fn open_window(
     path: PathBuf,
     launch: ReaderLaunch,
