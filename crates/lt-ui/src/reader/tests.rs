@@ -3412,3 +3412,319 @@ mod viewport {
         assert_eq!(position(&window), 2);
     }
 }
+
+/// Tiled pages of a procedural 2 px checkerboard, one decode job per page.
+/// The page is not a whole number of tiles, and at the sizes the test uses it
+/// draws level 1, whose texels form a visible 1 px checkerboard.
+pub(super) struct TiledBook;
+
+const TILED_PAGE: (u32, u32) = (1500, 1700);
+
+impl ScheduledBook for TiledBook {
+    fn finish_listing(&mut self, _: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
+        Ok(None)
+    }
+
+    fn job(
+        &self,
+        index: usize,
+        quality: Quality,
+        _: Option<DetailHint>,
+        _: DecodeUrgency,
+        _: lt_sched::still::Limits,
+    ) -> Result<DecodeJob, String> {
+        use lt_sched::still::{Bytes, Device, Work};
+
+        Ok(DecodeJob {
+            key: DecodeKey {
+                source: lt_core::locator::RootLocator {
+                    path: "tiled book".into(),
+                    stamp: lt_core::locator::FileStamp {
+                        id: None,
+                        links: None,
+                        size: 1,
+                        modified: None,
+                        changed: None,
+                    },
+                },
+                member: Some(lt_core::locator::DecodeMember::ZipSlot(index as u64)),
+                provider: "test@1".into(),
+                name: format!("tiled {index}").into(),
+                quality,
+            },
+            work: Work {
+                data: Arc::new(move |_| {
+                    Ok(DecodeOutput {
+                        page: LoadedPage {
+                            pixel_aspect: 1.0,
+                            name: format!("tiled {index}"),
+                            sprites: Arc::new(TestCard::new(
+                                Pyramid::new(TILED_PAGE.0, TILED_PAGE.1, TileGrid::DEFAULT),
+                                Pattern::Checker2px,
+                                Duration::ZERO,
+                            )),
+                        },
+                        bytes: 0,
+                        display_size: (f64::from(TILED_PAGE.0), f64::from(TILED_PAGE.1)),
+                        detail: None,
+                    })
+                }),
+                device: Device::Local(0),
+                service: 0,
+                cpu: 1,
+                bytes: Bytes {
+                    input: 1,
+                    scratch: 1,
+                    output: TileGrid::DEFAULT.sprite_bytes(),
+                },
+            },
+        })
+    }
+}
+
+/// Pixels of the reader's background inside the bounding box of each page in
+/// a capture: holes where no tile, fallback or preview was drawn. Pages are
+/// the runs of columns below the toolbar that show anything but `bg`.
+fn holes_in_pages(
+    shot: &image::RgbaImage,
+    bg: [u8; 3],
+    top: u32,
+    (width, height): (u32, u32),
+) -> (usize, u64) {
+    let is_bg = |x: u32, y: u32| shot.get_pixel(x, y).0[..3] == bg;
+    let occupied: Vec<bool> = (0..width)
+        .map(|x| (top..height).any(|y| !is_bg(x, y)))
+        .collect();
+    let (mut pages, mut holes) = (0, 0);
+    let mut x = 0;
+    while x < occupied.len() {
+        if !occupied[x] {
+            x += 1;
+            continue;
+        }
+        let start = x;
+        while x < occupied.len() && occupied[x] {
+            x += 1;
+        }
+        let (first, last) = (u32::try_from(start).unwrap(), u32::try_from(x).unwrap());
+        let rows: Vec<u32> = (top..height)
+            .filter(|&y| (first..last).any(|x| !is_bg(x, y)))
+            .collect();
+        let (low, high) = (*rows.first().unwrap(), *rows.last().unwrap());
+        holes += (low..=high)
+            .flat_map(|y| (first..last).map(move |x| (x, y)))
+            .filter(|&(x, y)| is_bg(x, y))
+            .count() as u64;
+        pages += 1;
+    }
+    (pages, holes)
+}
+
+#[test]
+fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
+    use crate::page::AtlasReport;
+    use gpui_kit::{HeadlessAppContext, NoopTextSystem, size};
+    use lt_core::{atlas_budget::AtlasLimits, pan_zoom::Direction};
+
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    // A cap two windows' facing views fit under with room to spare, and an
+    // allowance of one sprite per window at the start of a frame.
+    let limits = AtlasLimits {
+        tracked_bytes: 24 << 20,
+        upload_bytes_per_frame: 1 << 20,
+    };
+    let sprite = TileGrid::DEFAULT.sprite_bytes();
+    for scale in [1.25_f32, 1.5] {
+        let mut app = HeadlessAppContext::with_platform(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(()),
+            || gpui_kit::platform::current_headless_renderer(),
+        );
+        app.update(|cx| cx.set_reduce_motion(true));
+        // 1200 × 720 device pixels, whole in logical pixels at both scales.
+        let logical = size(px(1200.0 / scale), px(720.0 / scale));
+        let windows: Vec<_> = (0..2)
+            .map(|_| {
+                app.open_window(logical, |window, cx| {
+                    window.set_scale_factor(scale);
+                    cx.new(|cx| {
+                        ReaderView::with_scheduled_loader(
+                            "Tiled".into(),
+                            ReaderOptions {
+                                show_loading: false,
+                                atlas: limits,
+                                ..ReaderOptions::default()
+                            },
+                            lt_sched::still::Limits::default(),
+                            || Ok((3.try_into().unwrap(), TiledBook)),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("headless window opens")
+            })
+            .collect();
+        for window in &windows {
+            window
+                .update(&mut app, |view, _, _| view.record_atlas())
+                .unwrap();
+        }
+        let mut reports: Vec<AtlasReport> =
+            windows.iter().map(|_| AtlasReport::default()).collect();
+        let tracked = |app: &mut HeadlessAppContext| {
+            app.update(|cx| cx.global::<SharedAtlas>().tracked_bytes())
+        };
+        let settle = |app: &mut HeadlessAppContext, reports: &mut Vec<AtlasReport>| {
+            for _ in 0..40 {
+                app.run_until_parked();
+                for (window, report) in windows.iter().zip(reports.iter_mut()) {
+                    app.update_window((*window).into(), |_, window, cx| window.draw(cx).clear(cx))
+                        .unwrap();
+                    report.merge(
+                        window
+                            .update(app, |view, _, _| view.take_atlas_report())
+                            .unwrap(),
+                    );
+                    assert!(
+                        tracked(app) <= limits.tracked_bytes + 2 * sprite,
+                        "the shared cap holds at {scale}"
+                    );
+                }
+            }
+        };
+        let background = |app: &mut HeadlessAppContext| {
+            windows[0]
+                .read_with(app, |view, _| {
+                    let [r, g, b, _] = view.appearance.theme.background(view.appearance.background);
+                    [r, g, b]
+                })
+                .unwrap()
+        };
+        let toolbar = (f64::from(TOOLBAR_HEIGHT) * f64::from(scale)).ceil() as u32 + 1;
+        let check = |app: &mut HeadlessAppContext, pages: usize, what: &str| {
+            let bg = background(app);
+            for window in &windows {
+                let shot = app.capture_screenshot((*window).into()).unwrap();
+                let (found, holes) = holes_in_pages(&shot, bg, toolbar, (1200, 720));
+                assert_eq!(found, pages, "{what} at {scale}: pages on screen");
+                assert_eq!(holes, 0, "{what} at {scale}: background inside a page");
+            }
+        };
+        let key = |app: &mut HeadlessAppContext, name: &'static str| {
+            let stroke = Keystroke::parse(name).unwrap();
+            for window in &windows {
+                let stroke = stroke.clone();
+                app.update_window((*window).into(), move |_, window, cx| {
+                    window.dispatch_keystroke(stroke, cx);
+                })
+                .unwrap();
+            }
+        };
+
+        // A single view, fitted: level 1, two windows sharing one budget.
+        settle(&mut app, &mut reports);
+        check(&mut app, 1, "single");
+        for window in &windows {
+            window
+                .read_with(&app, |view, _| {
+                    let page = view.visible_page(0).unwrap();
+                    assert_eq!(
+                        page.atlas.borrow().share_bytes(),
+                        Some(limits.tracked_bytes / 2),
+                        "two windows split the cap"
+                    );
+                })
+                .unwrap();
+        }
+        for (index, report) in reports.iter().enumerate() {
+            assert!(
+                report
+                    .frames
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .all(|frame| frame.level == 1),
+                "window {index} draws level 1 at {scale}"
+            );
+        }
+        // A turn keeps the old pixels until the new page's first arrive.
+        key(&mut app, "right");
+        for window in &windows {
+            app.update_window((*window).into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+        check(&mut app, 1, "retained fallback");
+        settle(&mut app, &mut reports);
+        check(&mut app, 1, "turned");
+
+        // A facing view: both pages tiled, each with half its window's share.
+        key(&mut app, "s");
+        settle(&mut app, &mut reports);
+        // The pages of a facing frame touch, so they form one run on screen.
+        check(&mut app, 1, "facing");
+        for window in &windows {
+            window
+                .read_with(&app, |view, _| {
+                    assert_eq!(indices(view).len(), 2);
+                    for page in view.visible.iter().flatten() {
+                        assert_eq!(
+                            page.atlas.borrow().share_bytes(),
+                            Some(limits.tracked_bytes / 4)
+                        );
+                    }
+                })
+                .unwrap();
+        }
+        key(&mut app, "s");
+        settle(&mut app, &mut reports);
+
+        // Actual size and a pan: level 0 replaces level 1 tile by tile, and
+        // the pinned top tile covers every gap meanwhile.
+        key(&mut app, "0");
+        for direction in [Direction::Left, Direction::Down, Direction::Right] {
+            let pan = lt_command::CommandId::PanView
+                .spec()
+                .invocation(Some(lt_command::Argument::Pan {
+                    direction,
+                    fraction: 0.5,
+                    allow_cross_scroll: false,
+                }))
+                .unwrap();
+            for window in &windows {
+                window
+                    .update(&mut app, |view, window, cx| {
+                        view.dispatch_view(pan, window, cx)
+                    })
+                    .unwrap();
+            }
+            settle(&mut app, &mut reports);
+            check(&mut app, 1, "panned");
+        }
+
+        let cap = |windows: u64, pages: u64| 4 * limits.upload_bytes_per_frame / (windows * pages);
+        for (index, report) in reports.iter().enumerate() {
+            let frames = &report.frames;
+            assert!(!frames.is_empty());
+            assert!(
+                frames.iter().all(|frame| frame.upload_bytes <= cap(2, 1)),
+                "window {index} uploads stay inside the paced allowance at {scale}"
+            );
+            assert!(
+                frames.iter().any(|frame| frame.evicted > 0),
+                "window {index} dropped sprites at {scale}"
+            );
+            assert!(
+                frames.iter().all(|frame| frame.uncovered_detail == 0),
+                "window {index} never showed a gap at {scale}"
+            );
+            assert!(
+                frames
+                    .iter()
+                    .all(|frame| frame.atlas_bytes <= limits.tracked_bytes)
+            );
+        }
+    }
+}

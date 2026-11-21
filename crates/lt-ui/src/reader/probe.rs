@@ -11,6 +11,7 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use gpui_kit::profiler::{FrameEvent, FrameTimingCollector};
 use gpui_kit::{App, WindowHandle};
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::pan_zoom::Direction;
@@ -41,6 +42,9 @@ pub struct ReaderProbeConfig {
     pub seconds: f64,
     /// Pan speed in device pixels per second.
     pub speed: f64,
+    /// Also record GPUI's own draw and present timings, which keeps a frame
+    /// timing buffer growing: off for long runs.
+    pub trace: bool,
 }
 
 impl Default for ReaderProbeConfig {
@@ -49,18 +53,26 @@ impl Default for ReaderProbeConfig {
             scenario: ReaderScenario::Open,
             seconds: 8.0,
             speed: 1500.0,
+            trace: false,
         }
     }
 }
 
 impl ReaderProbeConfig {
-    /// Parses `scenario[:seconds]`, such as `pan:600`.
+    /// Parses `scenario[:seconds[:trace]]`, such as `pan:600` or `churn:60:trace`.
     ///
     /// # Errors
     ///
     /// Returns a message naming the bad scenario or duration.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let (name, seconds) = text.split_once(':').unwrap_or((text, ""));
+        let mut parts = text.split(':');
+        let name = parts.next().unwrap_or_default();
+        let seconds = parts.next().unwrap_or_default();
+        let trace = match parts.next() {
+            None => false,
+            Some("trace") => true,
+            Some(other) => return Err(format!("unknown probe option {other}")),
+        };
         let scenario = match name {
             "open" => ReaderScenario::Open,
             "pan" => ReaderScenario::Pan,
@@ -74,6 +86,7 @@ impl ReaderProbeConfig {
             } else {
                 600.0
             },
+            trace,
             ..Self::default()
         };
         if !seconds.is_empty() {
@@ -126,51 +139,50 @@ pub(crate) struct PanSize {
     pub down: f64,
 }
 
-/// The commands due in `(from, until]` of the probe's time, in order.
+/// The commands due in `(from, until]` of the probe's time, in time order.
 pub(crate) fn steps(
     scenario: ReaderScenario,
     from: Duration,
     until: Duration,
     pan: PanSize,
 ) -> Vec<Step> {
-    let mut due = Vec::new();
+    let mut due: Vec<(u128, Step)> = Vec::new();
     if scenario == ReaderScenario::Open {
-        return due;
+        return Vec::new();
     }
     if from < SETTLE && SETTLE <= until {
-        due.push(Step::ActualSize);
+        due.push((0, Step::ActualSize));
     }
-    // Script time starts once the reader has settled.
+    // Script time, in milliseconds, starts once the reader has settled.
     let (before, t) = (from.saturating_sub(SETTLE), until.saturating_sub(SETTLE));
+    let period = PAN_PERIOD.as_millis();
     // The serpentine: a leg of pans, a smooth pan down one viewport, a rest,
     // and a leg back. After the last row the page returns to its origin.
-    let pans = |t: Duration| t.as_millis() / PAN_PERIOD.as_millis();
-    let across = u128::from(LEG.as_secs()) * 1000 / PAN_PERIOD.as_millis();
+    let across = u128::from(LEG.as_secs()) * 1000 / period;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 1..=1000 steps.
     let down = ((1.0 / pan.down.clamp(0.001, 1.0)).ceil() as u128).max(1);
-    let rest = REST.as_millis() / PAN_PERIOD.as_millis();
+    let rest = REST.as_millis() / period;
     let cycle = across + down + rest;
-    for tick in pans(before) + 1..=pans(t) {
+    for tick in before.as_millis() / period + 1..=t.as_millis() / period {
         let (leg, within) = (tick / cycle, tick % cycle);
         let last_row = leg % (2 * ROWS) == 2 * ROWS - 1;
+        let at = tick * period;
         if within < across {
             let direction = if leg % 2 == 0 {
                 Direction::Left
             } else {
                 Direction::Right
             };
-            due.push(Step::Pan(direction, pan.across));
+            due.push((at, Step::Pan(direction, pan.across)));
         } else if within < across + down {
-            if last_row {
-                if within == across {
-                    due.push(Step::Fit);
-                    due.push(Step::ActualSize);
-                }
-            } else {
-                due.push(Step::Pan(Direction::Down, pan.down));
+            if !last_row {
+                due.push((at, Step::Pan(Direction::Down, pan.down)));
+            } else if within == across {
+                due.push((at, Step::Fit));
+                due.push((at, Step::ActualSize));
             }
         } else if within == across + down {
-            due.push(Step::Rest);
+            due.push((at, Step::Rest));
         }
     }
     if scenario == ReaderScenario::Churn {
@@ -181,13 +193,14 @@ pub(crate) fn steps(
                 for step in 0..u128::from(ZOOM_STEPS) {
                     let at = index * cycle + offset + step * ZOOM_SPACING.as_millis();
                     if before.as_millis() < at && at <= t.as_millis() {
-                        due.push(Step::Zoom(zoom_in));
+                        due.push((at, Step::Zoom(zoom_in)));
                     }
                 }
             }
         }
     }
-    due
+    due.sort_by_key(|&(at, _)| at);
+    due.into_iter().map(|(_, step)| step).collect()
 }
 
 fn invocation(id: CommandId, argument: Option<Argument>) -> Invocation {
@@ -242,6 +255,9 @@ struct Totals {
     paints: Vec<f64>,
     input_to_paint: Vec<f64>,
     refine_after_rest: Vec<f64>,
+    /// GPUI's draw and present times, recorded only when tracing.
+    draws: Vec<f64>,
+    presents: Vec<f64>,
     previews: Vec<f64>,
     completes: Vec<f64>,
     frames: usize,
@@ -311,7 +327,16 @@ impl Totals {
     }
 
     fn summary_json(&self, window: usize) -> String {
-        format!(
+        let trace = if self.draws.is_empty() && self.presents.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ",\"draw_ms\":{},\"present_ms\":{}",
+                Summary::of(self.draws.clone()).json(),
+                Summary::of(self.presents.clone()).json()
+            )
+        };
+        let mut line = format!(
             concat!(
                 "{{\"summary\":true,\"window\":{},\"frames\":{},\"paint_ms\":{},",
                 "\"input_to_paint_ms\":{},\"refine_after_rest_ms\":{},\"exposure_ms\":{},",
@@ -331,7 +356,11 @@ impl Totals {
             self.deferred,
             self.uncovered,
             mib(self.peak_atlas),
-        )
+        );
+        line.pop();
+        line.push_str(&trace);
+        line.push('}');
+        line
     }
 }
 
@@ -396,6 +425,7 @@ pub struct ReaderProbe {
     sink: Box<dyn Write>,
     totals: Vec<Totals>,
     atlas: Vec<u64>,
+    collector: Option<FrameTimingCollector>,
     started: Instant,
     scripted: Duration,
     second: u64,
@@ -413,12 +443,17 @@ impl ReaderProbe {
             let _ = window.update(cx, |reader, _, _| reader.record_atlas());
         }
         let count = windows.len();
+        let collector = config.trace.then(|| {
+            let _ = gpui_kit::profiler::set_trace_enabled(true);
+            FrameTimingCollector::new()
+        });
         Self {
             windows,
             config,
             sink,
             totals: (0..count).map(|_| Totals::default()).collect(),
             atlas: vec![0; count],
+            collector,
             started: Instant::now(),
             scripted: Duration::ZERO,
             second: 0,
@@ -433,9 +468,13 @@ impl ReaderProbe {
 
     /// Issues the commands that fell due since the last call.
     pub fn drive(&mut self, cx: &mut App) {
-        let now = self.started.elapsed();
-        let (from, until) = (self.scripted, now);
-        self.scripted = now;
+        self.drive_until(self.started.elapsed(), cx);
+    }
+
+    /// Issues the commands due up to `until`, the time since the probe
+    /// started.
+    fn drive_until(&mut self, until: Duration, cx: &mut App) {
+        let from = std::mem::replace(&mut self.scripted, until);
         let config = self.config;
         for (window, totals) in self.windows.iter().zip(&mut self.totals) {
             let _ = window.update(cx, |reader, window, cx| {
@@ -476,12 +515,39 @@ impl ReaderProbe {
     /// Fails when the sink cannot be written.
     pub fn tick(&mut self, cx: &mut App) -> std::io::Result<()> {
         self.second += 1;
+        let events = self
+            .collector
+            .as_mut()
+            .map(FrameTimingCollector::collect_unseen);
         for (index, window) in self.windows.iter().enumerate() {
             let Ok(report) = window.update(cx, |reader, _, _| reader.take_atlas_report()) else {
                 continue;
             };
             let latencies = self.totals[index].add(&report);
-            let line = second_json(self.second, index, &report, &latencies, self.atlas[index]);
+            let mut line = second_json(self.second, index, &report, &latencies, self.atlas[index]);
+            if let Some(events) = &events {
+                let id = window.window_id();
+                let (mut draws, mut presents) = (Vec::new(), Vec::new());
+                for event in events {
+                    match event {
+                        FrameEvent::Draw(timing) if timing.window_id == id => {
+                            draws.push(millis(timing.draw_end - timing.draw_start));
+                        }
+                        FrameEvent::Present(timing) if timing.window_id == id => {
+                            presents.push(millis(timing.present_end - timing.present_start));
+                        }
+                        _ => {}
+                    }
+                }
+                self.totals[index].draws.extend_from_slice(&draws);
+                self.totals[index].presents.extend_from_slice(&presents);
+                line.pop();
+                line.push_str(&format!(
+                    ",\"draw_ms\":{},\"present_ms\":{}}}",
+                    Summary::of(draws).json(),
+                    Summary::of(presents).json()
+                ));
+            }
             if let Some(frame) = report.frames.last() {
                 self.atlas[index] = frame.atlas_bytes;
             }
@@ -529,5 +595,267 @@ impl ReaderProbe {
             cx.update(|cx| cx.quit());
             outcome.and(finished)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, px, size};
+    use lt_core::atlas_budget::AtlasLimits;
+
+    use super::super::{ReaderOptions, tests::TiledBook};
+    use super::*;
+
+    const fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    const PAN: PanSize = PanSize {
+        across: 0.1,
+        down: 0.25,
+    };
+
+    #[test]
+    fn scenarios_parse_with_their_default_and_explicit_durations() {
+        let open = ReaderProbeConfig::parse("open").unwrap();
+        assert_eq!((open.scenario, open.seconds), (ReaderScenario::Open, 8.0));
+        let pan = ReaderProbeConfig::parse("pan:70").unwrap();
+        assert_eq!((pan.scenario, pan.seconds), (ReaderScenario::Pan, 70.0));
+        let churn = ReaderProbeConfig::parse("churn").unwrap();
+        assert_eq!(
+            (churn.scenario, churn.seconds),
+            (ReaderScenario::Churn, 600.0)
+        );
+        for bad in ["spin", "pan:0", "pan:soon", "pan:-3", "pan:inf"] {
+            assert!(ReaderProbeConfig::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_open_run_issues_nothing_and_a_pan_run_waits_for_the_reader_to_settle() {
+        assert!(steps(ReaderScenario::Open, ms(0), ms(500_000), PAN).is_empty());
+        assert!(steps(ReaderScenario::Pan, ms(0), SETTLE - ms(1), PAN).is_empty());
+        assert_eq!(
+            steps(ReaderScenario::Pan, ms(0), SETTLE, PAN),
+            [Step::ActualSize]
+        );
+        // Every window of time yields the same commands as one long one.
+        let whole = steps(ReaderScenario::Churn, ms(0), ms(120_000), PAN);
+        let mut parts = Vec::new();
+        for start in (0..120_000).step_by(700) {
+            parts.extend(steps(
+                ReaderScenario::Churn,
+                ms(start),
+                ms((start + 700).min(120_000)),
+                PAN,
+            ));
+        }
+        assert_eq!(parts, whole);
+    }
+
+    #[test]
+    fn the_serpentine_pans_across_then_down_then_rests_then_returns() {
+        let leg = steps(ReaderScenario::Pan, SETTLE, SETTLE + LEG + ms(8_000), PAN);
+        // The window opens after tick 0, so the first leg shows one pan fewer.
+        let across = (LEG.as_millis() / PAN_PERIOD.as_millis()) as usize - 1;
+        assert!(
+            leg[..across]
+                .iter()
+                .all(|s| *s == Step::Pan(Direction::Left, 0.1))
+        );
+        // A quarter of the viewport per step: four steps down.
+        assert!(
+            leg[across..across + 4]
+                .iter()
+                .all(|s| *s == Step::Pan(Direction::Down, 0.25))
+        );
+        assert_eq!(leg[across + 4], Step::Rest);
+        assert_eq!(
+            leg[across + 5],
+            Step::Pan(Direction::Right, 0.1),
+            "the leg back"
+        );
+        // After ten rows of two legs the page returns to its origin.
+        let cycle = LEG.as_millis() + 4 * PAN_PERIOD.as_millis() + REST.as_millis();
+        let end = SETTLE + ms(u64::try_from(cycle * 20).unwrap());
+        let all = steps(ReaderScenario::Pan, SETTLE, end, PAN);
+        assert!(all.windows(2).any(|w| w == [Step::Fit, Step::ActualSize]));
+    }
+
+    #[test]
+    fn churn_zooms_out_then_back_in_each_cycle() {
+        // The second cycle's first zoom out falls on the window's last
+        // millisecond, so a window of one cycle holds it.
+        let zooms: Vec<_> = steps(ReaderScenario::Churn, SETTLE, SETTLE + ZOOM_CYCLE, PAN)
+            .into_iter()
+            .filter(|step| matches!(step, Step::Zoom(_)))
+            .collect();
+        let steps = ZOOM_STEPS as usize;
+        // The first cycle's step at time zero precedes the window.
+        assert_eq!(zooms.len(), 2 * steps);
+        assert!(zooms[..steps - 1].iter().all(|s| *s == Step::Zoom(false)));
+        assert!(
+            zooms[steps - 1..2 * steps - 1]
+                .iter()
+                .all(|s| *s == Step::Zoom(true))
+        );
+        assert_eq!(zooms[2 * steps - 1], Step::Zoom(false));
+    }
+
+    #[test]
+    fn every_scripted_step_but_a_rest_is_a_registered_command() {
+        assert!(Step::Rest.invocation(0.1).is_none());
+        for step in [
+            Step::ActualSize,
+            Step::Fit,
+            Step::Pan(Direction::Down, 0.5),
+            Step::Zoom(true),
+            Step::Zoom(false),
+        ] {
+            assert!(step.invocation(0.1).is_some(), "{step:?}");
+        }
+    }
+
+    fn frame(at: Instant, missing: usize) -> FrameReport {
+        FrameReport {
+            at,
+            paint: ms(1),
+            level: 0,
+            draws: 1,
+            uploads: 1,
+            upload_bytes: 1 << 20,
+            deferred: 2,
+            evicted: 0,
+            missing_detail: missing,
+            uncovered_detail: 0,
+            atlas_bytes: 5 << 20,
+        }
+    }
+
+    #[test]
+    fn paints_answer_the_commands_and_rests_that_precede_them() {
+        let start = Instant::now();
+        let mut totals = Totals::default();
+        totals.commands = vec![start + ms(10), start + ms(60)];
+        // A rest begins while detail is missing, and another once refined.
+        totals.rests = vec![start + ms(20)];
+        let report = AtlasReport {
+            frames: vec![
+                frame(start + ms(30), 2),
+                frame(start + ms(70), 0),
+                frame(start + ms(90), 0),
+            ],
+            latencies: vec![ms(40)],
+            milestones: vec![Milestone::Preview(ms(5)), Milestone::Complete(ms(9))],
+        };
+        let latencies = totals.add(&report);
+        assert_eq!(latencies.input_to_paint, [20.0, 10.0]);
+        // Not refined at 30 ms; refined by the frame at 70 ms: 50 ms after the rest.
+        assert_eq!(latencies.refine_after_rest, [50.0]);
+        totals.rests.push(start + ms(95));
+        let later = totals.add(&AtlasReport {
+            frames: vec![frame(start + ms(100), 0)],
+            ..AtlasReport::default()
+        });
+        assert_eq!(later.refine_after_rest, [0.0], "already refined at rest");
+        assert_eq!(totals.frames, 4);
+        assert_eq!(totals.exposures, [40.0]);
+        assert_eq!((totals.max_upload, totals.deferred), (1 << 20, 8));
+        let line = totals.summary_json(3);
+        for field in [
+            "\"summary\":true",
+            "\"window\":3",
+            "\"first_preview_ms\":[5.0]",
+            "\"refine_after_rest_ms\"",
+        ] {
+            assert!(line.contains(field), "{field} in {line}");
+        }
+    }
+
+    #[test]
+    fn a_rest_with_detail_still_missing_waits_for_a_later_paint() {
+        let start = Instant::now();
+        let mut totals = Totals::default();
+        totals.rests = vec![start];
+        let first = totals.add(&AtlasReport {
+            frames: vec![frame(start + ms(5), 1)],
+            ..AtlasReport::default()
+        });
+        assert!(first.refine_after_rest.is_empty());
+        let second = totals.add(&AtlasReport {
+            frames: vec![frame(start + ms(40), 0)],
+            ..AtlasReport::default()
+        });
+        assert_eq!(second.refine_after_rest, [40.0]);
+    }
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_probe_drives_a_reader_and_writes_a_record_per_second_and_a_summary() {
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        app.update(|cx| cx.set_reduce_motion(true));
+        let window = app
+            .open_window(size(px(600.0), px(400.0)), |window, cx| {
+                cx.new(|cx| {
+                    ReaderView::with_scheduled_loader(
+                        "Probe".into(),
+                        ReaderOptions {
+                            show_loading: false,
+                            atlas: AtlasLimits::DEFAULT,
+                            ..ReaderOptions::default()
+                        },
+                        lt_sched::still::Limits::default(),
+                        || Ok((2.try_into().unwrap(), TiledBook)),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        let sink = Sink::default();
+        let mut probe = app.update(|cx| {
+            ReaderProbe::new(
+                vec![window],
+                ReaderProbeConfig {
+                    scenario: ReaderScenario::Churn,
+                    seconds: 30.0,
+                    speed: 1500.0,
+                },
+                Box::new(sink.clone()),
+                cx,
+            )
+        });
+        for second in 1..=12_u64 {
+            for tenth in 1..=10 {
+                app.run_until_parked();
+                app.update(|cx| probe.drive_until(ms(second * 1000 + tenth * 100), cx));
+                app.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            app.update(|cx| probe.tick(cx)).unwrap();
+        }
+        probe.finish().unwrap();
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 13, "twelve seconds and one summary");
+        assert!(lines[..12].iter().all(|line| line.contains("\"window\":0")));
+        assert!(lines[0].contains("\"milestones\""));
+        assert!(lines[12].contains("\"summary\":true"));
+        assert!(probe.elapsed() < Duration::from_secs(60));
     }
 }

@@ -565,8 +565,12 @@ impl AtlasState {
     /// so that every window's pages together stay inside it.
     #[must_use]
     pub fn budgeted(mut self, shared: &SharedAtlas) -> Self {
-        self.membership = Some(shared.enrol(self.window));
+        self.enrol(shared);
         self
+    }
+
+    fn enrol(&mut self, shared: &SharedAtlas) {
+        self.membership = Some(shared.enrol(self.window));
     }
 
     /// Starts keeping a report per frame and the exposure latency of every
@@ -1159,6 +1163,13 @@ impl PageView {
         }
     }
 
+    /// Draws this view's page under the process's shared atlas budget.
+    #[must_use]
+    pub fn budgeted(self, shared: &SharedAtlas) -> Self {
+        self.atlas.borrow_mut().enrol(shared);
+        self
+    }
+
     /// The window's atlas state, for reading its reports.
     #[must_use]
     pub fn atlas(&self) -> Rc<RefCell<AtlasState>> {
@@ -1300,6 +1311,7 @@ mod scheduled_tests {
     use super::*;
     use crate::reader::{DecodeKey, Quality, decode::DecodeService};
     use gpui_kit::{HeadlessAppContext, NoopTextSystem, size};
+    use lt_core::atlas_budget::AtlasLimits;
     use lt_core::{
         locator::{FileStamp, RootLocator},
         pyramid::{Pyramid, TileGrid},
@@ -1471,5 +1483,60 @@ mod scheduled_tests {
             );
             assert!(report.atlas_bytes < 32 << 20);
         }
+    }
+
+    #[test]
+    fn the_shared_budget_paces_uploads_holds_its_cap_and_empties_on_release() {
+        let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        let limits = AtlasLimits {
+            tracked_bytes: 8 << 20,
+            upload_bytes_per_frame: 2 << 20,
+        };
+        let pyramid = Pyramid::new(2040, 2040, TileGrid::DEFAULT);
+        let source = Arc::new(TestCard::new(pyramid, Pattern::Scene, Duration::ZERO));
+        let camera = Camera {
+            center: Point::new(1020.0, 1020.0),
+            device_per_source: 1.0,
+        };
+        let shared = cx.update(|cx| SharedAtlas::shared(cx, limits));
+        let window = cx
+            .open_window(size(px(300.0), px(300.0)), |_, cx| {
+                let model = cx.new(|_| PageModel::new(source, PageSettings::default()));
+                cx.new(|cx| {
+                    PageView::new(model, 0, camera, gpui_kit::black().into(), cx).budgeted(&shared)
+                })
+            })
+            .unwrap();
+        window
+            .read_with(&cx, |view, _| view.atlas().borrow_mut().record())
+            .unwrap();
+        for _ in 0..40 {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+        let report = window
+            .read_with(&cx, |view, _| view.atlas().borrow_mut().take_report())
+            .unwrap();
+        let sprite = TileGrid::DEFAULT.sprite_bytes();
+        assert!(
+            report
+                .frames
+                .iter()
+                .all(|frame| frame.upload_bytes <= 4 * limits.upload_bytes_per_frame.max(sprite)),
+            "no paint takes more than the four-frame credit ceiling"
+        );
+        assert!(report.frames.iter().any(|frame| frame.uploads > 0));
+        assert!(
+            report.frames.last().unwrap().missing_detail == 0,
+            "everything arrives in the end"
+        );
+        assert!(shared.tracked_bytes() <= limits.tracked_bytes);
+        window
+            .update(&mut cx, |view, window, _| {
+                view.atlas().borrow_mut().release(window)
+            })
+            .unwrap();
+        assert_eq!(shared.tracked_bytes(), 0, "a closed page holds nothing");
     }
 }

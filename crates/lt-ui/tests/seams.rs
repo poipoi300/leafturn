@@ -118,6 +118,9 @@ struct Report {
     interior_max: u8,
     interior_sum: u64,
     cracks: u64,
+    /// Largest minus smallest red value of the unsplit reference inside the
+    /// clip: how much pattern the comparison actually sees.
+    contrast: u8,
 }
 
 fn run(cx: &mut HeadlessAppContext, case: Case) -> Report {
@@ -217,12 +220,15 @@ fn measure(
     let y_edges = edges(map.f, map.d, pyramid.level(level).rows);
     let near = |v: f64, edges: &[f64]| edges.iter().any(|&e| (v - e).abs() < 1.0);
     let mut report = Report::default();
+    let (mut lowest, mut highest) = (u8::MAX, u8::MIN);
     for (x, y, pixel) in tiles.enumerate_pixels() {
         let (cx, cy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
         if cx < clip.min.x || cy < clip.min.y || cx >= clip.max.x || cy >= clip.max.y {
             continue;
         }
         let expected = reference.get_pixel(x, y);
+        lowest = lowest.min(expected.0[0]);
+        highest = highest.max(expected.0[0]);
         let magenta = |p: &image::Rgba<u8>| p.0[..3] == [255, 0, 255];
         if magenta(pixel) && !magenta(expected) {
             report.cracks += 1;
@@ -243,6 +249,7 @@ fn measure(
             report.interior_sum += u64::from(diff);
         }
     }
+    report.contrast = highest.saturating_sub(lowest);
     report
 }
 
@@ -285,7 +292,7 @@ const TOLERANCE: u8 = 3;
 #[test]
 fn snapped_gutter_tiles_match_one_unsplit_image() {
     let mut cx = context();
-    for pattern in [Pattern::Checker1px, Pattern::Scene] {
+    for pattern in [Pattern::Checker1px, Pattern::Scene, Pattern::Checker2px] {
         for zoom in ZOOMS {
             let case = Case {
                 gutter: 1,
@@ -295,6 +302,14 @@ fn snapped_gutter_tiles_match_one_unsplit_image() {
             };
             let report = run(&mut cx, case);
             record(case, &report);
+            if pattern == Pattern::Checker2px {
+                // At zoom 0.4 and 0.3 the page draws level 1, and the seam
+                // comparison there must see a pattern, not a flat colour (measured 143 at 0.4).
+                assert!(
+                    report.contrast >= 100,
+                    "{case:?} compares flat pixels: {report:?}"
+                );
+            }
             assert_eq!(report.cracks, 0, "{case:?}");
             assert!(report.seam_pixels > 0, "{case:?} showed no seam");
             assert!(report.seam_max <= TOLERANCE, "{case:?}: {report:?}");
@@ -307,7 +322,7 @@ fn snapped_gutter_tiles_match_one_unsplit_image() {
 fn unsnapped_and_gutterless_tiles_never_crack() {
     let mut cx = context();
     for (gutter, snap) in [(1, false), (0, true), (0, false)] {
-        for pattern in [Pattern::Checker1px, Pattern::Scene] {
+        for pattern in [Pattern::Checker1px, Pattern::Scene, Pattern::Checker2px] {
             for zoom in ZOOMS {
                 let case = Case {
                     gutter,

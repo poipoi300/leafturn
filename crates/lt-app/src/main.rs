@@ -1397,6 +1397,7 @@ mod tests {
             }
         );
         assert!(!options.reader.show_loading);
+        assert_eq!(options.reader.atlas, AtlasLimits::LOW_MEMORY);
 
         let args = arguments()
             .try_get_matches_from(["lt-app", "comic.cbz", "--prefetch-mib", "10000"])
@@ -1404,6 +1405,7 @@ mod tests {
         let options = OpenOptions::from_args(&args);
         assert_eq!(options.decode.prefetch, options.decode.bytes);
         assert!(options.reader.show_loading);
+        assert_eq!(options.reader.atlas, AtlasLimits::DEFAULT);
         for options in [["--decode-workers", "0"], ["--decode-cache-mib", "31"]] {
             assert!(
                 arguments()
@@ -1411,6 +1413,34 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn the_hidden_probe_flags_need_an_output_and_a_known_scenario() {
+        let parse = |flags: &[&str]| {
+            arguments().try_get_matches_from(
+                ["lt-app", "comic.cbz"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+        };
+        let args = parse(&[
+            "--probe",
+            "pan:5",
+            "--probe-out",
+            "run.jsonl",
+            "--probe-windows",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.get_one::<ReaderProbeConfig>("probe"),
+            Some(&ReaderProbeConfig::parse("pan:5").unwrap())
+        );
+        assert_eq!(args.get_one::<u8>("probe-windows"), Some(&2));
+        assert!(parse(&["--probe", "pan"]).is_err(), "no output to write");
+        assert!(parse(&["--probe", "spin", "--probe-out", "x"]).is_err());
+        assert!(parse(&["--probe-windows", "5"]).is_err());
     }
 
     #[test]

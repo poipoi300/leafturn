@@ -336,6 +336,10 @@ fn reduce_samples(xs: &[u32], ys: &[u32], limit: RegionChunks) -> (ReducedAxis, 
 pub enum Pattern {
     /// A 1 px black and white checkerboard, the hardest seam case.
     Checker1px,
+    /// A 2 px checkerboard. Level pixels point-sample level-0 centres, so
+    /// level 1 sees a 1 px checkerboard here, where [`Self::Checker1px`] is
+    /// flat: the hardest seam case at the first reduced level.
+    Checker2px,
     /// Alternating 1 px black and white columns.
     Columns1px,
     /// Smooth ramps with a 32 px and 256 px grid, for watching tiles arrive.
@@ -351,6 +355,13 @@ impl Pattern {
         match self {
             Self::Checker1px => {
                 if (x ^ y) & 1 == 0 {
+                    BLACK
+                } else {
+                    WHITE
+                }
+            }
+            Self::Checker2px => {
+                if ((x >> 1) ^ (y >> 1)) & 1 == 0 {
                     BLACK
                 } else {
                     WHITE
@@ -484,6 +495,39 @@ mod tests {
         assert_eq!(sprite.pixel(1, 1), [0, 0, 0, 255]);
         assert_eq!(sprite.pixel(250, 1), [255, 255, 255, 255]);
         assert_eq!(sprites.pyramid().top_level(), 2);
+    }
+
+    #[test]
+    fn a_two_pixel_checkerboard_stays_visible_at_level_one_where_one_pixel_goes_flat() {
+        let level_one_pixels = |pattern| {
+            let card = TestCard::new(
+                Pyramid::new(2000, 2000, TileGrid::DEFAULT),
+                pattern,
+                Duration::ZERO,
+            );
+            let sprite = card.sprite(TileKey {
+                level: 1,
+                col: 0,
+                row: 0,
+            });
+            // Sprite pixel (1 + x, 1 + y) is level-1 pixel (x, y).
+            (0..4)
+                .flat_map(|y| (0..4).map(move |x| (x, y)))
+                .map(|(x, y)| sprite.pixel(1 + x, 1 + y))
+                .collect::<Vec<_>>()
+        };
+        let flat = level_one_pixels(Pattern::Checker1px);
+        assert!(flat.iter().all(|pixel| *pixel == flat[0]), "{flat:?}");
+        let visible = level_one_pixels(Pattern::Checker2px);
+        for (i, pixel) in visible.iter().enumerate() {
+            let (x, y) = (i % 4, i / 4);
+            let black = (x ^ y) & 1 == 0;
+            assert_eq!(
+                *pixel,
+                if black { [0, 0, 0, 255] } else { [255; 4] },
+                "({x}, {y})"
+            );
+        }
     }
 
     #[test]
