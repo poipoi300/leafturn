@@ -1,7 +1,10 @@
+use std::{fs::File, io, path::Path};
+
+use cap_fs_ext::MetadataExt as _;
+use cap_std::fs::Metadata;
+use lt_core::locator::{FileId, FileStamp};
+
 use crate::byte_source::{ByteSource, MAX_READ_AT, SeekClass};
-use std::fs::File;
-use std::io;
-use std::path::Path;
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("FileSource needs positional reads, which this platform does not provide");
@@ -13,7 +16,7 @@ compile_error!("FileSource needs positional reads, which this platform does not 
 #[derive(Debug)]
 pub struct FileSource {
     file: File,
-    len: u64,
+    stamp: FileStamp,
 }
 
 impl FileSource {
@@ -32,20 +35,35 @@ impl FileSource {
         std::os::fd::AsFd::as_fd(&self.file)
     }
 
+    /// Metadata evidence from the open file when it was first observed.
+    #[must_use]
+    pub const fn stamp(&self) -> FileStamp {
+        self.stamp
+    }
+
+    /// Reads the current evidence using the same open file handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem metadata error.
+    pub fn current_stamp(&self) -> io::Result<FileStamp> {
+        Ok(metadata_stamp(&Metadata::from_file(&self.file)?))
+    }
+
     /// Wraps an already open file.
     ///
     /// # Errors
     ///
     /// Returns the error from reading the file's metadata.
     pub fn from_file(file: File) -> io::Result<Self> {
-        let len = file.metadata()?.len();
-        Ok(Self { file, len })
+        let stamp = metadata_stamp(&Metadata::from_file(&file)?);
+        Ok(Self { file, stamp })
     }
 }
 
 impl ByteSource for FileSource {
     fn len(&self) -> Option<u64> {
-        Some(self.len)
+        Some(self.stamp.size)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -55,6 +73,30 @@ impl ByteSource for FileSource {
 
     fn seek_class(&self) -> SeekClass {
         SeekClass::Random
+    }
+}
+
+pub(crate) fn metadata_stamp(metadata: &Metadata) -> FileStamp {
+    #[cfg(unix)]
+    let changed = {
+        use cap_std::fs::MetadataExt as _;
+        Some((metadata.ctime(), metadata.ctime_nsec()))
+    };
+    #[cfg(windows)]
+    let changed = None;
+
+    FileStamp {
+        id: Some(FileId {
+            volume: metadata.dev(),
+            file: metadata.ino(),
+        }),
+        links: Some(metadata.nlink()),
+        changed,
+        size: metadata.len(),
+        modified: metadata
+            .modified()
+            .ok()
+            .map(cap_std::time::SystemTime::into_std),
     }
 }
 

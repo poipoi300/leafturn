@@ -1,6 +1,6 @@
 //! Durable page locators and reconciliation across source revisions.
 
-use std::{path::PathBuf, time::SystemTime};
+use std::{path::PathBuf, sync::Arc, time::SystemTime};
 
 /// Native identity of a local filesystem object, when available.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,7 +45,7 @@ pub enum PageSelector {
     /// An archive member, including exact duplicate names.
     Member {
         /// Original container bytes.
-        raw_name: Vec<u8>,
+        raw_name: Arc<[u8]>,
         /// Zero-based occurrence among members with those exact bytes.
         duplicate: u32,
     },
@@ -234,7 +234,7 @@ mod tests {
     fn member(duplicate: u32, digest: Option<[u8; 32]>) -> OccurrenceLocator {
         OccurrenceLocator {
             selector: PageSelector::Member {
-                raw_name: b"page.png".to_vec(),
+                raw_name: Arc::from(b"page.png".as_slice()),
                 duplicate,
             },
             evidence: PageEvidence::Member {

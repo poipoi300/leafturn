@@ -16,6 +16,10 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
   bindings, and upstream file paths.
 - `crates/lt-core/src/book_setting.rs` translates the per-field book setting policy
   (`NeeView/BookSetting/BookSettingPolicyConfigExtensions.cs`, `NeeView/Book/Book.cs`).
+- Folder recursion, path exclusions and natural page order were checked against
+  `NeeView/Archiver/Archive.cs`, `NeeView/Book/BookSourceFactory.cs`,
+  `NeeView/Book/BookPageSort.cs`, `NeeView/BookHub/BookHub.cs` and
+  `NeeView/Config/BookConfig.cs`.
 - `crates/lt-command/` retains NeeView command names, retired aliases, clone and script
   spellings, binding presets and parameter defaults from `NeeView/Command/` and
   `NeeView/Script/ScriptCommandSource.cs`; see `docs/rfcs/0001-command-ids.md`.

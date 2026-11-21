@@ -79,7 +79,7 @@ fn baseline_stills_open_with_bounded_correct_orientation_and_aspect() {
         "page.qoi",
         "animated.webp",
     ];
-    assert_eq!(native.count().get(), names.len() + 2);
+    assert_eq!(native.count(), names.len() + 2);
     for (index, name) in names.into_iter().enumerate() {
         assert_eq!(native.name(index), Some(name));
         let page = native
@@ -99,7 +99,7 @@ fn baseline_stills_open_with_bounded_correct_orientation_and_aspect() {
     policy.use_pixel_aspect = true;
     policy.maximum_source_size = Some((8.try_into().unwrap(), 7.try_into().unwrap()));
     let mut configured = book(policy);
-    let names: Vec<_> = (0..configured.count().get())
+    let names: Vec<_> = (0..configured.count())
         .map(|i| configured.name(i).unwrap().to_owned())
         .collect();
     assert!(!names.iter().any(|n| n == "page.bmp"));
@@ -208,7 +208,7 @@ fn still_decode_rejects_damage_and_oversize_before_allocation() {
         Err(OpenFailure::NoCandidate)
     ));
     let mut native = book(StillPolicy::default());
-    let broken = native.count().get() - 2;
+    let broken = native.count() - 2;
     assert_eq!(native.name(broken), Some("broken.png"));
     assert!(matches!(
         native.decode(broken),

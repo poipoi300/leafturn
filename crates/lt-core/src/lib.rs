@@ -7,6 +7,7 @@ pub mod frame;
 pub mod geom;
 pub mod locator;
 pub mod natural;
+pub mod page_order;
 pub mod pyramid;
 pub mod reading;
 pub mod residency;

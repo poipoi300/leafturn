@@ -1100,3 +1100,18 @@ tests = [
     "test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect",
     "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation",
 ]
+
+[[rules]]
+ids = ["archive.FolderArchive", "cfg.Book.ExcludeRegexes", "mode.PageType.Folder", "mode.PageType.File", "mode.PageType.Empty"]
+tests = ["test:lt-format-host::folder_book_excludes_junk_and_keeps_occurrence_identity"]
+
+[[rules]]
+ids = ["cfg.BookSetting.IsRecursiveFolder", "cmd.ToggleIsRecursiveFolder"]
+tests = ["test:lt-source::folder_recursion_is_explicit_bounded_and_cycle_safe"]
+
+[[rules]]
+ids = ["archive.ZipArchive"]
+tests = [
+    "test:lt-core::locator_resolution_refuses_ambiguous_matches",
+    "test:lt-format-host::cbz_follows_central_directory_order_and_decodes_each_duplicate",
+]

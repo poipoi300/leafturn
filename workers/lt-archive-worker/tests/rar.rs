@@ -41,7 +41,7 @@ fn confined_cbr_preserves_entry_order_across_forward_and_backward_turns() {
         })
         .unwrap();
     let mut book = Book::open(&fixture(), &mut archives, stills).unwrap();
-    assert_eq!(book.count().get(), 3);
+    assert_eq!(book.count(), 3);
     for (index, name, pixel) in [
         (0, "page 10.png", [0xff, 0xed, 0xca, 0xff]),
         (1, "chapter/page 2.PNG", [0xd9, 0xe9, 0xef, 0xff]),
