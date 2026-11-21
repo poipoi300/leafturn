@@ -2,16 +2,16 @@
 //! restarts and confinement.
 #![cfg(target_os = "linux")]
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use conformance::fixtures;
 use lt_fault::Mode;
 use lt_format_api::{
     ByteSource, DecodeRequest, DecodeTarget, FormatProvider, Limit, ProviderError, Region,
 };
-use lt_format_host::conformance::{decode, frame_hash, list_all, probe_is_pure, survives_runaway};
+use lt_format_host::conformance::{decode, frame_hash, list_all, probe_is_pure};
 use lt_format_host::source::{FileSource, MemorySource};
-use lt_format_host::worker::{WorkerProvider, WorkerSpec};
+use lt_format_host::worker::{DeadlineKill, WorkerProvider, WorkerSpec};
 use lt_png::PngProvider;
 
 const FULL: DecodeRequest = DecodeRequest {
@@ -126,8 +126,18 @@ fn a_hung_worker_is_killed_at_its_deadline_and_the_host_carries_on() {
     let deadline = Duration::from_millis(200);
     let mut worker = fault_worker(|spec| spec.deadlines.decode = deadline);
     let pid = worker.pid().unwrap();
-    let cutoff = survives_runaway_after_backoff(&mut worker, Mode::Loop, Limit::Deadline, deadline);
-    assert!(cutoff >= deadline);
+    assert_eq!(
+        decode(&mut worker, memory(Mode::Loop.source()), FULL, u64::MAX).err(),
+        Some(ProviderError::LimitExceeded(Limit::Deadline))
+    );
+    assert_eq!(
+        worker.probe(&Mode::Tile.source(), None),
+        Err(ProviderError::WorkerGone),
+        "inside the backoff"
+    );
+    assert_deadline_kill(&worker, deadline, Duration::from_millis(250));
+    wait_out_backoff();
+    assert_eq!(worker.probe(&Mode::Tile.source(), None).unwrap().score, 100);
     let stats = worker.stats();
     assert_eq!(
         (stats.deadline_kills, stats.failures, stats.spawns),
@@ -144,52 +154,74 @@ fn a_hung_worker_is_killed_at_its_deadline_and_the_host_carries_on() {
     );
 }
 
-fn survives_runaway_after_backoff(
-    worker: &mut WorkerProvider,
-    mode: Mode,
-    limit: Limit,
+fn assert_deadline_kill(
+    worker: &WorkerProvider,
     deadline: Duration,
-) -> Duration {
-    let started = Instant::now();
-    let error = decode(worker, memory(mode.source()), FULL, u64::MAX).err();
-    let elapsed = started.elapsed();
-    assert_eq!(error, Some(ProviderError::LimitExceeded(limit)));
+    slack: Duration,
+) -> DeadlineKill {
+    let cutoff = worker.stats().last_deadline_kill.expect("supervisor kill");
+    assert_eq!(cutoff.deadline - cutoff.started_at, deadline, "{cutoff:?}");
+    assert!(cutoff.observed_at >= cutoff.deadline, "{cutoff:?}");
+    assert!(cutoff.kill_returned_at >= cutoff.observed_at, "{cutoff:?}");
     assert!(
-        elapsed < deadline + Duration::from_millis(250),
-        "{elapsed:?}"
+        cutoff.kill_returned_at - cutoff.deadline <= slack,
+        "{cutoff:?} exceeded {slack:?} of slack"
     );
-    assert_eq!(
-        worker.probe(&Mode::Tile.source(), None),
-        Err(ProviderError::WorkerGone),
-        "inside the backoff"
-    );
-    wait_out_backoff();
-    assert_eq!(worker.probe(&Mode::Tile.source(), None).unwrap().score, 100);
-    elapsed
+    assert_eq!(worker.pid(), None, "the timed-out worker was removed");
+    cutoff
 }
 
 #[test]
-fn a_hung_probe_is_cut_off_through_the_harness() {
+fn a_hung_decode_is_cut_off_before_the_worker_respawns() {
+    let deadline = Duration::from_millis(100);
     let mut worker = fault_worker(|spec| {
-        spec.deadlines.probe = Duration::from_millis(100);
+        spec.deadlines.decode = deadline;
         spec.backoff = vec![Duration::ZERO; 3];
     });
+    assert_eq!(worker.stats().last_deadline_kill, None);
+    let mut survivor = worker.open(memory(Mode::Tile.source())).unwrap();
+    let before = survivor.describe().unwrap();
+
+    assert_eq!(
+        decode(&mut worker, memory(Mode::Loop.source()), FULL, u64::MAX).err(),
+        Some(ProviderError::LimitExceeded(Limit::Deadline))
+    );
+    let cutoff = assert_deadline_kill(&worker, deadline, Duration::from_millis(300));
+    assert_eq!(worker.stats().deadline_kills, 1);
+    assert_eq!(
+        worker.stats().spawns,
+        1,
+        "restart waits for a subsequent call"
+    );
+
+    assert_eq!(survivor.describe().unwrap(), before);
+    assert_eq!(worker.stats().spawns, 2);
+    assert_eq!(worker.stats().last_deadline_kill, Some(cutoff));
+}
+
+#[test]
+fn a_session_decodes_after_a_hung_probe_kills_its_worker() {
+    let deadline = Duration::from_millis(100);
+    let mut worker = fault_worker(|spec| {
+        spec.deadlines.probe = deadline;
+        spec.backoff = vec![Duration::ZERO; 3];
+    });
+    let mut survivor = worker.open(memory(Mode::Tile.source())).unwrap();
+    let before = survivor.describe().unwrap();
+
     assert_eq!(
         worker.probe(&Mode::ProbeLoop.source(), None),
         Err(ProviderError::LimitExceeded(Limit::Deadline))
     );
-    let mut worker = fault_worker(|spec| {
-        spec.deadlines.decode = Duration::from_millis(100);
-        spec.backoff = vec![Duration::ZERO; 3];
-    });
-    survives_runaway(
-        &mut worker,
-        memory(Mode::Loop.source()),
-        Limit::Deadline,
-        Duration::from_millis(400),
-        &Mode::Tile.source(),
-    )
-    .unwrap();
+    assert_deadline_kill(&worker, deadline, Duration::from_millis(300));
+
+    let contract =
+        lt_format_api::OutputContract::for_request(&before, 0, DecodeTarget::Full, u64::MAX)
+            .unwrap();
+    let mut frame = lt_format_api::FrameBuf::new(contract);
+    survivor.decode(&FULL, &mut frame).unwrap();
+    assert_eq!(frame.finish().unwrap().pixels[..4], lt_fault::pixel(0, 0));
+    assert_eq!(worker.stats().spawns, 2);
 }
 
 #[test]
@@ -201,6 +233,7 @@ fn a_crash_restarts_the_worker_and_open_sessions_reopen_without_host_state_loss(
         decode(&mut worker, memory(Mode::Crash.source()), FULL, u64::MAX).err(),
         Some(ProviderError::WorkerGone)
     );
+    assert_eq!(worker.stats().last_deadline_kill, None);
     wait_out_backoff();
     assert_eq!(
         survivor.describe().unwrap(),

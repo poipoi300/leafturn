@@ -117,7 +117,20 @@ fn kernel_confined(child: &Child) -> bool {
     field("NoNewPrivs:") == Some("1") && field("Seccomp:") == Some("2")
 }
 
-/// Counters a host reads for diagnostics and measurement.
+/// Supervisor timestamps for a request to kill a worker after a call timed out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadlineKill {
+    /// When the timed exchange began, after any worker startup.
+    pub started_at: Instant,
+    /// The absolute deadline for the call that timed out.
+    pub deadline: Instant,
+    /// When the supervisor received the timeout from the transport.
+    pub observed_at: Instant,
+    /// When `Child::kill` returned, an upper bound on when the kill was requested.
+    pub kill_returned_at: Instant,
+}
+
+/// Observations a host reads for diagnostics and measurement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkerStats {
     /// Processes started.
@@ -126,6 +139,8 @@ pub struct WorkerStats {
     pub failures: u32,
     /// Of those, kills for a missed deadline.
     pub deadline_kills: u32,
+    /// The last exchange timeout that led to a kill request, retained across restarts.
+    pub last_deadline_kill: Option<DeadlineKill>,
     /// Whether the worker is disabled for the session.
     pub disabled: bool,
     /// What the last worker reported about its confinement.
@@ -260,10 +275,15 @@ impl ChildProcess {
     }
 
     /// Kills the worker now and returns its stderr tail.
-    pub(crate) fn stop(mut self) -> String {
+    pub(crate) fn stop(self) -> String {
+        self.stop_with_kill_time().0
+    }
+
+    fn stop_with_kill_time(mut self) -> (String, Instant) {
         // The child may already be gone; kill and wait both report that,
         // and either way the process is reaped below.
         let _ = self.child.kill();
+        let kill_returned_at = Instant::now();
         let _ = self.child.wait();
         // The pipe reaches end of file once every holder exits. A grandchild
         // of an unconfined worker could keep it open, so the reader gets a
@@ -272,7 +292,8 @@ impl ChildProcess {
             let _ = reader.recv_timeout(STDERR_GRACE);
         }
         let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
-        String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<_>>()).into_owned()
+        let tail = String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<_>>()).into_owned();
+        (tail, kill_returned_at)
     }
 }
 
@@ -460,13 +481,25 @@ impl Supervisor {
     }
 
     /// Kills the worker after a failed call and maps the failure.
-    fn fail(&mut self, error: &WireError) -> ProviderError {
-        if let Some(process) = self.process.take() {
-            self.stats.stderr_tail = process.stop();
-        }
+    fn fail(
+        &mut self,
+        error: &WireError,
+        exchange_times: Option<(Instant, Instant)>,
+    ) -> ProviderError {
+        let observed_at = Instant::now();
+        let process = self.process.take().expect("failed exchange has a worker");
+        let (stderr_tail, kill_returned_at) = process.process.stop_with_kill_time();
+        self.stats.stderr_tail = stderr_tail;
         self.record_failure();
         if matches!(error, WireError::Timeout) {
+            let (started_at, deadline) = exchange_times.expect("a timed-out exchange has times");
             self.stats.deadline_kills += 1;
+            self.stats.last_deadline_kill = Some(DeadlineKill {
+                started_at,
+                deadline,
+                observed_at,
+                kill_returned_at,
+            });
             ProviderError::LimitExceeded(Limit::Deadline)
         } else {
             ProviderError::WorkerGone
@@ -483,7 +516,8 @@ impl Supervisor {
         mut sink: Option<&mut dyn FrameSink>,
     ) -> Result<WorkerMessage, ProviderError> {
         self.ensure_running()?;
-        let deadline = Instant::now() + deadline;
+        let started_at = Instant::now();
+        let deadline = started_at + deadline;
         let mut output = Output::default();
         let process = self.process.as_ref().expect("running");
         let fds: &[BorrowedFd<'_>] = match &fd {
@@ -520,12 +554,12 @@ impl Supervisor {
                 }
             }
         });
-        result.map_err(|error| self.fail(&error))
+        result.map_err(|error| self.fail(&error, Some((started_at, deadline))))
     }
 
     /// A protocol violation by a live worker: kill it like a crash.
     fn violation(&mut self, what: &'static str) -> ProviderError {
-        self.fail(&WireError::Protocol(what))
+        self.fail(&WireError::Protocol(what), None)
     }
 }
 
@@ -659,7 +693,7 @@ impl WorkerProvider {
         })
     }
 
-    /// Counters since start.
+    /// Counters and the last deadline kill since start.
     #[must_use]
     pub fn stats(&self) -> WorkerStats {
         lock(&self.shared).stats.clone()
