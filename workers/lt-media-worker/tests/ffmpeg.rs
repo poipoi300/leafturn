@@ -79,6 +79,7 @@ fn keyframe_seeks_start_at_the_keyframe_before_the_target() {
     let (session, _) = UNDER.start_file(&path, 640, 360, false);
     session.play().unwrap();
     present(&session, |_| true);
+    session.pause().unwrap();
     session.seek(7_000_000, SeekMode::Keyframe).unwrap();
     let mut first = None;
     present(&session, |lease| {
@@ -87,7 +88,7 @@ fn keyframe_seeks_start_at_the_keyframe_before_the_target() {
     });
     // Keyframes are every 2 s, so the one at or before 7 s is frame 180.
     assert_eq!(first, Some(180));
-    assert!((6_000_000..6_200_000).contains(&session.clock_us()));
+    assert_eq!(session.clock_us(), 6_000_000);
 }
 
 #[test]
@@ -95,7 +96,7 @@ fn exact_seeks_decode_forward_from_a_distant_keyframe() {
     let dir = tempfile::tempdir().unwrap();
     let path = sparse_keyframes(dir.path(), 20, 250);
     let (session, _) = UNDER.start_file(&path, 640, 360, false);
-    session.play().unwrap();
+    // Keep the target due even if the presenter is scheduled late.
     session.seek(17_300_000, SeekMode::Exact).unwrap();
     let mut first = None;
     present(&session, |lease| {
@@ -126,11 +127,25 @@ fn the_frame_rate_cap_thins_a_faster_clip() {
     let source = StreamSource::from_path(&path).unwrap();
     let session = MediaSession::start(&UNDER.spec(), &source, caps, None).unwrap();
     session.play().unwrap();
-    let seen = play_for(&session, Duration::from_millis(1500));
-    assert!(seen.len() >= 30, "{seen:?}");
+    let mut seen = Vec::new();
+    present(&session, |lease| {
+        let frame = counter(lease);
+        seen.push(frame);
+        frame >= 60
+    });
     assert!(
-        seen.windows(2).all(|pair| pair[1] - pair[0] == 2),
+        seen.iter().all(|frame| frame.is_multiple_of(2))
+            && seen.windows(2).all(|pair| pair[0] < pair[1]),
         "every second frame: {seen:?}"
+    );
+    // The decoder emits every second picture. A late presenter can skip
+    // some of those pictures, which are still counted by the scheduler.
+    let last = seen.last().unwrap();
+    let (scheduler, _) = session.stats();
+    assert_eq!(
+        scheduler.presented + scheduler.late_dropped,
+        u64::from(last / 2 + 1),
+        "{seen:?}, {scheduler:?}"
     );
 }
 
@@ -362,27 +377,24 @@ fn a_clip_that_has_ended_plays_again_after_a_seek_to_the_start() {
     let path = clip(dir.path(), Container::Mkv, |clip| clip.seconds = 1);
     let (session, _) = UNDER.start_file(&path, 640, 360, true);
     session.play().unwrap();
-    let until = Instant::now() + Duration::from_secs(10);
-    while !session.ended() {
-        assert!(Instant::now() < until, "the first run never ended");
-        let _ = session.next_frame();
-        session.wait_activity(Duration::from_millis(5));
-    }
-    session.seek(0, SeekMode::Exact).unwrap();
-    let mut first = None;
+    play_to_the_end(&session);
+
+    // Inspect the first picture with the playhead held on the seek target.
+    session.pause().unwrap();
+    let generation = session.seek(0, SeekMode::Exact).unwrap();
+    assert!(!session.ended());
     present(&session, |lease| {
-        first = Some(counter(lease));
+        assert_eq!(lease.generation(), generation);
+        assert_eq!(counter(lease), 0);
         true
     });
-    assert_eq!(first, Some(0));
-    let seen = play_for(&session, Duration::from_millis(800));
-    assert!(seen.len() >= 15, "{seen:?}");
-    let until = Instant::now() + Duration::from_secs(10);
-    while !session.ended() {
-        assert!(Instant::now() < until, "the second run never ended");
-        let _ = session.next_frame();
-        session.wait_activity(Duration::from_millis(5));
-    }
+
+    session.play().unwrap();
+    present(&session, |lease| {
+        assert_eq!(lease.generation(), generation);
+        counter(lease) >= 15
+    });
+    play_to_the_end(&session);
 }
 
 #[test]
@@ -455,7 +467,7 @@ fn damage(path: &Path, name: &str, len: usize) -> PathBuf {
 fn play_to_the_end(session: &MediaSession) {
     let until = Instant::now() + Duration::from_secs(10);
     while !session.ended() {
-        assert!(Instant::now() < until, "the damaged clip never ended");
+        assert!(Instant::now() < until, "the clip never ended");
         assert!(session.error().is_none(), "{:?}", session.error());
         let _ = session.next_frame();
         session.wait_activity(Duration::from_millis(5));

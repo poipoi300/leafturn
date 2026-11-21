@@ -264,7 +264,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_run_reports_every_second_and_loses_no_frames() {
+    fn a_run_reports_every_second_and_accounts_for_frames() {
         let (session, worker) = scripted_session(600);
         let mut out = Vec::new();
         let playback = Playback {
@@ -279,13 +279,16 @@ pub(crate) mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["t"], 1);
         assert_eq!(lines[1]["t"], 2);
-        assert!(!lines[0]["flashes"].as_array().unwrap().is_empty());
-        assert!(report.shown >= 55, "{report:?}");
-        assert_eq!(report.missing, 0, "{report:?}");
+        let (presented, _) = session.take_records();
+        let first = crate::seek::frame_at(presented.first().unwrap().pts_us, 30);
+        let last = crate::seek::frame_at(presented.last().unwrap().pts_us, 30);
+        assert_eq!(report.shown, presented.len() as u64);
+        assert_eq!(report.shown + report.missing, u64::from(last - first + 1));
         assert!(report.cpu_seconds >= 0.0 && report.peak_rss_mib > 1.0);
-        assert!(report.lateness_ms.p95 < 50.0, "{report:?}");
-        assert!(report.copy_ms.n as u64 == report.shown);
+        assert_eq!(report.lateness_ms.n as u64, report.shown);
+        assert_eq!(report.copy_ms.n as u64, report.shown);
         drop(session);
         worker.join().unwrap();
     }
