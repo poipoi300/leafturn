@@ -305,37 +305,44 @@ impl PageModel {
     }
 
     fn start(&mut self, key: TileKey, cx: &mut Context<Self>) {
-        let source = self.source.clone();
         let started = Instant::now();
-        let pending = self
-            .scheduled
-            .as_ref()
-            .map(|tiles| (tiles.revision, tiles.client.request(source.clone(), key)));
+        // The scheduled worker owns its source until it finishes. The reply
+        // task needs no source and can outlive a page turn.
+        let job = match &self.scheduled {
+            Some(tiles) => Ok((
+                tiles.revision,
+                tiles.client.request(self.source.clone(), key),
+            )),
+            None => Err(self.source.clone()),
+        };
         cx.spawn(async move |this, cx| {
-            let (revision, result) = if let Some((revision, pending)) = pending {
-                let result = pending.recv().await.ok().map(|lease| {
-                    let sprite = RenderSprite {
-                        image: lease.image().clone(),
-                        _lease: Some(Arc::new(lease)),
-                    };
-                    (sprite, started.elapsed())
-                });
-                (Some(revision), result)
-            } else {
-                let result = cx
-                    .background_spawn(async move {
-                        let begun = Instant::now();
-                        let image = Arc::new(render_image(source.sprite(key)));
-                        (
-                            RenderSprite {
-                                image,
-                                _lease: None,
-                            },
-                            begun.elapsed(),
-                        )
-                    })
-                    .await;
-                (None, Some(result))
+            let (revision, result) = match job {
+                Ok((revision, pending)) => {
+                    let result = pending.recv().await.ok().map(|lease| {
+                        let sprite = RenderSprite {
+                            image: lease.image().clone(),
+                            _lease: Some(Arc::new(lease)),
+                        };
+                        (sprite, started.elapsed())
+                    });
+                    (Some(revision), result)
+                }
+                Err(source) => {
+                    let result = cx
+                        .background_spawn(async move {
+                            let begun = Instant::now();
+                            let image = Arc::new(render_image(source.sprite(key)));
+                            (
+                                RenderSprite {
+                                    image,
+                                    _lease: None,
+                                },
+                                begun.elapsed(),
+                            )
+                        })
+                        .await;
+                    (None, Some(result))
+                }
             };
             this.update(cx, |model, cx| {
                 if revision != model.scheduled.as_ref().map(|tiles| tiles.revision) {
