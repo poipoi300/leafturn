@@ -219,6 +219,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spread_scene_unions_both_transformed_pages_before_clipping() {
+        use lt_core::{
+            geom::Affine,
+            pyramid::{Pyramid, TileGrid},
+        };
+        use lt_raster::source::{Pattern, TestCard};
+
+        let crop = Rect::from_size(20.0, 10.0);
+        let source = Arc::new(TestCard::new(
+            Pyramid::new(20, 10, TileGrid::DEFAULT),
+            Pattern::Scene,
+            Duration::ZERO,
+        ));
+        let scene = Scene::new(
+            vec![
+                Layer {
+                    source: source.clone(),
+                    crop,
+                    source_to_device: Affine::translate(-2.2, 1.2),
+                },
+                Layer {
+                    source,
+                    crop,
+                    source_to_device: Affine::translate(18.5, 4.5),
+                },
+            ],
+            Rect::from_size(40.0, 13.0),
+            Filter::Bilinear,
+        )
+        .unwrap();
+        assert_eq!(scene.extent, Rect::new(0.0, 1.0, 39.0, 13.0));
+    }
+
+    #[test]
     fn refinement_can_only_replace_the_matching_generation() {
         let mut state = Refinement::default();
         state.invalidate();

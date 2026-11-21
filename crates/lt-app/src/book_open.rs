@@ -214,47 +214,96 @@ IsKeepAngleBooks = true
         let view = launch.options().transforms;
         assert_eq!(view.rotate_center, TransformCenter::Cursor);
         assert!(view.keep_angle && view.keep_angle_books);
+
+        std::fs::copy(&settings, directory.path().join("settings.toml.previous")).unwrap();
+        std::fs::write(&settings, "schema_version = 3").unwrap();
+        let recovered = ReaderLaunch::from_args(&args).unwrap();
+        assert_eq!(recovered.options().book.auto_rotate, AutoRotate::ForcedLeft);
+        assert_eq!(recovered.options().transforms, view);
     }
 
     #[test]
-    fn replacing_a_book_reuses_the_window_and_rejects_unsupported_paths() {
-        let mut app = gpui_kit::TestApp::new();
+    fn the_book_picker_reuses_the_window_and_continues_the_page_mode() {
+        let mut app = gpui_kit::TestAppContext::single();
         let mut launch = ReaderLaunch::default();
         launch.settings.book_policy.page_mode = SelectMode::Continue;
+        app.update(|cx| launch.prompt(false, cx));
+        assert!(!app.did_prompt_for_paths());
+
         let source =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
         let directory = tempfile::tempdir().unwrap();
         let books = directory.path();
         std::fs::copy(&source, books.join("sample.cbz")).unwrap();
         std::fs::copy(&source, books.join("second.cbz")).unwrap();
+        let folder = books.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        image::RgbaImage::from_pixel(3, 3, image::Rgba([40, 80, 120, 255]))
+            .save(folder.join("folder-canary.png"))
+            .unwrap();
         let window = app.update(|cx| {
             launch.bind_open(cx);
-            super::super::open_window(books.join("sample.cbz"), launch.clone(), cx).unwrap()
+            super::super::open_window(books.join("sample.cbz"), launch, cx).unwrap()
         });
         app.run_until_parked();
-        app.update(|cx| {
-            cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
-                window.dispatch_keystroke(gpui_kit::Keystroke::parse("s").unwrap(), cx);
-            })
-            .unwrap();
-        });
-        app.run_until_parked();
-        app.update(|cx| {
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        app.simulate_keystrokes(window.into(), "s");
+        let first = app.update(|cx| {
             assert_eq!(
                 window.read(cx).unwrap().book_setting().page_mode,
                 PageMode::WidePage
             );
-            let first = window.root(cx).unwrap().entity_id();
-            launch
-                .clone()
-                .replace(books.join("bad.txt"), window, cx)
-                .unwrap();
-            assert_eq!(window.root(cx).unwrap().entity_id(), first);
-            launch
-                .replace(books.join("second.cbz"), window, cx)
-                .unwrap();
-            assert_ne!(window.root(cx).unwrap().entity_id(), first);
+            window.root(cx).unwrap().entity_id()
+        });
+
+        app.dispatch_action(window.into(), OpenBookFolder);
+        assert!(app.did_prompt_for_paths());
+        app.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            None
+        });
+        app.run_until_parked();
+        app.update(|cx| assert_eq!(window.root(cx).unwrap().entity_id(), first));
+
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
+        for (path, replaced) in [("bad.txt", false), ("second.cbz", true)] {
+            app.dispatch_action(window.into(), OpenBookFile);
+            assert!(app.did_prompt_for_paths());
+            app.simulate_path_prompt_response(|options| {
+                assert!(!options.directories && options.files && !options.multiple);
+                Some(vec![books.join(path)])
+            });
+            app.run_until_parked();
+            app.update(|cx| {
+                assert_eq!(window.root(cx).unwrap().entity_id() != first, replaced);
+                assert_eq!(
+                    window.read(cx).unwrap().book_setting().page_mode,
+                    PageMode::WidePage
+                );
+            });
+        }
+        let archive_title = visual.window_title().unwrap();
+        assert!(archive_title.contains("second.cbz") && archive_title.ends_with(" — page 10.png"));
+
+        let archive_root = app.update(|cx| window.root(cx).unwrap().entity_id());
+        app.dispatch_action(window.into(), OpenBookFolder);
+        app.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            Some(vec![folder])
+        });
+        app.run_until_parked();
+        assert!(
+            visual
+                .window_title()
+                .unwrap()
+                .ends_with(" — folder-canary.png")
+        );
+        app.update(|cx| {
+            assert_ne!(window.root(cx).unwrap().entity_id(), archive_root);
             assert_eq!(
                 window.read(cx).unwrap().book_setting().page_mode,
                 PageMode::WidePage

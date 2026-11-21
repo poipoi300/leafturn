@@ -188,3 +188,15 @@ fn filtered_minification_keeps_the_last_coarse_texel_at_a_natural_edge() {
     assert_eq!(output.pixel(2, 0), [225, 225, 225, 255]);
     assert_eq!(output.pixel(3, 0), [0; 4]);
 }
+
+#[test]
+fn filtered_subpixel_crop_reconstructs_its_overlapping_texel() {
+    let color = [175, 52, 109, 255];
+    let source = Bgra8Image::from_fn(2, 1, |x, _| if x == 0 { color } else { [255; 4] });
+    let mut page = layer(&source, 1, Affine::scale(4.0, 4.0));
+    page.crop = Rect::new(0.05, 0.0, 0.25, 1.0);
+    let extent = Rect::from_size(3.0, 1.0);
+    let output = render(&[page], extent, Filter::Bilinear, Resolution::Full, ONE);
+    assert_eq!(output.pixel(0, 0), color);
+    assert_eq!(output.pixel(1, 0), [0; 4]);
+}
