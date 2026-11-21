@@ -129,6 +129,27 @@ impl Compositor {
         self.drop_retired(window);
     }
 
+    /// What is on screen: the composite's identity, and whether the pending
+    /// scene has settled to full resolution.
+    #[cfg(test)]
+    pub fn presented(&self) -> (Option<usize>, bool) {
+        (
+            self.shown
+                .as_ref()
+                .map(|(_, image)| Arc::as_ptr(image) as usize),
+            self.refinement.settled,
+        )
+    }
+
+    /// The source of the scene the composite is being made for.
+    #[cfg(test)]
+    pub fn scene_source(&self) -> Option<Arc<dyn lt_raster::source::SpriteSource>> {
+        self.scene
+            .as_ref()
+            .and_then(|scene| scene.layers.first())
+            .map(|layer| layer.source.clone())
+    }
+
     pub fn request(&mut self, next: Scene, window: &mut Window, cx: &mut Context<ReaderView>) {
         self.drop_retired(window);
         if self

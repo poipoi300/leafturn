@@ -2042,7 +2042,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Scroll ↑: Roll the image upwards. When it is not possible to scroll vertically, side scrolling will occur."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2059,7 +2059,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.ViewScrollDown"
@@ -2068,7 +2067,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Scroll ↓: Roll the image downwards. When it is not possible to scroll vertically, side scrolling will occur."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2086,7 +2085,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.ViewScrollLeft"
@@ -2095,7 +2093,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Scroll ←: Roll the image to the left. If horizontal scrolling is not possible, vertical scrolling will occur."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2112,7 +2110,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.ViewScrollRight"
@@ -2121,7 +2118,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Scroll →: Roll the image to the right. If horizontal scrolling is not possible, vertical scrolling will occur."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2138,7 +2135,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.ViewPresetScroll"
@@ -2171,7 +2167,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Zoom in: Enlarge the image."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2187,7 +2183,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.ViewScaleDown"
@@ -2196,7 +2191,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Zoom out: Reduce the image."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2213,7 +2208,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.ViewScaleStretch"
@@ -2576,7 +2570,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "View reset: Reset rotation, scaling, movement, and flip by manipulating the view."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2590,7 +2584,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.PrevPage"
@@ -2705,7 +2698,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Scroll + Prev: Scroll the image backward in the page. If it is not possible to scroll, it will move to the previous page. When using a loupe, only move pages."
-tests = []
+tests = ["test:lt-core::smart_scroll_turns_only_after_reaching_the_page_edge", "test:lt-core::held_scrolls_wait_at_line_and_page_breaks", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::wheel_notches_scroll_pages_and_the_right_button_zooms"]
 
 [rows.defaults]
 group = "Move"
@@ -2724,7 +2717,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.NextScrollPage"
@@ -2733,7 +2725,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Scroll + Next: Page Scrolls the image in the next direction. If it is not possible to scroll, it will move to the next page. When using a loupe, only move pages."
-tests = []
+tests = ["test:lt-core::smart_scroll_turns_only_after_reaching_the_page_edge", "test:lt-core::held_scrolls_wait_at_line_and_page_breaks", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::wheel_notches_scroll_pages_and_the_right_button_zooms"]
 
 [rows.defaults]
 group = "Move"
@@ -2753,7 +2745,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.JumpPage"
@@ -14640,7 +14631,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.ScaleCenter` (DragControlCenter) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `View`."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = "View"
@@ -14650,7 +14641,6 @@ type = "DragControlCenter"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.FlipCenter"
@@ -14695,7 +14685,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsKeepScale` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = false
@@ -14705,7 +14695,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsKeepScaleBooks"
@@ -14714,7 +14703,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsKeepScaleBooks` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = false
@@ -14724,7 +14713,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsKeepAngle"
@@ -14805,7 +14793,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.ViewHorizontalOrigin` (ViewHorizontalOrigin) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `CenterOrDirectionDependent`."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = "CenterOrDirectionDependent"
@@ -14815,7 +14803,6 @@ type = "ViewHorizontalOrigin"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.ViewVerticalOrigin"
@@ -14824,7 +14811,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.ViewVerticalOrigin` (ViewVerticalOrigin) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `CenterOrDirectionDependent`."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = "CenterOrDirectionDependent"
@@ -14834,7 +14821,6 @@ type = "ViewVerticalOrigin"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.ViewOriginCenterRatio"
@@ -14843,7 +14829,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.ViewOriginCenterRatio` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = 1.0
@@ -14853,7 +14839,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.AngleFrequency"
@@ -14880,7 +14865,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.MovementConstraint` (MovementConstraint) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `LockUntilResized`."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = "LockUntilResized"
@@ -14890,7 +14875,6 @@ type = "MovementConstraint"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.StretchMode"
@@ -15025,7 +15009,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsKeepPageTransform` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = false
@@ -15035,7 +15019,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.ScrollDuration"
@@ -15044,7 +15027,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.ScrollDuration` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `0.2`."
-tests = []
+tests = ["test:lt-core::scroll_and_page_move_durations_are_independent_and_follow_reduced_motion", "test:lt-ui::scrolls_glide_and_page_moves_slide_for_their_own_durations", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = 0.2
@@ -15054,7 +15037,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.PageMoveType"
@@ -15063,7 +15045,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.PageMoveType` (PageMoveType) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Scroll`."
-tests = []
+tests = ["test:lt-core::scroll_and_page_move_durations_are_independent_and_follow_reduced_motion", "test:lt-ui::scrolls_glide_and_page_moves_slide_for_their_own_durations", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = "Scroll"
@@ -15073,7 +15055,6 @@ type = "PageMoveType"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.PageMoveDuration"
@@ -15082,7 +15063,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.PageMoveDuration` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `0.0`."
-tests = []
+tests = ["test:lt-core::scroll_and_page_move_durations_are_independent_and_follow_reduced_motion", "test:lt-ui::scrolls_glide_and_page_moves_slide_for_their_own_durations", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = 0.0
@@ -15092,7 +15073,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.AutoRotatePolicy"

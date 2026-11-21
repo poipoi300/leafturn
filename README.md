@@ -24,6 +24,20 @@ Leafturn fits pages to the window by default. Press **0** for actual size,
 reapply the current stretch. In actual size at the default book scale, each
 image pixel occupies one device pixel, including on fractional-scale displays.
 
+## Pan, zoom and scroll
+
+The wheel scrolls through a page and turns to the next one only at its end:
+**WheelDown** goes forward and **WheelUp** goes back, by N-type lines, in the
+reading direction of the book. Hold the right mouse button and turn the wheel
+to zoom, or press **+** and **-**. **Shift+R** resets the zoom, angle, flips and
+position. A zoom stops at 100% when it crosses it, and keeps the point set by
+`View.ScaleCenter` fixed. A page appears at the edge you approach it from, and
+`View.MovementConstraint` limits how far you can move it. The registered
+`ViewScroll*`, `ViewScale*`, `ViewReset` and `*ScrollPage` commands take their
+NeeView parameters. Scrolls glide for `View.ScrollDuration` and page changes
+for `View.PageMoveDuration`; reduced motion in the OS or theme removes both.
+Dragging with the mouse to pan arrives with the drag actions.
+
 ## Rotation and flips
 
 Press **[** or **]** to rotate 45° left or right. Hold **Shift** for the
