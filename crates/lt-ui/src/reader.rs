@@ -144,6 +144,7 @@ impl ReaderSizing {
 
 enum Command {
     Turn(Turn, TurnUnit),
+    Jump(usize),
     TogglePageMode,
     Sort(SortCommand),
 }
@@ -258,6 +259,7 @@ impl<F: PageLoader> FrameLoader<F> {
     ) -> Option<FrameAnchor> {
         match command {
             Command::Turn(turn, unit) => frame.step(turn, unit, self.count),
+            Command::Jump(index) => (index < self.count.get()).then(|| FrameAnchor::at(index)),
             Command::TogglePageMode => {
                 self.options.book.page_mode = match self.options.book.page_mode {
                     PageMode::SinglePage => PageMode::WidePage,
@@ -555,6 +557,18 @@ impl ReaderView {
         }
         cx.notify();
         true
+    }
+
+    /// Queues a one-based jump in the reader's ordered book.
+    pub fn dispatch_jump(&self, command: Invocation) -> bool {
+        let (CommandId::JumpPage, Some(Argument::PageNumber(number))) =
+            (command.id(), command.argument())
+        else {
+            return false;
+        };
+        number
+            .checked_sub(1)
+            .is_some_and(|index| self.commands.try_send(Command::Jump(index)).is_ok())
     }
 
     /// Queues an MVP page order command for the active book.

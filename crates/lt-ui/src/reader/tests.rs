@@ -62,6 +62,39 @@ fn keys_turn_single_pages_and_stop_at_book_ends() {
 }
 
 #[test]
+fn registered_jump_uses_one_based_positions_and_keeps_book_bounds() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((4.try_into().unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    let jump = |number| {
+        CommandId::JumpPage
+            .spec()
+            .invocation(Some(Argument::PageNumber(number)))
+            .unwrap()
+    };
+    window.update(|view, _, _| {
+        assert!(!view.dispatch_jump(sort_invocation(CommandId::TogglePageSort)));
+        assert!(!view.dispatch_jump(jump(0)));
+        assert!(view.dispatch_jump(jump(4)));
+    });
+    window.update(|view, _, _| {
+        assert_eq!(indices(view), [3]);
+        assert!(view.dispatch_jump(jump(2)));
+    });
+    window.update(|view, _, _| {
+        assert_eq!(indices(view), [1]);
+        assert!(view.dispatch_jump(jump(5)));
+    });
+    window.read(|view, _| assert_eq!(indices(view), [1]));
+}
+
+#[test]
 fn facing_toggle_and_shift_arrows_build_the_requested_spread() {
     let mut app = TestApp::new();
     let mut window = app.open_window(|window, cx| {
