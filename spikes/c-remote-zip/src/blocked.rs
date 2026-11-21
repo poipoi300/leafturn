@@ -400,14 +400,23 @@ pub fn blocked_mount(archive: &Archive, wait: Wait, grace: Duration, wanted: boo
         return run;
     }
 
-    while watch
-        .blocked_for(Instant::now())
-        .is_some_and(|stuck| stuck < grace)
-    {
+    // The grace counts from the cancel when the reader moved on, and from
+    // the start of the read when the page is still wanted; the reported time
+    // is on the same clock.
+    let stalled = || {
+        if wanted {
+            watch.blocked_for(Instant::now())
+        } else {
+            watch
+                .blocked_for(Instant::now())
+                .map(|_| cancelled_at.elapsed())
+        }
+    };
+    while stalled().is_some_and(|stuck| stuck < grace) {
         std::thread::yield_now();
     }
     run.stopped_while_blocked = results.try_recv().is_ok();
-    run.quarantine_after = Some(cancelled_at.elapsed());
+    run.quarantine_after = stalled().or(Some(cancelled_at.elapsed()));
     watch.abandon();
     let blocked = table.quarantine(first.attempt);
     run.quarantined = blocked.is_some();

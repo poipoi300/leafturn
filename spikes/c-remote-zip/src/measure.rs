@@ -3,7 +3,10 @@
 use crate::fixture::{Archive, Target};
 use lt_format_api::ProviderError;
 use lt_format_host::{
-    book::{Book, BookError, DecodeBudget, DecodeQuality, ZipOptions},
+    book::{
+        Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, DecodedPage, PageDecode,
+        ZipOptions,
+    },
     registry::{Executor, Registration, Registry},
     source::Medium,
 };
@@ -56,6 +59,62 @@ pub fn shaped(link: &Arc<Link>, chunk: usize) -> ZipOptions {
     ZipOptions {
         medium: Some(medium.with_remote_read(chunk)),
         ..ZipOptions::default()
+    }
+}
+
+/// The input credit the reader reserves for a member before it knows the codec.
+fn input_credit(encoded: u64) -> u64 {
+    encoded + encoded.next_power_of_two()
+}
+
+/// What the reader's credit callback asks for once the head has chosen a
+/// codec: the image provider's metadata credit on top of the member's.
+fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, member: bool) -> u64 {
+    let initial = input_credit(encoded);
+    if provider != lt_image::ImageProvider::ID {
+        return initial;
+    }
+    initial
+        + if member {
+            lt_image::ImageProvider::metadata_credit(head, encoded)
+        } else {
+            lt_image::ImageProvider::local_input_credit(head, encoded)
+        }
+}
+
+/// Decodes a preview as the reader does: with its input credit, and again
+/// with the credit the codec asked for when the first attempt was refused.
+/// A refused attempt must not cost a second fetch of the member.
+///
+/// # Errors
+///
+/// Any book or decode failure, the cancellation included.
+pub fn decode_as_the_reader(
+    page: &PageDecode,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<DecodedPage, BookError> {
+    let encoded = page.encoded_bytes();
+    let initial = input_credit(encoded);
+    let attempt = |reserved| {
+        let budget = DecodeBudget {
+            input: encoded,
+            codec_input: Some(CodecInputBudget {
+                reserved,
+                required: codec_input_credit,
+            }),
+            ..DecodeBudget::default()
+        };
+        page.decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            budget,
+            Arc::clone(cancelled),
+        )
+    };
+    match attempt(initial) {
+        // The reader resubmits the job with the credit the codec named.
+        Err(BookError::InputRequired(required)) => attempt(required.max(initial)),
+        outcome => outcome,
     }
 }
 
@@ -169,15 +228,9 @@ pub fn distant_seek_chunked(
         .request(target.ordinal)
         .ok_or(BookError::Empty)?;
     let page = book.page_decode(request)?;
-    let mut decoder = stills();
     let index_wall = indexing.elapsed();
     let started = Instant::now();
-    page.decode(
-        &mut decoder,
-        DecodeQuality::Preview,
-        DecodeBudget::default(),
-        Arc::new(AtomicBool::new(false)),
-    )?;
+    decode_as_the_reader(&page, &Arc::new(AtomicBool::new(false)))?;
     let decode_wall = started.elapsed();
     let member = phase(&link, &mut mark);
     Ok(Seek {
@@ -232,12 +285,7 @@ pub fn cancel_during_member(
         let cancelled = Arc::clone(&cancelled);
         link.trigger_at(due, move || cancelled.store(true, Ordering::Release));
     }
-    let outcome = page.decode(
-        &mut stills(),
-        DecodeQuality::Preview,
-        DecodeBudget::default(),
-        Arc::clone(&cancelled),
-    );
+    let outcome = decode_as_the_reader(&page, &cancelled);
     match outcome {
         Ok(_) => Ok(Cancel::Completed),
         Err(BookError::Provider(ProviderError::Cancelled)) => {
@@ -308,11 +356,9 @@ pub fn direct_seek(archive: &Archive, target: Target) -> Result<Direct, BookErro
         .order()
         .request(target.ordinal)
         .ok_or(BookError::Empty)?;
-    book.page_decode(request)?.decode(
-        &mut stills(),
-        DecodeQuality::Preview,
-        DecodeBudget::default(),
-        Arc::new(AtomicBool::new(false)),
+    decode_as_the_reader(
+        &book.page_decode(request)?,
+        &Arc::new(AtomicBool::new(false)),
     )?;
     let elapsed = started.elapsed();
     let bytes = meter
