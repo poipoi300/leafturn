@@ -1,0 +1,660 @@
+//! Evidence for the published command roster and NeeView compatibility table.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use lt_command::{
+    Argument, ArgumentError, ArgumentKind, Availability, Background, BookState, Checked, CommandId,
+    DeferredPhase, Direction, DisabledReason, Disposition, InputScheme, LegacyName,
+    LegacyResolution, LineBreakStop, NameError, OsdPolicy, ParameterSchema, ReaderState,
+    RetiredAlias, ScriptEvent, ScrollPattern, Stretch, ToggleMode, TurnDirection, WindowState,
+    resolve_neeview,
+};
+use lt_core::book_setting::{PageMode, ReadOrder};
+use toml::{Table, Value};
+
+fn ledger() -> Table {
+    include_str!("../../../ledger/neeview-46.3.toml")
+        .parse()
+        .unwrap()
+}
+
+fn command_rows(ledger: &Table) -> BTreeMap<&str, &Table> {
+    ledger["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str().unwrap();
+            (id.starts_with("cmd.") || id.starts_with("cmdalias."))
+                .then(|| (id, row["defaults"].as_table().unwrap()))
+        })
+        .collect()
+}
+
+#[test]
+fn neeview_command_names_resolve_or_have_an_explicit_disposition() {
+    let ledger = ledger();
+    let rows = command_rows(&ledger);
+    assert_eq!(rows.len(), 245);
+
+    let mut aliases = BTreeSet::new();
+    for (&id, row) in &rows {
+        if let Some(name) = id.strip_prefix("cmdalias.") {
+            aliases.insert(name);
+            let LegacyResolution::Command {
+                base,
+                clone: None,
+                retired: Some(alias),
+            } = resolve_neeview(name).unwrap()
+            else {
+                panic!("{id} did not retain the retired spelling");
+            };
+            assert_eq!(alias.name, name);
+            assert_eq!(alias.successor, row.get("to").and_then(Value::as_str));
+            if let Some(target) = alias.successor
+                && row["target_registered"].as_bool() == Some(true)
+            {
+                let LegacyResolution::Command { base: expected, .. } =
+                    resolve_neeview(target).unwrap()
+                else {
+                    panic!("the replacement for {id} did not resolve");
+                };
+                assert_eq!(base, expected, "{id}");
+            } else {
+                assert_eq!(
+                    base,
+                    LegacyName::Disposed {
+                        name: alias.successor.unwrap_or(name),
+                        disposition: if alias.successor.is_some() {
+                            Disposition::MissingUpstreamSuccessor
+                        } else {
+                            Disposition::RetiredWithoutSuccessor
+                        },
+                    },
+                    "{id}",
+                );
+            }
+            continue;
+        }
+
+        match id {
+            "cmd.None" => {
+                let unbound = resolve_neeview(row["name"].as_str().unwrap()).unwrap();
+                assert_eq!(unbound, LegacyResolution::Unbound);
+                assert_eq!(unbound.invocation(None).unwrap(), None);
+            }
+            "cmd.{Name}:{N}" => {
+                assert_eq!(row["separator"].as_str(), Some(":"));
+                let legacy = resolve_neeview("CopyToFolderAs:3").unwrap();
+                let LegacyResolution::Command {
+                    base:
+                        LegacyName::Disposed {
+                            name: "CopyToFolderAs",
+                            ..
+                        },
+                    clone: Some(number),
+                    ..
+                } = legacy
+                else {
+                    panic!("clone suffix was not preserved");
+                };
+                assert_eq!(number.get(), 3);
+                assert_eq!(legacy.invocation(None).unwrap(), None);
+            }
+            "cmd.Script_{FileName}" => {
+                let name = format!("{}読書 Notes.v2:12", row["prefix"].as_str().unwrap());
+                let legacy = resolve_neeview(&name).unwrap();
+                let LegacyResolution::Script(script) = legacy else {
+                    panic!("script reference was not preserved");
+                };
+                assert_eq!(script.stem, "読書 Notes.v2");
+                assert_eq!(script.event, None);
+                assert_eq!(script.clone.unwrap().get(), 12);
+                assert_eq!(legacy.invocation(None).unwrap(), None);
+            }
+            _ if id.starts_with("cmd.Script_") => {
+                let stem = row["event"].as_str().unwrap();
+                let name = id.strip_prefix("cmd.").unwrap();
+                let LegacyResolution::Script(script) = resolve_neeview(name).unwrap() else {
+                    panic!("{id} did not resolve to event metadata");
+                };
+                assert_eq!(script.stem, stem);
+                let expected = match stem {
+                    "OnStartup" => ScriptEvent::Startup,
+                    "OnBookLoaded" => ScriptEvent::BookLoaded,
+                    "OnPageChanged" => ScriptEvent::PageChanged,
+                    "OnPageEnd" => ScriptEvent::PageEnd,
+                    "OnWindowStateChanged" => ScriptEvent::WindowStateChanged,
+                    _ => panic!("unexpected script event {stem}"),
+                };
+                assert_eq!(script.event, Some(expected));
+                assert_eq!(script.clone, None);
+                assert_eq!(
+                    resolve_neeview(&format!("{name}:1")),
+                    Err(NameError::NotCloneable)
+                );
+            }
+            _ => {
+                let name = row["name"].as_str().unwrap();
+                let LegacyResolution::Command {
+                    base,
+                    clone: None,
+                    retired: None,
+                } = resolve_neeview(name).unwrap()
+                else {
+                    panic!("{id} is missing from the compatibility inventory");
+                };
+                match base {
+                    LegacyName::Registered { id, binding } => {
+                        assert_eq!(binding.name, name);
+                        assert!(id.spec().aliases().any(|alias| alias == name));
+                    }
+                    LegacyName::Disposed {
+                        name: canonical,
+                        disposition,
+                    } => {
+                        assert_eq!(canonical, name);
+                        assert!(matches!(
+                            disposition,
+                            Disposition::Deferred(_)
+                                | Disposition::OsWindowSwitching
+                                | Disposition::TouchEmulationSuperseded
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        aliases,
+        RetiredAlias::ALL.iter().map(|alias| alias.name).collect()
+    );
+}
+
+#[test]
+fn replay_preserves_alias_arguments_and_distinguishes_metadata() {
+    use NameError::*;
+
+    let filmstrip = resolve_neeview("ToggleVisibleThumbnailList").unwrap();
+    assert_eq!(
+        filmstrip.invocation(None).unwrap().unwrap().id(),
+        CommandId::ToggleFilmstrip
+    );
+    assert!(
+        CommandId::ToggleFilmstrip
+            .spec()
+            .aliases()
+            .any(|name| name == "ToggleVisibleThumbnailList")
+    );
+    let clone = resolve_neeview("ToggleVisibleThumbnailList:-1").unwrap();
+    assert!(matches!(
+        clone,
+        LegacyResolution::Command {
+            base: LegacyName::Registered { id: CommandId::ToggleFilmstrip, .. },
+            clone: Some(number),
+            retired: Some(alias),
+        } if number.get() == -1 && alias.name == "ToggleVisibleThumbnailList"
+    ));
+    assert_eq!(clone.invocation(None).unwrap(), None);
+    assert_eq!(resolve_neeview("NextPage:0"), resolve_neeview("NextPage"));
+    assert!(matches!(
+        resolve_neeview("NextPage: \x0b+2147483647\t").unwrap(),
+        LegacyResolution::Command { clone: Some(number), .. } if number.get() == i32::MAX
+    ));
+    for name in ["NextPage:", "NextPage:x", "NextPage:2147483648"] {
+        assert_eq!(resolve_neeview(name), Err(InvalidCloneNumber), "{name}");
+    }
+    for name in [
+        "Nextpage",
+        "NextPage.1",
+        "NextPage:1:2",
+        "None",
+        "NeverACommand",
+    ] {
+        assert_eq!(resolve_neeview(name), Err(Unknown), "{name}");
+    }
+    for name in [
+        "Script_",
+        "Script_..",
+        "Script_.. ",
+        "Script_...",
+        "Script_ ",
+        "Script_a/b",
+        "Script_a\\b",
+        "Script_x\x00",
+    ] {
+        assert_eq!(resolve_neeview(name), Err(InvalidScriptStem), "{name}");
+    }
+    assert!(matches!(
+        resolve_neeview("Script_Chapters..:2").unwrap(),
+        LegacyResolution::Script(script) if script.stem == "Chapters.."
+    ));
+    assert_eq!(resolve_neeview("ExportImageAs:1"), Err(NotCloneable));
+    for (name, disposition) in [
+        (
+            "ToggleSlideShow",
+            Disposition::Deferred(DeferredPhase::Library),
+        ),
+        (
+            "ToggleMediaPlay",
+            Disposition::Deferred(DeferredPhase::Extensibility),
+        ),
+        ("FocusPrevAppCommand", Disposition::OsWindowSwitching),
+        ("TouchEmulate", Disposition::TouchEmulationSuperseded),
+    ] {
+        let reference = resolve_neeview(name).unwrap();
+        assert!(matches!(
+            reference,
+            LegacyResolution::Command {
+                base: LegacyName::Disposed { disposition: d, .. },
+                ..
+            } if d == disposition
+        ));
+        assert_eq!(reference.invocation(None).unwrap(), None);
+    }
+    let fullscreen = resolve_neeview("SetFullScreen")
+        .unwrap()
+        .invocation(None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fullscreen.id(), CommandId::Fullscreen);
+    assert_eq!(
+        fullscreen.argument(),
+        Some(Argument::Toggle(ToggleMode::On))
+    );
+    let color = resolve_neeview("SetBackgroundWhite")
+        .unwrap()
+        .invocation(None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(color.id(), CommandId::SetBackground);
+    assert_eq!(
+        color.argument(),
+        Some(Argument::Background(Background::White))
+    );
+}
+
+fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
+    include_str!("../../../docs/rfcs/0001-command-ids.md")
+        .lines()
+        .filter_map(|line| {
+            let (id, aliases) = line.strip_prefix("| `")?.split_once("` | ")?;
+            let aliases = aliases
+                .strip_suffix(" |")
+                .unwrap()
+                .split(", ")
+                .filter_map(|alias| {
+                    alias
+                        .strip_prefix('`')
+                        .map(|alias| alias.trim_end_matches('`'))
+                })
+                .collect();
+            Some((id, aliases))
+        })
+        .collect()
+}
+
+#[test]
+fn reading_command_roster_uses_unique_typed_ids() {
+    let published = published_roster();
+    let roster = CommandId::all();
+    assert_eq!(published.len(), 50);
+    assert_eq!(roster.len(), published.len());
+
+    let ledger = ledger();
+    let rows = command_rows(&ledger);
+    let available = ReaderState {
+        book: Some(BookState {
+            page_count: 3,
+            can_turn_next: true,
+            can_turn_previous: true,
+            has_previous_book: true,
+            has_next_book: true,
+            has_parent: true,
+            ..BookState::default()
+        }),
+        window: Some(WindowState::default()),
+        ..ReaderState::default()
+    };
+    let empty = ReaderState::default();
+    let mut ids = BTreeSet::new();
+    let mut aliases = BTreeSet::new();
+    let mut shortcuts = BTreeMap::new();
+    for ((dotted, names), spec) in published.into_iter().zip(roster) {
+        assert!(ids.insert(spec.id));
+        assert_eq!(spec.id.spec(), spec);
+        assert_eq!(spec.id.as_str(), dotted);
+        assert_eq!(spec.id.to_string(), dotted);
+        assert_eq!(CommandId::from_dotted(dotted), Some(spec.id));
+        assert!(dotted.split('.').count() > 1);
+        assert!(
+            dotted.split('.').all(|part| !part.is_empty()
+                && part.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'))
+        );
+        assert!(!spec.title.is_empty());
+        assert_eq!(
+            spec.legacy
+                .iter()
+                .map(|binding| binding.name)
+                .collect::<Vec<_>>(),
+            names
+        );
+
+        assert_eq!(spec.enabled(&available), Ok(()), "{dotted}");
+        assert_eq!(
+            spec.enabled(&empty),
+            match spec.availability {
+                Availability::Always => Ok(()),
+                Availability::Window | Availability::Fullscreen => Err(DisabledReason::NoWindow),
+                _ => Err(DisabledReason::NoBook),
+            },
+            "{dotted}"
+        );
+        assert_eq!(spec.checked(&empty), None, "{dotted}");
+        assert_eq!(
+            spec.checked(&available).is_some(),
+            !matches!(
+                spec.checked_state,
+                Checked::None | Checked::Background | Checked::ReadOrder
+            ),
+            "{dotted}"
+        );
+
+        for shortcut in spec.default_shortcuts() {
+            for trigger in shortcut.shortcut.split(',') {
+                assert_eq!(shortcuts.insert(trigger, spec.id), None, "{trigger}");
+            }
+            assert!(spec.invocation(shortcut.argument).is_ok(), "{dotted}");
+        }
+
+        for source in spec.legacy {
+            assert!(aliases.insert(source.name));
+            let row = rows[format!("cmd.{}", source.name).as_str()];
+            let field = |key| row.get(key).and_then(Value::as_str);
+            assert_eq!(
+                source.shortcut,
+                field("shortcut").unwrap(),
+                "{}",
+                source.name
+            );
+            assert_eq!(source.touch, field("touch").unwrap(), "{}", source.name);
+            assert_eq!(
+                source.mouse_gesture,
+                field("mouse_gesture").unwrap(),
+                "{}",
+                source.name
+            );
+            assert_eq!(
+                Some(source.show_message),
+                row["show_message"].as_bool(),
+                "{}",
+                source.name
+            );
+            assert_eq!(source.parameter_type, field("parameter"), "{}", source.name);
+            assert_eq!(source.parameter_owner, field("share"), "{}", source.name);
+            assert_eq!(
+                source.preset_shortcut(InputScheme::TypeA),
+                source.shortcut,
+                "{}",
+                source.name
+            );
+            for (scheme, key) in [
+                (InputScheme::TypeB, "shortcut_TypeB"),
+                (InputScheme::TypeC, "shortcut_TypeC"),
+            ] {
+                assert_eq!(
+                    source.preset_shortcut(scheme),
+                    field(key).unwrap_or(source.shortcut)
+                );
+            }
+            assert_eq!(
+                spec.pair.map(|partner| partner.spec().legacy[0].name),
+                field("pair_partner"),
+                "{}",
+                source.name
+            );
+            if let Some(partner) = spec.pair {
+                assert_eq!(partner.spec().pair, Some(spec.id));
+            }
+
+            let replay = resolve_neeview(source.name).unwrap();
+            let invocation = replay.invocation(None);
+            let argument = expected_argument(source.name, row);
+            if spec.id == CommandId::JumpPage {
+                assert_eq!(
+                    invocation,
+                    Err(ArgumentError::Missing(ArgumentKind::PageNumber))
+                );
+                assert_eq!(
+                    spec.parameters,
+                    ParameterSchema::Required(ArgumentKind::PageNumber)
+                );
+            } else {
+                let invocation = invocation.unwrap().unwrap();
+                assert_eq!(invocation.id(), spec.id);
+                assert_eq!(invocation.argument(), argument, "{}", source.name);
+                assert!(!matches!(spec.parameters, ParameterSchema::None) || argument.is_none());
+            }
+        }
+    }
+    assert_eq!(aliases.len(), 55);
+    assert_eq!(CommandId::from_dotted("Page.Next"), None);
+    assert_eq!(CommandId::from_dotted("page.next:1"), None);
+    for (trigger, id) in [
+        ("Left", CommandId::PageLeft),
+        ("Right", CommandId::PageRight),
+        ("LeftClick", CommandId::NextPage),
+        ("RightClick", CommandId::PreviousPage),
+        ("Home", CommandId::FirstPage),
+        ("End", CommandId::LastPage),
+        ("WheelDown", CommandId::NextScrollPage),
+        ("WheelUp", CommandId::PreviousScrollPage),
+    ] {
+        assert_eq!(shortcuts[trigger], id);
+    }
+}
+
+fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
+    use Argument::*;
+    let defaults = row.get("parameter_defaults").and_then(Value::as_table);
+    let value = |key| &defaults.unwrap()[key];
+    let boolean = |key| value(key).as_bool().unwrap();
+    let number = |key| value(key).as_float().unwrap();
+    Some(match row.get("parameter").and_then(Value::as_str) {
+        Some("Reversible") => Reversible(boolean("IsReverse")),
+        Some("TogglePageMode") => PageModeLoop(boolean("IsLoop")),
+        Some("Toggle" | "ToggleBookmark") => {
+            assert_eq!(value("ToggleMode").as_str(), Some("Toggle"));
+            Toggle(ToggleMode::Toggle)
+        }
+        Some("ToggleStretchMode") => StretchCycle {
+            wrap: boolean("IsLoop"),
+            actual_size: boolean("IsEnableNone"),
+            fit: boolean("IsEnableUniform"),
+        },
+        Some("StretchMode") => StretchToggle(boolean("IsToggle")),
+        Some("ScrollPage") => {
+            assert_eq!(value("ScrollType").as_str(), Some("NType"));
+            assert_eq!(value("LineBreakStopMode").as_str(), Some("Line"));
+            ScrollPage(lt_command::ScrollPage {
+                reversible: boolean("IsReverse"),
+                pattern: ScrollPattern::NType,
+                fraction: number("Scroll"),
+                end_margin: number("EndMargin"),
+                stop_seconds: number("LineBreakStopTime"),
+                stop_at: LineBreakStop::Line,
+                pages_as_one: boolean("PagesAsOne"),
+            })
+        }
+        Some("ViewScroll") => Pan {
+            direction: match name {
+                "ViewScrollUp" => Direction::Up,
+                "ViewScrollDown" => Direction::Down,
+                "ViewScrollLeft" => Direction::Left,
+                "ViewScrollRight" => Direction::Right,
+                _ => panic!("Unexpected pan command {name}"),
+            },
+            fraction: number("Scroll"),
+            allow_cross_scroll: boolean("AllowCrossScroll"),
+        },
+        Some("ViewScale") => Zoom {
+            fraction: number("Scale"),
+            snap_to_default: boolean("IsSnapDefaultScale"),
+        },
+        Some("ViewRotate") => Rotate {
+            degrees: i32::try_from(value("Angle").as_integer().unwrap()).unwrap(),
+            stretch: boolean("IsStretch"),
+        },
+        Some("FocusMainView") => Focus {
+            close_panels: boolean("NeedClosePanels"),
+            toggle: boolean("IsToggle"),
+        },
+        Some(other) => panic!("Unexpected upstream parameter {other}"),
+        None => match name {
+            "SetBookReadOrderLeft" => ReadOrder(lt_core::book_setting::ReadOrder::LeftToRight),
+            "SetBookReadOrderRight" => ReadOrder(lt_core::book_setting::ReadOrder::RightToLeft),
+            "SetBackgroundBlack" => Background(lt_command::Background::Black),
+            "SetBackgroundWhite" => Background(lt_command::Background::White),
+            "SetFullScreen" => Toggle(ToggleMode::On),
+            "CancelFullScreen" => Toggle(ToggleMode::Off),
+            _ => return None,
+        },
+    })
+}
+
+#[test]
+fn reader_queries_explain_blocked_turns_and_show_current_settings() {
+    use CommandId::*;
+    let mut state = ReaderState {
+        loading: true,
+        ..ReaderState::default()
+    };
+    assert_eq!(
+        NextPage.spec().enabled(&state),
+        Err(DisabledReason::Loading)
+    );
+
+    state.loading = false;
+    state.book = Some(BookState::default());
+    assert_eq!(
+        NextPage.spec().enabled(&state),
+        Err(DisabledReason::NoPages)
+    );
+    assert_eq!(
+        NextBook.spec().enabled(&state),
+        Err(DisabledReason::NoAdjacentBook)
+    );
+    assert_eq!(
+        ParentBook.spec().enabled(&state),
+        Err(DisabledReason::NoParent)
+    );
+    state.book.as_mut().unwrap().folder_grant_denied = true;
+    for id in [ParentBook, PreviousBook, NextBook] {
+        assert_eq!(
+            id.spec().enabled(&state),
+            Err(DisabledReason::FolderGrantDenied)
+        );
+    }
+    assert_eq!(SetSinglePage.spec().checked(&state), Some(true));
+    assert_eq!(SetFacingPages.spec().checked(&state), Some(false));
+    assert_eq!(BookmarkToggle.spec().checked(&state), Some(false));
+
+    let book = state.book.as_mut().unwrap();
+    book.page_count = 3;
+    book.can_turn_next = true;
+    book.settings.page_mode = PageMode::WidePage;
+    book.bookmarked = true;
+    book.stretch = Stretch::ActualSize;
+    assert_eq!(NextPage.spec().enabled(&state), Ok(()));
+    assert_eq!(PageLeft.spec().enabled(&state), Ok(()));
+    assert_eq!(
+        PageRight.spec().enabled(&state),
+        Err(DisabledReason::PageBoundary)
+    );
+    assert_eq!(ActualSize.spec().checked(&state), Some(true));
+    assert_eq!(SetFacingPages.spec().checked(&state), Some(true));
+    assert_eq!(BookmarkToggle.spec().checked(&state), Some(true));
+
+    state.book.as_mut().unwrap().settings.read_order = ReadOrder::LeftToRight;
+    assert_eq!(NextPage.spec().enabled(&state), Ok(()));
+    assert_eq!(
+        PageLeft.spec().enabled(&state),
+        Err(DisabledReason::PageBoundary)
+    );
+    assert_eq!(PageRight.spec().enabled(&state), Ok(()));
+    assert!(!TurnDirection::Previous.is_forward(ReadOrder::LeftToRight));
+    let ltr = SetReadOrder
+        .spec()
+        .invocation(Some(Argument::ReadOrder(ReadOrder::LeftToRight)))
+        .unwrap();
+    assert_eq!(ltr.checked(&state), Some(true));
+    assert_eq!(
+        Fullscreen.spec().invocation(Some(Argument::PageNumber(1))),
+        Err(ArgumentError::WrongKind {
+            expected: ArgumentKind::Toggle,
+            actual: ArgumentKind::PageNumber
+        })
+    );
+    assert_eq!(
+        PageRight
+            .spec()
+            .invocation(Some(Argument::Reversible(true))),
+        Err(ArgumentError::Unexpected)
+    );
+    for (target, enabled) in [
+        (0, Err(DisabledReason::PageOutOfRange)),
+        (1, Ok(())),
+        (3, Ok(())),
+        (4, Err(DisabledReason::PageOutOfRange)),
+    ] {
+        let jump = JumpPage
+            .spec()
+            .invocation(Some(Argument::PageNumber(target)))
+            .unwrap();
+        assert_eq!(jump.enabled(&state), enabled);
+    }
+
+    state.window = Some(WindowState {
+        background: Some(Background::Black),
+        ..WindowState::default()
+    });
+    let enter = resolve_neeview("SetFullScreen")
+        .unwrap()
+        .invocation(None)
+        .unwrap()
+        .unwrap();
+    let exit = resolve_neeview("CancelFullScreen")
+        .unwrap()
+        .invocation(None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(enter.enabled(&state), Ok(()));
+    assert_eq!(
+        exit.enabled(&state),
+        Err(DisabledReason::AlreadyInFullscreenState)
+    );
+    assert_eq!(exit.checked(&state), Some(true));
+    state.window.as_mut().unwrap().fullscreen = true;
+    assert_eq!(
+        enter.enabled(&state),
+        Err(DisabledReason::AlreadyInFullscreenState)
+    );
+    assert_eq!(exit.enabled(&state), Ok(()));
+    assert_eq!(Fullscreen.spec().checked(&state), Some(true));
+    let black = resolve_neeview("SetBackgroundBlack")
+        .unwrap()
+        .invocation(None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(black.checked(&state), Some(true));
+
+    for (id, policy, visible_chrome, hidden_chrome) in [
+        (NextPage, OsdPolicy::Never, false, false),
+        (TogglePageMode, OsdPolicy::WhenChromeHidden, false, true),
+        (BookmarkToggle, OsdPolicy::Always, true, true),
+    ] {
+        assert_eq!(id.spec().osd, policy);
+        assert_eq!(policy.should_show(false), visible_chrome);
+        assert_eq!(policy.should_show(true), hidden_chrome);
+    }
+}

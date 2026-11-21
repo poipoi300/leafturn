@@ -1,2 +1,213 @@
-//! The command registry, parameter schemas, trigger grammar and resolver.
-//! May use lt-core and headless parsing crates.
+//! Headless command identity, compatibility lookup and reader queries.
+//! The reader owns action dispatch and supplies the state used by these queries.
+
+mod legacy;
+mod parameter;
+mod roster;
+mod state;
+
+pub use legacy::{
+    CloneNumber, DeferredPhase, Disposition, LegacyName, LegacyResolution, NameError, RetiredAlias,
+    ScriptEvent, ScriptReference, resolve_neeview,
+};
+pub use parameter::{
+    Argument, ArgumentError, ArgumentKind, Background, Direction, LineBreakStop, ParameterSchema,
+    ScrollPage, ScrollPattern, ToggleMode,
+};
+pub use roster::CommandId;
+pub use state::{
+    Availability, BookDirection, BookState, Checked, DisabledReason, ReaderState, Stretch,
+    TurnDirection, WindowState,
+};
+
+/// When an executed command may display an on-screen message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsdPolicy {
+    /// Display a message regardless of chrome visibility.
+    Always,
+    /// Display a message when the reader chrome is hidden.
+    WhenChromeHidden,
+    /// Leave the on-screen display alone.
+    Never,
+}
+
+impl OsdPolicy {
+    /// Whether to display the message in the current reader chrome mode.
+    pub const fn should_show(self, chrome_hidden: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::WhenChromeHidden => chrome_hidden,
+            Self::Never => false,
+        }
+    }
+}
+
+/// Input schemes from NeeView 46.3's command-table presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputScheme {
+    /// Click to turn and wheel to scroll, the upstream default.
+    TypeA,
+    /// Wheel to turn and right-click for the context menu.
+    TypeB,
+    /// Left or right click to turn and wheel to pan.
+    TypeC,
+}
+
+/// One upstream name for a registered action and that name's preset defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LegacyBinding {
+    /// Name in upstream settings and traces.
+    pub name: &'static str,
+    /// Type A keyboard and mouse bindings, comma-separated.
+    pub shortcut: &'static str,
+    /// Comma-separated touch areas.
+    pub touch: &'static str,
+    /// Mouse-gesture direction sequence.
+    pub mouse_gesture: &'static str,
+    /// Upstream parameter discriminator, where one exists.
+    pub parameter_type: Option<&'static str>,
+    /// Upstream name that owns the shared parameter, if any.
+    pub parameter_owner: Option<&'static str>,
+    /// Upstream default for showing a message after execution.
+    pub show_message: bool,
+    /// Type B shortcut override. An empty override clears the shortcut.
+    pub type_b: Option<&'static str>,
+    /// Type C shortcut override.
+    pub type_c: Option<&'static str>,
+    /// Leafturn's replacement for the Type A shortcut, where it differs.
+    pub reader_shortcut: Option<&'static str>,
+    /// Parameter supplied by the alias or its preset, if needed.
+    pub argument: Option<Argument>,
+}
+
+impl LegacyBinding {
+    /// Shortcut for the selected upstream input scheme, before read-order swapping.
+    /// The left-to-right preset swaps paired shortcuts and mouse gestures, then
+    /// exchanges WheelUp and WheelDown inside the swapped shortcuts. Touch
+    /// sequences stay with their original commands.
+    pub const fn preset_shortcut(self, scheme: InputScheme) -> &'static str {
+        match scheme {
+            InputScheme::TypeB if let Some(shortcut) = self.type_b => shortcut,
+            InputScheme::TypeC if let Some(shortcut) = self.type_c => shortcut,
+            _ => self.shortcut,
+        }
+    }
+}
+
+/// A default Leafturn keyboard or mouse binding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DefaultShortcut {
+    /// Comma-separated shortcut spellings, pending input normalization.
+    pub shortcut: &'static str,
+    /// Parameter supplied by this binding.
+    pub argument: Option<Argument>,
+}
+
+/// Metadata for one action in the Phase 1 registry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CommandSpec {
+    /// Stable identity shared by bindings, replay and the palette.
+    pub id: CommandId,
+    /// Default English palette title.
+    pub title: &'static str,
+    /// Mutually paired command in the NeeView read-order preset.
+    pub pair: Option<CommandId>,
+    /// Upstream spellings and their binding metadata.
+    pub legacy: &'static [LegacyBinding],
+    /// Parameter required or supplied by this action.
+    pub parameters: ParameterSchema,
+    /// State required for execution.
+    pub availability: Availability,
+    /// Fact displayed as a checkmark.
+    pub checked_state: Checked,
+    /// Reader message policy.
+    pub osd: OsdPolicy,
+    native_shortcut: Option<&'static str>,
+}
+
+impl CommandSpec {
+    /// Every upstream name the palette can use to find this action.
+    pub fn aliases(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.legacy
+            .iter()
+            .map(|binding| binding.name)
+            .chain(RetiredAlias::ALL.iter().filter_map(|alias| {
+                self.legacy
+                    .iter()
+                    .any(|binding| Some(binding.name) == alias.successor)
+                    .then_some(alias.name)
+            }))
+    }
+
+    /// Default Leafturn keyboard and mouse shortcuts, before presets and user changes.
+    pub fn default_shortcuts(&self) -> impl Iterator<Item = DefaultShortcut> + '_ {
+        self.native_shortcut
+            .into_iter()
+            .map(|shortcut| DefaultShortcut {
+                shortcut,
+                argument: None,
+            })
+            .chain(self.legacy.iter().filter_map(|binding| {
+                let shortcut = binding.reader_shortcut.unwrap_or(binding.shortcut);
+                (!shortcut.is_empty()).then_some(DefaultShortcut {
+                    shortcut,
+                    argument: binding.argument,
+                })
+            }))
+    }
+
+    /// Whether the action can be offered in the current reader state.
+    /// Use an invocation to also check an explicit argument.
+    pub fn enabled(&self, state: &ReaderState) -> Result<(), DisabledReason> {
+        self.availability.enabled(state, self.default_argument())
+    }
+
+    /// The action's checkmark for its default argument, if one applies.
+    pub fn checked(&self, state: &ReaderState) -> Option<bool> {
+        self.checked_state.checked(state, self.default_argument())
+    }
+
+    /// Validate the argument and form an invocation for the feature dispatcher.
+    pub fn invocation(&self, argument: Option<Argument>) -> Result<Invocation, ArgumentError> {
+        Ok(Invocation {
+            id: self.id,
+            argument: self.parameters.resolve(argument)?,
+        })
+    }
+
+    const fn default_argument(&self) -> Option<Argument> {
+        match self.parameters {
+            ParameterSchema::Optional(argument) => Some(argument),
+            _ => None,
+        }
+    }
+}
+
+/// A registered action with a schema-checked argument.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Invocation {
+    id: CommandId,
+    argument: Option<Argument>,
+}
+
+impl Invocation {
+    /// Action to dispatch.
+    pub const fn id(self) -> CommandId {
+        self.id
+    }
+
+    /// Effective argument, including the registry or binding default.
+    pub const fn argument(self) -> Option<Argument> {
+        self.argument
+    }
+
+    /// Whether the action with this argument can run in the current reader state.
+    pub fn enabled(self, state: &ReaderState) -> Result<(), DisabledReason> {
+        self.id.spec().availability.enabled(state, self.argument)
+    }
+
+    /// The action's checkmark for this argument, if one applies.
+    pub fn checked(self, state: &ReaderState) -> Option<bool> {
+        self.id.spec().checked_state.checked(state, self.argument)
+    }
+}

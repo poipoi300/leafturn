@@ -1,0 +1,338 @@
+//! The reviewed Phase 1 command manifest.
+//!
+//! Preset metadata follows NeeView 46.3's CommandTable and command constructors
+//! (MIT, commit 686a433). See RFC 0001 for the grouping and native defaults.
+
+use std::fmt;
+
+use lt_core::book_setting::{PageMode, PageSortMode, ReadOrder};
+
+use crate::{
+    Argument, ArgumentKind, Availability, Background, BookDirection, Checked, CommandSpec,
+    Direction, LegacyBinding, LineBreakStop, OsdPolicy, ParameterSchema, ScrollPage, ScrollPattern,
+    Stretch, ToggleMode, TurnDirection,
+};
+
+macro_rules! roster {
+    ($(
+        $id:ident => $name:literal, $title:literal, $availability:expr, $legacy:expr
+        $(, $field:ident: $value:expr)*;
+    )+) => {
+        /// Stable identity of one registered Leafturn command.
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        #[non_exhaustive]
+        pub enum CommandId {
+            $(#[doc = $title] $id,)+
+        }
+
+        static COMMANDS: &[CommandSpec] = &[
+            $(CommandSpec {
+                id: CommandId::$id,
+                title: $title,
+                availability: $availability,
+                legacy: $legacy,
+                $($field: $value,)*
+                ..DEFAULT_SPEC
+            },)+
+        ];
+
+        impl CommandId {
+            /// All Phase 1 actions, in manifest order.
+            pub const fn all() -> &'static [CommandSpec] {
+                COMMANDS
+            }
+
+            /// Parse a canonical, case-sensitive dotted ID.
+            pub fn from_dotted(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$id),)+
+                    _ => None,
+                }
+            }
+
+            /// Canonical, case-sensitive dotted ID.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$id => $name,)+
+                }
+            }
+
+            /// Metadata registered for this ID.
+            pub const fn spec(self) -> &'static CommandSpec {
+                &COMMANDS[self as usize]
+            }
+        }
+    };
+}
+
+impl fmt::Display for CommandId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+const DEFAULT_SPEC: CommandSpec = CommandSpec {
+    id: CommandId::OpenBook,
+    title: "",
+    availability: Availability::Always,
+    legacy: &[],
+    pair: None,
+    parameters: ParameterSchema::None,
+    checked_state: Checked::None,
+    osd: OsdPolicy::Never,
+    native_shortcut: None,
+};
+
+macro_rules! nv {
+    ($name:literal $(, $field:ident: $value:expr)* $(,)?) => {
+        LegacyBinding {
+            name: $name,
+            $($field: $value,)*
+            ..EMPTY_BINDING
+        }
+    };
+}
+
+const EMPTY_BINDING: LegacyBinding = LegacyBinding {
+    name: "",
+    shortcut: "",
+    touch: "",
+    mouse_gesture: "",
+    parameter_type: None,
+    parameter_owner: None,
+    show_message: false,
+    type_b: None,
+    type_c: None,
+    reader_shortcut: None,
+    argument: None,
+};
+
+const REVERSIBLE: ParameterSchema = ParameterSchema::Optional(Argument::Reversible(true));
+const TOGGLE: ParameterSchema = ParameterSchema::Optional(Argument::Toggle(ToggleMode::Toggle));
+const SCROLL_PAGE: ParameterSchema = ParameterSchema::Optional(Argument::ScrollPage(ScrollPage {
+    reversible: true,
+    pattern: ScrollPattern::NType,
+    fraction: 1.0,
+    end_margin: 10.0,
+    stop_seconds: 0.0,
+    stop_at: LineBreakStop::Line,
+    pages_as_one: false,
+}));
+const ZOOM: ParameterSchema = ParameterSchema::Optional(Argument::Zoom {
+    fraction: 0.2,
+    snap_to_default: true,
+});
+const ROTATE: ParameterSchema = ParameterSchema::Optional(Argument::Rotate {
+    degrees: 45,
+    stretch: false,
+});
+
+const fn pan(direction: Direction) -> Option<Argument> {
+    Some(Argument::Pan {
+        direction,
+        fraction: 0.25,
+        allow_cross_scroll: true,
+    })
+}
+
+use Availability::{Always, Book, Fullscreen, Jump, Pages, Parent, Sibling, Turn, Window};
+
+roster! {
+    OpenBook => "book.open", "Open book", Window, &[nv!("LoadAs", shortcut: "Ctrl+O")];
+    ReloadBook => "book.reload", "Reload book", Book, &[nv!("ReLoad", mouse_gesture: "UD")];
+    CloseBook => "book.close", "Close book", Book, &[nv!("Unload")];
+    PreviousBook => "book.previous", "Previous book", Sibling(BookDirection::Previous), &[nv!("PrevBook", shortcut: "Up", mouse_gesture: "LU")];
+    NextBook => "book.next", "Next book", Sibling(BookDirection::Next), &[nv!("NextBook", shortcut: "Down", mouse_gesture: "LD")];
+    ParentBook => "book.parent", "Open parent folder", Parent, &[nv!("MoveToParentBook", shortcut: "Alt+Up")];
+    BookmarkToggle => "bookmark.toggle", "Toggle bookmark", Book, &[
+        nv!("ToggleBookmark", shortcut: "Ctrl+D", show_message: true, parameter_type: Some("ToggleBookmark")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::Bookmark,
+        osd: OsdPolicy::Always;
+    PreviousPage => "page.previous", "Previous page", Turn(TurnDirection::Previous), &[
+        nv!("PrevPage", shortcut: "Right,RightClick", mouse_gesture: "R", touch: "TouchR1,TouchR2", parameter_type: Some("Reversible"), type_b: Some("Right,WheelUp"), type_c: Some("Right,RightClick"), reader_shortcut: Some("RightClick")),
+    ],
+        parameters: REVERSIBLE,
+        pair: Some(CommandId::NextPage);
+    NextPage => "page.next", "Next page", Turn(TurnDirection::Next), &[
+        nv!("NextPage", shortcut: "Left,LeftClick", mouse_gesture: "L", touch: "TouchL1,TouchL2", parameter_type: Some("Reversible"), parameter_owner: Some("PrevPage"), type_b: Some("Left,WheelDown"), type_c: Some("Left,LeftClick"), reader_shortcut: Some("LeftClick")),
+    ],
+        parameters: REVERSIBLE,
+        pair: Some(CommandId::PreviousPage);
+    PageLeft => "page.left", "Turn left", Turn(TurnDirection::Left), &[],
+        native_shortcut: Some("Left");
+    PageRight => "page.right", "Turn right", Turn(TurnDirection::Right), &[],
+        native_shortcut: Some("Right");
+    PreviousOnePage => "page.step.previous", "Step back one page", Turn(TurnDirection::Previous), &[
+        nv!("PrevOnePage", mouse_gesture: "LR", parameter_type: Some("Reversible")),
+    ],
+        parameters: REVERSIBLE,
+        pair: Some(CommandId::NextOnePage);
+    NextOnePage => "page.step.next", "Step forward one page", Turn(TurnDirection::Next), &[
+        nv!("NextOnePage", mouse_gesture: "RL", parameter_type: Some("Reversible"), parameter_owner: Some("PrevOnePage")),
+    ],
+        parameters: REVERSIBLE,
+        pair: Some(CommandId::PreviousOnePage);
+    PreviousScrollPage => "page.scroll.previous", "Scroll towards previous page", Pages, &[
+        nv!("PrevScrollPage", shortcut: "WheelUp", parameter_type: Some("ScrollPage"), type_b: Some(""), type_c: Some("")),
+    ],
+        parameters: SCROLL_PAGE,
+        pair: Some(CommandId::NextScrollPage);
+    NextScrollPage => "page.scroll.next", "Scroll towards next page", Pages, &[
+        nv!("NextScrollPage", shortcut: "WheelDown", parameter_type: Some("ScrollPage"), parameter_owner: Some("PrevScrollPage"), type_b: Some(""), type_c: Some("")),
+    ],
+        parameters: SCROLL_PAGE,
+        pair: Some(CommandId::PreviousScrollPage);
+    FirstPage => "page.first", "First page", Pages, &[
+        nv!("FirstPage", shortcut: "Ctrl+Right", mouse_gesture: "UR", parameter_type: Some("Reversible"), reader_shortcut: Some("Home,Ctrl+Right")),
+    ],
+        parameters: REVERSIBLE,
+        pair: Some(CommandId::LastPage);
+    LastPage => "page.last", "Last page", Pages, &[
+        nv!("LastPage", shortcut: "Ctrl+Left", mouse_gesture: "UL", parameter_type: Some("Reversible"), parameter_owner: Some("FirstPage"), reader_shortcut: Some("End,Ctrl+Left")),
+    ],
+        parameters: REVERSIBLE,
+        pair: Some(CommandId::FirstPage);
+    JumpPage => "page.jump", "Jump to page", Jump, &[nv!("JumpPage")],
+        parameters: ParameterSchema::Required(ArgumentKind::PageNumber);
+    TogglePageMode => "page.mode.toggle", "Toggle page mode", Book, &[
+        nv!("TogglePageMode", show_message: true, parameter_type: Some("TogglePageMode")),
+    ],
+        parameters: ParameterSchema::Optional(Argument::PageModeLoop(true)),
+        osd: OsdPolicy::WhenChromeHidden;
+    SetSinglePage => "page.mode.single", "Single page", Book, &[
+        nv!("SetPageModeOne", shortcut: "Ctrl+1", mouse_gesture: "RU", show_message: true),
+    ],
+        checked_state: Checked::PageMode(PageMode::SinglePage),
+        osd: OsdPolicy::WhenChromeHidden;
+    SetFacingPages => "page.mode.facing", "Facing pages", Book, &[
+        nv!("SetPageModeTwo", shortcut: "Ctrl+2", mouse_gesture: "RD", show_message: true),
+    ],
+        checked_state: Checked::PageMode(PageMode::WidePage),
+        osd: OsdPolicy::WhenChromeHidden;
+    ToggleReadOrder => "reading.order.toggle", "Reverse reading order", Book, &[nv!("ToggleBookReadOrder", show_message: true)],
+        osd: OsdPolicy::WhenChromeHidden;
+    SetReadOrder => "reading.order.set", "Set reading order", Book, &[
+        nv!("SetBookReadOrderLeft", show_message: true, argument: Some(Argument::ReadOrder(ReadOrder::LeftToRight))),
+        nv!("SetBookReadOrderRight", show_message: true, argument: Some(Argument::ReadOrder(ReadOrder::RightToLeft))),
+    ],
+        parameters: ParameterSchema::Required(ArgumentKind::ReadOrder),
+        checked_state: Checked::ReadOrder,
+        osd: OsdPolicy::WhenChromeHidden;
+    ToggleWidePages => "page.wide.toggle", "Toggle wide pages", Book, &[
+        nv!("ToggleIsSupportedWidePage", show_message: true, parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::WidePage,
+        osd: OsdPolicy::WhenChromeHidden;
+    ToggleDividePages => "page.divide.toggle", "Toggle divided pages", Book, &[
+        nv!("ToggleIsSupportedDividePage", show_message: true, parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::DividePage,
+        osd: OsdPolicy::WhenChromeHidden;
+    TogglePageSort => "page.sort.toggle", "Toggle page sort order", Book, &[nv!("ToggleSortMode", show_message: true)],
+        osd: OsdPolicy::WhenChromeHidden;
+    SortPagesByEntry => "page.sort.entry", "Sort pages by entry", Book, &[nv!("SetSortModeEntry", show_message: true)],
+        checked_state: Checked::PageSort(PageSortMode::Entry),
+        osd: OsdPolicy::WhenChromeHidden;
+    SortPagesByName => "page.sort.filename", "Sort pages by filename", Book, &[nv!("SetSortModeFileName", show_message: true)],
+        checked_state: Checked::PageSort(PageSortMode::FileName),
+        osd: OsdPolicy::WhenChromeHidden;
+    CycleStretch => "view.stretch.toggle", "Cycle stretch mode", Pages, &[
+        nv!("ToggleStretchMode", shortcut: "LeftButton+WheelDown", show_message: true, parameter_type: Some("ToggleStretchMode")),
+    ],
+        parameters: ParameterSchema::Optional(Argument::StretchCycle { wrap: true, actual_size: true, fit: true }),
+        osd: OsdPolicy::WhenChromeHidden;
+    ActualSize => "view.stretch.actual", "Actual size", Pages, &[nv!("SetStretchModeNone", show_message: true)],
+        checked_state: Checked::Stretch(Stretch::ActualSize),
+        osd: OsdPolicy::WhenChromeHidden;
+    FitToWindow => "view.stretch.fit", "Fit to window", Pages, &[
+        nv!("SetStretchModeUniform", show_message: true, parameter_type: Some("StretchMode")),
+    ],
+        parameters: ParameterSchema::Optional(Argument::StretchToggle(false)),
+        checked_state: Checked::Stretch(Stretch::Fit),
+        osd: OsdPolicy::WhenChromeHidden;
+    RefitView => "view.refit", "Reapply stretch mode", Pages, &[nv!("ViewScaleStretch")];
+    PanView => "view.pan", "Pan page", Pages, &[
+        nv!("ViewScrollUp", parameter_type: Some("ViewScroll"), type_c: Some("WheelUp"), argument: pan(Direction::Up)),
+        nv!("ViewScrollDown", parameter_type: Some("ViewScroll"), parameter_owner: Some("ViewScrollUp"), type_c: Some("WheelDown"), argument: pan(Direction::Down)),
+        nv!("ViewScrollLeft", parameter_type: Some("ViewScroll"), parameter_owner: Some("ViewScrollUp"), argument: pan(Direction::Left)),
+        nv!("ViewScrollRight", parameter_type: Some("ViewScroll"), parameter_owner: Some("ViewScrollUp"), argument: pan(Direction::Right)),
+    ],
+        parameters: ParameterSchema::Required(ArgumentKind::Pan);
+    ZoomIn => "view.zoom.in", "Zoom in", Pages, &[
+        nv!("ViewScaleUp", shortcut: "RightButton+WheelUp", parameter_type: Some("ViewScale")),
+    ],
+        parameters: ZOOM;
+    ZoomOut => "view.zoom.out", "Zoom out", Pages, &[
+        nv!("ViewScaleDown", shortcut: "RightButton+WheelDown", parameter_type: Some("ViewScale"), parameter_owner: Some("ViewScaleUp")),
+    ],
+        parameters: ZOOM;
+    ResetView => "view.reset", "Reset view", Pages, &[nv!("ViewReset")];
+    RotateLeft => "view.rotate.left", "Rotate left", Pages, &[
+        nv!("ViewRotateLeft", parameter_type: Some("ViewRotate")),
+    ],
+        parameters: ROTATE;
+    RotateRight => "view.rotate.right", "Rotate right", Pages, &[
+        nv!("ViewRotateRight", parameter_type: Some("ViewRotate"), parameter_owner: Some("ViewRotateLeft")),
+    ],
+        parameters: ROTATE;
+    FlipHorizontal => "view.flip.horizontal", "Flip horizontally", Pages, &[
+        nv!("ToggleViewFlipHorizontal", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::FlipHorizontal;
+    FlipVertical => "view.flip.vertical", "Flip vertically", Pages, &[
+        nv!("ToggleViewFlipVertical", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::FlipVertical;
+    Fullscreen => "window.fullscreen", "Fullscreen", Fullscreen, &[
+        nv!("ToggleFullScreen", shortcut: "F11", mouse_gesture: "U", parameter_type: Some("Toggle")),
+        nv!("SetFullScreen", argument: Some(Argument::Toggle(ToggleMode::On))),
+        nv!("CancelFullScreen", argument: Some(Argument::Toggle(ToggleMode::Off))),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::Fullscreen;
+    MaximizeWindow => "window.maximize", "Toggle maximized window", Window, &[nv!("ToggleWindowMaximize")],
+        checked_state: Checked::Maximized;
+    FocusReader => "window.focus.reader", "Focus page", Window, &[
+        nv!("FocusMainView", parameter_type: Some("FocusMainView")),
+    ],
+        parameters: ParameterSchema::Optional(Argument::Focus { close_panels: false, toggle: true });
+    CloseApplication => "app.close", "Close application", Always, &[nv!("CloseApplication")];
+    TogglePageList => "panel.page-list.toggle", "Toggle page list", Window, &[
+        nv!("ToggleVisiblePageList", shortcut: "P", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::PageList;
+    TogglePageSlider => "panel.page-slider.toggle", "Toggle page slider", Window, &[
+        nv!("ToggleVisiblePageSlider", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::Slider;
+    ToggleHistory => "panel.history.toggle", "Toggle recent books", Window, &[
+        nv!("ToggleVisibleHistoryList", shortcut: "H", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::History;
+    ToggleFilmstrip => "panel.filmstrip.toggle", "Toggle filmstrip", Window, &[
+        nv!("ToggleVisibleFilmStrip", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::Filmstrip;
+    ToggleHideFilmstrip => "panel.filmstrip.hide-toggle", "Toggle filmstrip auto-hide", Window, &[
+        nv!("ToggleHideFilmStrip", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::HideFilmstrip;
+    SetBackground => "view.background.set", "Set canvas background", Window, &[
+        nv!("SetBackgroundBlack", show_message: true, argument: Some(Argument::Background(Background::Black))),
+        nv!("SetBackgroundWhite", show_message: true, argument: Some(Argument::Background(Background::White))),
+    ],
+        parameters: ParameterSchema::Required(ArgumentKind::Background),
+        checked_state: Checked::Background,
+        osd: OsdPolicy::WhenChromeHidden;
+}

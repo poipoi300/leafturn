@@ -4821,6 +4821,10 @@ dependencies = [
 [[package]]
 name = "lt-command"
 version = "0.1.0"
+dependencies = [
+ "lt-core",
+ "toml 1.2.1+spec-1.1.0",
+]
 
 [[package]]
 name = "lt-core"

@@ -5332,7 +5332,7 @@ tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The unbound slot: its command name is the empty string, it cannot execute, and binding editors use it as the empty target."
-tests = []
+tests = ["test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
 
 [rows.defaults]
 group = "None"
@@ -5343,10 +5343,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.{Name}:{N}"
@@ -5355,7 +5354,7 @@ tier = "P2"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "A clone of a cloneable command is saved as `Name:N` with its own parameter and bindings, starts with no bindings and is restored from the `Commands` map of UserSetting.json."
-tests = ["test:lt-settings::clones_start_without_gestures_and_keep_their_own_parameter"]
+tests = ["test:lt-settings::clones_start_without_gestures_and_keep_their_own_parameter", "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
 
 [rows.defaults]
 separator = ":"
@@ -5372,7 +5371,7 @@ tier = "P2"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Each script file in the scripts folder is the command `Script_` + its file name without extension, with default bindings and arguments read from its leading doc comments."
-tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file", "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
 
 [rows.defaults]
 prefix = "Script_"
@@ -5389,7 +5388,7 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnStartup` is an event handler, not a cloneable command: Executed when the application is launched."
-tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file", "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
 
 [rows.defaults]
 event = "OnStartup"
@@ -5406,7 +5405,7 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnBookLoaded` is an event handler, not a cloneable command: Executes when the book is opened."
-tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file", "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
 
 [rows.defaults]
 event = "OnBookLoaded"
@@ -5423,7 +5422,7 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnPageChanged` is an event handler, not a cloneable command: Executes when the page view is changed."
-tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file", "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
 
 [rows.defaults]
 event = "OnPageChanged"
@@ -5440,7 +5439,7 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnPageEnd` is an event handler, not a cloneable command: This is executed when attempting to move beyond the end of the page. The argument is 1 (last) or -1 (first)."
-tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file", "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
 
 [rows.defaults]
 event = "OnPageEnd"
@@ -5457,7 +5456,7 @@ tier = "P2"
 owner = "lt-script"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "The script file named `OnWindowStateChanged` is an event handler, not a cloneable command: Executed when the window state is changed."
-tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
+tests = ["test:lt-settings::script_commands_resolve_against_the_script_file", "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
 
 [rows.defaults]
 event = "OnWindowStateChanged"
@@ -5494,7 +5493,7 @@ tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Saved bindings and menus that name `ToggleVisibleThumbnailList` load as `ToggleVisibleFilmStrip`."
-tests = []
+tests = ["test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
 
 [rows.defaults]
 list = "alternativeCommands"
@@ -5503,10 +5502,9 @@ target_registered = true
 to = "ToggleVisibleFilmStrip"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmdalias.ToggleHideThumbnailList"

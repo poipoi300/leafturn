@@ -16,6 +16,9 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
   bindings, and upstream file paths.
 - `crates/lt-core/src/book_setting.rs` translates the per-field book setting policy
   (`NeeView/BookSetting/BookSettingPolicyConfigExtensions.cs`, `NeeView/Book/Book.cs`).
+- `crates/lt-command/` retains NeeView command names, retired aliases, clone and script
+  spellings, binding presets and parameter defaults from `NeeView/Command/` and
+  `NeeView/Script/ScriptCommandSource.cs`; see `docs/rfcs/0001-command-ids.md`.
 - `crates/lt-settings/src/neeview/` reimplements the save-file readers and version migrations
   (`NeeView/SaveData/`, `NeeView/Config/`, `NeeView/Book/BookMemento.cs`, `NeeView/Playlist/`,
   `NeeView/Command/`); each module names the upstream files it follows.

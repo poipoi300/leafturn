@@ -889,6 +889,13 @@ ids = [
 tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
 input_accepted = true
 
+# Registry evidence covers the command identities and metadata. Owning
+# features supply behavior and platform verification.
+[[rules]]
+ids = ["cmd.None", "cmdalias.ToggleVisibleThumbnailList"]
+tests = ["test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
+input_accepted = true
+
 # Only the retired names a test feeds through the importer.
 [[rules]]
 ids = [
@@ -907,7 +914,10 @@ input_accepted = true
 
 [[rules]]
 ids = ["cmd.{Name}:{N}"]
-tests = ["test:lt-settings::clones_start_without_gestures_and_keep_their_own_parameter"]
+tests = [
+    "test:lt-settings::clones_start_without_gestures_and_keep_their_own_parameter",
+    "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition",
+]
 input_accepted = true
 
 [[rules]]
@@ -919,7 +929,10 @@ ids = [
     "cmd.Script_OnPageEnd",
     "cmd.Script_OnWindowStateChanged",
 ]
-tests = ["test:lt-settings::script_commands_resolve_against_the_script_file"]
+tests = [
+    "test:lt-settings::script_commands_resolve_against_the_script_file",
+    "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition",
+]
 input_accepted = true
 
 [[rules]]
