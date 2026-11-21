@@ -9,14 +9,16 @@ use lt_core::{
         OccurrenceLocator, PageEvidence, PageLocator, PageSelector, Resolution, RootLocator,
     },
     natural::{compare_entry_paths, compare_natural},
-    page_order::{PageGeneration, PageHandle, PageOrder, PageRequest, compare_page_entries},
+    page_order::{
+        PageGeneration, PageHandle, PageListing, PageOrder, PageRequest, compare_page_entries,
+    },
     reading::Turn,
 };
 use lt_format_api::{
     DecodeRequest, DecodeTarget, EntryKind, Frame, FrameBuf, Limit, MediaClass, OutputContract,
     ProviderError, Session,
 };
-use lt_provider_zip::{ZipError, ZipProvider};
+use lt_provider_zip::{NameEncoding, ZipError, ZipIndex, ZipProvider};
 use lt_source::{FolderSnapshot, SnapshotError};
 use regex::{RegexSet, RegexSetBuilder};
 
@@ -139,12 +141,40 @@ enum Contents {
     Loose(Arc<FileSource>),
 }
 
+/// Metadata for an immutable traversal order, independent of the decoder.
+#[derive(Clone)]
+pub struct BookListing {
+    order: PageOrder,
+    generation: PageGeneration,
+    labels: PageLabels,
+}
+
+#[derive(Clone)]
+enum PageLabels {
+    Pages(Arc<Vec<Page>>),
+    Zip(Arc<ZipIndex>, NameEncoding),
+}
+
+impl PageListing for BookListing {
+    fn order(&self) -> &PageOrder {
+        &self.order
+    }
+
+    fn label(&self, handle: PageHandle) -> Option<Cow<'_, str>> {
+        let slot = self.generation.slot(handle)?;
+        match &self.labels {
+            PageLabels::Pages(pages) => pages.get(slot).map(|page| page.name.as_str().into()),
+            PageLabels::Zip(index, encoding) => zip::label_at(index, *encoding, slot),
+        }
+    }
+}
+
 /// One snapshot of a book's pages and its current traversal order.
 pub struct Book {
     root: RootLocator,
     contents: Contents,
     stills: Registry,
-    pages: Vec<Page>,
+    pages: Arc<Vec<Page>>,
     generation: PageGeneration,
     sorting: PageOrdering,
     order: PageOrder,
@@ -336,7 +366,7 @@ impl Book {
             root,
             contents,
             stills,
-            pages,
+            pages: Arc::new(pages),
             generation,
             sorting,
             order,
@@ -358,7 +388,7 @@ impl Book {
         let (snapshot, pages) = folder_pages(&self.root.path, &self.stills, options)?;
         self.root = snapshot.root().clone();
         self.contents = Contents::Folder(snapshot);
-        self.pages = pages;
+        self.pages = Arc::new(pages);
         self.generation = PageGeneration::fresh();
         self.order = ordered(&self.pages, self.generation, self.sorting);
         self.reconcile_anchor();
@@ -415,6 +445,19 @@ impl Book {
     #[must_use]
     pub const fn order(&self) -> &PageOrder {
         &self.order
+    }
+
+    /// Shares the order and its metadata without reading members or copying labels.
+    #[must_use]
+    pub fn listing(&self) -> BookListing {
+        BookListing {
+            order: self.order.clone(),
+            generation: self.generation,
+            labels: match &self.contents {
+                Contents::Zip(zip) => zip.labels(),
+                _ => PageLabels::Pages(Arc::clone(&self.pages)),
+            },
+        }
     }
 
     /// The number of image occurrences in the current order.

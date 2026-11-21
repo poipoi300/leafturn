@@ -1,8 +1,11 @@
 //! Live occurrence handles and immutable traversal order.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 /// Breaks a primary sort tie by provider entry ordinal, then raw name bytes.
@@ -69,6 +72,15 @@ impl PageRequest {
     pub const fn handle(self) -> PageHandle {
         self.handle
     }
+}
+
+/// An immutable order with in-memory access to occurrence labels.
+pub trait PageListing: Send + Sync {
+    /// The order associated with the labels in this snapshot.
+    fn order(&self) -> &PageOrder;
+
+    /// The display label for an occurrence, without reading or decoding its contents.
+    fn label(&self, handle: PageHandle) -> Option<Cow<'_, str>>;
 }
 
 /// A shareable, immutable traversal order over an occurrence table.

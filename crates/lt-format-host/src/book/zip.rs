@@ -46,7 +46,7 @@ impl ZipOptions {
 
 pub(super) struct ZipBook {
     source: Arc<crate::source::FileSource>,
-    index: ZipIndex,
+    index: Arc<ZipIndex>,
     policy: NamePolicy,
     encoding: NameEncoding,
     complete: bool,
@@ -93,7 +93,7 @@ impl ZipBook {
         }
         let book = Self {
             source,
-            index,
+            index: Arc::new(index),
             policy,
             encoding,
             complete,
@@ -128,7 +128,7 @@ impl ZipBook {
         if order.is_empty() {
             return Err(BookError::Empty);
         }
-        self.index = index;
+        self.index = Arc::new(index);
         self.encoding = encoding;
         self.complete = true;
         Ok(Some(order))
@@ -159,9 +159,11 @@ impl ZipBook {
     }
 
     pub(super) fn label(&self, slot: usize) -> Option<Cow<'_, str>> {
-        self.index
-            .get(slot)
-            .map(|entry| label(entry, self.encoding))
+        label_at(&self.index, self.encoding, slot)
+    }
+
+    pub(super) fn labels(&self) -> PageLabels {
+        PageLabels::Zip(Arc::clone(&self.index), self.encoding)
     }
 
     pub(super) fn locator(&self, slot: usize) -> Option<OccurrenceLocator> {
@@ -259,6 +261,14 @@ fn occurrence(raw_name: Arc<[u8]>, duplicate: u32, size: u64) -> OccurrenceLocat
             digest: None,
         },
     }
+}
+
+pub(super) fn label_at(
+    index: &ZipIndex,
+    encoding: NameEncoding,
+    slot: usize,
+) -> Option<Cow<'_, str>> {
+    index.get(slot).map(|entry| label(entry, encoding))
 }
 
 fn label(entry: EntryView<'_>, encoding: NameEncoding) -> Cow<'_, str> {
