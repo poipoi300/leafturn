@@ -13,7 +13,7 @@ jobs:
   # Every gate comes from forge at the commit .pre-commit-config.yaml pins;
   # this file passes only Leafturn's inputs.
   gates:
-    uses: poipoi300/forge/.github/workflows/gates.yml@429dfbd56fa82d72fee3f4ac248db011209adb56
+    uses: poipoi300/forge/.github/workflows/gates.yml@a0f119e97b211652b1c5f0e10494a89c3639fc1e
     with:
       apt-packages: >-
         libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev
