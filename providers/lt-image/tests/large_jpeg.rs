@@ -48,7 +48,7 @@ fn large_jpeg_metadata_and_progressive_coefficients_fit_their_credits() {
     let mut provider = ImageProvider::reader();
     let mut metadata_heavy = provider.open(Box::new(Memory(encoded))).unwrap();
     assert!(!metadata_heavy.describe().unwrap().modes.scaled);
-    assert!(PEAK.load(Ordering::Relaxed) - baseline <= input as usize);
+    assert!((PEAK.load(Ordering::Relaxed) - baseline) as u64 <= input);
 
     let (width, height) = (4096_u16, 3072_u16);
     let encoded = encode_to_vec_with_options(
