@@ -294,3 +294,82 @@ fn non_square_pixels_can_split_a_portrait_raster_without_moving_the_source_crop(
         assert_eq!(geometry.display, Rect::from_size(200.0 * 1.401, 560.0));
     });
 }
+
+#[test]
+fn a_completed_listing_keeps_the_initial_page_at_its_new_ordinal() {
+    struct Listing {
+        completed: bool,
+        decoded: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl PageLoader for Listing {
+        fn decode(&mut self, index: usize) -> PageResult {
+            self.decoded.lock().unwrap().push(index);
+            Ok(page(index))
+        }
+
+        fn finish_listing(&mut self) -> Result<Option<(NonZeroUsize, usize)>, String> {
+            assert_eq!(*self.decoded.lock().unwrap(), [0]);
+            assert!(!self.completed);
+            self.completed = true;
+            Ok(Some((3.try_into().unwrap(), 1)))
+        }
+    }
+
+    let mut app = TestApp::new();
+    let decoded = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&decoded);
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_loader(
+            "Partial listing".into(),
+            ReaderOptions::default(),
+            move || {
+                Ok((
+                    1.try_into().unwrap(),
+                    Listing {
+                        completed: false,
+                        decoded: log,
+                    },
+                ))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| assert_eq!(indices(view), [1]));
+    window.simulate_keystroke("right");
+    window.read(|view, _| assert_eq!(indices(view), [2]));
+    assert_eq!(*decoded.lock().unwrap(), [0, 1, 2]);
+}
+
+#[test]
+fn a_late_listing_failure_is_visible_and_preserves_the_preview() {
+    struct InvalidListing;
+
+    impl PageLoader for InvalidListing {
+        fn decode(&mut self, index: usize) -> PageResult {
+            Ok(page(index))
+        }
+
+        fn finish_listing(&mut self) -> Result<Option<(NonZeroUsize, usize)>, String> {
+            Err("central directory is corrupt".into())
+        }
+    }
+
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_loader(
+            "Partial listing".into(),
+            ReaderOptions::default(),
+            || Ok((2.try_into().unwrap(), InvalidListing)),
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| {
+        assert_eq!(indices(view), [0]);
+        assert_eq!(view.status.as_deref(), Some("central directory is corrupt"));
+    });
+    window.simulate_keystroke("right");
+    window.read(|view, _| assert_eq!(indices(view), [1]));
+}

@@ -14,7 +14,7 @@ fn help_prints_the_invocation_and_controls() {
     let output = run(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("lt-app <folder|image|file.cbz|file.cbr> [OPTIONS]"));
+    assert!(help.contains("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]"));
     for flag in [
         "--recursive",
         "--no-recursive",
@@ -22,6 +22,10 @@ fn help_prints_the_invocation_and_controls() {
         "--exclude-extension",
         "--pixel-aspect",
         "--maximum-source-size",
+        "--no-zip",
+        "--zip-extension",
+        "--zip-encoding",
+        "--zip-code-page",
     ] {
         assert!(help.contains(flag), "{flag} missing from help");
     }
@@ -36,12 +40,24 @@ fn missing_extra_and_unsupported_arguments_exit_with_usage() {
         &[][..],
         &["a.cbz", "b.cbr"],
         &["book.pdf"],
+        &["--no-zip", "book.cbz"],
+        &["--zip-extension", "book", "book.zip"],
         &["--recursive"],
         &["--no-recursive"],
         &["--recursive", "--no-recursive", "book"],
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8(output.stderr).unwrap().contains("Usage:"));
+        assert!(
+            String::from_utf8(output.stderr).unwrap().contains("Usage:"),
+            "{args:?}"
+        );
     }
+}
+
+#[test]
+fn an_unknown_zip_code_page_fails_before_opening_a_window() {
+    let output = run(&["--zip-code-page", "invalid", "book.zip"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported ZIP code page"));
 }

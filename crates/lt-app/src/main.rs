@@ -14,17 +14,18 @@ use gpui_kit::{
 use lt_core::page_order::PageRequest;
 use lt_format_api::{FormatProvider, PixelFormat};
 use lt_format_host::{
-    book::{Book, FolderOptions, FolderRecursion, is_still},
+    book::{Book, FolderOptions, FolderRecursion, ZipOptions, is_still},
     registry::{Executor, Registration, Registry},
     still::StillPolicy,
 };
+use lt_provider_zip::{Encoding, NamePolicy};
 use lt_raster::source::LevelSprites;
-use lt_ui::reader::{LoadedPage, ReaderView};
+use lt_ui::reader::{LoadedPage, PageLoader, ReaderOptions, ReaderView};
 
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app <folder|image|file.cbz|file.cbr> [OPTIONS]")
+        .override_usage("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.")
         .arg(
             Arg::new("path")
@@ -71,6 +72,40 @@ fn arguments() -> clap::Command {
                 .value_parser(parse_size)
                 .help("Fit the loaded page within these dimensions"),
         )
+        .arg(
+            Arg::new("no-zip")
+                .long("no-zip")
+                .action(ArgAction::SetTrue)
+                .help("Disable ZIP and CBZ books"),
+        )
+        .arg(
+            Arg::new("zip-extension")
+                .long("zip-extension")
+                .value_name("EXT")
+                .action(ArgAction::Append)
+                .help("Recognize this ZIP extension in place of the defaults zip and cbz"),
+        )
+        .arg(
+            Arg::new("zip-encoding")
+                .long("zip-encoding")
+                .value_parser(["auto", "utf8", "legacy"])
+                .default_value("auto")
+                .help("Choose how to decode ZIP names without the UTF-8 flag"),
+        )
+        .arg(
+            Arg::new("zip-code-page")
+                .long("zip-code-page")
+                .value_name("ENCODING")
+                .value_parser(parse_code_page)
+                .default_value("windows-1252")
+                .help("Legacy ZIP name encoding for auto and legacy, such as shift_jis"),
+        )
+}
+
+fn parse_code_page(label: &str) -> Result<&'static Encoding, String> {
+    Encoding::for_label_no_replacement(label.as_bytes())
+        .filter(|encoding| encoding.is_ascii_compatible())
+        .ok_or_else(|| format!("unsupported ZIP code page: {label}"))
 }
 
 fn parse_size(text: &str) -> Result<(std::num::NonZeroU32, std::num::NonZeroU32), String> {
@@ -113,22 +148,54 @@ fn folder_recursion(args: &clap::ArgMatches) -> FolderRecursion {
     }
 }
 
+#[derive(Default)]
+struct OpenOptions {
+    recursion: FolderRecursion,
+    zip: ZipOptions,
+}
+
+impl OpenOptions {
+    fn from_args(args: &clap::ArgMatches) -> Self {
+        let fallback = *args
+            .get_one::<&'static Encoding>("zip-code-page")
+            .expect("ZIP code page has a default");
+        let names = match args.get_one::<String>("zip-encoding").map(String::as_str) {
+            Some("utf8") => NamePolicy::Utf8,
+            Some("legacy") => NamePolicy::Legacy(fallback),
+            _ => NamePolicy::Auto { fallback },
+        };
+        let mut zip = ZipOptions {
+            enabled: !args.get_flag("no-zip"),
+            names,
+            ..ZipOptions::default()
+        };
+        if let Some(extensions) = args.get_many::<String>("zip-extension") {
+            zip.extensions = extensions.cloned().collect();
+        }
+        Self {
+            recursion: folder_recursion(args),
+            zip,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args = arguments().get_matches();
     let path = args.get_one::<PathBuf>("path").expect("required book path");
     let stills = stills(reader_policy(&args));
+    let options = OpenOptions::from_args(&args);
     if !path.is_dir()
-        && !extension_is(path, "cbz")
+        && !options.zip.matches(path)
         && !extension_is(path, "cbr")
         && !is_still(&stills, path)
     {
         eprintln!(
-            "Expected a folder, supported still image, .cbz or .cbr archive.\n{}",
+            "Expected a folder, supported still image, ZIP, CBZ or CBR archive.\n{}",
             arguments().render_usage()
         );
         return ExitCode::from(2);
     }
-    run(path.clone(), folder_recursion(&args), stills)
+    run(path.clone(), options, stills)
 }
 
 fn extension_is(path: &Path, extension: &str) -> bool {
@@ -137,13 +204,13 @@ fn extension_is(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn run(path: PathBuf, recursion: FolderRecursion, stills: Registry) -> ExitCode {
+fn run(path: PathBuf, options: OpenOptions, stills: Registry) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
     gpui_kit::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
-            if let Err(error) = open_window(path, recursion, stills, cx) {
+            if let Err(error) = open_window(path, options, stills, cx) {
                 eprintln!("Could not open the reader window: {error}");
                 window_failed.store(true, Ordering::Relaxed);
                 cx.quit();
@@ -158,7 +225,7 @@ fn run(path: PathBuf, recursion: FolderRecursion, stills: Registry) -> ExitCode 
 
 fn open_window(
     path: PathBuf,
-    recursion: FolderRecursion,
+    book_options: OpenOptions,
     stills: Registry,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
@@ -179,17 +246,14 @@ fn open_window(
     };
     cx.open_window(options, |window, cx| {
         cx.new(|cx| {
-            ReaderView::new(
+            ReaderView::with_loader(
                 title,
+                ReaderOptions::default(),
                 move || {
-                    let mut book = open(&path, recursion, stills)?;
-                    let order = book.order().clone();
-                    let count = NonZeroUsize::new(order.len())
+                    let book = open(&path, &book_options, stills)?;
+                    let count = NonZeroUsize::new(book.count())
                         .ok_or("This folder has no supported image pages")?;
-                    Ok((count, move |index| {
-                        let request = order.request(index).expect("reader cursor is in its order");
-                        load_page(&mut book, request)
-                    }))
+                    Ok((count, ReaderBook(book)))
                 },
                 window,
                 cx,
@@ -198,34 +262,55 @@ fn open_window(
     })
 }
 
-fn open(path: &Path, recursion: FolderRecursion, stills: Registry) -> Result<Book, String> {
+fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, String> {
     if path.is_dir() {
         return Book::open_folder(
             path,
             stills,
             &FolderOptions {
-                recursion,
+                recursion: options.recursion,
                 ..FolderOptions::default()
             },
         )
         .map_err(|error| format!("Could not open folder — {error}"));
     }
+    if options.zip.matches(path) {
+        return Book::open_zip(path, stills, &options.zip)
+            .map_err(|error| format!("Could not open book — {error}"));
+    }
     let mut archives = Registry::default();
     if extension_is(path, "cbr") {
         register(&mut archives, rar_worker()?, Executor::Worker);
-    } else {
-        let fallback =
-            lt_provider_zip::Encoding::for_label(b"windows-1252").expect("a supported code page");
-        register(
-            &mut archives,
-            Box::new(lt_provider_zip::ZipProvider::new(
-                lt_provider_zip::NamePolicy::Auto { fallback },
-            )),
-            Executor::Builtin,
-        );
     }
     Book::open(path, &mut archives, stills)
         .map_err(|error| format!("Could not open book — {error}"))
+}
+
+struct ReaderBook(Book);
+
+impl PageLoader for ReaderBook {
+    fn decode(&mut self, index: usize) -> Result<LoadedPage, String> {
+        let request = self
+            .0
+            .order()
+            .request(index)
+            .expect("reader cursor is in its order");
+        load_page(&mut self.0, request)
+    }
+
+    fn finish_listing(&mut self) -> Result<Option<(NonZeroUsize, usize)>, String> {
+        let book = &mut self.0;
+        book.select(0);
+        if !book.finish_listing().map_err(|error| error.to_string())? {
+            return Ok(None);
+        }
+        let count = NonZeroUsize::new(book.count()).expect("a completed book has pages");
+        let index = book
+            .active()
+            .and_then(|first| book.order().ordinal(first))
+            .unwrap_or(0);
+        Ok(Some((count, index)))
+    }
 }
 
 fn stills(policy: StillPolicy) -> Registry {
@@ -261,7 +346,7 @@ fn load_page(book: &mut Book, request: PageRequest) -> Result<LoadedPage, String
     let name = book
         .label(request.handle())
         .expect("decoded page is in the book")
-        .to_owned();
+        .into_owned();
     Ok(LoadedPage {
         name,
         pixel_aspect: page.pixel_aspect,
@@ -340,7 +425,7 @@ mod tests {
     fn the_app_wires_cbz_members_to_display_sprites() {
         let mut book = open(
             &fixture("sample.cbz"),
-            FolderRecursion::Unremembered,
+            &OpenOptions::default(),
             stills(StillPolicy::default()),
         )
         .unwrap_or_else(|error| panic!("{error}"));
@@ -353,12 +438,59 @@ mod tests {
         assert!(
             open(
                 &fixture("absent.cbz"),
-                FolderRecursion::Unremembered,
+                &OpenOptions::default(),
                 stills(StillPolicy::default())
             )
             .is_err()
         );
         assert!(extension_is(Path::new("Comic.CBZ"), "cbz"));
+    }
+
+    #[test]
+    fn zip_options_choose_the_archive_extensions_and_name_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        let zip = directory.path().join("comic.ZIP");
+        let custom = directory.path().join("comic.BOOK");
+        for path in [&zip, &custom] {
+            std::fs::copy(fixture("sample.cbz"), path).unwrap();
+        }
+        let open_with = |path: &Path, options: &OpenOptions| {
+            open(path, options, stills(StillPolicy::default()))
+        };
+        let defaults = OpenOptions::default();
+        assert!(matches!(defaults.zip.names, NamePolicy::Auto { .. }));
+        assert_eq!(open_with(&zip, &defaults).unwrap().count(), 3);
+        assert!(open_with(&custom, &defaults).is_err());
+        for mode in ["auto", "utf8", "legacy"] {
+            let args = arguments()
+                .try_get_matches_from([
+                    "lt-app",
+                    "comic.BOOK",
+                    "--zip-extension",
+                    ".book",
+                    "--zip-encoding",
+                    mode,
+                    "--zip-code-page",
+                    "shift_jis",
+                ])
+                .unwrap();
+            let options = OpenOptions::from_args(&args);
+            let sjis = Encoding::for_label(b"shift_jis").unwrap();
+            assert_eq!(
+                options.zip.names,
+                match mode {
+                    "auto" => NamePolicy::Auto { fallback: sjis },
+                    "utf8" => NamePolicy::Utf8,
+                    _ => NamePolicy::Legacy(sjis),
+                }
+            );
+            assert_eq!(open_with(&custom, &options).unwrap().count(), 3);
+            assert!(open_with(&zip, &options).is_err());
+        }
+        let disabled = arguments()
+            .try_get_matches_from(["lt-app", "--no-zip", "comic.ZIP"])
+            .unwrap();
+        assert!(open_with(&zip, &OpenOptions::from_args(&disabled)).is_err());
     }
 
     #[test]
@@ -368,7 +500,7 @@ mod tests {
             .update(|cx| {
                 open_window(
                     fixture("sample.cbz"),
-                    FolderRecursion::Unremembered,
+                    OpenOptions::default(),
                     stills(StillPolicy::default()),
                     cx,
                 )
@@ -394,7 +526,7 @@ mod tests {
             .unwrap();
         let flat = open(
             temporary.path(),
-            folder_recursion(&flat_args),
+            &OpenOptions::from_args(&flat_args),
             stills(reader_policy(&flat_args)),
         )
         .unwrap();
@@ -402,7 +534,7 @@ mod tests {
         for path in [temporary.path(), path.as_path()] {
             let mut book = open(
                 path,
-                FolderRecursion::Unremembered,
+                &OpenOptions::default(),
                 stills(StillPolicy::default()),
             )
             .unwrap();
@@ -435,8 +567,12 @@ mod tests {
             ])
             .unwrap();
         for path in [temporary.path(), loose.as_path()] {
-            let mut book =
-                open(path, folder_recursion(&args), stills(reader_policy(&args))).unwrap();
+            let mut book = open(
+                path,
+                &OpenOptions::from_args(&args),
+                stills(reader_policy(&args)),
+            )
+            .unwrap();
             assert_eq!(book.count(), 1);
             let request = book.order().request(0).unwrap();
             let page = load_page(&mut book, request).unwrap();
@@ -465,9 +601,14 @@ mod tests {
             .unwrap();
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/baseline-stills/pages.cbz");
-        let mut book = open(&path, folder_recursion(&args), stills(reader_policy(&args))).unwrap();
+        let mut book = open(
+            &path,
+            &OpenOptions::from_args(&args),
+            stills(reader_policy(&args)),
+        )
+        .unwrap();
         let custom = (0..book.count())
-            .find(|&i| book.name(i) == Some("custom.scan"))
+            .find(|&i| book.name(i).as_deref() == Some("custom.scan"))
             .unwrap();
         let request = book.order().request(custom).unwrap();
         let page = load_page(&mut book, request).unwrap();
@@ -479,7 +620,7 @@ mod tests {
             (6, 3)
         );
         assert!((page.pixel_aspect - 2.0).abs() < 0.001);
-        assert!(!(0..book.count()).any(|i| book.name(i) == Some("wide.png")));
+        assert!(!(0..book.count()).any(|i| book.name(i).as_deref() == Some("wide.png")));
         for invalid in ["2", "0x4", "4x0"] {
             assert!(parse_size(invalid).is_err());
         }

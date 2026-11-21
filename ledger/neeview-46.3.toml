@@ -7485,7 +7485,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Archive.Zip.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+tests = ["test:lt-app::zip_options_choose_the_archive_extensions_and_name_policy"]
 
 [rows.defaults]
 default = true
@@ -7495,7 +7495,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Archive.Zip.SupportFileTypes"
@@ -7504,7 +7503,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Archive.Zip.SupportFileTypes` (FileTypeCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new FileTypeCollection(\".zip\")`."
-tests = []
+tests = ["test:lt-app::zip_options_choose_the_archive_extensions_and_name_policy"]
 
 [rows.defaults]
 default_expr = "new FileTypeCollection(\".zip\")"
@@ -7514,7 +7513,6 @@ type = "FileTypeCollection"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Archive.Zip.IsFileWriteAccessEnabled"
@@ -7542,7 +7540,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Archive.Zip.Encoding` (ZipEncoding) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Local`."
-tests = []
+tests = ["test:lt-format-host::zip_reader_applies_name_policy_and_surfaces_typed_errors"]
 
 [rows.defaults]
 default = "Local"
@@ -7552,7 +7550,6 @@ type = "ZipEncoding"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Archive.SevenZip.IsEnabled"
@@ -18945,7 +18942,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageType.Archive` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-format-host::zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity"]
 
 [rows.defaults]
 enum = "PageType"
@@ -18955,7 +18952,6 @@ value = 1
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageType.File"
@@ -19409,7 +19405,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`ArchiveType.ZipArchive` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = ["test:lt-core::locator_resolution_refuses_ambiguous_matches", "test:lt-format-host::cbz_follows_central_directory_order_and_decodes_each_duplicate"]
+tests = ["test:lt-core::locator_resolution_refuses_ambiguous_matches", "test:lt-format-host::cbz_follows_central_directory_order_and_decodes_each_duplicate", "test:lt-format-host::zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity", "test:lt-format-host::zip_reader_applies_name_policy_and_surfaces_typed_errors"]
 
 [rows.defaults]
 enum = "ArchiveType"

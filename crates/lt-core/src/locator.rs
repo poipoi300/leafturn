@@ -1,6 +1,6 @@
 //! Durable page locators and reconciliation across source revisions.
 
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+use std::{borrow::Borrow, path::PathBuf, sync::Arc, time::SystemTime};
 
 /// Native identity of a local filesystem object, when available.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,10 +103,10 @@ impl PageLocator {
     ///
     /// A duplicate number is authoritative only in the original archive revision.
     /// A file ID or digest can recover a moved occurrence, provided it is unique.
-    pub fn resolve<'a, T: Copy>(
+    pub fn resolve<T: Copy>(
         &self,
         root: &RootLocator,
-        candidates: impl IntoIterator<Item = (T, &'a OccurrenceLocator)>,
+        candidates: impl IntoIterator<Item = (T, impl Borrow<OccurrenceLocator>)>,
     ) -> Resolution<T> {
         let same_path = self.root.path == root.path;
         let same_file = self.root.stamp.id.is_some() && self.root.stamp.id == root.stamp.id;
@@ -121,6 +121,7 @@ impl PageLocator {
         let mut at_location = 0;
         let mut possible_duplicates = 0;
         for (id, candidate) in candidates {
+            let candidate = candidate.borrow();
             let same_selector = self.occurrence.selector == candidate.selector;
             let same_name = self.occurrence.selector.same_name(&candidate.selector);
             at_location += usize::from(same_name);
@@ -281,7 +282,10 @@ mod tests {
             old.resolve(&root, [(0, &duplicate), (1, &unverified)]),
             Resolution::Ambiguous
         );
-        assert_eq!(old.resolve::<u32>(&root, []), Resolution::Missing);
+        assert_eq!(
+            old.resolve(&root, std::iter::empty::<(u32, &OccurrenceLocator)>()),
+            Resolution::Missing
+        );
 
         old.occurrence = member(0, None);
         assert_eq!(

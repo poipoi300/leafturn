@@ -49,7 +49,7 @@ fn confined_cbr_preserves_entry_order_across_forward_and_backward_turns() {
         (0, "page 10.png", [0xff, 0xed, 0xca, 0xff]),
         (2, "page 10.png", [0xed, 0xdc, 0xcf, 0xff]),
     ] {
-        assert_eq!(book.name(index), Some(name));
+        assert_eq!(book.name(index).as_deref(), Some(name));
         assert_eq!(book.decode(index).unwrap().frame.pixels[..4], pixel);
     }
 }

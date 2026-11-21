@@ -57,7 +57,7 @@ fn cbz_follows_central_directory_order_and_decodes_each_duplicate() {
     ];
     assert_eq!(book.count(), pages.len());
     for (index, (name, pixel)) in pages.into_iter().enumerate() {
-        assert_eq!(book.name(index), Some(name));
+        assert_eq!(book.name(index).as_deref(), Some(name));
         let decoded = book.decode(index).unwrap();
         assert_eq!(
             (decoded.frame.shape.width, decoded.frame.shape.height),
@@ -258,11 +258,11 @@ fn long_archive_names_fit_within_the_resident_name_budget() {
     let book = Book::open(&path, &mut archives(), stills()).unwrap();
     assert_eq!(book.count(), 50_000);
     assert_eq!(
-        book.name(0),
+        book.name(0).as_deref(),
         Some(format!("{directory}/page 0.png").as_str())
     );
     assert_eq!(
-        book.name(49_999),
+        book.name(49_999).as_deref(),
         Some(format!("{directory}/page 49999.png").as_str())
     );
 }
