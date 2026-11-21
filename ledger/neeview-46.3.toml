@@ -4023,8 +4023,8 @@ source = "NeeView/Command/Commands/ToggleSortModeCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Switch pages order: Switch the order of the pages in sequence."
-tests = []
+expected = "Switch pages order: Switch the order of the pages in sequence. Leafturn cycles between Entry and Filename. NeeView 46.3 reserves Entry for playlists and cycles through additional modes."
+tests = ["test:lt-command::mvp_sort_commands_expose_only_entry_filename_and_toggle", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
 
 [rows.defaults]
 group = "PageOrder"
@@ -4038,7 +4038,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.SetSortModeFileName"
@@ -4046,8 +4045,8 @@ source = "NeeView/Command/Commands/SetSortModeFileNameCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Name Ascending: Sort the order of the pages in ascending order by filename."
-tests = []
+expected = "Name Ascending: Sort the order of the pages in ascending order by filename. Leafturn cycles between Entry and Filename. NeeView 46.3 reserves Entry for playlists and cycles through additional modes."
+tests = ["test:lt-command::mvp_sort_commands_expose_only_entry_filename_and_toggle", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
 
 [rows.defaults]
 group = "PageOrder"
@@ -4061,7 +4060,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.SetSortModeFileNameDescending"
@@ -4184,8 +4182,8 @@ source = "NeeView/Command/Commands/SetSortModeEntryCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Entry Ascending: Set the order of pages in ascending order by entry."
-tests = []
+expected = "Entry Ascending: Set the order of pages in ascending order by entry. Leafturn cycles between Entry and Filename. NeeView 46.3 reserves Entry for playlists and cycles through additional modes."
+tests = ["test:lt-command::mvp_sort_commands_expose_only_entry_filename_and_toggle", "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
 
 [rows.defaults]
 group = "PageOrder"
@@ -4199,7 +4197,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.SetSortModeEntryDescending"
@@ -17296,7 +17293,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.SortMode` (PageSortMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Entry`."
-tests = []
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
 
 [rows.defaults]
 default = "Entry"
@@ -17306,7 +17303,6 @@ type = "PageSortMode"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.AutoRotate"
@@ -18223,8 +18219,8 @@ source = "NeeView/Book/PageSortMode.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`PageSortMode.FileName` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "`PageSortMode.FileName` is accepted wherever upstream stores it and selects the 46.3 behaviour. Managed natural-sort orders are replayed from the source-derived corpus through the folder and ZIP readers. Windows collation capture remains pending."
+tests = ["test:lt-core::book_sort_is_total_and_keeps_the_current_occurrence", "test:lt-core::reader_sort_cycle_skips_every_other_upstream_mode", "test:lt-format-host::replay_sort_natural_corpus", "test:lt-format-host::replay_sort_jp_names", "test:lt-format-host::million_zip64_pages_publish_the_first_hundred_within_the_reader_budget"]
 
 [rows.defaults]
 enum = "PageSortMode"
@@ -18234,7 +18230,6 @@ value = 0
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageSortMode.FileNameDescending"
@@ -18375,8 +18370,8 @@ source = "NeeView/Book/PageSortMode.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`PageSortMode.Entry` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+expected = "`PageSortMode.Entry` is accepted wherever upstream stores it and selects the 46.3 behaviour. Managed natural-sort orders are replayed from the source-derived corpus through the folder and ZIP readers. Windows collation capture remains pending."
+tests = ["test:lt-core::book_sort_is_total_and_keeps_the_current_occurrence", "test:lt-core::reader_sort_cycle_skips_every_other_upstream_mode", "test:lt-format-host::replay_sort_natural_corpus", "test:lt-format-host::replay_sort_jp_names", "test:lt-format-host::million_zip64_pages_publish_the_first_hundred_within_the_reader_budget"]
 
 [rows.defaults]
 enum = "PageSortMode"
@@ -18386,7 +18381,6 @@ value = 8
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageSortMode.EntryDescending"

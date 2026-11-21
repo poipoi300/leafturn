@@ -11,10 +11,10 @@ use std::{
 use gpui_kit::{
     AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use lt_core::page_order::PageRequest;
+use lt_core::{book_setting::PageSortMode, page_order::PageRequest};
 use lt_format_api::{FormatProvider, PixelFormat};
 use lt_format_host::{
-    book::{Book, FolderOptions, FolderRecursion, ZipOptions, is_still},
+    book::{Book, FolderOptions, FolderRecursion, PageOrdering, ZipOptions, is_still},
     registry::{Executor, Registration, Registry},
     still::StillPolicy,
 };
@@ -26,7 +26,7 @@ fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
         .override_usage("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]")
-        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
+        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
                 .required(true)
@@ -335,6 +335,19 @@ impl PageLoader for ReaderBook {
         load_page(&mut self.0, request)
     }
 
+    fn sort(&mut self, mode: PageSortMode, anchor: usize) -> Option<usize> {
+        let book = &mut self.0;
+        if !book.select(anchor) {
+            return None;
+        }
+        book.sort(if mode == PageSortMode::FileName {
+            PageOrdering::FileName
+        } else {
+            PageOrdering::Entry
+        });
+        book.order().ordinal(book.active()?)
+    }
+
     fn finish_listing(&mut self) -> Result<Option<(NonZeroUsize, usize)>, String> {
         let book = &mut self.0;
         book.select(0);
@@ -481,6 +494,31 @@ mod tests {
             .is_err()
         );
         assert!(extension_is(Path::new("Comic.CBZ"), "cbz"));
+    }
+
+    #[test]
+    fn reader_sort_preserves_the_selected_archive_duplicate() {
+        let mut reader = ReaderBook(
+            open(
+                &fixture("sample.cbz"),
+                &OpenOptions::default(),
+                stills(StillPolicy::default()),
+            )
+            .unwrap(),
+        );
+        assert_eq!(reader.sort(PageSortMode::Entry, 3), None);
+        let selected = reader.0.order().request(2).unwrap().handle();
+        let locator = reader.0.locator(selected).unwrap();
+        let index = reader.sort(PageSortMode::FileName, 2).unwrap();
+        assert_eq!(index, 1);
+        let sorted = reader.0.order().request(index).unwrap();
+        assert_eq!(sorted.handle(), selected);
+        assert_eq!(reader.0.locator(selected), Some(locator));
+        assert_eq!(
+            reader.0.decode_request(sorted).unwrap().frame.pixels[..4],
+            [0xed, 0xdc, 0xcf, 0xff]
+        );
+        assert_eq!(reader.sort(PageSortMode::Entry, index), Some(2));
     }
 
     #[test]

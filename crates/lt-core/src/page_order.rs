@@ -5,6 +5,17 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
+/// Breaks a primary sort tie by provider entry ordinal, then raw name bytes.
+/// Provider ordinals identify distinct occurrences within one source.
+#[must_use]
+pub fn compare_page_entries(
+    primary: std::cmp::Ordering,
+    left: (u32, &[u8]),
+    right: (u32, &[u8]),
+) -> std::cmp::Ordering {
+    primary.then_with(|| left.cmp(&right))
+}
+
 /// Process-local generation shared by the slots in one immutable occurrence table.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PageGeneration(u32);
@@ -125,5 +136,83 @@ impl PageOrder {
     #[must_use]
     pub fn owns(&self, request: PageRequest) -> bool {
         self.revision == request.order
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        book_setting::{BookSetting, PageSortMode},
+        natural::compare_entry_paths,
+    };
+    use std::cmp::Ordering::Equal;
+
+    #[test]
+    fn book_sort_is_total_and_keeps_the_current_occurrence() {
+        let names = [
+            "p10.png",
+            "p２.png",
+            "p2.png",
+            "p02.png",
+            "P2.png",
+            "p2.png",
+            "ch//p2.png",
+            "ch/p2.png",
+        ];
+        let generation = PageGeneration::fresh();
+        let entries: Vec<_> = (0..8).collect();
+        let mut order = PageOrder::new(generation, entries.clone());
+        let slots = |order: &PageOrder| {
+            (0..order.len())
+                .map(|index| order.request(index).unwrap().handle().slot)
+                .collect::<Vec<_>>()
+        };
+        let anchor = order.request(5).unwrap();
+        assert_eq!(BookSetting::default().sort_mode, PageSortMode::Entry);
+        assert_eq!(slots(&order), entries);
+        order.reorder(|&left, &right| {
+            let a = names[left as usize];
+            let b = names[right as usize];
+            compare_page_entries(
+                compare_entry_paths(a, b),
+                (left, a.as_bytes()),
+                (right, b.as_bytes()),
+            )
+        });
+        assert_eq!(slots(&order), [3, 4, 2, 5, 1, 0, 6, 7]);
+        assert_eq!(order.ordinal(anchor.handle()), Some(3));
+        let sorted = order.request(3).unwrap();
+        assert_eq!(sorted.handle(), anchor.handle());
+        assert!(!order.owns(anchor));
+        order.reorder(|a, b| a.cmp(b));
+        assert_eq!(slots(&order), entries);
+        assert_eq!(order.ordinal(anchor.handle()), Some(5));
+        assert!(!order.owns(sorted));
+
+        assert!(compare_page_entries(Equal, (0, b"z"), (1, b"a")).is_lt());
+        assert!(compare_page_entries(Equal, (0, b"a"), (0, b"z")).is_lt());
+    }
+
+    #[test]
+    fn reader_sort_cycle_skips_every_other_upstream_mode() {
+        use PageSortMode::*;
+        assert_eq!(Entry.toggle_reader_mode(), FileName);
+        assert_eq!(FileName.toggle_reader_mode(), Entry);
+        assert_eq!(FileName.reader_mode(), FileName);
+        for disabled in [
+            FileNameDescending,
+            FileType,
+            FileTypeDescending,
+            TimeStamp,
+            TimeStampDescending,
+            Size,
+            SizeDescending,
+            EntryDescending,
+            Random,
+        ] {
+            assert_eq!(disabled.reader_mode(), Entry);
+            assert_eq!(disabled.toggle_reader_mode(), FileName);
+        }
     }
 }

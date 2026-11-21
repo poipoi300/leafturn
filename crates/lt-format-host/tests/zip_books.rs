@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{BufWriter, Cursor},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -11,7 +11,9 @@ use std::{
 use lt_core::locator::{PageSelector, Resolution};
 use lt_format_api::{Limit, ProviderError};
 use lt_format_host::{
-    book::{Book, BookError, MEMBER_BYTES, PageOrdering, ZipOptions},
+    book::{
+        Book, BookError, FolderOptions, FolderRecursion, MEMBER_BYTES, PageOrdering, ZipOptions,
+    },
     registry::{Executor, Registration, Registry},
 };
 use lt_provider_zip::{
@@ -46,6 +48,122 @@ fn fixture(members: impl IntoIterator<Item = (MemberSpec<'static>, &'static [u8]
         zip.add(spec, bytes).unwrap();
     }
     zip.finish(b"", Zip64::Always).unwrap().into_inner()
+}
+
+#[test]
+fn replay_sort_natural_corpus() {
+    replay_source_orders(&[
+        "digits-prefix-then-number",
+        "zero-padded-mixed-values",
+        "dotted-three-components",
+        "paths-directory-then-file",
+        "paths-root-files-first",
+        "long-digits-at-int64-edge",
+    ]);
+}
+
+#[test]
+fn replay_sort_jp_names() {
+    replay_source_orders(&[
+        "fullwidth-digits-in-names",
+        "fullwidth-dotted-versions",
+        "kana-width-and-script-fold",
+        "kana-dakuten-compose",
+        "kana-handakuten-compose",
+        "kanji-numerals-in-titles",
+    ]);
+}
+
+/// Replays corpus cases whose expected order was verified against the pinned
+/// managed NeeView source. The same labels and occurrence IDs go through
+/// both product listings. Filesystem Entry order comes from the folder
+/// snapshot, while ZIP Entry order follows the fixture's central directory.
+fn replay_source_orders(ids: &[&str]) {
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../fixtures/natural-sort/corpus.json")).unwrap();
+    let cases = corpus["cases"].as_array().unwrap();
+    for id in ids {
+        let case = cases.iter().find(|case| case["id"] == *id).unwrap();
+        assert_eq!(case["comparator"], "natural");
+        assert_eq!(case["status"], "source-derived");
+        let paths: Vec<_> = case["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| {
+                let name = name.as_str().unwrap();
+                format!("{}.png", name.strip_suffix(".jpg").unwrap_or(name))
+            })
+            .collect();
+        let expected: Vec<_> = case["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|index| usize::try_from(index.as_u64().unwrap()).unwrap())
+            .collect();
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("folder");
+        let zip_path = temp.path().join("fixture.cbz");
+        let mut zip = ZipBuilder::new(BufWriter::new(fs::File::create(&zip_path).unwrap()));
+        for path in &paths {
+            let file = folder.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, PNG).unwrap();
+            let mut member = MemberSpec::stored(path.as_bytes());
+            member.utf8_flag = true;
+            zip.add(member, PNG).unwrap();
+        }
+        zip.finish(b"", Zip64::Always)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+
+        let zip_book = local_zip(&zip_path, &ZipOptions::default());
+        let options = FolderOptions {
+            recursion: FolderRecursion::On,
+            ..FolderOptions::default()
+        };
+        let folder_book = Book::open_folder(&folder, stills(), &options).unwrap();
+        let zip_entries = 0..paths.len();
+        let mut folder_entries: Vec<_> = zip_entries.clone().collect();
+        folder_entries.sort_by_key(|&index| PathBuf::from(&paths[index]));
+        for (mut book, entries) in [
+            (zip_book, zip_entries.collect()),
+            (folder_book, folder_entries),
+        ] {
+            assert_eq!(book.count(), paths.len(), "{id}");
+            let mut handles = vec![None; paths.len()];
+            for (ordinal, entry) in entries.into_iter().enumerate() {
+                let handle = book.order().request(ordinal).unwrap().handle();
+                let occurrence = book.locator(handle).unwrap().occurrence;
+                let path = &paths[entry];
+                match occurrence.selector {
+                    PageSelector::File(relative) => assert_eq!(relative, Path::new(path), "{id}"),
+                    PageSelector::Member {
+                        raw_name,
+                        duplicate,
+                    } => {
+                        assert_eq!(&*raw_name, path.as_bytes(), "{id}");
+                        assert_eq!(duplicate, 0, "{id}");
+                    }
+                    PageSelector::Loose => panic!("expected a folder or ZIP page"),
+                }
+                handles[entry] = Some(handle);
+            }
+            assert!(book.select(0), "{id}");
+            let selected = book.active();
+            book.sort(PageOrdering::FileName);
+            for (ordinal, &entry) in expected.iter().enumerate() {
+                assert_eq!(
+                    Some(book.order().request(ordinal).unwrap().handle()),
+                    handles[entry],
+                    "{id} at ordinal {ordinal}"
+                );
+            }
+            assert_eq!(book.active(), selected, "{id}");
+        }
+    }
 }
 
 #[test]
@@ -338,7 +456,10 @@ fn million_zip64_pages_publish_the_first_hundred_within_the_reader_budget() {
     const ENTRIES: usize = 1_000_000;
     let mut zip = ZipBuilder::new(BufWriter::new(fs::File::create(&path).unwrap()));
     for index in 0..ENTRIES {
-        let name = format!("volume/chapter/page-{index:08}.png");
+        // A fixed permutation makes the full sort do work while keeping the
+        // storage footprint and expected order independent of a shuffle RNG.
+        let page = (index as u64 * 618_033) % ENTRIES as u64;
+        let name = format!("volume/chapter/page-{page:08}.png");
         assert_eq!(name.len(), 32);
         let body = if index == 0 { PNG } else { b"" };
         zip.add(MemberSpec::stored(name.as_bytes()), body).unwrap();
@@ -353,7 +474,7 @@ fn million_zip64_pages_publish_the_first_hundred_within_the_reader_budget() {
     assert_eq!(book.count(), 100);
     assert_eq!(
         book.name(99).as_deref(),
-        Some("volume/chapter/page-00000099.png")
+        Some("volume/chapter/page-00185267.png")
     );
     assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
     assert!(first <= Duration::from_millis(500), "prefix {first:?}");
@@ -362,12 +483,23 @@ fn million_zip64_pages_publish_the_first_hundred_within_the_reader_budget() {
     let metadata = book.zip_metadata_bytes().unwrap();
     assert!(metadata <= DEFAULT_INDEX_BUDGET, "{metadata} bytes");
     assert!(metadata + book.order().resident_bytes() > DEFAULT_INDEX_BUDGET);
-    let original = book.order().request(0).unwrap();
+    assert!(book.select(99));
+    let original = book.order().request(99).unwrap();
+    let start = Instant::now();
     book.sort(PageOrdering::FileName);
+    let sort = start.elapsed();
     assert!(!book.order().owns(original));
-    assert_eq!(book.order().request(0).unwrap().handle(), original.handle());
+    assert_eq!(book.active(), Some(original.handle()));
+    assert_eq!(book.order().ordinal(original.handle()), Some(185_267));
+    for index in 0..ENTRIES {
+        let name = book.name(index).unwrap();
+        assert_eq!(name[20..28].parse::<usize>().unwrap(), index);
+    }
     assert_eq!(book.zip_metadata_bytes(), Some(metadata));
+    if !cfg!(debug_assertions) {
+        assert!(sort <= Duration::from_secs(10), "natural sort {sort:?}");
+    }
     eprintln!(
-        "ZIP64 reader: first 100 {first:?}, {ENTRIES} pages, {metadata} resident metadata bytes"
+        "ZIP64 reader: first 100 {first:?}, {ENTRIES} pages, {metadata} resident metadata bytes, natural sort {sort:?}"
     );
 }

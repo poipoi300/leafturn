@@ -9,7 +9,7 @@ use lt_core::{
         OccurrenceLocator, PageEvidence, PageLocator, PageSelector, Resolution, RootLocator,
     },
     natural::{compare_entry_paths, compare_natural},
-    page_order::{PageGeneration, PageHandle, PageOrder, PageRequest},
+    page_order::{PageGeneration, PageHandle, PageOrder, PageRequest, compare_page_entries},
     reading::Turn,
 };
 use lt_format_api::{
@@ -251,7 +251,7 @@ impl Book {
             Contents::Folder(snapshot),
             stills,
             pages,
-            PageOrdering::FileName,
+            PageOrdering::Entry,
         ))
     }
 
@@ -425,10 +425,13 @@ impl Book {
 
     /// Reorders the current table without moving its anchored occurrence.
     pub fn sort(&mut self, sorting: PageOrdering) {
+        if sorting == self.sorting {
+            return;
+        }
         if let Contents::Zip(zip) = &self.contents {
             zip.sort(&mut self.order, sorting);
         } else {
-            self.order = ordered(&self.pages, self.generation, sorting);
+            sort_pages(&self.pages, &mut self.order, sorting);
         }
         self.sorting = sorting;
     }
@@ -700,31 +703,41 @@ fn handle(generation: PageGeneration, slot: usize) -> PageHandle {
 }
 
 fn ordered(pages: &[Page], generation: PageGeneration, sorting: PageOrdering) -> PageOrder {
-    let mut slots: Vec<_> = (0..pages.len()).collect();
+    let len = u32::try_from(pages.len()).expect("book listing is bounded");
+    let mut order = PageOrder::new(generation, (0..len).collect());
     if sorting != PageOrdering::Entry {
-        slots.sort_unstable_by(|&a, &b| {
-            let (left, right) = (&pages[a], &pages[b]);
-            let order = match (&left.locator.selector, &right.locator.selector) {
-                (PageSelector::File(left), PageSelector::File(right)) => {
-                    compare_folder_paths(left, right)
-                }
-                _ => compare_entry_paths(&left.name, &right.name),
-            };
-            let order = if sorting == PageOrdering::FileNameDescending {
-                order.reverse()
-            } else {
-                order
-            };
-            order.then(a.cmp(&b))
-        });
+        sort_pages(pages, &mut order, sorting);
     }
-    PageOrder::new(
-        generation,
-        slots
-            .into_iter()
-            .map(|slot| u32::try_from(slot).expect("book listing is bounded"))
-            .collect(),
-    )
+    order
+}
+
+fn sort_pages(pages: &[Page], order: &mut PageOrder, sorting: PageOrdering) {
+    order.reorder(|&a, &b| {
+        if sorting == PageOrdering::Entry {
+            return a.cmp(&b);
+        }
+        let (left, right) = (&pages[a as usize], &pages[b as usize]);
+        let primary = match (&left.locator.selector, &right.locator.selector) {
+            (PageSelector::File(left), PageSelector::File(right)) => {
+                compare_folder_paths(left, right)
+            }
+            _ => compare_entry_paths(&left.name, &right.name),
+        };
+        let primary = if sorting == PageOrdering::FileNameDescending {
+            primary.reverse()
+        } else {
+            primary
+        };
+        compare_page_entries(primary, (a, raw_name(left)), (b, raw_name(right)))
+    });
+}
+
+fn raw_name(page: &Page) -> &[u8] {
+    match &page.locator.selector {
+        PageSelector::File(path) => path.as_os_str().as_encoded_bytes(),
+        PageSelector::Member { raw_name, .. } => raw_name,
+        PageSelector::Loose => page.name.as_bytes(),
+    }
 }
 
 fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {

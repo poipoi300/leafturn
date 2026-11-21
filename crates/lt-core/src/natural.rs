@@ -130,7 +130,9 @@ pub fn compare_natural_with(a: &str, b: &str, single: impl Fn(u16, u16) -> Order
 
 /// A deterministic stand-in for `StrCmpLogicalW` on two one-unit strings.
 ///
-/// Units order by class, then by UTF-16 code unit:
+/// Units order by class, then by UTF-16 code unit, with the kanji ranges
+/// grouped at U+3400 in class 4. Grouping keeps the numeral order transitive
+/// across scripts and includes unassigned code points in NeeView's ranges.
 ///
 /// 1. whitespace, punctuation, symbols, controls and marks
 /// 2. ASCII digits
@@ -143,7 +145,15 @@ pub fn compare_natural_with(a: &str, b: &str, single: impl Fn(u16, u16) -> Order
 /// is relied on for parity. See `fixtures/natural-sort/corpus.json` for the
 /// cases that depend on it.
 pub fn approximate_unit_collation(a: u16, b: u16) -> Ordering {
-    unit_class(a).cmp(&unit_class(b)).then(a.cmp(&b))
+    unit_sort_key(a).cmp(&unit_sort_key(b))
+}
+
+fn unit_sort_key(unit: u16) -> (UnitClass, u16, u16) {
+    if is_kanji(unit) {
+        (UnitClass::Other, 0x3400, kanji_sort_unit(unit))
+    } else {
+        (unit_class(unit), unit, 0)
+    }
 }
 
 /// Splits an archive entry name into path tokens, as `LoosePath.Split` does.
@@ -968,6 +978,15 @@ mod tests {
     fn astral_characters_keep_their_case_because_surrogates_are_not_folded() {
         assert_eq!(token_order("\u{10400}", "\u{10428}"), Some(Ordering::Less));
         assert_eq!(normalize("\u{10428}"), units("\u{10428}"));
+    }
+
+    #[test]
+    fn kanji_order_is_transitive_across_unicode_classes() {
+        // FA6E is unassigned but lies within NeeView's compatibility kanji range.
+        assert_weak_order(
+            &["A".into(), "漢".into(), "\u{FA6E}".into()],
+            compare_natural,
+        );
     }
 
     #[test]

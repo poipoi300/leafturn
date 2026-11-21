@@ -73,6 +73,12 @@ impl FrameAnchor {
     pub const fn index(self) -> usize {
         self.index
     }
+
+    /// Moves the anchor to the same occurrence's ordinal in a new order.
+    #[must_use]
+    pub const fn with_index(self, index: usize) -> Self {
+        Self { index, ..self }
+    }
 }
 
 /// Portion of the oriented source shown by a placement.

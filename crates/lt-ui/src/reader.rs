@@ -3,13 +3,13 @@
 use std::{cell::RefCell, collections::VecDeque, num::NonZeroUsize, rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AppContext as _, Context, ElementId, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+    Animation, AnimationExt as _, AppContext as _, ClickEvent, Context, CursorStyle, ElementId,
+    FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Render, Role, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
 };
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
-    book_setting::{BookSetting, PageMode},
+    book_setting::{BookSetting, PageMode, PageSortMode},
     frame::View,
     geom::{Affine, Rect},
     reading::Turn,
@@ -145,6 +145,12 @@ impl ReaderSizing {
 enum Command {
     Turn(Turn, TurnUnit),
     TogglePageMode,
+    Sort(SortCommand),
+}
+
+enum SortCommand {
+    Toggle,
+    Set(PageSortMode),
 }
 
 type PageResult = Result<LoadedPage, String>;
@@ -157,6 +163,12 @@ pub trait PageLoader: Send + 'static {
     ///
     /// Returns the error to display for this page.
     fn decode(&mut self, index: usize) -> Result<LoadedPage, String>;
+
+    /// Changes traversal order and returns the anchor's new ordinal.
+    /// Returns None for a loader without page sorting.
+    fn sort(&mut self, _mode: PageSortMode, _anchor: usize) -> Option<usize> {
+        None
+    }
 
     /// Publishes the complete listing after the initial frame. Returns the
     /// final count and where the provisional first page now appears.
@@ -184,6 +196,7 @@ struct LoadedFrame {
     frame: PageFrame,
     count: NonZeroUsize,
     pages: Vec<(PagePlacement, PageResult)>,
+    sort_mode: Option<PageSortMode>,
 }
 
 struct FrameLoader<F> {
@@ -191,6 +204,7 @@ struct FrameLoader<F> {
     options: ReaderOptions,
     decode: F,
     cache: VecDeque<(usize, PageResult)>,
+    sortable: bool,
 }
 
 impl<F: PageLoader> FrameLoader<F> {
@@ -200,6 +214,7 @@ impl<F: PageLoader> FrameLoader<F> {
             options,
             decode,
             cache,
+            sortable,
         } = self;
         let mut decode = |index| decode.decode(index);
         let frame =
@@ -231,10 +246,16 @@ impl<F: PageLoader> FrameLoader<F> {
             frame,
             count: *count,
             pages,
+            sort_mode: sortable.then_some(options.book.sort_mode),
         }
     }
 
-    fn command(&mut self, frame: PageFrame, command: Command) -> Option<FrameAnchor> {
+    fn command(
+        &mut self,
+        frame: PageFrame,
+        anchor: FrameAnchor,
+        command: Command,
+    ) -> Option<FrameAnchor> {
         match command {
             Command::Turn(turn, unit) => frame.step(turn, unit, self.count),
             Command::TogglePageMode => {
@@ -243,6 +264,23 @@ impl<F: PageLoader> FrameLoader<F> {
                     PageMode::WidePage => PageMode::SinglePage,
                 };
                 Some(frame.restart())
+            }
+            Command::Sort(command) => {
+                if !self.sortable {
+                    return None;
+                }
+                let current = self.options.book.sort_mode;
+                let mode = match command {
+                    SortCommand::Toggle => current.toggle_reader_mode(),
+                    SortCommand::Set(mode) => mode,
+                };
+                if mode == current {
+                    return None;
+                }
+                let index = self.decode.sort(mode, anchor.index())?;
+                self.options.book.sort_mode = mode;
+                self.cache.clear();
+                Some(anchor.with_index(index))
             }
         }
     }
@@ -342,7 +380,9 @@ pub struct ReaderView {
     title: String,
     appearance: theme::Appearance,
     focus: FocusHandle,
+    sort_focus: FocusHandle,
     commands: async_channel::Sender<Command>,
+    sort_mode: Option<PageSortMode>,
     frames: FrameConfig,
     turn_unit: TurnUnit,
     sizing: ReaderSizing,
@@ -401,20 +441,25 @@ impl ReaderView {
         let (commands, input) = async_channel::unbounded();
         let (completed, updates) = async_channel::bounded(1);
         cx.background_spawn(async move {
-            let (count, decode) = match open() {
+            let (count, mut decode) = match open() {
                 Ok(opened) => opened,
                 Err(error) => {
                     let _ = completed.send(Err(error)).await;
                     return;
                 }
             };
+            let mut options = options;
+            options.book.sort_mode = options.book.sort_mode.reader_mode();
+            let sortable = decode.sort(options.book.sort_mode, 0).is_some();
             let mut loader = FrameLoader {
                 count,
                 decode,
                 options,
                 cache: VecDeque::new(),
+                sortable,
             };
-            let preview = loader.load(FrameAnchor::at(0));
+            let mut anchor = FrameAnchor::at(0);
+            let preview = loader.load(anchor);
             let mut frame = preview.frame;
             if completed.send(Ok(preview)).await.is_err() {
                 return;
@@ -423,7 +468,8 @@ impl ReaderView {
                 Ok(Some((count, index))) => {
                     loader.count = count;
                     loader.cache.clear();
-                    let loaded = loader.load(FrameAnchor::at(index));
+                    anchor = FrameAnchor::at(index);
+                    let loaded = loader.load(anchor);
                     frame = loaded.frame;
                     if completed.send(Ok(loaded)).await.is_err() {
                         return;
@@ -443,10 +489,11 @@ impl ReaderView {
                 let Ok(command) = input.recv().await else {
                     return;
                 };
-                let Some(next) = loader.command(frame, command) else {
+                let Some(next) = loader.command(frame, anchor, command) else {
                     continue;
                 };
-                let loaded = loader.load(next);
+                anchor = next;
+                let loaded = loader.load(anchor);
                 frame = loaded.frame;
                 if completed.send(Ok(loaded)).await.is_err() {
                     return;
@@ -469,7 +516,9 @@ impl ReaderView {
             title,
             appearance: theme::Appearance::new(cx),
             focus,
+            sort_focus: cx.focus_handle().tab_stop(true),
             commands,
+            sort_mode: None,
             frames,
             turn_unit,
             sizing,
@@ -508,6 +557,51 @@ impl ReaderView {
         true
     }
 
+    /// Queues an MVP page order command for the active book.
+    pub fn dispatch_sort(&self, command: Invocation) -> bool {
+        if self.sort_mode.is_none() {
+            return false;
+        }
+        let command = match command.id() {
+            CommandId::TogglePageSort => SortCommand::Toggle,
+            CommandId::SortPagesByEntry => SortCommand::Set(PageSortMode::Entry),
+            CommandId::SortPagesByName => SortCommand::Set(PageSortMode::FileName),
+            _ => return false,
+        };
+        self.commands.try_send(Command::Sort(command)).is_ok()
+    }
+
+    fn sort_button(&self, ink: Hsla, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let mode = self.sort_mode?;
+        let (label, accessible_label) = if mode == PageSortMode::Entry {
+            ("Entry", "Entry order. Switch to Filename.")
+        } else {
+            ("Filename", "Filename order. Switch to Entry.")
+        };
+        Some(
+            div()
+                .id("page-sort")
+                .track_focus(&self.sort_focus)
+                .role(Role::Button)
+                .aria_label(accessible_label)
+                .cursor(CursorStyle::PointingHand)
+                .flex_shrink_0()
+                .px_2()
+                .h_8()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border_2()
+                .border_color(ink.opacity(0.22))
+                .hover(move |style| style.border_color(ink.opacity(0.65)))
+                .focus_visible(move |style| style.border_color(ink))
+                .on_click(cx.listener(|reader, _: &ClickEvent, _, _| {
+                    reader.dispatch_sort(sort_invocation(CommandId::TogglePageSort));
+                }))
+                .child(label),
+        )
+    }
+
     fn apply(
         &mut self,
         update: Result<LoadedFrame, String>,
@@ -524,6 +618,7 @@ impl ReaderView {
         };
         let first = loaded.frame.first();
         let last = loaded.frame.last();
+        self.sort_mode = loaded.sort_mode;
         let range = if first == last {
             (first + 1).to_string()
         } else {
@@ -625,6 +720,18 @@ impl ReaderView {
             return;
         }
         if !event.is_held && !modifiers.shift {
+            let sort = match key {
+                "o" => Some(CommandId::TogglePageSort),
+                "1" => Some(CommandId::SortPagesByEntry),
+                "2" => Some(CommandId::SortPagesByName),
+                _ => None,
+            };
+            if let Some(id) = sort
+                && self.dispatch_sort(sort_invocation(id))
+            {
+                cx.stop_propagation();
+                return;
+            }
             let command = match key {
                 "0" => Some((CommandId::ActualSize, None)),
                 "f" => Some((CommandId::FitToWindow, None)),
@@ -778,8 +885,18 @@ impl Render for ReaderView {
                     .child(div().bg(appearance.surface()).p_3().child(status.clone())),
             );
         }
-        root.child(appearance.toolbar(&self.title, &self.progress, cx))
+        root.child(
+            appearance
+                .toolbar(&self.title, &self.progress, cx)
+                .children(self.sort_button(ink, cx)),
+        )
     }
+}
+
+fn sort_invocation(id: CommandId) -> Invocation {
+    id.spec()
+        .invocation(None)
+        .expect("page sort takes no argument")
 }
 
 fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {

@@ -35,6 +35,38 @@ fn command_rows(ledger: &Table) -> BTreeMap<&str, &Table> {
 }
 
 #[test]
+fn mvp_sort_commands_expose_only_entry_filename_and_toggle() {
+    for (name, command) in [
+        ("ToggleSortMode", CommandId::TogglePageSort),
+        ("SetSortModeEntry", CommandId::SortPagesByEntry),
+        ("SetSortModeFileName", CommandId::SortPagesByName),
+    ] {
+        assert!(matches!(
+            resolve_neeview(name).unwrap(),
+            LegacyResolution::Command { base: LegacyName::Registered { id, .. }, .. }
+                if id == command
+        ));
+    }
+    for name in [
+        "SetSortModeFileNameDescending",
+        "SetSortModeTimeStamp",
+        "SetSortModeTimeStampDescending",
+        "SetSortModeSize",
+        "SetSortModeSizeDescending",
+        "SetSortModeEntryDescending",
+        "SetSortModeRandom",
+    ] {
+        assert!(matches!(
+            resolve_neeview(name).unwrap(),
+            LegacyResolution::Command {
+                base: LegacyName::Disposed { .. },
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
 fn neeview_command_names_resolve_or_have_an_explicit_disposition() {
     let ledger = ledger();
     let rows = command_rows(&ledger);
