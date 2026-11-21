@@ -7,7 +7,7 @@
 
 use std::num::NonZeroUsize;
 
-use lt_core::geom::{Affine, Point};
+use lt_core::geom::{Affine, Point, Rect, ceil_clamped, floor_clamped};
 use lt_core::pyramid::{Pyramid, TileKey};
 
 use crate::image::{Bgra8Image, pixel_offset};
@@ -35,6 +35,11 @@ pub trait Texels: Sync {
     /// neighbours, each clamped to the level edge. `None` when the texel's
     /// tile is not resident.
     fn quad(&self, x: u32, y: u32) -> Option<[[u8; 4]; 4]>;
+
+    /// The exact texel at `(x, y)`.
+    fn texel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        self.quad(x, y).map(|quad| quad[0])
+    }
 }
 
 impl Texels for Bgra8Image {
@@ -152,30 +157,39 @@ pub fn compose(
     job: &Composition,
     threads: NonZeroUsize,
 ) -> ComposeStats {
+    let missing = bands(out, threads, |band, width, first_row| {
+        compose_band(band, width, first_row, source, job)
+    });
+    ComposeStats { missing }
+}
+
+pub(crate) fn bands(
+    out: &mut Bgra8Image,
+    threads: NonZeroUsize,
+    draw: impl Fn(&mut [u8], u32, u32) -> u64 + Sync,
+) -> u64 {
     let width = out.width();
     let row_bytes = pixel_offset(width, 0, 1);
     if row_bytes == 0 || out.height() == 0 {
-        return ComposeStats::default();
+        return 0;
     }
     let rows_per_band = out
         .height()
         .div_ceil(u32::try_from(threads.get()).unwrap_or(u32::MAX));
     let band_bytes = row_bytes * usize::try_from(rows_per_band).expect("rows fit usize");
-    let missing = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
+        let draw = &draw;
         let bands: Vec<_> = out
             .as_bytes_mut()
             .chunks_mut(band_bytes)
             .zip((0..).step_by(usize::try_from(rows_per_band).expect("rows fit usize")))
-            .map(|(band, first_row)| {
-                scope.spawn(move || compose_band(band, width, first_row, source, job))
-            })
+            .map(|(band, first_row)| scope.spawn(move || draw(band, width, first_row)))
             .collect();
         bands
             .into_iter()
             .map(|band| band.join().expect("compositor band panicked"))
             .sum()
-    });
-    ComposeStats { missing }
+    })
 }
 
 fn compose_band(
@@ -193,7 +207,8 @@ fn compose_band(
         decode(job.background[2]) * bg_alpha,
         bg_alpha,
     ];
-    let (w, h) = (f64::from(source.width()), f64::from(source.height()));
+    let extent = Rect::from_size(f64::from(source.width()), f64::from(source.height()));
+    let bounds = SampleBounds::new(extent, extent, source.width(), source.height());
     let map = job.device_to_level;
     let mut missing = 0;
     for (row, pixels) in (first_row..).zip(band.chunks_exact_mut(pixel_offset(width, 0, 1))) {
@@ -202,24 +217,93 @@ fn compose_band(
             // Direct evaluation, not accumulation, so ties resolve identically
             // however the output is split.
             let p = map.apply(Point::new(f64::from(column) + 0.5, y));
-            let sample = if p.x >= 0.0 && p.y >= 0.0 && p.x < w && p.y < h {
-                match job.filter {
-                    Filter::Nearest => nearest(source, p),
-                    Filter::Bilinear => bilinear(source, p),
-                }
-            } else {
-                Some([0.0; 4])
-            };
-            let premultiplied = sample.unwrap_or_else(|| {
+            let premultiplied = sample(source, bounds, p, job.filter).unwrap_or_else(|| {
                 missing += 1;
                 [0.0; 4]
             });
-            let cover = 1.0 - premultiplied[3];
-            let mixed: [f32; 4] = std::array::from_fn(|i| premultiplied[i] + background[i] * cover);
+            let mixed = over(premultiplied, background);
             out.copy_from_slice(&unpremultiply_encode(mixed));
         }
     }
     missing
+}
+
+/// Sampling interface for the reference compositor and its band-local cache.
+pub(crate) trait Samples {
+    fn sample_texel(&self, x: u32, y: u32) -> Option<[u8; 4]>;
+    fn sample_quad(&self, x: u32, y: u32) -> Option<[[u8; 4]; 4]>;
+}
+
+impl<T: Texels> Samples for T {
+    fn sample_texel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        self.texel(x, y)
+    }
+
+    fn sample_quad(&self, x: u32, y: u32) -> Option<[[u8; 4]; 4]> {
+        self.quad(x, y)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SampleBounds {
+    clip: Rect,
+    centres: Rect,
+    width: u32,
+    height: u32,
+}
+
+impl SampleBounds {
+    pub(crate) fn new(clip: Rect, extent: Rect, width: u32, height: u32) -> Self {
+        let range = |min: f64, max: f64, natural_end: f64, size: u32| {
+            let first = ceil_clamped(min - 0.5, size);
+            // The last coarse texel can overhang its natural image edge.
+            // Its replicated pixels remain part of the reconstruction.
+            let end = if max == natural_end {
+                size
+            } else {
+                ceil_clamped(max - 0.5, size)
+            };
+            if first < end {
+                (f64::from(first), f64::from(end - 1))
+            } else {
+                let texel = floor_clamped(f64::midpoint(min, max), size.saturating_sub(1));
+                (f64::from(texel), f64::from(texel))
+            }
+        };
+        let (x0, x1) = range(clip.min.x, clip.max.x, extent.max.x, width);
+        let (y0, y1) = range(clip.min.y, clip.max.y, extent.max.y, height);
+        Self {
+            clip,
+            centres: Rect::new(x0, y0, x1, y1),
+            width,
+            height,
+        }
+    }
+}
+
+pub(crate) fn sample(
+    source: &impl Samples,
+    bounds: SampleBounds,
+    p: Point,
+    filter: Filter,
+) -> Option<[f32; 4]> {
+    let clip = bounds.clip;
+    if !(p.x >= clip.min.x && p.y >= clip.min.y && p.x < clip.max.x && p.y < clip.max.y) {
+        return Some([0.0; 4]);
+    }
+    match filter {
+        Filter::Nearest => {
+            let x = floor_clamped(p.x, bounds.width - 1);
+            let y = floor_clamped(p.y, bounds.height - 1);
+            source.sample_texel(x, y).map(premultiply)
+        }
+        Filter::Bilinear => bilinear(source, bounds, p),
+    }
+}
+
+pub(crate) fn over(foreground: [f32; 4], background: [f32; 4]) -> [f32; 4] {
+    let cover = 1.0 - foreground[3];
+    std::array::from_fn(|i| foreground[i] + background[i] * cover)
 }
 
 fn premultiply(texel: [u8; 4]) -> [f32; 4] {
@@ -232,22 +316,15 @@ fn premultiply(texel: [u8; 4]) -> [f32; 4] {
     ]
 }
 
-fn nearest(source: &impl Texels, p: Point) -> Option<[f32; 4]> {
-    let x = lt_core::geom::floor_clamped(p.x, source.width() - 1);
-    let y = lt_core::geom::floor_clamped(p.y, source.height() - 1);
-    source.quad(x, y).map(|quad| premultiply(quad[0]))
-}
-
 #[allow(clippy::cast_possible_truncation)] // Weights narrow to the f32 working precision.
-fn bilinear(source: &impl Texels, p: Point) -> Option<[f32; 4]> {
-    let (sx, sy) = (p.x - 0.5, p.y - 0.5);
-    let (fx0, fy0) = (sx.floor(), sy.floor());
-    let x = lt_core::geom::floor_clamped(fx0, source.width() - 1);
-    let y = lt_core::geom::floor_clamped(fy0, source.height() - 1);
-    // Before the first texel centre the left/top tap is the edge itself.
-    let fx = if fx0 < 0.0 { 0.0 } else { (sx - fx0) as f32 };
-    let fy = if fy0 < 0.0 { 0.0 } else { (sy - fy0) as f32 };
-    let quad = source.quad(x, y)?.map(premultiply);
+fn bilinear(source: &impl Samples, bounds: SampleBounds, p: Point) -> Option<[f32; 4]> {
+    let sx = (p.x - 0.5).clamp(bounds.centres.min.x, bounds.centres.max.x);
+    let sy = (p.y - 0.5).clamp(bounds.centres.min.y, bounds.centres.max.y);
+    let x = floor_clamped(sx, bounds.width - 1);
+    let y = floor_clamped(sy, bounds.height - 1);
+    let fx = (sx - f64::from(x)) as f32;
+    let fy = (sy - f64::from(y)) as f32;
+    let quad = source.sample_quad(x, y)?.map(premultiply);
     Some(std::array::from_fn(|i| {
         let top = quad[0][i] + (quad[1][i] - quad[0][i]) * fx;
         let bottom = quad[2][i] + (quad[3][i] - quad[2][i]) * fx;

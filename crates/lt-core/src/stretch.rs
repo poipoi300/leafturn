@@ -3,7 +3,7 @@
 //! Follows NeeView 46.3's ContentSizeCalculator, PageFrame and
 //! ViewPropertyControl at commit 686a433.
 
-use crate::geom::Rect;
+use crate::{geom::Rect, view_transform::rotation};
 
 /// How a frame is sized against the viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,14 +138,17 @@ impl Default for StretchPolicy {
 }
 
 impl StretchPolicy {
-    fn scale(self, width: f64, height: f64, viewport: Rect) -> f64 {
-        let x = viewport.width() / width;
-        let y = viewport.height() / height;
+    fn scale(self, width: f64, height: f64, viewport: Rect, angle: f64) -> f64 {
+        let bounds = rotation(angle).map_rect_bounds(&Rect::from_size(width, height));
+        let x = viewport.width() / bounds.width();
+        let y = viewport.height() / bounds.height();
         let mut scale = match self.mode {
             StretchMode::ActualSize => return 1.0,
             StretchMode::Fit => x.min(y),
             StretchMode::Fill => x.max(y),
-            StretchMode::MatchArea => (x * y).sqrt(),
+            StretchMode::MatchArea => {
+                (viewport.width() * viewport.height() / (width * height)).sqrt()
+            }
             StretchMode::FitHeight => y,
             StretchMode::FitWidth => x,
         };
@@ -191,7 +194,8 @@ impl StretchPolicy {
             left,
             right,
             width,
-            scale: self.scale(width, h, canvas),
+            scale: self.scale(width, h, canvas, 0.0),
+            automatic_angle: 0.0,
             height: h,
             overlap,
             canvas,
@@ -209,6 +213,7 @@ pub struct StretchFrame {
     scale: f64,
     height: f64,
     overlap: f64,
+    automatic_angle: f64,
     canvas: Rect,
     policy: StretchPolicy,
 }
@@ -220,14 +225,37 @@ impl StretchFrame {
         self.canvas
     }
 
+    /// Size of the equal-height spread before stretch and auto-rotation.
+    #[must_use]
+    pub fn content_bounds(self) -> Rect {
+        Rect::from_size(self.width, self.height)
+    }
+
+    /// Recomputes the base stretch with the frame's intrinsic quarter-turn.
+    #[must_use]
+    pub fn with_auto_rotation(mut self, degrees: f64) -> Self {
+        self.automatic_angle = degrees;
+        self.scale = self
+            .policy
+            .scale(self.width, self.height, self.canvas, degrees);
+        self
+    }
+
     /// The relative view transform requested by NeeView's ViewScaleStretch.
     /// The frame has already been stretched, and base scale is a separate transform.
     #[must_use]
     pub fn refit_scale(self) -> f64 {
+        self.refit_scale_at(0.0)
+    }
+
+    /// Refit with the combined auto and manual angle.
+    #[must_use]
+    pub fn refit_scale_at(self, angle: f64) -> f64 {
         self.policy.scale(
             self.width * self.scale,
             self.height * self.scale,
             self.canvas,
+            self.automatic_angle + angle,
         )
     }
 
