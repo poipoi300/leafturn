@@ -218,7 +218,9 @@ the Windows captures of #19 (replayed under #80).
 - **Windows and macOS.** `FileSource::seek_class` for UNC paths, remote drive letters and `MNT_LOCAL` compiles on
   both targets and never ran; the kernel-blocked lane is Unix only (the socket pair): #99.
 - **Quarantine is per volume.** A ZIP on a mount and a loose file on the same mount share one verdict and one
-  per-mount cap of two stuck workers (a read-slot class is not a mount). Two mounts that the OS gives one volume
+  per-mount cap of two stuck workers (a read-slot class is not a mount). The cap holds from the first quarantine on;
+  before it each class fills its own slots, so up to three reads (one serial, two local) of a volume that has both
+  can be in flight, and stuck, at once. Two mounts that the OS gives one volume
   identity are treated as one.
 - **Verified cold NVMe.** `drop_caches` was not available and residency was not checked.
 - **NeeView on a share:** needs the Windows captures of #19 (and the replay of #80).
