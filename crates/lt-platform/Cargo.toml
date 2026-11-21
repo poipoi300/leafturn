@@ -9,5 +9,8 @@ publish.workspace = true
 thiserror = "2"
 url = "2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_UI_WindowsAndMessaging"] }
+
 [lints]
 workspace = true

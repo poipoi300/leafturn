@@ -1143,6 +1143,19 @@ impl PanZoom {
         self.adjust(context.preferences, transform, context.geometry);
     }
 
+    /// Scroll-then-turn on a frame with nothing to scroll, such as one whose
+    /// pages failed to load. It ends at once, but waits for the same pause
+    /// between page breaks as any frame's end does.
+    pub fn scroll_failed(&mut self, params: &ScrollPageParams, now: Duration) -> ScrollOutcome {
+        let limited = self.limiter.is_limited(now, params.stop);
+        self.limiter.reset(now);
+        if limited {
+            ScrollOutcome::Held
+        } else {
+            ScrollOutcome::Turn
+        }
+    }
+
     /// Scroll-then-turn (`NextScrollPage` and `PrevScrollPage`).
     pub fn scroll_page(
         &mut self,

@@ -1092,6 +1092,24 @@ fn held_scrolls_wait_at_line_and_page_breaks() {
 }
 
 #[test]
+fn a_frame_with_nothing_to_scroll_still_waits_between_page_breaks() {
+    let ms = Duration::from_millis;
+    let held = ScrollPageParams {
+        stop: ms(300),
+        ..params(ScrollPattern::NType)
+    };
+    let mut state = PanZoom::new(&TransformPreferences::default(), Duration::ZERO);
+    assert_eq!(state.scroll_failed(&held, ms(10_000)), ScrollOutcome::Turn);
+    assert_eq!(state.scroll_failed(&held, ms(10_042)), ScrollOutcome::Held);
+    // Every command restarts the pause.
+    assert_eq!(state.scroll_failed(&held, ms(10_300)), ScrollOutcome::Held);
+    assert_eq!(state.scroll_failed(&held, ms(10_700)), ScrollOutcome::Turn);
+    // With no pause configured nothing waits.
+    let free = params(ScrollPattern::NType);
+    assert_eq!(state.scroll_failed(&free, ms(10_701)), ScrollOutcome::Turn);
+}
+
+#[test]
 fn zoom_and_scroll_commands_are_pure_functions_of_their_inputs() {
     // The same inputs produce the same state, so a replay reproduces a read.
     let run = || {

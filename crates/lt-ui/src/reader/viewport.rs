@@ -17,7 +17,8 @@ use lt_core::{
 use super::{Command, ReaderView, transforms::Transforms};
 
 /// A wheel notch is 120 rotation units. Wayland and X11 report a notch as
-/// three lines, and a pixel delta counts as one unit per pixel.
+/// three lines, Windows as the user's scroll-lines setting, and a pixel delta
+/// counts as one unit per pixel.
 const UNITS_PER_LINE: f64 = 40.0;
 
 /// The most notches one event can turn. A backend that reports a whole
@@ -26,20 +27,33 @@ const MAX_NOTCHES: u32 = 8;
 
 /// Wheel rotation in 120-unit notches' worth of units.
 ///
-/// GPUI's Windows backend reports a notch as the user's scroll-lines setting,
-/// which can be one line, many, or a whole screen, so there each event with
-/// any rotation counts as exactly one notch in its direction.
-pub(super) fn wheel_units(delta: ScrollDelta, one_notch_per_event: bool) -> f64 {
-    match delta {
-        ScrollDelta::Lines(lines) if one_notch_per_event => {
-            if lines.y == 0.0 {
+/// `setting` is the lines a notch scrolls under the user's setting where the
+/// platform multiplies by it before GPUI reports the event, which this
+/// undoes: a fractional notch from a high-resolution wheel then accumulates
+/// like NeeView's raw rotation. Elsewhere a notch is three lines.
+pub(super) fn wheel_units(delta: ScrollDelta, setting: Option<u32>) -> f64 {
+    match (delta, setting) {
+        (ScrollDelta::Lines(lines), Some(setting)) => {
+            // A zero setting turns wheel scrolling off.
+            if setting == 0 {
                 0.0
             } else {
-                f64::from(lines.y.signum()) * f64::from(WheelNotches::NOTCH)
+                f64::from(lines.y) * f64::from(WheelNotches::NOTCH) / f64::from(setting)
             }
         }
-        ScrollDelta::Lines(lines) => f64::from(lines.y) * UNITS_PER_LINE,
-        ScrollDelta::Pixels(pixels) => f64::from(f32::from(pixels.y)),
+        (ScrollDelta::Lines(lines), None) => f64::from(lines.y) * UNITS_PER_LINE,
+        (ScrollDelta::Pixels(pixels), _) => f64::from(f32::from(pixels.y)),
+    }
+}
+
+/// The scroll-then-turn command's settings in device pixels.
+fn scroll_params(page: lt_command::ScrollPage, window: &Window) -> ScrollPageParams {
+    ScrollPageParams {
+        pattern: page.pattern,
+        fraction: page.fraction.clamp(0.1, 1.0),
+        end_margin: page.end_margin.max(0.0) * f64::from(window.scale_factor()),
+        stop: Duration::try_from_secs_f64(page.stop_seconds).unwrap_or_default(),
+        stop_at: page.stop_at,
     }
 }
 
@@ -148,13 +162,7 @@ impl ReaderView {
                 } else {
                     Turn::Previous
                 };
-                let params = ScrollPageParams {
-                    pattern: page.pattern,
-                    fraction: page.fraction.clamp(0.1, 1.0),
-                    end_margin: page.end_margin.max(0.0) * f64::from(window.scale_factor()),
-                    stop: Duration::try_from_secs_f64(page.stop_seconds).unwrap_or_default(),
-                    stop_at: page.stop_at,
-                };
+                let params = scroll_params(page, window);
                 let before = transforms.manual.offset();
                 let outcome = transforms.pan_zoom.scroll_page(
                     context,
@@ -205,7 +213,16 @@ impl ReaderView {
         if self.transforms.awaiting_turn {
             return Some(false);
         }
-        if self.can_turn(turn, TurnUnit::Frame)
+        let Some(Argument::ScrollPage(page)) = command.argument() else {
+            return Some(false);
+        };
+        let now = self.transforms.now();
+        let outcome = self
+            .transforms
+            .pan_zoom
+            .scroll_failed(&scroll_params(page, window), now);
+        if outcome == ScrollOutcome::Turn
+            && self.can_turn(turn, TurnUnit::Frame)
             && self.queue_navigation(Command::Turn(turn, TurnUnit::Frame), window, cx)
         {
             self.transforms.awaiting_turn = true;
@@ -261,7 +278,7 @@ impl ReaderView {
         {
             return;
         }
-        let units = wheel_units(event.delta, cfg!(windows));
+        let units = wheel_units(event.delta, lt_platform::wheel_scroll_lines());
         let now = self.transforms.now();
         let notches = self.transforms.wheel.count_scaled(units, now);
         cx.stop_propagation();

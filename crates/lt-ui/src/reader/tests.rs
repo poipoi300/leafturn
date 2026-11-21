@@ -2809,6 +2809,12 @@ mod viewport {
         // A backend that reports a screen per notch cannot flip through the book.
         notches(&mut one, 1_000_000);
         assert!(one.read(|view, _| indices(view)).len() == 1);
+        // Zooming with the right button held shows the cap: eight steps.
+        one.simulate_mouse_down(point(px(300.0), px(250.0)), MouseButton::Right);
+        let before = scale(&one);
+        notches(&mut one, 1_000_000);
+        let expected = before * 1.2_f64.powi(8);
+        assert!((scale(&one) - expected).abs() < 1e-9, "eight zoom steps");
     }
 
     #[test]
@@ -3003,20 +3009,34 @@ mod viewport {
     }
 
     #[test]
-    fn wheel_units_do_not_trust_a_scroll_lines_setting_where_it_is_reported() {
+    fn wheel_units_undo_the_platforms_scroll_lines_setting() {
         use super::super::viewport::wheel_units;
         use gpui_kit::{ScrollDelta, point};
+        use lt_core::pan_zoom::WheelNotches;
         let lines = |y| ScrollDelta::Lines(point(0.0, y));
-        assert_eq!(wheel_units(lines(3.0), false), 120.0);
-        assert_eq!(wheel_units(lines(-3.0), false), -120.0);
-        // With one notch per event the setting, however large, is ignored.
-        for setting in [1.0, 3.0, 6.0, 4000.0] {
-            assert_eq!(wheel_units(lines(setting), true), 120.0);
-            assert_eq!(wheel_units(lines(-setting), true), -120.0);
+        // Without a setting a notch is three lines.
+        assert_eq!(wheel_units(lines(3.0), None), 120.0);
+        assert_eq!(wheel_units(lines(-3.0), None), -120.0);
+        // Windows reports raw / 120 * setting, so a whole notch is `setting`
+        // lines whatever the setting: one, three, six or a page.
+        for setting in [1_u32, 3, 6, u32::MAX] {
+            let notch = setting as f32;
+            assert!((wheel_units(lines(notch), Some(setting)) - 120.0).abs() < 1e-3);
+            assert!((wheel_units(lines(-notch), Some(setting)) + 120.0).abs() < 1e-3);
         }
-        assert_eq!(wheel_units(lines(0.0), true), 0.0);
+        assert_eq!(wheel_units(lines(5.0), Some(0)), 0.0);
+        // A high-resolution wheel sends quarter notches. Four of them make
+        // one notch, as NeeView's accumulated rotation does.
+        let mut wheel = WheelNotches::default();
+        let counts: Vec<i32> = (0..4)
+            .map(|i| {
+                let units = wheel_units(lines(0.75), Some(3));
+                wheel.count_scaled(units, std::time::Duration::from_millis(100 * i))
+            })
+            .collect();
+        assert_eq!(counts, [0, 0, 0, 1]);
         assert_eq!(
-            wheel_units(ScrollDelta::Pixels(point(px(0.0), px(-42.0))), false),
+            wheel_units(ScrollDelta::Pixels(point(px(0.0), px(-42.0))), None),
             -42.0
         );
     }
@@ -3284,7 +3304,9 @@ mod viewport {
         window.draw();
         assert!(run(&mut window, "ViewScaleUp", None));
         assert_eq!(scale(&window), 1.2);
-        // A turn at the book's start publishes the same frame again.
+        // A turn at the book's start publishes the same frame again, which
+        // neither refits nor replays the page-move animation.
+        let revision = window.read(|view, _| view.frame_revision);
         window.simulate_keystroke("pageup");
         for _ in 0..3 {
             app.run_until_parked();
@@ -3292,6 +3314,7 @@ mod viewport {
         }
         assert_eq!(window.read(|view, _| indices(view)), [0]);
         assert_eq!(scale(&window), 1.2);
+        assert_eq!(window.read(|view, _| view.frame_revision), revision);
     }
 
     #[test]
@@ -3332,5 +3355,51 @@ mod viewport {
             window.read(|view, _| view.transforms.manual.offset()),
             lt_core::geom::Point::default()
         );
+    }
+
+    #[test]
+    fn a_damaged_page_waits_between_page_breaks_like_any_other() {
+        use lt_command::{LineBreakStop, ScrollPage, ScrollPattern};
+        let pause = ScrollPage {
+            reversible: true,
+            pattern: ScrollPattern::NType,
+            fraction: 1.0,
+            end_margin: 10.0,
+            stop_seconds: 0.3,
+            stop_at: LineBreakStop::Page,
+            pages_as_one: false,
+        };
+        let mut app = TestApp::new();
+        let mut window = open_scheduled(
+            &mut app,
+            ScheduledTestBook {
+                bad_page: Some(1),
+                ..Default::default()
+            },
+            TransformPreferences::default(),
+        );
+        let position = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| view.frame.unwrap().0.first())
+        };
+        let step = |app: &mut TestApp, window: &mut TestAppWindow<ReaderView>| {
+            assert!(run(
+                window,
+                "NextScrollPage",
+                Some(Argument::ScrollPage(pause))
+            ));
+            for _ in 0..3 {
+                app.run_until_parked();
+                window.draw();
+            }
+        };
+        // The pause counts from the reader's start, so let it pass first.
+        std::thread::sleep(Duration::from_millis(350));
+        step(&mut app, &mut window);
+        assert_eq!(position(&window), 1);
+        step(&mut app, &mut window);
+        assert_eq!(position(&window), 1, "the damaged page's end waits too");
+        std::thread::sleep(Duration::from_millis(350));
+        step(&mut app, &mut window);
+        assert_eq!(position(&window), 2);
     }
 }
