@@ -3526,9 +3526,9 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
     use gpui_kit::{HeadlessAppContext, NoopTextSystem, size};
     use lt_core::{atlas_budget::AtlasLimits, pan_zoom::Direction};
 
-    if !cfg!(target_os = "linux") {
-        return;
-    }
+    // The pixel readback needs the Linux headless renderer; every other
+    // assertion runs on all lanes.
+    let readback = cfg!(target_os = "linux");
     // A cap two windows' facing views fit under with room to spare, and an
     // allowance of one sprite per window at the start of a frame.
     let limits = AtlasLimits {
@@ -3540,7 +3540,13 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
         let mut app = HeadlessAppContext::with_platform(
             Arc::new(NoopTextSystem::new()),
             Arc::new(()),
-            gpui_kit::platform::current_headless_renderer,
+            move || {
+                if readback {
+                    gpui_kit::platform::current_headless_renderer()
+                } else {
+                    Ok(None)
+                }
+            },
         );
         app.update(|cx| cx.set_reduce_motion(true));
         // 1200 × 720 device pixels, whole in logical pixels at both scales.
@@ -3626,6 +3632,9 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
                         }
                     })
                     .unwrap();
+                if !readback {
+                    continue;
+                }
                 let shot = app.capture_screenshot((*window).into()).unwrap();
                 let (found, holes) = holes_in_pages(&shot, bg, toolbar, (1200, 720));
                 assert_eq!(found, pages, "{what} at {scale}: pages on screen");

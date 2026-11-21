@@ -182,7 +182,9 @@ pub(crate) fn steps(
                 due.push((at, Step::ActualSize));
             }
             // Motion ends with the last step down, and the rest is timed from it.
-            if within == across + down - 1 {
+            // The last row only re-fits the page: no motion ends there, so
+            // there is no rest to time and no paint to wait for.
+            if within == across + down - 1 && !last_row {
                 due.push((at, Step::Rest));
             }
         }
@@ -271,8 +273,6 @@ struct Totals {
     commands: Vec<Instant>,
     /// Rests begun and not yet refined.
     rests: Vec<Instant>,
-    /// Whether the last paint had every visible tile at detail.
-    refined: bool,
 }
 
 /// What one second of a window's paints added to the totals.
@@ -298,20 +298,19 @@ impl Totals {
             for at in self.commands.drain(..answered) {
                 latencies.input_to_paint.push(millis(frame.at - at));
             }
+            // A rest is answered by the first paint at or after it that has
+            // every visible tile at detail: the last step's own paint counts
+            // only if it is already refined.
             let refined = frame.missing_detail == 0;
             let begun = self.rests.partition_point(|&at| at <= frame.at);
             let waiting: Vec<_> = self.rests.drain(..begun).collect();
             for at in waiting {
-                // A view already refined when it rests waited for nothing.
-                if self.refined {
-                    latencies.refine_after_rest.push(0.0);
-                } else if refined {
+                if refined {
                     latencies.refine_after_rest.push(millis(frame.at - at));
                 } else {
                     self.rests.insert(0, at);
                 }
             }
-            self.refined = refined;
         }
         self.exposures
             .extend(report.latencies.iter().copied().map(millis));
@@ -684,6 +683,11 @@ mod tests {
         let end = SETTLE + ms(u64::try_from(cycle * 20).unwrap());
         let all = steps(ReaderScenario::Pan, SETTLE, end, PAN);
         assert!(all.windows(2).any(|w| w == [Step::Fit, Step::ActualSize]));
+        let rests = all.iter().filter(|step| **step == Step::Rest).count();
+        assert_eq!(
+            rests, 19,
+            "twenty legs, and the one that re-fits has no rest"
+        );
     }
 
     #[test]
@@ -758,7 +762,11 @@ mod tests {
             frames: vec![frame(start + ms(100), 0)],
             ..AtlasReport::default()
         });
-        assert_eq!(later.refine_after_rest, [0.0], "already refined at rest");
+        assert_eq!(
+            later.refine_after_rest,
+            [5.0],
+            "the first refined paint after the rest answers it"
+        );
         assert_eq!(totals.frames, 4);
         assert_eq!(totals.exposures, [40.0]);
         assert_eq!((totals.max_upload, totals.deferred), (1 << 20, 8));
@@ -771,6 +779,27 @@ mod tests {
         ] {
             assert!(line.contains(field), "{field} in {line}");
         }
+    }
+
+    #[test]
+    fn a_view_refined_before_its_last_step_is_not_refined_at_rest_until_a_paint_says_so() {
+        let start = Instant::now();
+        let mut totals = Totals::default();
+        // Refined at 5 ms; the last step and the rest both come at 10 ms and
+        // the paint answering the step at 15 ms is missing three tiles.
+        let before = totals.add(&AtlasReport {
+            frames: vec![frame(start + ms(5), 0)],
+            ..AtlasReport::default()
+        });
+        assert!(before.refine_after_rest.is_empty());
+        totals.commands.push(start + ms(10));
+        totals.rests.push(start + ms(10));
+        let answered = totals.add(&AtlasReport {
+            frames: vec![frame(start + ms(15), 3), frame(start + ms(40), 0)],
+            ..AtlasReport::default()
+        });
+        assert_eq!(answered.input_to_paint, [5.0]);
+        assert_eq!(answered.refine_after_rest, [30.0]);
     }
 
     #[test]

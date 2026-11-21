@@ -128,6 +128,12 @@ impl AtlasBudget {
             .used = used;
     }
 
+    /// The upload credit in bytes, negative while the process is in debt.
+    #[must_use]
+    pub fn credit_bytes(&self) -> i128 {
+        self.credit
+    }
+
     /// Bytes every holder reports, in total.
     #[must_use]
     pub fn tracked_bytes(&self) -> u64 {
@@ -160,9 +166,11 @@ impl AtlasBudget {
     }
 
     /// Brings the upload credit up to `now`, the time since any fixed start.
-    /// It never decreases, so an early call is ignored.
+    /// The clock it keeps never runs backwards, so an earlier reading is
+    /// ignored and earns nothing.
     fn refill(&mut self, now: Duration) {
-        let last = self.refilled.replace(now).unwrap_or(now);
+        let last = self.refilled.unwrap_or(now);
+        self.refilled = Some(last.max(now));
         let elapsed = now.saturating_sub(last);
         let per_frame = i128::from(self.limits.upload_bytes_per_frame);
         let earned = per_frame * i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX)
@@ -413,11 +421,13 @@ mod tests {
     }
 
     #[test]
-    fn an_earlier_clock_reading_earns_nothing() {
+    fn an_earlier_clock_reading_earns_nothing_and_does_not_rewind_the_clock() {
         let mut budget = AtlasBudget::new(PACED);
         budget.enrol(1, 10);
         budget.begin_upload(1, FRAME * 10);
         assert_eq!(budget.begin_upload(1, FRAME), 8 << 20);
+        // One frame later than the latest reading earns one frame, not ten.
+        assert_eq!(budget.begin_upload(1, FRAME * 11) >> 20, 8);
     }
 
     #[test]

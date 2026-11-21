@@ -466,6 +466,12 @@ impl SharedAtlas {
         self.budget.borrow().limits()
     }
 
+    /// The upload credit in bytes, negative while uploads are ahead of it.
+    #[must_use]
+    pub fn credit_bytes(&self) -> i128 {
+        self.budget.borrow().credit_bytes()
+    }
+
     fn enrol(&self, window: u64) -> Membership {
         let holder = self.holders.get();
         self.holders.set(holder + 1);
@@ -1695,5 +1701,55 @@ mod scheduled_tests {
                 .iter()
                 .all(|frame| frame.uncovered_detail == 0)
         );
+    }
+
+    #[test]
+    fn a_level_given_up_stays_given_up_until_the_finer_one_fits_with_margin() {
+        // A 6 MiB share holds 4.8 tiles. A 600 px view at 100% covers 6 level-0
+        // tiles around x = 800 and 4 around x = 510: four fit the first rule
+        // but not the 3.6 a holder needs to return to a level it gave up.
+        let limits = AtlasLimits {
+            tracked_bytes: 6 << 20,
+            upload_bytes_per_frame: 32 << 20,
+        };
+        let mut page = Budgeted::new(limits, 6120, camera_at(510.0, 510.0));
+        page.draw(12);
+        let level = |page: &mut Budgeted| page.report().frames.last().unwrap().level;
+        assert_eq!(
+            level(&mut page),
+            0,
+            "four tiles fit before anything is given up"
+        );
+        page.look(camera_at(800.0, 510.0));
+        page.draw(12);
+        assert_eq!(level(&mut page), 1, "six tiles do not");
+        page.look(camera_at(510.0, 510.0));
+        page.draw(12);
+        assert_eq!(level(&mut page), 1, "four tiles are not enough to return");
+    }
+
+    #[test]
+    fn a_paint_charges_what_it_uploads_against_the_shared_credit() {
+        // The credit ceiling is 256 KiB, and the first sprite a paint uploads
+        // is 1 MiB however small the allowance, so the credit must go into debt
+        // and the next paints must get the floor.
+        let limits = AtlasLimits {
+            tracked_bytes: 64 << 20,
+            upload_bytes_per_frame: 64 << 10,
+        };
+        let mut page = Budgeted::new(limits, 2040, camera_at(1020.0, 1020.0));
+        loop {
+            page.draw(1);
+            if page.report().frames.iter().any(|frame| frame.uploads > 0) {
+                break;
+            }
+        }
+        assert!(
+            page.shared.credit_bytes() < 0,
+            "uploads are charged to the credit"
+        );
+        page.draw(1);
+        let next = page.report();
+        assert_eq!(next.frames[0].allowance, limits.upload_bytes_per_frame);
     }
 }
