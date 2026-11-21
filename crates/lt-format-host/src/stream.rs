@@ -1826,6 +1826,7 @@ mod tests {
     #[test]
     fn a_worker_master_stream_waits_for_the_workers_position_then_follows_it() {
         let (ours, theirs) = UnixStream::pair().unwrap();
+        let (report_clock, wait_to_report) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let channel = Channel::new(theirs);
             let _ = channel.recv::<StreamHost>(None).unwrap();
@@ -1856,8 +1857,7 @@ mod tests {
                 channel.recv::<StreamHost>(None).unwrap().0,
                 StreamHost::Play
             );
-            // A position from before the play is ignored; one after starts
-            // the clock at the worker's time.
+            wait_to_report.recv().unwrap();
             let clock = |generation, media_us| StreamWorker::Clock {
                 generation,
                 media_us,
@@ -1874,6 +1874,7 @@ mod tests {
         session.play().unwrap();
         // Not running until the worker reports.
         assert_eq!(session.clock_us(), 0);
+        report_clock.send(()).unwrap();
         eventually("the worker's clock", || session.clock_us() >= 5_000_000);
         // A report for another generation never moves it.
         std::thread::sleep(Duration::from_millis(20));
