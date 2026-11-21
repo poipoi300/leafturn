@@ -731,6 +731,9 @@ fn admit(
         && !scheduler.is_resident(&key)
     {
         hint.waiting.insert(id);
+        if scheduler.promote_waiting(id, &key, &demand) {
+            return;
+        }
         let bytes = hint.bytes;
         scheduler.cancel(id, &key);
         notices.notify(
@@ -744,7 +747,14 @@ fn admit(
         return;
     }
     match scheduler.subscribe(id, key.clone(), demand, work) {
-        Subscription::Waiting | Subscription::Stale => {}
+        Subscription::Waiting => {
+            if let ResourceKey::Page(page) = &key
+                && let Some(hint) = notices.hints.pages.get_mut(page)
+            {
+                hint.waiting.insert(id);
+            }
+        }
+        Subscription::Stale => {}
         Subscription::Resident(value) => notices.notify(id, key, Ok(value)),
         Subscription::TooLarge => notices.notify(
             id,
@@ -1008,21 +1018,176 @@ mod tests {
         assert_eq!(pixels.subscribers, [a, b]);
         assert_eq!(pixels.bytes.scratch, 32);
 
-        let next = Subscriber {
-            owner: a.owner,
-            epoch: 1,
-        };
-        notices.hints.retarget(next, std::slice::from_ref(&key));
-        notices.hints.close(b.owner);
+        complete(
+            &mut scheduler,
+            &mut notices,
+            WorkerCompletion {
+                attempt: pixels.attempt,
+                key: key.clone(),
+                bytes: pixels.bytes,
+                result: Err(DecodeFailure::Page("completed".into())),
+            },
+            Duration::ZERO,
+        );
         let ResourceKey::Page(page) = &key else {
             unreachable!()
         };
-        assert_eq!(notices.hints.pages[page].waiting, HashSet::from([next]));
-        notices.notify(
-            next,
-            key.clone(),
-            Err(DecodeFailure::Page("source gone".into())),
+        assert!(!notices.hints.pages.contains_key(page));
+    }
+
+    #[test]
+    fn valid_interests_keep_credit_and_promote_the_running_prefetch() {
+        let mut scheduler = Table::new(Limits::default());
+        let (inbox, _) = async_channel::unbounded();
+        let (send, ready) = async_channel::unbounded();
+        let a = Subscriber { owner: 1, epoch: 0 };
+        let b = Subscriber { owner: 2, epoch: 0 };
+        let mut notices = Notices {
+            hints: CreditHints::default(),
+            windows: HashMap::from([(b.owner, send)]),
+            tiles: HashMap::new(),
+            inbox: inbox.downgrade(),
+        };
+        scheduler.advance(a);
+        scheduler.advance(b);
+        let key = ResourceKey::Page(Arc::new(DecodeKey {
+            source: RootLocator {
+                path: "retry.jpg".into(),
+                stamp: lt_core::locator::FileStamp {
+                    id: None,
+                    size: 1,
+                    links: None,
+                    modified: None,
+                    changed: None,
+                },
+            },
+            member: None,
+            provider: "image@1".into(),
+            name: "retry.jpg".into(),
+            quality: Quality::Preview,
+        }));
+        let occupied = ResourceKey::Page(Arc::new(DecodeKey {
+            source: RootLocator {
+                path: "occupied.jpg".into(),
+                stamp: lt_core::locator::FileStamp {
+                    id: None,
+                    size: 1,
+                    links: None,
+                    modified: None,
+                    changed: None,
+                },
+            },
+            member: None,
+            provider: "image@1".into(),
+            name: "occupied.jpg".into(),
+            quality: Quality::Preview,
+        }));
+        let request = |key, group, scratch| {
+            (
+                key,
+                Demand {
+                    group,
+                    deadline: Duration::ZERO,
+                    earliest: Duration::ZERO,
+                    after: vec![],
+                    distance: 0,
+                },
+                Work {
+                    data: Arc::new(|_| -> Result<(Pixels, u64), DecodeFailure> {
+                        unreachable!("the test controls completion")
+                    }) as Worker,
+                    device: Device::Serial(0),
+                    service: 0,
+                    cpu: 1,
+                    bytes: Bytes {
+                        input: 1,
+                        scratch,
+                        output: 1,
+                    },
+                },
+            )
+        };
+        let call = |scheduler: &mut Table, notices: &mut Notices, id, (key, demand, work)| {
+            admit(scheduler, notices, id, key, demand, work);
+        };
+        let credit = DecodeCredit {
+            input: 1,
+            scratch: Some(32),
+        };
+        notices.hints.learn(&key, credit, &[a]);
+        call(
+            &mut scheduler,
+            &mut notices,
+            a,
+            request(occupied, Group::VisiblePreview, 24),
         );
+        let blocking = scheduler.dispatch(Duration::ZERO).unwrap();
+        call(
+            &mut scheduler,
+            &mut notices,
+            b,
+            request(key.clone(), Group::VisiblePreview, 32),
+        );
+        assert!(scheduler.dispatch(Duration::ZERO).is_none());
+        notices.hints.close(a.owner);
+        scheduler.close(a.owner);
+        let b = Subscriber {
+            owner: b.owner,
+            epoch: 1,
+        };
+        notices.hints.retarget(b, std::slice::from_ref(&key));
+        scheduler.retarget(b, std::slice::from_ref(&key));
+        call(
+            &mut scheduler,
+            &mut notices,
+            b,
+            request(key.clone(), Group::Imminent, 24),
+        );
+        assert!(
+            matches!(ready.try_recv().unwrap().value, Err(DecodeFailure::Credit { bytes, .. }) if bytes == credit)
+        );
+        scheduler.complete(blocking.attempt, Duration::ZERO, None);
+        assert!(scheduler.dispatch(Duration::ZERO).is_none());
+
+        call(
+            &mut scheduler,
+            &mut notices,
+            b,
+            request(key.clone(), Group::Imminent, 32),
+        );
+        let old = scheduler.dispatch(Duration::ZERO).unwrap();
+        let b = Subscriber {
+            owner: b.owner,
+            epoch: 2,
+        };
+        notices.hints.retarget(b, std::slice::from_ref(&key));
+        scheduler.retarget(b, std::slice::from_ref(&key));
+        call(
+            &mut scheduler,
+            &mut notices,
+            b,
+            request(key.clone(), Group::VisiblePreview, 24),
+        );
+        assert!(!old.cancelled.load(Ordering::Acquire));
+        complete(
+            &mut scheduler,
+            &mut notices,
+            WorkerCompletion {
+                attempt: old.attempt,
+                key: key.clone(),
+                bytes: old.bytes,
+                result: Err(DecodeFailure::Page("original completion".into())),
+            },
+            Duration::ZERO,
+        );
+        let result = ready.try_recv().unwrap();
+        assert_eq!(result.epoch, b.epoch);
+        assert!(
+            matches!(result.value, Err(DecodeFailure::Page(message)) if message == "original completion")
+        );
+        let ResourceKey::Page(page) = &key else {
+            unreachable!()
+        };
         assert!(!notices.hints.pages.contains_key(page));
     }
 }

@@ -497,6 +497,27 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             .speculative = speculative;
     }
 
+    /// Promotes carried work to foreground priority without replacing its lease
+    /// or worker descriptor. Returns false when this subscriber has no job.
+    pub fn promote_waiting(&mut self, id: Subscriber, key: &K, demand: &Demand<K>) -> bool {
+        if !demand.group.foreground() || !self.is_current(id) {
+            return false;
+        }
+        let Some(&row) = self.job_index.get(key) else {
+            return false;
+        };
+        let Some(interest) = self.jobs[row]
+            .subscribers
+            .iter_mut()
+            .find(|entry| entry.id == id)
+        else {
+            return false;
+        };
+        interest.demand = demand.clone();
+        self.reconcile_running(row);
+        true
+    }
+
     /// Adds a demand or updates its priority. Keys must fully describe the
     /// pixels, including revision, provider version and quality.
     pub fn subscribe(
