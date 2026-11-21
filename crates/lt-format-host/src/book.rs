@@ -217,7 +217,10 @@ impl Book {
         if path.is_dir() {
             return Self::open_folder(&path, stills, &FolderOptions::default());
         }
-        let source = Arc::new(FileSource::open(&path)?);
+        let source = Arc::new(FileSource::open_through(
+            &path,
+            archives.zip_medium.as_ref(),
+        )?);
         let root = RootLocator {
             path,
             stamp: source.stamp(),
@@ -245,6 +248,7 @@ impl Book {
             ));
         }
         let zip_names = archives.zip_names;
+        let zip_medium = archives.zip_medium.clone();
         let (_, contents) = archives.open_using(
             name.to_str(),
             || Box::new(ArcFile(Arc::clone(&source))),
@@ -253,8 +257,14 @@ impl Book {
                     && candidate.id == ZipProvider::ID
                     && candidate.executor == Executor::Builtin
                 {
-                    let zip = ZipBook::open(&root, Arc::clone(&source), policy, &stills)
-                        .map_err(OpenAttempt::Terminal)?;
+                    let zip = ZipBook::open(
+                        &root,
+                        Arc::clone(&source),
+                        policy,
+                        zip_medium.clone(),
+                        &stills,
+                    )
+                    .map_err(OpenAttempt::Terminal)?;
                     return Ok(Contents::Zip(Box::new(zip)));
                 }
                 let identity: Arc<str> =
@@ -441,12 +451,18 @@ impl Book {
             Err(BookError::Changed) => {}
             Err(error) => return Err(error),
         }
-        let source = Arc::new(FileSource::open(&self.root.path)?);
+        let source = Arc::new(FileSource::open_through(&self.root.path, current.medium())?);
         let root = RootLocator {
             path: self.root.path.clone(),
             stamp: source.stamp(),
         };
-        let mut zip = ZipBook::open(&root, source, current.policy(), &self.stills)?;
+        let mut zip = ZipBook::open(
+            &root,
+            source,
+            current.policy(),
+            current.medium().cloned(),
+            &self.stills,
+        )?;
         let generation = PageGeneration::fresh();
         let order = match zip.finish(&root, &self.stills, generation, self.sorting, 0)? {
             Some(order) => order,

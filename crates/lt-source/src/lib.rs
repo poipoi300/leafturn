@@ -7,6 +7,9 @@ mod cancel;
 mod cursor;
 mod file;
 mod folder;
+mod mount;
+mod shaped;
+mod watch;
 mod window;
 
 pub use accounting::{CountingSource, IoStats};
@@ -15,4 +18,6 @@ pub use cancel::{CancelToken, CancellableSource, Cancelled, is_cancelled};
 pub use cursor::ReadAtCursor;
 pub use file::FileSource;
 pub use folder::{FolderFile, FolderLimits, FolderRecursion, FolderSnapshot, SnapshotError};
+pub use shaped::{Link, LinkProfile, ReadRecord, ShapedSource};
+pub use watch::{MountBlocked, ReadWatch, WatchedSource, is_mount_blocked};
 pub use window::Window;

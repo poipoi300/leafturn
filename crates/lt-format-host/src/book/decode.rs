@@ -223,9 +223,15 @@ impl PageDecode {
         self.size
     }
 
-    /// The current archive worker exposes a single seek cursor.
-    pub const fn serial(&self) -> bool {
-        matches!(self.input, Input::Archive { .. })
+    /// Whether reads for this page share one seek-sensitive resource: the
+    /// archive worker's single cursor, or a ZIP on a mount where a distant
+    /// read costs a round trip.
+    pub fn serial(&self) -> bool {
+        match &self.input {
+            Input::Archive { .. } => true,
+            Input::Zip { source, .. } => source.seek_class() == lt_source::SeekClass::Sequential,
+            Input::Folder { .. } | Input::Loose(_) => false,
+        }
     }
 
     /// Validates this capability against the filesystem before a cache hit

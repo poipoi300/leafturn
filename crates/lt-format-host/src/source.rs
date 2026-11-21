@@ -13,10 +13,48 @@ fn check_len(buf: &[u8]) -> Result<(), ReadError> {
     }
 }
 
+/// How a book's file is reached when it is not read straight from disk.
+///
+/// The opener receives the file's path and returns the source every read of
+/// that book goes through. A simulated share, a read meter or a cache sits in
+/// it; the file's identity and revision are still taken from the file itself.
+#[derive(Clone)]
+pub struct Medium(Arc<MediumOpener>);
+
+type MediumOpener =
+    dyn Fn(&std::path::Path) -> std::io::Result<Arc<dyn lt_source::ByteSource>> + Send + Sync;
+
+impl Medium {
+    /// Reaches files through the sources `open` builds.
+    pub fn new(
+        open: impl Fn(&std::path::Path) -> std::io::Result<Arc<dyn lt_source::ByteSource>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self(Arc::new(open))
+    }
+}
+
+impl std::fmt::Debug for Medium {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Medium")
+    }
+}
+
 /// A read-only file.
-#[derive(Debug)]
 pub struct FileSource {
     inner: lt_source::FileSource,
+    medium: Option<Arc<dyn lt_source::ByteSource>>,
+}
+
+impl std::fmt::Debug for FileSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileSource")
+            .field("inner", &self.inner)
+            .field("through_medium", &self.medium.is_some())
+            .finish()
+    }
 }
 
 impl FileSource {
@@ -26,18 +64,40 @@ impl FileSource {
     ///
     /// The open or metadata failure.
     pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
-        Ok(Self {
-            inner: lt_source::FileSource::open(path)?,
-        })
+        Ok(Self::from_local(lt_source::FileSource::open(path)?))
     }
+
+    /// Opens `path` with its reads going through `medium`, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// The open or metadata failure, or the medium's.
+    pub fn open_through(path: &std::path::Path, medium: Option<&Medium>) -> std::io::Result<Self> {
+        let inner = lt_source::FileSource::open(path)?;
+        let medium = medium.map(|medium| (medium.0)(path)).transpose()?;
+        Ok(Self { inner, medium })
+    }
+
     /// Wraps a file already opened and verified by the source layer.
     #[must_use]
     pub const fn from_local(inner: lt_source::FileSource) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            medium: None,
+        }
     }
 
-    pub(crate) const fn local(&self) -> &lt_source::FileSource {
-        &self.inner
+    /// The source a ZIP reads through: the medium when one was given, else the file.
+    pub(crate) fn local(&self) -> &dyn lt_source::ByteSource {
+        self.medium
+            .as_deref()
+            .unwrap_or(&self.inner as &dyn lt_source::ByteSource)
+    }
+
+    /// Whether distant reads from this file are expensive, as on a network mount.
+    #[must_use]
+    pub fn seek_class(&self) -> lt_source::SeekClass {
+        lt_source::ByteSource::seek_class(self.local())
     }
 
     /// Evidence captured when the file was opened.
@@ -68,7 +128,7 @@ impl ByteSource for FileSource {
             let position = offset
                 .checked_add(filled as u64)
                 .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
-            match lt_source::ByteSource::read_at(&self.inner, position, &mut buf[filled..]) {
+            match lt_source::ByteSource::read_at(self.local(), position, &mut buf[filled..]) {
                 Ok(0) => break,
                 Ok(count) => filled += count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -243,6 +303,7 @@ mod tests {
             .unwrap();
         let source = FileSource {
             inner: lt_source::FileSource::from_file(write_only).unwrap(),
+            medium: None,
         };
         assert!(matches!(
             source.read_at(0, &mut [0; 4]),

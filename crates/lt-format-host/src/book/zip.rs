@@ -1,6 +1,7 @@
 use std::{borrow::Cow, ffi::OsStr, mem::size_of, path::Path, sync::Arc};
 
 use super::*;
+use crate::source::Medium;
 use lt_provider_zip::{
     DEFAULT_INDEX_BUDGET, Encoding, EntryView, NameEncoding, NamePolicy, ZipIndex, decode_name,
 };
@@ -16,6 +17,8 @@ pub struct ZipOptions {
     pub extensions: Vec<String>,
     /// Name policy for the central directory.
     pub names: NamePolicy,
+    /// Where the archive's bytes come from, when not straight from the file.
+    pub medium: Option<Medium>,
 }
 
 impl Default for ZipOptions {
@@ -26,6 +29,7 @@ impl Default for ZipOptions {
             names: NamePolicy::Auto {
                 fallback: Encoding::for_label(b"windows-1252").expect("Windows-1252 is supported"),
             },
+            medium: None,
         }
     }
 }
@@ -49,6 +53,7 @@ pub(super) struct ZipBook {
     policy: NamePolicy,
     encoding: NameEncoding,
     complete: bool,
+    medium: Option<Medium>,
 }
 
 impl ZipBook {
@@ -56,6 +61,7 @@ impl ZipBook {
         root: &RootLocator,
         source: Arc<crate::source::FileSource>,
         policy: NamePolicy,
+        medium: Option<Medium>,
         stills: &Registry,
     ) -> Result<Self, BookError> {
         let exclusions = &FolderOptions::default().exclusions;
@@ -96,6 +102,7 @@ impl ZipBook {
             policy,
             encoding,
             complete,
+            medium,
         };
         Ok(book)
     }
@@ -218,6 +225,10 @@ impl ZipBook {
 
     pub(super) fn policy(&self) -> NamePolicy {
         self.policy
+    }
+
+    pub(super) const fn medium(&self) -> Option<&Medium> {
+        self.medium.as_ref()
     }
 }
 

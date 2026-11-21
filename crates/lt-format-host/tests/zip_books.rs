@@ -517,3 +517,46 @@ fn million_zip64_pages_publish_the_first_hundred_within_the_reader_budget() {
         "ZIP64 reader: first 100 {first:?}, {ENTRIES} pages, {metadata} resident metadata bytes, natural sort {sort:?}"
     );
 }
+
+#[test]
+fn a_zip_read_through_a_shaped_medium_is_serial_and_billed_to_the_link() {
+    use lt_format_host::source::Medium;
+    use lt_source::{ByteSource, FileSource, Link, LinkProfile, ShapedSource};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote.cbz");
+    let bytes = fixture([(MemberSpec::stored(b"page 1.png"), PNG)]);
+    fs::write(&path, &bytes).unwrap();
+    let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let medium = {
+        let link = Arc::clone(&link);
+        Medium::new(move |path| {
+            let source = ShapedSource::new(FileSource::open(path)?, Arc::clone(&link));
+            Ok(Arc::new(source) as Arc<dyn ByteSource>)
+        })
+    };
+    let options = ZipOptions {
+        medium: Some(medium),
+        ..ZipOptions::default()
+    };
+    let mut book = local_zip(&path, &options);
+    let opened = link.bytes();
+    assert!(opened > 0, "opening reads through the medium");
+    let request = book.order().request(0).unwrap();
+    assert!(book.page_decode(request).unwrap().serial());
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
+    assert!(link.bytes() > opened, "the member is read through it too");
+
+    // A refresh reopens the file through the same medium.
+    let replacement = dir.path().join("replacement.cbz");
+    fs::write(&replacement, &bytes).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    let before = link.bytes();
+    book.refresh_zip().unwrap();
+    assert!(link.bytes() > before);
+
+    // The same archive straight from disk shares nothing.
+    let local = local_zip(&path, &ZipOptions::default());
+    let request = local.order().request(0).unwrap();
+    assert!(!local.page_decode(request).unwrap().serial());
+}

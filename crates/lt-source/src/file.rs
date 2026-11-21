@@ -17,6 +17,7 @@ compile_error!("FileSource needs positional reads, which this platform does not 
 pub struct FileSource {
     file: File,
     stamp: FileStamp,
+    seek: SeekClass,
 }
 
 impl FileSource {
@@ -74,7 +75,8 @@ impl FileSource {
     /// Returns the error from reading the file's metadata.
     pub fn from_file(file: File) -> io::Result<Self> {
         let stamp = metadata_stamp(&Metadata::from_file(&file)?);
-        Ok(Self { file, stamp })
+        let seek = crate::mount::seek_class_of(&file);
+        Ok(Self { file, stamp, seek })
     }
 }
 
@@ -88,8 +90,9 @@ impl ByteSource for FileSource {
         positional_read(&self.file, offset, &mut buf[..bounded])
     }
 
+    /// [`SeekClass::Sequential`] when the file is on a network mount.
     fn seek_class(&self) -> SeekClass {
-        SeekClass::Random
+        self.seek
     }
 }
 
