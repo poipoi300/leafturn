@@ -3,9 +3,11 @@
 use std::{cell::RefCell, collections::VecDeque, num::NonZeroUsize, rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, Styled as _, Window, div, rgba,
+    Animation, AnimationExt as _, AppContext as _, Context, ElementId, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
 };
+use lt_command::Invocation;
 use lt_core::{
     book_setting::{BookSetting, PageMode},
     geom::Rect,
@@ -13,9 +15,13 @@ use lt_core::{
     spread::{FittedPage, FrameAnchor, FrameConfig, PageFrame, PagePlacement, TurnUnit, fit_frame},
 };
 use lt_raster::source::SpriteSource;
-use lt_theme::{BackgroundMode, ColorToken, LengthToken, ReaderTheme};
+use lt_theme::LengthToken;
 
 use crate::page::{AtlasState, Camera, PageElement, PageModel, PageSettings, logical_bounds};
+
+mod theme;
+
+pub use theme::ThemeSource;
 
 /// A page prepared by the background loader.
 #[derive(Clone)]
@@ -75,6 +81,7 @@ impl<F: FnMut(usize) -> PageResult + Send + 'static> PageLoader for F {
 // NeeView's PageContent.DefaultSize is the initial fallback for a page
 // whose decoder supplies no dimensions.
 const FAILED_PAGE_SIZE: (u32, u32) = (480, 640);
+const TOOLBAR_HEIGHT: f32 = 48.0;
 
 struct LoadedFrame {
     frame: PageFrame,
@@ -218,14 +225,15 @@ impl VisiblePage {
 /// A focusable single-book reading window.
 pub struct ReaderView {
     title: String,
-    theme: ReaderTheme,
-    background_mode: BackgroundMode,
+    appearance: theme::Appearance,
     focus: FocusHandle,
     commands: async_channel::Sender<Command>,
     frames: FrameConfig,
     turn_unit: TurnUnit,
     visible: Vec<Option<VisiblePage>>,
     status: Option<String>,
+    progress: String,
+    frame_revision: u64,
 }
 
 impl ReaderView {
@@ -268,7 +276,7 @@ impl ReaderView {
     where
         F: PageLoader,
     {
-        let focus = cx.focus_handle();
+        let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
         window.set_window_title(&title);
         let frames = options.frames;
@@ -342,22 +350,35 @@ impl ReaderView {
         .detach();
         Self {
             title,
-            theme: ReaderTheme::default(),
-            background_mode: BackgroundMode::Themed,
+            appearance: theme::Appearance::new(cx),
             focus,
             commands,
             frames,
             turn_unit,
             visible: Vec::new(),
             status: Some("Opening archive…".into()),
+            progress: String::new(),
+            frame_revision: 0,
         }
     }
 
-    /// Publish a validated theme prepared by the host outside the paint thread.
-    pub fn set_theme(&mut self, theme: ReaderTheme, mode: BackgroundMode, cx: &mut Context<Self>) {
-        self.theme = theme;
-        self.background_mode = mode;
-        cx.notify();
+    /// Select a built-in theme or watch and validate a theme file.
+    pub fn select_theme(
+        &mut self,
+        source: ThemeSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance.set_source(source, window, cx);
+    }
+
+    /// Dispatch a registered black or white canvas command.
+    pub fn dispatch_background(&mut self, command: Invocation, cx: &mut Context<Self>) -> bool {
+        let handled = self.appearance.run_background_command(command);
+        if handled {
+            cx.notify();
+        }
+        handled
     }
 
     fn apply(
@@ -381,8 +402,12 @@ impl ReaderView {
         } else {
             format!("{}–{}", first + 1, last + 1)
         };
-        let mut title = format!("{} — {range}/{}", self.title, loaded.count);
+        self.progress = format!("{range}/{}", loaded.count);
+        let mut title = format!("{} — {}", self.title, self.progress);
         let mut previous = std::mem::take(&mut self.visible);
+        if !previous.is_empty() {
+            self.frame_revision += 1;
+        }
         self.status = None;
         let id = window.window_handle().window_id().as_u64();
         let defaults = PageSettings::default();
@@ -453,17 +478,49 @@ impl ReaderView {
         self.visible.get(slot).and_then(Option::as_ref)
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if key == "t"
+            && modifiers.control
+            && modifiers.alt
+            && modifiers.shift
+            && !modifiers.platform
+        {
+            if !event.is_held {
+                self.select_theme(ThemeSource::Safe, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
+        match key {
+            "tab" => {
+                if modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }
+            "t" if !event.is_held && !modifiers.shift => self.appearance.toggle(window, cx),
+            _ => {
+                self.navigation_key(key, event, cx);
+                return;
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    fn navigation_key(&self, key: &str, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
         let unit = if modifiers.shift {
             TurnUnit::Page
         } else {
             self.turn_unit
         };
-        let command = match event.keystroke.key.as_str() {
+        let command = match key {
             "left" | "pageup" => Command::Turn(Turn::Previous, unit),
             "right" | "pagedown" => Command::Turn(Turn::Next, unit),
             "s" if !event.is_held && !modifiers.shift => Command::TogglePageMode,
@@ -472,27 +529,39 @@ impl ReaderView {
         let _ = self.commands.try_send(command);
         cx.stop_propagation();
     }
+
+    fn transition(&self, cx: &Context<Self>) -> std::time::Duration {
+        self.appearance.theme.transition(cx.reduce_motion())
+    }
 }
 
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paint = |bytes| rgba(u32::from_be_bytes(bytes));
+        let appearance = &self.appearance;
+        let theme = &appearance.theme;
+        let ink = appearance.foreground();
         let mut root = div()
+            .id("reader")
             .relative()
             .size_full()
-            .bg(paint(self.theme.background(self.background_mode)))
-            .text_color(paint(self.theme.color(ColorToken::OsdForeground)))
+            .overflow_hidden()
+            .bg(rgba(u32::from_be_bytes(
+                theme.background(appearance.background),
+            )))
+            .text_color(ink)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down));
         let size = window.viewport_size();
-        let viewport = Rect::from_size(
+        let viewport = Rect::new(
+            0.0,
+            f64::from(TOOLBAR_HEIGHT),
             f64::from(f32::from(size.width)),
             f64::from(f32::from(size.height)),
         );
         let pages = [self.visible_page(0), self.visible_page(1)];
         let [left, right] = pages.map(|page| page.map(|page| page.geometry(self.frames, cx)));
         if (left.is_some() || right.is_some()) && !viewport.is_empty() {
-            let gutter = self.theme.length(LengthToken::ViewerGutter);
+            let gutter = theme.length(LengthToken::ViewerGutter);
             let center = viewport.center();
             let half_width = (viewport.width() * 0.5 - gutter).max(0.5);
             let half_height = (viewport.height() * 0.5 - gutter).max(0.5);
@@ -510,33 +579,65 @@ impl Render for ReaderView {
                 padded,
             );
             let scale = f64::from(window.scale_factor());
+            let mut content = div().absolute().inset_0();
             for (page, geometry, fit) in [
                 (pages[0], left, Some(left_fit)),
                 (pages[1], right, right_fit),
             ] {
                 if let (Some(page), Some(geometry), Some(fit)) = (page, geometry, fit) {
-                    root = root.child(page.element(geometry.source, fit, scale));
+                    content = content.child(page.element(geometry.source, fit, scale));
                 }
             }
+            let transition = self.transition(cx);
+            root = if self.frame_revision > 0 && !transition.is_zero() {
+                root.child(content.with_animation(
+                    ElementId::NamedInteger("page-turn".into(), self.frame_revision),
+                    Animation::new(transition),
+                    |page, progress| page.opacity(0.92 + 0.08 * progress),
+                ))
+            } else {
+                root.child(content)
+            };
+        }
+        if let Some(error) = &appearance.diagnostic {
+            root = root.child(theme_diagnostic(error, ink, appearance.surface()));
         }
         if let Some(status) = &self.status {
             root = root.child(
                 div()
                     .absolute()
-                    .inset_0()
+                    .top(px(TOOLBAR_HEIGHT))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
                     .flex()
                     .justify_center()
                     .items_center()
-                    .child(
-                        div()
-                            .bg(paint(self.theme.osd_background(self.background_mode)))
-                            .p_3()
-                            .child(status.clone()),
-                    ),
+                    .child(div().bg(appearance.surface()).p_3().child(status.clone())),
             );
         }
-        root
+        root.child(appearance.toolbar(&self.title, &self.progress, cx))
     }
+}
+
+fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
+    let message = gpui_kit::SharedString::from(format!("{error} · Kept the last valid theme"));
+    div()
+        .id("theme-diagnostic")
+        .role(Role::Alert)
+        .aria_label(message.clone())
+        .absolute()
+        .bottom_4()
+        .left_4()
+        .right_4()
+        .rounded_md()
+        .bg(surface)
+        .border_1()
+        .border_color(ink.opacity(0.48))
+        .px_4()
+        .py_3()
+        .text_size(px(14.0))
+        .child(message)
 }
 
 #[cfg(test)]

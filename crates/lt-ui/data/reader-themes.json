@@ -1,0 +1,45 @@
+{
+  "name": "Leafturn",
+  "author": "Leafturn contributors",
+  "themes": [
+    {
+      "name": "Leafturn Light",
+      "mode": "light",
+      "colors": {
+        "background": "#E9E1D1",
+        "foreground": "#243D37"
+      },
+      "leafturn": {
+        "osd.background": "#FAF3E5",
+        "viewer.gutter": 24,
+        "motion.transition": 100
+      }
+    },
+    {
+      "name": "Leafturn Dark",
+      "mode": "dark",
+      "colors": {
+        "background": "#17191C",
+        "foreground": "#E4EEF6"
+      },
+      "leafturn": {
+        "osd.background": "#222B38",
+        "viewer.gutter": 24,
+        "motion.transition": 100
+      }
+    },
+    {
+      "name": "Leafturn Safe",
+      "mode": "dark",
+      "colors": {
+        "background": "#000000",
+        "foreground": "#FFFFFF"
+      },
+      "leafturn": {
+        "osd.background": "#000000",
+        "viewer.gutter": 24,
+        "motion.transition": 0
+      }
+    }
+  ]
+}

@@ -20,13 +20,13 @@ use lt_format_host::{
 };
 use lt_provider_zip::{Encoding, NamePolicy};
 use lt_raster::source::LevelSprites;
-use lt_ui::reader::{LoadedPage, PageLoader, ReaderOptions, ReaderView};
+use lt_ui::reader::{LoadedPage, PageLoader, ReaderOptions, ReaderView, ThemeSource};
 
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
         .override_usage("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]")
-        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.")
+        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
                 .required(true)
@@ -100,12 +100,45 @@ fn arguments() -> clap::Command {
                 .default_value("windows-1252")
                 .help("Legacy ZIP name encoding for auto and legacy, such as shift_jis"),
         )
+        .arg(
+            Arg::new("theme")
+                .long("theme")
+                .value_parser(["light", "dark"])
+                .conflicts_with("theme-file")
+                .help("Start with a built-in theme (default: dark)"),
+        )
+        .arg(
+            Arg::new("theme-file")
+                .long("theme-file")
+                .value_name("PATH")
+                .value_parser(value_parser!(PathBuf))
+                .help("Use the first variant of a Kit JSON or JSON5 theme and watch for edits"),
+        )
+        .arg(
+            Arg::new("safe-theme")
+                .long("safe-theme")
+                .action(ArgAction::SetTrue)
+                .help("Start with the high-contrast, motion-free theme"),
+        )
 }
 
 fn parse_code_page(label: &str) -> Result<&'static Encoding, String> {
     Encoding::for_label_no_replacement(label.as_bytes())
         .filter(|encoding| encoding.is_ascii_compatible())
         .ok_or_else(|| format!("unsupported ZIP code page: {label}"))
+}
+
+fn theme_source(args: &clap::ArgMatches) -> ThemeSource {
+    if args.get_flag("safe-theme") {
+        return ThemeSource::Safe;
+    }
+    if let Some(path) = args.get_one::<PathBuf>("theme-file") {
+        return ThemeSource::File(path.clone());
+    }
+    match args.get_one::<String>("theme").map(String::as_str) {
+        Some("light") => ThemeSource::Light,
+        _ => ThemeSource::Dark,
+    }
 }
 
 fn parse_size(text: &str) -> Result<(std::num::NonZeroU32, std::num::NonZeroU32), String> {
@@ -195,7 +228,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    run(path.clone(), options, stills)
+    run(path.clone(), options, stills, theme_source(&args))
 }
 
 fn extension_is(path: &Path, extension: &str) -> bool {
@@ -204,13 +237,13 @@ fn extension_is(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn run(path: PathBuf, options: OpenOptions, stills: Registry) -> ExitCode {
+fn run(path: PathBuf, options: OpenOptions, stills: Registry, theme: ThemeSource) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
     gpui_kit::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
-            if let Err(error) = open_window(path, options, stills, cx) {
+            if let Err(error) = open_window(path, options, stills, theme, cx) {
                 eprintln!("Could not open the reader window: {error}");
                 window_failed.store(true, Ordering::Relaxed);
                 cx.quit();
@@ -227,17 +260,19 @@ fn open_window(
     path: PathBuf,
     book_options: OpenOptions,
     stills: Registry,
+    theme: ThemeSource,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
-    let title = format!(
-        "Leafturn — {}",
-        path.file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-    );
+    gpui_kit::init(cx);
+    let book_name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    let title = format!("Leafturn — {}", book_name.replace(char::is_control, "�"));
     let bounds = Bounds::centered(None, size(px(900.0), px(720.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(570.0), px(240.0))),
         titlebar: Some(TitlebarOptions {
             title: Some(title.clone().into()),
             ..Default::default()
@@ -246,7 +281,7 @@ fn open_window(
     };
     cx.open_window(options, |window, cx| {
         cx.new(|cx| {
-            ReaderView::with_loader(
+            let mut reader = ReaderView::with_loader(
                 title,
                 ReaderOptions::default(),
                 move || {
@@ -257,7 +292,9 @@ fn open_window(
                 },
                 window,
                 cx,
-            )
+            );
+            reader.select_theme(theme, window, cx);
+            reader
         })
     })
 }
@@ -502,11 +539,38 @@ mod tests {
                     fixture("sample.cbz"),
                     OpenOptions::default(),
                     stills(StillPolicy::default()),
+                    ThemeSource::Dark,
                     cx,
                 )
             })
             .unwrap();
         app.update(|cx| window.read_with(cx, |_, _| ()).unwrap());
+    }
+
+    #[test]
+    fn theme_arguments_select_a_builtin_or_file_and_allow_safe_startup() {
+        for (options, expected) in [
+            (&[][..], ThemeSource::Dark),
+            (&["--theme", "light"][..], ThemeSource::Light),
+            (&["--theme", "dark"][..], ThemeSource::Dark),
+            (
+                &["--theme-file", "reader.json5"][..],
+                ThemeSource::File("reader.json5".into()),
+            ),
+            (
+                &["--safe-theme", "--theme-file", "reader.json5"][..],
+                ThemeSource::Safe,
+            ),
+        ] {
+            let args = arguments()
+                .try_get_matches_from(
+                    ["lt-app", "book.cbz"]
+                        .into_iter()
+                        .chain(options.iter().copied()),
+                )
+                .unwrap();
+            assert_eq!(theme_source(&args), expected);
+        }
     }
 
     #[test]

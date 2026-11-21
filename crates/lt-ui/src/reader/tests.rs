@@ -1,13 +1,20 @@
 use super::*;
 
-use gpui_kit::{KeyDownEvent, Keystroke, TestApp};
+use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, TestApp, TestAppWindow};
+use lt_command::{CommandId, resolve_neeview};
 use lt_core::{
     book_setting::ReadOrder,
     pyramid::{Pyramid, TileGrid},
     spread::PagePortion,
 };
 use lt_raster::source::{Pattern, TestCard};
-use std::{sync::Mutex, time::Duration};
+use lt_theme::BackgroundMode;
+use std::{
+    fs,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
 
 fn page(index: usize) -> LoadedPage {
     picture(index, 400, 560)
@@ -72,11 +79,14 @@ fn facing_toggle_and_shift_arrows_build_the_requested_spread() {
         );
     });
     window.simulate_keystroke("s");
-    window.update(|view, _, cx| {
+    window.update(|view, window, cx| {
         let pages = [0, 1].map(|slot| view.visible_page(slot).unwrap().model.clone());
-        let themes = lt_theme::ThemeSet::load(br#"{"themes":[{"mode":"dark"}]}"#).unwrap();
-        view.set_theme(themes.variants()[0].clone(), BackgroundMode::White, cx);
-        assert_eq!(view.theme.background(view.background_mode), [255; 4]);
+        view.select_theme(ThemeSource::Light, window, cx);
+        assert!(view.dispatch_background(background("SetBackgroundWhite"), cx));
+        assert_eq!(
+            view.appearance.theme.background(view.appearance.background),
+            [255; 4]
+        );
         assert_eq!(
             [0, 1].map(|slot| view.visible_page(slot).unwrap().model.clone()),
             pages,
@@ -110,6 +120,211 @@ fn facing_toggle_and_shift_arrows_build_the_requested_spread() {
     window.read(|view, _| assert_eq!(indices(view), [3, 2]));
     window.simulate_keystroke("s");
     window.read(|view, _| assert_eq!(indices(view), [2]));
+}
+
+fn background(name: &str) -> Invocation {
+    resolve_neeview(name)
+        .unwrap()
+        .invocation(None)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_rejected_theme_exposes_its_diagnostic_to_assistive_technology() {
+    use gpui_kit::Element as _;
+
+    let error = "Theme reader.json5: unexpected end of input";
+    let alert = theme_diagnostic(error, gpui_kit::white(), gpui_kit::black()).into_element();
+    assert_eq!(alert.a11y_role(), Some(Role::Alert));
+    let mut node = Default::default();
+    alert.write_a11y_info(&mut node);
+    assert_eq!(
+        node.label(),
+        Some("Theme reader.json5: unexpected end of input · Kept the last valid theme")
+    );
+}
+
+fn activate_focused(window: &mut TestAppWindow<ReaderView>) {
+    window.simulate_keystroke("enter");
+    window.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+}
+
+fn await_theme(window: &mut TestAppWindow<ReaderView>, check: impl Fn(&ReaderView) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !window.update(|view, _, _| check(view)) {
+        assert!(
+            Instant::now() < deadline,
+            "watcher did not publish the expected theme state"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn theme_hot_reload_keeps_the_last_valid_theme_and_reader_position() {
+    use theme::Choice;
+
+    const FIRST: &str = r##"{themes: [{colors: {background: "#111c25", foreground: "white"}}]}"##;
+    const EDIT: &str = r##"{themes: [{colors: {background: "#5d3142", foreground: "white"}}]}"##;
+    const RECOVERED: &str =
+        r##"{themes: [{colors: {background: "#224031", foreground: "white"}}]}"##;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reader.json5");
+    fs::write(&path, FIRST).unwrap();
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((5.try_into().unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.simulate_keystrokes("s right");
+    let position = window.read(|view, _| indices(view));
+    assert_eq!(position, [3, 2]);
+    let models = window.read(|view, _| {
+        view.visible
+            .iter()
+            .flatten()
+            .map(|page| page.model.clone())
+            .collect::<Vec<_>>()
+    });
+    window.read(|view, _| {
+        assert_eq!(view.appearance.choice, Choice::Dark);
+        assert_eq!(
+            view.appearance.theme.background(BackgroundMode::Themed),
+            [23, 25, 28, 255]
+        );
+    });
+    window.simulate_keystroke("tab");
+    window.update(|view, window, cx| {
+        assert!(view.appearance.light_focus().is_focused(window));
+        assert!(window.last_input_was_keyboard());
+        assert_eq!(view.transition(cx), Duration::from_millis(100));
+        cx.set_reduce_motion(true);
+        assert_eq!(view.transition(cx), Duration::ZERO);
+    });
+    activate_focused(&mut window);
+    window.read(|view, _| {
+        assert_eq!(view.appearance.choice, Choice::Light);
+        assert_eq!(
+            view.appearance.theme.background(BackgroundMode::Themed),
+            [233, 225, 209, 255]
+        );
+    });
+    window.simulate_keystrokes("tab tab tab");
+    activate_focused(&mut window);
+    window.read(|view, _| assert_eq!(view.appearance.background, BackgroundMode::Black));
+    window.simulate_keystroke("tab");
+    activate_focused(&mut window);
+    window.read(|view, _| assert_eq!(view.appearance.background, BackgroundMode::White));
+    window.simulate_keystrokes("shift-tab shift-tab");
+    activate_focused(&mut window);
+    window.read(|view, _| assert_eq!(view.appearance.background, BackgroundMode::Themed));
+    window.update(|view, window, cx| {
+        for (name, color) in [
+            ("SetBackgroundBlack", [0, 0, 0, 255]),
+            ("SetBackgroundWhite", [255; 4]),
+        ] {
+            assert!(view.dispatch_background(background(name), cx));
+            assert_eq!(
+                view.appearance.theme.background(view.appearance.background),
+                color
+            );
+        }
+        assert!(
+            !view.dispatch_background(CommandId::NextPage.spec().invocation(None).unwrap(), cx)
+        );
+        view.select_theme(ThemeSource::File(path.clone()), window, cx);
+    });
+
+    let canvas = |view: &ReaderView| view.appearance.theme.background(BackgroundMode::Themed);
+    await_theme(&mut window, |view| canvas(view) == [17, 28, 37, 255]);
+    fs::write(&path, EDIT).unwrap();
+    await_theme(&mut window, |view| canvas(view) == [93, 49, 66, 255]);
+    fs::write(&path, "{themes:").unwrap();
+    await_theme(&mut window, |view| view.appearance.diagnostic.is_some());
+    window.read(|view, _| {
+        assert_eq!(canvas(view), [93, 49, 66, 255]);
+        assert!(
+            view.appearance
+                .diagnostic
+                .as_ref()
+                .unwrap()
+                .contains("reader.json5")
+        );
+    });
+
+    let replacement = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+    fs::write(replacement.path(), RECOVERED).unwrap();
+    replacement.persist(&path).unwrap();
+    await_theme(&mut window, |view| {
+        canvas(view) == [34, 64, 49, 255] && view.appearance.diagnostic.is_none()
+    });
+    window.read(|view, _| assert_eq!(view.appearance.background, BackgroundMode::White));
+    window.simulate_keystroke("ctrl-alt-shift-t");
+    window.update(|view, _, cx| {
+        assert_eq!(view.appearance.choice, Choice::Safe);
+        assert_eq!(view.appearance.background, BackgroundMode::Themed);
+        assert_eq!(canvas(view), [0, 0, 0, 255]);
+        cx.set_reduce_motion(false);
+        assert_eq!(view.transition(cx), Duration::ZERO);
+    });
+    fs::write(&path, FIRST).unwrap();
+    window.read(|view, _| {
+        assert_eq!(indices(view), position);
+        assert_eq!(
+            view.visible
+                .iter()
+                .flatten()
+                .map(|page| page.model.clone())
+                .collect::<Vec<_>>(),
+            models
+        );
+        assert_eq!(canvas(view), [0, 0, 0, 255]);
+    });
+    window.simulate_keystrokes("t t t");
+    await_theme(&mut window, |view| {
+        view.appearance.choice == Choice::File && canvas(view) == [17, 28, 37, 255]
+    });
+}
+
+#[test]
+fn a_missing_theme_is_reported_and_loads_when_created() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing_parent = directory.path().join("absent").join("reader.json");
+    let path = directory.path().join("reader.json");
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((NonZeroUsize::MIN, |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.update(|view, window, cx| {
+        view.select_theme(ThemeSource::File(missing_parent), window, cx);
+    });
+    await_theme(&mut window, |view| {
+        view.appearance
+            .diagnostic
+            .as_ref()
+            .is_some_and(|error| error.starts_with("Cannot watch "))
+    });
+    window.update(|view, window, cx| {
+        view.select_theme(ThemeSource::File(path.clone()), window, cx);
+    });
+    await_theme(&mut window, |view| view.appearance.diagnostic.is_some());
+    fs::write(&path, br#"{"themes":[{"mode":"light"}]}"#).unwrap();
+    await_theme(&mut window, |view| {
+        view.appearance.diagnostic.is_none()
+            && view.appearance.theme.background(BackgroundMode::Themed) == [255; 4]
+    });
 }
 
 #[test]
@@ -320,7 +535,7 @@ fn a_completed_listing_keeps_the_initial_page_at_its_new_ordinal() {
     let decoded = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&decoded);
     let mut window = app.open_window(|window, cx| {
-        ReaderView::with_loader(
+        let mut reader = ReaderView::with_loader(
             "Partial listing".into(),
             ReaderOptions::default(),
             move || {
@@ -334,9 +549,19 @@ fn a_completed_listing_keeps_the_initial_page_at_its_new_ordinal() {
             },
             window,
             cx,
-        )
+        );
+        reader.select_theme(ThemeSource::Light, window, cx);
+        reader
     });
-    window.read(|view, _| assert_eq!(indices(view), [1]));
+    window.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        assert_eq!(view.appearance.choice, theme::Choice::Light);
+    });
+    window.simulate_keystroke("t");
+    window.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        assert_eq!(view.appearance.choice, theme::Choice::Dark);
+    });
     window.simulate_keystroke("right");
     window.read(|view, _| assert_eq!(indices(view), [2]));
     assert_eq!(*decoded.lock().unwrap(), [0, 1, 2]);

@@ -26,12 +26,16 @@ fn help_prints_the_invocation_and_controls() {
         "--zip-extension",
         "--zip-encoding",
         "--zip-code-page",
+        "--theme",
+        "--theme-file",
+        "--safe-theme",
     ] {
         assert!(help.contains(flag), "{flag} missing from help");
     }
     assert!(help.contains("Left or Page Up: previous frame. Right or Page Down: next frame."));
     assert!(help.contains("Hold Shift to step one page"));
     assert!(help.contains("Press S to switch between single and facing pages"));
+    assert!(help.contains("Press T to cycle themes"));
 }
 
 #[test]

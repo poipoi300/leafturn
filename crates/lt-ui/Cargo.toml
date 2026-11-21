@@ -12,10 +12,12 @@ workspace = true
 gpui-kit.workspace = true
 async-channel = "2.5"
 image.workspace = true
+lt-command = { path = "../lt-command", version = "0.1.0" }
 lt-core.workspace = true
 lt-theme = { path = "../lt-theme", version = "0.1.0" }
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
 lt-raster.workspace = true
+notify = "8.2.2"
 serde_json.workspace = true
 
 # Media workers are Linux-only for now (spike D).

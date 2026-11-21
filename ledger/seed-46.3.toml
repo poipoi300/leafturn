@@ -672,7 +672,14 @@ ids = ["mode.BackgroundType.Black", "mode.BackgroundType.White"]
 tests = [
     "test:lt-theme::kit_theme_resolves_dense_tokens_and_preserves_unknown_keys",
     "test:lt-theme::invalid_theme_reports_cycles_and_contrast_failures",
+    "test:lt-ui::theme_hot_reload_keeps_the_last_valid_theme_and_reader_position",
 ]
+
+[[rules]]
+ids = ["cmd.SetBackgroundBlack", "cmd.SetBackgroundWhite"]
+tests = ["test:lt-ui::theme_hot_reload_keeps_the_last_valid_theme_and_reader_position"]
+input_accepted = true
+behaviour_matches = true
 
 [[rules]]
 prefix = "mode.ArchiveEntryCollectionMode."
