@@ -1121,6 +1121,53 @@ mod tests {
     }
 
     #[test]
+    fn png_detail_uses_the_preview_measurements_and_the_configured_source_size() {
+        use image::ImageEncoder as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        let width = 1600;
+        let height = 800;
+        image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap())
+            .write_image(
+                &vec![42; 1600 * 800],
+                width,
+                height,
+                image::ExtendedColorType::L8,
+            )
+            .unwrap();
+        let mut book = scheduled_book(&path);
+        book.policy.maximum_source_size =
+            Some((1200.try_into().unwrap(), 1200.try_into().unwrap()));
+        book.provider = still_version(&book.policy);
+        let limits = Limits::default();
+        let job = |quality, hint| {
+            book.job(0, quality, hint, DecodeUrgency::Visible, limits)
+                .unwrap()
+        };
+        let preview = job(Quality::Preview, None);
+        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        let frame = run(&preview);
+        assert_eq!(frame.display_size, (1200.0, 600.0));
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (1024, 512));
+        let hint = frame.detail.unwrap();
+        assert_eq!(hint.oriented_size, (1200, 600));
+        assert_eq!(hint.frame_bytes, 1600 * 800 * 4);
+        assert_eq!(hint.input, preview.work.bytes.input);
+        let detail = job(Quality::Detail, Some(hint));
+        assert_eq!(detail.key.source, preview.key.source);
+        assert_ne!(detail.key, preview.key);
+        assert_eq!(detail.work.bytes.input, hint.input);
+        assert_eq!(detail.work.bytes.scratch, hint.scratch + STAGING_BYTES);
+        assert_eq!(detail.work.bytes.output, hint.peak_output);
+        let frame = run(&detail);
+        let pyramid = frame.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (1200, 600));
+        assert!(frame.detail.is_none());
+    }
+
+    #[test]
     fn decode_command_line_options_select_the_shared_memory_profile() {
         let args = arguments()
             .try_get_matches_from([
@@ -1148,6 +1195,20 @@ mod tests {
             }
         );
         assert!(!options.reader.show_loading);
+
+        let args = arguments()
+            .try_get_matches_from(["lt-app", "comic.cbz", "--prefetch-mib", "10000"])
+            .unwrap();
+        let options = OpenOptions::from_args(&args);
+        assert_eq!(options.decode.prefetch, options.decode.bytes);
+        assert!(options.reader.show_loading);
+        for options in [["--decode-workers", "0"], ["--decode-cache-mib", "31"]] {
+            assert!(
+                arguments()
+                    .try_get_matches_from(["lt-app", "comic.cbz"].into_iter().chain(options))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

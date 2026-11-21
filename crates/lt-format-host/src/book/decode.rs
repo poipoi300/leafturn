@@ -463,6 +463,10 @@ impl FrameSink for CancelSink<'_> {
 mod tests {
     use super::*;
     use crate::registry::Registration;
+    use lt_format_api::{
+        AccessClass, AlphaMode, DecodeModes, Description, Entry, ListPage, PixelFormat,
+        ProbeResult, ProviderInfo,
+    };
 
     struct UnmeasuredMember(Vec<u8>);
 
@@ -484,6 +488,72 @@ mod tests {
             assert_eq!(max_bytes, MEMBER_BYTES);
             Ok(self.0.clone())
         }
+
+        fn list(&mut self, cursor: u64, _: u32) -> Result<ListPage, ProviderError> {
+            assert_eq!(cursor, 0);
+            Ok(ListPage {
+                entries: vec![Entry {
+                    token: 17,
+                    raw_name: b"page.jpg".to_vec(),
+                    encoding_hint: None,
+                    kind: EntryKind::File,
+                    size: None,
+                    packed_size: None,
+                    access: AccessClass::Forward,
+                }],
+                next: None,
+            })
+        }
+    }
+
+    type OpenSession = dyn Fn(Box<dyn ByteSource>) -> Box<dyn Session> + Send;
+
+    struct TestProvider {
+        info: ProviderInfo,
+        open: Box<OpenSession>,
+    }
+
+    fn register(
+        registry: &mut Registry,
+        media: MediaClass,
+        open: impl Fn(Box<dyn ByteSource>) -> Box<dyn Session> + Send + 'static,
+    ) {
+        registry
+            .register(Registration {
+                provider: Box::new(TestProvider {
+                    info: ProviderInfo {
+                        id: "leafturn.test".into(),
+                        version: "1".into(),
+                        media: vec![media],
+                        extensions: vec!["test".into()],
+                    },
+                    open: Box::new(open),
+                }),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+    }
+
+    impl lt_format_api::FormatProvider for TestProvider {
+        fn info(&self) -> &ProviderInfo {
+            &self.info
+        }
+
+        fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+            Ok(ProbeResult {
+                score: 100,
+                media: self.info.media[0],
+                access: AccessClass::Forward,
+            })
+        }
+
+        fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+            assert!(source.len().is_some());
+            #[cfg(unix)]
+            assert!(source.descriptor().is_some());
+            Ok((self.open)(source))
+        }
     }
 
     #[test]
@@ -493,28 +563,6 @@ mod tests {
             .encode(&[88], 1, 1, image::ExtendedColorType::L8)
             .unwrap();
         let backing = tempfile::NamedTempFile::new().unwrap();
-        let root = RootLocator {
-            path: backing.path().to_owned(),
-            stamp: lt_source::FileSource::path_stamp(backing.path()).unwrap(),
-        };
-        let source = Arc::new(FileSource::open(backing.path()).unwrap());
-        let page = PageDecode {
-            root,
-            input: Input::Archive {
-                source,
-                session: Arc::new(Mutex::new(Box::new(UnmeasuredMember(jpeg)))),
-                token: 17,
-            },
-            member: Some(DecodeMember::Provider {
-                provider: "test@1".into(),
-                occurrence: PageSelector::Member {
-                    raw_name: Arc::from(b"page.jpg".as_slice()),
-                    duplicate: 0,
-                },
-            }),
-            size: u64::from(MEMBER_BYTES),
-            name: "page.jpg".into(),
-        };
         let mut registry = Registry::default();
         registry
             .register(Registration {
@@ -523,6 +571,19 @@ mod tests {
                 priority: 0,
             })
             .unwrap();
+        let mut archives = Registry::default();
+        register(&mut archives, MediaClass::Archive, move |_| {
+            Box::new(UnmeasuredMember(jpeg.clone()))
+        });
+        let mut book = Book::open(backing.path(), &mut archives, registry).unwrap();
+        let request = book.order().request(0).unwrap();
+        let page = book.page_decode(request).unwrap();
+        assert!(page.serial());
+        assert_eq!(page.encoded_bytes(), u64::from(MEMBER_BYTES));
+        assert_eq!(page.name(), "page.jpg");
+        assert!(
+            matches!(page.member(), Some(DecodeMember::Provider { provider, .. }) if &**provider == "leafturn.test@1")
+        );
         let budget = DecodeBudget {
             codec_input: Some(CodecInputBudget {
                 reserved: 65536,
@@ -537,11 +598,164 @@ mod tests {
             ..DecodeBudget::default()
         };
         let page = page.decode(
-            &mut registry,
+            &mut book.stills,
             DecodeQuality::Preview,
             budget,
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(page.unwrap().display_size, (1.0, 1.0));
+    }
+
+    struct ScaledStill {
+        scratch: u64,
+        cancellation: Option<(Arc<AtomicBool>, Box<dyn ByteSource>)>,
+    }
+
+    impl Session for ScaledStill {
+        fn describe(&mut self) -> Result<Description, ProviderError> {
+            Ok(Description {
+                width: 2048,
+                height: 64,
+                format: PixelFormat::Rgba8,
+                alpha: AlphaMode::Straight,
+                frames: vec![],
+                page_count: 0,
+                orientation: 6,
+                icc_profile: None,
+                modes: DecodeModes {
+                    full: true,
+                    scaled: true,
+                    region: false,
+                },
+                peak_working_set: self.scratch,
+            })
+        }
+
+        fn pixel_aspect(&self) -> Option<(NonZeroU32, NonZeroU32)> {
+            Some((NonZeroU32::new(2)?, NonZeroU32::new(1)?))
+        }
+
+        fn decode(
+            &mut self,
+            request: &DecodeRequest,
+            sink: &mut dyn FrameSink,
+        ) -> Result<(), ProviderError> {
+            assert_eq!(request.target, DecodeTarget::Scaled(1024));
+            sink.reserve(FrameShape {
+                width: 1024,
+                height: 32,
+                format: PixelFormat::Rgba8,
+                alpha: AlphaMode::Straight,
+            })?;
+            let pixels = vec![255; 1024 * 32 * 4];
+            if let Some((cancelled, source)) = &self.cancellation {
+                cancelled.store(true, Ordering::Release);
+                assert!(matches!(
+                    source.read_at(0, &mut [0]),
+                    Err(ReadError::Cancelled)
+                ));
+                let write = sink.write_rows(0, &pixels);
+                assert!(matches!(write, Err(ProviderError::Cancelled)));
+                return write;
+            }
+            sink.write_rows(0, &pixels)?;
+            sink.commit()
+        }
+    }
+
+    #[test]
+    fn a_scaled_preview_obeys_each_budget_and_preserves_display_geometry() {
+        let file = tempfile::Builder::new().suffix(".test").tempfile().unwrap();
+        std::fs::write(file.path(), b"fixture").unwrap();
+        let mut registry = Registry::default();
+        register(&mut registry, MediaClass::Still, |_| {
+            Box::new(ScaledStill {
+                scratch: 128,
+                cancellation: None,
+            })
+        });
+        registry.still_policy.use_pixel_aspect = true;
+        registry.still_policy.maximum_source_size =
+            Some((512.try_into().unwrap(), 512.try_into().unwrap()));
+        let mut book = Book::open(file.path(), &mut Registry::default(), registry).unwrap();
+        let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+        assert!(!page.serial());
+        assert!(page.member().is_none());
+        assert_eq!(page.root().stamp.size, 7);
+        let mut decode = |budget| {
+            page.decode(
+                &mut book.stills,
+                DecodeQuality::Preview,
+                budget,
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let default = DecodeBudget::default();
+        assert!(matches!(
+            decode(DecodeBudget {
+                input: 6,
+                ..default
+            }),
+            Err(BookError::Provider(ProviderError::LimitExceeded(
+                Limit::ReadBytes
+            )))
+        ));
+        assert!(matches!(
+            decode(DecodeBudget {
+                scratch: 127,
+                ..default
+            }),
+            Err(BookError::ScratchRequired(128))
+        ));
+        assert!(matches!(
+            decode(DecodeBudget {
+                frame: 1024,
+                ..default
+            }),
+            Err(BookError::Provider(ProviderError::LimitExceeded(
+                Limit::OutputBytes
+            )))
+        ));
+        let output = decode(default).unwrap();
+        assert_eq!(
+            (output.frame.shape.width, output.frame.shape.height),
+            (512, 16)
+        );
+        assert_eq!(output.display_size, (16.0, 1024.0));
+        assert_eq!(output.pixel_aspect, 0.5);
+    }
+
+    #[test]
+    fn cancelled_preview_refuses_provider_reads_and_row_output() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let file = tempfile::Builder::new().suffix(".test").tempfile().unwrap();
+        std::fs::write(file.path(), b"fixture").unwrap();
+        let mut registry = Registry::default();
+        let flag = Arc::clone(&cancelled);
+        register(&mut registry, MediaClass::Still, move |source| {
+            Box::new(ScaledStill {
+                scratch: 0,
+                cancellation: Some((Arc::clone(&flag), source)),
+            })
+        });
+        let mut book = Book::open(file.path(), &mut Registry::default(), registry).unwrap();
+        let page = book.page_decode(book.order().request(0).unwrap()).unwrap();
+        let mut decode = || {
+            page.decode(
+                &mut book.stills,
+                DecodeQuality::Preview,
+                DecodeBudget::default(),
+                Arc::clone(&cancelled),
+            )
+        };
+        assert!(matches!(
+            decode(),
+            Err(BookError::Provider(ProviderError::Cancelled))
+        ));
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(matches!(
+            decode(),
+            Err(BookError::Provider(ProviderError::Cancelled))
+        ));
     }
 }

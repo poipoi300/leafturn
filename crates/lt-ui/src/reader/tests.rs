@@ -1313,6 +1313,8 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
     }
 }
 
+type PreviewAttempts = Arc<Mutex<Vec<(usize, DecodeUrgency, u64)>>>;
+
 #[derive(Default)]
 struct ScheduledTestBook {
     requests: Arc<Mutex<Vec<(usize, Quality)>>>,
@@ -1322,6 +1324,9 @@ struct ScheduledTestBook {
     wide_neighbor: bool,
     refuse_detail: bool,
     listing_error: bool,
+    listing_update: Option<(NonZeroUsize, usize)>,
+    preview_credit: Option<(u64, PreviewAttempts)>,
+    missing_page: Option<usize>,
 }
 
 impl ScheduledBook for ScheduledTestBook {
@@ -1329,7 +1334,7 @@ impl ScheduledBook for ScheduledTestBook {
         if self.listing_error {
             return Err("changed central directory".into());
         }
-        Ok(None)
+        Ok(self.listing_update.take())
     }
 
     fn job(
@@ -1337,13 +1342,24 @@ impl ScheduledBook for ScheduledTestBook {
         index: usize,
         quality: Quality,
         _: Option<DetailHint>,
-        _: DecodeUrgency,
+        urgency: DecodeUrgency,
         _: lt_sched::still::Limits,
     ) -> Result<DecodeJob, String> {
         use lt_sched::still::{Bytes, Device, Work};
 
+        if self.missing_page == Some(index) {
+            return Err("source changed after listing".into());
+        }
         let requests = Arc::clone(&self.requests);
         let bad_page = self.bad_page;
+        let preview_credit = self
+            .preview_credit
+            .clone()
+            .filter(|_| quality == Quality::Preview);
+        let input = match urgency {
+            DecodeUrgency::Retry(credit) | DecodeUrgency::PrefetchRetry(credit) => credit.input,
+            _ => 1,
+        };
         let size = if self.asymmetric {
             [(320, 600), (1536, 600)][index]
         } else if self.large {
@@ -1375,6 +1391,18 @@ impl ScheduledBook for ScheduledTestBook {
             work: Work {
                 data: Arc::new(move |_| {
                     requests.lock().unwrap().push((index, quality));
+                    if let Some((required, attempts)) = &preview_credit {
+                        attempts.lock().unwrap().push((index, urgency, input));
+                        if *required > input {
+                            return Err(DecodeFailure::Credit {
+                                bytes: DecodeCredit {
+                                    input: *required,
+                                    scratch: None,
+                                },
+                                error: "more encoded input credit required".into(),
+                            });
+                        }
+                    }
                     if bad_page == Some(index) {
                         return Err(DecodeFailure::Page("damaged member".into()));
                     }
@@ -1395,7 +1423,7 @@ impl ScheduledBook for ScheduledTestBook {
                 service: 0,
                 cpu: 1,
                 bytes: Bytes {
-                    input: 1,
+                    input,
                     scratch: 1,
                     output: if self.refuse_detail && quality == Quality::Detail {
                         1 << 40
@@ -1408,6 +1436,101 @@ impl ScheduledBook for ScheduledTestBook {
             },
         })
     }
+}
+
+#[test]
+fn the_reader_retries_visible_and_speculative_previews_with_measured_credit() {
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&attempts);
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_scheduled_loader(
+            "Decode credit".into(),
+            ReaderOptions::default(),
+            lt_sched::still::Limits::default(),
+            move || {
+                Ok((
+                    2.try_into().unwrap(),
+                    ScheduledTestBook {
+                        preview_credit: Some((4096, attempts)),
+                        ..Default::default()
+                    },
+                ))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| {
+        assert_eq!(indices(view), [0]);
+        assert!(view.status.is_none());
+    });
+    let previews = |index| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&(page, urgency, input)| (page == index).then_some((urgency, input)))
+            .collect::<Vec<_>>()
+    };
+    let credit = DecodeCredit {
+        input: 4096,
+        scratch: None,
+    };
+    assert_eq!(
+        previews(0),
+        [
+            (DecodeUrgency::Visible, 1),
+            (DecodeUrgency::Retry(credit), 4096)
+        ]
+    );
+    let prefetched = [
+        (DecodeUrgency::Prefetch, 1),
+        (DecodeUrgency::PrefetchRetry(credit), 4096),
+    ];
+    assert_eq!(previews(1), prefetched);
+    window.simulate_keystrokes("right");
+    window.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        assert!(view.status.is_none());
+        assert!(!view.loading);
+    });
+    assert_eq!(previews(1), prefetched);
+}
+
+#[test]
+fn a_scheduled_listing_remaps_the_anchor_and_reports_a_missing_future_page() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_scheduled_loader(
+            "Completed listing".into(),
+            ReaderOptions::default(),
+            lt_sched::still::Limits::default(),
+            || {
+                Ok((
+                    1.try_into().unwrap(),
+                    ScheduledTestBook {
+                        listing_update: Some((3.try_into().unwrap(), 1)),
+                        missing_page: Some(2),
+                        ..Default::default()
+                    },
+                ))
+            },
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        assert!(view.status.is_none());
+    });
+    window.simulate_keystrokes("right");
+    window.read(|view, _| {
+        assert_eq!(
+            view.status.as_deref(),
+            Some("Page 3 — source changed after listing")
+        );
+        assert!(!view.loading);
+    });
 }
 
 #[test]
