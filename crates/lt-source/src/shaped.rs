@@ -143,22 +143,29 @@ impl Link {
     }
 
     fn charge(&self, offset: u64, bytes: usize) {
-        let mut state = self.state();
-        let issued = state.elapsed;
-        let returned = issued + self.profile.read_cost(bytes);
-        state.elapsed = returned;
-        state.reads.push(ReadRecord {
-            offset,
-            bytes,
-            issued,
-            returned,
-        });
-        if state
-            .trigger
-            .as_ref()
-            .is_some_and(|(at, _)| returned >= *at)
-            && let Some((_, raise)) = state.trigger.take()
-        {
+        let raise = {
+            let mut state = self.state();
+            let issued = state.elapsed;
+            let returned = issued + self.profile.read_cost(bytes);
+            state.elapsed = returned;
+            state.reads.push(ReadRecord {
+                offset,
+                bytes,
+                issued,
+                returned,
+            });
+            if state
+                .trigger
+                .as_ref()
+                .is_some_and(|(at, _)| returned >= *at)
+            {
+                state.trigger.take().map(|(_, raise)| raise)
+            } else {
+                None
+            }
+        };
+        // Outside the lock, so the callback can ask the link for its own time.
+        if let Some(raise) = raise {
             raise();
         }
     }
@@ -275,6 +282,23 @@ mod tests {
         source.read_at(1, &mut buf).unwrap();
         assert!(token.is_cancelled());
         assert!(link.elapsed() >= Duration::from_millis(80));
+    }
+
+    #[test]
+    fn a_trigger_can_sample_the_link_it_fires_on() {
+        let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+        let seen = Arc::new(Mutex::new(None));
+        {
+            let (link, seen) = (Arc::clone(&link), Arc::clone(&seen));
+            link.clone().trigger_at(Duration::from_millis(1), move || {
+                *seen.lock().unwrap() = Some((link.elapsed(), link.reads().len()));
+            });
+        }
+        ShapedSource::new(vec![0_u8; 8], Arc::clone(&link))
+            .read_at(0, &mut [0; 8])
+            .unwrap();
+        let (elapsed, reads) = seen.lock().unwrap().unwrap();
+        assert_eq!((elapsed, reads), (link.elapsed(), 1));
     }
 
     #[test]

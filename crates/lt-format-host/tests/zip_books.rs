@@ -647,3 +647,91 @@ fn a_mount_that_stops_answering_on_the_first_read_is_reported_as_blocked() {
     // A zero-sized chunk is raised to one byte rather than looping or panicking.
     let _ = Medium::new(|_| unreachable!("never opened")).with_remote_read(0);
 }
+
+#[test]
+fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() {
+    use lt_format_api::{
+        AccessClass, ByteSource as ProviderSource, FormatProvider, MediaClass, ProbeResult,
+        ProviderError, ProviderInfo, Session,
+    };
+    use lt_format_host::source::Medium;
+    use lt_source::{ByteSource, FileSource};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Answers the head read, then reports the mount as not answering.
+    struct StopsAnswering {
+        inner: FileSource,
+        reads: AtomicUsize,
+    }
+
+    impl ByteSource for StopsAnswering {
+        fn len(&self) -> Option<u64> {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                return self.inner.read_at(offset, buf);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                lt_source::MountBlocked,
+            ))
+        }
+    }
+
+    /// An archive provider that reads past the head when it opens, as most do.
+    struct ReadsPastTheHead(ProviderInfo);
+
+    impl FormatProvider for ReadsPastTheHead {
+        fn info(&self) -> &ProviderInfo {
+            &self.0
+        }
+
+        fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+            Ok(ProbeResult {
+                score: 100,
+                media: MediaClass::Archive,
+                access: AccessClass::Random,
+            })
+        }
+
+        fn open(
+            &mut self,
+            source: Box<dyn ProviderSource>,
+        ) -> Result<Box<dyn Session>, ProviderError> {
+            source.read_at(70_000, &mut [0; 16])?;
+            Err(ProviderError::Unsupported)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque.bin");
+    fs::write(&path, vec![0_u8; 100_000]).unwrap();
+    let mut archives = Registry::default();
+    archives
+        .register_zip(&ZipOptions {
+            medium: Some(Medium::new(|path| {
+                Ok(Arc::new(StopsAnswering {
+                    inner: FileSource::open(path)?,
+                    reads: AtomicUsize::new(0),
+                }) as Arc<dyn ByteSource>)
+            })),
+            ..ZipOptions::default()
+        })
+        .unwrap();
+    archives
+        .register(Registration {
+            provider: Box::new(ReadsPastTheHead(ProviderInfo {
+                id: "test.archive".into(),
+                version: "1".into(),
+                media: vec![MediaClass::Archive],
+                extensions: vec!["bin".into()],
+            })),
+            executor: Executor::Builtin,
+            priority: 1,
+        })
+        .unwrap();
+    let error = Book::open(&path, &mut archives, stills()).err().unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+}

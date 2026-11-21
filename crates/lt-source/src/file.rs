@@ -180,7 +180,9 @@ mod tests {
         assert_eq!(source.read_at(6, &mut buf).unwrap(), 4);
         assert_eq!(&buf, b"6789");
         assert_eq!(source.read_at(10, &mut buf).unwrap(), 0);
-        assert_eq!(source.seek_class(), SeekClass::Random);
+        // Local unless the temp directory is itself a network mount.
+        let probe = File::open(_guard.path()).unwrap();
+        assert_eq!(source.seek_class(), crate::mount::seek_class_of(&probe));
     }
 
     #[test]

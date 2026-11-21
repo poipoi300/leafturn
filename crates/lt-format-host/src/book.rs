@@ -80,6 +80,14 @@ pub enum BookError {
     Changed,
 }
 
+/// The recoverable error for a mount that stopped answering reads.
+fn blocked_mount() -> BookError {
+    BookError::File(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        lt_source::MountBlocked,
+    ))
+}
+
 impl BookError {
     /// Whether the book's mount stopped answering reads. The failure is
     /// recoverable: the user can retry or open the book from elsewhere.
@@ -282,9 +290,17 @@ impl Book {
                 }
                 let identity: Arc<str> =
                     format!("{}@{}", provider.info().id, provider.info().version).into();
-                let session = provider
-                    .open(provider_source)
-                    .map_err(OpenAttempt::Provider)?;
+                // The provider boundary carries read errors as text. A read of
+                // this attempt that met a mount not answering is still
+                // recoverable, so it ends the search with that cause.
+                source.take_mount_blocked();
+                let session = provider.open(provider_source).map_err(|error| {
+                    if source.take_mount_blocked() {
+                        OpenAttempt::Terminal(blocked_mount())
+                    } else {
+                        OpenAttempt::Provider(error)
+                    }
+                })?;
                 Ok(Contents::Archive {
                     session: Arc::new(Mutex::new(session)),
                     source: Arc::clone(&source),
@@ -297,10 +313,7 @@ impl Book {
         // cause is recovered here; a later provider's failure keeps its own.
         let (_, contents) = opened.map_err(|failure| {
             if matches!(failure, BookError::Open(OpenFailure::Head(_))) && source.mount_blocked() {
-                BookError::File(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    lt_source::MountBlocked,
-                ))
+                blocked_mount()
             } else {
                 failure
             }

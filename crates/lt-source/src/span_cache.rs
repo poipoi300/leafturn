@@ -37,9 +37,9 @@ impl SpanCache {
         self.spans().iter().map(|(_, span)| span.len()).sum()
     }
 
-    /// Drops everything held.
+    /// Drops everything held, and the room kept for the bookkeeping.
     pub fn clear(&self) {
-        self.spans().clear();
+        drop(std::mem::take(&mut *self.spans()));
     }
 }
 

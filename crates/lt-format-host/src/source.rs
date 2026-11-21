@@ -121,6 +121,11 @@ impl FileSource {
         self.mount_blocked.load(Ordering::Acquire)
     }
 
+    /// Reads and clears the flag, so a provider attempt sees only its own reads.
+    pub(crate) fn take_mount_blocked(&self) -> bool {
+        self.mount_blocked.swap(false, Ordering::AcqRel)
+    }
+
     /// Bytes of one read when a member is fetched from a sequential source.
     pub(crate) const fn remote_read(&self) -> usize {
         self.remote_read

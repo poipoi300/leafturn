@@ -377,7 +377,23 @@ impl PageDecode {
                 } else {
                     ARCHIVE_CHUNK
                 };
-                for chunk in bytes.chunks_mut(chunk) {
+                // Where every read costs a round trip, the reader's credit is
+                // judged on the head alone: a member the reader must retry with
+                // more credit is not fetched twice.
+                let early = budget.codec_input.is_some()
+                    && source.seek_class() == lt_source::SeekClass::Sequential
+                    && len > lt_format_api::MAX_PROBE_HEAD;
+                let (head, rest) = bytes.split_at_mut(if early {
+                    lt_format_api::MAX_PROBE_HEAD
+                } else {
+                    0
+                });
+                if early {
+                    check_cancel(cancelled)?;
+                    reader.read_exact(head).map_err(ZipError::from_member_io)?;
+                    self.precheck_credit(stills, budget, head)?;
+                }
+                for chunk in rest.chunks_mut(chunk) {
                     check_cancel(cancelled)?;
                     reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
                 }
@@ -398,6 +414,45 @@ impl PageDecode {
         check_cancel(cancelled)?;
         self.validate()?;
         result
+    }
+
+    /// Applies the input-credit and size checks that opening a decoder would,
+    /// to the head of the member alone, before the rest is read.
+    fn precheck_credit(
+        &self,
+        stills: &mut Registry,
+        budget: DecodeBudget,
+        head: &[u8],
+    ) -> Result<(), BookError> {
+        let head: Arc<[u8]> = Arc::from(head);
+        let encoded = self.size;
+        stills
+            .open_using(
+                Some(&self.name),
+                || Box::new(MemorySource(Arc::clone(&head))),
+                |candidate, head, provider, _| {
+                    if encoded > u64::from(MEMBER_BYTES) && !provider.supports_large_source(head) {
+                        return Err(OpenAttempt::Terminal(
+                            ProviderError::LimitExceeded(Limit::ReadBytes).into(),
+                        ));
+                    }
+                    if let Some(credit) = budget.codec_input {
+                        let required =
+                            (credit.required)(&candidate.id, head, encoded, self.member.is_some());
+                        if required > credit.reserved {
+                            return Err(OpenAttempt::Terminal(BookError::InputRequired(required)));
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map(|_| ())
+            .or_else(|error| match error {
+                // Only a credit or size refusal is final this early: any other
+                // failure of a head-only probe is for the full read to report.
+                BookError::InputRequired(_) | BookError::Provider(_) => Err(error),
+                _ => Ok(()),
+            })
     }
 
     fn decode_memory<T>(
