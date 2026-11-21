@@ -9,7 +9,7 @@ use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
     book_setting::ReadOrder,
     geom::Point,
-    pan_zoom::{PageMoveType, ScrollOutcome, ScrollPageParams, ViewContext, Zoom},
+    pan_zoom::{PageMoveType, ScrollOutcome, ScrollPageParams, ViewContext, WheelNotches, Zoom},
     reading::Turn,
     spread::TurnUnit,
 };
@@ -17,14 +17,31 @@ use lt_core::{
 use super::{Command, ReaderView, transforms::Transforms};
 
 /// A wheel notch is 120 rotation units. Wayland and X11 report a notch as
-/// three lines, which this assumes: GPUI's Windows backend reports the user's
-/// scroll-lines setting instead, so a different setting scales a notch.
-/// A pixel delta counts as one unit per pixel.
+/// three lines, and a pixel delta counts as one unit per pixel.
 const UNITS_PER_LINE: f64 = 40.0;
 
 /// The most notches one event can turn. A backend that reports a whole
 /// screen per notch must not flip through the book.
 const MAX_NOTCHES: u32 = 8;
+
+/// Wheel rotation in 120-unit notches' worth of units.
+///
+/// GPUI's Windows backend reports a notch as the user's scroll-lines setting,
+/// which can be one line, many, or a whole screen, so there each event with
+/// any rotation counts as exactly one notch in its direction.
+pub(super) fn wheel_units(delta: ScrollDelta, one_notch_per_event: bool) -> f64 {
+    match delta {
+        ScrollDelta::Lines(lines) if one_notch_per_event => {
+            if lines.y == 0.0 {
+                0.0
+            } else {
+                f64::from(lines.y.signum()) * f64::from(WheelNotches::NOTCH)
+            }
+        }
+        ScrollDelta::Lines(lines) => f64::from(lines.y) * UNITS_PER_LINE,
+        ScrollDelta::Pixels(pixels) => f64::from(f32::from(pixels.y)),
+    }
+}
 
 impl Transforms {
     /// The cursor in device pixels.
@@ -55,9 +72,13 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(geometry) = self.transforms.geometry else {
-            return false;
+            return self.turn_from_unplaced_frame(command, window, cx);
         };
         let reduced = self.transition(cx).is_zero();
+        if reduced {
+            self.transforms.glide.cancel();
+            self.transforms.slide.cancel();
+        }
         let preferences = self.transforms.preferences;
         let context = ViewContext {
             preferences: &preferences,
@@ -142,7 +163,7 @@ impl ReaderView {
                     }
                     // At the end of the book the turn goes nowhere, and the
                     // frame stays as it is.
-                    ScrollOutcome::Turn if !self.can_turn(turn) => {}
+                    ScrollOutcome::Turn if !self.can_turn(turn, TurnUnit::Frame) => {}
                     ScrollOutcome::Turn => {
                         // Until the next frame is published the visible one is
                         // the frame that ended, so nothing may scroll it.
@@ -161,13 +182,36 @@ impl ReaderView {
         true
     }
 
-    /// Whether a frame lies beyond the visible one in `turn`'s direction.
-    pub(super) fn can_turn(&self, turn: Turn) -> bool {
-        self.frame_span
-            .is_none_or(|(first, last, count)| match turn {
-                Turn::Next => last + 1 < count,
-                Turn::Previous => first > 0,
-            })
+    /// A frame with nothing to scroll, because its pages failed to load, ends
+    /// at once, so scroll-then-turn turns past it. Nothing else applies.
+    fn turn_from_unplaced_frame(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let turn = match command.id() {
+            CommandId::NextScrollPage => Turn::Next,
+            CommandId::PreviousScrollPage => Turn::Previous,
+            _ => return false,
+        };
+        let failed = !self.visible.is_empty() && self.visible.iter().all(Option::is_none);
+        if !failed || self.transforms.awaiting_turn {
+            return false;
+        }
+        if self.can_turn(turn, TurnUnit::Frame)
+            && self.queue_navigation(Command::Turn(turn, TurnUnit::Frame), window, cx)
+        {
+            self.transforms.awaiting_turn = true;
+        }
+        true
+    }
+
+    /// Whether the loader has a frame beyond the published one in `turn`'s
+    /// direction, counting a divided page's second half.
+    pub(super) fn can_turn(&self, turn: Turn, unit: TurnUnit) -> bool {
+        self.frame
+            .is_none_or(|(frame, count)| frame.step(turn, unit, count).is_some())
     }
 
     /// Keys for the view commands that have no NeeView default.
@@ -211,10 +255,7 @@ impl ReaderView {
         {
             return;
         }
-        let units = match event.delta {
-            ScrollDelta::Lines(lines) => f64::from(lines.y) * UNITS_PER_LINE,
-            ScrollDelta::Pixels(pixels) => f64::from(f32::from(pixels.y)),
-        };
+        let units = wheel_units(event.delta, cfg!(windows));
         let now = self.transforms.now();
         let notches = self.transforms.wheel.count_scaled(units, now);
         cx.stop_propagation();

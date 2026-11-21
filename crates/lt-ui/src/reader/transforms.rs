@@ -136,10 +136,15 @@ impl Transforms {
                         }
                 },
             );
-        let key = frame_pages.first().map(|(placement, handle)| match handle {
-            Some(handle) => FrameKey::Handle(*handle, placement.portion),
-            None => FrameKey::Index(placement.index, placement.portion),
-        });
+        // The first page in book order, not the leftmost on screen: a
+        // right-to-left spread paints its pages in the other order.
+        let key = frame_pages
+            .iter()
+            .min_by_key(|(placement, _)| placement.index)
+            .map(|(placement, handle)| match handle {
+                Some(handle) => FrameKey::Handle(*handle, placement.portion),
+                None => FrameKey::Index(placement.index, placement.portion),
+            });
         self.frame_pages = frame_pages;
         if !same_frame {
             let preferences = self.preferences;
@@ -369,8 +374,11 @@ impl ReaderView {
                     ToggleMode::Off => false,
                 };
                 let pivot = transforms.pivot(preferences.flip_center, view, frame, window);
+                let changed = enabled != transforms.manual.flipped(axis);
                 transforms.manual.flip(axis, enabled, frame, pivot);
-                transforms.turned(false);
+                if changed {
+                    transforms.turned(false);
+                }
             }
             _ => return false,
         }

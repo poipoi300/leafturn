@@ -1046,22 +1046,31 @@ fn tracking_reapplies_stretch_without_changing_book_scale() {
             .unwrap()
     };
     let frame = measure(150.0);
-    let zoom = sizing.fit(frame, 0.0, 1.0, false, 0).unwrap();
-    assert_eq!(frame.place(sizing.base_scale, zoom).0.scale, 3.0);
+    let first = sizing.fit(frame, 0.0, 1.0, false, 0).unwrap();
+    assert!(first.at_origin);
+    assert_eq!(frame.place(sizing.base_scale, first.scale).0.scale, 3.0);
     // Tracking waits for a change: a zoom the user made is not undone.
     assert_eq!(sizing.fit(frame, 0.0, 1.5, false, 0), None);
-    // A resize keeps the zoom's ratio to the fitted size.
+    // A rotation is not a change tracking follows.
+    assert_eq!(sizing.fit(frame, 90.0, 1.5, false, 0), None);
+    // A resize keeps the zoom's ratio to the fitted size and releases the
+    // frame from its origin.
     let wider = measure(200.0);
     let ratio = wider.refit_scale_at(0.0) * 1.5 / frame.refit_scale_at(0.0);
-    assert_eq!(sizing.fit(wider, 0.0, 1.5, false, 0), Some(ratio));
-    // A rotation or a new frame fits again.
     assert_eq!(
-        sizing.fit(wider, 90.0, 1.5, false, 0),
-        Some(wider.refit_scale_at(90.0))
+        sizing.fit(wider, 0.0, 1.5, false, 0),
+        Some(Fit {
+            scale: ratio,
+            at_origin: false
+        })
     );
+    // A new frame fits again, at its origin.
     assert_eq!(
-        sizing.fit(wider, 90.0, 1.5, false, 1),
-        Some(wider.refit_scale_at(90.0))
+        sizing.fit(wider, 0.0, 1.5, false, 1),
+        Some(Fit {
+            scale: wider.refit_scale_at(0.0),
+            at_origin: true
+        })
     );
     // A shared zoom is never tracked, but an explicit refit still applies.
     let frame = measure(150.0);
@@ -2264,24 +2273,39 @@ mod viewport {
         reduced_motion: bool,
         height: u32,
     ) -> TestAppWindow<ReaderView> {
+        open_with(
+            app,
+            ReaderOptions {
+                transforms,
+                ..ReaderOptions::default()
+            },
+            reduced_motion,
+            (6000, height),
+        )
+    }
+
+    /// Opens three pages of `size` at actual size with the given options.
+    fn open_with(
+        app: &mut TestApp,
+        mut options: ReaderOptions,
+        reduced_motion: bool,
+        (width, height): (u32, u32),
+    ) -> TestAppWindow<ReaderView> {
         app.update(|cx| cx.set_reduce_motion(reduced_motion));
+        options.stretch = ReaderStretch {
+            policy: StretchPolicy {
+                mode: StretchMode::ActualSize,
+                ..StretchPolicy::default()
+            },
+            ..ReaderStretch::default()
+        };
         let mut window = app.open_window(|window, cx| {
             ReaderView::with_options(
                 "Zoom".into(),
-                ReaderOptions {
-                    stretch: ReaderStretch {
-                        policy: StretchPolicy {
-                            mode: StretchMode::ActualSize,
-                            ..StretchPolicy::default()
-                        },
-                        ..ReaderStretch::default()
-                    },
-                    transforms,
-                    ..ReaderOptions::default()
-                },
+                options,
                 move || {
                     Ok((3.try_into().unwrap(), move |index| {
-                        Ok(picture(index, 6000, height))
+                        Ok(picture(index, width, height))
                     }))
                 },
                 window,
@@ -2578,6 +2602,12 @@ mod viewport {
         // Zooming draws at once.
         assert!(run(&mut window, "ViewScaleUp", None));
         assert_eq!(glide(&window).0, lt_core::geom::Point::default());
+        // Turning reduced motion on ends a glide that is still running.
+        assert!(run(&mut window, "ViewScrollDown", None));
+        assert!(window.read(|view, _| view.transforms.is_gliding()));
+        app.update(|cx| cx.set_reduce_motion(true));
+        window.draw();
+        assert!(!window.read(|view, _| view.transforms.is_gliding()));
 
         // Reduced motion removes the glide and the slide.
         let mut app = TestApp::new();
@@ -2874,9 +2904,14 @@ mod viewport {
         window.draw();
         assert!(run(&mut window, "ViewScaleUp", None));
         assert_eq!(scale(&window), 1.2);
-        window.simulate_resize(gpui_kit::size(px(700.0), px(500.0)));
+        let canvas = geometry(&window).view;
+        window.update(|_, window, cx| {
+            window.resize(gpui_kit::size(px(700.0), px(500.0)));
+            window.bounds_changed(cx);
+        });
         window.draw();
         window.draw();
+        assert_ne!(geometry(&window).view, canvas, "the canvas changed");
         assert_eq!(scale(&window), 1.2);
     }
 
@@ -2957,5 +2992,209 @@ mod viewport {
         window.draw();
         assert_eq!(window.read(|view, _| indices(view)), [2]);
         assert!(!sliding(&window), "reduced motion changes pages at once");
+    }
+
+    #[test]
+    fn wheel_units_do_not_trust_a_scroll_lines_setting_where_it_is_reported() {
+        use super::super::viewport::wheel_units;
+        use gpui_kit::{ScrollDelta, point};
+        let lines = |y| ScrollDelta::Lines(point(0.0, y));
+        assert_eq!(wheel_units(lines(3.0), false), 120.0);
+        assert_eq!(wheel_units(lines(-3.0), false), -120.0);
+        // With one notch per event the setting, however large, is ignored.
+        for setting in [1.0, 3.0, 6.0, 4000.0] {
+            assert_eq!(wheel_units(lines(setting), true), 120.0);
+            assert_eq!(wheel_units(lines(-setting), true), -120.0);
+        }
+        assert_eq!(wheel_units(lines(0.0), true), 0.0);
+        assert_eq!(
+            wheel_units(ScrollDelta::Pixels(point(px(0.0), px(-42.0))), false),
+            -42.0
+        );
+    }
+
+    #[test]
+    fn scroll_then_turn_crosses_both_halves_of_a_divided_page() {
+        let mut app = TestApp::new();
+        let mut window = open_with(
+            &mut app,
+            ReaderOptions {
+                book: BookSetting {
+                    divide_page: true,
+                    ..BookSetting::default()
+                },
+                ..ReaderOptions::default()
+            },
+            true,
+            (8000, 6000),
+        );
+        let portion = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| view.visible_page(0).unwrap().placement.portion)
+        };
+        let first = portion(&window);
+        assert_ne!(first, PagePortion::Whole);
+        assert!(window.read(|view, _| view.can_turn(Turn::Next, TurnUnit::Frame)));
+        let mut steps = 0;
+        while portion(&window) == first {
+            assert!(run(&mut window, "NextScrollPage", None));
+            window.simulate_keystroke("escape");
+            window.draw();
+            steps += 1;
+            assert!(steps < 200, "the second half is reachable");
+        }
+        assert_eq!(window.read(|view, _| indices(view)), [0]);
+        // From the second half a previous scroll goes back to the first.
+        let mut back = 0;
+        while portion(&window) != first {
+            assert!(run(&mut window, "PrevScrollPage", None));
+            window.simulate_keystroke("escape");
+            window.draw();
+            back += 1;
+            assert!(back < 200);
+        }
+    }
+
+    #[test]
+    fn scroll_then_turn_passes_a_page_that_failed_to_load() {
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::new(
+                "Damaged".into(),
+                || {
+                    Ok((4.try_into().unwrap(), |index| {
+                        if index == 1 {
+                            Err("damaged".to_owned())
+                        } else {
+                            Ok(page(index))
+                        }
+                    }))
+                },
+                window,
+                cx,
+            )
+        });
+        window.draw();
+        window.draw();
+        let position = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| view.frame.unwrap().0.first())
+        };
+        assert!(run(&mut window, "NextScrollPage", None));
+        window.simulate_keystroke("escape");
+        window.draw();
+        assert_eq!(position(&window), 1);
+        assert!(window.read(|view, _| view.transforms.geometry.is_none()));
+        // Nothing of the damaged page can scroll, so the next one turns.
+        assert!(run(&mut window, "NextScrollPage", None));
+        window.simulate_keystroke("escape");
+        window.draw();
+        assert_eq!(position(&window), 2);
+        assert!(run(&mut window, "PrevScrollPage", None));
+        window.simulate_keystroke("escape");
+        window.draw();
+        assert_eq!(position(&window), 1);
+    }
+
+    #[test]
+    fn tracking_resizes_and_resets_leave_the_reader_where_it_was() {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, TransformPreferences::default(), true);
+        window.update(|view, _, _| view.sizing.preferences.tracking = true);
+        window.draw();
+        assert!(run(&mut window, "ViewScrollLeft", None));
+        assert!(run(&mut window, "ViewScaleUp", None));
+        let before = window.read(|view, _| view.transforms.manual.offset());
+        let canvas = geometry(&window).view;
+        window.update(|_, window, cx| {
+            window.resize(gpui_kit::size(px(500.0), px(400.0)));
+            window.bounds_changed(cx);
+        });
+        window.draw();
+        window.draw();
+        assert_ne!(geometry(&window).view, canvas, "the canvas changed");
+        assert_eq!(scale(&window), 1.2);
+        assert!(!window.read(|view, _| view.transforms.pan_zoom.anchored()));
+        assert_ne!(
+            window.read(|view, _| view.transforms.manual.offset()),
+            lt_core::geom::Point::default()
+        );
+        let _ = before;
+        // A rotation is not a tracking event, so a reset after one stays centred.
+        window.simulate_keystroke("]");
+        window.draw();
+        assert!(run(&mut window, "ViewReset", None));
+        window.draw();
+        assert_eq!(
+            window.read(|view, _| view.transforms.manual.offset()),
+            lt_core::geom::Point::default()
+        );
+        assert!(!window.read(|view, _| view.transforms.pan_zoom.anchored()));
+    }
+
+    #[test]
+    fn a_right_to_left_spread_keeps_its_transform_under_its_first_page() {
+        let mut app = TestApp::new();
+        let mut window = open_with(
+            &mut app,
+            ReaderOptions {
+                book: BookSetting {
+                    page_mode: PageMode::WidePage,
+                    wide_page: false,
+                    ..BookSetting::default()
+                },
+                transforms: TransformPreferences {
+                    keep_page_transform: true,
+                    ..TransformPreferences::default()
+                },
+                ..ReaderOptions::default()
+            },
+            true,
+            (3000, 4000),
+        );
+        assert_eq!(window.read(|view, _| indices(view)), [1, 0]);
+        assert!(run(&mut window, "ViewScaleUp", None));
+        window.simulate_keystroke("s");
+        window.draw();
+        assert_eq!(window.read(|view, _| indices(view)), [0]);
+        assert_eq!(scale(&window), 1.2, "page 1 owns the spread's zoom");
+        window.simulate_keystroke("pagedown");
+        window.draw();
+        assert_eq!(window.read(|view, _| indices(view)), [1]);
+        assert_eq!(scale(&window), 1.0);
+    }
+
+    #[test]
+    fn a_flip_that_changes_nothing_does_not_move_the_page_under_snap() {
+        let mut app = TestApp::new();
+        // A page smaller than the view, which Snap would otherwise pull to
+        // its top-left origin once the reset has centred it.
+        let mut window = open_with(
+            &mut app,
+            ReaderOptions {
+                transforms: TransformPreferences {
+                    movement: lt_core::pan_zoom::MovementConstraint::Snap,
+                    view_horizontal_origin: lt_core::pan_zoom::HorizontalOrigin::Left,
+                    view_vertical_origin: lt_core::pan_zoom::VerticalOrigin::Top,
+                    ..TransformPreferences::default()
+                },
+                ..ReaderOptions::default()
+            },
+            true,
+            (400, 300),
+        );
+        assert!(run(&mut window, "ViewReset", None));
+        window.draw();
+        let before = window.read(|view, _| view.transforms.manual.offset());
+        let off = resolve_neeview("ToggleViewFlipHorizontal")
+            .unwrap()
+            .invocation(Some(Argument::Toggle(lt_command::ToggleMode::Off)))
+            .unwrap()
+            .unwrap();
+        assert!(window.update(|view, window, cx| view.dispatch_transform(off, window, cx)));
+        window.draw();
+        window.draw();
+        assert_eq!(
+            window.read(|view, _| view.transforms.manual.offset()),
+            before
+        );
     }
 }

@@ -116,9 +116,15 @@ impl Default for ReaderStretch {
 struct FitKey {
     canvas: Rect,
     content: Rect,
-    angle: f64,
     mode: StretchMode,
     revision: u64,
+}
+
+/// A zoom that fits the frame, and whether the frame returns to its origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fit {
+    scale: f64,
+    at_origin: bool,
 }
 
 struct ReaderSizing {
@@ -128,7 +134,7 @@ struct ReaderSizing {
     refit_requested: bool,
     /// A stretch preset was chosen: the zoom starts again from 100%.
     zoom_reset: bool,
-    last_fit: Option<(FitKey, f64)>,
+    last_fit: Option<(FitKey, StretchFrame)>,
 }
 
 impl ReaderSizing {
@@ -190,36 +196,48 @@ impl ReaderSizing {
         zoom: f64,
         keep_scale: bool,
         revision: u64,
-    ) -> Option<f64> {
+    ) -> Option<Fit> {
+        // A rotation is not a tracking event: only the commands that ask for
+        // a refit do that.
         let key = FitKey {
             canvas: frame.canvas(),
             content: frame.content_bounds(),
-            angle,
             mode: self.selection.mode(),
             revision,
         };
         let refit = frame.refit_scale_at(angle);
-        let before = self.last_fit.replace((key, refit));
+        let before = self.last_fit.replace((key, frame));
         let tracking = self.preferences.tracking && !keep_scale;
+        let at_origin = |scale| Fit {
+            scale,
+            at_origin: true,
+        };
         if std::mem::take(&mut self.refit_requested) {
-            return Some(refit);
+            return Some(at_origin(refit));
         }
-        let Some((previous, before_refit)) = before else {
-            return tracking.then_some(refit);
+        let Some((previous, before_frame)) = before else {
+            return tracking.then(|| at_origin(refit));
         };
         if previous == key || !tracking {
             return None;
         }
         // A resize alone keeps the zoom's ratio to the fitted size, as
-        // upstream's stored stretch scale rate does.
+        // upstream's stored stretch scale rate does, and releases the frame
+        // from its origin.
         let resized = FitKey {
             canvas: previous.canvas,
             ..key
         } == previous;
+        // The old frame is fitted at today's angle, so a rotation since then
+        // does not skew the ratio.
+        let before_refit = before_frame.refit_scale_at(angle);
         Some(if resized && before_refit > 0.0 {
-            refit * zoom / before_refit
+            Fit {
+                scale: refit * zoom / before_refit,
+                at_origin: false,
+            }
         } else {
-            refit
+            at_origin(refit)
         })
     }
 }
@@ -584,8 +602,9 @@ pub struct ReaderView {
     progress: String,
     viewport_name: Option<String>,
     frame_revision: u64,
-    /// First and last page of the visible frame, and the book's page count.
-    frame_span: Option<(usize, usize, usize)>,
+    /// The frame the loader last published, even when its pixels failed to
+    /// load or were replaced by a fallback, and the book's page count.
+    frame: Option<(PageFrame, NonZeroUsize)>,
 }
 
 impl ReaderView {
@@ -784,7 +803,7 @@ impl ReaderView {
             progress: String::new(),
             viewport_name: None,
             frame_revision: 0,
-            frame_span: None,
+            frame: None,
         }
     }
 
@@ -932,6 +951,7 @@ impl ReaderView {
         if !loaded.refinement {
             self.transforms.awaiting_turn = false;
         }
+        self.frame = Some((loaded.frame, loaded.count));
         self.loading = false;
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
@@ -958,7 +978,6 @@ impl ReaderView {
         }
         let first = loaded.frame.first();
         let last = loaded.frame.last();
-        self.frame_span = Some((first, last, loaded.count.get()));
         let range = if first == last {
             (first + 1).to_string()
         } else {
@@ -1216,7 +1235,7 @@ impl ReaderView {
         // A turn at the end of the book moves nowhere, so it leaves the
         // direction the visible frame was approached from.
         match command {
-            Command::Turn(turn, _) if self.can_turn(turn) => self.transforms.turn = turn,
+            Command::Turn(turn, unit) if self.can_turn(turn, unit) => self.transforms.turn = turn,
             Command::Turn(..) => {}
             _ => self.transforms.turn = Turn::Next,
         }
@@ -1328,19 +1347,28 @@ impl Render for ReaderView {
             );
             let frame = frame.with_auto_rotation(automatic);
             let preferences = self.transforms.preferences;
-            if let Some(zoom) = self.sizing.fit(
+            if let Some(fit) = self.sizing.fit(
                 frame,
                 self.transforms.manual.angle(),
                 self.transforms.manual.scale(),
                 preferences.keep_scale,
                 self.frame_revision,
             ) {
-                self.transforms.manual.set_scale(zoom);
+                self.transforms.manual.set_scale(fit.scale);
                 self.transforms.glide.cancel();
-                self.transforms.pan_zoom.reanchor();
+                if fit.at_origin {
+                    self.transforms.pan_zoom.reanchor();
+                } else {
+                    self.transforms.pan_zoom.detach();
+                }
             }
             let (left_fit, right_fit) =
                 frame.place(self.sizing.base_scale, self.transforms.manual.scale());
+            if self.transition(cx).is_zero() {
+                // Reduced motion ends whatever is still gliding.
+                self.transforms.glide.cancel();
+                self.transforms.slide.cancel();
+            }
             let map = self
                 .transforms
                 .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
