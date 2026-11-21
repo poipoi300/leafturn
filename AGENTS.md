@@ -83,7 +83,7 @@ requires the lightweight RFC described in PLAN §11.
 
 Leafturn follows forge's working rules, at the forge commit the gates pin:
 
-- [A note from the maintainer](https://github.com/poipoi300/forge/blob/a0f119e97b211652b1c5f0e10494a89c3639fc1e/AGENTS.md#a-note-from-the-maintainer)
-- [Verifying](https://github.com/poipoi300/forge/blob/a0f119e97b211652b1c5f0e10494a89c3639fc1e/AGENTS.md#verifying)
-- [Commits](https://github.com/poipoi300/forge/blob/a0f119e97b211652b1c5f0e10494a89c3639fc1e/AGENTS.md#commits)
-- [Taste](https://github.com/poipoi300/forge/blob/a0f119e97b211652b1c5f0e10494a89c3639fc1e/AGENTS.md#taste)
+- [A note from the maintainer](https://github.com/poipoi300/forge/blob/d55e84f6cb32874aa779f8a93a5a0aca8b788b0c/AGENTS.md#a-note-from-the-maintainer)
+- [Verifying](https://github.com/poipoi300/forge/blob/d55e84f6cb32874aa779f8a93a5a0aca8b788b0c/AGENTS.md#verifying)
+- [Commits](https://github.com/poipoi300/forge/blob/d55e84f6cb32874aa779f8a93a5a0aca8b788b0c/AGENTS.md#commits)
+- [Taste](https://github.com/poipoi300/forge/blob/d55e84f6cb32874aa779f8a93a5a0aca8b788b0c/AGENTS.md#taste)
