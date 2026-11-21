@@ -10,7 +10,7 @@
 
 pub mod commands;
 pub mod format;
-pub mod json;
+pub use lt_json as json;
 mod library;
 mod migrate;
 pub mod paths;
