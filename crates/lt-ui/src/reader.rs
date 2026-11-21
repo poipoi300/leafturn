@@ -14,20 +14,23 @@ use lt_core::{
     geom::{Affine, Rect},
     page_order::{PageListing, PageRequest},
     reading::Turn,
-    spread::{FrameAnchor, FrameConfig, PageFrame, PagePlacement, TurnUnit},
+    spread::{FrameAnchor, FrameConfig, PageFrame, PagePlacement, PagePortion, TurnUnit},
     stretch::{
         FittedPage, StretchCycle, StretchFrame, StretchMode, StretchPolicy, StretchSelection,
     },
+    view_transform::TransformPreferences,
 };
-use lt_raster::source::SpriteSource;
+use lt_raster::{compose::Filter, source::SpriteSource, viewport::Layer};
 use lt_theme::LengthToken;
 
 use crate::page::{AtlasState, PageElement, PageModel, PageSettings};
 
+mod compositor;
 pub(crate) mod decode;
 mod page_list;
 mod scheduled;
 mod theme;
+mod transforms;
 
 pub use decode::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
@@ -58,6 +61,8 @@ pub struct ReaderOptions {
     pub turn_unit: TurnUnit,
     /// Initial page stretch settings.
     pub stretch: ReaderStretch,
+    /// Rotation, flip and retention preferences.
+    pub transforms: TransformPreferences,
     /// Show a loading overlay while preserving the previous drawable pages.
     pub show_loading: bool,
 }
@@ -69,6 +74,7 @@ impl Default for ReaderOptions {
             frames: FrameConfig::default(),
             turn_unit: TurnUnit::default(),
             stretch: ReaderStretch::default(),
+            transforms: TransformPreferences::default(),
             show_loading: true,
         }
     }
@@ -157,9 +163,9 @@ impl ReaderSizing {
         true
     }
 
-    fn view_scale(&mut self, frame: StretchFrame) -> f64 {
+    fn view_scale(&mut self, frame: StretchFrame, angle: f64) -> f64 {
         if self.preferences.tracking || std::mem::take(&mut self.refit_requested) {
-            self.view_scale = frame.refit_scale();
+            self.view_scale = frame.refit_scale_at(angle);
         }
         self.view_scale
     }
@@ -267,6 +273,7 @@ const TOOLBAR_HEIGHT: f32 = 48.0;
 #[derive(Clone)]
 struct LoadedFrame {
     frame: PageFrame,
+    book: BookSetting,
     anchor: usize,
     count: NonZeroUsize,
     pages: Vec<(PagePlacement, PageResult)>,
@@ -335,6 +342,7 @@ impl<F: PageLoader> FrameLoader<F> {
         cache.retain(|(_, page)| page.is_ok());
         LoadedFrame {
             frame,
+            book: options.book.clone(),
             anchor: anchor.index(),
             count: *count,
             pages,
@@ -473,9 +481,9 @@ impl VisiblePage {
                 // A divided crop smaller than half a source pixel still
                 // contains its outermost column.
                 match self.placement.portion {
-                    lt_core::spread::PagePortion::Left => source.max.x += 1.0,
-                    lt_core::spread::PagePortion::Right => source.min.x -= 1.0,
-                    lt_core::spread::PagePortion::Whole => unreachable!("a whole page has pixels"),
+                    PagePortion::Left => source.max.x += 1.0,
+                    PagePortion::Right => source.min.x -= 1.0,
+                    PagePortion::Whole => unreachable!("a whole page has pixels"),
                 }
             }
             1.0
@@ -517,6 +525,7 @@ pub struct ReaderView {
     frames: FrameConfig,
     turn_unit: TurnUnit,
     sizing: ReaderSizing,
+    transforms: transforms::Transforms,
     visible: Vec<Option<VisiblePage>>,
     status: Option<String>,
     progress: String,
@@ -681,6 +690,7 @@ impl ReaderView {
         let frames = options.frames;
         let turn_unit = options.turn_unit;
         let sizing = ReaderSizing::new(&options);
+        let transforms = transforms::Transforms::new(&options);
         let (commands, input) = async_channel::unbounded();
         let (completed, updates) = async_channel::bounded(1);
         cx.background_spawn(run(input, completed)).detach();
@@ -713,6 +723,7 @@ impl ReaderView {
             frames,
             turn_unit,
             sizing,
+            transforms,
             visible: Vec::new(),
             status: options.show_loading.then(|| "Opening archive…".into()),
             progress: String::new(),
@@ -859,6 +870,7 @@ impl ReaderView {
         self.loading = false;
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
+            self.transforms.book.clone_from(&loaded.book);
             self.page_list.follow(loaded.listing.clone(), loaded.anchor);
         }
         if loaded.intent.is_some()
@@ -888,6 +900,7 @@ impl ReaderView {
         };
         self.progress = format!("{range}/{}", loaded.count);
         let mut title = format!("{} — {}", self.title, self.progress);
+        self.transforms.apply_frame(&loaded, window);
         let mut previous = std::mem::take(&mut self.visible);
         if !previous.is_empty() && !loaded.refinement {
             self.frame_revision += 1;
@@ -1011,6 +1024,10 @@ impl ReaderView {
             return;
         }
         if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        if !event.is_held && self.transform_key(key, modifiers.shift, window, cx) {
+            cx.stop_propagation();
             return;
         }
         if !event.is_held && !modifiers.shift {
@@ -1205,6 +1222,7 @@ impl Render for ReaderView {
         };
         let margin =
             (theme.length(LengthToken::ViewerGutter) + self.sizing.preferences.margin) * scale;
+        self.transforms.centres = None;
         if (left.is_some() || right.is_some())
             && let Some(frame) = policy.measure(
                 left.map_or(failed, PageGeometry::display),
@@ -1214,16 +1232,44 @@ impl Render for ReaderView {
                 scale,
             )
         {
-            let view_scale = self.sizing.view_scale(frame);
+            let canvas = frame.canvas();
+            let centre = canvas.center();
+            self.transforms.centres = Some((viewport, centre));
+            let automatic = self.transforms.preferences.automatic_angle(
+                self.transforms.book.auto_rotate,
+                frame.content_bounds(),
+                viewport,
+                self.frames.wide_ratio,
+                false, // The reader loads decoded bitmap pages.
+            );
+            let frame = frame.with_auto_rotation(automatic);
+            let manual = self.transforms.manual;
+            let view_scale = self.sizing.view_scale(frame, manual.angle());
             let (left_fit, right_fit) = frame.place(self.sizing.base_scale, view_scale);
+            let map = manual.map(centre, automatic);
+            let composited = map != Affine::IDENTITY || self.transforms.filter == Filter::Nearest;
             let mut content = div().absolute().inset_0();
+            let mut layers = Vec::new();
             for (slot, geometry, fitted) in [(0, left, Some(left_fit)), (1, right, right_fit)] {
                 if let (Some(page), Some(geometry), Some(fitted)) =
                     (self.visible_page(slot), geometry, fitted)
                 {
                     let pixel_exact = pixel_exact && page.detail_size.is_none();
-                    let view = geometry.view(fitted, frame.canvas(), pixel_exact);
-                    if !view.viewport.is_empty() {
+                    let view = geometry.view(fitted, canvas, pixel_exact && !composited);
+                    if composited {
+                        let mut source_to_device = view.source_to_device.then(map);
+                        // At actual size a cardinal transform can still align
+                        // every centre to the device grid. Snap after rotation.
+                        if pixel_exact && (map.a == 0.0 || map.b == 0.0) {
+                            source_to_device.e = (source_to_device.e + 0.5).floor();
+                            source_to_device.f = (source_to_device.f + 0.5).floor();
+                        }
+                        layers.push(Layer {
+                            source: page.model.read(cx).source().clone(),
+                            crop: geometry.source,
+                            source_to_device,
+                        });
+                    } else if !view.viewport.is_empty() {
                         drawn[slot] = true;
                         content = content.child(PageElement::positioned(
                             page.model.clone(),
@@ -1233,6 +1279,12 @@ impl Render for ReaderView {
                         ));
                     }
                 }
+            }
+            if let Some(scene) = compositor::Scene::new(layers, canvas, self.transforms.filter) {
+                self.transforms.compositor.request(scene, window, cx);
+                content = content.children(self.transforms.compositor.image(canvas));
+            } else {
+                self.transforms.compositor.clear(window);
             }
             let transition = self.transition(cx);
             viewport_element = if self.frame_revision > 0 && !transition.is_zero() {
@@ -1244,6 +1296,8 @@ impl Render for ReaderView {
             } else {
                 viewport_element.child(content)
             };
+        } else {
+            self.transforms.compositor.clear(window);
         }
         if self.scheduled {
             for (page, drawn) in self.visible.iter().zip(drawn) {

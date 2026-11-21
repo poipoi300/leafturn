@@ -24,6 +24,19 @@ Leafturn fits pages to the window by default. Press **0** for actual size,
 reapply the current stretch. In actual size at the default book scale, each
 image pixel occupies one device pixel, including on fractional-scale displays.
 
+## Rotation and flips
+
+Press **[** or **]** to rotate 45° left or right. Hold **Shift** for the
+navigator's quarter-turn with refit. **H** and **V** flip horizontally and
+vertically. **N** switches between filtered and exact nearest-neighbour
+sampling. Leafturn composes an interactive preview, then redraws at device
+resolution when the view settles.
+
+Use `--settings PATH` to load [native book and view settings](docs/rfcs/0001-native-reader-settings.md).
+Set `BookSetting.AutoRotate` to `Left`, `Right`, `ForcedLeft` or `ForcedRight`.
+Set the centres, angle snap and retention in `View`. **Ctrl+O** opens a file
+in the same reader, and **Ctrl+Shift+O** opens a folder. Use **Cmd** on macOS.
+
 ## Page order
 
 Choose the current order in the reader toolbar or press **O** to toggle. **1**

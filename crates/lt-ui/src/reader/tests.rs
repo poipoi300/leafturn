@@ -891,6 +891,7 @@ fn scheduled_sort_and_turn_finish_when_the_source_vanishes() {
             Some("Page 1 — source changed after listing")
         );
         assert_eq!(view.sort_mode, Some(PageSortMode::Entry));
+        assert_eq!(view.book_setting().sort_mode, PageSortMode::Entry);
         assert_eq!(indices(view), [1, 0]);
     });
 }
@@ -1044,7 +1045,7 @@ fn tracking_reapplies_stretch_without_changing_book_scale() {
             0.0,
         )
         .unwrap();
-    let zoom = sizing.view_scale(frame);
+    let zoom = sizing.view_scale(frame, 0.0);
     assert_eq!(frame.place(sizing.base_scale, zoom).0.scale, 3.0);
 }
 
@@ -1583,6 +1584,7 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
             };
             view.key_down(&turn, window, cx);
             let obsolete = LoadedFrame {
+                book: BookSetting::default(),
                 frame: PageFrame::resolve(
                     FrameAnchor::at(2),
                     4.try_into().unwrap(),
@@ -1956,4 +1958,257 @@ fn a_hidden_actual_size_page_releases_its_shared_tiles() {
             assert_eq!(page.atlas.borrow().atlas_bytes(), 0);
         })
         .unwrap();
+}
+
+#[test]
+fn registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention() {
+    use lt_core::view_transform::{FlipAxis, TransformCenter};
+
+    let preferences = TransformPreferences {
+        keep_angle: true,
+        keep_flip: true,
+        keep_flip_books: true,
+        rotate_center: TransformCenter::Cursor,
+        flip_center: TransformCenter::Target,
+        ..TransformPreferences::default()
+    };
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Transforms".into(),
+            ReaderOptions {
+                transforms: preferences,
+                ..ReaderOptions::default()
+            },
+            || Ok((2.try_into().unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    app.update(|cx| {
+        cx.update_window(window.handle().into(), |_, window, cx| {
+            window.draw(cx).clear(cx)
+        })
+        .unwrap();
+    });
+    window.simulate_mouse_move(gpui_kit::point(px(300.0), px(250.0)));
+    window.update(|view, window, cx| {
+        assert!(!view.dispatch_transform(background("SetBackgroundWhite"), window, cx));
+        let invoke = |name: &str, arg| {
+            resolve_neeview(name)
+                .unwrap()
+                .invocation(arg)
+                .unwrap()
+                .unwrap()
+        };
+        let rotation = invoke(
+            "ViewRotateRight",
+            Some(Argument::Rotate {
+                degrees: 45,
+                stretch: true,
+            }),
+        );
+        assert!(view.dispatch_transform(rotation, window, cx));
+        assert_eq!(view.transforms.manual.angle(), 45.0);
+        assert!(view.sizing.refit_requested);
+        let flip = invoke(
+            "ToggleViewFlipHorizontal",
+            Some(Argument::Toggle(lt_command::ToggleMode::On)),
+        );
+        assert!(view.dispatch_transform(flip, window, cx));
+        assert_eq!(view.transforms.manual.angle(), -45.0);
+        assert!(view.transforms.manual.flipped(FlipAxis::Horizontal));
+    });
+    window.simulate_keystrokes("v [ right");
+    window.read(|view, _| {
+        assert_eq!(indices(view), [1]);
+        assert!(view.transforms.manual.flipped(FlipAxis::Horizontal));
+        assert!(view.transforms.manual.flipped(FlipAxis::Vertical));
+        assert_eq!(view.transforms.manual.angle(), 0.0);
+    });
+    window.simulate_mouse_move(gpui_kit::point(px(140.0), px(180.0)));
+    window.simulate_keystroke("]");
+    window.read(|view, _| {
+        let (_, centre) = view.transforms.centres.unwrap();
+        assert_ne!(view.transforms.manual.target(centre), centre);
+    });
+    window.simulate_keystrokes("shift-] n n");
+    window.read(|view, _| {
+        let (_, centre) = view.transforms.centres.unwrap();
+        assert_eq!(view.transforms.manual.target(centre), centre);
+        assert_eq!(view.transforms.manual.angle(), 90.0);
+        assert_eq!(view.transforms.filter, Filter::Bilinear);
+    });
+    window.update(|view, window, cx| {
+        let (_, outgoing) = view.release_book(window, cx);
+        view.inherit_book_transform(outgoing);
+        assert_eq!(view.transforms.manual.angle(), 0.0);
+        assert!(view.transforms.manual.flipped(FlipAxis::Horizontal));
+        assert!(view.transforms.manual.flipped(FlipAxis::Vertical));
+        view.set_transform_preferences(TransformPreferences::default(), cx);
+        assert!(!view.transforms.manual.flipped(FlipAxis::Horizontal));
+        assert!(!view.transforms.manual.flipped(FlipAxis::Vertical));
+    });
+}
+
+#[test]
+fn reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi() {
+    use gpui_kit::{HeadlessAppContext, NoopTextSystem, size};
+    use lt_core::book_setting::AutoRotate;
+    use lt_raster::source::LevelSprites;
+
+    const COLORS: [[u8; 4]; 4] = [
+        [231, 47, 66, 255],
+        [20, 164, 94, 255],
+        [46, 91, 210, 255],
+        [247, 184, 24, 255],
+    ];
+    let mut app =
+        HeadlessAppContext::with_platform(Arc::new(NoopTextSystem::new()), Arc::new(()), || {
+            if cfg!(target_os = "linux") {
+                gpui_kit::platform::current_headless_renderer()
+            } else {
+                Ok(None)
+            }
+        });
+    app.update(|cx| cx.set_reduce_motion(true));
+    let window = app
+        .open_window(size(px(321.0), px(240.0)), |window, cx| {
+            window.set_scale_factor(1.25);
+            cx.new(|cx| {
+                ReaderView::with_options(
+                    "Orientation".into(),
+                    ReaderOptions {
+                        book: BookSetting {
+                            auto_rotate: AutoRotate::ForcedRight,
+                            ..BookSetting::default()
+                        },
+                        ..ReaderOptions::default()
+                    },
+                    || {
+                        Ok((NonZeroUsize::MIN, |_| {
+                            let rgba = (0u32..48)
+                                .flat_map(|y| {
+                                    (0..64).flat_map(move |x| {
+                                        if (24..40).contains(&x) && (16..32).contains(&y) {
+                                            let channel =
+                                                if (x + y).is_multiple_of(2) { 0 } else { 255 };
+                                            [channel, channel, channel, 255]
+                                        } else {
+                                            COLORS[usize::from(y >= 24) * 2 + usize::from(x >= 32)]
+                                        }
+                                    })
+                                })
+                                .collect();
+                            Ok(LoadedPage {
+                                pixel_aspect: 1.0,
+                                name: "Orientation chart".into(),
+                                sprites: Arc::new(LevelSprites::from_rgba(64, 48, rgba, 1)),
+                            })
+                        }))
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    let draw = |app: &mut HeadlessAppContext| {
+        for _ in 0..4 {
+            app.run_until_parked();
+            app.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+    };
+    let press = |app: &mut HeadlessAppContext, key| {
+        app.update_window(window.into(), |_, window, cx| {
+            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+        })
+        .unwrap();
+    };
+    draw(&mut app);
+    press(&mut app, "0");
+    for (key, order) in [
+        (None, [2, 0, 3, 1]),
+        (Some("h"), [0, 2, 1, 3]),
+        (Some("v"), [1, 3, 0, 2]),
+    ] {
+        if let Some(key) = key {
+            press(&mut app, key);
+        }
+        if key == Some("h") {
+            press(&mut app, "n");
+        }
+        draw(&mut app);
+        app.advance_clock(Duration::from_millis(120));
+        draw(&mut app);
+        if !cfg!(target_os = "linux") {
+            continue;
+        }
+        let screenshot = app
+            .capture_screenshot(window.into())
+            .expect("Linux headless pixel readback");
+        for (sample, (x, y)) in [(186, 164), (214, 164), (186, 196), (214, 196)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                screenshot.get_pixel(x, y).0,
+                COLORS[order[sample]],
+                "{key:?} at {x},{y}"
+            );
+        }
+        let parity = u32::from(key == Some("h"));
+        for y in 174..186 {
+            for x in 194..206 {
+                let channel = if (x + y + parity).is_multiple_of(2) {
+                    0
+                } else {
+                    255
+                };
+                assert_eq!(
+                    screenshot.get_pixel(x, y).0,
+                    [channel, channel, channel, 255],
+                    "refined one-to-one pixels for {key:?} at {x},{y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn transform_survives_a_scheduled_source_revision_with_its_own_sample_grid() {
+    use lt_core::view_transform::FlipAxis;
+
+    let mut app = TestApp::new();
+    let mut window = open_sortable_reader(&mut app, BookSetting::default(), Arc::default());
+    window.simulate_keystroke("right");
+    app.update(|cx| {
+        cx.update_window(window.handle().into(), |_, window, cx| {
+            window.draw(cx).clear(cx)
+        })
+        .unwrap();
+    });
+    window.simulate_keystrokes("] h n");
+    window.update(|view, window, cx| {
+        assert!(view.detailed);
+        assert_eq!(view.transforms.manual.angle(), -45.0);
+        assert!(view.transforms.manual.flipped(FlipAxis::Horizontal));
+        assert_eq!(view.transforms.filter, Filter::Nearest);
+        let detail = view.visible_page(0).unwrap().model.clone();
+
+        // A turn can replace detail with the preview of the same occurrence
+        // while the next frame is still being decoded.
+        let mut fallback = view.fallback.clone().unwrap();
+        fallback.refinement = true;
+        view.apply(Ok(fallback), window, cx);
+        let preview = view.visible_page(0).unwrap();
+        assert_ne!(preview.model.entity_id(), detail.entity_id());
+        let geometry = preview.geometry(view.frames, true, cx);
+        assert_eq!(geometry.source, Rect::from_size(24.0, 32.0));
+        assert_eq!(geometry.display(), Rect::from_size(48.0, 64.0));
+        assert_eq!(view.transforms.manual.angle(), -45.0);
+        assert!(view.transforms.manual.flipped(FlipAxis::Horizontal));
+        assert_eq!(view.transforms.filter, Filter::Nearest);
+    });
 }

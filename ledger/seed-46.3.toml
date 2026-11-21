@@ -1251,3 +1251,46 @@ tests = [
     "test:lt-sched::cancelled_or_stale_attempts_never_publish_to_the_current_view",
     "test:lt-ui::scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive",
 ]
+
+[[rules]]
+ids = [
+    "cmd.ViewRotateLeft", "cmd.ViewRotateRight",
+    "cmd.ToggleViewFlipHorizontal", "cmd.ToggleViewFlipVertical",
+]
+tests = [
+    "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention",
+    "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling",
+    "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid",
+]
+
+[[rules]]
+ids = [
+    "cfg.View.RotateCenter", "cfg.View.FlipCenter", "cfg.View.AngleFrequency",
+    "cfg.View.IsKeepAngle", "cfg.View.IsKeepAngleBooks",
+    "cfg.View.IsKeepFlip", "cfg.View.IsKeepFlipBooks",
+    "cfg.View.IsRotateStretchEnabled",
+]
+tests = [
+    "test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention",
+    "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention",
+    "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults",
+]
+
+[[rules]]
+ids = ["cfg.View.AllowFileContentAutoRotate", "cfg.View.AutoRotatePolicy", "cfg.BookSetting.AutoRotate"]
+tests = [
+    "test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy",
+    "test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate",
+    "test:lt-app::command_line_settings_supply_book_rotation_and_view_preferences",
+]
+
+[[rules]]
+ids = ["mode.AutoRotateType.Left", "mode.AutoRotateType.Right"]
+tests = ["test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy"]
+
+[[rules]]
+ids = ["mode.AutoRotateType.ForcedLeft", "mode.AutoRotateType.ForcedRight"]
+tests = [
+    "test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate",
+    "test:lt-ui::reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi",
+]
