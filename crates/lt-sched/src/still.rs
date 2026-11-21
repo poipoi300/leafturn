@@ -18,6 +18,15 @@ use std::{
 
 const MIB: u64 = 1 << 20;
 
+/// Worker threads one mount may leave stuck in reads before retries stop.
+/// The first stuck worker quarantines the mount; one probe may follow a
+/// user's retry, and a second stuck worker closes the mount to replacements
+/// until a stuck one returns.
+pub const MAX_BLOCKED_PER_DEVICE: usize = 2;
+
+/// Stuck worker threads across all mounts beyond which no retry is granted.
+pub const MAX_BLOCKED_TOTAL: usize = 4;
+
 /// Dispatch priority groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
@@ -210,6 +219,17 @@ pub struct Publication<V> {
     pub value: Option<Lease<V>>,
 }
 
+/// What a quarantine took from the tables.
+#[derive(Debug)]
+pub struct Blocked<K> {
+    /// Content the stuck execution was producing.
+    pub key: K,
+    /// Subscribers that still wanted it. Fail their demand with a recoverable
+    /// error that offers retry or opening the book elsewhere. Empty when the
+    /// demand had already been cancelled.
+    pub subscribers: Vec<Subscriber>,
+}
+
 /// A pin on a charged decoded allocation. The last external pin must go
 /// away before its cache row can be reclaimed.
 #[derive(Debug)]
@@ -258,6 +278,17 @@ struct Running<K> {
     speculative: bool,
     started: Duration,
     cancelled: Arc<AtomicBool>,
+    /// Stuck in a read: it holds its byte credit but no CPU or read slot.
+    blocked: bool,
+}
+
+/// A mount with workers stuck in reads.
+#[derive(Default)]
+struct Quarantine {
+    /// Stuck workers that have not returned.
+    blocked: usize,
+    /// A retry was granted and replacement work may run.
+    open: bool,
 }
 
 struct Resident<K, V> {
@@ -301,6 +332,7 @@ pub struct Scheduler<K, W, V> {
     output: u64,
     speculation: u64,
     speculative_resident: u64,
+    quarantine: HashMap<Device, Quarantine>,
 }
 
 #[derive(Default)]
@@ -353,6 +385,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             output: 0,
             speculation: 0,
             speculative_resident: 0,
+            quarantine: HashMap::new(),
         }
     }
 
@@ -471,14 +504,14 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             let cpu: usize = self
                 .active
                 .values()
-                .filter(|run| run.speculative)
+                .filter(|run| run.speculative && !run.blocked)
                 .map(|run| run.cpu)
                 .sum();
             let shared_device = matches!(running.device, Device::Local(_))
                 && self
                     .active
                     .values()
-                    .any(|run| run.speculative && run.device == running.device);
+                    .any(|run| run.speculative && !run.blocked && run.device == running.device);
             if cpu + running.cpu >= self.limits.workers
                 || shared_device
                 || bytes > self.limits.prefetch - self.speculation - self.speculative_resident
@@ -604,9 +637,19 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     /// Starts the highest priority job that can obtain all its resources now.
     pub fn dispatch(&mut self, now: Duration) -> Option<Dispatch<K, W>> {
         let mut candidates = Vec::new();
-        let occupied: usize = self.active.values().map(|running| running.cpu).sum();
+        let occupied: usize = self
+            .active
+            .values()
+            .filter(|running| !running.blocked)
+            .map(|running| running.cpu)
+            .sum();
         for (row, job) in self.jobs.iter().enumerate() {
-            if job.attempt.is_some() || self.active.values().any(|running| running.key == job.key) {
+            if job.attempt.is_some()
+                || self
+                    .active
+                    .values()
+                    .any(|running| !running.blocked && running.key == job.key)
+            {
                 continue;
             }
             for (index, interest) in job.subscribers.iter().enumerate() {
@@ -615,9 +658,10 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 let reads = self
                     .active
                     .values()
-                    .filter(|active| active.device == work.device)
+                    .filter(|active| !active.blocked && active.device == work.device)
                     .count();
-                if reads >= work.device.slots()
+                if self.is_quarantined(work.device)
+                    || reads >= work.device.slots()
                     || occupied + work.cpu > self.limits.workers
                     || work.bytes.input > self.limits.input - self.input
                     || work.bytes.scratch > self.limits.scratch - self.scratch
@@ -673,6 +717,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     speculative,
                     started: now,
                     cancelled: Arc::clone(&cancelled),
+                    blocked: false,
                 },
             );
             return Some(Dispatch {
@@ -695,7 +740,8 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         now: Duration,
         reject: impl Fn(&K) -> bool,
     ) -> Option<(K, Vec<Subscriber>)> {
-        if !self.active.is_empty() {
+        // A stuck worker never frees its credit on its own, so only the others can.
+        if self.active.values().any(|running| !running.blocked) {
             return None;
         }
         let row = self.jobs.iter().position(|job| {
@@ -735,6 +781,17 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         self.output -= running.bytes.output;
         if running.speculative {
             self.speculation -= running.bytes.reserved();
+        }
+        if running.blocked {
+            // The read finally returned. Its demand was failed when it was
+            // quarantined, so nothing is published and no service time is learned.
+            if let Some(record) = self.quarantine.get_mut(&running.device) {
+                record.blocked -= 1;
+                if record.blocked == 0 {
+                    self.quarantine.remove(&running.device);
+                }
+            }
+            return None;
         }
         let row = *self.job_index.get(&running.key)?;
         if self.jobs[row].attempt != Some(attempt) {
@@ -794,6 +851,95 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 .collect(),
             value,
         })
+    }
+
+    /// Quarantines the mount of an execution stuck inside a read.
+    ///
+    /// The caller knows the execution is stuck, not merely busy decoding: a
+    /// cancelled worker that has not returned, or a read that has run past
+    /// the mount's patience. The execution keeps its byte credit, which a
+    /// kernel read may still be writing into, but gives up its CPU and read
+    /// slots so foreground work elsewhere runs. Its job leaves the tables, so
+    /// a late result is dropped, never published. The mount takes no new
+    /// work until [`Self::retry_device`] grants a probe or the stuck worker
+    /// returns. Returns `None` for an unknown, finished or CPU-only execution.
+    pub fn quarantine(&mut self, attempt: Attempt) -> Option<Blocked<K>> {
+        let running = self.active.get_mut(&attempt)?;
+        if running.blocked || running.device == Device::Memory {
+            return None;
+        }
+        running.blocked = true;
+        let key = running.key.clone();
+        let device = running.device;
+        let record = self.quarantine.entry(device).or_default();
+        record.blocked += 1;
+        record.open = false;
+        let wanted = match self.job_index.get(&key) {
+            Some(&row) if self.jobs[row].attempt == Some(attempt) => self
+                .remove_job(row)
+                .subscribers
+                .into_iter()
+                .map(|interest| interest.id)
+                .collect(),
+            _ => Vec::new(),
+        };
+        Some(Blocked {
+            key,
+            subscribers: wanted,
+        })
+    }
+
+    /// Whether the mount takes no new work because a worker is stuck on it.
+    pub fn is_quarantined(&self, device: Device) -> bool {
+        self.quarantine
+            .get(&device)
+            .is_some_and(|record| !record.open)
+    }
+
+    /// Stuck workers that still hold byte credit.
+    pub fn blocked_workers(&self) -> usize {
+        self.quarantine.values().map(|record| record.blocked).sum()
+    }
+
+    /// Lets one replacement run on a quarantined mount after the user asked
+    /// to retry. Refused once the mount already has
+    /// [`MAX_BLOCKED_PER_DEVICE`] stuck workers or [`MAX_BLOCKED_TOTAL`] are
+    /// stuck anywhere, so a mount that never answers cannot consume threads
+    /// without limit. Returns whether work for the mount may now start.
+    pub fn retry_device(&mut self, device: Device) -> bool {
+        let total = self.blocked_workers();
+        let Some(record) = self.quarantine.get_mut(&device) else {
+            return true;
+        };
+        if record.open {
+            return true;
+        }
+        if record.blocked >= MAX_BLOCKED_PER_DEVICE || total >= MAX_BLOCKED_TOTAL {
+            return false;
+        }
+        record.open = true;
+        true
+    }
+
+    /// Takes a queued job off a quarantined mount, so its subscribers can be
+    /// told at once instead of waiting behind a read that may never return.
+    /// Call after dispatch has exhausted runnable work.
+    pub fn reject_quarantined(&mut self) -> Option<(K, Vec<Subscriber>)> {
+        let row = self.jobs.iter().position(|job| {
+            job.attempt.is_none()
+                && job
+                    .subscribers
+                    .iter()
+                    .any(|interest| self.is_quarantined(interest.work.device))
+        })?;
+        let job = self.remove_job(row);
+        Some((
+            job.key,
+            job.subscribers
+                .into_iter()
+                .map(|interest| interest.id)
+                .collect(),
+        ))
     }
 
     fn next_serial(&mut self) -> u64 {

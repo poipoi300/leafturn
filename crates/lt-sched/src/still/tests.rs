@@ -590,3 +590,281 @@ fn measured_p90_slack_precedes_the_earlier_raw_deadline() {
     add(&mut table, 101, 0, clock.0 + Duration::from_millis(45));
     assert_eq!(table.dispatch(clock.0).unwrap().key, 100);
 }
+
+/// Subscribes `reader` to `key` on `device` with the standard credit.
+fn on(
+    table: &mut Table,
+    reader: Subscriber,
+    key: u32,
+    device: Device,
+    group: Group,
+) -> Subscription<u32> {
+    table.subscribe(
+        reader,
+        key,
+        Demand {
+            group,
+            deadline: Duration::from_millis(u64::from(key)),
+            earliest: Duration::ZERO,
+            after: vec![],
+            distance: 0,
+        },
+        Work {
+            data: key,
+            device,
+            service: 0,
+            cpu: 1,
+            bytes: Bytes {
+                input: 2 * MIB,
+                scratch: 4 * MIB,
+                output: 6 * MIB,
+            },
+        },
+    )
+}
+
+/// A worker thread reading a mount the test controls: every message is a
+/// chunk arriving. An interruptible source checks the cancellation flag at
+/// each chunk, as the ZIP decode loop does; an uninterruptible one is stuck
+/// in a read that only the mount can end, whatever the flag says.
+fn mount_worker(
+    cancelled: Arc<AtomicBool>,
+    chunks: std::sync::mpsc::Receiver<()>,
+    interruptible: bool,
+) -> std::thread::JoinHandle<Result<(), &'static str>> {
+    std::thread::spawn(move || {
+        while chunks.recv().is_ok() {
+            if !interruptible {
+                return Ok(());
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err("cancelled");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn blocked_zip_mount_keeps_foreground_work_available_elsewhere() {
+    use std::sync::mpsc;
+
+    let mut clock = Clock::default();
+    // Two workers: two stuck mounts would starve everything else if they kept their slots.
+    let mut table = Table::new(Limits {
+        workers: 2,
+        ..Limits::default()
+    });
+    let (share_a, share_b, share_c) = (Device::Serial(1), Device::Serial(2), Device::Serial(4));
+    let disk = Device::Local(3);
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+
+    // An interruptible source: the reader turns the page and the worker stops
+    // at its next chunk. Nothing is quarantined, nothing is published.
+    on(&mut table, reader, 1, share_a, Group::VisiblePreview);
+    let work = table.dispatch(clock.0).unwrap();
+    let (chunks, arrivals) = mpsc::channel();
+    let worker = mount_worker(Arc::clone(&work.cancelled), arrivals, true);
+    chunks.send(()).unwrap();
+    let reader = subscriber(1, 1);
+    table.advance(reader);
+    assert!(work.cancelled.load(Ordering::Acquire));
+    chunks.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), Err("cancelled"));
+    assert!(
+        table
+            .complete(work.attempt, clock.tick(5), Some((1, MIB)))
+            .is_none()
+    );
+    assert_eq!(table.charged_bytes(), 0);
+    assert_eq!(table.blocked_workers(), 0);
+    assert!(!table.is_quarantined(share_a));
+
+    // Two uninterruptible mounts, each with a page the reader still wants.
+    let mut gates = Vec::new();
+    let mut stuck = Vec::new();
+    for (key, device) in [(2, share_a), (4, share_c)] {
+        on(&mut table, reader, key, device, Group::VisiblePreview);
+        let work = table.dispatch(clock.0).unwrap();
+        let (gate, arrivals) = mpsc::channel();
+        gates.push(gate);
+        stuck.push((
+            work.attempt,
+            mount_worker(Arc::clone(&work.cancelled), arrivals, false),
+        ));
+    }
+    // Without a quarantine both workers are held, and a third mount waits behind them.
+    on(&mut table, reader, 5, share_b, Group::VisiblePreview);
+    assert!(table.dispatch(clock.0).is_none());
+
+    let (attempt_a, attempt_c) = (stuck[0].0, stuck[1].0);
+    let blocked = table.quarantine(attempt_a).unwrap();
+    assert_eq!((blocked.key, blocked.subscribers), (2, vec![reader]));
+    let blocked = table.quarantine(attempt_c).unwrap();
+    assert_eq!((blocked.key, blocked.subscribers), (4, vec![reader]));
+    assert!(table.quarantine(attempt_a).is_none(), "once per execution");
+    assert!(table.is_quarantined(share_a) && table.is_quarantined(share_c));
+    assert!(!table.is_quarantined(share_b));
+    assert_eq!(table.blocked_workers(), 2);
+    // A stuck worker's credit stays charged: the kernel may still write into its buffers.
+    assert_eq!(table.charged_bytes(), 2 * 12 * MIB);
+
+    // Foreground work elsewhere runs on both workers.
+    on(&mut table, reader, 6, disk, Group::VisiblePreview);
+    let elsewhere = table.dispatch(clock.0).unwrap();
+    assert_eq!(elsewhere.key, 5);
+    let local = table.dispatch(clock.0).unwrap();
+    assert_eq!(local.key, 6);
+    table.complete(elsewhere.attempt, clock.tick(5), None);
+    table.complete(local.attempt, clock.tick(5), None);
+
+    // New demand for a stuck mount is refused at once, never queued behind the stuck read.
+    on(&mut table, reader, 7, share_a, Group::VisiblePreview);
+    assert!(table.dispatch(clock.0).is_none());
+    assert_eq!(table.reject_quarantined(), Some((7, vec![reader])));
+    assert_eq!(table.reject_quarantined(), None);
+
+    // Retry on mount A: the replacement runs, publishes its own pixels, and
+    // the stuck read's late result is dropped instead of replacing them.
+    assert!(table.retry_device(share_a));
+    on(&mut table, reader, 2, share_a, Group::VisiblePreview);
+    let probe = table.dispatch(clock.0).unwrap();
+    assert_ne!(probe.attempt, attempt_a);
+    let published = table
+        .complete(probe.attempt, clock.tick(5), Some((22, 5 * MIB)))
+        .unwrap();
+    assert_eq!(published.subscribers, [reader]);
+    assert_eq!(*published.value.unwrap(), 22);
+    gates.remove(0).send(()).unwrap();
+    let (_, stale) = stuck.remove(0);
+    assert_eq!(stale.join().unwrap(), Ok(()));
+    assert!(
+        table
+            .complete(attempt_a, clock.tick(5), Some((99, 5 * MIB)))
+            .is_none()
+    );
+    let Subscription::Resident(kept) = on(&mut table, reader, 2, share_a, Group::VisiblePreview)
+    else {
+        panic!("the replacement's pixels are resident")
+    };
+    assert_eq!(*kept, 22);
+    assert!(!table.is_quarantined(share_a));
+    assert_eq!(table.blocked_workers(), 1);
+
+    // Retry on mount C where the replacement is stuck too: the mount is closed
+    // after two stuck workers, and no third execution ever starts.
+    let mut started_on_c = 1;
+    assert!(table.retry_device(share_c));
+    assert!(!table.is_quarantined(share_c));
+    on(&mut table, reader, 4, share_c, Group::VisiblePreview);
+    let probe = table.dispatch(clock.0).unwrap();
+    started_on_c += 1;
+    let (gate, arrivals) = mpsc::channel();
+    gates.push(gate);
+    stuck.push((
+        probe.attempt,
+        mount_worker(Arc::clone(&probe.cancelled), arrivals, false),
+    ));
+    let blocked = table.quarantine(probe.attempt).unwrap();
+    assert_eq!(blocked.subscribers, [reader]);
+    assert_eq!(table.blocked_workers(), MAX_BLOCKED_PER_DEVICE);
+    assert!(!table.retry_device(share_c));
+    for key in 11..20 {
+        on(&mut table, reader, key, share_c, Group::VisiblePreview);
+        assert!(table.dispatch(clock.0).is_none());
+        assert_eq!(table.reject_quarantined().unwrap().0, key);
+    }
+    assert_eq!(started_on_c, MAX_BLOCKED_PER_DEVICE);
+
+    // The mount answers at last: both stuck reads return, publish nothing and
+    // free their credit, and the mount works again.
+    for (gate, (attempt, worker)) in gates.drain(..).zip(stuck.drain(..)) {
+        gate.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        assert!(
+            table
+                .complete(attempt, clock.tick(5), Some((77, 5 * MIB)))
+                .is_none()
+        );
+    }
+    assert_eq!(table.blocked_workers(), 0);
+    assert!(!table.is_quarantined(share_c));
+    assert!(!table.is_resident(&4));
+    assert_eq!(
+        table.charged_bytes(),
+        5 * MIB,
+        "only the replacement's pixels"
+    );
+    on(&mut table, reader, 30, share_c, Group::VisiblePreview);
+    assert_eq!(table.dispatch(clock.0).unwrap().key, 30);
+}
+
+#[test]
+fn quarantine_ignores_cpu_only_and_unknown_executions() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    on(&mut table, reader, 1, Device::Memory, Group::VisiblePreview);
+    let work = table.dispatch(Duration::ZERO).unwrap();
+    assert!(table.quarantine(work.attempt).is_none());
+    assert!(table.retry_device(Device::Serial(9)), "nothing to retry");
+    assert!(table.complete(work.attempt, Duration::ZERO, None).is_some());
+    assert!(table.quarantine(work.attempt).is_none());
+}
+
+#[test]
+fn a_global_cap_stops_retries_across_mounts() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    for mount in 0..u64::try_from(MAX_BLOCKED_TOTAL).unwrap() {
+        on(
+            &mut table,
+            reader,
+            100 + u32::try_from(mount).unwrap(),
+            Device::Serial(mount),
+            Group::VisiblePreview,
+        );
+        let work = table.dispatch(Duration::ZERO).unwrap();
+        table.quarantine(work.attempt).unwrap();
+    }
+    assert_eq!(table.blocked_workers(), MAX_BLOCKED_TOTAL);
+    assert!(
+        !table.retry_device(Device::Serial(0)),
+        "four mounts are already stuck"
+    );
+}
+
+#[test]
+fn a_stuck_worker_does_not_block_rejecting_pinned_demand() {
+    let mut table = Table::new(Limits {
+        bytes: 12 * MIB,
+        decoded: 12 * MIB,
+        ..Limits::default()
+    });
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    on(
+        &mut table,
+        reader,
+        1,
+        Device::Serial(1),
+        Group::VisiblePreview,
+    );
+    let work = table.dispatch(Duration::ZERO).unwrap();
+    table.quarantine(work.attempt).unwrap();
+    on(
+        &mut table,
+        reader,
+        2,
+        Device::Local(2),
+        Group::VisiblePreview,
+    );
+    assert!(
+        table.dispatch(Duration::ZERO).is_none(),
+        "the stuck credit fills the budget"
+    );
+    let (key, subscribers) = table.reject_pinned(Duration::ZERO, |_| true).unwrap();
+    assert_eq!((key, subscribers), (2, vec![reader]));
+}
