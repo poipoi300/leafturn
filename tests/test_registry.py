@@ -70,8 +70,8 @@ def check_ci(workflow):
     }
     gates = workflow["jobs"]["gates"]
     assert gates["uses"].startswith(f"{FORGE_WORKFLOW}@")
-    assert set(gates) == {"uses", "with", "secrets"}
-    assert gates["secrets"] == {"forge-token": "${{ secrets.FORGE_TOKEN }}"}
+    # forge is public, so the call passes no secret.
+    assert set(gates) == {"uses", "with"}
     inputs = gates["with"]
     # forge's default lanes are Linux, macOS and Windows; Leafturn ships on all three.
     assert "os" not in inputs
@@ -100,8 +100,8 @@ def drop_vulkan(workflow):
     inputs["apt-packages"] = inputs["apt-packages"].replace("mesa-vulkan-drivers", "")
 
 
-def drop_secret(workflow):
-    workflow["jobs"]["gates"]["secrets"] = {}
+def pass_secret(workflow):
+    workflow["jobs"]["gates"]["secrets"] = {"forge-token": "${{ secrets.FORGE_TOKEN }}"}
 
 
 def cancel_main(workflow):
@@ -119,10 +119,10 @@ def cancel_main(workflow):
         lambda workflow: workflow["jobs"]["spike-a"]["steps"].append({"run": "cargo deny check"}),
         linux_only,
         drop_vulkan,
-        drop_secret,
+        pass_secret,
         cancel_main,
     ],
-    ids=["missing-pr", "skip-job", "local-gate", "local-deny", "linux-only", "no-vulkan", "no-secret", "cancel-main"],
+    ids=["missing-pr", "skip-job", "local-gate", "local-deny", "linux-only", "no-vulkan", "pass-secret", "cancel-main"],
 )
 def test_registry_rejects_workflows_that_bypass_forge(bypass):
     workflow = load_ci()
