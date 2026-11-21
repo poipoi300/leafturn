@@ -1,7 +1,7 @@
 //! Provider-facing byte sources and per-session read metering.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use lt_format_api::{ByteSource, MAX_READ_BYTES, ReadError};
 
@@ -47,7 +47,8 @@ impl Medium {
     /// cancel sooner and costs more round trips.
     #[must_use]
     pub const fn with_remote_read(mut self, bytes: usize) -> Self {
-        self.remote_read = bytes;
+        // A zero chunk would never advance a read.
+        self.remote_read = if bytes == 0 { 1 } else { bytes };
         self
     }
 }
@@ -63,6 +64,8 @@ pub struct FileSource {
     inner: lt_source::FileSource,
     medium: Option<Arc<dyn lt_source::ByteSource>>,
     remote_read: usize,
+    /// A provider-facing read met a mount that stopped answering.
+    mount_blocked: AtomicBool,
 }
 
 impl std::fmt::Debug for FileSource {
@@ -97,6 +100,7 @@ impl FileSource {
             inner,
             medium,
             remote_read,
+            mount_blocked: AtomicBool::new(false),
         })
     }
 
@@ -107,7 +111,14 @@ impl FileSource {
             inner,
             medium: None,
             remote_read: lt_provider_zip::REMOTE_READ,
+            mount_blocked: AtomicBool::new(false),
         }
+    }
+
+    /// Whether a provider-facing read found the mount not answering. The
+    /// provider boundary carries errors as text, so the typed cause is kept here.
+    pub(crate) fn mount_blocked(&self) -> bool {
+        self.mount_blocked.load(Ordering::Acquire)
     }
 
     /// Bytes of one read when a member is fetched from a sequential source.
@@ -160,7 +171,12 @@ impl ByteSource for FileSource {
                 Ok(0) => break,
                 Ok(count) => filled += count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(ReadError::Io(error.to_string())),
+                Err(error) => {
+                    if lt_source::is_mount_blocked(&error) {
+                        self.mount_blocked.store(true, Ordering::Release);
+                    }
+                    return Err(ReadError::Io(error.to_string()));
+                }
             }
         }
         Ok(filled)
@@ -333,6 +349,7 @@ mod tests {
             inner: lt_source::FileSource::from_file(write_only).unwrap(),
             medium: None,
             remote_read: 0,
+            mount_blocked: AtomicBool::new(false),
         };
         assert!(matches!(
             source.read_at(0, &mut [0; 4]),

@@ -9,6 +9,7 @@ mod file;
 mod folder;
 mod mount;
 mod shaped;
+mod span_cache;
 mod watch;
 mod window;
 
@@ -19,5 +20,6 @@ pub use cursor::ReadAtCursor;
 pub use file::FileSource;
 pub use folder::{FolderFile, FolderLimits, FolderRecursion, FolderSnapshot, SnapshotError};
 pub use shaped::{Link, LinkProfile, ReadRecord, ShapedSource};
+pub use span_cache::{Cached, SPAN_CACHE_BYTES, SpanCache};
 pub use watch::{MountBlocked, ReadWatch, WatchedSource, is_mount_blocked};
 pub use window::Window;

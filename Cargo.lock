@@ -5200,8 +5200,10 @@ dependencies = [
 name = "lt-spike-c-remote-zip"
 version = "0.1.0"
 dependencies = [
+ "image",
  "lt-format-api",
  "lt-format-host",
+ "lt-image",
  "lt-png",
  "lt-provider-zip",
  "lt-sched",

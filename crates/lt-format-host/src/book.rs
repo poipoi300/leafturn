@@ -262,7 +262,7 @@ impl Book {
         }
         let zip_names = archives.zip_names;
         let zip_medium = archives.zip_medium.clone();
-        let (_, contents) = archives.open_using(
+        let opened = archives.open_using(
             name.to_str(),
             || Box::new(ArcFile(Arc::clone(&source))),
             |candidate, _, provider, provider_source| {
@@ -291,7 +291,19 @@ impl Book {
                     provider: identity,
                 })
             },
-        )?;
+        );
+        // The provider boundary carries read errors as text; a mount that
+        // stopped answering on the first read is still recoverable.
+        let (_, contents) = opened.map_err(|failure| {
+            if source.mount_blocked() {
+                BookError::File(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    lt_source::MountBlocked,
+                ))
+            } else {
+                failure
+            }
+        })?;
         let Contents::Archive {
             ref session,
             ref source,

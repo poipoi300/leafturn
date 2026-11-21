@@ -106,13 +106,25 @@ mod tests {
     }
 
     #[test]
-    fn a_file_in_the_temp_directory_is_local() {
+    fn a_files_class_follows_the_type_of_its_filesystem() {
         let dir = std::env::temp_dir().join(format!("lt-source-mount-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("local");
+        let path = dir.join("probe");
         std::fs::write(&path, b"x").unwrap();
-        let class = seek_class_of(&File::open(&path).unwrap());
+        let file = File::open(&path).unwrap();
+        let class = seek_class_of(&file);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(class, SeekClass::Random);
+        // The temp directory may itself be a network or FUSE mount, so the
+        // class is checked against the filesystem rather than assumed local.
+        #[cfg(target_os = "linux")]
+        {
+            let remote = rustix::fs::fstatfs(&file).is_ok_and(|stat| {
+                u64::try_from(i128::from(stat.f_type) & 0xFFFF_FFFF)
+                    .is_ok_and(is_network_filesystem_type)
+            });
+            assert_eq!(class == SeekClass::Sequential, remote);
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(matches!(class, SeekClass::Random | SeekClass::Sequential));
     }
 }

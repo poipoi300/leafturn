@@ -560,3 +560,76 @@ fn a_zip_read_through_a_shaped_medium_is_serial_and_billed_to_the_link() {
     let request = local.order().request(0).unwrap();
     assert!(!local.page_decode(request).unwrap().serial());
 }
+
+fn shaped_options(link: &Arc<lt_source::Link>) -> ZipOptions {
+    use lt_format_host::source::Medium;
+    use lt_source::{ByteSource, FileSource, ShapedSource};
+
+    let link = Arc::clone(link);
+    ZipOptions {
+        medium: Some(Medium::new(move |path| {
+            let source = ShapedSource::new(FileSource::open(path)?, Arc::clone(&link));
+            Ok(Arc::new(source) as Arc<dyn ByteSource>)
+        })),
+        ..ZipOptions::default()
+    }
+}
+
+#[test]
+fn a_directory_longer_than_the_first_window_is_still_read_once() {
+    use lt_source::{Link, LinkProfile};
+
+    // Long names push the first hundred entries past the 64 KiB first
+    // window, so opening reads past it and finishing the listing would read
+    // it again without the span cache.
+    let names: Vec<&'static str> = (0..120)
+        .map(|n| &*Box::leak(format!("{n:0>1800}.png").into_boxed_str()))
+        .collect();
+    let members = names
+        .iter()
+        .map(|name| (MemberSpec::stored(name.as_bytes()), PNG));
+    let bytes = fixture(members);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    assert!(location.size > 200_000, "{}", location.size);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.cbz");
+    fs::write(&path, &bytes).unwrap();
+
+    let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let mut book = Book::open_zip(&path, stills(), &shaped_options(&link)).unwrap();
+    assert!(book.finish_listing().unwrap());
+    assert_eq!(book.decode(119).unwrap().frame.shape.width, 41);
+    let read = link.bytes();
+    // The registry's 64 KiB head probe, the end record, the directory and
+    // the member's header and data: each once.
+    let once = 65_536 + 65_557 + location.size + 30 + PNG.len() as u64;
+    assert!(read <= once, "{read} > {once}");
+    assert!(read <= PNG.len() as u64 + location.size + (512 << 10));
+}
+
+#[test]
+fn a_mount_that_stops_answering_on_the_first_read_is_reported_as_blocked() {
+    use lt_format_host::source::Medium;
+    use lt_source::{ByteSource, FileSource, ReadWatch, WatchedSource};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hung.cbz");
+    fs::write(&path, fixture([(MemberSpec::stored(b"page 1.png"), PNG)])).unwrap();
+    let watch = ReadWatch::new();
+    watch.abandon();
+    let medium = {
+        let watch = Arc::clone(&watch);
+        Medium::new(move |path| {
+            let source = WatchedSource::new(FileSource::open(path)?, Arc::clone(&watch));
+            Ok(Arc::new(source) as Arc<dyn ByteSource>)
+        })
+    };
+    let options = ZipOptions {
+        medium: Some(medium),
+        ..ZipOptions::default()
+    };
+    let error = Book::open_zip(&path, stills(), &options).err().unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+    // A zero-sized chunk is raised to one byte rather than looping or panicking.
+    let _ = Medium::new(|_| unreachable!("never opened")).with_remote_read(0);
+}

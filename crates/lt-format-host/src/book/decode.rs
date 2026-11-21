@@ -362,7 +362,13 @@ impl PageDecode {
                 slot,
             } => {
                 self.validate()?;
-                let mut reader = index.open_member(source.local(), *slot)?;
+                // Reading the member goes through a flag check, so a cancel is
+                // seen at every read of the source, not only between output chunks.
+                let guarded = FlagSource {
+                    inner: source.local(),
+                    cancelled,
+                };
+                let mut reader = index.open_member(&guarded, *slot)?;
                 let len = usize::try_from(self.size).expect("member size is bounded");
                 let mut bytes = vec![0; len];
                 // A chunk is one read, and cancellation is checked between chunks.
@@ -564,6 +570,30 @@ fn check_cancel(cancelled: &AtomicBool) -> Result<(), ProviderError> {
         Err(ProviderError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+/// Fails every read once the flag is set, which stops a deflating reader
+/// that takes several compressed reads to produce one output chunk.
+struct FlagSource<'a> {
+    inner: &'a dyn lt_source::ByteSource,
+    cancelled: &'a AtomicBool,
+}
+
+impl lt_source::ByteSource for FlagSource<'_> {
+    fn len(&self) -> Option<u64> {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(lt_source::Cancelled));
+        }
+        self.inner.read_at(offset, buf)
+    }
+
+    fn seek_class(&self) -> lt_source::SeekClass {
+        self.inner.seek_class()
     }
 }
 

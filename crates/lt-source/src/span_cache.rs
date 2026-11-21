@@ -1,0 +1,163 @@
+use crate::byte_source::{ByteSource, SeekClass};
+use std::io;
+use std::sync::{Mutex, MutexGuard};
+
+/// The most bytes a [`SpanCache`] keeps. Reads past it are served but not kept.
+pub const SPAN_CACHE_BYTES: usize = 4 << 20;
+
+/// Spans a reader fetched, kept so a second look at the same bytes costs no read.
+///
+/// A source where every read costs a round trip is read once for the end
+/// record and the first directory rows to open a book, and again from the
+/// start of the directory to finish its listing. The cache holds what the
+/// first pass fetched until the second asks. It never fetches more than it
+/// is asked for, so it can only lower the bytes a source serves.
+#[derive(Debug, Default)]
+pub struct SpanCache {
+    spans: Mutex<Vec<(u64, Vec<u8>)>>,
+}
+
+impl SpanCache {
+    /// An empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn spans(&self) -> MutexGuard<'_, Vec<(u64, Vec<u8>)>> {
+        self.spans.lock().expect("span cache is never poisoned")
+    }
+
+    /// Bytes held.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.spans().iter().map(|(_, span)| span.len()).sum()
+    }
+
+    /// Drops everything held.
+    pub fn clear(&self) {
+        self.spans().clear();
+    }
+}
+
+/// Reads `inner` through a [`SpanCache`].
+#[derive(Debug)]
+pub struct Cached<'a, S: ?Sized> {
+    inner: &'a S,
+    cache: &'a SpanCache,
+}
+
+impl<'a, S: ?Sized> Cached<'a, S> {
+    /// Serves reads of `inner` from `cache` where it can, and fills it from the rest.
+    #[must_use]
+    pub const fn new(inner: &'a S, cache: &'a SpanCache) -> Self {
+        Self { inner, cache }
+    }
+}
+
+impl<S: ByteSource + ?Sized> ByteSource for Cached<'_, S> {
+    fn len(&self) -> Option<u64> {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        {
+            let spans = self.cache.spans();
+            let hit = spans.iter().find_map(|(start, span)| {
+                let within = usize::try_from(offset.checked_sub(*start)?).ok()?;
+                span.get(within..).filter(|rest| !<[u8]>::is_empty(rest))
+            });
+            if let Some(rest) = hit {
+                let count = rest.len().min(buf.len());
+                buf[..count].copy_from_slice(&rest[..count]);
+                return Ok(count);
+            }
+        }
+        let count = self.inner.read_at(offset, buf)?;
+        let mut spans = self.cache.spans();
+        let held: usize = spans.iter().map(|(_, span)| span.len()).sum();
+        if count > 0 && held + count <= SPAN_CACHE_BYTES {
+            spans.push((offset, buf[..count].to_vec()));
+        }
+        Ok(count)
+    }
+
+    fn seek_class(&self) -> SeekClass {
+        self.inner.seek_class()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CountingSource, MAX_READ_AT};
+
+    fn source() -> CountingSource<Vec<u8>> {
+        CountingSource::new((0..=255).cycle().take(1000).collect())
+    }
+
+    #[test]
+    fn a_repeated_read_costs_the_source_nothing() {
+        let source = source();
+        let cache = SpanCache::new();
+        let cached = Cached::new(&source, &cache);
+        let mut first = [0_u8; 100];
+        assert_eq!(cached.read_at(200, &mut first).unwrap(), 100);
+        let mut again = [0_u8; 100];
+        assert_eq!(cached.read_at(200, &mut again).unwrap(), 100);
+        assert_eq!(first, again);
+        // A read inside a held span and one that runs past its end.
+        let mut inside = [0_u8; 10];
+        assert_eq!(cached.read_at(250, &mut inside).unwrap(), 10);
+        assert_eq!(inside, first[50..60]);
+        let mut past = [0_u8; 100];
+        assert_eq!(cached.read_at(250, &mut past).unwrap(), 50);
+        assert_eq!(past[..50], first[50..]);
+        assert_eq!(source.stats().read_calls, 1);
+        assert_eq!(source.stats().bytes_read, 100);
+        assert_eq!(cache.bytes(), 100);
+    }
+
+    #[test]
+    fn a_miss_reads_exactly_what_was_asked() {
+        let source = source();
+        let cache = SpanCache::new();
+        let cached = Cached::new(&source, &cache);
+        let mut buf = [0_u8; 30];
+        cached.read_at(0, &mut buf).unwrap();
+        cached.read_at(100, &mut buf).unwrap();
+        // The byte after a held span is a miss: nothing was fetched ahead.
+        cached.read_at(130, &mut buf).unwrap();
+        assert_eq!(source.stats().bytes_read, 90);
+        assert_eq!(source.stats().read_calls, 3);
+    }
+
+    #[test]
+    fn the_cache_stops_keeping_at_its_budget_and_can_be_cleared() {
+        let big = vec![7_u8; SPAN_CACHE_BYTES + MAX_READ_AT];
+        let source = CountingSource::new(big);
+        let cache = SpanCache::new();
+        let cached = Cached::new(&source, &cache);
+        let mut buf = vec![0_u8; MAX_READ_AT];
+        for read in 0..5_u64 {
+            cached.read_at(read * MAX_READ_AT as u64, &mut buf).unwrap();
+        }
+        assert_eq!(cache.bytes(), SPAN_CACHE_BYTES);
+        // The fifth read was served but not kept, so it is read again.
+        cached.read_at(4 * MAX_READ_AT as u64, &mut buf).unwrap();
+        assert_eq!(source.stats().read_calls, 6);
+        cache.clear();
+        assert_eq!(cache.bytes(), 0);
+        assert_eq!(cached.len(), Some((SPAN_CACHE_BYTES + MAX_READ_AT) as u64));
+        assert_eq!(cached.seek_class(), SeekClass::Random);
+    }
+
+    #[test]
+    fn end_of_file_and_errors_are_not_cached() {
+        let source = source();
+        let cache = SpanCache::new();
+        let cached = Cached::new(&source, &cache);
+        assert_eq!(cached.read_at(5000, &mut [0; 4]).unwrap(), 0);
+        assert_eq!(cache.bytes(), 0);
+    }
+}

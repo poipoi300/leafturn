@@ -2,8 +2,8 @@ use crate::byte_source::{ByteSource, SeekClass};
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// The error a [`WatchedSource`] raises for a read its mount's quarantine
@@ -27,26 +27,30 @@ pub fn is_mount_blocked(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.downcast_ref::<MountBlocked>().is_some())
 }
 
-/// What a watchdog sees of one source: whether a read is in flight and for
-/// how long, and the switch that abandons it.
+/// What a watchdog sees of one source: the reads in flight and how long the
+/// oldest has run, and the switch that abandons them.
 ///
 /// A kernel-blocked read cannot be interrupted, so cancellation alone cannot
 /// free its worker. The watch lets a coordinator tell a worker stuck inside a
 /// read from one busy decoding, which cancellation reaches at its next check.
+/// Reads are tracked one by one: another read starting and finishing on the
+/// same source never hides one that is still stuck.
 #[derive(Debug)]
 pub struct ReadWatch {
-    origin: Instant,
-    /// Nanoseconds since `origin` at which the read in flight began, plus
-    /// one; zero while no read is in flight.
-    began: AtomicU64,
+    reads: Mutex<InFlight>,
     abandoned: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct InFlight {
+    next: u64,
+    started: Vec<(u64, Instant)>,
 }
 
 impl Default for ReadWatch {
     fn default() -> Self {
         Self {
-            origin: Instant::now(),
-            began: AtomicU64::new(0),
+            reads: Mutex::default(),
             abandoned: AtomicBool::new(false),
         }
     }
@@ -59,15 +63,18 @@ impl ReadWatch {
         Arc::default()
     }
 
-    /// How long the read in flight has run at `now`, or `None` between reads.
-    #[must_use]
-    pub fn blocked_for(&self, now: Instant) -> Option<Duration> {
-        let began = self.began.load(Ordering::Acquire).checked_sub(1)?;
-        let began = self.origin + Duration::from_nanos(began);
-        Some(now.saturating_duration_since(began))
+    fn reads(&self) -> MutexGuard<'_, InFlight> {
+        self.reads.lock().expect("read watch is never poisoned")
     }
 
-    /// Makes the source refuse its next read and discard the one in flight when it returns.
+    /// How long the oldest read in flight has run at `now`, or `None` between reads.
+    #[must_use]
+    pub fn blocked_for(&self, now: Instant) -> Option<Duration> {
+        let oldest = self.reads().started.iter().map(|&(_, at)| at).min()?;
+        Some(now.saturating_duration_since(oldest))
+    }
+
+    /// Makes the source refuse its next read and discard the ones in flight when they return.
     pub fn abandon(&self) {
         self.abandoned.store(true, Ordering::Release);
     }
@@ -78,13 +85,16 @@ impl ReadWatch {
         self.abandoned.load(Ordering::Acquire)
     }
 
-    fn enter(&self) {
-        let nanos = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
-        self.began.store(nanos + 1, Ordering::Release);
+    fn enter(&self) -> u64 {
+        let mut reads = self.reads();
+        reads.next += 1;
+        let id = reads.next;
+        reads.started.push((id, Instant::now()));
+        id
     }
 
-    fn leave(&self) {
-        self.began.store(0, Ordering::Release);
+    fn leave(&self, id: u64) {
+        self.reads().started.retain(|&(read, _)| read != id);
     }
 }
 
@@ -113,9 +123,9 @@ impl<S: ByteSource> ByteSource for WatchedSource<S> {
         if self.watch.is_abandoned() {
             return Err(blocked());
         }
-        self.watch.enter();
+        let read = self.watch.enter();
         let result = self.inner.read_at(offset, buf);
-        self.watch.leave();
+        self.watch.leave(read);
         // Bytes that arrive after the abandonment belong to a job nobody waits for.
         if self.watch.is_abandoned() {
             return Err(blocked());
@@ -199,6 +209,20 @@ mod tests {
         ));
         assert_eq!(source.len(), None);
         assert_eq!(source.seek_class(), SeekClass::Random);
+    }
+
+    #[test]
+    fn the_oldest_read_in_flight_sets_the_blocked_time() {
+        let watch = ReadWatch::new();
+        let first = watch.enter();
+        let second = watch.enter();
+        let later = Instant::now() + Duration::from_secs(5);
+        assert!(watch.blocked_for(later).unwrap() >= Duration::from_secs(5));
+        // The younger read finishing leaves the older one visible.
+        watch.leave(second);
+        assert!(watch.blocked_for(later).is_some());
+        watch.leave(first);
+        assert_eq!(watch.blocked_for(later), None);
     }
 
     #[test]
