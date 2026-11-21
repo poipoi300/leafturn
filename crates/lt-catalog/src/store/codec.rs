@@ -1,0 +1,200 @@
+//! Version 1 representations for the data embedded in SQLite rows.
+
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use lt_core::{
+    book_setting::{AutoRotate, BookSetting, PageMode, PageSortMode, ReadOrder},
+    locator::{
+        FileId, FileStamp, OccurrenceLocator, PageEvidence, PageLocator, PageSelector, RootLocator,
+    },
+};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "BookSetting")]
+pub(super) struct Setting {
+    page: String,
+    #[serde(with = "PageModeData")]
+    page_mode: PageMode,
+    #[serde(with = "ReadOrderData")]
+    read_order: ReadOrder,
+    divide_page: bool,
+    single_first_page: bool,
+    single_last_page: bool,
+    wide_page: bool,
+    recursive_folder: bool,
+    #[serde(with = "PageSortModeData")]
+    sort_mode: PageSortMode,
+    #[serde(with = "AutoRotateData")]
+    auto_rotate: AutoRotate,
+    base_scale: f64,
+    effect_profile_id: i32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageMode")]
+enum PageModeData {
+    SinglePage,
+    WidePage,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ReadOrder")]
+enum ReadOrderData {
+    RightToLeft,
+    LeftToRight,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageSortMode")]
+enum PageSortModeData {
+    FileName,
+    FileNameDescending,
+    FileType,
+    FileTypeDescending,
+    TimeStamp,
+    TimeStampDescending,
+    Size,
+    SizeDescending,
+    Entry,
+    EntryDescending,
+    Random,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AutoRotate")]
+enum AutoRotateData {
+    None,
+    Left,
+    Right,
+    ForcedLeft,
+    ForcedRight,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageLocator")]
+pub(super) struct Locator {
+    #[serde(with = "Root")]
+    root: RootLocator,
+    #[serde(with = "Occurrence")]
+    occurrence: OccurrenceLocator,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RootLocator")]
+struct Root {
+    #[serde(with = "native_path")]
+    path: PathBuf,
+    #[serde(with = "Stamp")]
+    stamp: FileStamp,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "OccurrenceLocator")]
+struct Occurrence {
+    #[serde(with = "Selector")]
+    selector: PageSelector,
+    #[serde(with = "Evidence")]
+    evidence: PageEvidence,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageSelector")]
+enum Selector {
+    Loose,
+    File(#[serde(with = "native_path")] PathBuf),
+    Member { raw_name: Arc<[u8]>, duplicate: u32 },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageEvidence")]
+enum Evidence {
+    File(#[serde(with = "Stamp")] FileStamp),
+    Member {
+        size: Option<u64>,
+        digest: Option<[u8; 32]>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "FileStamp")]
+struct Stamp {
+    #[serde(with = "file_id")]
+    id: Option<FileId>,
+    links: Option<u64>,
+    size: u64,
+    #[serde(with = "modified_time")]
+    modified: Option<SystemTime>,
+    changed: Option<(i64, i64)>,
+}
+
+mod file_id {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<FileId>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.map(|id| (id.volume, id.file)).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<FileId>, D::Error> {
+        Ok(Option::<(u64, u64)>::deserialize(deserializer)?
+            .map(|(volume, file)| FileId { volume, file }))
+    }
+}
+
+mod modified_time {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<SystemTime>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .map(|time| match time.duration_since(SystemTime::UNIX_EPOCH) {
+                Ok(duration) => (false, duration),
+                Err(before) => (true, before.duration()),
+            })
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SystemTime>, D::Error> {
+        Option::<(bool, Duration)>::deserialize(deserializer)?
+            .map(|(before, duration)| {
+                let epoch = SystemTime::UNIX_EPOCH;
+                let time = if before {
+                    epoch.checked_sub(duration)
+                } else {
+                    epoch.checked_add(duration)
+                };
+                time.ok_or_else(|| D::Error::custom("file stamp time is out of range"))
+            })
+            .transpose()
+    }
+}
+
+mod native_path {
+    use std::path::Path;
+
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        path.as_os_str().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        OsString::deserialize(deserializer).map(PathBuf::from)
+    }
+}

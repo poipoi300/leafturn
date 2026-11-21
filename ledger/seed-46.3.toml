@@ -1184,3 +1184,10 @@ ids = [
     "cfg.BookSetting.BaseScale",
 ]
 tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
+
+[[rules]]
+ids = ["cfg.BookSetting.Page", "cfg.BookSettingDefault.Page", "panel.HistoryPanel"]
+tests = [
+    "test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity",
+    "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants",
+]
