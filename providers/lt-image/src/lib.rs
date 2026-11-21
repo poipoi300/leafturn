@@ -28,7 +28,7 @@ impl Default for ImageProvider {
         Self {
             reader: false,
             info: ProviderInfo {
-                id: "org.leafturn.image".into(),
+                id: Self::ID.into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 media: vec![MediaClass::Still],
                 extensions: [
@@ -42,6 +42,21 @@ impl Default for ImageProvider {
 }
 
 impl ImageProvider {
+    /// Stable registry identifier.
+    pub const ID: &'static str = "org.leafturn.image";
+
+    /// Upper bound for retained metadata and descriptor growth during open.
+    #[must_use]
+    pub fn metadata_credit(head: &[u8], encoded: u64) -> u64 {
+        if format(head) == Some(ImageFormat::Jpeg) {
+            // An ICC segment occupies at least 19 encoded bytes. A 32-byte
+            // descriptor may coexist with its copy while the table expands.
+            encoded.saturating_mul(6)
+        } else {
+            0
+        }
+    }
+
     /// Builds the still reader provider without copying unused ICC metadata.
     #[must_use]
     pub fn reader() -> Self {

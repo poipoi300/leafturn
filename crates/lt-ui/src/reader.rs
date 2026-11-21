@@ -30,8 +30,8 @@ mod scheduled;
 mod theme;
 
 pub use decode::{
-    DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint, Quality,
-    ScheduledBook,
+    DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
+    Quality, ScheduledBook,
 };
 
 pub use theme::ThemeSource;
@@ -1134,7 +1134,7 @@ impl ReaderView {
                 command,
             })
             .is_ok();
-        if queued && self.show_loading && self.scheduled {
+        if queued && self.scheduled {
             self.loading = true;
             cx.notify();
         }
@@ -1198,6 +1198,7 @@ impl Render for ReaderView {
         });
         let (width, height) = FAILED_PAGE_SIZE;
         let failed = Rect::from_size(f64::from(width), f64::from(height));
+        let mut drawn = [false; 2];
         let policy = StretchPolicy {
             mode,
             ..self.sizing.preferences.policy
@@ -1223,6 +1224,7 @@ impl Render for ReaderView {
                     let pixel_exact = pixel_exact && page.detail_size.is_none();
                     let view = geometry.view(fitted, frame.canvas(), pixel_exact);
                     if !view.viewport.is_empty() {
+                        drawn[slot] = true;
                         content = content.child(PageElement::positioned(
                             page.model.clone(),
                             page.atlas.clone(),
@@ -1243,6 +1245,19 @@ impl Render for ReaderView {
                 viewport_element.child(content)
             };
         }
+        if self.scheduled {
+            for (page, drawn) in self.visible.iter().zip(drawn) {
+                let Some(page) = page else { continue };
+                if drawn {
+                    if !self.loading {
+                        page.model.update(cx, |model, _| model.resume_tiles());
+                    }
+                } else {
+                    page.model.update(cx, |model, _| model.pause_tiles());
+                    page.atlas.borrow_mut().release(window);
+                }
+            }
+        }
         let mut reader = div()
             .absolute()
             .inset_0()
@@ -1251,7 +1266,7 @@ impl Render for ReaderView {
         if let Some(error) = &appearance.diagnostic {
             reader = reader.child(theme_diagnostic(error, ink, appearance.surface()));
         }
-        let status = if self.loading {
+        let status = if self.loading && self.show_loading {
             Some("Loading page…")
         } else {
             self.status.as_deref()

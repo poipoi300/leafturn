@@ -4989,6 +4989,7 @@ name = "lt-format-host"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "image",
  "libc",
  "libpulse-binding",
  "libpulse-simple-binding",

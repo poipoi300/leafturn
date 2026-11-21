@@ -196,6 +196,8 @@ pub struct Dispatch<K, W> {
     pub subscribers: Vec<Subscriber>,
     /// Worker input.
     pub data: W,
+    /// Credit held until this execution returns.
+    pub bytes: Bytes,
     /// Cancellation flag checked by the worker.
     pub cancelled: Arc<AtomicBool>,
 }
@@ -364,6 +366,16 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         self.reserved + self.resident
     }
 
+    /// Whether this subscriber still owns the active demand generation.
+    pub fn is_current(&self, subscriber: Subscriber) -> bool {
+        self.epochs.get(&subscriber.owner) == Some(&subscriber.epoch)
+    }
+
+    /// Whether this content can satisfy demand without a new execution.
+    pub fn is_resident(&self, key: &K) -> bool {
+        self.cache_index.contains_key(key)
+    }
+
     /// Starts a demand generation and removes older subscriptions. Closed owner
     /// IDs must never be reused.
     pub fn advance(&mut self, subscriber: Subscriber) {
@@ -494,7 +506,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         demand: Demand<K>,
         work: Work<W>,
     ) -> Subscription<V> {
-        if self.epochs.get(&subscriber.owner) != Some(&subscriber.epoch) {
+        if !self.is_current(subscriber) {
             return Subscription::Stale;
         }
         if let Some(&row) = self.cache_index.get(&key) {
@@ -646,6 +658,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 key: job.key.clone(),
                 attempt,
                 data: work.data,
+                bytes,
                 cancelled,
                 subscribers: job.subscribers.iter().map(|interest| interest.id).collect(),
             });

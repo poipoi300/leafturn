@@ -27,11 +27,23 @@ pub enum DecodeQuality {
     Detail,
 }
 
+/// Input credit for the admitted job, evaluated after a bounded signature
+/// probe has selected a candidate and before opening its decoder.
+#[derive(Clone, Copy)]
+pub struct CodecInputBudget {
+    /// Input bytes held by the current lease.
+    pub reserved: u64,
+    /// Uses the candidate ID and bounded signature to estimate input bytes.
+    pub required: fn(&str, &[u8], u64, bool) -> u64,
+}
+
 /// Limits passed from the admitted job to the host and provider.
 #[derive(Clone, Copy)]
 pub struct DecodeBudget {
     /// Maximum encoded source size.
     pub input: u64,
+    /// Provider-open estimate, if this input is governed by the scheduler.
+    pub codec_input: Option<CodecInputBudget>,
     /// Provider working set and any temporary full-size preview pixels.
     pub scratch: u64,
     /// Maximum decoded frame allocation for the requested output.
@@ -42,6 +54,7 @@ impl Default for DecodeBudget {
     fn default() -> Self {
         Self {
             input: u64::from(MEMBER_BYTES),
+            codec_input: None,
             scratch: WORKING_BYTES,
             frame: FRAME_BYTES,
         }
@@ -212,19 +225,23 @@ impl PageDecode {
         cancelled: Arc<AtomicBool>,
     ) -> Result<DecodedPage, BookError> {
         check_cancel(&cancelled)?;
+        if self.size > u64::from(MEMBER_BYTES) && matches!(self.input, Input::Zip { .. }) {
+            // The ZIP producer's declared expansion exceeds its output cap.
+            return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+        }
         if self.size > budget.input.min(u64::from(MEMBER_BYTES)) {
             return Err(ProviderError::LimitExceeded(Limit::ReadBytes).into());
         }
         let result = (|| match &self.input {
             Input::Folder { snapshot, slot } => {
                 let file = Arc::new(FileSource::from_local(snapshot.open(*slot)?));
-                self.decode_source(stills, quality, budget, &cancelled, || {
+                self.decode_source(stills, quality, budget, &cancelled, self.size, || {
                     Box::new(ArcFile(Arc::clone(&file)))
                 })
             }
             Input::Loose(file) => {
                 self.validate()?;
-                self.decode_source(stills, quality, budget, &cancelled, || {
+                self.decode_source(stills, quality, budget, &cancelled, self.size, || {
                     Box::new(ArcFile(Arc::clone(file)))
                 })
             }
@@ -269,8 +286,9 @@ impl PageDecode {
         bytes: Vec<u8>,
     ) -> Result<DecodedPage, BookError> {
         check_cancel(cancelled)?;
+        let encoded = bytes.len() as u64;
         let bytes: Arc<[u8]> = bytes.into();
-        self.decode_source(stills, quality, budget, cancelled, || {
+        self.decode_source(stills, quality, budget, cancelled, encoded, || {
             Box::new(MemorySource(Arc::clone(&bytes)))
         })
     }
@@ -281,14 +299,28 @@ impl PageDecode {
         quality: DecodeQuality,
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
+        encoded: u64,
         source: impl Fn() -> Box<dyn ByteSource>,
     ) -> Result<DecodedPage, BookError> {
-        let (_, mut still) = stills.open(Some(&self.name), || {
-            Box::new(CancelSource {
-                source: source(),
-                cancelled: Arc::clone(cancelled),
-            })
-        })?;
+        let (_, mut still) = stills.open_using(
+            Some(&self.name),
+            || {
+                Box::new(CancelSource {
+                    source: source(),
+                    cancelled: Arc::clone(cancelled),
+                })
+            },
+            |candidate, head, provider, source| {
+                if let Some(credit) = budget.codec_input {
+                    let required =
+                        (credit.required)(&candidate.id, head, encoded, self.member.is_some());
+                    if required > credit.reserved {
+                        return Err(OpenAttempt::Terminal(BookError::InputRequired(required)));
+                    }
+                }
+                provider.open(source).map_err(OpenAttempt::Provider)
+            },
+        )?;
         let description = still.describe()?.checked()?;
         let native = (description.width, description.height);
         if native.0 > 16_384 || native.1 > 16_384 {
@@ -424,5 +456,92 @@ impl FrameSink for CancelSink<'_> {
     fn commit(&mut self) -> Result<(), ProviderError> {
         check_cancel(self.cancelled)?;
         self.frame.commit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Registration;
+
+    struct UnmeasuredMember(Vec<u8>);
+
+    impl Session for UnmeasuredMember {
+        fn describe(&mut self) -> Result<lt_format_api::Description, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn decode(
+            &mut self,
+            _: &DecodeRequest,
+            _: &mut dyn FrameSink,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+            assert_eq!(token, 17);
+            assert_eq!(max_bytes, MEMBER_BYTES);
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn codec_input_uses_actual_bytes_for_an_unmeasured_archive_member() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[88], 1, 1, image::ExtendedColorType::L8)
+            .unwrap();
+        let backing = tempfile::NamedTempFile::new().unwrap();
+        let root = RootLocator {
+            path: backing.path().to_owned(),
+            stamp: lt_source::FileSource::path_stamp(backing.path()).unwrap(),
+        };
+        let source = Arc::new(FileSource::open(backing.path()).unwrap());
+        let page = PageDecode {
+            root,
+            input: Input::Archive {
+                source,
+                session: Arc::new(Mutex::new(Box::new(UnmeasuredMember(jpeg)))),
+                token: 17,
+            },
+            member: Some(DecodeMember::Provider {
+                provider: "test@1".into(),
+                occurrence: PageSelector::Member {
+                    raw_name: Arc::from(b"page.jpg".as_slice()),
+                    duplicate: 0,
+                },
+            }),
+            size: u64::from(MEMBER_BYTES),
+            name: "page.jpg".into(),
+        };
+        let mut registry = Registry::default();
+        registry
+            .register(Registration {
+                provider: Box::new(lt_image::ImageProvider::reader()),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+        let budget = DecodeBudget {
+            codec_input: Some(CodecInputBudget {
+                reserved: 65536,
+                required: |id, head, encoded, member| {
+                    assert!(member);
+                    assert_eq!(id, lt_image::ImageProvider::ID);
+                    assert_eq!(head.len() as u64, encoded);
+                    assert!(head.starts_with(&[0xff, 0xd8, 0xff]));
+                    8 * encoded
+                },
+            }),
+            ..DecodeBudget::default()
+        };
+        let page = page.decode(
+            &mut registry,
+            DecodeQuality::Preview,
+            budget,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(page.unwrap().display_size, (1.0, 1.0));
     }
 }

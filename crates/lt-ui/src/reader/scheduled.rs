@@ -1,7 +1,7 @@
 //! Turns navigation into still-image demand snapshots.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     num::NonZeroUsize,
     sync::Arc,
     time::Duration,
@@ -31,7 +31,6 @@ struct PageDemand {
     index: usize,
     key: Option<DecodeKey>,
     result: Option<Pixels>,
-    retried: bool,
 }
 
 struct Forecast {
@@ -52,7 +51,6 @@ struct ReadState {
     dimensions: HashMap<usize, (f64, f64)>,
     predicted: HashMap<DecodeKey, usize>,
     prefetched: HashMap<usize, Option<DetailHint>>,
-    prefetch_retries: HashSet<usize>,
     next: Option<Forecast>,
     current: Vec<PageDemand>,
     detail: HashMap<DecodeKey, usize>,
@@ -77,7 +75,6 @@ impl ReadState {
             dimensions: HashMap::new(),
             predicted: HashMap::new(),
             prefetched: HashMap::new(),
-            prefetch_retries: HashSet::new(),
             next: None,
             current: Vec::new(),
             detail: HashMap::new(),
@@ -178,7 +175,6 @@ impl ReadState {
         self.detail_error = None;
         self.predicted.clear();
         self.prefetched.clear();
-        self.prefetch_retries.clear();
         self.next = None;
         let frame = self.frame(self.anchor, true);
         let now = client.now();
@@ -205,12 +201,7 @@ impl ReadState {
                     (None, Some(Err(error)))
                 }
             };
-            self.current.push(PageDemand {
-                index,
-                key,
-                result,
-                retried: false,
-            });
+            self.current.push(PageDemand { index, key, result });
         }
         let (behind, ahead) = self.horizon.reach();
         let backward = match self.direction {
@@ -287,9 +278,7 @@ impl ReadState {
                     self.prefetched.insert(index, value.detail());
                     self.prefetch_detail(client, book);
                 }
-                Err(DecodeFailure::Scratch { bytes, .. })
-                    if self.prefetch_retries.insert(index) =>
-                {
+                Err(DecodeFailure::Credit { bytes, .. }) => {
                     if let Ok(job) = book.job(
                         index,
                         Quality::Preview,
@@ -322,7 +311,7 @@ impl ReadState {
                     page.result = Some(Ok(value));
                 }
                 Err(error) => {
-                    let (DecodeFailure::Scratch { error, .. } | DecodeFailure::Page(error)) = error;
+                    let (DecodeFailure::Credit { error, .. } | DecodeFailure::Page(error)) = error;
                     self.detail_error = Some(format!("Page {} detail — {error}", index + 1));
                 }
             }
@@ -341,8 +330,7 @@ impl ReadState {
                 page.result = Some(Ok(value));
             }
             Err(error) => {
-                if !page.retried
-                    && let DecodeFailure::Scratch { bytes, .. } = &error
+                if let DecodeFailure::Credit { bytes, .. } = &error
                     && let Ok(job) = book.job(
                         page.index,
                         Quality::Preview,
@@ -352,8 +340,7 @@ impl ReadState {
                     )
                 {
                     // A promoted prefetch may have started under a smaller
-                    // scratch cap. Retry once with the foreground lease.
-                    page.retried = true;
+                    // lease. Reissue with the measured foreground credit.
                     client.submit(
                         self.epoch,
                         false,
@@ -368,7 +355,7 @@ impl ReadState {
                 self.dimensions
                     .entry(page.index)
                     .or_insert((f64::from(w), f64::from(h)));
-                let (DecodeFailure::Scratch { error, .. } | DecodeFailure::Page(error)) = error;
+                let (DecodeFailure::Credit { error, .. } | DecodeFailure::Page(error)) = error;
                 page.result = Some(Err(error));
             }
         }

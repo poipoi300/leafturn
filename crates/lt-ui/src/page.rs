@@ -188,6 +188,7 @@ impl PageModel {
         scheduled.paused = true;
         scheduled.revision += 1;
         scheduled.client.cancel();
+        self.demand.clear();
         self.in_flight.clear();
         self.sprites.retain(|key, _| *key == scheduled.top);
         self.cache = Residency::new(self.settings.cpu_bytes);

@@ -33,7 +33,7 @@ pub use zip::ZipOptions;
 mod decode;
 mod zip;
 
-pub use decode::{DecodeBudget, DecodeQuality, PageDecode};
+pub use decode::{CodecInputBudget, DecodeBudget, DecodeQuality, PageDecode};
 
 use crate::{
     registry::{Executor, OpenAttempt, OpenFailure, Registry},
@@ -67,6 +67,9 @@ pub enum BookError {
     /// An archive has no entries with an installed still-image extension.
     #[error("the archive has no supported image pages")]
     Empty,
+    /// Provider-open staging exceeds the admitted input credit.
+    #[error("decode needs {0} bytes of input memory")]
+    InputRequired(u64),
     /// The provider needs a larger scratch lease before pixel decode.
     #[error("decode needs {0} bytes of scratch memory")]
     ScratchRequired(u64),
@@ -241,7 +244,7 @@ impl Book {
         let (_, contents) = archives.open_using(
             name.to_str(),
             || Box::new(ArcFile(Arc::clone(&source))),
-            |candidate, provider, provider_source| {
+            |candidate, _, provider, provider_source| {
                 if let Some(policy) = zip_names
                     && candidate.id == ZipProvider::ID
                     && candidate.executor == Executor::Builtin

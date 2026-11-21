@@ -1318,6 +1318,7 @@ struct ScheduledTestBook {
     requests: Arc<Mutex<Vec<(usize, Quality)>>>,
     bad_page: Option<usize>,
     large: bool,
+    asymmetric: bool,
     wide_neighbor: bool,
     refuse_detail: bool,
     listing_error: bool,
@@ -1343,7 +1344,9 @@ impl ScheduledBook for ScheduledTestBook {
 
         let requests = Arc::clone(&self.requests);
         let bad_page = self.bad_page;
-        let size = if self.large {
+        let size = if self.asymmetric {
+            [(320, 600), (1536, 600)][index]
+        } else if self.large {
             (1024, 1024)
         } else if self.wide_neighbor && index == 1 {
             (40, 32)
@@ -1380,6 +1383,7 @@ impl ScheduledBook for ScheduledTestBook {
                         bytes: if size.0 == 1024 { 5_505_024 } else { 0 },
                         display_size: (f64::from(size.0), f64::from(size.1)),
                         detail: detail.then_some(DetailHint {
+                            input: 1,
                             oriented_size: (48, 64),
                             frame_bytes: 4,
                             peak_output: 4,
@@ -1482,7 +1486,8 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
             };
             view.apply(Ok(obsolete), window, cx);
             assert_eq!(indices(view), [0]);
-            assert_eq!(view.loading, show_loading);
+            assert!(view.loading);
+            assert_eq!(view.show_loading, show_loading);
         });
         window.read(|view, _| {
             assert_eq!(indices(view), [1]);
@@ -1738,4 +1743,94 @@ fn scheduled_refinement_keeps_listing_and_detail_diagnostics_visible() {
             assert_eq!(view.status.as_deref(), Some(expected));
         });
     }
+}
+
+#[test]
+fn a_hidden_actual_size_page_releases_its_shared_tiles() {
+    use gpui_kit::{HeadlessAppContext, NoopTextSystem, size};
+
+    let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+    let window = cx
+        .open_window(size(px(2400.0), px(800.0)), |window, cx| {
+            cx.new(|cx| {
+                ReaderView::with_scheduled_loader(
+                    "Asymmetric spread".into(),
+                    ReaderOptions {
+                        book: BookSetting {
+                            page_mode: PageMode::WidePage,
+                            wide_page: false,
+                            ..BookSetting::default()
+                        },
+                        stretch: ReaderStretch {
+                            policy: StretchPolicy {
+                                mode: StretchMode::ActualSize,
+                                ..StretchPolicy::default()
+                            },
+                            ..ReaderStretch::default()
+                        },
+                        ..ReaderOptions::default()
+                    },
+                    lt_sched::still::Limits {
+                        decoded: 32 << 20,
+                        prefetch: 0,
+                        ..Default::default()
+                    },
+                    || {
+                        Ok((
+                            2.try_into().unwrap(),
+                            ScheduledTestBook {
+                                asymmetric: true,
+                                ..Default::default()
+                            },
+                        ))
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    let paint = |cx: &mut HeadlessAppContext| {
+        for _ in 0..5 {
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+    };
+    cx.run_until_parked();
+    paint(&mut cx);
+    let tile = TileGrid::DEFAULT.sprite_bytes();
+    let narrow = window
+        .read_with(&cx, |view, cx| {
+            let page = view
+                .visible
+                .iter()
+                .flatten()
+                .find(|page| page.placement.index == 0)
+                .unwrap();
+            assert!(page.model.read(cx).cached_bytes() > tile);
+            assert!(page.atlas.borrow().atlas_bytes() > tile);
+            page.model.clone()
+        })
+        .unwrap();
+
+    window
+        .update(&mut cx, |_, window, cx| {
+            window.resize(size(px(480.0), px(800.0)));
+            window.bounds_changed(cx);
+        })
+        .unwrap();
+    paint(&mut cx);
+    assert_eq!(narrow.read_with(&cx, |model, _| model.cached_bytes()), tile);
+    window
+        .read_with(&cx, |view, _| {
+            let page = view
+                .visible
+                .iter()
+                .flatten()
+                .find(|page| page.placement.index == 0)
+                .unwrap();
+            assert_eq!(page.atlas.borrow().atlas_bytes(), 0);
+        })
+        .unwrap();
 }

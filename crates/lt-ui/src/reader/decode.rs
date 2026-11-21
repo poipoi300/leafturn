@@ -1,7 +1,7 @@
 //! Shared still-image decode service. Only the actor mutates the scheduler.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -39,20 +39,45 @@ pub enum DecodeUrgency {
     /// Speculation under the smaller prefetch allowance.
     Prefetch,
     /// Speculation which can borrow the remaining prefetch allowance.
-    PrefetchRetry(u64),
+    PrefetchRetry(DecodeCredit),
     /// Visible demand with a regular decode lease.
     Visible,
     /// Visible demand that needs the full scratch allowance.
-    Retry(u64),
+    Retry(DecodeCredit),
+}
+
+/// Input and scratch credit requested after the decoder's budget checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeCredit {
+    /// Input credit including provider-open allocations.
+    pub input: u64,
+    /// Total scratch credit after the provider has reported its requirement.
+    pub scratch: Option<u64>,
+}
+
+impl DecodeCredit {
+    fn exceeds(self, reserved: Bytes) -> bool {
+        self.input > reserved.input
+            || self
+                .scratch
+                .is_some_and(|scratch| scratch > reserved.scratch)
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            input: self.input.max(other.input),
+            scratch: self.scratch.max(other.scratch),
+        }
+    }
 }
 
 /// Why an admitted decode produced no pixels.
 #[derive(Clone, Debug)]
 pub enum DecodeFailure {
-    /// The advertised working set needs a larger scratch lease.
-    Scratch {
-        /// Exact provider credit needed beyond the parser allowance.
-        bytes: u64,
+    /// Provider-open or pixel decode needs a larger lease.
+    Credit {
+        /// Required input and scratch credit.
+        bytes: DecodeCredit,
         /// Diagnostic if that credit cannot be admitted.
         error: String,
     },
@@ -78,6 +103,8 @@ pub struct DecodeKey {
 /// Description carried forward from the preview for full-resolution admission.
 #[derive(Clone, Copy, Debug)]
 pub struct DetailHint {
+    /// Input credit proved when opening the preview's provider.
+    pub input: u64,
     /// Final oriented pixel extent used for actual-size layout.
     pub oriented_size: (u32, u32),
     /// Full-resolution frame bytes before source resizing.
@@ -325,6 +352,7 @@ enum Message {
 struct WorkerCompletion {
     attempt: Attempt,
     key: ResourceKey,
+    bytes: Bytes,
     result: Result<(Pixels, u64), DecodeFailure>,
 }
 
@@ -423,6 +451,7 @@ impl DecodeService {
             .spawn(async move {
                 let mut notices = Notices {
                     windows: HashMap::new(),
+                    hints: CreditHints::default(),
                     tiles: HashMap::new(),
                     inbox: replies.clone(),
                 };
@@ -441,6 +470,7 @@ impl DecodeService {
                         }
                         Message::Close(owner) => {
                             notices.windows.remove(&owner);
+                            notices.hints.close(owner);
                             notices.tiles.retain(|(id, _), _| *id != owner);
                             scheduler.close(owner);
                         }
@@ -449,6 +479,7 @@ impl DecodeService {
                                 .iter()
                                 .map(|fetch| ResourceKey::Page(Arc::new(fetch.job.key.clone())))
                                 .collect();
+                            notices.hints.retarget(subscriber, &keys);
                             scheduler.retarget(subscriber, &keys);
                             subscribe(&mut scheduler, &mut notices, subscriber, jobs);
                         }
@@ -498,27 +529,7 @@ impl DecodeService {
                             );
                         }
                         Message::Complete(completion) => {
-                            let WorkerCompletion {
-                                attempt,
-                                key,
-                                result,
-                            } = *completion;
-                            let (value, error) = match result {
-                                Ok(value) => (Some(value), None),
-                                Err(error) => (None, Some(error)),
-                            };
-                            if let Some(completed) =
-                                scheduler.complete(attempt, start.elapsed(), value)
-                            {
-                                let value = completed.value.ok_or_else(|| {
-                                    error.unwrap_or_else(|| {
-                                        DecodeFailure::Page("Decode exceeded its byte lease".into())
-                                    })
-                                });
-                                for id in completed.subscribers {
-                                    notices.notify(id, key.clone(), value.clone());
-                                }
-                            }
+                            complete(&mut scheduler, &mut notices, *completion, start.elapsed());
                         }
                         Message::Wake => {}
                     }
@@ -540,6 +551,7 @@ impl DecodeService {
                                         WorkerCompletion {
                                             attempt: work.attempt,
                                             key: work.key,
+                                            bytes: work.bytes,
                                             result,
                                         },
                                     )));
@@ -662,6 +674,46 @@ fn subscribe(scheduler: &mut Table, notices: &mut Notices, id: Subscriber, jobs:
     }
 }
 
+fn complete(
+    scheduler: &mut Table,
+    notices: &mut Notices,
+    completion: WorkerCompletion,
+    now: Duration,
+) {
+    let WorkerCompletion {
+        attempt,
+        key,
+        bytes,
+        result,
+    } = completion;
+    let (value, error) = match result {
+        Ok(value) => (Some(value), None),
+        Err(error) => (None, Some(error)),
+    };
+    let Some(completed) = scheduler.complete(attempt, now, value) else {
+        return;
+    };
+    let value = completed.value.ok_or_else(|| match error {
+        Some(DecodeFailure::Credit {
+            bytes: requested,
+            error,
+        }) if requested.exceeds(bytes) => {
+            let requested = notices.hints.learn(&key, requested, &completed.subscribers);
+            DecodeFailure::Credit {
+                bytes: requested,
+                error,
+            }
+        }
+        Some(DecodeFailure::Credit { error, .. } | DecodeFailure::Page(error)) => {
+            DecodeFailure::Page(error)
+        }
+        None => DecodeFailure::Page("Decode exceeded its byte lease".into()),
+    });
+    for id in completed.subscribers {
+        notices.notify(id, key.clone(), value.clone());
+    }
+}
+
 fn admit(
     scheduler: &mut Table,
     notices: &mut Notices,
@@ -670,6 +722,27 @@ fn admit(
     demand: Demand<ResourceKey>,
     work: Work<Worker>,
 ) {
+    if !scheduler.is_current(id) {
+        return;
+    }
+    if let ResourceKey::Page(page) = &key
+        && let Some(hint) = notices.hints.pages.get_mut(page)
+        && hint.bytes.exceeds(work.bytes)
+        && !scheduler.is_resident(&key)
+    {
+        hint.waiting.insert(id);
+        let bytes = hint.bytes;
+        scheduler.cancel(id, &key);
+        notices.notify(
+            id,
+            key,
+            Err(DecodeFailure::Credit {
+                bytes,
+                error: "Page requires more input or scratch credit".into(),
+            }),
+        );
+        return;
+    }
     match scheduler.subscribe(id, key.clone(), demand, work) {
         Subscription::Waiting | Subscription::Stale => {}
         Subscription::Resident(value) => notices.notify(id, key, Ok(value)),
@@ -681,7 +754,74 @@ fn admit(
     }
 }
 
+struct CreditHint {
+    bytes: DecodeCredit,
+    waiting: HashSet<Subscriber>,
+}
+
+// Credit belongs to outstanding interests. It survives activity on other
+// keys and retires when those readers get a terminal reply or leave.
+#[derive(Default)]
+struct CreditHints {
+    pages: HashMap<Arc<DecodeKey>, CreditHint>,
+}
+
+impl CreditHints {
+    fn learn(
+        &mut self,
+        key: &ResourceKey,
+        requested: DecodeCredit,
+        ids: &[Subscriber],
+    ) -> DecodeCredit {
+        let ResourceKey::Page(page) = key else {
+            return requested;
+        };
+        let hint = self
+            .pages
+            .entry(Arc::clone(page))
+            .or_insert_with(|| CreditHint {
+                bytes: requested,
+                waiting: HashSet::new(),
+            });
+        hint.bytes = hint.bytes.merge(requested);
+        hint.waiting.extend(ids.iter().copied());
+        hint.bytes
+    }
+
+    fn finish(&mut self, page: &Arc<DecodeKey>, id: Subscriber) {
+        if let Some(hint) = self.pages.get_mut(page) {
+            hint.waiting.remove(&id);
+            if hint.waiting.is_empty() {
+                self.pages.remove(page);
+            }
+        }
+    }
+
+    fn retarget(&mut self, id: Subscriber, keys: &[ResourceKey]) {
+        self.pages.retain(|key, hint| {
+            let had_older = hint
+                .waiting
+                .iter()
+                .any(|other| other.owner == id.owner && other.epoch < id.epoch);
+            hint.waiting
+                .retain(|other| other.owner != id.owner || other.epoch >= id.epoch);
+            if had_older && keys.contains(&ResourceKey::Page(Arc::clone(key))) {
+                hint.waiting.insert(id);
+            }
+            !hint.waiting.is_empty()
+        });
+    }
+
+    fn close(&mut self, owner: u64) {
+        self.pages.retain(|_, hint| {
+            hint.waiting.retain(|id| id.owner != owner);
+            !hint.waiting.is_empty()
+        });
+    }
+}
+
 struct Notices {
+    hints: CreditHints,
     windows: HashMap<u64, Sender<Ready>>,
     tiles: HashMap<(u64, ResourceKey), Sender<TilePixels>>,
     inbox: WeakSender<Message>,
@@ -696,6 +836,9 @@ impl Notices {
     ) {
         match resource {
             ResourceKey::Page(key) => {
+                if !matches!(value, Err(DecodeFailure::Credit { .. })) {
+                    self.hints.finish(&key, id);
+                }
                 if let Some(window) = self.windows.get(&id.owner) {
                     let page = value.map(|pixels| PagePixels {
                         pixels,
@@ -719,5 +862,167 @@ impl Notices {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_window_cannot_restart_a_jpeg_with_stale_credit() {
+        let mut scheduler = Table::new(Limits::default());
+        let a = Subscriber { owner: 1, epoch: 0 };
+        let b = Subscriber { owner: 2, epoch: 0 };
+        let (send_a, ready_a) = async_channel::unbounded();
+        let (send_b, ready_b) = async_channel::unbounded();
+        let (inbox, _) = async_channel::unbounded();
+        let mut notices = Notices {
+            hints: CreditHints::default(),
+            windows: HashMap::from([(a.owner, send_a), (b.owner, send_b)]),
+            tiles: HashMap::new(),
+            inbox: inbox.downgrade(),
+        };
+        scheduler.advance(a);
+        scheduler.advance(b);
+        let key = ResourceKey::Page(Arc::new(DecodeKey {
+            source: RootLocator {
+                path: "shared.jpg".into(),
+                stamp: lt_core::locator::FileStamp {
+                    id: None,
+                    size: 1,
+                    links: None,
+                    modified: None,
+                    changed: None,
+                },
+            },
+            member: None,
+            provider: "image@1".into(),
+            name: "shared.jpg".into(),
+            quality: Quality::Preview,
+        }));
+        let add = |scheduler: &mut Table, notices: &mut Notices, id, input, scratch| {
+            admit(
+                scheduler,
+                notices,
+                id,
+                key.clone(),
+                Demand {
+                    group: Group::VisiblePreview,
+                    deadline: Duration::ZERO,
+                    earliest: Duration::ZERO,
+                    after: vec![],
+                    distance: 0,
+                },
+                Work {
+                    data: Arc::new(|_| unreachable!("the test controls completion")),
+                    device: Device::Local(0),
+                    service: 0,
+                    cpu: 1,
+                    bytes: Bytes {
+                        input,
+                        scratch,
+                        output: 1,
+                    },
+                },
+            )
+        };
+        add(&mut scheduler, &mut notices, a, 1, 24);
+        let probe = scheduler.dispatch(Duration::ZERO).unwrap();
+        assert_eq!(probe.subscribers, [a]);
+        let credit = DecodeCredit {
+            input: 16,
+            scratch: None,
+        };
+        complete(
+            &mut scheduler,
+            &mut notices,
+            WorkerCompletion {
+                attempt: probe.attempt,
+                key: key.clone(),
+                bytes: probe.bytes,
+                result: Err(DecodeFailure::Credit {
+                    bytes: credit,
+                    error: "input".into(),
+                }),
+            },
+            Duration::ZERO,
+        );
+        assert!(matches!(
+            ready_a.try_recv().unwrap().value,
+            Err(DecodeFailure::Credit { .. })
+        ));
+        for id in 3..=260 {
+            let ResourceKey::Page(page) = &key else {
+                unreachable!()
+            };
+            let mut other = (**page).clone();
+            other.member = Some(lt_core::locator::DecodeMember::ZipSlot(id));
+            notices.hints.learn(
+                &ResourceKey::Page(Arc::new(other)),
+                credit,
+                &[Subscriber {
+                    owner: id,
+                    epoch: 0,
+                }],
+            );
+        }
+
+        // B arrives after the first failure but before A has issued its retry.
+        add(&mut scheduler, &mut notices, b, 1, 24);
+        assert!(scheduler.dispatch(Duration::ZERO).is_none());
+        assert!(
+            matches!(ready_b.try_recv().unwrap().value, Err(DecodeFailure::Credit { bytes, .. }) if bytes == credit)
+        );
+
+        add(&mut scheduler, &mut notices, a, 16, 24);
+        let opened = scheduler.dispatch(Duration::ZERO).unwrap();
+        add(&mut scheduler, &mut notices, b, 16, 24);
+        let credit = DecodeCredit {
+            input: 16,
+            scratch: Some(32),
+        };
+        complete(
+            &mut scheduler,
+            &mut notices,
+            WorkerCompletion {
+                attempt: opened.attempt,
+                key: key.clone(),
+                bytes: opened.bytes,
+                result: Err(DecodeFailure::Credit {
+                    bytes: credit,
+                    error: "scratch".into(),
+                }),
+            },
+            Duration::ZERO,
+        );
+        for ready in [ready_a, ready_b] {
+            assert!(
+                matches!(ready.try_recv().unwrap().value, Err(DecodeFailure::Credit { bytes, .. }) if bytes == credit)
+            );
+        }
+
+        add(&mut scheduler, &mut notices, a, 16, 32);
+        add(&mut scheduler, &mut notices, b, 16, 32);
+        let pixels = scheduler.dispatch(Duration::ZERO).unwrap();
+        assert_eq!(pixels.subscribers, [a, b]);
+        assert_eq!(pixels.bytes.scratch, 32);
+
+        let next = Subscriber {
+            owner: a.owner,
+            epoch: 1,
+        };
+        notices.hints.retarget(next, std::slice::from_ref(&key));
+        notices.hints.close(b.owner);
+        let ResourceKey::Page(page) = &key else {
+            unreachable!()
+        };
+        assert_eq!(notices.hints.pages[page].waiting, HashSet::from([next]));
+        notices.notify(
+            next,
+            key.clone(),
+            Err(DecodeFailure::Page("source gone".into())),
+        );
+        assert!(!notices.hints.pages.contains_key(page));
     }
 }

@@ -19,8 +19,8 @@ use lt_core::{book_setting::PageSortMode, page_order::PageListing};
 use lt_format_api::{FormatProvider, PixelFormat};
 use lt_format_host::{
     book::{
-        Book, BookError, DecodeBudget, DecodeQuality, FolderOptions, FolderRecursion, MEMBER_BYTES,
-        PageOrdering, ZipOptions, is_still,
+        Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, FolderOptions,
+        FolderRecursion, MEMBER_BYTES, PageOrdering, ZipOptions, is_still,
     },
     registry::{Executor, Registration, Registry},
     still::StillPolicy,
@@ -29,8 +29,8 @@ use lt_provider_zip::{Encoding, NamePolicy};
 use lt_raster::source::LevelSprites;
 use lt_sched::still::{Bytes, Device, Limits, Work};
 use lt_ui::reader::{
-    DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint, LoadedPage,
-    Quality, ReaderOptions, ReaderView, ScheduledBook, ThemeSource,
+    DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
+    LoadedPage, Quality, ReaderOptions, ReaderView, ScheduledBook, ThemeSource,
 };
 
 const MIB: u64 = 1 << 20;
@@ -433,12 +433,12 @@ impl ScheduledBook for ReaderBook {
         if encoded > u64::from(MEMBER_BYTES) {
             return Err("Image exceeds the encoded size limit".into());
         }
-        // Provider open can stage a full encoded copy. Container IO also
-        // retains the member while the provider uses it.
-        let input = if page.member().is_some() {
-            encoded.saturating_add(encoded.next_power_of_two())
-        } else {
-            encoded.next_power_of_two()
+        let initial_input = input_credit(encoded, page.member().is_some());
+        let input = match urgency {
+            DecodeUrgency::PrefetchRetry(credit) | DecodeUrgency::Retry(credit) => {
+                credit.input.max(initial_input)
+            }
+            _ => detail.map_or(initial_input, |info| info.input),
         };
         if matches!(urgency, DecodeUrgency::Visible | DecodeUrgency::Retry(_)) {
             page.validate().map_err(|error| error.to_string())?;
@@ -468,14 +468,13 @@ impl ScheduledBook for ReaderBook {
             // A 1024-square preview can briefly hold two 4 MiB planes while
             // rotating. Its completed pyramid and coarse tile are smaller.
             const OUT: u64 = 8 * MIB;
+            let visible = (24 * MIB).min(limits.scratch);
+            let speculative = limits.prefetch.saturating_sub(input + OUT).min(visible);
             let scratch = match urgency {
-                DecodeUrgency::Prefetch => {
-                    limits.prefetch.saturating_sub(input + OUT).min(24 * MIB)
-                }
-                DecodeUrgency::PrefetchRetry(bytes) | DecodeUrgency::Retry(bytes) => {
-                    bytes.saturating_add(STAGING_BYTES)
-                }
-                DecodeUrgency::Visible => (24 * MIB).min(limits.scratch),
+                DecodeUrgency::Prefetch => speculative,
+                DecodeUrgency::PrefetchRetry(bytes) => bytes.scratch.unwrap_or(speculative),
+                DecodeUrgency::Visible => visible,
+                DecodeUrgency::Retry(bytes) => bytes.scratch.unwrap_or(visible),
             };
             (4 * MIB, scratch, OUT)
         };
@@ -491,6 +490,10 @@ impl ScheduledBook for ReaderBook {
         let service = u32::from_le_bytes([a, b, c, d]);
         let budget = DecodeBudget {
             input: encoded,
+            codec_input: Some(CodecInputBudget {
+                reserved: input,
+                required: codec_input_credit,
+            }),
             scratch: workspace,
             frame,
         };
@@ -503,13 +506,24 @@ impl ScheduledBook for ReaderBook {
             let decoded = page
                 .decode(&mut stills(policy.clone()), quality, budget, cancelled)
                 .map_err(|error| match error {
-                    BookError::ScratchRequired(bytes) => DecodeFailure::Scratch {
-                        bytes,
+                    BookError::InputRequired(required) => DecodeFailure::Credit {
+                        bytes: DecodeCredit {
+                            input: required,
+                            scratch: None,
+                        },
+                        error: error.to_string(),
+                    },
+                    BookError::ScratchRequired(required) => DecodeFailure::Credit {
+                        bytes: DecodeCredit {
+                            input,
+                            scratch: Some(required.saturating_add(STAGING_BYTES)),
+                        },
                         error: error.to_string(),
                     },
                     _ => DecodeFailure::Page(error.to_string()),
                 })?;
-            display_page(decoded, page.name().to_owned(), quality).map_err(DecodeFailure::Page)
+            display_page(decoded, page.name().to_owned(), quality, input)
+                .map_err(DecodeFailure::Page)
         });
         Ok(DecodeJob {
             key,
@@ -553,6 +567,20 @@ impl ScheduledBook for ReaderBook {
             .unwrap_or(0);
         Ok(Some((count, index)))
     }
+}
+
+fn input_credit(encoded: u64, archive_member: bool) -> u64 {
+    let member = if archive_member { encoded } else { 0 };
+    encoded.next_power_of_two() + member
+}
+
+fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, archive_member: bool) -> u64 {
+    let metadata = if provider == lt_image::ImageProvider::ID {
+        lt_image::ImageProvider::metadata_credit(head, encoded)
+    } else {
+        0
+    };
+    input_credit(encoded, archive_member) + metadata
 }
 
 fn still_version(policy: &StillPolicy) -> Arc<str> {
@@ -604,13 +632,14 @@ fn load_page(book: &mut Book, request: PageRequest) -> Result<LoadedPage, String
         .label(request.handle())
         .expect("decoded page is in the book")
         .into_owned();
-    Ok(display_page(page, name, DecodeQuality::Detail)?.page)
+    Ok(display_page(page, name, DecodeQuality::Detail, 0)?.page)
 }
 
 fn display_page(
     page: lt_format_host::book::DecodedPage,
     name: String,
     quality: DecodeQuality,
+    input: u64,
 ) -> Result<DecodeOutput, String> {
     use lt_raster::source::SpriteSource as _;
 
@@ -638,6 +667,7 @@ fn display_page(
             })
             .max(pyramid_bytes(&pyramid) + TileGrid::DEFAULT.sprite_bytes());
         DetailHint {
+            input,
             oriented_size,
             frame_bytes: page.native_frame_bytes,
             peak_output,
@@ -844,6 +874,154 @@ mod tests {
     }
 
     #[test]
+    fn large_jpeg_metadata_is_charged_before_the_provider_opens() {
+        use image::ImageEncoder as _;
+        use lt_sched::still::{Demand, Group, Scheduler, Subscriber, Subscription};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("profile.jpg");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(file);
+        encoder.set_icc_profile(vec![42; 4 << 20]).unwrap();
+        encoder
+            .encode(&[88], 1, 1, image::ExtendedColorType::L8)
+            .unwrap();
+        let book = scheduled_book(&path);
+        let encoded = std::fs::metadata(&path).unwrap().len();
+        let limits = Limits::low_memory();
+        let make = |urgency, limits| {
+            book.job(0, Quality::Preview, None, urgency, limits)
+                .unwrap()
+        };
+        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let probe = make(DecodeUrgency::Visible, limits);
+        assert!(probe.work.bytes.input < limits.input);
+        let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(probe) else {
+            panic!("the signature probe must request staging before opening JPEG");
+        };
+        assert!(credit.input >= encoded.next_power_of_two() + (4 << 20));
+        assert!(credit.input > limits.input);
+
+        let job = make(DecodeUrgency::Retry(credit), limits);
+        let mut scheduler: Scheduler<_, _, DecodeOutput> = Scheduler::new(limits);
+        let id = Subscriber { owner: 1, epoch: 0 };
+        scheduler.advance(id);
+        let demand = Demand {
+            group: Group::VisiblePreview,
+            deadline: Duration::ZERO,
+            earliest: Duration::ZERO,
+            after: vec![],
+            distance: 0,
+        };
+        assert!(matches!(
+            scheduler.subscribe(id, job.key, demand, job.work),
+            Subscription::TooLarge
+        ));
+        assert!(scheduler.dispatch(Duration::ZERO).is_none());
+        assert_eq!(scheduler.charged_bytes(), 0);
+
+        let limits = Limits::default();
+        let job = make(DecodeUrgency::Retry(credit), limits);
+        assert!(job.work.bytes.input <= limits.input);
+        let output = run(job).unwrap();
+        assert_eq!(output.display_size, (1.0, 1.0));
+    }
+
+    #[test]
+    fn large_png_uses_its_streaming_input_credit() {
+        use image::{
+            ImageEncoder as _,
+            codecs::png::{CompressionType, FilterType, PngEncoder},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.png");
+        let file = std::fs::File::create(&path).unwrap();
+        let (width, height) = (2048u32, 2048u32);
+        let pixels = vec![42; usize::try_from(width * height * 3).unwrap()];
+        PngEncoder::new_with_quality(file, CompressionType::Uncompressed, FilterType::NoFilter)
+            .write_image(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let book = scheduled_book(&path);
+        let limits = Limits::default();
+        let job = book
+            .job(0, Quality::Preview, None, DecodeUrgency::Visible, limits)
+            .unwrap();
+        let encoded = std::fs::metadata(path).unwrap().len();
+        assert!(
+            codec_input_credit(
+                lt_image::ImageProvider::ID,
+                &[0xff, 0xd8, 0xff],
+                encoded,
+                false
+            ) > limits.input
+        );
+        assert!(job.work.bytes.input <= limits.input);
+        let output = (job.work.data)(Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(output.display_size, (2048.0, 2048.0));
+    }
+
+    #[test]
+    fn large_bmp_retries_scratch_without_jpeg_metadata_credit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.bmp");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let (width, height) = (2048u32, 2048u32);
+        let pixels = vec![42; usize::try_from(width * height * 3).unwrap()];
+        image::codecs::bmp::BmpEncoder::new(&mut file)
+            .encode(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        drop(file);
+        let book = scheduled_book(&path);
+        let limits = Limits::default();
+        let job = |urgency| {
+            book.job(0, Quality::Preview, None, urgency, limits)
+                .unwrap()
+        };
+        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let first = job(DecodeUrgency::Visible);
+        let input = first.work.bytes.input;
+        let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(first) else {
+            panic!("BMP needs more pixel scratch");
+        };
+        assert_eq!(credit.input, input);
+        assert!(credit.scratch.is_some());
+        let retry = job(DecodeUrgency::Retry(credit));
+        assert!(retry.work.bytes.input <= limits.input);
+        assert_eq!(run(retry).unwrap().display_size, (2048.0, 2048.0));
+    }
+
+    #[test]
+    fn jpeg_input_retry_can_fit_low_memory_prefetch() {
+        use image::ImageEncoder as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("profile.jpg");
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&path).unwrap());
+        encoder.set_icc_profile(vec![42; 2 << 20]).unwrap();
+        encoder
+            .encode(&[88], 1, 1, image::ExtendedColorType::L8)
+            .unwrap();
+        let book = scheduled_book(&path);
+        let limits = Limits::low_memory();
+        let job = |urgency| {
+            book.job(0, Quality::Preview, None, urgency, limits)
+                .unwrap()
+        };
+        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let Err(DecodeFailure::Credit { bytes: credit, .. }) = run(job(DecodeUrgency::Prefetch))
+        else {
+            panic!("JPEG needs more input credit");
+        };
+        assert!(credit.scratch.is_none());
+        let retry = job(DecodeUrgency::PrefetchRetry(credit));
+        assert!(retry.work.bytes.total().unwrap() <= limits.prefetch);
+        assert_eq!(run(retry).unwrap().display_size, (1.0, 1.0));
+    }
+
+    #[test]
     fn two_wide_jpegs_share_the_prefetch_allowance_after_retry() {
         use lt_sched::still::{Demand, Group, Scheduler, Subscriber, Subscription};
         use std::time::Duration;
@@ -869,7 +1047,7 @@ mod tests {
             after: vec![],
             distance: 1,
         };
-        let mut retry = Vec::new();
+        let mut jobs = Vec::new();
         for index in 0..2 {
             let job = book
                 .job(
@@ -881,48 +1059,50 @@ mod tests {
                 )
                 .unwrap();
             assert!(job.work.bytes.input >= std::fs::metadata(&path).unwrap().len());
+            jobs.push(job.key.clone());
             scheduler.subscribe(subscriber, job.key, demand(Group::Imminent), job.work);
         }
-        for index in 0..2 {
-            let attempt = scheduler.dispatch(Duration::ZERO).unwrap();
-            let Err(DecodeFailure::Scratch { bytes, .. }) = (attempt.data)(attempt.cancelled)
-            else {
-                panic!("preview should request more scratch");
-            };
-            scheduler
-                .complete(attempt.attempt, Duration::ZERO, None)
-                .unwrap();
-            retry.push(
-                book.job(
-                    index,
-                    Quality::Preview,
-                    None,
-                    DecodeUrgency::PrefetchRetry(bytes),
-                    limits,
-                )
-                .unwrap(),
-            );
+
+        let mut attempts = [0; 2];
+        while let Some(attempt) = scheduler.dispatch(Duration::ZERO) {
+            let index = jobs.iter().position(|key| *key == attempt.key).unwrap();
+            attempts[index] += 1;
+            assert!(attempts[index] <= 3);
+            match (attempt.data)(attempt.cancelled) {
+                Ok(output) => {
+                    let pyramid = output.page.sprites.pyramid();
+                    assert_eq!((pyramid.width(), pyramid.height()), (1024, 1024));
+                    assert_eq!(output.display_size, (f64::from(width), f64::from(height)));
+                    assert!(output.detail.unwrap().input > 0);
+                    let bytes = output.bytes + TileGrid::DEFAULT.sprite_bytes();
+                    assert!(
+                        scheduler
+                            .complete(attempt.attempt, Duration::ZERO, Some((output, bytes)))
+                            .unwrap()
+                            .value
+                            .is_some()
+                    );
+                }
+                Err(DecodeFailure::Credit { bytes, .. }) => {
+                    scheduler
+                        .complete(attempt.attempt, Duration::ZERO, None)
+                        .unwrap();
+                    let job = book
+                        .job(
+                            index,
+                            Quality::Preview,
+                            None,
+                            DecodeUrgency::PrefetchRetry(bytes),
+                            limits,
+                        )
+                        .unwrap();
+                    assert!(job.work.bytes.total().unwrap() < limits.prefetch / 2);
+                    scheduler.subscribe(subscriber, job.key, demand(Group::Imminent), job.work);
+                }
+                Err(error) => panic!("{error:?}"),
+            }
         }
-        for job in retry {
-            assert!(job.work.bytes.total().unwrap() < limits.prefetch / 2);
-            scheduler.subscribe(subscriber, job.key, demand(Group::Imminent), job.work);
-        }
-        for _ in 0..2 {
-            let attempt = scheduler.dispatch(Duration::ZERO).unwrap();
-            let output = (attempt.data)(attempt.cancelled).unwrap();
-            let pyramid = output.page.sprites.pyramid();
-            assert_eq!((pyramid.width(), pyramid.height()), (1024, 1024));
-            assert_eq!(output.display_size, (f64::from(width), f64::from(height)));
-            assert!(output.detail.is_some());
-            let bytes = output.bytes + TileGrid::DEFAULT.sprite_bytes();
-            assert!(
-                scheduler
-                    .complete(attempt.attempt, Duration::ZERO, Some((output, bytes)))
-                    .unwrap()
-                    .value
-                    .is_some()
-            );
-        }
+        assert_eq!(attempts, [3, 3]);
         for index in 0..2 {
             let job = book
                 .job(
