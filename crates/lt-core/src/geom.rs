@@ -5,7 +5,7 @@
 //! and its centre is `(i + 0.5, j + 0.5)` in both spaces.
 
 /// A point or vector.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
     /// Horizontal coordinate.
     pub x: f64,
@@ -83,6 +83,28 @@ impl Rect {
             self.min.y.max(other.min.y),
             self.max.x.min(other.max.x),
             self.max.y.min(other.max.y),
+        )
+    }
+
+    /// Moves the rectangle by `(dx, dy)`.
+    #[must_use]
+    pub fn translate(&self, dx: f64, dy: f64) -> Self {
+        Self::new(
+            self.min.x + dx,
+            self.min.y + dy,
+            self.max.x + dx,
+            self.max.y + dy,
+        )
+    }
+
+    /// The smallest rectangle containing both.
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        Self::new(
+            self.min.x.min(other.min.x),
+            self.min.y.min(other.min.y),
+            self.max.x.max(other.max.x),
+            self.max.y.max(other.max.y),
         )
     }
 
@@ -217,6 +239,12 @@ impl Affine {
         })
     }
 
+    /// Whether the map only translates.
+    #[must_use]
+    pub fn has_identity_linear_part(&self) -> bool {
+        self.a == 1.0 && self.b == 0.0 && self.c == 0.0 && self.d == 1.0
+    }
+
     /// The axis-aligned bounding box of a mapped rectangle.
     #[must_use]
     pub fn map_rect_bounds(&self, rect: &Rect) -> Rect {
@@ -344,6 +372,8 @@ mod tests {
                 .positive_axis_scale(),
             Some((2.0, 0.5))
         );
+        assert!(Affine::translate(3.0, -2.0).has_identity_linear_part());
+        assert!(!Affine::scale(-1.0, 1.0).has_identity_linear_part());
         assert_eq!(Affine::scale(-1.0, 1.0).positive_axis_scale(), None);
         assert_eq!(Affine::rotate(0.1).positive_axis_scale(), None);
         assert!(
@@ -366,6 +396,8 @@ mod tests {
             Rect::new(5.0, 5.0, 10.0, 10.0)
         );
         assert_eq!(a.inflate(1.0), Rect::new(-1.0, -1.0, 11.0, 11.0));
+        assert_eq!(a.translate(2.0, -3.0), Rect::new(2.0, -3.0, 12.0, 7.0));
+        assert_eq!(a.union(&b), Rect::new(0.0, 0.0, 20.0, 10.0));
         assert_eq!(a.center(), Point::new(5.0, 5.0));
         assert_eq!(
             Rect::new(0.4, 0.5, 1.5, 2.49).round_edges(),

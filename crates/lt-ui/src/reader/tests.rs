@@ -1011,12 +1011,12 @@ fn stretch_shortcuts_and_registered_presets_share_the_reader_selection() {
     }
     window.update(|view, _, cx| {
         assert!(!view.dispatch_stretch(background("SetBackgroundWhite"), cx));
-        view.sizing.view_scale = 2.0;
+        view.transforms.manual.set_scale(2.0);
     });
     window.simulate_keystroke("r");
     window.read(|view, _| {
         assert_eq!(view.sizing.selection.mode(), ActualSize);
-        assert_eq!(view.sizing.view_scale, 1.0);
+        assert_eq!(view.transforms.manual.scale(), 1.0);
     });
 }
 
@@ -1033,20 +1033,32 @@ fn tracking_reapplies_stretch_without_changing_book_scale() {
         },
         ..ReaderOptions::default()
     });
-    sizing.view_scale = 3.0;
-    let frame = sizing
-        .preferences
-        .policy
-        .measure(
-            Rect::from_size(100.0, 200.0),
-            None,
-            Rect::from_size(150.0, 300.0),
-            0.0,
-            0.0,
-        )
-        .unwrap();
-    let zoom = sizing.view_scale(frame, 0.0);
+    let policy = sizing.preferences.policy;
+    let measure = |width: f64| {
+        policy
+            .measure(
+                Rect::from_size(100.0, 200.0),
+                None,
+                Rect::from_size(width, 300.0),
+                0.0,
+                0.0,
+            )
+            .unwrap()
+    };
+    let frame = measure(150.0);
+    let zoom = sizing.fit(frame, 0.0, false, 0).unwrap();
     assert_eq!(frame.place(sizing.base_scale, zoom).0.scale, 3.0);
+    // Tracking waits for a change: a zoom the user made is not undone.
+    assert_eq!(sizing.fit(frame, 0.0, false, 0), None);
+    // A resize, rotation or new frame fits again.
+    assert!(sizing.fit(measure(200.0), 0.0, false, 0).is_some());
+    assert!(sizing.fit(measure(200.0), 90.0, false, 0).is_some());
+    assert!(sizing.fit(measure(200.0), 90.0, false, 1).is_some());
+    // A shared zoom is never tracked, but an explicit refit still applies.
+    let frame = measure(150.0);
+    assert_eq!(sizing.fit(frame, 0.0, true, 1), None);
+    sizing.refit_requested = true;
+    assert!(sizing.fit(frame, 0.0, true, 1).is_some());
 }
 
 #[test]
@@ -1892,6 +1904,12 @@ fn a_hidden_actual_size_page_releases_its_shared_tiles() {
                                 ..StretchPolicy::default()
                             },
                             ..ReaderStretch::default()
+                        },
+                        // The narrow page is hidden only when the spread is
+                        // centred, rather than starting at the reading edge.
+                        transforms: TransformPreferences {
+                            view_horizontal_origin: lt_core::pan_zoom::HorizontalOrigin::Center,
+                            ..TransformPreferences::default()
                         },
                         ..ReaderOptions::default()
                     },

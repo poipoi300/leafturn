@@ -1,8 +1,11 @@
 //! NeeView 46.3 frame auto-rotation and manual view transforms.
 
+use std::{collections::HashMap, hash::Hash, time::Duration};
+
 use crate::{
     book_setting::AutoRotate,
     geom::{Affine, Point, Rect},
+    pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin, ViewOrigin},
 };
 
 /// Pivot for a manual view command.
@@ -66,6 +69,30 @@ pub struct TransformPreferences {
     pub rotate_stretch_enabled: bool,
     /// Orientation rule used by the non-forced modes.
     pub auto_rotate_policy: AutoRotatePolicy,
+    /// Anchor of the zoom commands.
+    pub scale_center: TransformCenter,
+    /// Share the zoom between frames. Tracking the stretch is off meanwhile.
+    pub keep_scale: bool,
+    /// Carry the shared zoom into a different book.
+    pub keep_scale_books: bool,
+    /// Give each page its own zoom, angle and flips when they are not shared,
+    /// and restore them when the page returns.
+    pub keep_page_transform: bool,
+    /// Horizontal position of a frame when it appears.
+    pub view_horizontal_origin: HorizontalOrigin,
+    /// Vertical position of a frame when it appears.
+    pub view_vertical_origin: VerticalOrigin,
+    /// A frame counts as fitting while its size over the view's does not
+    /// exceed this ratio, in `[1, 2]`.
+    pub view_origin_center_ratio: f64,
+    /// How far content may leave the view.
+    pub movement: MovementConstraint,
+    /// Seconds a scroll command takes to glide.
+    pub scroll_duration: f64,
+    /// How a page change is presented.
+    pub page_move_type: PageMoveType,
+    /// Seconds a page change takes. Zero changes pages at once.
+    pub page_move_duration: f64,
 }
 
 impl Default for TransformPreferences {
@@ -81,11 +108,51 @@ impl Default for TransformPreferences {
             allow_file_content_auto_rotate: false,
             rotate_stretch_enabled: true,
             auto_rotate_policy: AutoRotatePolicy::FitToViewArea,
+            scale_center: TransformCenter::View,
+            keep_scale: false,
+            keep_scale_books: false,
+            keep_page_transform: false,
+            view_horizontal_origin: HorizontalOrigin::default(),
+            view_vertical_origin: VerticalOrigin::default(),
+            view_origin_center_ratio: 1.0,
+            movement: MovementConstraint::default(),
+            scroll_duration: 0.2,
+            page_move_type: PageMoveType::default(),
+            page_move_duration: 0.0,
         }
     }
 }
 
 impl TransformPreferences {
+    /// Where a frame sits when it appears.
+    #[must_use]
+    pub const fn origin(self) -> ViewOrigin {
+        ViewOrigin {
+            horizontal: self.view_horizontal_origin,
+            vertical: self.view_vertical_origin,
+            center_ratio: self.view_origin_center_ratio,
+        }
+    }
+
+    /// Time a scroll command glides. Reduced motion draws the result at once.
+    #[must_use]
+    pub fn scroll_time(self, reduced_motion: bool) -> Duration {
+        seconds(self.scroll_duration, reduced_motion)
+    }
+
+    /// How a page change is presented, and for how long. A change with no
+    /// duration is always immediate, and reduced motion removes the duration.
+    #[must_use]
+    pub fn page_move(self, reduced_motion: bool) -> (PageMoveType, Duration) {
+        let time = seconds(self.page_move_duration, reduced_motion);
+        let kind = if time.is_zero() {
+            PageMoveType::Scroll
+        } else {
+            self.page_move_type
+        };
+        (kind, time)
+    }
+
     /// Frame auto-rotation in clockwise degrees. Only NeeView's placeholder
     /// content reports `file_content`. A decoded still is bitmap content.
     #[must_use]
@@ -125,9 +192,11 @@ pub enum FlipAxis {
     Vertical,
 }
 
-/// Manual angle and flip state, plus the displacement local to this frame.
+/// Manual zoom, angle and flip state, plus the displacement local to this
+/// frame. The zoom is relative to the frame's stretch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewTransform {
+    scale: f64,
     angle: f64,
     horizontal: bool,
     vertical: bool,
@@ -137,6 +206,7 @@ pub struct ViewTransform {
 impl Default for ViewTransform {
     fn default() -> Self {
         Self {
+            scale: 1.0,
             angle: 0.0,
             horizontal: false,
             vertical: false,
@@ -146,6 +216,41 @@ impl Default for ViewTransform {
 }
 
 impl ViewTransform {
+    /// Zoom relative to the frame's stretch.
+    #[must_use]
+    pub const fn scale(self) -> f64 {
+        self.scale
+    }
+
+    /// Sets the zoom. The caller moves the frame to keep its zoom centre.
+    pub fn set_scale(&mut self, scale: f64) {
+        self.scale = scale;
+    }
+
+    /// Displacement from the frame's centred position.
+    #[must_use]
+    pub const fn offset(self) -> Point {
+        self.offset
+    }
+
+    /// The same state at another displacement, for drawing mid-glide.
+    #[must_use]
+    pub const fn with_offset(self, offset: Point) -> Self {
+        Self { offset, ..self }
+    }
+
+    /// Moves the frame, returning whether it moved.
+    pub fn shift(&mut self, delta: Point) -> bool {
+        let moved = delta.x != 0.0 || delta.y != 0.0;
+        self.offset = Point::new(self.offset.x + delta.x, self.offset.y + delta.y);
+        moved
+    }
+
+    /// Clears the zoom, angle, flips and displacement.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// Stored manual angle in clockwise degrees.
     #[must_use]
     pub const fn angle(self) -> f64 {
@@ -233,6 +338,9 @@ impl ViewTransform {
         previous: TransformPreferences,
         next: TransformPreferences,
     ) {
+        if previous.keep_scale != next.keep_scale {
+            self.scale = 1.0;
+        }
         if previous.keep_angle != next.keep_angle {
             self.angle = 0.0;
         }
@@ -249,6 +357,9 @@ impl ViewTransform {
 
     /// Clears or carries the stored flags when changing page frames or books.
     pub fn change_frame(&mut self, preferences: TransformPreferences, new_book: bool) {
+        if !preferences.keep_scale || (new_book && !preferences.keep_scale_books) {
+            self.scale = 1.0;
+        }
         if !preferences.keep_angle || (new_book && !preferences.keep_angle_books) {
             self.angle = 0.0;
         }
@@ -272,6 +383,89 @@ impl ViewTransform {
                 .then(rotation(self.angle)),
         )
         .then(Affine::translate(self.offset.x, self.offset.y))
+    }
+}
+
+fn seconds(value: f64, reduced_motion: bool) -> Duration {
+    if reduced_motion {
+        Duration::ZERO
+    } else {
+        Duration::try_from_secs_f64(value).unwrap_or_default()
+    }
+}
+
+/// The parts of a page's transform that retention can restore.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PageSnapshot {
+    scale: f64,
+    angle: f64,
+    horizontal: bool,
+    vertical: bool,
+}
+
+/// Per-page transforms kept while `keep_page_transform` is set, for the
+/// parts that are not already shared between frames. One memory serves one
+/// open book.
+#[derive(Clone, Debug)]
+pub struct PageMemory<K> {
+    pages: HashMap<K, PageSnapshot>,
+}
+
+impl<K> Default for PageMemory<K> {
+    fn default() -> Self {
+        Self {
+            pages: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> PageMemory<K> {
+    /// Remembers the page being left.
+    pub fn leave(&mut self, page: K, transform: ViewTransform, preferences: TransformPreferences) {
+        if preferences.keep_page_transform {
+            self.pages.insert(
+                page,
+                PageSnapshot {
+                    scale: transform.scale,
+                    angle: transform.angle,
+                    horizontal: transform.horizontal,
+                    vertical: transform.vertical,
+                },
+            );
+        }
+    }
+
+    /// Restores a returning page's own zoom, angle and flips, except for the
+    /// parts shared between frames, which keep their current value. Call it
+    /// after [`ViewTransform::change_frame`].
+    pub fn arrive(
+        &self,
+        page: &K,
+        transform: &mut ViewTransform,
+        preferences: TransformPreferences,
+    ) {
+        let Some(snapshot) = self
+            .pages
+            .get(page)
+            .filter(|_| preferences.keep_page_transform)
+        else {
+            return;
+        };
+        if !preferences.keep_scale {
+            transform.scale = snapshot.scale;
+        }
+        if !preferences.keep_angle {
+            transform.angle = snapshot.angle;
+        }
+        if !preferences.keep_flip {
+            transform.horizontal = snapshot.horizontal;
+            transform.vertical = snapshot.vertical;
+        }
+    }
+
+    /// Forgets every page, as `ViewReset` does.
+    pub fn clear(&mut self) {
+        self.pages.clear();
     }
 }
 

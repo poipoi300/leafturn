@@ -6,6 +6,7 @@ use lt_core::book_setting::{
     AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
     SelectMode,
 };
+use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use lt_settings::native::{
     DecodeError, LoadError, LoadOutcome, NativeSettings, SaveError, SettingIssue, SettingsFile,
@@ -371,6 +372,17 @@ fn native_view_transform_settings_round_trip_against_neeview_defaults() {
             allow_file_content_auto_rotate: true,
             rotate_stretch_enabled: false,
             auto_rotate_policy: AutoRotatePolicy::ToPortrait,
+            scale_center: TransformCenter::Auto,
+            keep_scale: true,
+            keep_scale_books: true,
+            keep_page_transform: true,
+            view_horizontal_origin: HorizontalOrigin::CenterOrBindingDirectionDependent,
+            view_vertical_origin: VerticalOrigin::Bottom,
+            view_origin_center_ratio: 1.5,
+            movement: MovementConstraint::Snap,
+            scroll_duration: 0.0,
+            page_move_type: PageMoveType::Fade,
+            page_move_duration: 0.4,
         },
         ..NativeSettings::default()
     };
@@ -383,6 +395,20 @@ fn native_view_transform_settings_round_trip_against_neeview_defaults() {
         ("AngleFrequency", Value::from(22.5)),
         ("AutoRotatePolicy", Value::from("ToPortrait")),
         ("IsRotateStretchEnabled", Value::from(false)),
+        ("ScaleCenter", Value::from("Auto")),
+        ("IsKeepScale", Value::from(true)),
+        ("IsKeepScaleBooks", Value::from(true)),
+        ("IsKeepPageTransform", Value::from(true)),
+        (
+            "ViewHorizontalOrigin",
+            Value::from("CenterOrBindingDirectionDependent"),
+        ),
+        ("ViewVerticalOrigin", Value::from("Bottom")),
+        ("ViewOriginCenterRatio", Value::from(1.5)),
+        ("MovementConstraint", Value::from("Snap")),
+        ("ScrollDuration", Value::from(0.0)),
+        ("PageMoveType", Value::from("Fade")),
+        ("PageMoveDuration", Value::from(0.4)),
     ] {
         let table: Table = document.parse().unwrap();
         assert_eq!(table["View"][key], value);
@@ -397,6 +423,15 @@ fn native_view_rejects_invalid_snap_on_load_and_save() {
     let mut settings = NativeSettings::default();
     settings.view_transforms.angle_frequency = f64::INFINITY;
     assert!(matches!(file.save(&settings), Err(SaveError::Encode(_))));
+    for break_it in [
+        |view: &mut TransformPreferences| view.view_origin_center_ratio = 0.0,
+        |view: &mut TransformPreferences| view.scroll_duration = -0.1,
+        |view: &mut TransformPreferences| view.page_move_duration = f64::NAN,
+    ] {
+        let mut settings = NativeSettings::default();
+        break_it(&mut settings.view_transforms);
+        assert!(matches!(file.save(&settings), Err(SaveError::Encode(_))));
+    }
     fs::write(&path, format!("{VERSION}\n[View]\ndefault_source = 'neeview-46.3-view-config'\nAngleFrequency = -1.0\n")).unwrap();
     assert!(
         matches!(file.load(), Err(LoadError::Primary(UnreadableSettings::Decode {

@@ -1,19 +1,7 @@
 //! Typed parameters shared by bindings, replay and palette prompts.
 
+pub use lt_core::pan_zoom::{Direction, LineBreakStop, ScrollPattern};
 use lt_core::{book_setting::ReadOrder, stretch::StretchCycle};
-
-/// A physical direction in the viewport.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    /// Towards the top edge.
-    Up,
-    /// Towards the bottom edge.
-    Down,
-    /// Towards the left edge.
-    Left,
-    /// Towards the right edge.
-    Right,
-}
 
 /// What a boolean command should do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,30 +21,6 @@ pub enum Background {
     Black,
     /// Light canvas.
     White,
-}
-
-/// Pattern used by the scroll-then-turn command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollPattern {
-    /// Traverse vertical lines.
-    NType,
-    /// Traverse horizontal lines.
-    ZType,
-    /// Traverse the viewport diagonally.
-    Diagonal,
-    /// Follow the vertical scroll axis.
-    Vertical,
-    /// Follow the horizontal scroll axis.
-    Horizontal,
-}
-
-/// Where an N-type scroll may pause.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LineBreakStop {
-    /// Pause at a line break.
-    Line,
-    /// Pause at a page break.
-    Page,
 }
 
 /// A scroll-then-turn command's settings.

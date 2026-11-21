@@ -4,8 +4,9 @@ use std::{cell::RefCell, collections::VecDeque, num::NonZeroUsize, rc::Rc, sync:
 
 use gpui_kit::{
     Animation, AnimationExt as _, AppContext as _, ClickEvent, Context, CursorStyle, ElementId,
-    FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, Role, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+    FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px, rgba,
 };
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
@@ -13,6 +14,7 @@ use lt_core::{
     frame::View,
     geom::{Affine, Rect},
     page_order::{PageListing, PageRequest},
+    pan_zoom::PageMoveType,
     reading::Turn,
     spread::{FrameAnchor, FrameConfig, PageFrame, PagePlacement, PagePortion, TurnUnit},
     stretch::{
@@ -31,6 +33,7 @@ mod page_list;
 mod scheduled;
 mod theme;
 mod transforms;
+mod viewport;
 
 pub use decode::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
@@ -107,12 +110,25 @@ impl Default for ReaderStretch {
     }
 }
 
+/// What a refit depends on besides the user's request. Tracking refits
+/// whenever any of these change, and not while the user zooms.
+#[derive(Clone, Copy, PartialEq)]
+struct FitKey {
+    canvas: Rect,
+    content: Rect,
+    angle: f64,
+    mode: StretchMode,
+    revision: u64,
+}
+
 struct ReaderSizing {
     preferences: ReaderStretch,
     selection: StretchSelection,
     base_scale: f64,
-    view_scale: f64,
     refit_requested: bool,
+    /// A stretch preset was chosen: the zoom starts again from 100%.
+    zoom_reset: bool,
+    last_fit: Option<FitKey>,
 }
 
 impl ReaderSizing {
@@ -126,8 +142,9 @@ impl ReaderSizing {
             } else {
                 1.0
             },
-            view_scale: 1.0,
             refit_requested: false,
+            zoom_reset: false,
+            last_fit: None,
         }
     }
 
@@ -158,16 +175,32 @@ impl ReaderSizing {
         };
         let toggle = matches!(command.argument(), Some(Argument::StretchToggle(true)));
         self.selection.select(mode, toggle);
-        self.view_scale = 1.0;
+        self.zoom_reset = true;
         self.refit_requested = false;
         true
     }
 
-    fn view_scale(&mut self, frame: StretchFrame, angle: f64) -> f64 {
-        if self.preferences.tracking || std::mem::take(&mut self.refit_requested) {
-            self.view_scale = frame.refit_scale_at(angle);
-        }
-        self.view_scale
+    /// The zoom that fits the frame again, when one is due: on request, or
+    /// when tracking sees the frame, canvas, angle or mode change. A shared
+    /// zoom is never tracked.
+    fn fit(
+        &mut self,
+        frame: StretchFrame,
+        angle: f64,
+        keep_scale: bool,
+        revision: u64,
+    ) -> Option<f64> {
+        let key = FitKey {
+            canvas: frame.canvas(),
+            content: frame.content_bounds(),
+            angle,
+            mode: self.selection.mode(),
+            revision,
+        };
+        let changed = self.last_fit.replace(key) != Some(key);
+        let tracking = self.preferences.tracking && !keep_scale;
+        (std::mem::take(&mut self.refit_requested) || (tracking && changed))
+            .then(|| frame.refit_scale_at(angle))
     }
 }
 
@@ -756,6 +789,11 @@ impl ReaderView {
         if self.visible.is_empty() || !self.sizing.run(command) {
             return false;
         }
+        if std::mem::take(&mut self.sizing.zoom_reset) {
+            self.transforms.manual.set_scale(1.0);
+            self.transforms.glide.cancel();
+            self.transforms.pan_zoom.reanchor();
+        }
         cx.notify();
         true
     }
@@ -900,16 +938,16 @@ impl ReaderView {
         };
         self.progress = format!("{range}/{}", loaded.count);
         let mut title = format!("{} — {}", self.title, self.progress);
-        self.transforms.apply_frame(&loaded, window);
+        let changed = self.transforms.apply_frame(&loaded, window);
         let mut previous = std::mem::take(&mut self.visible);
         if !previous.is_empty() && !loaded.refinement {
             self.frame_revision += 1;
+            if changed {
+                self.start_page_slide(window, cx);
+            }
         }
         self.status = loaded.detail_error;
         self.viewport_name = None;
-        if !loaded.refinement {
-            self.sizing.view_scale = 1.0;
-        }
         let id = window.window_handle().window_id().as_u64();
         let defaults = PageSettings::default();
         let settings =
@@ -1030,6 +1068,10 @@ impl ReaderView {
             cx.stop_propagation();
             return;
         }
+        if self.view_key(key, modifiers.shift, event.is_held, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if !event.is_held && !modifiers.shift {
             if key == "p"
                 && self.dispatch_page_list(
@@ -1143,6 +1185,10 @@ impl ReaderView {
                 page.atlas.borrow_mut().release(window);
             }
         }
+        self.transforms.turn = match command {
+            Command::Turn(turn, _) => turn,
+            _ => Turn::Next,
+        };
         self.intent += 1;
         let queued = self
             .commands
@@ -1188,6 +1234,10 @@ impl Render for ReaderView {
             .relative()
             .size_full()
             .track_focus(&self.focus)
+            .on_scroll(cx.listener(Self::scroll_wheel))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_button))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::right_button_released))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::right_button_released))
             .role(if self.viewport_name.is_some() {
                 Role::Image
             } else {
@@ -1243,18 +1293,37 @@ impl Render for ReaderView {
                 false, // The reader loads decoded bitmap pages.
             );
             let frame = frame.with_auto_rotation(automatic);
-            let manual = self.transforms.manual;
-            let view_scale = self.sizing.view_scale(frame, manual.angle());
-            let (left_fit, right_fit) = frame.place(self.sizing.base_scale, view_scale);
-            let map = manual.map(centre, automatic);
-            let composited = map != Affine::IDENTITY || self.transforms.filter == Filter::Nearest;
+            let preferences = self.transforms.preferences;
+            if let Some(zoom) = self.sizing.fit(
+                frame,
+                self.transforms.manual.angle(),
+                preferences.keep_scale,
+                self.frame_revision,
+            ) {
+                self.transforms.manual.set_scale(zoom);
+                self.transforms.glide.cancel();
+                self.transforms.pan_zoom.reanchor();
+            }
+            let (left_fit, right_fit) =
+                frame.place(self.sizing.base_scale, self.transforms.manual.scale());
+            let map = self
+                .transforms
+                .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
+            // Without a rotation or flip a pan only moves the destinations,
+            // and a zoom leaves no page at its native size.
+            let composited =
+                !map.has_identity_linear_part() || self.transforms.filter == Filter::Nearest;
+            let pixel_exact = pixel_exact && self.transforms.manual.scale() == 1.0;
             let mut content = div().absolute().inset_0();
             let mut layers = Vec::new();
             for (slot, geometry, fitted) in [(0, left, Some(left_fit)), (1, right, right_fit)] {
-                if let (Some(page), Some(geometry), Some(fitted)) =
+                if let (Some(page), Some(geometry), Some(mut fitted)) =
                     (self.visible_page(slot), geometry, fitted)
                 {
                     let pixel_exact = pixel_exact && page.detail_size.is_none();
+                    if !composited {
+                        fitted.destination = fitted.destination.translate(map.e, map.f);
+                    }
                     let view = geometry.view(fitted, canvas, pixel_exact && !composited);
                     if composited {
                         let mut source_to_device = view.source_to_device.then(map);
@@ -1286,16 +1355,20 @@ impl Render for ReaderView {
             } else {
                 self.transforms.compositor.clear(window);
             }
-            let transition = self.transition(cx);
-            viewport_element = if self.frame_revision > 0 && !transition.is_zero() {
-                viewport_element.child(content.with_animation(
-                    ElementId::NamedInteger("page-turn".into(), self.frame_revision),
-                    Animation::new(transition),
-                    |page, progress| page.opacity(0.92 + 0.08 * progress),
-                ))
-            } else {
-                viewport_element.child(content)
-            };
+            if self.transforms.is_gliding() {
+                window.request_animation_frame();
+            }
+            let (kind, time) = preferences.page_move(self.transition(cx).is_zero());
+            viewport_element =
+                if self.frame_revision > 0 && kind == PageMoveType::Fade && !time.is_zero() {
+                    viewport_element.child(content.with_animation(
+                        ElementId::NamedInteger("page-turn".into(), self.frame_revision),
+                        Animation::new(time),
+                        |page, progress| page.opacity(progress),
+                    ))
+                } else {
+                    viewport_element.child(content)
+                };
         } else {
             self.transforms.compositor.clear(window);
         }
