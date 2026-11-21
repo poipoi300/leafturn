@@ -66,6 +66,27 @@ pub enum PageSortMode {
     Random,
 }
 
+impl PageSortMode {
+    /// The effective reading MVP order. Legacy modes still round-trip in
+    /// settings and book memory.
+    #[must_use]
+    pub const fn reader_mode(self) -> Self {
+        match self {
+            Self::FileName => Self::FileName,
+            _ => Self::Entry,
+        }
+    }
+
+    /// Advances the reading MVP cycle between Entry and FileName.
+    #[must_use]
+    pub const fn toggle_reader_mode(self) -> Self {
+        match self.reader_mode() {
+            Self::FileName => Self::Entry,
+            _ => Self::FileName,
+        }
+    }
+}
+
 /// Automatic quarter-turn applied to pages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AutoRotate {
