@@ -465,6 +465,7 @@ impl ReadState {
             .collect();
         LoadedFrame {
             frame,
+            book: self.options.book.clone(),
             anchor: self.anchor.index(),
             count: self.count,
             pages,

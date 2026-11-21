@@ -20,7 +20,7 @@ use lt_format_api::{FormatProvider, PixelFormat};
 use lt_format_host::{
     book::{
         Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, FolderOptions,
-        FolderRecursion, MEMBER_BYTES, PageOrdering, ZipOptions, is_still,
+        FolderRecursion, MEMBER_BYTES, PageOrdering, ZipOptions,
     },
     registry::{Executor, Registration, Registry},
     still::StillPolicy,
@@ -36,15 +36,25 @@ use lt_ui::reader::{
 const MIB: u64 = 1 << 20;
 const STAGING_BYTES: u64 = 2 * MIB;
 
+mod book_open;
+use book_open::ReaderLaunch;
+
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
         .override_usage("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]")
-        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
+        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, H and V flip, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file and Ctrl+Shift+O opens a folder (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
                 .required(true)
                 .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("settings")
+                .long("settings")
+                .value_name("PATH")
+                .value_parser(value_parser!(PathBuf))
+                .help("Read book and view preferences from a native settings.toml"),
         )
         .arg(
             Arg::new("recursive")
@@ -225,7 +235,7 @@ fn folder_recursion(args: &clap::ArgMatches) -> FolderRecursion {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct OpenOptions {
     recursion: FolderRecursion,
     zip: ZipOptions,
@@ -283,20 +293,21 @@ impl OpenOptions {
 fn main() -> ExitCode {
     let args = arguments().get_matches();
     let path = args.get_one::<PathBuf>("path").expect("required book path");
-    let stills = stills(reader_policy(&args));
-    let options = OpenOptions::from_args(&args);
-    if !path.is_dir()
-        && !options.zip.matches(path)
-        && !extension_is(path, "cbr")
-        && !is_still(&stills, path)
-    {
+    let launch = match ReaderLaunch::from_args(&args) {
+        Ok(launch) => launch,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
+    if !launch.supports(path) {
         eprintln!(
             "Expected a folder, supported still image, ZIP, CBZ or CBR archive.\n{}",
             arguments().render_usage()
         );
         return ExitCode::from(2);
     }
-    run(path.clone(), options, stills, theme_source(&args))
+    run(path.clone(), launch)
 }
 
 fn extension_is(path: &Path, extension: &str) -> bool {
@@ -305,13 +316,14 @@ fn extension_is(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn run(path: PathBuf, options: OpenOptions, stills: Registry, theme: ThemeSource) -> ExitCode {
+fn run(path: PathBuf, launch: ReaderLaunch) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
     gpui_kit::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
-            if let Err(error) = open_window(path, options, stills, theme, cx) {
+            launch.bind_open(cx);
+            if let Err(error) = open_window(path, launch, cx) {
                 eprintln!("Could not open the reader window: {error}");
                 window_failed.store(true, Ordering::Relaxed);
                 cx.quit();
@@ -326,54 +338,22 @@ fn run(path: PathBuf, options: OpenOptions, stills: Registry, theme: ThemeSource
 
 fn open_window(
     path: PathBuf,
-    book_options: OpenOptions,
-    stills: Registry,
-    theme: ThemeSource,
+    launch: ReaderLaunch,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
     gpui_kit::init(cx);
-    let book_name = path
-        .file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy();
-    let title = format!("Leafturn — {}", book_name.replace(char::is_control, "�"));
     let bounds = Bounds::centered(None, size(px(900.0), px(720.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
         titlebar: Some(TitlebarOptions {
-            title: Some(title.clone().into()),
+            title: Some(book_open::title(&path).into()),
             ..Default::default()
         }),
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        cx.new(|cx| {
-            let mut reader = ReaderView::with_scheduled_loader(
-                title,
-                book_options.reader.clone(),
-                book_options.decode,
-                move || {
-                    let policy = stills.still_policy.clone();
-                    let provider = still_version(&policy);
-                    let book = open(&path, &book_options, stills)?;
-                    let count = NonZeroUsize::new(book.count())
-                        .ok_or("This folder has no supported image pages")?;
-                    Ok((
-                        count,
-                        ReaderBook {
-                            book,
-                            policy,
-                            provider,
-                        },
-                    ))
-                },
-                window,
-                cx,
-            );
-            reader.select_theme(theme, window, cx);
-            reader
-        })
+        cx.new(|cx| launch.reader(path, window, cx))
     })
 }
 
@@ -1215,15 +1195,7 @@ mod tests {
     fn the_application_opens_a_reader_window_on_the_test_platform() {
         let mut app = gpui_kit::TestApp::new();
         let window = app
-            .update(|cx| {
-                open_window(
-                    fixture("sample.cbz"),
-                    OpenOptions::default(),
-                    stills(StillPolicy::default()),
-                    ThemeSource::Dark,
-                    cx,
-                )
-            })
+            .update(|cx| open_window(fixture("sample.cbz"), ReaderLaunch::default(), cx))
             .unwrap();
         app.update(|cx| window.read_with(cx, |_, _| ()).unwrap());
     }

@@ -15,9 +15,10 @@ matching NeeView config names and case-sensitive enum spellings.
 | `BookSetting` | Values from the current or most recently opened book | `neeview-46.3-book-setting-config` |
 | `BookSettingDefault` | Configured template for opening books | `neeview-46.3-book-setting-config` |
 | `BookSettingPolicy` | Per-field source for a book being opened | `neeview-46.3-book-setting-policy-config` |
+| `View` | Rotation and flip preferences | `neeview-46.3-view-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
-The writer includes all three source declarations and writes only values that
+The writer includes all source declarations and writes only values that
 differ from the table's baseline. The two book-value tables resolve omissions
 independently, so changing the configured template cannot change the persisted
 current values. The baselines come from the pinned NeeView 46.3 initializers
@@ -31,6 +32,14 @@ The book-value keys are `PageMode`, `BookReadOrder`, `IsSupportedDividePage`,
 `Page`, which accepts `Default`, `RestoreOrDefault` and
 `RestoreOrDefaultReset`. Other policy fields also accept `Continue` and
 `RestoreOrContinue`. Reading position belongs to per-book memory.
+
+The optional `View` table added in [#30](https://github.com/poipoi300/leafturn/issues/30)
+keeps version 1 files readable. `RotateCenter` and `FlipCenter` accept `View`,
+`Target`, `Cursor` and `Auto`. `AutoRotatePolicy` accepts `FitToViewArea`,
+`ToLandscape` and `ToPortrait`. `AngleFrequency` must be finite and non-negative,
+with zero disabling snap. `IsKeepAngle`, `IsKeepAngleBooks`, `IsKeepFlip`,
+`IsKeepFlipBooks`, `AllowFileContentAutoRotate` and `IsRotateStretchEnabled` are
+booleans. The direction comes from the resolved `BookSetting.AutoRotate` value.
 
 At the settings boundary for opening a book, pass the resolved template, current
 values, optional remembered book values and the recursion hint to

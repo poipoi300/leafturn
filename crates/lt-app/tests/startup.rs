@@ -16,6 +16,7 @@ fn help_prints_the_invocation_and_controls() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]"));
     for flag in [
+        "--settings",
         "--recursive",
         "--no-recursive",
         "--add-extension",
@@ -64,4 +65,14 @@ fn an_unknown_zip_code_page_fails_before_opening_a_window() {
     let output = run(&["--zip-code-page", "invalid", "book.zip"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported ZIP code page"));
+}
+
+#[test]
+fn invalid_native_settings_fail_before_opening_a_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    std::fs::write(&settings, "schema_version = 3").unwrap();
+    let output = run(&["--settings", settings.to_str().unwrap(), "book.cbr"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected settings schema_version 1"));
 }

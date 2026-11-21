@@ -2,6 +2,7 @@ use lt_core::book_setting::{
     AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
     SelectMode,
 };
+use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
@@ -14,6 +15,8 @@ const SOURCE_KEY: &str = "default_source";
 const CURRENT: &str = "BookSetting";
 const DEFAULT: &str = "BookSettingDefault";
 const POLICY: &str = "BookSettingPolicy";
+const VIEW: &str = "View";
+const VIEW_SOURCE: &str = "neeview-46.3-view-config";
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
 
@@ -83,6 +86,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         read_table(document.remove(DEFAULT), DEFAULT, BOOK_SOURCE, &mut issues);
     let policy: PolicyValues =
         read_table(document.remove(POLICY), POLICY, POLICY_SOURCE, &mut issues);
+    let view: ViewValues = read_table(document.remove(VIEW), VIEW, VIEW_SOURCE, &mut issues);
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -91,6 +95,9 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
             issues.push(issue);
         }
     }
+    if let Err(issue) = validate_view(view.0) {
+        issues.push(issue);
+    }
     if !issues.is_empty() {
         return Err(DecodeError::Validation(issues));
     }
@@ -98,12 +105,14 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         current_book: current.0,
         default_book: default.0,
         book_policy: policy.0,
+        view_transforms: view.0,
     })
 }
 
 pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_book(CURRENT, &settings.current_book)?;
     validate_book(DEFAULT, &settings.default_book)?;
+    validate_view(settings.view_transforms)?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
         (
@@ -127,6 +136,13 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
                 POLICY_SOURCE,
             )?),
         ),
+        (
+            VIEW.into(),
+            Value::Table(write_table(
+                ViewValues(settings.view_transforms),
+                VIEW_SOURCE,
+            )?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -138,6 +154,16 @@ fn validate_book(table: &'static str, values: &BookSetting) -> Result<(), Settin
     Err(SettingIssue::InvalidValue {
         table,
         reason: "BaseScale must be finite and positive".into(),
+    })
+}
+
+fn validate_view(values: TransformPreferences) -> Result<(), SettingIssue> {
+    if values.angle_frequency.is_finite() && values.angle_frequency >= 0.0 {
+        return Ok(());
+    }
+    Err(SettingIssue::InvalidValue {
+        table: VIEW,
+        reason: "AngleFrequency must be finite and non-negative".into(),
     })
 }
 
@@ -346,4 +372,50 @@ enum SelectModeDef {
     RestoreOrDefault,
     RestoreOrContinue,
     RestoreOrDefaultReset,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct ViewValues(#[serde(with = "TransformPreferencesDef")] TransformPreferences);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "TransformPreferences")]
+struct TransformPreferencesDef {
+    #[serde(rename = "RotateCenter", with = "TransformCenterDef")]
+    rotate_center: TransformCenter,
+    #[serde(rename = "FlipCenter", with = "TransformCenterDef")]
+    flip_center: TransformCenter,
+    #[serde(rename = "IsKeepAngle")]
+    keep_angle: bool,
+    #[serde(rename = "IsKeepAngleBooks")]
+    keep_angle_books: bool,
+    #[serde(rename = "IsKeepFlip")]
+    keep_flip: bool,
+    #[serde(rename = "IsKeepFlipBooks")]
+    keep_flip_books: bool,
+    #[serde(rename = "AngleFrequency")]
+    angle_frequency: f64,
+    #[serde(rename = "AllowFileContentAutoRotate")]
+    allow_file_content_auto_rotate: bool,
+    #[serde(rename = "IsRotateStretchEnabled")]
+    rotate_stretch_enabled: bool,
+    #[serde(rename = "AutoRotatePolicy", with = "AutoRotatePolicyDef")]
+    auto_rotate_policy: AutoRotatePolicy,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "TransformCenter")]
+enum TransformCenterDef {
+    View,
+    Target,
+    Cursor,
+    Auto,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AutoRotatePolicy")]
+enum AutoRotatePolicyDef {
+    FitToViewArea,
+    ToLandscape,
+    ToPortrait,
 }

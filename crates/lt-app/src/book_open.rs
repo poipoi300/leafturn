@@ -1,0 +1,313 @@
+//! Window-local book replacement and native reader options.
+
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+};
+
+use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
+use lt_format_host::{book::is_still, still::StillPolicy};
+use lt_settings::native::{LoadOutcome, NativeSettings, SettingsFile};
+use lt_ui::reader::{ReaderOptions, ReaderView, ThemeSource};
+
+use super::{
+    OpenOptions, ReaderBook, extension_is, open, reader_policy, still_version, stills, theme_source,
+};
+
+gpui_kit::actions!(leafturn, [OpenBookFile, OpenBookFolder]);
+
+#[derive(Clone, Default)]
+pub(super) struct ReaderLaunch {
+    book: OpenOptions,
+    still: StillPolicy,
+    theme: ThemeSource,
+    settings: NativeSettings,
+}
+
+impl ReaderLaunch {
+    pub fn from_args(args: &clap::ArgMatches) -> Result<Self, lt_settings::native::LoadError> {
+        let settings = match args.get_one::<PathBuf>("settings") {
+            Some(path) => load_settings(path)?,
+            None => NativeSettings::default(),
+        };
+        Ok(Self {
+            book: OpenOptions::from_args(args),
+            still: reader_policy(args),
+            theme: theme_source(args),
+            settings,
+        })
+    }
+
+    pub fn supports(&self, path: &Path) -> bool {
+        path.is_dir()
+            || self.book.zip.matches(path)
+            || extension_is(path, "cbr")
+            || is_still(&stills(self.still.clone()), path)
+    }
+
+    pub fn bind_open(&self, cx: &mut App) {
+        let (open_file, open_folder) = if cfg!(target_os = "macos") {
+            ("cmd-o", "cmd-shift-o")
+        } else {
+            ("ctrl-o", "ctrl-shift-o")
+        };
+        cx.bind_keys([
+            KeyBinding::new(open_file, OpenBookFile, None),
+            KeyBinding::new(open_folder, OpenBookFolder, None),
+        ]);
+        let files = self.clone();
+        let folders = self.clone();
+        cx.on_action(move |_: &OpenBookFile, cx| files.prompt(false, cx));
+        cx.on_action(move |_: &OpenBookFolder, cx| folders.prompt(true, cx));
+    }
+
+    fn prompt(&self, directory: bool, cx: &mut App) {
+        let Some(window) = cx
+            .active_window()
+            .and_then(|handle| handle.downcast::<ReaderView>())
+        else {
+            return;
+        };
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: !directory,
+            directories: directory,
+            multiple: false,
+            prompt: None,
+        });
+        let launch = self.clone();
+        cx.spawn(async move |cx| match picked.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = launch.replace(path, window, cx);
+                }
+            }
+            Ok(Err(error)) => eprintln!("Could not choose a book — {error}"),
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn replace(
+        mut self,
+        path: PathBuf,
+        handle: WindowHandle<ReaderView>,
+        cx: &mut impl AppContext,
+    ) -> gpui_kit::Result<()> {
+        if !self.supports(&path) {
+            eprintln!("Unsupported book {}", path.display());
+            return Ok(());
+        }
+        handle.update(cx, |reader, window, cx| {
+            let (book, previous) = reader.release_book(window, cx);
+            self.settings.current_book = book;
+            window.replace_root(cx, |window, cx| {
+                let mut next = self.reader(path, window, cx);
+                next.inherit_book_transform(previous);
+                next
+            });
+        })
+    }
+
+    fn options(&self) -> ReaderOptions {
+        ReaderOptions {
+            book: self.settings.settings_for_open(None, false),
+            transforms: self.settings.view_transforms,
+            ..self.book.reader.clone()
+        }
+    }
+
+    pub fn reader(
+        self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<ReaderView>,
+    ) -> ReaderView {
+        let mut reader = ReaderView::with_scheduled_loader(
+            title(&path),
+            self.options(),
+            self.book.decode,
+            move || {
+                let provider = still_version(&self.still);
+                let book = open(&path, &self.book, stills(self.still.clone()))?;
+                let count = NonZeroUsize::new(book.count())
+                    .ok_or("This folder has no supported image pages")?;
+                Ok((
+                    count,
+                    ReaderBook {
+                        book,
+                        policy: self.still,
+                        provider,
+                    },
+                ))
+            },
+            window,
+            cx,
+        );
+        reader.select_theme(self.theme, window, cx);
+        reader
+    }
+}
+
+fn load_settings(path: &Path) -> Result<NativeSettings, lt_settings::native::LoadError> {
+    let loaded = SettingsFile::new(path).load()?;
+    if let LoadOutcome::Recovered {
+        primary_error: Some(error),
+        ..
+    } = &loaded
+    {
+        eprintln!("{error}. Using the previous settings copy.");
+    }
+    Ok(loaded.settings().clone())
+}
+
+pub(super) fn title(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    format!("Leafturn — {}", name.replace(char::is_control, "�"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lt_core::{
+        book_setting::{AutoRotate, PageMode, SelectMode},
+        view_transform::TransformCenter,
+    };
+
+    #[test]
+    fn command_line_settings_supply_book_rotation_and_view_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.toml");
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--settings".as_ref(),
+                settings.as_os_str(),
+                "--low-memory".as_ref(),
+                "--hide-page-loading".as_ref(),
+                "book.cbz".as_ref(),
+            ])
+            .unwrap();
+        std::fs::write(&settings, "schema_version = 3").unwrap();
+        assert!(ReaderLaunch::from_args(&args).is_err());
+        std::fs::write(
+            &settings,
+            r#"
+schema_version = 1
+[BookSetting]
+default_source = "neeview-46.3-book-setting-config"
+AutoRotate = "ForcedLeft"
+[View]
+default_source = "neeview-46.3-view-config"
+RotateCenter = "Cursor"
+IsKeepAngle = true
+IsKeepAngleBooks = true
+"#,
+        )
+        .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        assert_eq!(launch.options().book.auto_rotate, AutoRotate::ForcedLeft);
+        assert!(!launch.options().show_loading);
+        assert_eq!(launch.book.decode, lt_sched::still::Limits::low_memory());
+        let view = launch.options().transforms;
+        assert_eq!(view.rotate_center, TransformCenter::Cursor);
+        assert!(view.keep_angle && view.keep_angle_books);
+
+        std::fs::copy(&settings, directory.path().join("settings.toml.previous")).unwrap();
+        std::fs::write(&settings, "schema_version = 3").unwrap();
+        let recovered = ReaderLaunch::from_args(&args).unwrap();
+        assert_eq!(recovered.options().book.auto_rotate, AutoRotate::ForcedLeft);
+        assert_eq!(recovered.options().transforms, view);
+    }
+
+    #[test]
+    fn the_book_picker_reuses_the_window_and_continues_the_page_mode() {
+        let mut app = gpui_kit::TestAppContext::single();
+        let mut launch = ReaderLaunch::default();
+        launch.settings.book_policy.page_mode = SelectMode::Continue;
+        app.update(|cx| launch.prompt(false, cx));
+        assert!(!app.did_prompt_for_paths());
+
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
+        let directory = tempfile::tempdir().unwrap();
+        let books = directory.path();
+        std::fs::copy(&source, books.join("sample.cbz")).unwrap();
+        std::fs::copy(&source, books.join("second.cbz")).unwrap();
+        let folder = books.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        image::RgbaImage::from_pixel(3, 3, image::Rgba([40, 80, 120, 255]))
+            .save(folder.join("folder-canary.png"))
+            .unwrap();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(books.join("sample.cbz"), launch, cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        app.simulate_keystrokes(window.into(), "s");
+        let first = app.update(|cx| {
+            assert_eq!(
+                window.read(cx).unwrap().book_setting().page_mode,
+                PageMode::WidePage
+            );
+            window.root(cx).unwrap().entity_id()
+        });
+
+        app.dispatch_action(window.into(), OpenBookFolder);
+        assert!(app.did_prompt_for_paths());
+        app.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            None
+        });
+        app.run_until_parked();
+        app.update(|cx| assert_eq!(window.root(cx).unwrap().entity_id(), first));
+
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
+        for (path, replaced) in [("bad.txt", false), ("second.cbz", true)] {
+            app.dispatch_action(window.into(), OpenBookFile);
+            assert!(app.did_prompt_for_paths());
+            app.simulate_path_prompt_response(|options| {
+                assert!(!options.directories && options.files && !options.multiple);
+                Some(vec![books.join(path)])
+            });
+            app.run_until_parked();
+            app.update(|cx| {
+                assert_eq!(window.root(cx).unwrap().entity_id() != first, replaced);
+                assert_eq!(
+                    window.read(cx).unwrap().book_setting().page_mode,
+                    PageMode::WidePage
+                );
+            });
+        }
+        let archive_title = visual.window_title().unwrap();
+        assert!(archive_title.contains("second.cbz") && archive_title.ends_with(" — page 10.png"));
+
+        let archive_root = app.update(|cx| window.root(cx).unwrap().entity_id());
+        app.dispatch_action(window.into(), OpenBookFolder);
+        app.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            Some(vec![folder])
+        });
+        app.run_until_parked();
+        assert!(
+            visual
+                .window_title()
+                .unwrap()
+                .ends_with(" — folder-canary.png")
+        );
+        app.update(|cx| {
+            assert_ne!(window.root(cx).unwrap().entity_id(), archive_root);
+            assert_eq!(
+                window.read(cx).unwrap().book_setting().page_mode,
+                PageMode::WidePage
+            );
+        });
+    }
+}

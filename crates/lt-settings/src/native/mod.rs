@@ -3,7 +3,10 @@
 mod schema;
 mod store;
 
-use lt_core::book_setting::{BookSetting, BookSettingPolicy};
+use lt_core::{
+    book_setting::{BookSetting, BookSettingPolicy},
+    view_transform::TransformPreferences,
+};
 
 pub use schema::{DecodeError, EncodeError, SettingIssue};
 pub use store::{LoadError, LoadOutcome, SaveError, SettingsFile, UnreadableSettings};
@@ -18,6 +21,8 @@ pub struct NativeSettings {
     pub default_book: BookSetting,
     /// Per-field selection policy applied when a book opens.
     pub book_policy: BookSettingPolicy,
+    /// Rotation, flip and retention preferences shared by books.
+    pub view_transforms: TransformPreferences,
 }
 
 impl NativeSettings {

@@ -28,6 +28,9 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
 - `crates/lt-core/src/stretch.rs` follows stretch sizing and mode selection from
   `NeeView/PageFrames/ContentSizeCalcurator.cs`, `NeeView/PageFrames/PageFrame.cs`
   and `NeeView/MainView/ViewPropertyControl.cs`.
+- `crates/lt-core/src/view_transform.rs` follows `DragTransform.cs`,
+  `PageFrameContentDragTransformContext.cs`, `PageFrameTransformMap.cs` and
+  `ContentSizeCalcurator.cs` for command pivots, retention and auto-rotation.
 - `crates/lt-ui/src/reader.rs` uses the page size fallback from `NeeView/Page/PageContent.cs`.
 - ZIP directory order and filename policy follow `NeeView/Archiver/ZipArchive.cs`
   and `NeeView/Config/ZipArchiveConfig.cs`. Leafturn defaults to Auto.

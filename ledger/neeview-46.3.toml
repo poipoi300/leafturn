@@ -2295,7 +2295,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Left rotate: Rotate the image to the left."
-tests = []
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2311,7 +2311,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ViewRotateRight"
@@ -2320,7 +2319,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Right rotate: Rotate the image to the right."
-tests = []
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2337,7 +2336,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleIsAutoRotateLeft"
@@ -2442,7 +2440,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Flip horizontal: Flip the image left and right."
-tests = []
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2458,7 +2456,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ViewFlipHorizontalOn"
@@ -2511,7 +2508,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Flip vertical: Flip the image upside down."
-tests = []
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2527,7 +2524,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ViewFlipVerticalOn"
@@ -14626,7 +14622,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.RotateCenter` (DragControlCenter) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `View`."
-tests = []
+tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = "View"
@@ -14636,7 +14632,6 @@ type = "DragControlCenter"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.ScaleCenter"
@@ -14664,7 +14659,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.FlipCenter` (DragControlCenter) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `View`."
-tests = []
+tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = "View"
@@ -14674,7 +14669,6 @@ type = "DragControlCenter"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsScaleStretchTracking"
@@ -14739,7 +14733,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsKeepAngle` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = false
@@ -14749,7 +14743,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsKeepAngleBooks"
@@ -14758,7 +14751,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsKeepAngleBooks` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = false
@@ -14768,7 +14761,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsKeepFlip"
@@ -14777,7 +14769,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsKeepFlip` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = false
@@ -14787,7 +14779,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsKeepFlipBooks"
@@ -14796,7 +14787,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsKeepFlipBooks` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = false
@@ -14806,7 +14797,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.ViewHorizontalOrigin"
@@ -14872,7 +14862,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.AngleFrequency` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `0.0`."
-tests = []
+tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = 0.0
@@ -14882,7 +14872,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.MovementConstraint"
@@ -14982,7 +14971,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.AllowFileContentAutoRotate` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy", "test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate", "test:lt-app::command_line_settings_supply_book_rotation_and_view_preferences"]
 
 [rows.defaults]
 default = false
@@ -14992,7 +14981,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsRotateStretchEnabled"
@@ -15001,7 +14989,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsRotateStretchEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
 default = true
@@ -15011,7 +14999,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.MainViewMargin"
@@ -15114,7 +15101,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.AutoRotatePolicy` (AutoRotatePolicy) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `FitToViewArea`."
-tests = []
+tests = ["test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy", "test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate", "test:lt-app::command_line_settings_supply_book_rotation_and_view_preferences"]
 
 [rows.defaults]
 default = "FitToViewArea"
@@ -15124,7 +15111,6 @@ type = "AutoRotatePolicy"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.ViewOrigin"
@@ -17305,7 +17291,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.AutoRotate` (AutoRotateType) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `None`."
-tests = []
+tests = ["test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy", "test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate", "test:lt-app::command_line_settings_supply_book_rotation_and_view_preferences"]
 
 [rows.defaults]
 default = "None"
@@ -17315,7 +17301,6 @@ type = "AutoRotateType"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.BaseScale"
@@ -18440,7 +18425,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`AutoRotateType.Left` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy"]
 
 [rows.defaults]
 enum = "AutoRotateType"
@@ -18450,7 +18435,6 @@ value = 1
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.AutoRotateType.Right"
@@ -18459,7 +18443,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`AutoRotateType.Right` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy"]
 
 [rows.defaults]
 enum = "AutoRotateType"
@@ -18469,7 +18453,6 @@ value = 2
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.AutoRotateType.ForcedLeft"
@@ -18478,7 +18461,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`AutoRotateType.ForcedLeft` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate", "test:lt-ui::reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi"]
 
 [rows.defaults]
 enum = "AutoRotateType"
@@ -18488,7 +18471,6 @@ value = 3
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.AutoRotateType.ForcedRight"
@@ -18497,7 +18479,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`AutoRotateType.ForcedRight` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate", "test:lt-ui::reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi"]
 
 [rows.defaults]
 enum = "AutoRotateType"
@@ -18507,7 +18489,6 @@ value = 4
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "mode.PageStretchMode.None"

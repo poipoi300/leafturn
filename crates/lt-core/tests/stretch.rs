@@ -138,3 +138,29 @@ fn explicit_actual_size_and_window_fit_select_the_requested_mode() {
     selection.select(ActualSize, true);
     assert_eq!(selection.mode(), Fit);
 }
+
+#[test]
+fn auto_rotation_fits_the_whole_spread_and_manual_rotation_refits_separately() {
+    let left = Rect::from_size(50.0, 100.0);
+    let right = Rect::from_size(100.0, 200.0);
+    let viewport = Rect::from_size(500.0, 300.0);
+    let frame = StretchPolicy::default()
+        .measure(left, Some(right), viewport, 0.0, 1.0)
+        .unwrap();
+    assert_eq!(frame.content_bounds(), Rect::from_size(200.0, 200.0));
+    let portrait = Rect::from_size(100.0, 200.0);
+    let frame = StretchPolicy::default()
+        .measure(portrait, None, viewport, 0.0, 1.0)
+        .unwrap();
+    assert_eq!(frame.place(1.0, 1.0).0.scale, 1.5);
+    let auto = frame.with_auto_rotation(-90.0);
+    assert_eq!(auto.place(1.0, 1.0).0.scale, 2.5);
+    assert_eq!(auto.refit_scale_at(90.0), 0.6);
+    let fit_area = StretchPolicy {
+        mode: StretchMode::MatchArea,
+        ..StretchPolicy::default()
+    }
+    .measure(portrait, None, viewport, 0.0, 1.0)
+    .unwrap();
+    assert_eq!(fit_area.refit_scale_at(37.0), fit_area.refit_scale());
+}

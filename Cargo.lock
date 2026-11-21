@@ -4890,6 +4890,7 @@ dependencies = [
  "lt-provider-zip",
  "lt-raster",
  "lt-sched",
+ "lt-settings",
  "lt-ui",
  "tempfile",
 ]
