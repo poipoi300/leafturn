@@ -368,38 +368,45 @@ impl PageDecode {
                     inner: source.local(),
                     cancelled,
                 };
-                let mut reader = index.open_member(&guarded, *slot)?;
-                let len = usize::try_from(self.size).expect("member size is bounded");
-                let mut bytes = vec![0; len];
-                // A chunk is one read, and cancellation is checked between chunks.
-                let chunk = if source.seek_class() == lt_source::SeekClass::Sequential {
-                    source.remote_read()
+                // A member the reader refused for want of credit is held for its
+                // resubmission, so the retry costs no second fetch of the member.
+                let sequential = source.seek_class() == lt_source::SeekClass::Sequential;
+                let held = if sequential {
+                    source.take_refused(*slot)
                 } else {
-                    ARCHIVE_CHUNK
+                    None
                 };
-                // Where every read costs a round trip, the reader's credit is
-                // judged on the head alone: a member the reader must retry with
-                // more credit is not fetched twice.
-                let early = budget.codec_input.is_some()
-                    && source.seek_class() == lt_source::SeekClass::Sequential
-                    && len > lt_format_api::MAX_PROBE_HEAD;
-                let (head, rest) = bytes.split_at_mut(if early {
-                    lt_format_api::MAX_PROBE_HEAD
+                let bytes = if let Some(held) = held {
+                    held
                 } else {
-                    0
-                });
-                if early {
-                    check_cancel(cancelled)?;
-                    reader.read_exact(head).map_err(ZipError::from_member_io)?;
-                    self.precheck_credit(stills, budget, head)?;
+                    let mut reader = index.open_member(&guarded, *slot)?;
+                    let len = usize::try_from(self.size).expect("member size is bounded");
+                    let mut bytes = vec![0; len];
+                    // A chunk is one read, and cancellation is checked between chunks.
+                    let chunk = if sequential {
+                        source.remote_read()
+                    } else {
+                        ARCHIVE_CHUNK
+                    };
+                    for chunk in bytes.chunks_mut(chunk) {
+                        check_cancel(cancelled)?;
+                        reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
+                    }
+                    // Check empty members and confirm that the stream ended.
+                    reader.read(&mut [0]).map_err(ZipError::from_member_io)?;
+                    Arc::from(bytes)
+                };
+                let result =
+                    self.decode_memory(stills, budget, cancelled, Arc::clone(&bytes), decode);
+                if sequential
+                    && matches!(
+                        result,
+                        Err(BookError::InputRequired(_) | BookError::ScratchRequired(_))
+                    )
+                {
+                    source.keep_refused(*slot, bytes);
                 }
-                for chunk in rest.chunks_mut(chunk) {
-                    check_cancel(cancelled)?;
-                    reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
-                }
-                // Check empty members and confirm that the stream ended.
-                reader.read(&mut [0]).map_err(ZipError::from_member_io)?;
-                self.decode_memory(stills, budget, cancelled, bytes, decode)
+                result
             }
             Input::Archive { session, token, .. } => {
                 self.validate()?;
@@ -408,7 +415,7 @@ impl PageDecode {
                 let cap = u32::try_from(self.size).expect("member size is bounded");
                 let bytes = session.read_member(*token, cap)?;
                 drop(session);
-                self.decode_memory(stills, budget, cancelled, bytes, decode)
+                self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
             }
         })();
         check_cancel(cancelled)?;
@@ -416,56 +423,16 @@ impl PageDecode {
         result
     }
 
-    /// Applies the input-credit and size checks that opening a decoder would,
-    /// to the head of the member alone, before the rest is read.
-    fn precheck_credit(
-        &self,
-        stills: &mut Registry,
-        budget: DecodeBudget,
-        head: &[u8],
-    ) -> Result<(), BookError> {
-        let head: Arc<[u8]> = Arc::from(head);
-        let encoded = self.size;
-        stills
-            .open_using(
-                Some(&self.name),
-                || Box::new(MemorySource(Arc::clone(&head))),
-                |candidate, head, provider, _| {
-                    if encoded > u64::from(MEMBER_BYTES) && !provider.supports_large_source(head) {
-                        return Err(OpenAttempt::Terminal(
-                            ProviderError::LimitExceeded(Limit::ReadBytes).into(),
-                        ));
-                    }
-                    if let Some(credit) = budget.codec_input {
-                        let required =
-                            (credit.required)(&candidate.id, head, encoded, self.member.is_some());
-                        if required > credit.reserved {
-                            return Err(OpenAttempt::Terminal(BookError::InputRequired(required)));
-                        }
-                    }
-                    Ok(())
-                },
-            )
-            .map(|_| ())
-            .or_else(|error| match error {
-                // Only a credit or size refusal is final this early: any other
-                // failure of a head-only probe is for the full read to report.
-                BookError::InputRequired(_) | BookError::Provider(_) => Err(error),
-                _ => Ok(()),
-            })
-    }
-
     fn decode_memory<T>(
         &self,
         stills: &mut Registry,
         budget: DecodeBudget,
         cancelled: &Arc<AtomicBool>,
-        bytes: Vec<u8>,
+        bytes: Arc<[u8]>,
         decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
     ) -> Result<T, BookError> {
         check_cancel(cancelled)?;
         let encoded = bytes.len() as u64;
-        let bytes: Arc<[u8]> = bytes.into();
         self.decode_source(
             stills,
             budget,

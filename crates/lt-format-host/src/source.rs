@@ -1,7 +1,7 @@
 //! Provider-facing byte sources and per-session read metering.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use lt_format_api::{ByteSource, MAX_READ_BYTES, ReadError};
 
@@ -64,8 +64,10 @@ pub struct FileSource {
     inner: lt_source::FileSource,
     medium: Option<Arc<dyn lt_source::ByteSource>>,
     remote_read: usize,
-    /// A provider-facing read met a mount that stopped answering.
+    /// The last provider-facing read met a mount that stopped answering.
     mount_blocked: AtomicBool,
+    /// The last ZIP member refused for want of credit, held for its resubmission.
+    refused: Mutex<Option<(usize, Arc<[u8]>)>>,
 }
 
 impl std::fmt::Debug for FileSource {
@@ -101,6 +103,7 @@ impl FileSource {
             medium,
             remote_read,
             mount_blocked: AtomicBool::new(false),
+            refused: Mutex::new(None),
         })
     }
 
@@ -112,6 +115,7 @@ impl FileSource {
             medium: None,
             remote_read: lt_provider_zip::REMOTE_READ,
             mount_blocked: AtomicBool::new(false),
+            refused: Mutex::new(None),
         }
     }
 
@@ -119,6 +123,22 @@ impl FileSource {
     /// provider boundary carries errors as text, so the typed cause is kept here.
     pub(crate) fn mount_blocked(&self) -> bool {
         self.mount_blocked.load(Ordering::Acquire)
+    }
+
+    /// Takes the member held for `slot`, if the last refusal was for it.
+    pub(crate) fn take_refused(&self, slot: usize) -> Option<Arc<[u8]>> {
+        let mut held = self.refused.lock().expect("refused member lock");
+        match held.take() {
+            Some((held_slot, bytes)) if held_slot == slot => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Holds a member refused for want of credit until its resubmission
+    /// asks for it. One member at most, replaced by the next refusal; it is
+    /// the member's own bytes, which the retry would have fetched again.
+    pub(crate) fn keep_refused(&self, slot: usize, bytes: Arc<[u8]>) {
+        *self.refused.lock().expect("refused member lock") = Some((slot, bytes));
     }
 
     /// Reads and clears the flag, so a provider attempt sees only its own reads.
@@ -174,7 +194,11 @@ impl ByteSource for FileSource {
                 .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
             match lt_source::ByteSource::read_at(self.local(), position, &mut buf[filled..]) {
                 Ok(0) => break,
-                Ok(count) => filled += count,
+                Ok(count) => {
+                    filled += count;
+                    // A read that now succeeds means the mount answered after all.
+                    self.mount_blocked.store(false, Ordering::Release);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     if lt_source::is_mount_blocked(&error) {
@@ -355,6 +379,7 @@ mod tests {
             medium: None,
             remote_read: 0,
             mount_blocked: AtomicBool::new(false),
+            refused: Mutex::new(None),
         };
         assert!(matches!(
             source.read_at(0, &mut [0; 4]),

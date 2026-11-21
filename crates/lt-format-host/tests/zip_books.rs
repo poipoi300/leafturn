@@ -735,3 +735,65 @@ fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() 
     let error = Book::open(&path, &mut archives, stills()).err().unwrap();
     assert!(error.is_mount_blocked(), "{error:?}");
 }
+
+#[test]
+fn a_member_refused_for_credit_is_not_fetched_again_on_resubmission() {
+    use lt_format_host::book::{CodecInputBudget, DecodeBudget, DecodeQuality};
+    use lt_source::{Link, LinkProfile};
+    use std::sync::atomic::AtomicBool;
+
+    fn required(_: &str, _: &[u8], _: u64, _: bool) -> u64 {
+        10 << 20
+    }
+
+    for storage in [Storage::Stored, Storage::Deflated] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refused.cbz");
+        let member = MemberSpec {
+            storage,
+            ..MemberSpec::stored(b"page.png")
+        };
+        fs::write(&path, fixture([(member, WIDE)])).unwrap();
+        let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+        let mut book = Book::open_zip(&path, stills(), &shaped_options(&link)).unwrap();
+        book.finish_listing().unwrap();
+        let request = book.order().request(0).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let budget = |reserved, scratch| DecodeBudget {
+            codec_input: Some(CodecInputBudget { reserved, required }),
+            scratch,
+            ..DecodeBudget::default()
+        };
+        let decode = |reserved, scratch| {
+            book.page_decode(request).unwrap().decode(
+                &mut stills(),
+                DecodeQuality::Preview,
+                budget(reserved, scratch),
+                Arc::clone(&cancelled),
+            )
+        };
+
+        // The first reservation is too small for the codec's input credit.
+        let refused = decode(1 << 20, 128 << 20).err().unwrap();
+        assert!(
+            matches!(refused, BookError::InputRequired(n) if n == 10 << 20),
+            "{refused:?}"
+        );
+        let fetched = link.bytes();
+        // Then too small for its scratch; neither resubmission reads the source.
+        let refused = decode(10 << 20, 0).err().unwrap();
+        assert!(
+            matches!(refused, BookError::ScratchRequired(_)),
+            "{refused:?}"
+        );
+        assert!(decode(10 << 20, 128 << 20).is_ok());
+        assert_eq!(
+            link.bytes(),
+            fetched,
+            "{storage:?}: the member is held, not refetched"
+        );
+        // A decode that needed no refusal holds nothing: the next one reads again.
+        assert!(decode(10 << 20, 128 << 20).is_ok());
+        assert!(link.bytes() > fetched, "{storage:?}");
+    }
+}
