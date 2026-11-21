@@ -41,19 +41,35 @@ fn normalized(extension: &str) -> String {
     extension.trim_start_matches('.').to_ascii_lowercase()
 }
 
-/// Shrink a validated full frame in place. Sampling pixel centres preserves
-/// every channel and alpha convention without a second full-size allocation.
-pub(crate) fn fit_frame(frame: &mut Frame, maximum: (NonZeroU32, NonZeroU32)) {
-    let (w, h) = (u64::from(frame.shape.width), u64::from(frame.shape.height));
+pub(crate) fn fitted_size(
+    (width, height): (u32, u32),
+    maximum: (NonZeroU32, NonZeroU32),
+) -> (u32, u32) {
+    let (w, h) = (u64::from(width), u64::from(height));
     let (mw, mh) = (u64::from(maximum.0.get()), u64::from(maximum.1.get()));
-    if w <= mw && h <= mh {
-        return;
-    }
-    let (dw, dh) = if mw * h <= mh * w {
+    let (dw, dh) = if w <= mw && h <= mh {
+        return (width, height);
+    } else if mw * h <= mh * w {
         (mw, ((h * mw + w / 2) / w).max(1))
     } else {
         (((w * mh + h / 2) / h).max(1), mh)
     };
+    (
+        u32::try_from(dw).expect("within maximum width"),
+        u32::try_from(dh).expect("within maximum height"),
+    )
+}
+
+/// Shrink a validated full frame in place. Sampling pixel centres preserves
+/// every channel and alpha convention without a second full-size allocation.
+pub(crate) fn fit_frame(frame: &mut Frame, maximum: (NonZeroU32, NonZeroU32)) {
+    let size = (frame.shape.width, frame.shape.height);
+    let (width, height) = fitted_size(size, maximum);
+    if (width, height) == size {
+        return;
+    }
+    let (w, h) = (u64::from(size.0), u64::from(size.1));
+    let (dw, dh) = (u64::from(width), u64::from(height));
     let channels = frame.shape.format.bytes_per_pixel();
     for y in 0..dh {
         let sy = (2 * y + 1) * h / (2 * dh);
@@ -65,8 +81,8 @@ pub(crate) fn fit_frame(frame: &mut Frame, maximum: (NonZeroU32, NonZeroU32)) {
             frame.pixels.copy_within(src..src + channels as usize, dst);
         }
     }
-    frame.shape.width = u32::try_from(dw).expect("within maximum width");
-    frame.shape.height = u32::try_from(dh).expect("within maximum height");
+    frame.shape.width = width;
+    frame.shape.height = height;
     frame
         .pixels
         .truncate(usize::try_from(dw * dh * u64::from(channels)).expect("fits source"));

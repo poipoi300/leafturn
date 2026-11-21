@@ -276,3 +276,66 @@ fn long_archive_names_fit_within_the_resident_name_budget() {
         Some(format!("{directory}/page 49999.png").as_str())
     );
 }
+
+#[test]
+fn detached_decode_is_bounded_and_rejects_a_changed_source() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use lt_format_api::{Limit, ProviderError};
+    use lt_format_host::book::{DecodeBudget, DecodeQuality, ZipOptions};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sample.cbz");
+    fs::copy(sample("cbz"), &path).unwrap();
+    let book = Book::open_zip(&path, stills(), &ZipOptions::default()).unwrap();
+    let source = book.page_decode(book.order().request(0).unwrap()).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    assert!(source.member().is_some());
+    assert!(matches!(
+        source.decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            DecodeBudget {
+                frame: 1,
+                ..DecodeBudget::default()
+            },
+            cancelled.clone()
+        ),
+        Err(BookError::Provider(ProviderError::LimitExceeded(
+            Limit::OutputBytes
+        )))
+    ));
+    let decoded = source
+        .decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            DecodeBudget::default(),
+            cancelled.clone(),
+        )
+        .unwrap();
+    assert_eq!(decoded.detail_size, (400, 560));
+    cancelled.store(true, Ordering::Release);
+    assert!(matches!(
+        source.decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            DecodeBudget::default(),
+            cancelled.clone()
+        ),
+        Err(BookError::Provider(ProviderError::Cancelled))
+    ));
+    cancelled.store(false, Ordering::Release);
+    fs::write(&path, b"new revision").unwrap();
+    assert!(matches!(
+        source.decode(
+            &mut stills(),
+            DecodeQuality::Preview,
+            DecodeBudget::default(),
+            cancelled
+        ),
+        Err(BookError::Changed)
+    ));
+}

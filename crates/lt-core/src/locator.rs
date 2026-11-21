@@ -3,7 +3,7 @@
 use std::{borrow::Borrow, path::PathBuf, sync::Arc, time::SystemTime};
 
 /// Native identity of a local filesystem object, when available.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct FileId {
     /// Volume or device identifier.
     pub volume: u64,
@@ -12,7 +12,7 @@ pub struct FileId {
 }
 
 /// Metadata evidence observed together from a filesystem object.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct FileStamp {
     /// Native identity, if exposed by the platform.
     pub id: Option<FileId>,
@@ -27,7 +27,7 @@ pub struct FileStamp {
 }
 
 /// Persistent location and revision evidence for the outermost source.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct RootLocator {
     /// Absolute native path. Its platform encoding is independent of display text.
     pub path: PathBuf,
@@ -36,7 +36,7 @@ pub struct RootLocator {
 }
 
 /// Provider-specific name of a page occurrence, independent of sorting and filtering.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum PageSelector {
     /// The root itself is the page.
     Loose,
@@ -48,6 +48,21 @@ pub enum PageSelector {
         raw_name: Arc<[u8]>,
         /// Zero-based occurrence among members with those exact bytes.
         duplicate: u32,
+    },
+}
+
+/// An archive member identity within one immutable source revision.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum DecodeMember {
+    /// The built-in ZIP reader's physical central-directory slot.
+    ZipSlot(u64),
+    /// A provider-scoped raw member occurrence. Live provider tokens stay in
+    /// the worker's read capability.
+    Provider {
+        /// Provider identity and version.
+        provider: Arc<str>,
+        /// Original name and duplicate ordinal.
+        occurrence: PageSelector,
     },
 }
 
