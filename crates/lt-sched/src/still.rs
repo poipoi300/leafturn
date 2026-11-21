@@ -90,6 +90,15 @@ pub enum Device {
 }
 
 impl Device {
+    /// The volume a read bucket lives on. A mount that stops answering stops
+    /// every bucket on it, whatever its read-slot class.
+    const fn volume(self) -> Option<u64> {
+        match self {
+            Self::Local(volume) | Self::Serial(volume) => Some(volume),
+            Self::Memory => None,
+        }
+    }
+
     fn slots(self) -> usize {
         match self {
             Self::Local(_) => 2,
@@ -339,7 +348,8 @@ pub struct Scheduler<K, W, V> {
     output: u64,
     speculation: u64,
     speculative_resident: u64,
-    quarantine: HashMap<Device, Quarantine>,
+    /// Keyed by volume, so a loose file and a ZIP on one mount share a verdict.
+    quarantine: HashMap<u64, Quarantine>,
 }
 
 #[derive(Default)]
@@ -665,7 +675,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 let reads = self
                     .active
                     .values()
-                    .filter(|active| !active.blocked && active.device == work.device)
+                    .filter(|active| !active.blocked && self.same_reads(active.device, work.device))
                     .count();
                 if reads >= self.device_slots(work.device)
                     || self.reopened_read_would_exceed_the_total(work.device)
@@ -815,10 +825,12 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         if running.blocked {
             // The read finally returned. Its demand was failed when it was
             // quarantined, so nothing is published and no service time is learned.
-            if let Some(record) = self.quarantine.get_mut(&running.device) {
+            if let Some(volume) = running.device.volume()
+                && let Some(record) = self.quarantine.get_mut(&volume)
+            {
                 record.blocked -= 1;
                 if record.blocked == 0 {
-                    self.quarantine.remove(&running.device);
+                    self.quarantine.remove(&volume);
                 }
             }
             return None;
@@ -901,7 +913,8 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         running.blocked = true;
         let key = running.key.clone();
         let device = running.device;
-        let record = self.quarantine.entry(device).or_default();
+        let volume = device.volume().expect("a read bucket has a volume");
+        let record = self.quarantine.entry(volume).or_default();
         record.blocked += 1;
         record.open = false;
         let mut wanted = Vec::new();
@@ -936,7 +949,10 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     /// stuck workers within [`MAX_BLOCKED_PER_DEVICE`] if every execution
     /// started on it got stuck too.
     fn device_slots(&self, device: Device) -> usize {
-        match self.quarantine.get(&device) {
+        match device
+            .volume()
+            .and_then(|volume| self.quarantine.get(&volume))
+        {
             None => device.slots(),
             Some(record) if record.open && self.blocked_workers() < MAX_BLOCKED_TOTAL => device
                 .slots()
@@ -949,9 +965,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     /// read now in flight got stuck, put more than [`MAX_BLOCKED_TOTAL`]
     /// workers out of service. The demand waits for a read to return.
     fn reopened_read_would_exceed_the_total(&self, device: Device) -> bool {
-        self.quarantine
-            .get(&device)
-            .is_some_and(|record| record.open)
+        self.record(device).is_some_and(|record| record.open)
             && self.blocked_workers()
                 + self
                     .active
@@ -966,9 +980,18 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     /// or because stuck workers elsewhere already fill the total a retry
     /// may add to.
     pub fn is_quarantined(&self, device: Device) -> bool {
-        self.quarantine
-            .get(&device)
+        self.record(device)
             .is_some_and(|record| !record.open || self.blocked_workers() >= MAX_BLOCKED_TOTAL)
+    }
+
+    fn record(&self, device: Device) -> Option<&Quarantine> {
+        self.quarantine.get(&device.volume()?)
+    }
+
+    /// Whether two buckets share one mount's reads: the same bucket, or
+    /// another on a volume that has a stuck worker.
+    fn same_reads(&self, a: Device, b: Device) -> bool {
+        a == b || (a.volume().is_some() && a.volume() == b.volume() && self.record(a).is_some())
     }
 
     /// Stuck workers that still hold byte credit.
@@ -985,10 +1008,10 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         // Every worker that may yet get stuck counts against the total: the
         // stuck ones, every read now in flight that could get stuck, and the
         // slots a reopened mount may still fill.
-        let in_flight = |mount: Device| {
+        let in_flight = |volume: u64| {
             self.active
                 .values()
-                .filter(|running| !running.blocked && running.device == mount)
+                .filter(|running| !running.blocked && running.device.volume() == Some(volume))
                 .count()
         };
         let reading = self
@@ -1000,10 +1023,16 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             .quarantine
             .iter()
             .filter(|(_, record)| record.open)
-            .map(|(&mount, _)| self.device_slots(mount).saturating_sub(in_flight(mount)))
+            .map(|(&volume, _)| {
+                self.device_slots(Device::Local(volume))
+                    .saturating_sub(in_flight(volume))
+            })
             .sum();
         let committed = self.blocked_workers() + reading + reopened;
-        let Some(record) = self.quarantine.get_mut(&device) else {
+        let Some(record) = device
+            .volume()
+            .and_then(|volume| self.quarantine.get_mut(&volume))
+        else {
             return true;
         };
         if record.open {

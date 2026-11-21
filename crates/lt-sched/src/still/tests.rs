@@ -1233,3 +1233,54 @@ fn a_reopened_mount_waits_while_reads_in_flight_could_fill_the_total() {
     table.complete(running.remove(0).attempt, Duration::ZERO, None);
     assert_eq!(table.dispatch(Duration::ZERO).unwrap().key, 10);
 }
+
+#[test]
+fn a_volume_is_quarantined_whatever_its_read_slot_class() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    // A ZIP on the share is stuck; a loose image on the same share is another bucket.
+    on(
+        &mut table,
+        reader,
+        1,
+        Device::Serial(36),
+        Group::VisiblePreview,
+    );
+    let zip = table.dispatch(Duration::ZERO).unwrap();
+    table.quarantine(zip.attempt).unwrap();
+    assert!(table.is_quarantined(Device::Local(36)));
+    on(
+        &mut table,
+        reader,
+        2,
+        Device::Local(36),
+        Group::VisiblePreview,
+    );
+    assert!(
+        table.dispatch(Duration::ZERO).is_none(),
+        "the mount is stuck for both"
+    );
+    assert_eq!(table.reject_quarantined(), Some((2, vec![reader])));
+
+    // After a retry the volume offers what its one cap leaves, across both classes.
+    assert!(table.retry_device(Device::Local(36)));
+    for key in 3..6 {
+        on(
+            &mut table,
+            reader,
+            key,
+            Device::Local(36),
+            Group::VisiblePreview,
+        );
+    }
+    let probe = table.dispatch(Duration::ZERO).unwrap();
+    assert!(
+        table.dispatch(Duration::ZERO).is_none(),
+        "one stuck worker leaves one slot"
+    );
+    table.quarantine(probe.attempt).unwrap();
+    assert_eq!(table.blocked_workers(), MAX_BLOCKED_PER_DEVICE);
+    assert!(table.dispatch(Duration::ZERO).is_none());
+    assert!(!table.retry_device(Device::Serial(36)));
+}
