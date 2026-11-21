@@ -154,12 +154,26 @@ pub fn render_seeks(rows: &[SeekRow], profile: LinkProfile) -> String {
         profile.bytes_per_second >> 20,
         profile.max_read >> 10,
     );
-    out.push_str("| entries | directory KiB | member KiB | seeks | max bytes read KiB | allowance KiB | reads (open/dir/member) | cold p50 ms | cold p95 ms | prefetched p95 ms | bytes | cold p95 |\n");
-    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    out.push_str("| entries | directory KiB | member KiB | seeks | directory prefetch read KiB | member read KiB | total read KiB (max) | allowance KiB (min) | reads (open/dir/member) | cold p50 ms | cold p95 ms | prefetched p95 ms | bytes | cold p95 |\n");
+    out.push_str(
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
     for row in rows {
         let first = &row.seeks[0];
         let cold: Vec<_> = row.seeks.iter().map(Seek::first_preview).collect();
         let max_bytes = row.seeks.iter().map(Seek::bytes).max().unwrap_or(0);
+        let prefetch = row
+            .seeks
+            .iter()
+            .map(|seek| seek.open.bytes + seek.directory.bytes)
+            .max()
+            .unwrap_or(0);
+        let member = row
+            .seeks
+            .iter()
+            .map(|seek| seek.member.bytes)
+            .max()
+            .unwrap_or(0);
         let allowance = row
             .seeks
             .iter()
@@ -168,11 +182,13 @@ pub fn render_seeks(rows: &[SeekRow], profile: LinkProfile) -> String {
             .unwrap_or(0);
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} | {}/{}/{} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} | {} | {} | {} | {} | {} |",
             row.archive.directory.entry_count,
             kib(row.archive.directory.size),
             kib(first.target.member_span),
             row.seeks.len(),
+            kib(prefetch),
+            kib(member),
             kib(max_bytes),
             kib(allowance),
             first.open.reads,
