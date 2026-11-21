@@ -187,6 +187,12 @@ stage = "push"
 argv = ["uv", "run", "--locked", "pre-commit", "run", "cargo-deny", "--hook-stage", "pre-push", "--all-files"]
 
 [[checks]]
+id = "workspace-build"
+label = "Build every workspace binary"
+stage = "push"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "workspace-build", "--hook-stage", "pre-push", "--all-files"]
+
+[[checks]]
 id = "ledger-tests-registered"
 label = "Hold ledger test IDs to the tests nextest lists"
 stage = "push"

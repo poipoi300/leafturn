@@ -58,36 +58,83 @@ def test_hooks_and_ci_pin_the_same_forge_commit():
     assert gates["uses"] == f"{FORGE_WORKFLOW}@{rev}"
 
 
+GATE_COMMANDS = ("pre-commit", "cargo deny", "cargo clippy", "cargo fmt", "nextest", "llvm-cov", "pytest")
+
+
 def check_ci(workflow):
     assert set(workflow["on"]) == {"push", "pull_request"} and isinstance(workflow["on"], list)
+    # Pull requests cancel their superseded runs; every push to main keeps its own run.
+    assert workflow["concurrency"] == {
+        "group": "ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}",
+        "cancel-in-progress": "true",
+    }
     gates = workflow["jobs"]["gates"]
     assert gates["uses"].startswith(f"{FORGE_WORKFLOW}@")
     assert set(gates) == {"uses", "with", "secrets"}
+    assert gates["secrets"] == {"forge-token": "${{ secrets.FORGE_TOKEN }}"}
+    inputs = gates["with"]
+    # forge's default lanes are Linux, macOS and Windows; Leafturn ships on all three.
+    assert "os" not in inputs
+    # The pixel tests draw through Mesa's software Vulkan driver.
+    assert {"mesa-vulkan-drivers", "libvulkan1"} <= set(inputs["apt-packages"].split())
+    assert inputs["rust"] == "true"
     # Every gate runs in forge's workflow; this file adds no gate steps of its own.
     for name, job in workflow["jobs"].items():
         if name == "gates":
             continue
         for step in job["steps"]:
-            assert "pre-commit" not in step.get("run", "")
+            for command in GATE_COMMANDS:
+                assert command not in step.get("run", ""), (name, command)
 
 
 def test_ci_runs_every_registered_gate_through_forge():
     check_ci(load_ci())
 
 
-@pytest.mark.parametrize("bypass", ["missing-pr", "skip-job", "local-gate"])
+def linux_only(workflow):
+    workflow["jobs"]["gates"]["with"]["os"] = '["ubuntu-24.04"]'
+
+
+def drop_vulkan(workflow):
+    inputs = workflow["jobs"]["gates"]["with"]
+    inputs["apt-packages"] = inputs["apt-packages"].replace("mesa-vulkan-drivers", "")
+
+
+def drop_secret(workflow):
+    workflow["jobs"]["gates"]["secrets"] = {}
+
+
+def cancel_main(workflow):
+    workflow["concurrency"]["group"] = "ci-${{ github.ref }}"
+
+
+@pytest.mark.parametrize(
+    "bypass",
+    [
+        lambda workflow: workflow["on"].remove("pull_request"),
+        lambda workflow: workflow["jobs"]["gates"].__setitem__("if", "false"),
+        lambda workflow: workflow["jobs"]["spike-a"]["steps"].append(
+            {"run": "uv run --locked pre-commit run --hook-stage pre-push --all-files || true"}
+        ),
+        lambda workflow: workflow["jobs"]["spike-a"]["steps"].append({"run": "cargo deny check"}),
+        linux_only,
+        drop_vulkan,
+        drop_secret,
+        cancel_main,
+    ],
+    ids=["missing-pr", "skip-job", "local-gate", "local-deny", "linux-only", "no-vulkan", "no-secret", "cancel-main"],
+)
 def test_registry_rejects_workflows_that_bypass_forge(bypass):
     workflow = load_ci()
-    if bypass == "missing-pr":
-        workflow["on"].remove("pull_request")
-    elif bypass == "skip-job":
-        workflow["jobs"]["gates"]["if"] = "false"
-    else:
-        workflow["jobs"]["spike-a"]["steps"].append(
-            {"run": "uv run --locked pre-commit run --hook-stage pre-push --all-files || true"}
-        )
+    bypass(workflow)
     with pytest.raises(AssertionError):
         check_ci(workflow)
+
+
+def test_every_lane_links_every_workspace_binary():
+    (hook,) = (h for repo in load_config()["repos"] for h in repo["hooks"] if h["id"] == "workspace-build")
+    assert hook["entry"] == "cargo build --locked --workspace"
+    assert hook["stages"] == ["pre-push"]
 
 
 def test_every_lane_holds_the_ledger_to_the_tests_nextest_lists():

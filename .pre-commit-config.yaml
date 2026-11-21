@@ -59,6 +59,15 @@ repos:
         stages: [pre-push]
         pass_filenames: false
         always_run: true
+      # Clippy only checks and nextest links test binaries; this links every
+      # binary, which is the only build of e.g. e-media's on macOS and Windows.
+      - id: workspace-build
+        name: Build every workspace binary
+        entry: cargo build --locked --workspace
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
       - id: ledger-tests-registered
         name: Hold ledger test IDs to the tests nextest lists
         entry: bash tools/ledger_tests_gate.sh
