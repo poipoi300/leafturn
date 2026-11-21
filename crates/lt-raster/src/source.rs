@@ -219,23 +219,70 @@ impl SpriteSource for RegionSprites {
             return (self.decode)(&xs, &ys, cancelled)
                 .map(|rgba| oriented_bgra(edge, edge, rgba, self.orientation));
         };
-        // Thin the interior of expensive compressed requests. Retain both
-        // samples on each edge so adjacent sprites share exact gutter texels.
-        let (xs, ys) = reduce_samples(xs, ys, chunks);
-        let rgba = (self.decode)(&xs.samples, &ys.samples, cancelled)?;
-        let width = xs.samples.len();
-        let pixels = ys
+        // Thin the expensive interior. Adjacent sprites still share exact
+        // samples along all four edges and their gutters.
+        let (sample_x, sample_y) = reduce_samples(&xs, &ys, chunks);
+        let rgba = (self.decode)(&sample_x.samples, &sample_y.samples, cancelled)?;
+        let width = sample_x.samples.len();
+        let mut pixels: Vec<_> = sample_y
             .nearest
             .iter()
             .flat_map(|&y| {
-                xs.nearest.iter().flat_map(move |&x| {
+                sample_x.nearest.iter().flat_map(move |&x| {
                     let i = (y * width + x) * 4;
                     i..i + 4
                 })
             })
             .map(|i| rgba[i])
             .collect();
+        self.decode_perimeter(&xs, &ys, chunks, cancelled, &mut pixels)?;
         Ok(oriented_bgra(edge, edge, pixels, self.orientation))
+    }
+}
+
+impl RegionSprites {
+    fn decode_perimeter(
+        &self,
+        xs: &[u32],
+        ys: &[u32],
+        chunks: RegionChunks,
+        cancelled: &Arc<AtomicBool>,
+        pixels: &mut [u8],
+    ) -> Result<(), String> {
+        let width = xs.len();
+        let height = ys.len();
+        let mut pending = vec![
+            (0..2, 0..height),
+            (width - 2..width, 0..height),
+            (2..width - 2, 0..2),
+            (2..width - 2, height - 2..height),
+        ];
+        while let Some((x, y)) = pending.pop() {
+            if !chunks.fits(&xs[x.clone()], &ys[y.clone()]) {
+                // Bound each strip decode even when the perimeter crosses
+                // more native chunks than one provider call can expand.
+                if x.len() >= y.len() {
+                    if x.len() == 1 {
+                        return Err("The provider cannot decode a single tile sample".into());
+                    }
+                    let split = x.start + x.len() / 2;
+                    pending.push((split..x.end, y.clone()));
+                    pending.push((x.start..split, y));
+                } else {
+                    let split = y.start + y.len() / 2;
+                    pending.push((x.clone(), split..y.end));
+                    pending.push((x, y.start..split));
+                }
+                continue;
+            }
+            let rgba = (self.decode)(&xs[x.clone()], &ys[y.clone()], cancelled)?;
+            let row_bytes = x.len() * 4;
+            for (line, row) in y.zip(rgba.chunks_exact(row_bytes)) {
+                let offset = (line * width + x.start) * 4;
+                pixels[offset..offset + row_bytes].copy_from_slice(row);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -244,7 +291,7 @@ struct ReducedAxis {
     nearest: Vec<usize>,
 }
 
-fn reduce_samples(xs: Vec<u32>, ys: Vec<u32>, limit: RegionChunks) -> (ReducedAxis, ReducedAxis) {
+fn reduce_samples(xs: &[u32], ys: &[u32], limit: RegionChunks) -> (ReducedAxis, ReducedAxis) {
     let thin = |axis: &[u32], step: usize| {
         let indices: Vec<_> = (0..axis.len())
             .filter(|&i| i < 2 || i >= axis.len().saturating_sub(2) || i.is_multiple_of(step))
@@ -266,8 +313,8 @@ fn reduce_samples(xs: Vec<u32>, ys: Vec<u32>, limit: RegionChunks) -> (ReducedAx
     };
     let mut step = 2;
     loop {
-        let (x_indices, x_samples) = thin(&xs, step);
-        let (y_indices, y_samples) = thin(&ys, step);
+        let (x_indices, x_samples) = thin(xs, step);
+        let (y_indices, y_samples) = thin(ys, step);
         if limit.fits(&x_samples, &y_samples) || step >= xs.len().max(ys.len()) {
             return (
                 ReducedAxis {

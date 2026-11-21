@@ -235,11 +235,13 @@ fn large_tiff_preview_and_tiles_use_bounded_source_reads() {
     let fixture = Arc::new(GeneratedTiff::with_compression(
         size.0, size.1, 512, 1, true,
     ));
+    let meter = Arc::new(Meter::default());
+    let read_meter = Arc::clone(&meter);
     let open = move |cancelled| {
         lt_image::ImageProvider::reader()
             .open(Box::new(Source {
                 fixture: Arc::clone(&fixture),
-                meter: Arc::new(Meter::default()),
+                meter: Arc::clone(&read_meter),
                 cancelled,
                 barriers: None,
             }))
@@ -294,9 +296,15 @@ fn large_tiff_preview_and_tiles_use_bounded_source_reads() {
         col: 0,
         row: 0,
     };
+    meter.read.store(0, Ordering::Relaxed);
     let tile = sprites.decode_sprite(key, &cancelled).unwrap();
+    assert!(meter.read.load(Ordering::Relaxed) < 192 << 20);
     let [r, g, b] = pixel_at(8, 8);
     assert_eq!(tile.pixel(1, 1), [b, g, r, 255]);
     let [r, g, b] = pixel_at(8168, 8168);
     assert_eq!(tile.pixel(511, 511), [b, g, r, 255]);
+    let [r, g, b] = pixel_at(8168, 40);
+    assert_eq!(tile.pixel(511, 3), [b, g, r, 255]);
+    let [r, g, b] = pixel_at(40, 8168);
+    assert_eq!(tile.pixel(3, 511), [b, g, r, 255]);
 }
