@@ -1284,3 +1284,42 @@ fn a_volume_is_quarantined_whatever_its_read_slot_class() {
     assert!(table.dispatch(Duration::ZERO).is_none());
     assert!(!table.retry_device(Device::Serial(36)));
 }
+
+#[test]
+fn quarantining_a_shared_job_fails_every_subscriber_on_the_stuck_volume() {
+    let mut table = Table::new(Limits::default());
+    let owners = [subscriber(1, 0), subscriber(2, 0), subscriber(3, 0)];
+    for owner in owners {
+        table.advance(owner);
+    }
+    // One key wanted through a stuck share, a loose-file bucket on the same
+    // share, and a healthy disk.
+    on(
+        &mut table,
+        owners[0],
+        5,
+        Device::Serial(71),
+        Group::VisiblePreview,
+    );
+    let stuck = table.dispatch(Duration::ZERO).unwrap();
+    on(
+        &mut table,
+        owners[1],
+        5,
+        Device::Local(71),
+        Group::VisiblePreview,
+    );
+    on(
+        &mut table,
+        owners[2],
+        5,
+        Device::Local(72),
+        Group::VisiblePreview,
+    );
+    let blocked = table.quarantine(stuck.attempt).unwrap();
+    assert_eq!(blocked.subscribers, [owners[0], owners[1]]);
+    assert_eq!(
+        table.dispatch(Duration::ZERO).unwrap().subscribers,
+        [owners[2]]
+    );
+}

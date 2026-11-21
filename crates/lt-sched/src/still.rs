@@ -19,9 +19,12 @@ use std::{
 const MIB: u64 = 1 << 20;
 
 /// Worker threads one mount may leave stuck in reads before retries stop.
-/// The first stuck worker quarantines the mount; one probe may follow a
-/// user's retry, and a second stuck worker closes the mount to replacements
-/// until a stuck one returns.
+/// The first stuck worker quarantines the mount's volume; one probe may
+/// follow a user's retry, and a second stuck worker closes the volume to
+/// replacements until a stuck one returns. The cap holds from the first
+/// quarantine on and across a volume's read-slot classes. Before it, each
+/// class fills its own slots (one serial and two local reads), so up to
+/// three reads of a volume that has both can be in flight, and stuck, at once.
 pub const MAX_BLOCKED_PER_DEVICE: usize = 2;
 
 /// Stuck worker threads across all mounts that retries may add to. A retry
@@ -926,7 +929,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             // queue, with the stuck execution detached from the job.
             let job = &mut self.jobs[row];
             job.subscribers.retain(|interest| {
-                let stuck = interest.work.device == device;
+                let stuck = interest.work.device.volume() == device.volume();
                 if stuck {
                     wanted.push(interest.id);
                 }
