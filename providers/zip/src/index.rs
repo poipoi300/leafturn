@@ -98,6 +98,34 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn a_prefix_preserves_directory_ordinals_without_charging_for_unread_rows() {
+    use crate::builder::{MemberSpec, SparseMemory, Zip64, ZipBuilder};
+
+    let mut zip = ZipBuilder::new(SparseMemory::default());
+    for name in [b"p2", b"p1", b"p2"] {
+        zip.add(MemberSpec::stored(name), b"x").unwrap();
+    }
+    let memory = zip.finish(b"", Zip64::Always).unwrap();
+    let budget = 2 * (ROW_BYTES + 2);
+    let (prefix, complete) = ZipIndex::open_prefix(&memory, budget, 2).unwrap();
+    assert!(!complete);
+    assert_eq!(prefix.raw_name(0), Some(b"p2".as_slice()));
+    assert_eq!(prefix.raw_name(1), Some(b"p1".as_slice()));
+    assert_eq!(prefix.raw_name(2), None);
+    assert!(matches!(
+        ZipIndex::open(&memory, budget),
+        Err(ZipError::LimitExceeded(_))
+    ));
+    let (index, complete) = ZipIndex::open_prefix(&memory, DEFAULT_INDEX_BUDGET, 3).unwrap();
+    assert!(complete);
+    assert_eq!(
+        prefix.iter().collect::<Vec<_>>(),
+        index.iter().take(2).collect::<Vec<_>>()
+    );
+}
+
 impl std::fmt::Debug for ZipIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZipIndex")
@@ -163,50 +191,78 @@ impl ZipIndex {
     /// Any [`ZipError`] from locating or reading the directory, or
     /// `LimitExceeded` as above.
     pub fn open<S: ByteSource + ?Sized>(source: &S, budget: usize) -> Result<Self, ZipError> {
+        Self::open_prefix(source, budget, usize::MAX).map(|(index, _)| index)
+    }
+
+    /// Materializes at most `limit` leading directory rows, in archive order.
+    /// The boolean reports whether the directory was consumed and validated.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::open`] for the rows read so far.
+    pub fn open_prefix<S: ByteSource + ?Sized>(
+        source: &S,
+        budget: usize,
+        limit: usize,
+    ) -> Result<(Self, bool), ZipError> {
         let location = locate_directory(source)?;
-        let announced = usize::try_from(location.entry_count).unwrap_or(usize::MAX);
-        if announced.saturating_mul(ROW_BYTES) > budget {
+        let rows = usize::try_from(location.entry_count)
+            .unwrap_or(usize::MAX)
+            .min(limit);
+        let complete = rows as u64 == location.entry_count;
+        let row_bytes = rows.checked_mul(ROW_BYTES).filter(|&bytes| bytes <= budget);
+        let Some(row_bytes) = row_bytes else {
             return Err(ZipError::LimitExceeded(format!(
-                "{announced} entries need more than the {budget}-byte index budget"
+                "{rows} entries need more than the {budget}-byte index budget"
             )));
-        }
+        };
         // The directory cannot hold more name bytes than its size less the
         // fixed part of each entry.
         let names_bound = location
             .size
             .saturating_sub(location.entry_count.saturating_mul(MIN_ENTRY_LEN as u64));
-        let names_room = budget.saturating_sub(announced * ROW_BYTES);
+        let names_bound = names_bound.min((rows as u64).saturating_mul(u64::from(u16::MAX)));
+        let names_room = budget - row_bytes;
         let mut index = Self {
             names: Vec::with_capacity(
                 usize::try_from(names_bound).map_or(names_room, |bound| bound.min(names_room)),
             ),
-            name_ends: Vec::with_capacity(announced),
-            header_offsets: Vec::with_capacity(announced),
-            compressed_sizes: Vec::with_capacity(announced),
-            uncompressed_sizes: Vec::with_capacity(announced),
+            name_ends: Vec::with_capacity(rows),
+            header_offsets: Vec::with_capacity(rows),
+            compressed_sizes: Vec::with_capacity(rows),
+            uncompressed_sizes: Vec::with_capacity(rows),
             wide: Vec::new(),
-            crc32s: Vec::with_capacity(announced),
-            dos_datetimes: Vec::with_capacity(announced),
-            methods: Vec::with_capacity(announced),
-            flags: Vec::with_capacity(announced),
+            crc32s: Vec::with_capacity(rows),
+            dos_datetimes: Vec::with_capacity(rows),
+            methods: Vec::with_capacity(rows),
+            flags: Vec::with_capacity(rows),
         };
         let mut entries = EntryIter::new(source, location)?;
-        while let Some(entry) = entries.next_entry()? {
+        for _ in 0..rows {
+            let entry = entries
+                .next_entry()?
+                .expect("the iterator has announced rows");
             let wide_after = index.wide.len() + usize::from(narrow_values(&entry).is_none());
-            let resident = index.names.len()
-                + entry.name.len()
-                + announced * ROW_BYTES
-                + wide_after * size_of::<Wide>();
-            if resident > budget {
+            if index.names.len() + entry.name.len() + wide_after * size_of::<Wide>() > names_room {
                 return Err(ZipError::LimitExceeded(format!(
                     "names and rows need more than the {budget}-byte index budget"
                 )));
             }
             index.push(&entry)?;
         }
+        if complete {
+            entries.next_entry()?;
+        }
         index.names.shrink_to_fit();
         index.wide.shrink_to_fit();
-        Ok(index)
+        Ok((index, complete))
+    }
+
+    /// The original name of a directory row, without looking up wide fields.
+    pub fn raw_name(&self, ordinal: usize) -> Option<&[u8]> {
+        let &end = self.name_ends.get(ordinal)?;
+        let start = ordinal.checked_sub(1).map_or(0, |i| self.name_ends[i]);
+        Some(&self.names[start as usize..end as usize])
     }
 
     fn push(&mut self, entry: &RawEntry<'_>) -> Result<(), ZipError> {
@@ -271,11 +327,6 @@ impl ZipIndex {
     }
 
     fn view(&self, ordinal: usize) -> EntryView<'_> {
-        let end = self.name_ends[ordinal] as usize;
-        let start = match ordinal.checked_sub(1) {
-            Some(previous) => self.name_ends[previous] as usize,
-            None => 0,
-        };
         let (header_offset, compressed_size, uncompressed_size) =
             if self.header_offsets[ordinal] == WIDE {
                 let wanted = u32::try_from(ordinal).expect("wide rows exist only below 2^32");
@@ -299,7 +350,7 @@ impl ZipIndex {
         EntryView {
             ordinal,
             entry: RawEntry {
-                name: &self.names[start..end],
+                name: self.raw_name(ordinal).expect("ordinal is within the index"),
                 flags: self.flags[ordinal],
                 method: self.methods[ordinal],
                 dos_datetime: self.dos_datetimes[ordinal],
