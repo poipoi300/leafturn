@@ -182,25 +182,39 @@ impl FileSource {
     }
 
     /// A provider-facing read. The provider boundary carries errors as text,
-    /// so `blocked` is set when the failure was a mount not answering.
+    /// so `blocked` receives the offset at which the mount stopped answering,
+    /// and `answered` the offsets this read got an answer for: every byte it
+    /// returned, and everything from the end of the file on when it stopped
+    /// short there.
     pub(crate) fn read_providing(
         &self,
         offset: u64,
         buf: &mut [u8],
-        blocked: &mut bool,
+        blocked: &mut Option<u64>,
+        answered: &mut std::ops::Range<u64>,
     ) -> Result<usize, ReadError> {
         check_len(buf)?;
         let mut filled = 0;
+        *answered = offset..offset;
         while filled < buf.len() {
             let position = offset
                 .checked_add(filled as u64)
                 .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
             match lt_source::ByteSource::read_at(self.local(), position, &mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(count) => filled += count,
+                Ok(0) => {
+                    // End of file answers everything from here on.
+                    answered.end = u64::MAX;
+                    break;
+                }
+                Ok(count) => {
+                    filled += count;
+                    answered.end = offset + filled as u64;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    *blocked = lt_source::is_mount_blocked(&error);
+                    if lt_source::is_mount_blocked(&error) {
+                        *blocked = Some(position);
+                    }
                     return Err(ReadError::Io(error.to_string()));
                 }
             }
@@ -236,7 +250,7 @@ impl ByteSource for FileSource {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
-        self.read_providing(offset, buf, &mut false)
+        self.read_providing(offset, buf, &mut None, &mut (0..0))
     }
 
     #[cfg(unix)]

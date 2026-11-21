@@ -688,7 +688,13 @@ fn open_with_archive_provider(
                 ));
             }
             drop(pending);
-            self.inner.read_at(offset, buf)
+            // A short read, as a share returns: two bytes at this offset.
+            let take = if offset == 7777 {
+                buf.len().min(2)
+            } else {
+                buf.len()
+            };
+            self.inner.read_at(offset, &mut buf[..take])
         }
     }
 
@@ -780,6 +786,27 @@ fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() 
     .err()
     .unwrap();
     assert!(error.is_mount_blocked(), "{error:?}");
+    // A short read that stopped where the mount blocked: the retry that
+    // stops short of that offset has not answered it.
+    let error = open_with_archive_provider(&path, &[7779], |source| {
+        let failed = source.read_at(7777, &mut [0; 8]).unwrap_err();
+        assert_eq!(source.read_at(7777, &mut [0; 1]).unwrap(), 1);
+        Err(failed.into())
+    })
+    .err()
+    .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+    // A retry that reaches it has; a provider's own unrelated failure is its own.
+    let error = open_with_archive_provider(&path, &[7779], |source| {
+        source.read_at(7777, &mut [0; 8]).unwrap_err();
+        source.read_at(7777, &mut [0; 8]).unwrap();
+        Err(lt_format_api::ProviderError::OutputRejected(
+            "not a read".into(),
+        ))
+    })
+    .err()
+    .unwrap();
+    assert!(!error.is_mount_blocked(), "{error:?}");
     // A read that asks for nothing is not an answer to the one that failed.
     let error = open_with_archive_provider(&path, &[70_000], |source| {
         let failed = source.read_at(70_000, &mut [0; 16]).unwrap_err();
@@ -823,6 +850,38 @@ fn a_blocked_read_while_listing_an_opened_archive_is_recoverable() {
         .err()
         .unwrap();
     assert!(error.is_mount_blocked(), "{error:?}");
+
+    // A blocked optional read the provider ignored does not make its own
+    // invalid listing a mount problem.
+    struct Rejects;
+
+    impl Session for Rejects {
+        fn describe(&mut self) -> Result<Description, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn decode(
+            &mut self,
+            _: &lt_format_api::DecodeRequest,
+            _: &mut dyn lt_format_api::FrameSink,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn list(&mut self, _: u64, _: u32) -> Result<ListPage, ProviderError> {
+            Err(ProviderError::OutputRejected(
+                "cursor did not advance".into(),
+            ))
+        }
+    }
+
+    let error = open_with_archive_provider(&path, &[70_000], |source| {
+        let _ = source.read_at(70_000, &mut [0; 16]);
+        Ok(Box::new(Rejects))
+    })
+    .err()
+    .unwrap();
+    assert!(!error.is_mount_blocked(), "{error:?}");
 }
 
 #[test]

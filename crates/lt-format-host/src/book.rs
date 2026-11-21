@@ -302,7 +302,8 @@ impl Book {
                 // recoverable, so it ends the search with that cause.
                 let attempt = Arc::clone(&latest.lock().expect("attempt lock"));
                 let session = provider.open(provider_source).map_err(|error| {
-                    if attempt.is_blocked() {
+                    // A read that failed reaches the provider as `Truncated`.
+                    if error == ProviderError::Truncated && attempt.is_blocked() {
                         OpenAttempt::Terminal(blocked_mount())
                     } else {
                         OpenAttempt::Provider(error)
@@ -343,7 +344,9 @@ impl Book {
         // The session keeps reading through the attempt that opened it; a
         // blocked read while listing is as recoverable as one while opening.
         .map_err(|error| {
-            if latest.lock().expect("attempt lock").is_blocked() {
+            if error == ProviderError::Truncated
+                && latest.lock().expect("attempt lock").is_blocked()
+            {
                 blocked_mount()
             } else {
                 BookError::from(error)
@@ -952,17 +955,18 @@ impl lt_format_api::ByteSource for ArcFile {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, lt_format_api::ReadError> {
-        let mut blocked = false;
-        let result = self.0.read_providing(offset, buf, &mut blocked);
+        let (mut blocked, mut answered) = (None, 0..0);
+        let result = self
+            .0
+            .read_providing(offset, buf, &mut blocked, &mut answered);
         let mut at = self.1.0.lock().expect("blocked offsets lock");
-        if blocked {
-            if !at.contains(&offset) {
-                at.push(offset);
-            }
-        } else if result.is_ok() && !buf.is_empty() {
-            // The same read answered on retry, bytes or end of file. A read
-            // elsewhere, or one that asked for nothing, proves nothing.
-            at.retain(|&listed| listed != offset);
+        // A read answers the offsets it returned bytes for, or runs to the
+        // end of the file; a read elsewhere, or for nothing, answers none.
+        at.retain(|listed| !answered.contains(listed));
+        if let Some(position) = blocked
+            && !at.contains(&position)
+        {
+            at.push(position);
         }
         result
     }
