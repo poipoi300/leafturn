@@ -341,7 +341,7 @@ impl PageDecode {
                     budget,
                     cancelled,
                     self.size,
-                    || Box::new(ArcFile(Arc::clone(&file))),
+                    || Box::new(ArcFile::plain(Arc::clone(&file))),
                     decode,
                 )
             }
@@ -352,7 +352,7 @@ impl PageDecode {
                     budget,
                     cancelled,
                     self.size,
-                    || Box::new(ArcFile(Arc::clone(file))),
+                    || Box::new(ArcFile::plain(Arc::clone(file))),
                     decode,
                 )
             }

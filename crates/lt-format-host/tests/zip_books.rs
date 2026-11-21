@@ -648,42 +648,53 @@ fn a_mount_that_stops_answering_on_the_first_read_is_reported_as_blocked() {
     let _ = Medium::new(|_| unreachable!("never opened")).with_remote_read(0);
 }
 
-#[test]
-fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() {
+/// Opens `path` with an archive provider that runs `open` against a source
+/// whose reads at the listed offsets fail once with a blocked mount.
+fn open_with_archive_provider(
+    path: &Path,
+    fail_once: &[u64],
+    open: fn(&dyn lt_format_api::ByteSource) -> Result<(), lt_format_api::ProviderError>,
+) -> Result<Book, BookError> {
     use lt_format_api::{
         AccessClass, ByteSource as ProviderSource, FormatProvider, MediaClass, ProbeResult,
         ProviderError, ProviderInfo, Session,
     };
     use lt_format_host::source::Medium;
     use lt_source::{ByteSource, FileSource};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
-    /// Answers the head read, then reports the mount as not answering.
-    struct StopsAnswering {
+    /// Fails the listed offsets once each with a mount not answering.
+    struct Flaky {
         inner: FileSource,
-        reads: AtomicUsize,
+        fail_once: Mutex<Vec<u64>>,
     }
 
-    impl ByteSource for StopsAnswering {
+    impl ByteSource for Flaky {
         fn len(&self) -> Option<u64> {
             self.inner.len()
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                return self.inner.read_at(offset, buf);
+            let mut pending = self.fail_once.lock().unwrap();
+            if let Some(at) = pending.iter().position(|&listed| listed == offset) {
+                pending.remove(at);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    lt_source::MountBlocked,
+                ));
             }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                lt_source::MountBlocked,
-            ))
+            drop(pending);
+            self.inner.read_at(offset, buf)
         }
     }
 
     /// An archive provider that reads past the head when it opens, as most do.
-    struct ReadsPastTheHead(ProviderInfo);
+    struct Reads(
+        ProviderInfo,
+        fn(&dyn ProviderSource) -> Result<(), ProviderError>,
+    );
 
-    impl FormatProvider for ReadsPastTheHead {
+    impl FormatProvider for Reads {
         fn info(&self) -> &ProviderInfo {
             &self.0
         }
@@ -700,21 +711,19 @@ fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() 
             &mut self,
             source: Box<dyn ProviderSource>,
         ) -> Result<Box<dyn Session>, ProviderError> {
-            source.read_at(70_000, &mut [0; 16])?;
+            (self.1)(&*source)?;
             Err(ProviderError::Unsupported)
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("opaque.bin");
-    fs::write(&path, vec![0_u8; 100_000]).unwrap();
+    let fail_once = fail_once.to_vec();
     let mut archives = Registry::default();
     archives
         .register_zip(&ZipOptions {
-            medium: Some(Medium::new(|path| {
-                Ok(Arc::new(StopsAnswering {
+            medium: Some(Medium::new(move |path| {
+                Ok(Arc::new(Flaky {
                     inner: FileSource::open(path)?,
-                    reads: AtomicUsize::new(0),
+                    fail_once: Mutex::new(fail_once.clone()),
                 }) as Arc<dyn ByteSource>)
             })),
             ..ZipOptions::default()
@@ -722,18 +731,68 @@ fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() 
         .unwrap();
     archives
         .register(Registration {
-            provider: Box::new(ReadsPastTheHead(ProviderInfo {
-                id: "test.archive".into(),
-                version: "1".into(),
-                media: vec![MediaClass::Archive],
-                extensions: vec!["bin".into()],
-            })),
+            provider: Box::new(Reads(
+                ProviderInfo {
+                    id: "test.archive".into(),
+                    version: "1".into(),
+                    media: vec![MediaClass::Archive],
+                    extensions: vec!["cbz".into()],
+                },
+                open,
+            )),
             executor: Executor::Builtin,
             priority: 1,
         })
         .unwrap();
-    let error = Book::open(&path, &mut archives, stills()).err().unwrap();
+    Book::open(path, &mut archives, stills())
+}
+
+#[test]
+fn a_selected_provider_whose_own_read_meets_a_blocked_mount_fails_recoverably() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque.cbz");
+    fs::write(&path, vec![0_u8; 100_000]).unwrap();
+    // The provider propagates the failed read.
+    let error = open_with_archive_provider(&path, &[70_000], |source| {
+        source.read_at(70_000, &mut [0; 16]).map(|_| ())?;
+        Ok(())
+    })
+    .err()
+    .unwrap();
     assert!(error.is_mount_blocked(), "{error:?}");
+    // The provider keeps the failure, reads elsewhere successfully, then
+    // reports the failure: the other read proves nothing about the first.
+    let error = open_with_archive_provider(&path, &[70_000], |source| {
+        let failed = source.read_at(70_000, &mut [0; 16]).unwrap_err();
+        source.read_at(80_000, &mut [0; 16]).unwrap();
+        Err(failed.into())
+    })
+    .err()
+    .unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+}
+
+#[test]
+fn a_provider_whose_blocked_read_recovered_on_retry_still_falls_back_to_zip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fine.cbz");
+    fs::write(&path, fixture([(MemberSpec::stored(b"page.png"), PNG)])).unwrap();
+    // The same offset answers on retry, with bytes or with end of file.
+    for offset in [64, 1_000_000] {
+        let book = open_with_archive_provider(&path, &[offset], |source| {
+            for _ in 0..2 {
+                if source.read_at(64, &mut [0; 8]).is_ok() {
+                    break;
+                }
+            }
+            // The offset the test failed may be past the end: read it too.
+            let _ = source.read_at(1_000_000, &mut [0; 8]);
+            let _ = source.read_at(1_000_000, &mut [0; 8]);
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("offset {offset}: {error:?}"));
+        assert_eq!(book.count(), 1);
+    }
 }
 
 #[test]
@@ -753,7 +812,7 @@ fn a_member_refused_for_credit_is_not_fetched_again_on_resubmission() {
             storage,
             ..MemberSpec::stored(b"page.png")
         };
-        fs::write(&path, fixture([(member, WIDE)])).unwrap();
+        fs::write(&path, fixture([(member, WIDE), (member, PNG)])).unwrap();
         let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
         let mut book = Book::open_zip(&path, stills(), &shaped_options(&link)).unwrap();
         book.finish_listing().unwrap();
@@ -777,6 +836,23 @@ fn a_member_refused_for_credit_is_not_fetched_again_on_resubmission() {
         let refused = decode(1 << 20, 128 << 20).err().unwrap();
         assert!(
             matches!(refused, BookError::InputRequired(n) if n == 10 << 20),
+            "{refused:?}"
+        );
+        // Another page is refused in between, as a single read slot allows.
+        let other = book.order().request(1).unwrap();
+        let refused = book
+            .page_decode(other)
+            .unwrap()
+            .decode(
+                &mut stills(),
+                DecodeQuality::Preview,
+                budget(1 << 20, 128 << 20),
+                Arc::clone(&cancelled),
+            )
+            .err()
+            .unwrap();
+        assert!(
+            matches!(refused, BookError::InputRequired(_)),
             "{refused:?}"
         );
         let fetched = link.bytes();

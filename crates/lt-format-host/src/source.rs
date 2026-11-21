@@ -1,6 +1,6 @@
 //! Provider-facing byte sources and per-session read metering.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lt_format_api::{ByteSource, MAX_READ_BYTES, ReadError};
@@ -64,11 +64,19 @@ pub struct FileSource {
     inner: lt_source::FileSource,
     medium: Option<Arc<dyn lt_source::ByteSource>>,
     remote_read: usize,
-    /// The last provider-facing read met a mount that stopped answering.
-    mount_blocked: AtomicBool,
-    /// The last ZIP member refused for want of credit, held for its resubmission.
-    refused: Mutex<Option<(usize, Arc<[u8]>)>>,
+    /// ZIP members refused for want of credit, held for their resubmission.
+    refused: Mutex<Vec<HeldMember>>,
 }
+
+/// A refused member and its place in the range pool.
+struct HeldMember {
+    slot: usize,
+    bytes: Arc<[u8]>,
+    _lease: lt_source::RangeLease,
+}
+
+/// Members one book holds at once, oldest dropped first.
+const HELD_MEMBERS: usize = 4;
 
 impl std::fmt::Debug for FileSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -102,8 +110,7 @@ impl FileSource {
             inner,
             medium,
             remote_read,
-            mount_blocked: AtomicBool::new(false),
-            refused: Mutex::new(None),
+            refused: Mutex::new(Vec::new()),
         })
     }
 
@@ -114,36 +121,8 @@ impl FileSource {
             inner,
             medium: None,
             remote_read: lt_provider_zip::REMOTE_READ,
-            mount_blocked: AtomicBool::new(false),
-            refused: Mutex::new(None),
+            refused: Mutex::new(Vec::new()),
         }
-    }
-
-    /// Whether a provider-facing read found the mount not answering. The
-    /// provider boundary carries errors as text, so the typed cause is kept here.
-    pub(crate) fn mount_blocked(&self) -> bool {
-        self.mount_blocked.load(Ordering::Acquire)
-    }
-
-    /// Takes the member held for `slot`, if the last refusal was for it.
-    pub(crate) fn take_refused(&self, slot: usize) -> Option<Arc<[u8]>> {
-        let mut held = self.refused.lock().expect("refused member lock");
-        match held.take() {
-            Some((held_slot, bytes)) if held_slot == slot => Some(bytes),
-            _ => None,
-        }
-    }
-
-    /// Holds a member refused for want of credit until its resubmission
-    /// asks for it. One member at most, replaced by the next refusal; it is
-    /// the member's own bytes, which the retry would have fetched again.
-    pub(crate) fn keep_refused(&self, slot: usize, bytes: Arc<[u8]>) {
-        *self.refused.lock().expect("refused member lock") = Some((slot, bytes));
-    }
-
-    /// Reads and clears the flag, so a provider attempt sees only its own reads.
-    pub(crate) fn take_mount_blocked(&self) -> bool {
-        self.mount_blocked.swap(false, Ordering::AcqRel)
     }
 
     /// Bytes of one read when a member is fetched from a sequential source.
@@ -151,11 +130,66 @@ impl FileSource {
         self.remote_read
     }
 
+    /// Takes the member held for `slot`, if one is.
+    pub(crate) fn take_refused(&self, slot: usize) -> Option<Arc<[u8]>> {
+        let mut held = self.refused.lock().expect("refused member lock");
+        let at = held.iter().position(|member| member.slot == slot)?;
+        Some(held.remove(at).bytes)
+    }
+
+    /// Holds a member refused for want of credit until its resubmission asks
+    /// for it. The bytes are the member's own, which the retry would have
+    /// fetched again; they are leased from the process-wide range pool, so
+    /// all books together hold at most [`lt_source::RANGE_POOL_BYTES`], and
+    /// a member the pool cannot spare is simply fetched again.
+    pub(crate) fn keep_refused(&self, slot: usize, bytes: Arc<[u8]>) {
+        let Some(lease) = lt_source::RANGE_POOL.lease(bytes.len()) else {
+            return;
+        };
+        let mut held = self.refused.lock().expect("refused member lock");
+        held.retain(|member| member.slot != slot);
+        if held.len() == HELD_MEMBERS {
+            held.remove(0);
+        }
+        held.push(HeldMember {
+            slot,
+            bytes,
+            _lease: lease,
+        });
+    }
+
     /// The source a ZIP reads through: the medium when one was given, else the file.
     pub(crate) fn local(&self) -> &dyn lt_source::ByteSource {
         self.medium
             .as_deref()
             .unwrap_or(&self.inner as &dyn lt_source::ByteSource)
+    }
+
+    /// A provider-facing read. The provider boundary carries errors as text,
+    /// so `blocked` is set when the failure was a mount not answering.
+    pub(crate) fn read_providing(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        blocked: &mut bool,
+    ) -> Result<usize, ReadError> {
+        check_len(buf)?;
+        let mut filled = 0;
+        while filled < buf.len() {
+            let position = offset
+                .checked_add(filled as u64)
+                .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
+            match lt_source::ByteSource::read_at(self.local(), position, &mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    *blocked = lt_source::is_mount_blocked(&error);
+                    return Err(ReadError::Io(error.to_string()));
+                }
+            }
+        }
+        Ok(filled)
     }
 
     /// Whether distant reads from this file are expensive, as on a network mount.
@@ -186,29 +220,7 @@ impl ByteSource for FileSource {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
-        check_len(buf)?;
-        let mut filled = 0;
-        while filled < buf.len() {
-            let position = offset
-                .checked_add(filled as u64)
-                .ok_or_else(|| ReadError::Io("source offset overflow".into()))?;
-            match lt_source::ByteSource::read_at(self.local(), position, &mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(count) => {
-                    filled += count;
-                    // A read that now succeeds means the mount answered after all.
-                    self.mount_blocked.store(false, Ordering::Release);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    if lt_source::is_mount_blocked(&error) {
-                        self.mount_blocked.store(true, Ordering::Release);
-                    }
-                    return Err(ReadError::Io(error.to_string()));
-                }
-            }
-        }
-        Ok(filled)
+        self.read_providing(offset, buf, &mut false)
     }
 
     #[cfg(unix)]
@@ -378,8 +390,7 @@ mod tests {
             inner: lt_source::FileSource::from_file(write_only).unwrap(),
             medium: None,
             remote_read: 0,
-            mount_blocked: AtomicBool::new(false),
-            refused: Mutex::new(None),
+            refused: Mutex::new(Vec::new()),
         };
         assert!(matches!(
             source.read_at(0, &mut [0; 4]),
