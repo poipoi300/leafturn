@@ -276,6 +276,12 @@ mod tests {
             level_within_share(&pyramid, &visible, 1, 68 << 20, Some(1)),
             1
         );
+        // A level that is itself the one held needs only the first rule: 20
+        // tiles fit 80% of 30 MiB (24 MiB) but not the 60% margin (18 MiB).
+        assert_eq!(
+            level_within_share(&pyramid, &visible, 1, 30 << 20, Some(1)),
+            1
+        );
     }
 
     #[test]

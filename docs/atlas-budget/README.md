@@ -91,7 +91,7 @@ steps stayed at 180–230 ms. Raising the allowance to 32 MiB is what moved it.
 | **32 MiB** | **57, 57** | **114, 65** |
 
 Two 100 s runs at 32 MiB gave whole-run p95 843 / 68 and 431 / 69 ms: the cold fit
-view weighs a quarter of a short run (below). A 100 s run at 128 MiB gave 52–81 ms
+view is 7–11% of the exposures of a short run (below). A 100 s run at 128 MiB gave 52–81 ms
 steady, no better than 32 MiB, so 32 MiB is the default. At 8 MiB, 100–150 s churns
 with more decode slots, more tile jobs in flight or the RTX 5090 did not move the
 steady result. The burst ceiling, read slots and CPU pinning were tried only on
@@ -120,13 +120,14 @@ was in the page cache.
   4K windows, steady, and whole-run for every run of 150 s or more. **It fails
   when the cold 4K fit view counts**: 96 tiles reach full detail 0.9 s after open
   on the Radeon (0.17 s on the RTX 5090), and the 70 s and 100 s 4K runs, where that
-  view is a quarter of the samples, give whole-run p95 of 440, 843 and 431 ms for
-  the first window. Over 600 s it is 5% of the samples (p99 440 ms, max 758 ms).
+  view is 7–11% of the exposures, give whole-run p95 of 440, 843 and 431 ms for
+  the first window (it sets the p95 once it passes 5%; 5.5% of the 150 s run gave
+  114 ms). Over 600 s it is 1.6% (p99 440 ms, max 758 ms).
   The issue does not exempt the cold open; #103 tracks it.
 - **First preview ≤ 1 s: passes** with the file cached, in all 45 window samples of
   the 30 repeated opens below. It **fails OS-cold**, below.
 - The cold 4K viewport takes 0.9 s to reach full detail in the first window and
-  0.5–0.6 s in the second. The first preview (27–42 ms) is on screen by then, so
+  0.5–0.6 s in the second. The first preview (27–155 ms; p95 99 ms over 15 repeated opens) is on screen by then, so
   the page is never blank.
 
 ### First preview, repeated opens
@@ -193,7 +194,7 @@ tracing. The script pans a serpentine at 1500 px/s over the 24k × 16k page, res
 
 First minute 447 MiB, last minute 427 MiB. A least-squares slope over the second
 half is **−0.81 MiB/min** here and +0.53 MiB/min in the earlier hour, so the sign
-is not stable: RSS is bounded within about ±40 MiB of its mean after the first ten
+is not stable: RSS is bounded within about −50 / +60 MiB of its mean after the first ten
 minutes and shows no steady growth in either run. Spike B measured +0.6–0.8 MiB/min
 and blamed part of it on GPUI's frame-timing buffer; both hours here ran with
 tracing off, but no run with tracing on was repeated to test that attribution. RSS
@@ -251,7 +252,7 @@ first section), so the cap is a bound with those two exceptions, not an invarian
 Still images stay on rung 1 for now. 1440p passes every measured budget. At two 4K
 windows the steady stream of newly exposed tiles passes once the upload allowance
 is 32 MiB, but **the cold 4K fit view misses**: 0.9 s to full detail on the
-Radeon 610M, against 0.17 s on the RTX 5090, with a preview on screen at 30–40 ms.
+Radeon 610M, against 0.17 s on the RTX 5090, with a preview on screen at 27–155 ms.
 Because the same view is fast on a discrete GPU, an external-frame primitive
 (rung 4) is not indicated by this evidence, but it has not been ruled out for
 integrated GPUs either. This change does not claim the 4K criterion: #103 holds the
