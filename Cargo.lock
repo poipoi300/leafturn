@@ -7869,6 +7869,7 @@ dependencies = [
  "png 0.17.16",
  "serde_json",
  "smallvec",
+ "tempfile",
  "thiserror 2.0.21",
  "x11rb 0.14.0",
  "xim",

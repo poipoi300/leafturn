@@ -134,15 +134,15 @@ mod tests {
 
     #[test]
     fn a_file_log_is_flushed_per_line() {
-        let dir = std::env::temp_dir().join(format!("spike-a-events-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("events.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
         let log = EventLog::to_file(&path).unwrap();
         log.emit("k", json!({ "v": 1 }));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(log.lines().is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
+        drop(log);
+        dir.close().unwrap();
     }
 
     #[test]
