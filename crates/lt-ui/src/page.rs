@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, AppContext as _, Bounds, ContentMask, Context, Corners, Element, ElementId, Entity,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels, Render,
-    RenderImage, Rgba, Style, Styled as _, Window, div, point, px, relative,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels,
+    Position, Render, RenderImage, Rgba, Style, Styled as _, Window, div, point, px, relative,
 };
 use lt_core::frame::{FramePlan, Layer, PlanOptions, View, plan_frame};
 use lt_core::geom::{Affine, Point, Rect};
@@ -414,7 +414,12 @@ pub struct FrameReport {
 pub struct PageElement {
     model: Entity<PageModel>,
     atlas: Rc<RefCell<AtlasState>>,
-    camera: Camera,
+    projection: Projection,
+}
+
+enum Projection {
+    Camera(Camera),
+    Positioned { view: View, pixel_exact: bool },
 }
 
 impl PageElement {
@@ -428,7 +433,20 @@ impl PageElement {
         Self {
             model,
             atlas,
-            camera,
+            projection: Projection::Camera(camera),
+        }
+    }
+
+    pub(crate) const fn positioned(
+        model: Entity<PageModel>,
+        atlas: Rc<RefCell<AtlasState>>,
+        view: View,
+        pixel_exact: bool,
+    ) -> Self {
+        Self {
+            model,
+            atlas,
+            projection: Projection::Positioned { view, pixel_exact },
         }
     }
 }
@@ -461,6 +479,9 @@ impl Element for PageElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
+        if matches!(self.projection, Projection::Positioned { .. }) {
+            style.position = Position::Absolute;
+        }
         style.size.width = relative(1.).into();
         style.size.height = relative(1.).into();
         (window.request_layout(style, [], cx), ())
@@ -489,20 +510,29 @@ impl Element for PageElement {
     ) {
         let started = Instant::now();
         let scale = f64::from(window.scale_factor());
-        let viewport = device_rect(bounds, scale);
         let mut atlas = self.atlas.borrow_mut();
         let state = &mut *atlas;
         let model = self.model.read(cx);
         let settings = model.settings();
-        let view = self
-            .camera
-            .view_with_aspect(viewport, settings.pixel_aspect);
+        let (view, pixel_exact) = match self.projection {
+            Projection::Camera(camera) => (
+                camera.view_with_aspect(device_rect(bounds, scale), settings.pixel_aspect),
+                false,
+            ),
+            Projection::Positioned { view, pixel_exact } => (view, pixel_exact),
+        };
+        let viewport = view.viewport;
         let pyramid = model.source().pyramid().clone();
-        let level =
-            pyramid.select_level(view.source_per_device(), state.level, settings.hysteresis);
-        let view = if settings.snap_to_tiles {
+        let level = if pixel_exact {
+            // These level-0 rasters already match the device grid. Hysteresis
+            // must not keep a coarser level after switching out of fit.
+            0
+        } else {
+            pyramid.select_level(view.source_per_device(), state.level, settings.hysteresis)
+        };
+        let view = if settings.snap_to_tiles && !pixel_exact {
             view.snapped_to_tiles(&pyramid, level)
-                .expect("the page camera never rotates")
+                .expect("the page view never rotates")
         } else {
             view
         };

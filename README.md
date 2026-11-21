@@ -17,6 +17,13 @@ The [first reader build](docs/kill-test/README.md) opens CBZ and CBR comics on L
 Leafturn is an independent project, compatible with and inspired by NeeView. It is not affiliated
 with or endorsed by NeeView's author.
 
+## Page size
+
+Leafturn fits pages to the window by default. Press **0** for actual size,
+**F** to fit the window, **Z** to cycle the six stretch presets, or **R** to
+reapply the current stretch. In actual size at the default book scale, each
+image pixel occupies one device pixel, including on fractional-scale displays.
+
 ## Reader themes
 
 Choose Light or Dark in the reader toolbar, or press **T** to cycle themes.

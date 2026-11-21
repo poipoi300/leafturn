@@ -413,7 +413,7 @@ fn a_wide_neighbor_is_reused_and_divided_halves_share_one_page_model() {
         let visible = view.visible_page(0).unwrap();
         assert_eq!(visible.placement.portion, PagePortion::Right);
         assert_eq!(
-            visible.geometry(view.frames, cx).source,
+            visible.geometry(view.frames, false, cx).source,
             Rect::new(400.5, 0.0, 801.0, 560.0)
         );
         assert_eq!(visible.model, model);
@@ -504,9 +504,9 @@ fn non_square_pixels_can_split_a_portrait_raster_without_moving_the_source_crop(
     window.read(|view, cx| {
         let page = view.visible_page(0).unwrap();
         assert_eq!(page.placement.portion, PagePortion::Right);
-        let geometry = page.geometry(view.frames, cx);
+        let geometry = page.geometry(view.frames, false, cx);
         assert_eq!(geometry.source, Rect::new(200.0, 0.0, 400.0, 560.0));
-        assert_eq!(geometry.display, Rect::from_size(200.0 * 1.401, 560.0));
+        assert_eq!(geometry.display(), Rect::from_size(200.0 * 1.401, 560.0));
     });
 }
 
@@ -597,4 +597,371 @@ fn a_late_listing_failure_is_visible_and_preserves_the_preview() {
     });
     window.simulate_keystroke("right");
     window.read(|view, _| assert_eq!(indices(view), [1]));
+}
+
+#[test]
+fn stretch_shortcuts_and_registered_presets_share_the_reader_selection() {
+    use StretchMode::{ActualSize, Fill, Fit, FitHeight, FitWidth, MatchArea};
+
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Stretch".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    base_scale: 1.5,
+                    ..BookSetting::default()
+                },
+                stretch: ReaderStretch {
+                    cycle: StretchCycle {
+                        wrap: false,
+                        enabled: [true, true, false, false, true, false],
+                    },
+                    base_scale_enabled: false,
+                    margin: 8.0,
+                    ..ReaderStretch::default()
+                },
+                ..ReaderOptions::default()
+            },
+            || Ok((NonZeroUsize::MIN, |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.read(|view, _| {
+        assert_eq!(view.sizing.selection.mode(), Fit);
+        assert_eq!(view.sizing.base_scale, 1.0);
+    });
+    for (key, expected) in [
+        ("z", FitHeight),
+        ("z", FitHeight),
+        ("0", ActualSize),
+        ("f", Fit),
+    ] {
+        window.simulate_keystroke(key);
+        window.read(|view, _| assert_eq!(view.sizing.selection.mode(), expected));
+    }
+    window.simulate_keystrokes("shift-z ctrl-0");
+    window.read(|view, _| assert_eq!(view.sizing.selection.mode(), Fit));
+    for (name, expected) in [
+        ("SetStretchModeUniformToFill", Fill),
+        ("SetStretchModeUniformToSize", MatchArea),
+        ("SetStretchModeUniformToHorizontal", FitWidth),
+        ("SetStretchModeUniformToVertical", FitHeight),
+    ] {
+        window.update(|view, _, cx| {
+            let binding = resolve_neeview(name).unwrap();
+            assert!(view.dispatch_stretch(binding.invocation(None).unwrap().unwrap(), cx));
+            assert_eq!(view.sizing.selection.mode(), expected);
+            let toggle = binding
+                .invocation(Some(Argument::StretchToggle(true)))
+                .unwrap()
+                .unwrap();
+            assert!(view.dispatch_stretch(toggle, cx));
+            assert_eq!(view.sizing.selection.mode(), ActualSize);
+        });
+    }
+    window.update(|view, _, cx| {
+        assert!(!view.dispatch_stretch(background("SetBackgroundWhite"), cx));
+        view.sizing.view_scale = 2.0;
+    });
+    window.simulate_keystroke("r");
+    window.read(|view, _| {
+        assert_eq!(view.sizing.selection.mode(), ActualSize);
+        assert_eq!(view.sizing.view_scale, 1.0);
+    });
+}
+
+#[test]
+fn tracking_reapplies_stretch_without_changing_book_scale() {
+    let mut sizing = ReaderSizing::new(&ReaderOptions {
+        book: BookSetting {
+            base_scale: 2.0,
+            ..BookSetting::default()
+        },
+        stretch: ReaderStretch {
+            tracking: true,
+            ..ReaderStretch::default()
+        },
+        ..ReaderOptions::default()
+    });
+    sizing.view_scale = 3.0;
+    let frame = sizing
+        .preferences
+        .policy
+        .measure(
+            Rect::from_size(100.0, 200.0),
+            None,
+            Rect::from_size(150.0, 300.0),
+            0.0,
+            0.0,
+        )
+        .unwrap();
+    let zoom = sizing.view_scale(frame);
+    assert_eq!(frame.place(sizing.base_scale, zoom).0.scale, 3.0);
+}
+
+#[test]
+fn a_divided_actual_size_page_keeps_a_pixel_when_its_crop_is_subpixel() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Tiny split".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    divide_page: true,
+                    ..BookSetting::default()
+                },
+                frames: FrameConfig {
+                    divide_rate: 0.1,
+                    ..FrameConfig::default()
+                },
+                ..ReaderOptions::default()
+            },
+            || Ok((NonZeroUsize::MIN, |index| Ok(picture(index, 3, 2)))),
+            window,
+            cx,
+        )
+    });
+    window.simulate_keystroke("0");
+    for (portion, rect) in [
+        (PagePortion::Right, Rect::new(2.0, 0.0, 3.0, 2.0)),
+        (PagePortion::Left, Rect::new(0.0, 0.0, 1.0, 2.0)),
+    ] {
+        window.read(|view, cx| {
+            let page = view.visible_page(0).unwrap();
+            assert_eq!(page.placement.portion, portion);
+            assert_eq!(page.geometry(view.frames, true, cx).source, rect);
+        });
+        window.simulate_keystroke("right");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a private headless Wayland session"]
+fn stretch_frame_work_on_a_32k_tiled_page() {
+    use gpui_kit::{
+        Bounds, WindowBounds, WindowOptions, point,
+        profiler::{FrameEvent, FrameTimingCollector, set_trace_enabled},
+        size,
+    };
+
+    let runtime = std::env::var("XDG_RUNTIME_DIR").expect("private Wayland runtime");
+    assert_eq!(
+        std::env::var("LT_STRETCH_REFERENCE_RUNTIME").as_deref(),
+        Ok(runtime.as_str())
+    );
+    assert!(std::env::var_os("DISPLAY").is_none());
+    let display = std::env::var("WAYLAND_DISPLAY").expect("private Wayland display");
+    assert!(!display.contains('/'));
+    assert!(std::path::Path::new(&runtime).join(display).exists());
+
+    gpui_kit::application().run(|cx| {
+        gpui_kit::init(cx);
+        assert!(set_trace_enabled(true));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(2560.0), px(1440.0)));
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                    ..WindowOptions::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        ReaderView::new(
+                            "Stretch timing".into(),
+                            || {
+                                Ok((NonZeroUsize::MIN, |index| {
+                                    Ok(picture(index, 32_768, 32_768))
+                                }))
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("headless Wayland reader opens");
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let mut collector = FrameTimingCollector::new();
+            let mut milliseconds = Vec::new();
+            let mut draw = Duration::ZERO;
+            for index in 0..252 {
+                let command = if index % 2 == 0 {
+                    CommandId::ActualSize
+                } else {
+                    CommandId::FitToWindow
+                };
+                cx.update(|cx| {
+                    window
+                        .update(cx, |reader, window, cx| {
+                            let viewport = window.viewport_size();
+                            assert_eq!(viewport, size(px(2560.0), px(1440.0)));
+                            assert!(
+                                reader
+                                    .dispatch_stretch(command.spec().invocation(None).unwrap(), cx)
+                            );
+                        })
+                        .unwrap();
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                for event in collector.collect_unseen() {
+                    match event {
+                        FrameEvent::Draw(timing) if timing.window_id == window.window_id() => {
+                            draw += timing.draw_duration();
+                        }
+                        FrameEvent::Present(timing)
+                            if timing.window_id == window.window_id() && !draw.is_zero() =>
+                        {
+                            let work = std::mem::take(&mut draw) + timing.present_duration();
+                            if index >= 12 {
+                                milliseconds.push(work.as_secs_f64() * 1000.0);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let summary = crate::probe::Summary::of(milliseconds);
+            println!("32k² page, 2560×1440 viewport, draw and present in ms: {summary:?}");
+            assert!(summary.count >= 230, "{summary:?}");
+            assert!(summary.p95 <= 4.0, "{summary:?}");
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+#[test]
+fn actual_size_keeps_one_image_pixel_per_device_pixel() {
+    use gpui_kit::{HeadlessAppContext, NoopTextSystem, size};
+    use lt_core::geom::Point;
+
+    const WIDTH: u32 = 521;
+    const HEIGHT: u32 = 127;
+    const BG: [u8; 4] = [23, 25, 28, 255];
+    let pattern = Pattern::Checker1px;
+    let mut app =
+        HeadlessAppContext::with_platform(Arc::new(NoopTextSystem::new()), Arc::new(()), || {
+            if cfg!(target_os = "linux") {
+                gpui_kit::platform::current_headless_renderer()
+            } else {
+                Ok(None)
+            }
+        });
+    app.update(|cx| cx.set_reduce_motion(true));
+    let window = app
+        .open_window(size(px(640.0), px(360.0)), |window, cx| {
+            cx.new(|cx| {
+                ReaderView::new(
+                    "Pixel grid".into(),
+                    move || {
+                        Ok((NonZeroUsize::MIN, move |_| {
+                            Ok(LoadedPage {
+                                pixel_aspect: 1.3,
+                                name: "Grid".into(),
+                                sprites: Arc::new(TestCard::new(
+                                    Pyramid::new(WIDTH, HEIGHT, TileGrid::DEFAULT),
+                                    pattern,
+                                    Duration::ZERO,
+                                )),
+                            })
+                        }))
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    let draw = |app: &mut HeadlessAppContext| {
+        for _ in 0..12 {
+            app.run_until_parked();
+            app.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+    };
+    let press = |app: &mut HeadlessAppContext, key| {
+        app.update_window(window.into(), |_, window, cx| {
+            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+        })
+        .unwrap();
+    };
+    draw(&mut app);
+    press(&mut app, "0");
+
+    // Keep the same reader and atlas as the window changes DPI.
+    for (scale, x, y) in [
+        (1.0f32, 60, 141),
+        (1.25, 140, 192),
+        (1.5, 220, 243),
+        (2.0, 380, 345),
+    ] {
+        app.update_window(window.into(), |_, window, _| window.set_scale_factor(scale))
+            .unwrap();
+        draw(&mut app);
+        window
+            .read_with(&app, |reader, cx| {
+                assert_eq!(reader.sizing.selection.mode(), StretchMode::ActualSize);
+                let visible = reader.visible_page(0).unwrap();
+                let geometry = visible.geometry(reader.frames, true, cx);
+                let scale = f64::from(scale);
+                let viewport = Rect::new(0.0, 48.0 * scale, 640.0 * scale, 360.0 * scale);
+                let policy = StretchPolicy {
+                    mode: StretchMode::ActualSize,
+                    ..StretchPolicy::default()
+                };
+                let frame = policy
+                    .measure(geometry.display(), None, viewport, 8.0 * scale, 0.0)
+                    .unwrap();
+                let view = geometry.view(frame.place(1.0, 1.0).0, frame.canvas(), true);
+                assert_eq!(
+                    view.viewport,
+                    Rect::new(
+                        f64::from(x),
+                        f64::from(y),
+                        f64::from(x + WIDTH),
+                        f64::from(y + HEIGHT)
+                    )
+                );
+                assert_eq!(
+                    view.source_to_device.apply(Point::new(510.5, 1.5)),
+                    Point::new(f64::from(x) + 510.5, f64::from(y) + 1.5)
+                );
+            })
+            .unwrap();
+
+        if cfg!(target_os = "linux") {
+            let pixels = app
+                .capture_screenshot(window.into())
+                .expect("headless renderer reads back");
+            for dy in 0..HEIGHT {
+                for dx in 0..WIDTH {
+                    assert_eq!(
+                        pixels.get_pixel(x + dx, y + dy).0,
+                        pattern.sample(dx, dy, WIDTH, HEIGHT),
+                        "{scale}× at source ({dx}, {dy})"
+                    );
+                }
+            }
+            for (x, y) in [(x - 1, y), (x, y - 1), (x + WIDTH, y), (x, y + HEIGHT)] {
+                assert_eq!(pixels.get_pixel(x, y).0, BG, "{scale}× at ({x}, {y})");
+            }
+        }
+    }
+    press(&mut app, "f");
+    draw(&mut app);
+    if cfg!(target_os = "linux") {
+        assert_ne!(
+            app.capture_screenshot(window.into())
+                .unwrap()
+                .get_pixel(379, 405)
+                .0,
+            BG
+        );
+    }
 }
