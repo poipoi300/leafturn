@@ -1,0 +1,10 @@
+{
+  "id": "smoke-open-even",
+  "title": "Confirm the scripted capture opens the even fixture and exports one visible page",
+  "layer": "command",
+  "books": ["even-10.zip"],
+  "setup": [],
+  "steps": [
+    { "do": "command", "name": "LoadAs", "args": ["{fixtures}\\zip\\even-10.zip"] }
+  ]
+}

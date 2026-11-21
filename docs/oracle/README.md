@@ -1,10 +1,9 @@
 # Behavioural oracle: capturing reference traces from NeeView 46.3
 
-**Status: not executed.** No Windows machine and no NeeView binary were available when this was
-written. Every mechanism below was read out of the pinned 46.3 source (`ref/NeeView`, commit
-`686a433`, fetched by `scripts/fetch-neeview-ref.sh`); every script under `oracle/capture/` is
-headed `UNTESTED`. Section 1 separates what the source proves from what only a run can prove.
-Source citations are paths inside `ref/NeeView` with line numbers.
+The fixture generator, PNG decoder and command replay are exercised by a synthetic sample. The
+capture scripts still need their first NeeView 46.3 run on Windows in issue #19. Section 1 records
+the findings from the pinned 46.3 source (`ref/NeeView`, commit `686a433`, fetched by
+`scripts/fetch-neeview-ref.sh`) and the assumptions to verify in the guest.
 
 ## 1. Scope
 
@@ -75,7 +74,8 @@ and halves, final settings, exported files, screenshots where pixels matter"). I
    `https://github.com/neelabo/NeeView/releases` (not the `-fd` framework-dependent build, not the
    installer: the zip package keeps data beside the executable and needs no runtime install).
    Record the file name and SHA-256 in `oracle/packages.md`. Copy it into the guest through a
-   read-only shared folder or an ISO and extract to `C:\oracle\NeeView`. Do not redistribute the
+   read-only shared folder or an ISO as `C:\oracle\packages\NeeView46.3.zip` and extract to
+   `C:\oracle\NeeView`. Do not redistribute the
    binary and do not commit it. Read `C:\oracle\NeeView\NeeView.settings.json` and confirm
    `PackageType` is `Zip` and `UseLocalApplicationData` is `false`; the capture script records
    `PackageType` and `Revision` in every trace.
@@ -94,9 +94,17 @@ and halves, final settings, exported files, screenshots where pixels matter"). I
 
 ## 3. Synthetic books
 
-Fixtures are generated, never hand-made, and are redistributable (no third-party art). The
-generator belongs in `xtask` with its output under `fixtures/oracle/` (PLAN §4.1); it does not
-exist yet. This section is its specification.
+Generate the books from a clean Leafturn checkout on the host or in Windows PowerShell:
+
+```text
+cargo run --locked -p xtask -- oracle-fixtures
+```
+
+This creates `fixtures/oracle/`. An optional positional path selects a new output directory.
+Keep the generated `manifest.json` byte for byte with the books. The manifest records the
+Leafturn commit and the folder form reflects the filesystem's case sensitivity. To regenerate
+the same manifest, use the recorded commit and the same filesystem case sensitivity. Copy the
+whole generated directory to `C:\oracle\fixtures` for capture. All images are redistributable.
 
 ### 3.1 Page images
 
@@ -120,9 +128,12 @@ and their own half bit, so any crop that shows half a page still decodes.
 
 Decoding a screenshot or exported view needs no OCR: find the red, green and blue anchors by
 colour, read the cells between red and blue at their centres, threshold at 50% luminance. The
-red→blue vector gives rotation (0°, 90°, 180°, 270° or a free angle); the side the green cell is
-on relative to that vector gives horizontal or vertical flip. With `c` = 25 px on a portrait page
-the strip stays decodable down to about 25% view scale.
+red→blue vector and the side the green cell sits on give the image transform. The decoder reports
+`mirrored` (a horizontal reflection before rotation) and clockwise `rotation` in degrees rounded
+to the nearest degree in `0..360`. In this representation a vertical flip is a horizontal
+reflection followed by 180°. Two complementary strips on one page report `half: "whole"`.
+`"left"` and `"right"` refer to the source pixels. With `c` = 25 px on a portrait page, the
+strip stays decodable down to about 25% view scale.
 
 The **page ID** is the fixture's own number for the image. It is unique inside a book, is written
 in the manifest, and does not depend on sort order or file name.
@@ -141,7 +152,7 @@ Every book exists as a folder under `fixtures/oracle/folder/` and as a ZIP under
 | `wide-first-last-6` | `001.png` and `006.png` wide | single first and last page interplay with wide pages |
 | `landscape-4` | four 1200×800 pages | auto-rotate left, right and forced |
 | `jp-names-8` | `表紙.png`, `第１話.png`, `第２話.png`, `第10話.png`, `第2話.png`, `あとがき.png`, `ｶﾊﾞｰ.png`, `目次.png` | Japanese names, full-width and half-width digits and kana |
-| `sort-corpus-16` | `1.png`, `01.png`, `001.png`, `2.png`, `10.png`, `a1.png`, `A1.png`, `a01.png`, `a2.png`, `a10.png`, `ａ１.png`, `page-2.png`, `page-10.png`, `page_2.png`, `b.PNG`, `b.png.png` (drop `b.PNG` or `A1.png` from the folder form on case-insensitive file systems and say so in the manifest) | natural sort and its ties |
+| `sort-corpus-16` | `1.png`, `01.png`, `001.png`, `2.png`, `10.png`, `a1.png`, `A1.png`, `a01.png`, `a2.png`, `a10.png`, `ａ１.png`, `page-2.png`, `page-10.png`, `page_2.png`, `b.PNG`, `b.png.png` (the case-insensitive folder form omits `A1.png`) | natural sort and its ties |
 | `dup-names-4` (ZIP-only) | two members both named `001.png` (IDs 1 and 2), then `sub/001.png` (ID 3), then `002.png` (ID 4) | duplicate member names: listing, resume, bookmarks |
 | `macosx-junk-5` (ZIP-only) | `001.png`–`003.png` plus `__MACOSX/._001.png` (junk bytes), `__MACOSX/001.png` (a valid page, ID 4), `.DS_Store` | default `ExcludeRegexes` |
 | `nested-2x3` | `a/book.zip` and `b/book.zip`, each with `001.png`–`003.png` but different IDs | duplicate archive names, recursion, history keys |
@@ -171,9 +182,11 @@ Every book exists as a folder under `fixtures/oracle/folder/` and as a ZIP under
 }
 ```
 
-`tree_sha256` is the SHA-256 over the sorted `entry\0sha256\n` lines. A trace records the
-SHA-256 of `manifest.json`; a replay refuses a trace whose manifest hash differs from the
-fixtures it generated.
+`tree_sha256` is the SHA-256 over the sorted `entry\0sha256\n` lines for the files physically
+present in the folder, including the inner ZIPs in `nested-2x3`. For nested pages, `entry` joins
+the inner archive path and the member path with `/`. `forms.folder.omitted` records any names
+omitted from the folder form. `pages` follows archive order and includes both duplicate entries
+in `dup-names-4`. A trace and its replay use the SHA-256 of the exact `manifest.json` bytes.
 
 ## 4. Capture mechanics
 
@@ -410,21 +423,38 @@ All under `oracle/capture/`, all untested:
 | `common-setup.json` | Steps every case gets: window size, animation off, machine-readable title, final save and backup. |
 | `seed-profile/UserSetting.json` | The minimal initial settings file. |
 
-Run one case in the guest:
+Open **Windows PowerShell** in the guest. Start with the checked-in smoke case and the contents
+copied in §2. Run the script via `-File` with absolute paths. The output and work directories for
+this case must be fresh.
 
 ```powershell
-C:\oracle\capture\Invoke-OracleRun.ps1 `
-  -Case C:\oracle\cases\divide-reverse-mid-page-rtl.json `
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\oracle\capture\Invoke-OracleRun.ps1 `
+  -Case C:\oracle\cases\smoke-open-even.json `
   -NeeViewDir C:\oracle\NeeView -PackageFile C:\oracle\packages\NeeView46.3.zip `
-  -Fixtures C:\oracle\fixtures -OutRoot C:\oracle\out
+  -Fixtures C:\oracle\fixtures -OutRoot C:\oracle\out -WorkRoot C:\oracle\work
 ```
+
+After the smoke case, rerun the command with `-Case C:\oracle\cases\divide-reverse-mid-page-rtl.json`.
+Copy each output directory and the original `manifest.json` to the Leafturn host. Decode each
+capture from the repository checkout:
+
+```text
+cargo run --locked -p xtask -- oracle-decode <trace-directory> <path-to-manifest.json>
+```
+
+The decoder verifies the manifest fingerprint and every PNG hash in `trace.json` before writing
+`decoded.json`. It emits an array of visible pages per shot in physical screen order, with fields
+`page_id`, `half`, `rotation` and `mirrored`. Keep `trace.json`, `decoded.json`, `shots/`, `initial/`,
+`final/`, `backup.nvzip` and the matching manifest for replay. A failed capture keeps any
+`observations.jsonl` it wrote. Preserve it with the work and output directories while diagnosing,
+then use fresh roots or revert the VM before retrying.
 
 **First session checklist** (resolves the assumptions in section 1 before any trace is kept):
 
-1. Run a one-step case that only opens `even-10.zip`. Confirm no dialog appears, the title reads
-   `LT1|1||001|10|…`, a shot exists and `observations.jsonl` was written.
+1. Run `smoke-open-even`. Confirm no dialog appears, the title log has an entry beginning
+   `LT1|1||`, and `trace.json` records one executed step with a PNG in `shots/`.
 2. Open `final/UserSetting.json`; record the `Format` string and put it in the seed.
-3. Decode the shot; confirm the page ID and that rotation reads 0°.
+3. Decode the shot and confirm page 1, `whole`, 0°, `mirrored: false`.
 4. Run `divide-reverse-mid-page-rtl`; compare title part, file-name part and decoded half.
 5. Record the outcome of each assumption in section 10 of this document, then start the matrix.
 
@@ -478,6 +508,19 @@ The spike F pass row needs the `spread-*`, `divide-*` and `rotate-*` groups. The
 
 ## 9. From trace to test
 
+For command traces, `xtask::oracle::trace::Trace::parse` takes the trace JSON and manifest bytes.
+Import the profile at `trace.initial().dir`, apply `trace.initial().setup`, and call
+`trace.replay(&decoded, |input| …)` with the deserialized `decoded.json`. The callback applies the
+input and returns its command result, settled reader state and visible pages. Replay stops on the
+first difference, naming the 1-based step and field, such as `step 6: visible[0].half differs`.
+Feature tests own the reader adapter and final-profile comparison. Raw-input replay needs its
+own adapter.
+
+[`oracle/samples/divide-reverse-mid-page-rtl`](../../oracle/samples/divide-reverse-mid-page-rtl/)
+uses the checked-in case inputs, generated images and authored observations to exercise this
+entry point. It is harness evidence. Ledger parity credit starts with a Windows capture and a
+successful Leafturn replay.
+
 1. **Replay harness.** A Leafturn test loads `trace.json`, checks the fixture manifest hash,
    imports `initial/` through the NeeView importer (so the importer is under test too), applies
    `initial.setup`, then feeds each `steps[].input`: command steps go to the command table by
@@ -525,8 +568,6 @@ target version, in one reviewed change that lists every behavioural difference.
 
 - No Windows VM, no NeeView 46.3 binary: zero traces exist. The spike F criterion "reference
   traces captured" is **not met**; this document and the scripts are the preparation.
-- No fixture generator yet (section 3 is its specification).
-- No shot decoder yet (section 3.1 is its specification).
 - No real 46.3 backup was available for the "one real backup imported" criterion.
 
 **Open questions the first session must answer** (record the answers here):

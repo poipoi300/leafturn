@@ -1,0 +1,82 @@
+{
+  "s0001_1_p001.png": [
+    {
+      "page_id": 1,
+      "half": "whole",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ],
+  "s0002_1_p002.png": [
+    {
+      "page_id": 2,
+      "half": "whole",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ],
+  "s0003_1_p003.png": [
+    {
+      "page_id": 3,
+      "half": "whole",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ],
+  "s0004_1_p004.png": [
+    {
+      "page_id": 4,
+      "half": "whole",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ],
+  "s0005_1_p005R.png": [
+    {
+      "page_id": 5,
+      "half": "right",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ],
+  "s0006_1_p004.png": [
+    {
+      "page_id": 4,
+      "half": "whole",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ],
+  "s0007_1_p005R.png": [
+    {
+      "page_id": 5,
+      "half": "right",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ],
+  "s0008_1_p005L.png": [
+    {
+      "page_id": 5,
+      "half": "left",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ],
+  "s0009_1_p005R.png": [
+    {
+      "page_id": 5,
+      "half": "right",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ],
+  "s0010_1_p004.png": [
+    {
+      "page_id": 4,
+      "half": "whole",
+      "rotation": 0,
+      "mirrored": false
+    }
+  ]
+}

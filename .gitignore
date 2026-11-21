@@ -1,5 +1,6 @@
 /target
 /ref/
+/fixtures/oracle/
 *.swp
 .DS_Store
 __pycache__/

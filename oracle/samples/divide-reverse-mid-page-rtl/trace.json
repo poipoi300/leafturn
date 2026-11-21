@@ -1,0 +1,624 @@
+{
+  "schema": "leafturn.oracle.trace/1",
+  "id": "divide-reverse-mid-page-rtl",
+  "title": "Single-page mode with divide on: which half shows after reversing direction on the first half of a wide page (right-to-left)",
+  "layer": "command",
+  "reference": {
+    "app": "NeeView",
+    "version": "46.3",
+    "commit": "686a43362dc4b3c9f2ea014240dbba2d0e9fbcaa",
+    "package": {
+      "file": "synthetic",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "type": "Zip",
+      "revision": "synthetic"
+    },
+    "exe_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "host": {
+    "os": "synthetic",
+    "culture": "en-US",
+    "ui_culture": "en-US",
+    "timezone": "UTC",
+    "display": {
+      "width": 1920,
+      "height": 1080,
+      "refresh_hz": 60,
+      "scale_percent": 100
+    }
+  },
+  "fixtures": {
+    "manifest_sha256": "4f239e7b852ee5ecabe7237bf7c013068d6a686bfff1bcfdc2ee20aca5bc6e6b",
+    "books": [
+      "wide-insert-12.zip"
+    ]
+  },
+  "capture": {
+    "tool_sha256": {},
+    "case_sha256": "d7db8edf6cef84195875f900d9066ea456e7510529f490475bd629b913014f01"
+  },
+  "initial": {
+    "dir": "initial",
+    "files": {
+      "UserSetting.json": "8a730680b11d533dbf9e0f1b4cac05eabb5b1e31ed14b5a6e20c024c7db1f929"
+    },
+    "setup": [
+      {
+        "do": "window",
+        "width": 1280,
+        "height": 800
+      },
+      {
+        "do": "config",
+        "path": "View.ScrollDuration",
+        "value": 0
+      },
+      {
+        "do": "config",
+        "path": "View.PageMoveDuration",
+        "value": 0
+      },
+      {
+        "do": "config",
+        "path": "WindowTitle.WindowTitleFormat1",
+        "value": "LT1|{Page}|{Part}|{EntryPath}|{PageMax}|{ViewScale:0.0000}"
+      },
+      {
+        "do": "config",
+        "path": "WindowTitle.WindowTitleFormat2",
+        "value": "LT2|{PageL}|{PartL}|{EntryPathL}|{PageR}|{PartR}|{EntryPathR}|{PageMax}|{ViewScale:0.0000}"
+      },
+      {
+        "do": "config",
+        "path": "BookSettingDefault.PageMode",
+        "value": "SinglePage"
+      },
+      {
+        "do": "config",
+        "path": "BookSettingDefault.BookReadOrder",
+        "value": "RightToLeft"
+      },
+      {
+        "do": "config",
+        "path": "BookSettingDefault.IsSupportedDividePage",
+        "value": true
+      }
+    ]
+  },
+  "steps": [
+    {
+      "phase": "steps",
+      "n": 1,
+      "input": {
+        "do": "command",
+        "name": "LoadAs",
+        "args": [
+          "{fixtures}\\zip\\wide-insert-12.zip"
+        ]
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 0,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\001.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\001.png",
+            "width": 800,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0001_1_p001.png"
+    },
+    {
+      "phase": "steps",
+      "n": 2,
+      "input": {
+        "do": "command",
+        "name": "NextPage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 1,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\002.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\002.png",
+            "width": 800,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0002_1_p002.png"
+    },
+    {
+      "phase": "steps",
+      "n": 3,
+      "input": {
+        "do": "command",
+        "name": "NextPage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 2,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\003.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\003.png",
+            "width": 800,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0003_1_p003.png"
+    },
+    {
+      "phase": "steps",
+      "n": 4,
+      "input": {
+        "do": "command",
+        "name": "NextPage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 3,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\004.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\004.png",
+            "width": 800,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0004_1_p004.png"
+    },
+    {
+      "phase": "steps",
+      "n": 5,
+      "input": {
+        "do": "command",
+        "name": "NextPage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 4,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png",
+            "width": 1600,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0005_1_p005R.png"
+    },
+    {
+      "phase": "steps",
+      "n": 6,
+      "input": {
+        "do": "command",
+        "name": "PrevPage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 3,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\004.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\004.png",
+            "width": 800,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0006_1_p004.png"
+    },
+    {
+      "phase": "steps",
+      "n": 7,
+      "input": {
+        "do": "command",
+        "name": "NextPage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 4,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png",
+            "width": 1600,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0007_1_p005R.png"
+    },
+    {
+      "phase": "steps",
+      "n": 8,
+      "input": {
+        "do": "command",
+        "name": "NextPage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 4,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png",
+            "width": 1600,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0008_1_p005L.png"
+    },
+    {
+      "phase": "steps",
+      "n": 9,
+      "input": {
+        "do": "command",
+        "name": "PrevPage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 4,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\005.png",
+            "width": 1600,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0009_1_p005R.png"
+    },
+    {
+      "phase": "steps",
+      "n": 10,
+      "input": {
+        "do": "command",
+        "name": "PrevPage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": {
+        "book": "{fixtures}\\zip\\wide-insert-12.zip",
+        "page_count": 12,
+        "view": [
+          {
+            "index": 3,
+            "path": "{fixtures}\\zip\\wide-insert-12.zip\\004.png",
+            "raw_path": "{fixtures}\\zip\\wide-insert-12.zip\\004.png",
+            "width": 800,
+            "height": 1200
+          }
+        ],
+        "setting": {
+          "ViewPageSize": 1,
+          "BookReadOrder": "RightToLeft",
+          "IsSupportedDividePage": true,
+          "IsSupportedSingleFirstPage": false,
+          "IsSupportedSingleLastPage": false,
+          "IsSupportedWidePage": true,
+          "IsRecursiveFolder": false,
+          "SortMode": "Entry",
+          "AutoRotate": "None",
+          "BaseScale": 1,
+          "EffectProfileId": 0
+        }
+      },
+      "shot": "s0010_1_p004.png"
+    }
+  ],
+  "events": [],
+  "titles": [],
+  "final": {
+    "dir": "final",
+    "files": {
+      "History.json": "4647be8ed54ac6bfbc5e39acad0d61f4a6b2609728724a770fc8a18434692450",
+      "UserSetting.json": "8a730680b11d533dbf9e0f1b4cac05eabb5b1e31ed14b5a6e20c024c7db1f929"
+    },
+    "backup": "backup.nvzip",
+    "backup_sha256": "baea1d70837649248506d812dc8a316a705cc5701db8290c75b94c5a949fa95f",
+    "finish": [
+      {
+        "phase": "finish",
+        "n": 1,
+        "input": {
+          "do": "command",
+          "name": "SaveSetting"
+        },
+        "executed": true,
+        "error": null,
+        "observe": null,
+        "shot": null
+      },
+      {
+        "phase": "finish",
+        "n": 2,
+        "input": {
+          "do": "command",
+          "name": "ExportBackup",
+          "patch": {
+            "FileName": "{out}\\backup.nvzip"
+          }
+        },
+        "executed": true,
+        "error": null,
+        "observe": null,
+        "shot": null
+      }
+    ]
+  },
+  "setup_log": [
+    {
+      "phase": "setup",
+      "n": 1,
+      "input": {
+        "do": "window",
+        "width": 1280,
+        "height": 800
+      },
+      "executed": true,
+      "error": null,
+      "observe": null,
+      "shot": null
+    },
+    {
+      "phase": "setup",
+      "n": 2,
+      "input": {
+        "do": "config",
+        "path": "View.ScrollDuration",
+        "value": 0
+      },
+      "executed": true,
+      "error": null,
+      "observe": null,
+      "shot": null
+    },
+    {
+      "phase": "setup",
+      "n": 3,
+      "input": {
+        "do": "config",
+        "path": "View.PageMoveDuration",
+        "value": 0
+      },
+      "executed": true,
+      "error": null,
+      "observe": null,
+      "shot": null
+    },
+    {
+      "phase": "setup",
+      "n": 4,
+      "input": {
+        "do": "config",
+        "path": "WindowTitle.WindowTitleFormat1",
+        "value": "LT1|{Page}|{Part}|{EntryPath}|{PageMax}|{ViewScale:0.0000}"
+      },
+      "executed": true,
+      "error": null,
+      "observe": null,
+      "shot": null
+    },
+    {
+      "phase": "setup",
+      "n": 5,
+      "input": {
+        "do": "config",
+        "path": "WindowTitle.WindowTitleFormat2",
+        "value": "LT2|{PageL}|{PartL}|{EntryPathL}|{PageR}|{PartR}|{EntryPathR}|{PageMax}|{ViewScale:0.0000}"
+      },
+      "executed": true,
+      "error": null,
+      "observe": null,
+      "shot": null
+    },
+    {
+      "phase": "setup",
+      "n": 6,
+      "input": {
+        "do": "config",
+        "path": "BookSettingDefault.PageMode",
+        "value": "SinglePage"
+      },
+      "executed": true,
+      "error": null,
+      "observe": null,
+      "shot": null
+    },
+    {
+      "phase": "setup",
+      "n": 7,
+      "input": {
+        "do": "config",
+        "path": "BookSettingDefault.BookReadOrder",
+        "value": "RightToLeft"
+      },
+      "executed": true,
+      "error": null,
+      "observe": null,
+      "shot": null
+    },
+    {
+      "phase": "setup",
+      "n": 8,
+      "input": {
+        "do": "config",
+        "path": "BookSettingDefault.IsSupportedDividePage",
+        "value": true
+      },
+      "executed": true,
+      "error": null,
+      "observe": null,
+      "shot": null
+    }
+  ],
+  "shots": {
+    "s0001_1_p001.png": "ac93266e5e4188ebf35d4dfe68c51152c7ab813cc74e0d7b96c61f4b0c9f1fd8",
+    "s0002_1_p002.png": "75b3d5bfa8af5fbb5f103f16487825b6af3b1ee5080114193b28012e8e397c57",
+    "s0003_1_p003.png": "0d8587c7eb70d8546ba9e7e10d792fb5f60cc30d0726273f753f6c8d432fffbe",
+    "s0004_1_p004.png": "3275d8440924e02350894c5dec6e02ae6500d6883a939e4be95fdabbe41d948d",
+    "s0005_1_p005R.png": "623cdff7ba17a4ef486a34112cfa866a2bde35a7b85a04ed0c73cc05add354cf",
+    "s0006_1_p004.png": "3275d8440924e02350894c5dec6e02ae6500d6883a939e4be95fdabbe41d948d",
+    "s0007_1_p005R.png": "623cdff7ba17a4ef486a34112cfa866a2bde35a7b85a04ed0c73cc05add354cf",
+    "s0008_1_p005L.png": "9eb8e6e5f3764b003468005324206018740e80ccceecbda65177621fcac966ea",
+    "s0009_1_p005R.png": "623cdff7ba17a4ef486a34112cfa866a2bde35a7b85a04ed0c73cc05add354cf",
+    "s0010_1_p004.png": "3275d8440924e02350894c5dec6e02ae6500d6883a939e4be95fdabbe41d948d"
+  },
+  "notes": [
+    "Synthetic harness sample. All step observations and profile state are authored. No NeeView binary ran."
+  ]
+}
