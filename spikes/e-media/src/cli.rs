@@ -102,7 +102,8 @@ fn session(flags: &Flags) -> Result<MediaSession, String> {
             CaptureSink::new(AUDIO, Duration::from_millis(100)).0,
         )),
         name => {
-            isolation::null_sink_index(&isolation::pactl("sinks")?, name)
+            isolation::pactl("sinks")
+                .and_then(|sinks| isolation::null_sink_index(&sinks, name))
                 .map_err(|error| format!("audio sink {name}: {error}"))?;
             Some(Box::new(
                 PulseSink::open(name, "leafturn e-media", AUDIO, Duration::from_millis(100))
