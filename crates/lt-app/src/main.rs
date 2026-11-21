@@ -375,7 +375,7 @@ fn run(path: PathBuf, launch: ReaderLaunch, probe: Option<Probing>) -> ExitCode 
             launch.bind_open(cx);
             let count = probe.as_ref().map_or(1, |probe| probe.windows);
             let opened: Result<Vec<_>, _> = (0..count)
-                .map(|_| open_window(path.clone(), launch.clone(), cx))
+                .map(|_| open_window_with(path.clone(), launch.clone(), probe.is_some(), cx))
                 .collect();
             let windows = match opened {
                 Ok(windows) => windows,
@@ -419,11 +419,28 @@ fn open_window(
     launch: ReaderLaunch,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
+    open_window_with(path, launch, false, cx)
+}
+
+/// Opens a reader window. A probe window keeps drawing at the display rate
+/// while it is not the active window, as the spike B probe did, because a
+/// headless compositor never focuses it and GPUI would cap it at 30 fps.
+fn open_window_with(
+    path: PathBuf,
+    launch: ReaderLaunch,
+    probing: bool,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
     gpui_kit::init(cx);
     let bounds = Bounds::centered(None, size(px(900.0), px(720.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
+        inactive_frame_interval: if probing {
+            None
+        } else {
+            WindowOptions::default().inactive_frame_interval
+        },
         titlebar: Some(TitlebarOptions {
             title: Some(book_open::title(&path).into()),
             ..Default::default()

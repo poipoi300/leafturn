@@ -107,6 +107,12 @@ echo "isolated: pid $app_pid on $runtime ($mode, $windows window(s), $node)"
 "$memwatch" "$app_pid" "$out/memwatch.jsonl" 5 &
 watch_pid=$!
 
+# SHOT_AT=seconds takes one grim capture of each output, for a look at the run.
+if [[ -n ${SHOT_AT:-} ]]; then
+  sleep "$SHOT_AT"
+  for ((i = 1; i <= windows; i++)); do grim -o "HEADLESS-$i" "$out/shot-$i.png" || true; done
+fi
+
 status=0
 wait "$app_pid" || status=$?
 app_pid=

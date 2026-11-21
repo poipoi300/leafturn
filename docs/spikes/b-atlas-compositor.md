@@ -478,14 +478,14 @@ integrated GPU (Ryzen 5 5600G class).
 | Item | Owner | Close when |
 | --- | --- | --- |
 | Run the probe suite on macOS (M1) and Windows (4-core iGPU) | platform owners | C1–C9 measured on both; this report gains two lanes |
-| Exposure p95 at two 4K windows (177 ms) | renderer owner | an adaptive upload cap and decode allowance meet 150 ms at 4K in `churn-4k` |
-| RSS drifts about 1 MiB/min during churn | renderer owner | a 60-minute churn with GPUI tracing off shows a flat RSS, or a heap profile finds the source |
+| Exposure p95 at two 4K windows (177 ms) | renderer owner | an adaptive upload cap and decode allowance meet 150 ms at 4K in `churn-4k`. **Phase 1 (#33):** the shared, time-paced cap is in; through the reader on a real TIFF the 4K churn still misses (182–234 ms), and the ceiling is not the atlas: see [atlas-budget](../atlas-budget/README.md), tracked in #103 |
+| RSS drifts about 1 MiB/min during churn | renderer owner | a 60-minute churn with GPUI tracing off shows a flat RSS, or a heap profile finds the source. **Closed on Linux (#33):** the hour shows a plateau at 372–446 MiB; macOS and Windows in #104 |
 | RSS duplicates atlas-resident sprites, because `RenderImage` keeps its bytes | renderer owner | an upstream GPUI API that uploads from a callback or releases CPU bytes, or the budget split recorded in §4.4 |
 | The atlas filters in gamma space (`Bgra8Unorm`) | renderer owner | rung-2 refine is the quality path; or upstream an sRGB atlas option |
 | 16 MP "readable ≤ 350 ms" on the reference CPU | spike C | scaled or region JPEG decode measured; or a preview level ≥ 1024 px |
 | Full-resolution rung-2 or rung-3 frames exceed the 8 MiB upload cap | renderer owner | a separate allowance for compositor frames, measured at 1440p |
 | GPUI throttles inactive windows to 30 fps by default | UI owner | decide per window kind; the probe runs with the limit off |
-| Live level-1 seams use the checkerboard, which is flat at level 1 | renderer owner | the probe's `seams` scenario takes the scene pattern and `seams-live` reports level 1 at 125% and 150% |
+| Live level-1 seams use the checkerboard, which is flat at level 1 | renderer owner | the probe's `seams` scenario takes the scene pattern and `seams-live` reports level 1 at 125% and 150%. **Headless (#33):** `Pattern::Checker2px` is visible at level 1 and `seams.rs` and the reader test cover 125% and 150%; the live capture is still open |
 | CBZ/CBR on screen on Wayland in week one (template kill test) | Phase 1 owner | a CBZ and a CBR page drawn through this page element from spike C's providers |
 | Rerun on every Kit upgrade (PLAN §13) | release owner | `run-suite.sh`, the seam test and the mask characterisation test pass on the new pin |
 
