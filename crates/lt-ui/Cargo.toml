@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 gpui-kit.workspace = true
 async-channel = "2.5"
+futures-lite = "2.6"
+lt-sched = { path = "../lt-sched", version = "0.1.0" }
 image.workspace = true
 lt-command = { path = "../lt-command", version = "0.1.0" }
 lt-core.workspace = true

@@ -367,3 +367,37 @@ fn facing_pages_share_height_and_fit_as_a_single_frame() {
     assert_eq!(single.scale, 2.0);
     assert!(second.is_none());
 }
+
+#[test]
+fn remapping_an_occurrence_preserves_its_divided_half() {
+    let book = BookSetting {
+        divide_page: true,
+        ..BookSetting::default()
+    };
+    let count = NonZeroUsize::new(4).unwrap();
+    let approached = FrameAnchor::from_edge(0, Turn::Previous);
+    let resolve = |anchor| {
+        PageFrame::resolve(anchor, count, &book, FrameConfig::default(), |_| {
+            Some((800, 400))
+        })
+        .unwrap()
+    };
+    let first = resolve(approached)
+        .placements(book.read_order)
+        .next()
+        .unwrap();
+    let mapped = resolve(approached.with_index(2))
+        .placements(book.read_order)
+        .next()
+        .unwrap();
+    assert_eq!(mapped.index, 2);
+    assert_eq!(mapped.portion, first.portion);
+    assert_ne!(
+        mapped.portion,
+        resolve(FrameAnchor::at(2))
+            .placements(book.read_order)
+            .next()
+            .unwrap()
+            .portion
+    );
+}

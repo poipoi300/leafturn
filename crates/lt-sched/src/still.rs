@@ -69,6 +69,8 @@ pub enum Device {
     Local(u64),
     /// Seek-sensitive mount or solid group.
     Serial(u64),
+    /// CPU-only work which consumes no filesystem read permit.
+    Memory,
 }
 
 impl Device {
@@ -76,6 +78,7 @@ impl Device {
         match self {
             Self::Local(_) => 2,
             Self::Serial(_) => 1,
+            Self::Memory => 4,
         }
     }
 }
@@ -648,6 +651,33 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             });
         }
         None
+    }
+
+    /// Rejects a foreground job pinned out of the budget when no executions
+    /// remain to free credit. Call after dispatch has exhausted runnable work.
+    pub fn reject_pinned(&mut self, now: Duration) -> Option<(K, Vec<Subscriber>)> {
+        if !self.active.is_empty() {
+            return None;
+        }
+        let row = self.jobs.iter().position(|job| {
+            job.subscribers.iter().any(|interest| {
+                let demand = &interest.demand;
+                demand.group.foreground()
+                    && demand.earliest <= now
+                    && demand
+                        .after
+                        .iter()
+                        .all(|key| self.cache_index.contains_key(key))
+            })
+        })?;
+        let job = self.remove_job(row);
+        Some((
+            job.key,
+            job.subscribers
+                .into_iter()
+                .map(|interest| interest.id)
+                .collect(),
+        ))
     }
 
     /// Retires an execution exactly once and publishes only to its current

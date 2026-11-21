@@ -29,17 +29,31 @@ const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 #[derive(Debug)]
 pub struct PngProvider {
     info: ProviderInfo,
+    reader: bool,
 }
 
 impl Default for PngProvider {
     fn default() -> Self {
         Self {
+            reader: false,
             info: ProviderInfo {
                 id: "org.leafturn.png".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 media: vec![MediaClass::Still],
                 extensions: vec!["png".into()],
             },
+        }
+    }
+}
+
+impl PngProvider {
+    /// Builds the preview reader provider. The reader uses pixel density and
+    /// alpha metadata and does not request text or an ICC transform.
+    #[must_use]
+    pub fn reader() -> Self {
+        Self {
+            reader: true,
+            ..Self::default()
         }
     }
 }
@@ -72,7 +86,7 @@ impl FormatProvider for PngProvider {
             return Err(ProviderError::Unsupported);
         }
         let (description, pixel_aspect) = {
-            let reader = bounded_reader(&*source, None)?;
+            let reader = bounded_reader(&*source, None, self.reader)?;
             let info = reader.info();
             let alpha = if info.color_type.samples() == 4
                 || info.color_type == ColorType::GrayscaleAlpha
@@ -108,6 +122,7 @@ impl FormatProvider for PngProvider {
         };
         Ok(Box::new(PngSession {
             source,
+            reader: self.reader,
             description,
             pixel_aspect,
         }))
@@ -136,8 +151,15 @@ fn decoder(source: &dyn ByteSource) -> Decoder<SourceReader<'_>> {
 fn bounded_reader(
     source: &dyn ByteSource,
     expected: Option<(u32, u32)>,
+    reader: bool,
 ) -> Result<png::Reader<SourceReader<'_>>, ProviderError> {
     let mut decoder = decoder(source);
+    if reader {
+        // Enforce the reader's parser allowance before reading metadata.
+        decoder.set_limits(png::Limits { bytes: 1 << 20 });
+        decoder.set_ignore_iccp_chunk(true);
+        decoder.set_ignore_text_chunk(true);
+    }
     let header = decoder.read_header_info().map_err(map_error)?;
     if header.width > 16_384
         || header.height > 16_384
@@ -171,6 +193,7 @@ fn map_error(error: DecodingError) -> ProviderError {
 }
 
 struct PngSession {
+    reader: bool,
     source: Box<dyn ByteSource>,
     description: Description,
     pixel_aspect: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
@@ -213,7 +236,7 @@ impl Session for PngSession {
             request.target,
             MAX_RGBA_PIXELS * 4,
         )?;
-        let mut reader = bounded_reader(&*self.source, Some((width, height)))?;
+        let mut reader = bounded_reader(&*self.source, Some((width, height)), self.reader)?;
         let (color, depth) = reader.output_color_type();
         let samples = match (color, depth) {
             (ColorType::Rgba, BitDepth::Eight) => 4,

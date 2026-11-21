@@ -18,20 +18,37 @@ const MAX_DECODE_BYTES: u64 = 64 << 20;
 const MAX_METADATA_BYTES: usize = 1 << 20;
 
 /// The built-in raster decoder. PNG has its own streaming provider.
-pub struct ImageProvider(ProviderInfo);
+pub struct ImageProvider {
+    info: ProviderInfo,
+    reader: bool,
+}
 
 impl Default for ImageProvider {
     fn default() -> Self {
-        Self(ProviderInfo {
-            id: "org.leafturn.image".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            media: vec![MediaClass::Still],
-            extensions: [
-                "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "ico", "dds", "qoi",
-            ]
-            .map(String::from)
-            .into(),
-        })
+        Self {
+            reader: false,
+            info: ProviderInfo {
+                id: "org.leafturn.image".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                media: vec![MediaClass::Still],
+                extensions: [
+                    "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "ico", "dds", "qoi",
+                ]
+                .map(String::from)
+                .into(),
+            },
+        }
+    }
+}
+
+impl ImageProvider {
+    /// Builds the still reader provider without copying unused ICC metadata.
+    #[must_use]
+    pub fn reader() -> Self {
+        Self {
+            reader: true,
+            ..Self::default()
+        }
     }
 }
 
@@ -51,7 +68,7 @@ fn format(head: &[u8]) -> Option<ImageFormat> {
 
 impl FormatProvider for ImageProvider {
     fn info(&self) -> &ProviderInfo {
-        &self.0
+        &self.info
     }
 
     fn probe(&mut self, head: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
@@ -76,7 +93,11 @@ impl FormatProvider for ImageProvider {
                 let dimensions = decoder.dimensions();
                 let working = webp_working_set(dimensions, decoder.is_animated())?;
                 let orientation = orientation(decoder.exif_metadata().map_err(webp_error)?);
-                let profile = decoder.icc_profile().map_err(webp_error)?;
+                let profile = if self.reader {
+                    None
+                } else {
+                    decoder.icc_profile().map_err(webp_error)?
+                };
                 describe(
                     dimensions,
                     working,
@@ -100,7 +121,11 @@ impl FormatProvider for ImageProvider {
                 } else {
                     orientation(decoder.exif_metadata().map_err(image_error)?)
                 };
-                let profile = decoder.icc_profile().map_err(image_error)?;
+                let profile = if self.reader {
+                    None
+                } else {
+                    decoder.icc_profile().map_err(image_error)?
+                };
                 describe(
                     dimensions,
                     bytes * 2

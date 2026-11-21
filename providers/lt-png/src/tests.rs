@@ -337,3 +337,51 @@ fn a_full_png_decode_checks_expansion_before_reserving_the_frame() {
         Err(ProviderError::LimitExceeded(Limit::OutputBytes))
     );
 }
+
+#[test]
+fn the_reader_skips_large_profiles_while_preserving_pixel_metadata() {
+    use std::borrow::Cow;
+
+    let mut bytes = Vec::new();
+    let mut info = png::Info::with_size(1, 1);
+    info.color_type = ColorType::Rgba;
+    info.icc_profile = Some(Cow::Owned(vec![42; 2 << 20]));
+    info.pixel_dims = Some(png::PixelDimensions {
+        xppu: 2,
+        yppu: 3,
+        unit: png::Unit::Meter,
+    });
+    let mut writer = png::Encoder::with_info(&mut bytes, info)
+        .unwrap()
+        .write_header()
+        .unwrap();
+    writer.write_image_data(&[1, 2, 3, 4]).unwrap();
+    writer.finish().unwrap();
+
+    let mut reader = PngProvider::reader()
+        .open(Memory::boxed(bytes.clone()))
+        .unwrap();
+    let description = reader.describe().unwrap();
+    assert!(description.icc_profile.is_none());
+    assert_eq!(
+        reader.pixel_aspect().map(|(w, h)| (w.get(), h.get())),
+        Some((3, 2))
+    );
+    let contract = OutputContract::for_request(&description, 0, DecodeTarget::Full, 4).unwrap();
+    let mut sink = FrameBuf::new(contract);
+    reader
+        .decode(
+            &DecodeRequest {
+                index: 0,
+                target: DecodeTarget::Full,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(sink.finish().unwrap().pixels, [1, 2, 3, 4]);
+    let mut complete = PngProvider::default().open(Memory::boxed(bytes)).unwrap();
+    assert_eq!(
+        complete.describe().unwrap().icc_profile.unwrap().len(),
+        2 << 20
+    );
+}

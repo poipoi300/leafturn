@@ -511,3 +511,77 @@ fn a_rejected_retarget_drops_the_old_foreground_priority() {
     ));
     assert!(table.dispatch(Duration::ZERO).is_none());
 }
+
+#[test]
+fn pinned_budget_refuses_a_replacement_without_waiting_forever() {
+    let mut table = Table::new(Limits {
+        bytes: 24 * MIB,
+        decoded: 9 * MIB,
+        ..Limits::default()
+    });
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    request(&mut table, reader, 0, Group::VisiblePreview, vec![]);
+    let mut clock = Clock::default();
+    let job = table.dispatch(clock.0).unwrap();
+    let fallback = finish(&mut table, &mut clock, job).value.unwrap();
+    request(&mut table, reader, 1, Group::VisiblePreview, vec![]);
+    assert!(table.dispatch(clock.0).is_none());
+    assert_eq!(table.reject_pinned(clock.0), Some((1, vec![reader])));
+    assert_eq!(*fallback, 0);
+    assert_eq!(table.charged_bytes(), 5 * MIB);
+    drop(fallback);
+    request(&mut table, reader, 1, Group::VisiblePreview, vec![]);
+    assert_eq!(table.dispatch(clock.0).unwrap().key, 1);
+}
+
+#[test]
+fn measured_p90_slack_precedes_the_earlier_raw_deadline() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    let mut clock = Clock::default();
+    table.advance(reader);
+    let add = |table: &mut Table, key, service, deadline| {
+        table.subscribe(
+            reader,
+            key,
+            Demand {
+                group: Group::VisiblePreview,
+                deadline,
+                earliest: Duration::ZERO,
+                after: vec![],
+                distance: 0,
+            },
+            Work {
+                data: key,
+                device: Device::Local(1),
+                service,
+                cpu: 1,
+                bytes: Bytes {
+                    input: 1,
+                    scratch: 1,
+                    output: 1,
+                },
+            },
+        )
+    };
+    for key in 0..18 {
+        add(&mut table, key, 1, clock.0);
+        let work = table.dispatch(clock.0).unwrap();
+        let took = if key < 2 {
+            1_000
+        } else if key < 15 {
+            5
+        } else {
+            70
+        };
+        table.complete(work.attempt, clock.tick(took), Some((key, 1)));
+    }
+    assert_eq!(
+        table.service[&(Device::Local(1), 1)].p90(),
+        Duration::from_millis(70)
+    );
+    add(&mut table, 100, 1, clock.0 + Duration::from_millis(60));
+    add(&mut table, 101, 0, clock.0 + Duration::from_millis(45));
+    assert_eq!(table.dispatch(clock.0).unwrap().key, 100);
+}

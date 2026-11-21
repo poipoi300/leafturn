@@ -67,6 +67,9 @@ pub enum BookError {
     /// An archive has no entries with an installed still-image extension.
     #[error("the archive has no supported image pages")]
     Empty,
+    /// The provider needs a larger scratch lease before pixel decode.
+    #[error("decode needs {0} bytes of scratch memory")]
+    ScratchRequired(u64),
     /// The source changed while it was being read.
     #[error("the source changed since listing")]
     Changed,

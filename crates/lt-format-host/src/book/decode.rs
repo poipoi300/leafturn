@@ -307,8 +307,11 @@ impl PageDecode {
             DecodeTarget::Full
         };
         let scratch_bytes = description.peak_working_set;
-        if scratch_bytes > budget.scratch.min(WORKING_BYTES) {
+        if scratch_bytes > WORKING_BYTES {
             return Err(ProviderError::LimitExceeded(Limit::Memory).into());
+        }
+        if scratch_bytes > budget.scratch {
+            return Err(BookError::ScratchRequired(scratch_bytes));
         }
         if native_bytes > FRAME_BYTES {
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
