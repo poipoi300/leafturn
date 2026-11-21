@@ -129,6 +129,27 @@ impl Compositor {
         self.drop_retired(window);
     }
 
+    /// What is on screen: the composite's identity, and whether the pending
+    /// scene has settled to full resolution.
+    #[cfg(test)]
+    pub fn presented(&self) -> (Option<usize>, bool) {
+        (
+            self.shown
+                .as_ref()
+                .map(|(_, image)| Arc::as_ptr(image) as usize),
+            self.refinement.settled,
+        )
+    }
+
+    /// The source of the scene the composite is being made for.
+    #[cfg(test)]
+    pub fn scene_source(&self) -> Option<Arc<dyn lt_raster::source::SpriteSource>> {
+        self.scene
+            .as_ref()
+            .and_then(|scene| scene.layers.first())
+            .map(|layer| layer.source.clone())
+    }
+
     pub fn request(&mut self, next: Scene, window: &mut Window, cx: &mut Context<ReaderView>) {
         self.drop_retired(window);
         if self
@@ -165,17 +186,42 @@ impl Compositor {
                 })
                 .await;
             let _ = reader.update(cx, |reader, cx| {
-                let compositor = &mut reader.transforms.compositor;
-                if compositor.refinement.finish(generation) {
-                    compositor.retired = compositor
-                        .shown
-                        .replace((extent, image))
-                        .map(|(_, old)| old);
-                }
+                reader
+                    .transforms
+                    .compositor
+                    .install(generation, extent, image);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Presents a finished composite, unless the view it was made for has
+    /// since changed. Returns whether it was presented.
+    fn install(&mut self, generation: u64, extent: Rect, image: Arc<RenderImage>) -> bool {
+        let current = self.refinement.finish(generation);
+        if current {
+            self.retired = self.shown.replace((extent, image)).map(|(_, old)| old);
+        }
+        current
+    }
+
+    /// The generation a response must carry to be presented.
+    #[cfg(test)]
+    pub fn generation(&self) -> u64 {
+        self.refinement.generation
+    }
+
+    /// The extent of the composite on screen.
+    #[cfg(test)]
+    pub fn extent(&self) -> Option<Rect> {
+        self.shown.as_ref().map(|(extent, _)| *extent)
+    }
+
+    /// Delivers a response, as the background job does.
+    #[cfg(test)]
+    pub fn deliver(&mut self, generation: u64, extent: Rect, image: Arc<RenderImage>) -> bool {
+        self.install(generation, extent, image)
     }
 
     pub fn image(&self, clip: Rect) -> Option<impl gpui_kit::IntoElement> {

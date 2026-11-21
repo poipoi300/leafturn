@@ -82,7 +82,7 @@ impl FrameAnchor {
 }
 
 /// Portion of the oriented source shown by a placement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PagePortion {
     /// The entire page.
     Whole,

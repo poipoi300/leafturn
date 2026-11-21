@@ -1228,6 +1228,47 @@ tests = [
 ]
 
 [[rules]]
+ids = [
+    "cmd.ViewScrollUp", "cmd.ViewScrollDown", "cmd.ViewScrollLeft", "cmd.ViewScrollRight",
+    "cmd.ViewScaleUp", "cmd.ViewScaleDown", "cmd.ViewReset",
+]
+tests = [
+    "test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds",
+    "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages",
+    "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles",
+]
+
+[[rules]]
+ids = ["cmd.PrevScrollPage", "cmd.NextScrollPage"]
+tests = [
+    "test:lt-core::smart_scroll_turns_only_after_reaching_the_page_edge",
+    "test:lt-core::held_scrolls_wait_at_line_and_page_breaks",
+    "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages",
+    "test:lt-ui::wheel_notches_scroll_pages_and_the_right_button_zooms",
+]
+
+[[rules]]
+ids = [
+    "cfg.View.ScaleCenter", "cfg.View.IsKeepScale", "cfg.View.IsKeepScaleBooks",
+    "cfg.View.ViewHorizontalOrigin", "cfg.View.ViewVerticalOrigin",
+    "cfg.View.ViewOriginCenterRatio", "cfg.View.MovementConstraint",
+    "cfg.View.IsKeepPageTransform",
+]
+tests = [
+    "test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds",
+    "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books",
+    "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults",
+]
+
+[[rules]]
+ids = ["cfg.View.ScrollDuration", "cfg.View.PageMoveType", "cfg.View.PageMoveDuration"]
+tests = [
+    "test:lt-core::scroll_and_page_move_durations_are_independent_and_follow_reduced_motion",
+    "test:lt-ui::scrolls_glide_and_page_moves_slide_for_their_own_durations",
+    "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults",
+]
+
+[[rules]]
 ids = ["cmd.ViewScaleStretch", "cfg.View.IsScaleStretchTracking"]
 tests = [
     "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection",

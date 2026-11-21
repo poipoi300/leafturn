@@ -5098,6 +5098,7 @@ version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5215,6 +5216,7 @@ dependencies = [
  "lt-core",
  "lt-format-api",
  "lt-format-host",
+ "lt-platform",
  "lt-raster",
  "lt-sched",
  "lt-theme",

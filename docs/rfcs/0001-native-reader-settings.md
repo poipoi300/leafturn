@@ -41,6 +41,22 @@ with zero disabling snap. `IsKeepAngle`, `IsKeepAngleBooks`, `IsKeepFlip`,
 `IsKeepFlipBooks`, `AllowFileContentAutoRotate` and `IsRotateStretchEnabled` are
 booleans. The direction comes from the resolved `BookSetting.AutoRotate` value.
 
+[#29](https://github.com/poipoi300/leafturn/issues/29) adds pan and zoom keys to
+the same `View` table, again optional. `ScaleCenter` takes the same values as
+`RotateCenter`. `IsKeepScale`, `IsKeepScaleBooks` and `IsKeepPageTransform` are
+booleans. `ViewHorizontalOrigin` accepts `Center`, `Left`, `Right`,
+`DirectionDependent`, `BindingDirectionDependent`, `CenterOrLeft`,
+`CenterOrRight`, `CenterOrDirectionDependent` and
+`CenterOrBindingDirectionDependent`. `ViewVerticalOrigin` accepts `Center`,
+`Top`, `Bottom`, `DirectionDependent`, `CenterOrTop`, `CenterOrBottom` and
+`CenterOrDirectionDependent`. `ViewOriginCenterRatio` must be finite and
+positive. `MovementConstraint` accepts `None`, `LimitToScreen`,
+`LockUntilResized` and `Snap`. `ScrollDuration` and `PageMoveDuration` are
+finite, non-negative seconds, and `PageMoveType` accepts `Scroll` and `Fade`.
+The baselines are NeeView 46.3's: the view centre, no retention,
+`CenterOrDirectionDependent` on both axes, ratio 1, `LockUntilResized`, 0.2 s
+scrolls and instant page changes.
+
 At the settings boundary for opening a book, pass the resolved template, current
 values, optional remembered book values and the recursion hint to
 `BookSettingPolicy::mix`. Callers record current values after a successful

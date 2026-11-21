@@ -1,15 +1,47 @@
+use std::time::{Duration, Instant};
+
 use gpui_kit::{Context, Window};
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::{
     book_setting::BookSetting,
-    geom::{Point, Rect},
+    geom::{Affine, Point, Rect},
     page_order::{PageHandle, PageRequest},
-    spread::PagePlacement,
-    view_transform::{FlipAxis, TransformCenter, TransformPreferences, ViewTransform},
+    pan_zoom::{Geometry, Glide, PanZoom, ViewContext, WheelNotches},
+    reading::Turn,
+    spread::{PagePlacement, PagePortion},
+    stretch::FittedPage,
+    view_transform::{FlipAxis, PageMemory, TransformCenter, TransformPreferences, ViewTransform},
 };
 use lt_raster::compose::Filter;
 
 use super::{LoadedFrame, ReaderOptions, ReaderView, compositor::Compositor};
+
+/// Identity of a frame for per-page transform retention: its first page, and
+/// which half of it a divided page shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum FrameKey {
+    Handle(PageHandle, PagePortion),
+    Index(usize, PagePortion),
+}
+
+/// The frame as last placed, from which the content rectangle follows any
+/// later pan or zoom without waiting for the next render.
+#[derive(Clone, Copy)]
+struct Placed {
+    /// Bounds of the frame at the placed zoom and zero displacement.
+    unmoved: Rect,
+    centre: Point,
+    scale: f64,
+    canvas: Rect,
+}
+
+/// Which mouse buttons are held, for wheel chords.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Buttons {
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
+}
 
 pub(super) struct Transforms {
     pub preferences: TransformPreferences,
@@ -18,7 +50,31 @@ pub(super) struct Transforms {
     pub filter: Filter,
     pub centres: Option<(Rect, Point)>,
     pub compositor: Compositor,
+    /// Origin following, scroll lock and scroll pacing of the visible frame.
+    pub pan_zoom: PanZoom,
+    /// Zoom, angle and flips of pages the reader has left.
+    pub memory: PageMemory<FrameKey>,
+    /// Direction of the latest frame move, for the origin of the next frame.
+    pub turn: Turn,
+    /// Content and canvas as last placed. Commands act on this.
+    pub geometry: Option<Geometry>,
+    /// The canvas the last placement used, to detect a resize.
+    pub canvas: Option<Rect>,
+    /// How far the drawn offset lags behind the logical one after a scroll.
+    pub glide: Glide,
+    /// How far an incoming frame still has to slide.
+    pub slide: Glide,
+    pub wheel: WheelNotches,
+    pub buttons: Buttons,
+    /// A scroll asked for a turn that has not been published yet. Until it
+    /// is, the visible frame is the one that ended, so nothing scrolls it.
+    pub awaiting_turn: bool,
+    /// A rotation or flip must be kept inside the view when next placed.
+    snap_pending: bool,
+    placed: Option<Placed>,
+    epoch: Instant,
     frame_pages: Vec<(PagePlacement, Option<PageHandle>)>,
+    frame_key: Option<FrameKey>,
 }
 
 impl Transforms {
@@ -30,11 +86,32 @@ impl Transforms {
             filter: Filter::Bilinear,
             centres: None,
             compositor: Compositor::default(),
+            pan_zoom: PanZoom::new(&options.transforms, Duration::ZERO),
+            memory: PageMemory::default(),
+            turn: Turn::Next,
+            geometry: None,
+            canvas: None,
+            glide: Glide::default(),
+            slide: Glide::default(),
+            wheel: WheelNotches::default(),
+            buttons: Buttons::default(),
+            awaiting_turn: false,
+            snap_pending: false,
+            placed: None,
+            epoch: Instant::now(),
             frame_pages: Vec::new(),
+            frame_key: None,
         }
     }
 
-    pub fn apply_frame(&mut self, loaded: &LoadedFrame, window: &mut Window) {
+    /// Time since the reader opened, the clock of every glide and pause.
+    pub fn now(&self) -> Duration {
+        self.epoch.elapsed()
+    }
+
+    /// Follows a newly published frame, returning whether it is a different
+    /// frame from the visible one.
+    pub fn apply_frame(&mut self, loaded: &LoadedFrame, window: &mut Window) -> bool {
         let frame_pages: Vec<_> = loaded
             .pages
             .iter()
@@ -59,15 +136,157 @@ impl Transforms {
                         }
                 },
             );
+        // The first page in book order, not the leftmost on screen: a
+        // right-to-left spread paints its pages in the other order.
+        let key = frame_pages
+            .iter()
+            .min_by_key(|(placement, _)| placement.index)
+            .map(|(placement, handle)| match handle {
+                Some(handle) => FrameKey::Handle(*handle, placement.portion),
+                None => FrameKey::Index(placement.index, placement.portion),
+            });
         self.frame_pages = frame_pages;
         if !same_frame {
-            self.manual.change_frame(self.preferences, false);
+            let preferences = self.preferences;
+            if let Some(left) = self.frame_key.take() {
+                self.memory.leave(left, self.manual, preferences);
+            }
+            self.manual.change_frame(preferences, false);
+            if let Some(key) = key {
+                self.memory.arrive(&key, &mut self.manual, preferences);
+            }
+            self.frame_key = key;
+            self.pan_zoom.begin_frame(&preferences);
+            self.glide.cancel();
+            self.slide.cancel();
+            self.placed = None;
+            self.geometry = None;
+            self.canvas = None;
             self.centres = None;
             self.compositor.clear(window);
         } else {
             // A new publication can change the sampled source even when the
             // page occurrence stays the same. Keep its last presented pixels.
             self.compositor.source_changed();
+        }
+        !same_frame
+    }
+
+    /// Whether a glide is still moving what is drawn.
+    pub fn is_gliding(&self) -> bool {
+        let now = self.now();
+        self.glide.is_active(now) || self.slide.is_active(now)
+    }
+
+    /// The content rectangle after the commands since the last placement.
+    pub fn refresh_geometry(&mut self) {
+        let (Some(placed), Some(_)) = (self.placed, self.geometry) else {
+            return;
+        };
+        let rate = self.manual.scale() / placed.scale;
+        let offset = self.manual.offset();
+        let c = placed.centre;
+        let about = |v: f64, c: f64| c + (v - c) * rate;
+        let content = Rect::new(
+            about(placed.unmoved.min.x, c.x) + offset.x,
+            about(placed.unmoved.min.y, c.y) + offset.y,
+            about(placed.unmoved.max.x, c.x) + offset.x,
+            about(placed.unmoved.max.y, c.y) + offset.y,
+        );
+        self.geometry = Some(Geometry {
+            content,
+            view: placed.canvas,
+        });
+    }
+
+    /// Places the frame in the canvas: follows the origin while the frame is
+    /// anchored, keeps a resized frame in view, records the geometry commands
+    /// act on, and returns the map to draw, which lags behind the logical
+    /// offset while a glide runs.
+    pub fn place(
+        &mut self,
+        centre: Point,
+        automatic: f64,
+        canvas: Rect,
+        fits: [Option<FittedPage>; 2],
+    ) -> Affine {
+        let preferences = self.preferences;
+        let order = self.book.read_order;
+        let flat = self
+            .manual
+            .with_offset(Point::default())
+            .map(centre, automatic);
+        let unmoved = fits
+            .into_iter()
+            .flatten()
+            .map(|fitted| flat.map_rect_bounds(&fitted.destination))
+            .reduce(|left, right| left.union(&right))
+            .unwrap_or(canvas);
+        let geometry = |manual: &ViewTransform| {
+            let offset = manual.offset();
+            Geometry {
+                content: unmoved.translate(offset.x, offset.y),
+                view: canvas,
+            }
+        };
+        self.placed = Some(Placed {
+            unmoved,
+            centre,
+            scale: self.manual.scale(),
+            canvas,
+        });
+        let context = ViewContext {
+            preferences: &preferences,
+            order,
+            geometry: geometry(&self.manual),
+        };
+        if self.pan_zoom.settle(context, self.turn, &mut self.manual) {
+            self.glide.cancel();
+        }
+        if std::mem::take(&mut self.snap_pending) {
+            let context = ViewContext {
+                geometry: geometry(&self.manual),
+                ..context
+            };
+            self.pan_zoom.snap(context, &mut self.manual);
+        }
+        let resized = self.canvas.replace(canvas).is_some_and(|old| old != canvas);
+        let snapped = resized && {
+            let moved = geometry(&self.manual);
+            self.pan_zoom.resized(&mut self.manual, moved)
+        };
+        if snapped {
+            self.glide.cancel();
+        }
+        self.geometry = (!self.awaiting_turn).then(|| geometry(&self.manual));
+        let now = self.now();
+        let (lag, slide) = (self.glide.residual(now), self.slide.residual(now));
+        let offset = self.manual.offset();
+        self.manual
+            .with_offset(Point::new(
+                offset.x - lag.x - slide.x,
+                offset.y - lag.y - slide.y,
+            ))
+            .map(centre, automatic)
+    }
+
+    /// A reset replaces a Snap that a rotation or flip left to the next
+    /// placement, as upstream adjusts at the flip and clears afterwards.
+    pub fn discard_pending_snap(&mut self) {
+        self.snap_pending = false;
+    }
+
+    /// A rotation or flip moved the frame. Fitting again follows the origin,
+    /// and anything else leaves the frame where the pivot put it.
+    pub fn turned(&mut self, refit: bool) {
+        self.glide.cancel();
+        self.snap_pending = true;
+        self.pan_zoom.unlock();
+        if refit {
+            self.manual.recenter();
+            self.pan_zoom.reanchor();
+        } else {
+            self.pan_zoom.detach();
         }
     }
 
@@ -141,8 +360,8 @@ impl ReaderView {
                     frame,
                     pivot,
                 );
+                transforms.turned(stretch);
                 if stretch {
-                    transforms.manual.recenter();
                     self.sizing.refit_requested = true;
                 }
             }
@@ -161,7 +380,11 @@ impl ReaderView {
                     ToggleMode::Off => false,
                 };
                 let pivot = transforms.pivot(preferences.flip_center, view, frame, window);
+                let changed = enabled != transforms.manual.flipped(axis);
                 transforms.manual.flip(axis, enabled, frame, pivot);
+                if changed {
+                    transforms.turned(false);
+                }
             }
             _ => return false,
         }
@@ -177,9 +400,17 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         let transforms = &mut self.transforms;
-        transforms
-            .manual
-            .change_preferences(transforms.preferences, preferences);
+        let previous = transforms.preferences;
+        transforms.manual.change_preferences(previous, preferences);
+        if previous.keep_scale != preferences.keep_scale {
+            transforms.memory.clear_scale();
+        }
+        if previous.keep_angle != preferences.keep_angle {
+            transforms.memory.clear_angle();
+        }
+        if previous.keep_flip != preferences.keep_flip {
+            transforms.memory.clear_flip();
+        }
         transforms.preferences = preferences;
         cx.notify();
     }
@@ -202,8 +433,9 @@ impl ReaderView {
                     90.0
                 };
                 self.transforms.manual.rotate_quarter(step, frame);
-                if self.transforms.preferences.rotate_stretch_enabled {
-                    self.transforms.manual.recenter();
+                let stretch = self.transforms.preferences.rotate_stretch_enabled;
+                self.transforms.turned(stretch);
+                if stretch {
                     self.sizing.refit_requested = true;
                 }
                 cx.notify();

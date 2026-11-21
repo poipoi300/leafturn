@@ -2,6 +2,7 @@ use lt_core::book_setting::{
     AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
     SelectMode,
 };
+use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
@@ -158,12 +159,21 @@ fn validate_book(table: &'static str, values: &BookSetting) -> Result<(), Settin
 }
 
 fn validate_view(values: TransformPreferences) -> Result<(), SettingIssue> {
-    if values.angle_frequency.is_finite() && values.angle_frequency >= 0.0 {
+    let finite = |value: f64| value.is_finite();
+    let reason = if !(finite(values.angle_frequency) && values.angle_frequency >= 0.0) {
+        "AngleFrequency must be finite and non-negative"
+    } else if !(finite(values.view_origin_center_ratio) && values.view_origin_center_ratio > 0.0) {
+        "ViewOriginCenterRatio must be finite and positive"
+    } else if !(finite(values.scroll_duration) && values.scroll_duration >= 0.0) {
+        "ScrollDuration must be finite and non-negative"
+    } else if !(finite(values.page_move_duration) && values.page_move_duration >= 0.0) {
+        "PageMoveDuration must be finite and non-negative"
+    } else {
         return Ok(());
-    }
+    };
     Err(SettingIssue::InvalidValue {
         table: VIEW,
-        reason: "AngleFrequency must be finite and non-negative".into(),
+        reason: reason.into(),
     })
 }
 
@@ -401,6 +411,70 @@ struct TransformPreferencesDef {
     rotate_stretch_enabled: bool,
     #[serde(rename = "AutoRotatePolicy", with = "AutoRotatePolicyDef")]
     auto_rotate_policy: AutoRotatePolicy,
+    #[serde(rename = "ScaleCenter", with = "TransformCenterDef")]
+    scale_center: TransformCenter,
+    #[serde(rename = "IsKeepScale")]
+    keep_scale: bool,
+    #[serde(rename = "IsKeepScaleBooks")]
+    keep_scale_books: bool,
+    #[serde(rename = "IsKeepPageTransform")]
+    keep_page_transform: bool,
+    #[serde(rename = "ViewHorizontalOrigin", with = "HorizontalOriginDef")]
+    view_horizontal_origin: HorizontalOrigin,
+    #[serde(rename = "ViewVerticalOrigin", with = "VerticalOriginDef")]
+    view_vertical_origin: VerticalOrigin,
+    #[serde(rename = "ViewOriginCenterRatio")]
+    view_origin_center_ratio: f64,
+    #[serde(rename = "MovementConstraint", with = "MovementConstraintDef")]
+    movement: MovementConstraint,
+    #[serde(rename = "ScrollDuration")]
+    scroll_duration: f64,
+    #[serde(rename = "PageMoveType", with = "PageMoveTypeDef")]
+    page_move_type: PageMoveType,
+    #[serde(rename = "PageMoveDuration")]
+    page_move_duration: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "HorizontalOrigin")]
+enum HorizontalOriginDef {
+    Center,
+    Left,
+    Right,
+    DirectionDependent,
+    BindingDirectionDependent,
+    CenterOrLeft,
+    CenterOrRight,
+    CenterOrDirectionDependent,
+    CenterOrBindingDirectionDependent,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "VerticalOrigin")]
+enum VerticalOriginDef {
+    Center,
+    Top,
+    Bottom,
+    DirectionDependent,
+    CenterOrTop,
+    CenterOrBottom,
+    CenterOrDirectionDependent,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "MovementConstraint")]
+enum MovementConstraintDef {
+    None,
+    LimitToScreen,
+    LockUntilResized,
+    Snap,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageMoveType")]
+enum PageMoveTypeDef {
+    Scroll,
+    Fade,
 }
 
 #[derive(Serialize, Deserialize)]
