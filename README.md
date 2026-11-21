@@ -42,3 +42,10 @@ credentials. The pre-push hook is a self-contained copy, so rerun the `install`
 line after `tools/pre_push.sh` changes. The workspace pins Rust 1.100.0. See [AGENTS.md](AGENTS.md) for gate commands,
 [the parity ledger](ledger/README.md) for row ownership and verification, and
 [the spike report template](docs/spikes/README.md) for Phase 0 measurements.
+
+CI runs forge's gate workflow, which clones private forge with a token from the
+repository secret `FORGE_TOKEN`. Create a fine-grained personal access token
+whose repository access is only `poipoi300/forge`, with the Contents permission
+set to read-only and nothing else, then add it under this repository's
+Settings → Secrets and variables → Actions as `FORGE_TOKEN`. Without it every
+gate lane fails while cloning forge.
