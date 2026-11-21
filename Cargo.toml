@@ -31,3 +31,9 @@ missing_docs = "warn"
 # Gate suspicious narrowing and sign changes in geometry and byte budgets.
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
