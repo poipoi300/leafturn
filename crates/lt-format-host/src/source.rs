@@ -30,6 +30,26 @@ impl FileSource {
             inner: lt_source::FileSource::open(path)?,
         })
     }
+    /// Wraps a file already opened and verified by the source layer.
+    #[must_use]
+    pub const fn from_local(inner: lt_source::FileSource) -> Self {
+        Self { inner }
+    }
+
+    /// Evidence captured when the file was opened.
+    #[must_use]
+    pub const fn stamp(&self) -> lt_core::locator::FileStamp {
+        self.inner.stamp()
+    }
+
+    /// Evidence sampled again from the same open file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from reading filesystem metadata.
+    pub fn current_stamp(&self) -> std::io::Result<lt_core::locator::FileStamp> {
+        self.inner.current_stamp()
+    }
 }
 
 impl ByteSource for FileSource {

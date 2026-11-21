@@ -6,6 +6,7 @@ mod byte_source;
 mod cancel;
 mod cursor;
 mod file;
+mod folder;
 mod window;
 
 pub use accounting::{CountingSource, IoStats};
@@ -13,4 +14,5 @@ pub use byte_source::{ByteSource, MAX_READ_AT, SeekClass, read_exact_at};
 pub use cancel::{CancelToken, CancellableSource, Cancelled, is_cancelled};
 pub use cursor::ReadAtCursor;
 pub use file::FileSource;
+pub use folder::{FolderFile, FolderLimits, FolderRecursion, FolderSnapshot, SnapshotError};
 pub use window::Window;

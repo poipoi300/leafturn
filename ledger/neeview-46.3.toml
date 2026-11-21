@@ -4010,7 +4010,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Load subfolders: When loading images from folders, subfolders or compressed files are also loaded at the same time."
-tests = []
+tests = ["test:lt-source::folder_recursion_is_explicit_bounded_and_cycle_safe"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -4026,7 +4026,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleSortMode"
@@ -16111,7 +16110,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Book.ExcludeRegexes` (StringCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new StringCollection(\"^__MACOSX$;^\\\\.DS_Store$\")`."
-tests = []
+tests = ["test:lt-format-host::folder_book_excludes_junk_and_keeps_occurrence_identity"]
 
 [rows.defaults]
 default_expr = "new StringCollection(\"^__MACOSX$;^\\\\.DS_Store$\")"
@@ -16121,7 +16120,6 @@ type = "StringCollection"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Book.IsPanorama"
@@ -17300,7 +17298,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.IsRecursiveFolder` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-source::folder_recursion_is_explicit_bounded_and_cycle_safe"]
 
 [rows.defaults]
 default = false
@@ -17310,7 +17308,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.SortMode"
@@ -18930,7 +18927,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageType.Folder` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-format-host::folder_book_excludes_junk_and_keeps_occurrence_identity"]
 
 [rows.defaults]
 enum = "PageType"
@@ -18940,7 +18937,6 @@ value = 0
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageType.Archive"
@@ -18968,7 +18964,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageType.File` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-format-host::folder_book_excludes_junk_and_keeps_occurrence_identity"]
 
 [rows.defaults]
 enum = "PageType"
@@ -18978,7 +18974,6 @@ value = 2
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageType.Empty"
@@ -18987,7 +18982,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageType.Empty` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-format-host::folder_book_excludes_junk_and_keeps_occurrence_identity"]
 
 [rows.defaults]
 enum = "PageType"
@@ -18997,7 +18992,6 @@ value = 3
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.BookSettingSelectMode.Default"
@@ -19397,7 +19391,7 @@ tier = "P0"
 owner = "lt-source"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`ArchiveType.FolderArchive` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-format-host::folder_book_excludes_junk_and_keeps_occurrence_identity"]
 
 [rows.defaults]
 enum = "ArchiveType"
@@ -19407,7 +19401,6 @@ value = 1
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "archive.ZipArchive"
@@ -19416,7 +19409,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`ArchiveType.ZipArchive` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::locator_resolution_refuses_ambiguous_matches", "test:lt-format-host::cbz_follows_central_directory_order_and_decodes_each_duplicate"]
 
 [rows.defaults]
 enum = "ArchiveType"
@@ -19426,7 +19419,6 @@ value = 2
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "archive.SevenZipArchive"

@@ -1,5 +1,6 @@
 //! Leafturn's command line and application wiring.
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     path::{Path, PathBuf},
@@ -10,11 +11,12 @@ use std::{
 use gpui_kit::{
     AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
+use lt_core::page_order::PageRequest;
 use lt_format_api::{FormatProvider, PixelFormat};
-use lt_format_host::still::StillPolicy;
 use lt_format_host::{
-    book::Book,
+    book::{Book, FolderOptions, FolderRecursion, is_still},
     registry::{Executor, Registration, Registry},
+    still::StillPolicy,
 };
 use lt_raster::source::LevelSprites;
 use lt_ui::reader::{LoadedPage, ReaderView};
@@ -22,26 +24,39 @@ use lt_ui::reader::{LoadedPage, ReaderView};
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app <file.cbz|file.cbr> [OPTIONS]")
+        .override_usage("lt-app <folder|image|file.cbz|file.cbr> [OPTIONS]")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.")
         .arg(
-            Arg::new("archive")
+            Arg::new("path")
                 .required(true)
                 .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("recursive")
+                .long("recursive")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("no-recursive")
+                .help("Include pages from subfolders"),
+        )
+        .arg(
+            Arg::new("no-recursive")
+                .long("no-recursive")
+                .action(ArgAction::SetTrue)
+                .help("Read only the top-level folder"),
         )
         .arg(
             Arg::new("add-extension")
                 .long("add-extension")
                 .value_name("EXT")
                 .action(ArgAction::Append)
-                .help("Include archive pages with this extension; content must be recognisable"),
+                .help("Include image pages with this extension; content must be recognisable"),
         )
         .arg(
             Arg::new("exclude-extension")
                 .long("exclude-extension")
                 .value_name("EXT")
                 .action(ArgAction::Append)
-                .help("Skip archive pages with this extension"),
+                .help("Skip image pages with this extension"),
         )
         .arg(
             Arg::new("pixel-aspect")
@@ -88,19 +103,32 @@ fn reader_policy(args: &clap::ArgMatches) -> StillPolicy {
     policy
 }
 
+fn folder_recursion(args: &clap::ArgMatches) -> FolderRecursion {
+    if args.get_flag("recursive") {
+        FolderRecursion::On
+    } else if args.get_flag("no-recursive") {
+        FolderRecursion::Off
+    } else {
+        FolderRecursion::Unremembered
+    }
+}
+
 fn main() -> ExitCode {
     let args = arguments().get_matches();
-    let path = args
-        .get_one::<PathBuf>("archive")
-        .expect("required archive");
-    if !extension_is(path, "cbz") && !extension_is(path, "cbr") {
+    let path = args.get_one::<PathBuf>("path").expect("required book path");
+    let stills = stills(reader_policy(&args));
+    if !path.is_dir()
+        && !extension_is(path, "cbz")
+        && !extension_is(path, "cbr")
+        && !is_still(&stills, path)
+    {
         eprintln!(
-            "Expected a .cbz or .cbr archive.\n{}",
+            "Expected a folder, supported still image, .cbz or .cbr archive.\n{}",
             arguments().render_usage()
         );
         return ExitCode::from(2);
     }
-    run(path.clone(), reader_policy(&args))
+    run(path.clone(), folder_recursion(&args), stills)
 }
 
 fn extension_is(path: &Path, extension: &str) -> bool {
@@ -109,13 +137,13 @@ fn extension_is(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn run(path: PathBuf, policy: StillPolicy) -> ExitCode {
+fn run(path: PathBuf, recursion: FolderRecursion, stills: Registry) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
     gpui_kit::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
-            if let Err(error) = open_window(path, policy, cx) {
+            if let Err(error) = open_window(path, recursion, stills, cx) {
                 eprintln!("Could not open the reader window: {error}");
                 window_failed.store(true, Ordering::Relaxed);
                 cx.quit();
@@ -130,7 +158,8 @@ fn run(path: PathBuf, policy: StillPolicy) -> ExitCode {
 
 fn open_window(
     path: PathBuf,
-    policy: StillPolicy,
+    recursion: FolderRecursion,
+    stills: Registry,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
     let title = format!(
@@ -153,8 +182,14 @@ fn open_window(
             ReaderView::new(
                 title,
                 move || {
-                    let mut book = open(&path, policy)?;
-                    Ok((book.count(), move |index| load_page(&mut book, index)))
+                    let mut book = open(&path, recursion, stills)?;
+                    let order = book.order().clone();
+                    let count = NonZeroUsize::new(order.len())
+                        .ok_or("This folder has no supported image pages")?;
+                    Ok((count, move |index| {
+                        let request = order.request(index).expect("reader cursor is in its order");
+                        load_page(&mut book, request)
+                    }))
                 },
                 window,
                 cx,
@@ -163,7 +198,18 @@ fn open_window(
     })
 }
 
-fn open(path: &Path, policy: StillPolicy) -> Result<Book, String> {
+fn open(path: &Path, recursion: FolderRecursion, stills: Registry) -> Result<Book, String> {
+    if path.is_dir() {
+        return Book::open_folder(
+            path,
+            stills,
+            &FolderOptions {
+                recursion,
+                ..FolderOptions::default()
+            },
+        )
+        .map_err(|error| format!("Could not open folder — {error}"));
+    }
     let mut archives = Registry::default();
     if extension_is(path, "cbr") {
         register(&mut archives, rar_worker()?, Executor::Worker);
@@ -178,6 +224,11 @@ fn open(path: &Path, policy: StillPolicy) -> Result<Book, String> {
             Executor::Builtin,
         );
     }
+    Book::open(path, &mut archives, stills)
+        .map_err(|error| format!("Could not open book — {error}"))
+}
+
+fn stills(policy: StillPolicy) -> Registry {
     let mut stills = Registry::default();
     stills.still_policy = policy;
     register(
@@ -190,12 +241,13 @@ fn open(path: &Path, policy: StillPolicy) -> Result<Book, String> {
         Box::new(lt_image::ImageProvider::default()),
         Executor::Builtin,
     );
-    Book::open(path, &mut archives, stills)
-        .map_err(|error| format!("Could not open archive — {error}"))
+    stills
 }
 
-fn load_page(book: &mut Book, index: usize) -> Result<LoadedPage, String> {
-    let page = book.decode(index).map_err(|error| error.to_string())?;
+fn load_page(book: &mut Book, request: PageRequest) -> Result<LoadedPage, String> {
+    let page = book
+        .decode_request(request)
+        .map_err(|error| error.to_string())?;
     let frame = page.frame;
     if frame.shape.format != PixelFormat::Rgba8 {
         return Err("Unsupported pixel format".into());
@@ -207,7 +259,7 @@ fn load_page(book: &mut Book, index: usize) -> Result<LoadedPage, String> {
         page.orientation,
     );
     let name = book
-        .name(index)
+        .label(request.handle())
         .expect("decoded page is in the book")
         .to_owned();
     Ok(LoadedPage {
@@ -286,14 +338,26 @@ mod tests {
 
     #[test]
     fn the_app_wires_cbz_members_to_display_sprites() {
-        let mut book = open(&fixture("sample.cbz"), StillPolicy::default())
-            .unwrap_or_else(|error| panic!("{error}"));
-        assert_eq!(book.count().get(), 3);
-        let first = load_page(&mut book, 0).unwrap();
+        let mut book = open(
+            &fixture("sample.cbz"),
+            FolderRecursion::Unremembered,
+            stills(StillPolicy::default()),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(book.count(), 3);
+        let request = book.order().request(0).unwrap();
+        let first = load_page(&mut book, request).unwrap();
         assert_eq!(first.name, "page 10.png");
         assert_eq!(first.sprites.pyramid().height(), 560);
-        assert!(load_page(&mut book, 3).is_err());
-        assert!(open(&fixture("absent.cbz"), StillPolicy::default()).is_err());
+        assert!(book.decode(3).is_err());
+        assert!(
+            open(
+                &fixture("absent.cbz"),
+                FolderRecursion::Unremembered,
+                stills(StillPolicy::default())
+            )
+            .is_err()
+        );
         assert!(extension_is(Path::new("Comic.CBZ"), "cbz"));
     }
 
@@ -301,9 +365,85 @@ mod tests {
     fn the_application_opens_a_reader_window_on_the_test_platform() {
         let mut app = gpui_kit::TestApp::new();
         let window = app
-            .update(|cx| open_window(fixture("sample.cbz"), StillPolicy::default(), cx))
+            .update(|cx| {
+                open_window(
+                    fixture("sample.cbz"),
+                    FolderRecursion::Unremembered,
+                    stills(StillPolicy::default()),
+                    cx,
+                )
+            })
             .unwrap();
         app.update(|cx| window.read_with(cx, |_, _| ()).unwrap());
+    }
+
+    #[test]
+    fn the_app_opens_a_folder_or_an_image_through_the_same_loader() {
+        let temporary = tempfile::tempdir().unwrap();
+        let nested = temporary.path().join("chapter");
+        std::fs::create_dir(&nested).unwrap();
+        let path = nested.join("page.png");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png"),
+        )
+        .unwrap();
+
+        let flat_args = arguments()
+            .try_get_matches_from(["lt-app", "book", "--no-recursive"])
+            .unwrap();
+        let flat = open(
+            temporary.path(),
+            folder_recursion(&flat_args),
+            stills(reader_policy(&flat_args)),
+        )
+        .unwrap();
+        assert_eq!(flat.count(), 0);
+        for path in [temporary.path(), path.as_path()] {
+            let mut book = open(
+                path,
+                FolderRecursion::Unremembered,
+                stills(StillPolicy::default()),
+            )
+            .unwrap();
+            assert_eq!(book.count(), 1);
+            let request = book.order().request(0).unwrap();
+            assert_eq!(load_page(&mut book, request).unwrap().name, "page.png");
+        }
+    }
+
+    #[test]
+    fn recursion_and_still_policy_work_together_for_folder_and_loose_pages() {
+        let temporary = tempfile::tempdir().unwrap();
+        let nested = temporary.path().join("chapter");
+        std::fs::create_dir(&nested).unwrap();
+        let png = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
+        std::fs::write(temporary.path().join("skipped.png"), png).unwrap();
+        let loose = nested.join("page.scan");
+        std::fs::write(&loose, png).unwrap();
+        let args = arguments()
+            .try_get_matches_from([
+                "lt-app",
+                "--recursive",
+                "book",
+                "--add-extension",
+                "scan",
+                "--exclude-extension",
+                "png",
+                "--maximum-source-size",
+                "16x16",
+            ])
+            .unwrap();
+        for path in [temporary.path(), loose.as_path()] {
+            let mut book =
+                open(path, folder_recursion(&args), stills(reader_policy(&args))).unwrap();
+            assert_eq!(book.count(), 1);
+            let request = book.order().request(0).unwrap();
+            let page = load_page(&mut book, request).unwrap();
+            let size = page.sprites.pyramid();
+            assert_eq!(page.name, "page.scan");
+            assert_eq!(size.width().max(size.height()), 16);
+        }
     }
 
     #[test]
@@ -314,6 +454,8 @@ mod tests {
                 "book.cbz",
                 "--add-extension",
                 "scan",
+                "--add-extension",
+                "cbz",
                 "--exclude-extension",
                 "png",
                 "--maximum-source-size",
@@ -323,11 +465,12 @@ mod tests {
             .unwrap();
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/baseline-stills/pages.cbz");
-        let mut book = open(&path, reader_policy(&args)).unwrap();
-        let custom = (0..book.count().get())
+        let mut book = open(&path, folder_recursion(&args), stills(reader_policy(&args))).unwrap();
+        let custom = (0..book.count())
             .find(|&i| book.name(i) == Some("custom.scan"))
             .unwrap();
-        let page = load_page(&mut book, custom).unwrap();
+        let request = book.order().request(custom).unwrap();
+        let page = load_page(&mut book, request).unwrap();
         assert_eq!(
             (
                 page.sprites.pyramid().width(),
@@ -336,7 +479,7 @@ mod tests {
             (6, 3)
         );
         assert!((page.pixel_aspect - 2.0).abs() < 0.001);
-        assert!(!(0..book.count().get()).any(|i| book.name(i) == Some("wide.png")));
+        assert!(!(0..book.count()).any(|i| book.name(i) == Some("wide.png")));
         for invalid in ["2", "0x4", "4x0"] {
             assert!(parse_size(invalid).is_err());
         }

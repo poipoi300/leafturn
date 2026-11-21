@@ -17,6 +17,8 @@ pulse = ["dep:libpulse-binding", "dep:libpulse-simple-binding"]
 testing = []
 
 [dependencies]
+lt-core.workspace = true
+regex = "1.13.2"
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
 lt-source.workspace = true
 encoding_rs = "0.8"
@@ -35,7 +37,7 @@ rustix = { version = "1.1.6", features = ["event", "fs", "process", "std", "time
 
 [dev-dependencies]
 lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
-lt-provider-zip.workspace = true
+lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
 tempfile = "3.27.0"
 wasmtime = { version = "50.0.2", default-features = false, features = ["wat"] }

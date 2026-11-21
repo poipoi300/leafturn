@@ -1,44 +1,111 @@
-//! Dispatches archive members to installed still-image providers.
+//! Dispatches folder files, loose images and archive members through still-image providers.
 
-use std::{num::NonZeroUsize, path::Path, sync::Arc};
+use std::{collections::HashMap, ffi::OsStr, path::Path, sync::Arc};
 
 use encoding_rs::Encoding;
+use lt_core::{
+    book_setting::ReadOrder,
+    locator::{
+        OccurrenceLocator, PageEvidence, PageLocator, PageSelector, Resolution, RootLocator,
+    },
+    natural::{compare_entry_paths, compare_natural},
+    page_order::{PageGeneration, PageHandle, PageOrder, PageRequest},
+    reading::Turn,
+};
 use lt_format_api::{
     DecodeRequest, DecodeTarget, EntryKind, Frame, FrameBuf, Limit, MediaClass, OutputContract,
     ProviderError, Session,
 };
+use lt_source::{FolderSnapshot, SnapshotError};
+use regex::{RegexSet, RegexSetBuilder};
+
+pub use lt_source::{FolderLimits, FolderRecursion};
 
 use crate::{
     registry::{OpenFailure, Registry},
     source::{FileSource, MemorySource},
 };
 
-/// Largest unpacked encoded image the reader stages for one decode.
+/// Largest encoded image the reader accepts for one decode.
 pub const MEMBER_BYTES: u32 = 32 << 20;
 const FRAME_BYTES: u64 = 64 << 20;
 const WORKING_BYTES: u64 = 128 << 20;
 const ENTRIES: usize = 100_000;
-const LABEL_BYTES: usize = 64 << 20;
+const NAME_BYTES: usize = 64 << 20;
 const LIST_BATCH: u32 = 256;
 
-/// A failure to open, list, or decode a comic book.
+/// A failure to open, list, or decode a book.
 #[derive(Debug, thiserror::Error)]
 pub enum BookError {
-    /// Could not open the archive file.
-    #[error("{0}")]
+    /// The local source could not be read.
+    #[error(transparent)]
     File(#[from] std::io::Error),
+    /// The directory could not be snapshotted within its limits.
+    #[error(transparent)]
+    Folder(#[from] SnapshotError),
     /// No provider could open the bytes.
-    #[error("{0}")]
+    #[error(transparent)]
     Open(#[from] OpenFailure),
     /// The provider could not complete the operation.
-    #[error("{0}")]
+    #[error(transparent)]
     Provider(#[from] ProviderError),
-    /// The archive has no entries with an installed still-image extension.
+    /// An archive has no entries with an installed still-image extension.
     #[error("the archive has no supported image pages")]
     Empty,
+    /// The source changed while it was being read.
+    #[error("the source changed since listing")]
+    Changed,
 }
 
-/// One raster page from an archive, before presentation.
+/// Book filtering and folder recursion policy.
+#[derive(Clone, Debug)]
+pub struct FolderOptions {
+    /// Explicit, remembered or unremembered recursion policy.
+    pub recursion: FolderRecursion,
+    /// Limits shared by the entire directory scan.
+    pub limits: FolderLimits,
+    /// Expression set matched against individual path segments.
+    pub exclusions: RegexSet,
+}
+
+impl Default for FolderOptions {
+    fn default() -> Self {
+        Self {
+            recursion: FolderRecursion::default(),
+            limits: FolderLimits::default(),
+            exclusions: Self::compile_exclusions([r"^__MACOSX$", r"^\.DS_Store$"])
+                .expect("NeeView's default exclusions are valid"),
+        }
+    }
+}
+
+impl FolderOptions {
+    /// Compiles case-insensitive path-segment exclusions in the Rust regex dialect.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid or unsupported expressions.
+    pub fn compile_exclusions<'a>(
+        patterns: impl IntoIterator<Item = &'a str>,
+    ) -> Result<RegexSet, regex::Error> {
+        RegexSetBuilder::new(patterns.into_iter().filter(|pattern| !pattern.is_empty()))
+            .case_insensitive(true)
+            .build()
+    }
+}
+
+/// The supported book orders.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageOrdering {
+    /// Provider entry order.
+    Entry,
+    /// Natural path order.
+    FileName,
+    /// Reverse natural path order.
+    FileNameDescending,
+}
+
+/// One raster page prior to presentation.
 pub struct DecodedPage {
     /// The validated provider pixels.
     pub frame: Frame,
@@ -51,111 +118,482 @@ pub struct DecodedPage {
 struct Page {
     member: u64,
     name: String,
+    locator: OccurrenceLocator,
 }
 
-/// An archive and its ordered image pages.
+enum Contents {
+    Archive {
+        session: Box<dyn Session>,
+        source: Arc<FileSource>,
+    },
+    Folder(FolderSnapshot),
+    Loose(Arc<FileSource>),
+}
+
+/// One snapshot of a book's pages and its current traversal order.
 pub struct Book {
-    archive: Box<dyn Session>,
+    root: RootLocator,
+    contents: Contents,
     stills: Registry,
     pages: Vec<Page>,
-    count: NonZeroUsize,
+    generation: PageGeneration,
+    sorting: PageOrdering,
+    order: PageOrder,
+    direction: ReadOrder,
+    anchor: Option<(PageLocator, Resolution<PageHandle>)>,
 }
 
 impl Book {
-    /// Opens and lists an archive. Page order is NeeView's Entry order.
+    /// Opens a directory, supported loose image, or archive.
     ///
     /// # Errors
     ///
-    /// Returns the open or list failure, or `Empty` if no pages are supported.
+    /// Returns the filesystem, open or list failure.
     pub fn open(path: &Path, archives: &mut Registry, stills: Registry) -> Result<Self, BookError> {
-        let source = Arc::new(FileSource::open(path)?);
-        let hint = path.file_name().and_then(|name| name.to_str());
-        let (_, mut archive) = archives.open(hint, || Box::new(ArcFile(Arc::clone(&source))))?;
-        let pages = list_pages(&mut *archive, &stills)?;
-        let count = NonZeroUsize::new(pages.len()).ok_or(BookError::Empty)?;
-        Ok(Self {
-            archive,
+        let path = path.canonicalize()?;
+        if path.is_dir() {
+            return Self::open_folder(&path, stills, &FolderOptions::default());
+        }
+        let source = Arc::new(FileSource::open(&path)?);
+        let root = RootLocator {
+            path,
+            stamp: source.stamp(),
+        };
+        let name = root.path.file_name().unwrap_or(root.path.as_os_str());
+        let archive_extension = root
+            .path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| archives.supports_extension(MediaClass::Archive, ext));
+        if !archive_extension && is_still(&stills, &root.path) {
+            return Ok(Self::from_parts(
+                root.clone(),
+                Contents::Loose(source),
+                stills,
+                vec![Page {
+                    member: 0,
+                    name: name.to_string_lossy().into_owned(),
+                    locator: OccurrenceLocator {
+                        selector: PageSelector::Loose,
+                        evidence: PageEvidence::File(root.stamp),
+                    },
+                }],
+                PageOrdering::Entry,
+            ));
+        }
+        let (_, mut session) =
+            archives.open(name.to_str(), || Box::new(ArcFile(Arc::clone(&source))))?;
+        let pages = list_pages(&mut *session, &stills, &FolderOptions::default().exclusions)?;
+        if source.current_stamp()? != root.stamp {
+            return Err(BookError::Changed);
+        }
+        if pages.is_empty() {
+            return Err(BookError::Empty);
+        }
+        Ok(Self::from_parts(
+            root,
+            Contents::Archive { session, source },
             stills,
             pages,
-            count,
-        })
+            PageOrdering::Entry,
+        ))
     }
 
-    /// The number of readable page entries.
-    #[must_use]
-    pub const fn count(&self) -> NonZeroUsize {
-        self.count
-    }
-
-    /// The entry label for an index in Entry order.
-    #[must_use]
-    pub fn name(&self, index: usize) -> Option<&str> {
-        self.pages.get(index).map(|page| page.name.as_str())
-    }
-
-    /// Reads and decodes one page. Call off the foreground thread.
+    /// Opens a directory using the given scan and filtering policy.
     ///
     /// # Errors
     ///
-    /// Returns the failure from reading the member, probing its format,
-    /// validating its size, or decoding its pixels.
-    pub fn decode(&mut self, index: usize) -> Result<DecodedPage, BookError> {
-        let page = self
-            .pages
-            .get(index)
-            .ok_or_else(|| ProviderError::OutputRejected("page index outside book".into()))?;
-        let bytes = self.archive.read_member(page.member, MEMBER_BYTES)?;
-        let bytes: Arc<[u8]> = bytes.into();
-        let (_, mut still) = self.stills.open(Some(&page.name), || {
-            Box::new(MemorySource(Arc::clone(&bytes)))
-        })?;
-        let description = still.describe()?.checked()?;
-        if description.peak_working_set > WORKING_BYTES {
-            return Err(ProviderError::LimitExceeded(Limit::Memory).into());
+    /// Returns the snapshot failure.
+    pub fn open_folder(
+        path: &Path,
+        stills: Registry,
+        options: &FolderOptions,
+    ) -> Result<Self, BookError> {
+        let (snapshot, pages) = folder_pages(path, &stills, options)?;
+        Ok(Self::from_parts(
+            snapshot.root().clone(),
+            Contents::Folder(snapshot),
+            stills,
+            pages,
+            PageOrdering::FileName,
+        ))
+    }
+
+    fn from_parts(
+        root: RootLocator,
+        contents: Contents,
+        stills: Registry,
+        pages: Vec<Page>,
+        sorting: PageOrdering,
+    ) -> Self {
+        let generation = PageGeneration::fresh();
+        let order = ordered(&pages, generation, sorting);
+        Self {
+            root,
+            contents,
+            stills,
+            pages,
+            generation,
+            sorting,
+            order,
+            direction: ReadOrder::LeftToRight,
+            anchor: None,
         }
-        if description.width > 16_384
-            || description.height > 16_384
-            || u64::from(description.width) * u64::from(description.height)
-                > FRAME_BYTES / u64::from(description.format.bytes_per_pixel())
-        {
-            return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+    }
+
+    /// Rebuilds the folder snapshot and tries to keep the anchored occurrence.
+    /// A missing or filtered page leaves the anchor in place for a later scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns the scan failure or an error if this book is not a folder.
+    pub fn refresh_folder(&mut self, options: &FolderOptions) -> Result<(), BookError> {
+        if !matches!(self.contents, Contents::Folder(_)) {
+            return Err(ProviderError::OutputRejected("book is not a folder".into()).into());
         }
-        let request = DecodeRequest {
-            index: 0,
-            target: DecodeTarget::Full,
+        let (snapshot, pages) = folder_pages(&self.root.path, &self.stills, options)?;
+        self.root = snapshot.root().clone();
+        self.contents = Contents::Folder(snapshot);
+        self.pages = pages;
+        self.generation = PageGeneration::fresh();
+        self.order = ordered(&self.pages, self.generation, self.sorting);
+        if let Some((saved, _)) = self.anchor.take() {
+            let resolution = self.resolve(&saved);
+            let locator = match resolution {
+                Resolution::Exact(handle) | Resolution::Recovered(handle) => self
+                    .locator(handle)
+                    .expect("resolution references the current table"),
+                _ => saved,
+            };
+            self.anchor = Some((locator, resolution));
+        }
+        Ok(())
+    }
+
+    /// Shares the immutable order with a reader window.
+    #[must_use]
+    pub const fn order(&self) -> &PageOrder {
+        &self.order
+    }
+
+    /// The number of image occurrences in the current order.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Reorders the current table without moving its anchored occurrence.
+    pub fn sort(&mut self, sorting: PageOrdering) {
+        self.sorting = sorting;
+        self.order = ordered(&self.pages, self.generation, sorting);
+    }
+
+    /// Changes physical left/right navigation without reordering the book.
+    pub const fn set_direction(&mut self, direction: ReadOrder) {
+        self.direction = direction;
+    }
+
+    /// Turns to the page on the given physical side, keeping the anchor at the bounds.
+    pub fn turn(&mut self, right: bool) -> bool {
+        let Some(index) = self.active().and_then(|handle| self.order.ordinal(handle)) else {
+            return false;
         };
-        let contract =
-            OutputContract::for_request(&description, request.index, request.target, FRAME_BYTES)?;
-        let mut sink = FrameBuf::new(contract);
-        still.decode(&request, &mut sink)?;
-        let mut frame = sink.finish()?;
-        if let Some(maximum) = self.stills.still_policy.maximum_source_size {
-            crate::still::fit_frame(&mut frame, maximum);
+        let turn = self.direction.turn_toward(right);
+        match turn {
+            Turn::Next => self.select(index + 1),
+            Turn::Previous => index
+                .checked_sub(1)
+                .is_some_and(|previous| self.select(previous)),
         }
-        let mut pixel_aspect = 1.0;
-        if self.stills.still_policy.use_pixel_aspect {
-            if let Some((width, height)) = still.pixel_aspect() {
-                pixel_aspect = f64::from(width.get()) / f64::from(height.get());
-            }
-            // Integer resize rounding can change the physical shape of a sample.
-            pixel_aspect *= (f64::from(description.width) * f64::from(frame.shape.height))
-                / (f64::from(description.height) * f64::from(frame.shape.width));
-            if (5..=8).contains(&description.orientation) {
-                pixel_aspect = 1.0 / pixel_aspect;
-            }
+    }
+
+    /// Anchors the page at an ordinal in the current order.
+    pub fn select(&mut self, index: usize) -> bool {
+        let Some(request) = self.order.request(index) else {
+            return false;
+        };
+        let handle = request.handle();
+        let locator = self
+            .locator(handle)
+            .expect("order references the current table");
+        self.anchor = Some((locator, Resolution::Exact(handle)));
+        true
+    }
+
+    /// The resolution of the current anchor, including unresolved outcomes.
+    #[must_use]
+    pub fn selection(&self) -> Option<Resolution<PageHandle>> {
+        self.anchor.as_ref().map(|(_, resolution)| *resolution)
+    }
+
+    /// The selected occurrence in the current table, if resolved.
+    #[must_use]
+    pub fn active(&self) -> Option<PageHandle> {
+        match self.selection()? {
+            Resolution::Exact(handle) | Resolution::Recovered(handle) => Some(handle),
+            _ => None,
         }
-        Ok(DecodedPage {
-            frame,
-            pixel_aspect,
-            orientation: description.orientation,
+    }
+
+    /// Whether a completion still belongs to the selected occurrence and order.
+    #[must_use]
+    pub fn accepts_completion(&self, request: PageRequest) -> bool {
+        self.order.owns(request) && self.active() == Some(request.handle())
+    }
+
+    /// Saves the durable locator of a live page.
+    #[must_use]
+    pub fn locator(&self, handle: PageHandle) -> Option<PageLocator> {
+        Some(PageLocator {
+            root: self.root.clone(),
+            occurrence: self.page(handle)?.locator.clone(),
         })
+    }
+
+    /// Reconciles a durable locator with this snapshot.
+    #[must_use]
+    pub fn resolve(&self, locator: &PageLocator) -> Resolution<PageHandle> {
+        locator.resolve(
+            &self.root,
+            self.pages
+                .iter()
+                .enumerate()
+                .map(|(slot, page)| (handle(self.generation, slot), &page.locator)),
+        )
+    }
+
+    /// The entry label at an ordinal in the current order.
+    #[must_use]
+    pub fn name(&self, index: usize) -> Option<&str> {
+        self.label(self.order.request(index)?.handle())
+    }
+
+    /// The entry label of a live handle from this book.
+    #[must_use]
+    pub fn label(&self, handle: PageHandle) -> Option<&str> {
+        self.page(handle).map(|page| page.name.as_str())
+    }
+
+    fn page(&self, handle: PageHandle) -> Option<&Page> {
+        self.pages.get(self.generation.slot(handle)?)
+    }
+
+    /// Reads and decodes an ordinal synchronously against the current book order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read or decode error, or rejects an out-of-range ordinal.
+    pub fn decode(&mut self, index: usize) -> Result<DecodedPage, BookError> {
+        let request = self
+            .order
+            .request(index)
+            .ok_or_else(|| ProviderError::OutputRejected("page index outside book".into()))?;
+        self.decode_request(request)
+    }
+
+    /// Reads and decodes a request from this immutable order. Call off the foreground thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a decode failure or rejects a stale request.
+    pub fn decode_request(&mut self, request: PageRequest) -> Result<DecodedPage, BookError> {
+        if !self.order.owns(request) {
+            return Err(BookError::Changed);
+        }
+        let page = &self.pages[self
+            .generation
+            .slot(request.handle())
+            .expect("request belongs to the order")];
+        match &mut self.contents {
+            Contents::Archive { session, source } => {
+                let bytes = session.read_member(page.member, MEMBER_BYTES)?;
+                if source.current_stamp()? != source.stamp() {
+                    return Err(BookError::Changed);
+                }
+                let bytes: Arc<[u8]> = bytes.into();
+                decode_still(&mut self.stills, &page.name, || {
+                    Box::new(MemorySource(Arc::clone(&bytes)))
+                })
+            }
+            Contents::Folder(snapshot) => {
+                let slot = usize::try_from(page.member).expect("folder member is a snapshot slot");
+                decode_file(
+                    &mut self.stills,
+                    &page.name,
+                    &Arc::new(FileSource::from_local(snapshot.open(slot)?)),
+                )
+            }
+            Contents::Loose(source) => decode_file(&mut self.stills, &page.name, source),
+        }
     }
 }
 
-fn list_pages(archive: &mut dyn Session, stills: &Registry) -> Result<Vec<Page>, ProviderError> {
+fn folder_pages(
+    path: &Path,
+    stills: &Registry,
+    options: &FolderOptions,
+) -> Result<(FolderSnapshot, Vec<Page>), SnapshotError> {
+    let snapshot = FolderSnapshot::scan(
+        path,
+        options.recursion,
+        options.limits,
+        |name| options.exclusions.is_match(&name.to_string_lossy()),
+        |path| is_still(stills, path),
+    )?;
+    let pages = snapshot
+        .files()
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| is_still(stills, file.relative()))
+        .map(|(slot, file)| Page {
+            member: slot as u64,
+            name: file
+                .relative()
+                .file_name()
+                .expect("scanned file has a name")
+                .to_string_lossy()
+                .into_owned(),
+            locator: OccurrenceLocator {
+                selector: PageSelector::File(file.relative().to_owned()),
+                evidence: PageEvidence::File(file.stamp()),
+            },
+        })
+        .collect();
+    Ok((snapshot, pages))
+}
+
+/// Whether an enabled still-image provider and the still policy accept the extension.
+#[must_use]
+pub fn is_still(stills: &Registry, path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| stills.supports_extension(MediaClass::Still, ext))
+}
+
+fn decode_file(
+    stills: &mut Registry,
+    name: &str,
+    source: &Arc<FileSource>,
+) -> Result<DecodedPage, BookError> {
+    if source.stamp().size > u64::from(MEMBER_BYTES) {
+        return Err(ProviderError::LimitExceeded(Limit::ReadBytes).into());
+    }
+    let page = decode_still(stills, name, || Box::new(ArcFile(Arc::clone(source))))?;
+    if source.current_stamp()? != source.stamp() {
+        return Err(BookError::Changed);
+    }
+    Ok(page)
+}
+
+fn decode_still(
+    stills: &mut Registry,
+    name: &str,
+    source: impl Fn() -> Box<dyn lt_format_api::ByteSource>,
+) -> Result<DecodedPage, BookError> {
+    let (_, mut still) = stills.open(Some(name), source)?;
+    let description = still.describe()?.checked()?;
+    if description.peak_working_set > WORKING_BYTES {
+        return Err(ProviderError::LimitExceeded(Limit::Memory).into());
+    }
+    if description.width > 16_384
+        || description.height > 16_384
+        || u64::from(description.width) * u64::from(description.height)
+            > FRAME_BYTES / u64::from(description.format.bytes_per_pixel())
+    {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+    }
+    let request = DecodeRequest {
+        index: 0,
+        target: DecodeTarget::Full,
+    };
+    let contract =
+        OutputContract::for_request(&description, request.index, request.target, FRAME_BYTES)?;
+    let mut sink = FrameBuf::new(contract);
+    still.decode(&request, &mut sink)?;
+    let mut frame = sink.finish()?;
+    if let Some(maximum) = stills.still_policy.maximum_source_size {
+        crate::still::fit_frame(&mut frame, maximum);
+    }
+    let mut pixel_aspect = 1.0;
+    if stills.still_policy.use_pixel_aspect {
+        if let Some((width, height)) = still.pixel_aspect() {
+            pixel_aspect = f64::from(width.get()) / f64::from(height.get());
+        }
+        // Integer resize rounding can change the physical shape of a sample.
+        pixel_aspect *= (f64::from(description.width) * f64::from(frame.shape.height))
+            / (f64::from(description.height) * f64::from(frame.shape.width));
+        if (5..=8).contains(&description.orientation) {
+            pixel_aspect = 1.0 / pixel_aspect;
+        }
+    }
+    Ok(DecodedPage {
+        frame,
+        pixel_aspect,
+        orientation: description.orientation,
+    })
+}
+
+fn handle(generation: PageGeneration, slot: usize) -> PageHandle {
+    generation.handle(u32::try_from(slot).expect("book listing is bounded"))
+}
+
+fn ordered(pages: &[Page], generation: PageGeneration, sorting: PageOrdering) -> PageOrder {
+    let mut slots: Vec<_> = (0..pages.len()).collect();
+    if sorting != PageOrdering::Entry {
+        slots.sort_unstable_by(|&a, &b| {
+            let (left, right) = (&pages[a], &pages[b]);
+            let order = match (&left.locator.selector, &right.locator.selector) {
+                (PageSelector::File(left), PageSelector::File(right)) => {
+                    compare_folder_paths(left, right)
+                }
+                _ => compare_entry_paths(&left.name, &right.name),
+            };
+            let order = if sorting == PageOrdering::FileNameDescending {
+                order.reverse()
+            } else {
+                order
+            };
+            order.then(a.cmp(&b))
+        });
+    }
+    PageOrder::new(
+        slots
+            .into_iter()
+            .map(|slot| handle(generation, slot))
+            .collect(),
+    )
+}
+
+fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
+    fn compare_parts(left: &Path, right: &Path) -> std::cmp::Ordering {
+        let mut right = right.iter();
+        for part in left.iter() {
+            let Some(other) = right.next() else {
+                return std::cmp::Ordering::Greater;
+            };
+            let order = compare_natural(&part.to_string_lossy(), &other.to_string_lossy());
+            if !order.is_eq() {
+                return order;
+            }
+        }
+        false.cmp(&right.next().is_some())
+    }
+    compare_parts(
+        left.parent().expect("relative file has a parent"),
+        right.parent().expect("relative file has a parent"),
+    )
+    .then_with(|| compare_parts(left, right))
+}
+
+fn list_pages(
+    archive: &mut dyn Session,
+    stills: &Registry,
+    exclusions: &RegexSet,
+) -> Result<Vec<Page>, ProviderError> {
     let mut cursor = 0;
     let mut entries = 0;
-    let mut labels = 0;
+    let mut names = 0;
+    let mut duplicates = HashMap::<Arc<[u8]>, u32>::new();
     let mut pages = Vec::new();
     loop {
         let batch = archive
@@ -171,6 +609,14 @@ fn list_pages(archive: &mut dyn Session, stills: &Registry) -> Result<Vec<Page>,
             ));
         }
         for entry in batch.entries {
+            names += entry.raw_name.len();
+            if names > NAME_BYTES {
+                return Err(ProviderError::LimitExceeded(Limit::Memory));
+            }
+            let raw_name: Arc<[u8]> = entry.raw_name.into();
+            let count = duplicates.entry(Arc::clone(&raw_name)).or_default();
+            let duplicate = *count;
+            *count += 1;
             if entry.kind != EntryKind::File {
                 continue;
             }
@@ -179,23 +625,36 @@ fn list_pages(archive: &mut dyn Session, stills: &Registry) -> Result<Vec<Page>,
                 .as_deref()
                 .and_then(|label| Encoding::for_label(label.as_bytes()))
                 .unwrap_or(encoding_rs::UTF_8);
-            let name = encoding.decode_without_bom_handling(&entry.raw_name).0;
+            let name = encoding.decode_without_bom_handling(&raw_name).0;
             let name = name.trim_end();
-            let extension = name
-                .rsplit(['/', '\\'])
-                .next()
-                .and_then(|last| last.rsplit_once('.'))
-                .map(|(_, ext)| ext);
-            if extension.is_some_and(|ext| stills.supports_extension(MediaClass::Still, ext)) {
-                labels += name.len();
-                if labels > LABEL_BYTES {
-                    return Err(ProviderError::LimitExceeded(Limit::Memory));
-                }
-                pages.push(Page {
-                    member: entry.token,
-                    name: name.into(),
-                });
+            let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+            if name
+                .split(['/', '\\'])
+                .any(|part| exclusions.is_match(part))
+                || !last
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| stills.supports_extension(MediaClass::Still, ext))
+            {
+                continue;
             }
+            names += name.len();
+            if names > NAME_BYTES {
+                return Err(ProviderError::LimitExceeded(Limit::Memory));
+            }
+            pages.push(Page {
+                member: entry.token,
+                name: name.into(),
+                locator: OccurrenceLocator {
+                    selector: PageSelector::Member {
+                        raw_name,
+                        duplicate,
+                    },
+                    evidence: PageEvidence::Member {
+                        size: entry.size,
+                        digest: None,
+                    },
+                },
+            });
         }
         let Some(next) = batch.next else {
             return Ok(pages);

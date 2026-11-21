@@ -26,6 +26,18 @@ pub enum ReadOrder {
     LeftToRight,
 }
 
+impl ReadOrder {
+    /// Maps a physical arrow direction to traversal without reordering the pages.
+    #[must_use]
+    pub fn turn_toward(self, right: bool) -> crate::reading::Turn {
+        if right == (self == Self::LeftToRight) {
+            crate::reading::Turn::Next
+        } else {
+            crate::reading::Turn::Previous
+        }
+    }
+}
+
 /// Page ordering inside a book. Variant order is upstream's enum order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PageSortMode {

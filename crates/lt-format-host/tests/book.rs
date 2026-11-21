@@ -1,8 +1,18 @@
 //! Exercise archive listing and still decode through the provider registry.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use lt_format_host::book::{Book, BookError};
+use lt_core::{
+    book_setting::ReadOrder,
+    locator::{PageSelector, Resolution},
+};
+
+use lt_format_host::book::{
+    Book, BookError, FolderOptions, FolderRecursion, MEMBER_BYTES, PageOrdering,
+};
 use lt_format_host::registry::{Executor, Registration, Registry};
 use lt_png::PngProvider;
 use lt_provider_zip::{NamePolicy, ZipProvider};
@@ -45,7 +55,7 @@ fn cbz_follows_central_directory_order_and_decodes_each_duplicate() {
         ("chapter/page 2.PNG", [0xd9, 0xe9, 0xef, 0xff]),
         ("page 10.png", [0xed, 0xdc, 0xcf, 0xff]),
     ];
-    assert_eq!(book.count().get(), pages.len());
+    assert_eq!(book.count(), pages.len());
     for (index, (name, pixel)) in pages.into_iter().enumerate() {
         assert_eq!(book.name(index), Some(name));
         let decoded = book.decode(index).unwrap();
@@ -56,6 +66,23 @@ fn cbz_follows_central_directory_order_and_decodes_each_duplicate() {
         assert_eq!(decoded.frame.pixels[..4], pixel);
         assert_eq!(decoded.orientation, 0);
     }
+    for (index, duplicate) in [(0, 0), (2, 1)] {
+        let handle = book.order().request(index).unwrap().handle();
+        let locator = book.locator(handle).unwrap();
+        assert_eq!(
+            locator.occurrence.selector,
+            PageSelector::Member {
+                raw_name: b"page 10.png".as_slice().into(),
+                duplicate
+            }
+        );
+        assert_eq!(book.resolve(&locator), Resolution::Exact(handle));
+        let reopened = Book::open(&sample("cbz"), &mut archives(), stills()).unwrap();
+        assert_eq!(
+            reopened.resolve(&locator),
+            Resolution::Exact(reopened.order().request(index).unwrap().handle())
+        );
+    }
     assert_eq!(book.name(3), None);
     assert!(matches!(book.decode(3), Err(BookError::Provider(_))));
 }
@@ -64,4 +91,178 @@ fn cbz_follows_central_directory_order_and_decodes_each_duplicate() {
 fn a_book_without_matching_still_formats_is_a_clear_error() {
     let result = Book::open(&sample("cbz"), &mut archives(), Registry::default());
     assert!(matches!(result, Err(BookError::Empty)));
+}
+
+const PNG: &[u8] = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
+
+#[test]
+fn folder_book_excludes_junk_and_keeps_occurrence_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("book");
+    for directory in ["chapter 2", "chapter 10", "__macosx", ".DS_Store"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    for file in [
+        "page 10.png",
+        "page 2.png",
+        "__macosx/junk.png",
+        ".DS_Store/junk.png",
+        "chapter 2/cover.png",
+        "chapter 10/cover.png",
+    ] {
+        fs::write(root.join(file), PNG).unwrap();
+    }
+    fs::write(root.join("chapter 2/.DS_Store"), "junk").unwrap();
+    let options = FolderOptions {
+        recursion: FolderRecursion::On,
+        ..FolderOptions::default()
+    };
+    let mut book = Book::open_folder(&root, stills(), &options).unwrap();
+    assert_eq!(
+        (0..book.count())
+            .map(|i| book.name(i).unwrap())
+            .collect::<Vec<_>>(),
+        ["page 2.png", "page 10.png", "cover.png", "cover.png"]
+    );
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
+    assert!(book.active().is_none());
+    assert!(!book.turn(true));
+    assert!(!book.select(4));
+    assert!(book.select(2));
+    let old = book.order().request(2).unwrap();
+    let duplicate = book.order().request(3).unwrap();
+    let saved = book.locator(old.handle()).unwrap();
+    assert_eq!(
+        saved.occurrence.selector,
+        PageSelector::File("chapter 2/cover.png".into())
+    );
+    assert_ne!(
+        book.locator(duplicate.handle())
+            .unwrap()
+            .occurrence
+            .selector,
+        saved.occurrence.selector
+    );
+
+    book.sort(PageOrdering::FileNameDescending);
+    book.set_direction(ReadOrder::RightToLeft);
+    assert_eq!(book.active(), Some(old.handle()));
+    assert!(!book.accepts_completion(old));
+    assert!(matches!(book.decode_request(old), Err(BookError::Changed)));
+    assert!(book.turn(false));
+    assert_eq!(
+        book.active(),
+        Some(book.order().request(2).unwrap().handle())
+    );
+    assert!(book.turn(true));
+    assert_eq!(book.active(), Some(old.handle()));
+    let new_order = book.order().request(1).unwrap();
+    assert!(book.accepts_completion(new_order));
+
+    let too_small = FolderOptions {
+        limits: lt_format_host::book::FolderLimits {
+            entries: 0,
+            ..options.limits
+        },
+        ..options.clone()
+    };
+    assert!(book.refresh_folder(&too_small).is_err());
+    assert!(book.accepts_completion(new_order));
+
+    let filtered = FolderOptions {
+        exclusions: FolderOptions::compile_exclusions([
+            "",
+            "^chapter 2$",
+            "^__MACOSX$",
+            r"^\.DS_Store$",
+            r"^PAGE 10\.PNG$",
+        ])
+        .unwrap(),
+        ..options.clone()
+    };
+    assert!(FolderOptions::compile_exclusions(["["]).is_err());
+    book.refresh_folder(&filtered).unwrap();
+    assert_eq!(book.selection(), Some(Resolution::Missing));
+    assert!(!book.accepts_completion(new_order));
+    assert_eq!(book.count(), 2);
+    assert!(book.active().is_none());
+
+    book.refresh_folder(&options).unwrap();
+    let restored = book.active().unwrap();
+    assert_eq!(book.selection(), Some(Resolution::Exact(restored)));
+    assert_ne!(restored, old.handle());
+    assert!(book.locator(old.handle()).is_none());
+    assert_eq!(book.locator(restored).unwrap(), saved);
+    fs::write(root.join("page 3.png"), PNG).unwrap();
+    book.refresh_folder(&options).unwrap();
+    assert_eq!(
+        book.active()
+            .map(|page| book.locator(page).unwrap().occurrence),
+        Some(saved.occurrence)
+    );
+
+    let mut image = Book::open(&root.join("page 2.png"), &mut archives(), stills()).unwrap();
+    assert_eq!(image.count(), 1);
+    let only_page = image.order().request(0).unwrap().handle();
+    assert_eq!(
+        image.locator(only_page).unwrap().occurrence.selector,
+        PageSelector::Loose
+    );
+    assert!(image.decode(0).is_ok());
+    assert!(image.refresh_folder(&options).is_err());
+
+    let empty = tmp.path().join("empty.cbz");
+    fs::create_dir(&empty).unwrap();
+    let empty = Book::open(&empty, &mut archives(), stills()).unwrap();
+    assert!(empty.order().is_empty());
+    assert_eq!(empty.count(), 0);
+}
+
+#[test]
+fn loose_files_use_the_same_input_limit_and_reject_changed_bytes() {
+    use lt_format_api::{Limit, ProviderError};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("image.png");
+    fs::write(&path, PNG).unwrap();
+    let mut book = Book::open(&path, &mut archives(), stills()).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .set_len(u64::from(MEMBER_BYTES) + 1)
+        .unwrap();
+    assert!(matches!(book.decode(0), Err(BookError::Changed)));
+    let mut oversized = Book::open(&path, &mut archives(), stills()).unwrap();
+    assert!(matches!(
+        oversized.decode(0),
+        Err(BookError::Provider(ProviderError::LimitExceeded(
+            Limit::ReadBytes
+        )))
+    ));
+}
+
+#[test]
+fn long_archive_names_fit_within_the_resident_name_budget() {
+    use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("long-names.cbz");
+    let mut zip = ZipBuilder::new(fs::File::create(&path).unwrap());
+    let directory = "x".repeat(180);
+    for index in 0..50_000 {
+        let name = format!("{directory}/page {index}.png");
+        zip.add(MemberSpec::stored(name.as_bytes()), b"").unwrap();
+    }
+    zip.finish(b"", Zip64::Auto).unwrap();
+
+    let book = Book::open(&path, &mut archives(), stills()).unwrap();
+    assert_eq!(book.count(), 50_000);
+    assert_eq!(
+        book.name(0),
+        Some(format!("{directory}/page 0.png").as_str())
+    );
+    assert_eq!(
+        book.name(49_999),
+        Some(format!("{directory}/page 49999.png").as_str())
+    );
 }
