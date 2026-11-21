@@ -815,6 +815,26 @@ tier = "P2"
 note = "Registration of the URL scheme is per platform; the argument form is accepted everywhere."
 
 # --- evidence -------------------------------------------------------------
+# Native schema evidence. The full upstream round-trip expectation also
+# covers the settings UI, nv.Config and the NeeView file.
+
+[[rules]]
+ids = [
+    "cfg.BookSettingDefault.PageMode",
+    "cfg.BookSettingDefault.BookReadOrder",
+    "cfg.BookSettingDefault.IsSupportedDividePage",
+    "cfg.BookSettingDefault.IsSupportedSingleFirstPage",
+    "cfg.BookSettingDefault.IsSupportedSingleLastPage",
+    "cfg.BookSettingDefault.IsSupportedWidePage",
+    "cfg.BookSettingDefault.IsRecursiveFolder",
+    "cfg.BookSettingDefault.SortMode",
+    "cfg.BookSettingDefault.AutoRotate",
+    "cfg.BookSettingDefault.BaseScale",
+]
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
+note = "Native settings.toml defaults and round trip are tested at the schema boundary."
+
+# --- NeeView importer evidence --------------------------------------------
 # `input_accepted` here means the NeeView importer reads the file, setting or
 # binding and stages it. No row claims `behaviour_matches`: every test below
 # runs on fixtures derived from the upstream source, not on NeeView output

@@ -17433,8 +17433,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.PageMode` (PageMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `SinglePage`."
-tests = []
+expected = "`Config.BookSettingDefault.PageMode` (PageMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `SinglePage`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = "SinglePage"
@@ -17444,7 +17444,6 @@ type = "PageMode"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.BookReadOrder"
@@ -17452,8 +17451,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.BookReadOrder` (PageReadOrder) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RightToLeft`."
-tests = []
+expected = "`Config.BookSettingDefault.BookReadOrder` (PageReadOrder) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RightToLeft`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = "RightToLeft"
@@ -17463,7 +17462,6 @@ type = "PageReadOrder"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.IsSupportedDividePage"
@@ -17471,8 +17469,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsSupportedDividePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+expected = "`Config.BookSettingDefault.IsSupportedDividePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = false
@@ -17482,7 +17480,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.IsSupportedSingleFirstPage"
@@ -17490,8 +17487,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsSupportedSingleFirstPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+expected = "`Config.BookSettingDefault.IsSupportedSingleFirstPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = false
@@ -17501,7 +17498,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.IsSupportedSingleLastPage"
@@ -17509,8 +17505,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsSupportedSingleLastPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+expected = "`Config.BookSettingDefault.IsSupportedSingleLastPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = false
@@ -17520,7 +17516,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.IsSupportedWidePage"
@@ -17528,8 +17523,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsSupportedWidePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+expected = "`Config.BookSettingDefault.IsSupportedWidePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = true
@@ -17539,7 +17534,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.IsRecursiveFolder"
@@ -17547,8 +17541,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsRecursiveFolder` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+expected = "`Config.BookSettingDefault.IsRecursiveFolder` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = false
@@ -17558,7 +17552,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.SortMode"
@@ -17566,8 +17559,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.SortMode` (PageSortMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Entry`."
-tests = []
+expected = "`Config.BookSettingDefault.SortMode` (PageSortMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Entry`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = "Entry"
@@ -17577,7 +17570,6 @@ type = "PageSortMode"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.AutoRotate"
@@ -17585,8 +17577,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.AutoRotate` (AutoRotateType) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `None`."
-tests = []
+expected = "`Config.BookSettingDefault.AutoRotate` (AutoRotateType) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `None`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = "None"
@@ -17596,7 +17588,6 @@ type = "AutoRotateType"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.BaseScale"
@@ -17604,8 +17595,8 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.BaseScale` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`."
-tests = []
+expected = "`Config.BookSettingDefault.BaseScale` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`. Native settings.toml defaults and round trip are tested at the schema boundary."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
 default = 1.0
@@ -17615,7 +17606,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.EffectProfileId"

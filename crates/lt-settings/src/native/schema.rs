@@ -1,0 +1,349 @@
+use lt_core::book_setting::{
+    AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
+    SelectMode,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use toml::{Table, Value};
+
+use super::NativeSettings;
+use crate::neeview::schema::Schema;
+
+const VERSION: i64 = 1;
+const VERSION_KEY: &str = "schema_version";
+const SOURCE_KEY: &str = "default_source";
+const CURRENT: &str = "BookSetting";
+const DEFAULT: &str = "BookSettingDefault";
+const POLICY: &str = "BookSettingPolicy";
+const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
+const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
+
+/// Why a settings document could not be loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    /// The text is not valid TOML.
+    #[error("invalid TOML: {0}")]
+    Syntax(#[source] toml::de::Error),
+    /// The schema version is absent, has the wrong type or is unsupported.
+    #[error("expected settings schema_version {VERSION}, found {0:?}")]
+    Version(Option<Value>),
+    /// One or more tables or values failed validation.
+    #[error("invalid settings: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Validation(Vec<SettingIssue>),
+}
+
+/// A table or value that cannot be read under the declared schema.
+#[derive(Debug, thiserror::Error)]
+pub enum SettingIssue {
+    /// The key is outside the native schema.
+    #[error("unknown setting {0}")]
+    UnknownKey(String),
+    /// The key is an obsolete NeeView config property.
+    #[error("retired setting {0}")]
+    RetiredKey(String),
+    /// A present table lacks its declared baseline or names a different one.
+    #[error("{table}.{SOURCE_KEY} must be {expected:?}")]
+    DefaultSource {
+        /// TOML table.
+        table: &'static str,
+        /// The only baseline supported by this schema version.
+        expected: &'static str,
+    },
+    /// A table or field has an invalid value.
+    #[error("{table}: {reason}")]
+    InvalidValue {
+        /// TOML table.
+        table: &'static str,
+        /// The field and reason, or the required type of the table itself.
+        reason: String,
+    },
+}
+
+/// Why the in-memory settings could not be serialized.
+#[derive(Debug, thiserror::Error)]
+pub enum EncodeError {
+    /// The setting cannot be reloaded as a valid native value.
+    #[error(transparent)]
+    Invalid(#[from] SettingIssue),
+    /// The TOML serializer rejected the document.
+    #[error("could not encode settings: {0}")]
+    Serialize(#[from] toml::ser::Error),
+}
+
+pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
+    let mut document: Table = toml::from_str(text).map_err(DecodeError::Syntax)?;
+    let version = document.remove(VERSION_KEY);
+    if version.as_ref().and_then(Value::as_integer) != Some(VERSION) {
+        return Err(DecodeError::Version(version));
+    }
+
+    let mut issues = Vec::new();
+    let current: BookValues =
+        read_table(document.remove(CURRENT), CURRENT, BOOK_SOURCE, &mut issues);
+    let default: BookValues =
+        read_table(document.remove(DEFAULT), DEFAULT, BOOK_SOURCE, &mut issues);
+    let policy: PolicyValues =
+        read_table(document.remove(POLICY), POLICY, POLICY_SOURCE, &mut issues);
+    for (key, value) in document {
+        report_unknown(key, value, &mut issues);
+    }
+    for (name, values) in [(CURRENT, &current.0), (DEFAULT, &default.0)] {
+        if let Err(issue) = validate_book(name, values) {
+            issues.push(issue);
+        }
+    }
+    if !issues.is_empty() {
+        return Err(DecodeError::Validation(issues));
+    }
+    Ok(NativeSettings {
+        current_book: current.0,
+        default_book: default.0,
+        book_policy: policy.0,
+    })
+}
+
+pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
+    validate_book(CURRENT, &settings.current_book)?;
+    validate_book(DEFAULT, &settings.default_book)?;
+    let document = Table::from_iter([
+        (VERSION_KEY.into(), Value::Integer(VERSION)),
+        (
+            CURRENT.into(),
+            Value::Table(write_table(
+                BookValues(settings.current_book.clone()),
+                BOOK_SOURCE,
+            )?),
+        ),
+        (
+            DEFAULT.into(),
+            Value::Table(write_table(
+                BookValues(settings.default_book.clone()),
+                BOOK_SOURCE,
+            )?),
+        ),
+        (
+            POLICY.into(),
+            Value::Table(write_table(
+                PolicyValues(settings.book_policy.clone()),
+                POLICY_SOURCE,
+            )?),
+        ),
+    ]);
+    Ok(toml::to_string_pretty(&document)?)
+}
+
+fn validate_book(table: &'static str, values: &BookSetting) -> Result<(), SettingIssue> {
+    if values.base_scale.is_finite() && values.base_scale > 0.0 {
+        return Ok(());
+    }
+    Err(SettingIssue::InvalidValue {
+        table,
+        reason: "BaseScale must be finite and positive".into(),
+    })
+}
+
+fn report_unknown(path: String, value: Value, issues: &mut Vec<SettingIssue>) {
+    let upstream = Schema::neeview_46_3();
+    if upstream
+        .config
+        .get(&path)
+        .is_some_and(|field| field.obsolete.is_some())
+    {
+        issues.push(SettingIssue::RetiredKey(path));
+    } else if let Value::Table(children) = value
+        && upstream.config.contains_key(&path)
+        && !children.is_empty()
+    {
+        for (key, value) in children {
+            report_unknown(format!("{path}.{key}"), value, issues);
+        }
+    } else {
+        issues.push(SettingIssue::UnknownKey(path));
+    }
+}
+
+fn read_table<T: Default + Serialize + DeserializeOwned>(
+    value: Option<Value>,
+    name: &'static str,
+    source: &'static str,
+    issues: &mut Vec<SettingIssue>,
+) -> T {
+    let Some(value) = value else {
+        return T::default();
+    };
+    let Value::Table(mut overrides) = value else {
+        issues.push(SettingIssue::InvalidValue {
+            table: name,
+            reason: "expected a table".into(),
+        });
+        return T::default();
+    };
+    if overrides
+        .remove(SOURCE_KEY)
+        .as_ref()
+        .and_then(Value::as_str)
+        != Some(source)
+    {
+        issues.push(SettingIssue::DefaultSource {
+            table: name,
+            expected: source,
+        });
+    }
+    let mut resolved = baseline::<T>();
+    for (key, value) in overrides {
+        if let Some(field) = resolved.get_mut(&key) {
+            *field = value;
+        } else {
+            report_unknown(format!("{name}.{key}"), value, issues);
+        }
+    }
+    resolved
+        .try_into()
+        .unwrap_or_else(|error: toml::de::Error| {
+            issues.push(SettingIssue::InvalidValue {
+                table: name,
+                reason: error.to_string(),
+            });
+            T::default()
+        })
+}
+
+fn baseline<T: Default + Serialize>() -> Table {
+    Table::try_from(T::default()).expect("settings defaults serialize to a TOML table")
+}
+
+fn write_table<T: Default + Serialize>(
+    value: T,
+    source: &'static str,
+) -> Result<Table, toml::ser::Error> {
+    let defaults = baseline::<T>();
+    let mut sparse = Table::try_from(value)?;
+    sparse.retain(|key, value| defaults.get(key) != Some(value));
+    sparse.insert(SOURCE_KEY.into(), Value::String(source.into()));
+    Ok(sparse)
+}
+
+// Serde's remote definitions keep the config spellings here and the reader
+// model independent of the file format.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct BookValues(#[serde(with = "BookSettingDef")] BookSetting);
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct PolicyValues(#[serde(with = "BookPolicyDef")] BookSettingPolicy);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "BookSetting")]
+struct BookSettingDef {
+    #[serde(skip)]
+    page: String,
+    #[serde(rename = "PageMode", with = "PageModeDef")]
+    page_mode: PageMode,
+    #[serde(rename = "BookReadOrder", with = "ReadOrderDef")]
+    read_order: ReadOrder,
+    #[serde(rename = "IsSupportedDividePage")]
+    divide_page: bool,
+    #[serde(rename = "IsSupportedSingleFirstPage")]
+    single_first_page: bool,
+    #[serde(rename = "IsSupportedSingleLastPage")]
+    single_last_page: bool,
+    #[serde(rename = "IsSupportedWidePage")]
+    wide_page: bool,
+    #[serde(rename = "IsRecursiveFolder")]
+    recursive_folder: bool,
+    #[serde(rename = "SortMode", with = "PageSortModeDef")]
+    sort_mode: PageSortMode,
+    #[serde(rename = "AutoRotate", with = "AutoRotateDef")]
+    auto_rotate: AutoRotate,
+    #[serde(rename = "BaseScale")]
+    base_scale: f64,
+    #[serde(rename = "EffectProfileId")]
+    effect_profile_id: i32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "BookSettingPolicy")]
+struct BookPolicyDef {
+    #[serde(rename = "Page", with = "PageSelectModeDef")]
+    page: PageSelectMode,
+    #[serde(rename = "PageMode", with = "SelectModeDef")]
+    page_mode: SelectMode,
+    #[serde(rename = "BookReadOrder", with = "SelectModeDef")]
+    read_order: SelectMode,
+    #[serde(rename = "IsSupportedDividePage", with = "SelectModeDef")]
+    divide_page: SelectMode,
+    #[serde(rename = "IsSupportedSingleFirstPage", with = "SelectModeDef")]
+    single_first_page: SelectMode,
+    #[serde(rename = "IsSupportedSingleLastPage", with = "SelectModeDef")]
+    single_last_page: SelectMode,
+    #[serde(rename = "IsSupportedWidePage", with = "SelectModeDef")]
+    wide_page: SelectMode,
+    #[serde(rename = "IsRecursiveFolder", with = "SelectModeDef")]
+    recursive_folder: SelectMode,
+    #[serde(rename = "SortMode", with = "SelectModeDef")]
+    sort_mode: SelectMode,
+    #[serde(rename = "AutoRotate", with = "SelectModeDef")]
+    auto_rotate: SelectMode,
+    #[serde(rename = "BaseScale", with = "SelectModeDef")]
+    base_scale: SelectMode,
+    #[serde(rename = "EffectProfileId", with = "SelectModeDef")]
+    effect_profile_id: SelectMode,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageMode")]
+enum PageModeDef {
+    SinglePage,
+    WidePage,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ReadOrder")]
+enum ReadOrderDef {
+    RightToLeft,
+    LeftToRight,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageSortMode")]
+enum PageSortModeDef {
+    FileName,
+    FileNameDescending,
+    FileType,
+    FileTypeDescending,
+    TimeStamp,
+    TimeStampDescending,
+    Size,
+    SizeDescending,
+    Entry,
+    EntryDescending,
+    Random,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AutoRotate")]
+enum AutoRotateDef {
+    None,
+    Left,
+    Right,
+    ForcedLeft,
+    ForcedRight,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageSelectMode")]
+enum PageSelectModeDef {
+    Default,
+    RestoreOrDefault,
+    RestoreOrDefaultReset,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SelectMode")]
+enum SelectModeDef {
+    Default,
+    Continue,
+    RestoreOrDefault,
+    RestoreOrContinue,
+    RestoreOrDefaultReset,
+}
