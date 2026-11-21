@@ -478,7 +478,7 @@ integrated GPU (Ryzen 5 5600G class).
 | Item | Owner | Close when |
 | --- | --- | --- |
 | Run the probe suite on macOS (M1) and Windows (4-core iGPU) | platform owners | C1–C9 measured on both; this report gains two lanes |
-| Exposure p95 at two 4K windows (177 ms) | renderer owner | an adaptive upload cap and decode allowance meet 150 ms at 4K in `churn-4k`. **Phase 1 (#33):** the shared, time-paced cap is in; through the reader on a real TIFF the 4K churn still misses (182–234 ms), and the ceiling is not the atlas: see [atlas-budget](../atlas-budget/README.md), tracked in #103 |
+| Exposure p95 at two 4K windows (177 ms) | renderer owner | an adaptive upload cap and decode allowance meet 150 ms at 4K in `churn-4k`. **Closed on Linux (#33):** through the reader on a real 24k × 16k TIFF the 8 MiB per-frame allowance was the limit; at 32 MiB shared by time across windows the 600 s 4K churn is p95 50 and 46 ms, see [atlas-budget](../atlas-budget/README.md). macOS and Windows in #104 |
 | RSS drifts about 1 MiB/min during churn | renderer owner | a 60-minute churn with GPUI tracing off shows a flat RSS, or a heap profile finds the source. **Closed on Linux (#33):** the hour shows a plateau at 372–446 MiB; macOS and Windows in #104 |
 | RSS duplicates atlas-resident sprites, because `RenderImage` keeps its bytes | renderer owner | an upstream GPUI API that uploads from a callback or releases CPU bytes, or the budget split recorded in §4.4 |
 | The atlas filters in gamma space (`Bgra8Unorm`) | renderer owner | rung-2 refine is the quality path; or upstream an sRGB atlas option |
