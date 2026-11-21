@@ -38,6 +38,7 @@ xim = { version = "0.6", features = ["x11rb-server"] }
 [dev-dependencies]
 gpui-kit = { version = "=0.10.0", features = ["test-support"] }
 smallvec = "1"
+tempfile = "3.27.0"
 
 [lints]
 workspace = true
