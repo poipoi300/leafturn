@@ -1155,3 +1155,79 @@ fn a_pinned_budget_rejects_only_the_subscribers_on_healthy_mounts() {
     );
     assert_eq!(table.reject_quarantined(), Some((2, vec![first])));
 }
+
+#[test]
+fn a_granted_retry_does_not_run_once_other_stuck_workers_fill_the_total() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    let stuck = |table: &mut Table, key: u32, mount: u64| {
+        on(
+            table,
+            reader,
+            key,
+            Device::Serial(mount),
+            Group::VisiblePreview,
+        );
+        let work = table.dispatch(Duration::ZERO).unwrap();
+        table.quarantine(work.attempt).unwrap();
+    };
+    for mount in 0..3 {
+        stuck(&mut table, u32::try_from(mount).unwrap(), mount);
+    }
+    assert!(table.retry_device(Device::Serial(0)));
+    // Fresh demand on a fourth mount is never refused, and it gets stuck.
+    stuck(&mut table, 3, 3);
+    assert_eq!(table.blocked_workers(), MAX_BLOCKED_TOTAL);
+    // The reopened mount now has no room: its demand is refused, not run.
+    on(
+        &mut table,
+        reader,
+        10,
+        Device::Serial(0),
+        Group::VisiblePreview,
+    );
+    assert!(table.dispatch(Duration::ZERO).is_none());
+    assert!(table.is_quarantined(Device::Serial(0)));
+    assert_eq!(table.reject_quarantined(), Some((10, vec![reader])));
+    assert_eq!(table.blocked_workers(), MAX_BLOCKED_TOTAL);
+}
+
+#[test]
+fn a_reopened_mount_waits_while_reads_in_flight_could_fill_the_total() {
+    let mut table = Table::new(Limits::default());
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    on(
+        &mut table,
+        reader,
+        0,
+        Device::Serial(0),
+        Group::VisiblePreview,
+    );
+    let first = table.dispatch(Duration::ZERO).unwrap();
+    table.quarantine(first.attempt).unwrap();
+    assert!(table.retry_device(Device::Serial(0)));
+    // Three healthy reads in flight: a fourth stuck one plus the probe would make five.
+    let mut running = Vec::new();
+    for mount in 1..4_u32 {
+        on(
+            &mut table,
+            reader,
+            mount,
+            Device::Serial(u64::from(mount)),
+            Group::VisiblePreview,
+        );
+        running.push(table.dispatch(Duration::ZERO).unwrap());
+    }
+    on(
+        &mut table,
+        reader,
+        10,
+        Device::Serial(0),
+        Group::VisiblePreview,
+    );
+    assert!(table.dispatch(Duration::ZERO).is_none(), "the probe waits");
+    table.complete(running.remove(0).attempt, Duration::ZERO, None);
+    assert_eq!(table.dispatch(Duration::ZERO).unwrap().key, 10);
+}

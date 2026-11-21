@@ -24,7 +24,13 @@ const MIB: u64 = 1 << 20;
 /// until a stuck one returns.
 pub const MAX_BLOCKED_PER_DEVICE: usize = 2;
 
-/// Stuck worker threads across all mounts beyond which no retry is granted.
+/// Stuck worker threads across all mounts that retries may add to. A retry
+/// is granted only if the stuck workers, the reads in flight that could get
+/// stuck, and the slot it opens fit within it, and a reopened mount starts
+/// no read while they would not. Fresh demand on a mount that has no stuck
+/// worker is never refused, so stuck workers across all mounts are bounded
+/// by [`MAX_BLOCKED_PER_DEVICE`] times the number of mounts, and by this
+/// total once any mount has been retried.
 pub const MAX_BLOCKED_TOTAL: usize = 4;
 
 /// Dispatch priority groups.
@@ -661,6 +667,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     .filter(|active| !active.blocked && active.device == work.device)
                     .count();
                 if reads >= self.device_slots(work.device)
+                    || self.reopened_read_would_exceed_the_total(work.device)
                     || occupied + work.cpu > self.limits.workers
                     || work.bytes.input > self.limits.input - self.input
                     || work.bytes.scratch > self.limits.scratch - self.scratch
@@ -930,18 +937,37 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     fn device_slots(&self, device: Device) -> usize {
         match self.quarantine.get(&device) {
             None => device.slots(),
-            Some(record) if record.open => device
+            Some(record) if record.open && self.blocked_workers() < MAX_BLOCKED_TOTAL => device
                 .slots()
                 .min(MAX_BLOCKED_PER_DEVICE.saturating_sub(record.blocked)),
             Some(_) => 0,
         }
     }
 
-    /// Whether the mount takes no new work because a worker is stuck on it.
+    /// Whether starting a read on a reopened mount could, if it and every
+    /// read now in flight got stuck, put more than [`MAX_BLOCKED_TOTAL`]
+    /// workers out of service. The demand waits for a read to return.
+    fn reopened_read_would_exceed_the_total(&self, device: Device) -> bool {
+        self.quarantine
+            .get(&device)
+            .is_some_and(|record| record.open)
+            && self.blocked_workers()
+                + self
+                    .active
+                    .values()
+                    .filter(|running| !running.blocked && running.device != Device::Memory)
+                    .count()
+                + 1
+                > MAX_BLOCKED_TOTAL
+    }
+
+    /// Whether the mount takes no new work because a worker is stuck on it,
+    /// or because stuck workers elsewhere already fill the total a retry
+    /// may add to.
     pub fn is_quarantined(&self, device: Device) -> bool {
         self.quarantine
             .get(&device)
-            .is_some_and(|record| !record.open)
+            .is_some_and(|record| !record.open || self.blocked_workers() >= MAX_BLOCKED_TOTAL)
     }
 
     /// Stuck workers that still hold byte credit.
