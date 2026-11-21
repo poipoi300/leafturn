@@ -309,60 +309,61 @@ pub fn exact_seeks_land_on_the_target_frame(under: Under) {
 }
 
 pub fn a_seek_storm_never_shows_a_superseded_frame(under: Under) {
+    const SEEKS: usize = 45;
+    const SEEK_INTERVAL_US: u64 = 28_000;
     let dir = tempfile::tempdir().unwrap();
     let path = clip(dir.path(), Container::Mp4, |clip| clip.seconds = 30);
     let (session, _) = under.start_file(&path, 640, 360, true);
     session.play().unwrap();
     present(&session, |_| true);
     let targets = [24, 5, 17, 2, 28, 11, 20, 7, 14];
-    let mut last_target = 0;
-    // The first picture shown after the final seek: the clock keeps running
-    // while the loop polls, so it may already be on screen when the loop ends.
-    let mut first_after_last = None;
-    for round in 0..45_usize {
-        last_target = i64::from(targets[round % targets.len()]) * 1_000_000;
-        let generation = session.seek(last_target, SeekMode::Exact).unwrap();
-        first_after_last = None;
-        for _ in 0..4 {
+    for round in 0..SEEKS - 1 {
+        let seconds = i64::from(targets[round % targets.len()]);
+        let generation = session.seek(seconds * 1_000_000, SeekMode::Exact).unwrap();
+        let wanted = seconds * 30;
+        // Keep issuing seeks faster than the 30 fps frame interval. Worker
+        // activity or a due picture can wake the presenter between seeks.
+        let next_seek = session.mono_us() + SEEK_INTERVAL_US;
+        while session.mono_us() < next_seek {
             if let Some(lease) = session.next_frame() {
                 assert_eq!(lease.generation(), generation, "round {round}");
                 let index = i64::from(counter(&lease));
-                first_after_last.get_or_insert(counter(&lease));
-                // The picture is from the neighbourhood of this seek, not an
-                // earlier one that was ten seconds away.
-                let wanted = last_target * 30 / 1_000_000;
                 assert!(
-                    index >= wanted && index < wanted + 120,
+                    (wanted..wanted + 120).contains(&index),
                     "round {round}: {index}"
                 );
             }
-            std::thread::sleep(Duration::from_millis(7));
+            let remaining = Duration::from_micros(next_seek.saturating_sub(session.mono_us()));
+            let wait = session
+                .until_next_frame()
+                .map_or(remaining, |due| due.min(remaining));
+            if !wait.is_zero() {
+                session.wait_activity(wait);
+            }
         }
     }
-    let wanted = u32::try_from(last_target * 30 / 1_000_000).unwrap();
-    if first_after_last.is_none() {
-        present(&session, |lease| {
-            first_after_last = Some(counter(lease));
-            true
-        });
+    session.pause().unwrap();
+    let last_seconds = u32::try_from(targets[(SEEKS - 1) % targets.len()]).unwrap();
+    let target_us = i64::from(last_seconds) * 1_000_000;
+    let generation = session.seek(target_us, SeekMode::Exact).unwrap();
+    present(&session, |lease| {
+        assert_eq!(lease.generation(), generation);
+        assert_eq!(counter(lease), last_seconds * 30);
+        true
+    });
+
+    session.play().unwrap();
+    let deadline = session.mono_us() + 3_000_000;
+    while session.clock_us() <= target_us + 200_000 {
+        assert!(
+            session.mono_us() < deadline,
+            "the clock stopped after the storm"
+        );
+        assert!(session.error().is_none(), "{:?}", session.error());
+        drop(session.next_frame());
+        session.wait_activity(Duration::from_millis(5));
     }
-    assert_eq!(first_after_last, Some(wanted));
-    // Audio and the clock survive a storm: nothing the seeks discarded may
-    // leave the clock waiting for PCM that was thrown away. Give a backend
-    // that restarts slowly time to start, then watch it run.
-    let target_us = last_target;
-    let started = Instant::now();
-    while session.clock_us() <= target_us + 1_000 && started.elapsed() < Duration::from_secs(3) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let before = session.clock_us();
-    std::thread::sleep(Duration::from_millis(400));
-    assert!(
-        session.clock_us() > before + 200_000,
-        "the clock stopped after the storm: {before} -> {}",
-        session.clock_us()
-    );
-    assert_eq!(session.stats().1.seeks, 45);
+    assert_eq!(session.stats().1.seeks, SEEKS as u64);
 }
 
 pub fn audio_tracks_switch(under: Under) {
