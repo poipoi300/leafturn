@@ -4,6 +4,7 @@
 pub mod csharp;
 pub mod import;
 pub mod ledger;
+pub mod oracle;
 
 use std::fs;
 use std::io::Write;
@@ -19,12 +20,14 @@ use ledger::validate::{self, Workspace, WorkspaceError};
 pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|validate> [--ref <NeeView checkout>]
        cargo run -p xtask -- ledger registered <nextest list>
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
+       cargo run -p xtask -- oracle-fixtures [output directory]
 
   ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
   ledger check      regenerate in memory and fail if the checked-in files differ
   ledger validate   check the checked-in ledger against the rules in ledger/README.md
   ledger registered check the ledger's test IDs against `cargo nextest list --message-format json`
   import-dry-run    stage a NeeView profile or backup and print what an import would do
+  oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
 
@@ -60,6 +63,9 @@ pub enum TaskError {
     /// The import dry run failed.
     #[error(transparent)]
     Import(#[from] import::ImportCliError),
+    /// An oracle task failed.
+    #[error(transparent)]
+    Oracle(#[from] oracle::Error),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> TaskError + '_ {
@@ -127,6 +133,14 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
         writeln!(out, "{line}").map_err(io(Path::new("<output>")))
     };
     match words.as_slice() {
+        ["oracle-fixtures"] | ["oracle-fixtures", _] => {
+            let dest = root.join(words.get(1).copied().unwrap_or("fixtures/oracle"));
+            oracle::fixtures::generate(&dest, &oracle::fixtures::revision(root)?)?;
+            report(
+                out,
+                format!("wrote {}", dest.join("manifest.json").display()),
+            )
+        }
         ["ledger", "generate"] => {
             let outputs = regenerate(root, &reference)?;
             for (path, text) in [
