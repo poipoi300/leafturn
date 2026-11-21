@@ -2,7 +2,7 @@
 
 use lt_core::book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder};
 
-use crate::{Argument, Background, ToggleMode};
+use crate::{Argument, Background, Stretch, ToggleMode};
 
 /// Which page turn the reader should attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,16 +36,6 @@ pub enum BookDirection {
     Previous,
     /// Next sibling.
     Next,
-}
-
-/// Stretch mode exposed by Phase 1.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Stretch {
-    /// One device pixel per image pixel.
-    ActualSize,
-    /// Fit both dimensions to the viewport.
-    #[default]
-    Fit,
 }
 
 /// State that is meaningful only while a book is open.

@@ -7,17 +7,21 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
 };
-use lt_command::Invocation;
+use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
     book_setting::{BookSetting, PageMode},
-    geom::Rect,
+    frame::View,
+    geom::{Affine, Rect},
     reading::Turn,
-    spread::{FittedPage, FrameAnchor, FrameConfig, PageFrame, PagePlacement, TurnUnit, fit_frame},
+    spread::{FrameAnchor, FrameConfig, PageFrame, PagePlacement, TurnUnit},
+    stretch::{
+        FittedPage, StretchCycle, StretchFrame, StretchMode, StretchPolicy, StretchSelection,
+    },
 };
 use lt_raster::source::SpriteSource;
 use lt_theme::LengthToken;
 
-use crate::page::{AtlasState, Camera, PageElement, PageModel, PageSettings, logical_bounds};
+use crate::page::{AtlasState, PageElement, PageModel, PageSettings};
 
 mod theme;
 
@@ -43,6 +47,99 @@ pub struct ReaderOptions {
     pub frames: FrameConfig,
     /// The step for ordinary next and previous keys.
     pub turn_unit: TurnUnit,
+    /// Initial page stretch settings.
+    pub stretch: ReaderStretch,
+}
+
+/// View sizing preferences for the reader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReaderStretch {
+    /// Initial preset and independent scales allowed during layout.
+    pub policy: StretchPolicy,
+    /// Presets eligible for the reader's cycle shortcut.
+    pub cycle: StretchCycle,
+    /// Keep the view transform fitted across page turns and resizes.
+    pub tracking: bool,
+    /// Apply the book's base scale after stretching.
+    pub base_scale_enabled: bool,
+    /// Additional margin on every side, in logical pixels.
+    pub margin: f64,
+}
+
+impl Default for ReaderStretch {
+    fn default() -> Self {
+        Self {
+            policy: StretchPolicy::default(),
+            cycle: StretchCycle::default(),
+            tracking: false,
+            base_scale_enabled: true,
+            margin: 0.0,
+        }
+    }
+}
+
+struct ReaderSizing {
+    preferences: ReaderStretch,
+    selection: StretchSelection,
+    base_scale: f64,
+    view_scale: f64,
+    refit_requested: bool,
+}
+
+impl ReaderSizing {
+    fn new(options: &ReaderOptions) -> Self {
+        let preferences = options.stretch;
+        Self {
+            preferences,
+            selection: StretchSelection::new(preferences.policy.mode),
+            base_scale: if preferences.base_scale_enabled {
+                options.book.base_scale
+            } else {
+                1.0
+            },
+            view_scale: 1.0,
+            refit_requested: false,
+        }
+    }
+
+    fn run(&mut self, command: Invocation) -> bool {
+        let mode = match command.id() {
+            CommandId::ActualSize => StretchMode::ActualSize,
+            CommandId::FitToWindow => StretchMode::Fit,
+            CommandId::FillWindow => StretchMode::Fill,
+            CommandId::FitToArea => StretchMode::MatchArea,
+            CommandId::FitToHeight => StretchMode::FitHeight,
+            CommandId::FitToWidth => StretchMode::FitWidth,
+            CommandId::CycleStretch => {
+                let Some(Argument::StretchCycle(cycle)) = command.argument() else {
+                    unreachable!("cycle invocations always have a configuration");
+                };
+                let current = self.selection.mode();
+                let next = cycle.next(current);
+                if current == next {
+                    return true;
+                }
+                next
+            }
+            CommandId::RefitView => {
+                self.refit_requested = true;
+                return true;
+            }
+            _ => return false,
+        };
+        let toggle = matches!(command.argument(), Some(Argument::StretchToggle(true)));
+        self.selection.select(mode, toggle);
+        self.view_scale = 1.0;
+        self.refit_requested = false;
+        true
+    }
+
+    fn view_scale(&mut self, frame: StretchFrame) -> f64 {
+        if self.preferences.tracking || std::mem::take(&mut self.refit_requested) {
+            self.view_scale = frame.refit_scale();
+        }
+        self.view_scale
+    }
 }
 
 enum Command {
@@ -181,44 +278,62 @@ struct VisiblePage {
 struct PageGeometry {
     /// Crop in oriented level-0 pixels, for tile selection and the camera.
     source: Rect,
-    /// Physical extent of the crop, for fitting facing pages together.
-    display: Rect,
+    /// Pixel aspect used for the active layout.
+    aspect: f64,
+}
+
+impl PageGeometry {
+    fn display(self) -> Rect {
+        Rect::from_size(self.source.width() * self.aspect, self.source.height())
+    }
+
+    fn view(self, fitted: FittedPage, canvas: Rect, pixel_exact: bool) -> View {
+        let mut destination = fitted.destination;
+        if pixel_exact {
+            // Round the origin once with a translation-invariant tie break,
+            // so two whole-pixel pages sharing an edge still touch.
+            let x = (destination.min.x + 0.5).floor();
+            let y = (destination.min.y + 0.5).floor();
+            destination = Rect::new(x, y, x + self.source.width(), y + self.source.height());
+        }
+        View {
+            source_to_device: Affine::translate(-self.source.min.x, -self.source.min.y)
+                .then(Affine::scale(fitted.scale * self.aspect, fitted.scale))
+                .then(Affine::translate(destination.min.x, destination.min.y)),
+            viewport: destination.round_edges().intersect(&canvas.round_edges()),
+        }
+    }
 }
 
 impl VisiblePage {
-    fn geometry(&self, config: FrameConfig, cx: &gpui_kit::App) -> PageGeometry {
+    fn geometry(
+        &self,
+        config: FrameConfig,
+        native_pixels: bool,
+        cx: &gpui_kit::App,
+    ) -> PageGeometry {
         let model = self.model.read(cx);
         let pyramid = model.source().pyramid();
-        let source = self
-            .placement
-            .portion
-            .source_rect(pyramid.width(), pyramid.height(), config);
-        PageGeometry {
-            source,
-            display: Rect::from_size(
-                source.width() * model.settings().pixel_aspect,
-                source.height(),
-            ),
-        }
-    }
-
-    fn element(&self, source: Rect, fitted: FittedPage, device_scale: f64) -> impl IntoElement {
-        let bounds = logical_bounds(fitted.destination, 1.0);
-        let camera = Camera {
-            center: source.center(),
-            device_per_source: fitted.scale * device_scale,
+        let mut source =
+            self.placement
+                .portion
+                .source_rect(pyramid.width(), pyramid.height(), config);
+        let aspect = if native_pixels {
+            source = source.round_edges();
+            if source.width() == 0.0 {
+                // A divided crop smaller than half a source pixel still
+                // contains its outermost column.
+                match self.placement.portion {
+                    lt_core::spread::PagePortion::Left => source.max.x += 1.0,
+                    lt_core::spread::PagePortion::Right => source.min.x -= 1.0,
+                    lt_core::spread::PagePortion::Whole => unreachable!("a whole page has pixels"),
+                }
+            }
+            1.0
+        } else {
+            model.settings().pixel_aspect
         };
-        div()
-            .absolute()
-            .left(bounds.origin.x)
-            .top(bounds.origin.y)
-            .w(bounds.size.width)
-            .h(bounds.size.height)
-            .child(PageElement::new(
-                self.model.clone(),
-                self.atlas.clone(),
-                camera,
-            ))
+        PageGeometry { source, aspect }
     }
 }
 
@@ -230,6 +345,7 @@ pub struct ReaderView {
     commands: async_channel::Sender<Command>,
     frames: FrameConfig,
     turn_unit: TurnUnit,
+    sizing: ReaderSizing,
     visible: Vec<Option<VisiblePage>>,
     status: Option<String>,
     progress: String,
@@ -281,6 +397,7 @@ impl ReaderView {
         window.set_window_title(&title);
         let frames = options.frames;
         let turn_unit = options.turn_unit;
+        let sizing = ReaderSizing::new(&options);
         let (commands, input) = async_channel::unbounded();
         let (completed, updates) = async_channel::bounded(1);
         cx.background_spawn(async move {
@@ -355,6 +472,7 @@ impl ReaderView {
             commands,
             frames,
             turn_unit,
+            sizing,
             visible: Vec::new(),
             status: Some("Opening archive…".into()),
             progress: String::new(),
@@ -379,6 +497,15 @@ impl ReaderView {
             cx.notify();
         }
         handled
+    }
+
+    /// Dispatch a registered command that controls the reader's page sizing.
+    pub fn dispatch_stretch(&mut self, command: Invocation, cx: &mut Context<Self>) -> bool {
+        if self.visible.is_empty() || !self.sizing.run(command) {
+            return false;
+        }
+        cx.notify();
+        true
     }
 
     fn apply(
@@ -409,6 +536,7 @@ impl ReaderView {
             self.frame_revision += 1;
         }
         self.status = None;
+        self.sizing.view_scale = 1.0;
         let id = window.window_handle().window_id().as_u64();
         let defaults = PageSettings::default();
         let settings =
@@ -496,6 +624,27 @@ impl ReaderView {
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
+        if !event.is_held && !modifiers.shift {
+            let command = match key {
+                "0" => Some((CommandId::ActualSize, None)),
+                "f" => Some((CommandId::FitToWindow, None)),
+                "z" => Some((
+                    CommandId::CycleStretch,
+                    Some(Argument::StretchCycle(self.sizing.preferences.cycle)),
+                )),
+                "r" => Some((CommandId::RefitView, None)),
+                _ => None,
+            };
+            if let Some((id, argument)) = command {
+                let command = id
+                    .spec()
+                    .invocation(argument)
+                    .expect("the key supplies the command's argument");
+                self.dispatch_stretch(command, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         match key {
             "tab" => {
                 if modifiers.shift {
@@ -552,40 +701,53 @@ impl Render for ReaderView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down));
         let size = window.viewport_size();
+        let scale = f64::from(window.scale_factor());
         let viewport = Rect::new(
             0.0,
-            f64::from(TOOLBAR_HEIGHT),
-            f64::from(f32::from(size.width)),
-            f64::from(f32::from(size.height)),
+            f64::from(TOOLBAR_HEIGHT) * scale,
+            f64::from(f32::from(size.width)) * scale,
+            f64::from(f32::from(size.height)) * scale,
         );
-        let pages = [self.visible_page(0), self.visible_page(1)];
-        let [left, right] = pages.map(|page| page.map(|page| page.geometry(self.frames, cx)));
-        if (left.is_some() || right.is_some()) && !viewport.is_empty() {
-            let gutter = theme.length(LengthToken::ViewerGutter);
-            let center = viewport.center();
-            let half_width = (viewport.width() * 0.5 - gutter).max(0.5);
-            let half_height = (viewport.height() * 0.5 - gutter).max(0.5);
-            let padded = Rect::new(
-                center.x - half_width,
-                center.y - half_height,
-                center.x + half_width,
-                center.y + half_height,
-            );
-            let (width, height) = FAILED_PAGE_SIZE;
-            let failed = Rect::from_size(f64::from(width), f64::from(height));
-            let (left_fit, right_fit) = fit_frame(
-                left.map_or(failed, |page| page.display),
-                (self.visible.len() == 2).then_some(right.map_or(failed, |page| page.display)),
-                padded,
-            );
-            let scale = f64::from(window.scale_factor());
+        let mode = self.sizing.selection.mode();
+        let native_pixels = mode == StretchMode::ActualSize;
+        let pixel_exact = native_pixels && self.sizing.base_scale == 1.0;
+        let [left, right] = [0, 1].map(|slot| {
+            self.visible_page(slot)
+                .map(|page| page.geometry(self.frames, native_pixels, cx))
+        });
+        let (width, height) = FAILED_PAGE_SIZE;
+        let failed = Rect::from_size(f64::from(width), f64::from(height));
+        let policy = StretchPolicy {
+            mode,
+            ..self.sizing.preferences.policy
+        };
+        let margin =
+            (theme.length(LengthToken::ViewerGutter) + self.sizing.preferences.margin) * scale;
+        if (left.is_some() || right.is_some())
+            && let Some(frame) = policy.measure(
+                left.map_or(failed, PageGeometry::display),
+                (self.visible.len() == 2).then_some(right.map_or(failed, PageGeometry::display)),
+                viewport,
+                margin,
+                scale,
+            )
+        {
+            let view_scale = self.sizing.view_scale(frame);
+            let (left_fit, right_fit) = frame.place(self.sizing.base_scale, view_scale);
             let mut content = div().absolute().inset_0();
-            for (page, geometry, fit) in [
-                (pages[0], left, Some(left_fit)),
-                (pages[1], right, right_fit),
-            ] {
-                if let (Some(page), Some(geometry), Some(fit)) = (page, geometry, fit) {
-                    content = content.child(page.element(geometry.source, fit, scale));
+            for (slot, geometry, fitted) in [(0, left, Some(left_fit)), (1, right, right_fit)] {
+                if let (Some(page), Some(geometry), Some(fitted)) =
+                    (self.visible_page(slot), geometry, fitted)
+                {
+                    let view = geometry.view(fitted, frame.canvas(), pixel_exact);
+                    if !view.viewport.is_empty() {
+                        content = content.child(PageElement::positioned(
+                            page.model.clone(),
+                            page.atlas.clone(),
+                            view,
+                            pixel_exact,
+                        ));
+                    }
                 }
             }
             let transition = self.transition(cx);

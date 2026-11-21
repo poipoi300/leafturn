@@ -65,6 +65,12 @@ number shown to the reader and accepted by NeeView replay. The native OSD confir
 bookmark change even with chrome visible. Reader setting changes display
 a message when chrome is hidden. The other commands keep the OSD quiet.
 
+The stretch cycle takes a wrap flag and one enable flag per preset. It
+advances in NeeView order through actual size, fit, fill, match area, fit
+height and fit width. Each explicit stretch command selects its preset even
+if the cycle excludes it. The native keyboard defaults are **0** for actual
+size, **F** for fit, **Z** for the cycle and **R** to reapply stretch.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -98,6 +104,10 @@ a message when chrome is hidden. The other commands keep the OSD quiet.
 | `view.stretch.toggle` | `ToggleStretchMode` |
 | `view.stretch.actual` | `SetStretchModeNone` |
 | `view.stretch.fit` | `SetStretchModeUniform` |
+| `view.stretch.fill` | `SetStretchModeUniformToFill` |
+| `view.stretch.area` | `SetStretchModeUniformToSize` |
+| `view.stretch.height` | `SetStretchModeUniformToVertical` |
+| `view.stretch.width` | `SetStretchModeUniformToHorizontal` |
 | `view.refit` | `ViewScaleStretch` |
 | `view.pan` | `ViewScrollUp`, `ViewScrollDown`, `ViewScrollLeft`, `ViewScrollRight` |
 | `view.zoom.in` | `ViewScaleUp` |

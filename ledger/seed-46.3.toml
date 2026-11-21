@@ -1069,7 +1069,10 @@ tests = ["test:lt-core::each_divided_portion_is_measured_from_its_outer_edge"]
 
 [[rules]]
 ids = ["mode.PageStretchMode.Uniform"]
-tests = ["test:lt-core::facing_pages_share_height_and_fit_as_a_single_frame"]
+tests = [
+    "test:lt-core::facing_pages_share_height_and_fit_as_a_single_frame",
+    "test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits",
+]
 
 [[rules]]
 ids = ["cmd.NextPage", "cmd.PrevPage"]
@@ -1136,3 +1139,48 @@ tests = ["test:lt-format-host::zip_reader_applies_name_policy_and_surfaces_typed
 [[rules]]
 ids = ["cfg.Archive.Zip.IsEnabled", "cfg.Archive.Zip.SupportFileTypes"]
 tests = ["test:lt-app::zip_options_choose_the_archive_extensions_and_name_policy"]
+
+[[rules]]
+ids = ["cmd.ToggleStretchMode"]
+tests = [
+    "test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits",
+    "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection",
+]
+
+[[rules]]
+ids = ["cmd.SetStretchModeNone", "mode.PageStretchMode.None"]
+tests = [
+    "test:lt-core::explicit_actual_size_and_window_fit_select_the_requested_mode",
+    "test:lt-ui::actual_size_keeps_one_image_pixel_per_device_pixel",
+]
+
+[[rules]]
+ids = [
+    "cmd.SetStretchModeUniform",
+    "cmd.SetStretchModeUniformToFill",
+    "cmd.SetStretchModeUniformToSize",
+    "cmd.SetStretchModeUniformToVertical",
+    "cmd.SetStretchModeUniformToHorizontal",
+]
+tests = [
+    "test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits",
+    "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection",
+]
+
+[[rules]]
+ids = ["cmd.ViewScaleStretch", "cfg.View.IsScaleStretchTracking"]
+tests = [
+    "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection",
+    "test:lt-ui::tracking_reapplies_stretch_without_changing_book_scale",
+]
+
+[[rules]]
+ids = [
+    "cfg.View.StretchMode",
+    "cfg.View.AllowStretchScaleUp",
+    "cfg.View.AllowStretchScaleDown",
+    "cfg.View.IsBaseScaleEnabled",
+    "cfg.View.MainViewMargin",
+    "cfg.BookSetting.BaseScale",
+]
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]

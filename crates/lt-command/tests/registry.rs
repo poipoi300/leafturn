@@ -9,7 +9,10 @@ use lt_command::{
     RetiredAlias, ScriptEvent, ScrollPattern, Stretch, ToggleMode, TurnDirection, WindowState,
     resolve_neeview,
 };
-use lt_core::book_setting::{PageMode, ReadOrder};
+use lt_core::{
+    book_setting::{PageMode, ReadOrder},
+    stretch::StretchCycle as Cycle,
+};
 use toml::{Table, Value};
 
 fn ledger() -> Table {
@@ -298,7 +301,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 50);
+    assert_eq!(published.len(), 54);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -437,7 +440,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 55);
+    assert_eq!(aliases.len(), 59);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -467,11 +470,17 @@ fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
             assert_eq!(value("ToggleMode").as_str(), Some("Toggle"));
             Toggle(ToggleMode::Toggle)
         }
-        Some("ToggleStretchMode") => StretchCycle {
+        Some("ToggleStretchMode") => StretchCycle(Cycle {
             wrap: boolean("IsLoop"),
-            actual_size: boolean("IsEnableNone"),
-            fit: boolean("IsEnableUniform"),
-        },
+            enabled: [
+                boolean("IsEnableNone"),
+                boolean("IsEnableUniform"),
+                boolean("IsEnableUniformToFill"),
+                boolean("IsEnableUniformToSize"),
+                boolean("IsEnableUniformToVertical"),
+                boolean("IsEnableUniformToHorizontal"),
+            ],
+        }),
         Some("StretchMode") => StretchToggle(boolean("IsToggle")),
         Some("ScrollPage") => {
             assert_eq!(value("ScrollType").as_str(), Some("NType"));

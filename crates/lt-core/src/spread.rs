@@ -255,14 +255,7 @@ fn adjacent(index: usize, turn: Turn, count: NonZeroUsize) -> Option<usize> {
     }
 }
 
-/// A source rectangle fitted into the viewport.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FittedPage {
-    /// Destination in the viewport's coordinates.
-    pub destination: Rect,
-    /// Uniform scale from source pixels to the viewport's units.
-    pub scale: f64,
-}
+pub use crate::stretch::FittedPage;
 
 /// Fits a single image or a left-to-right pair into the viewport. Inputs
 /// must have positive extents. Uses NeeView's default Uniform frame stretch,
@@ -273,21 +266,8 @@ pub fn fit_frame(
     right: Option<Rect>,
     viewport: Rect,
 ) -> (FittedPage, Option<FittedPage>) {
-    let height = right.map_or(left.height(), |right| left.height().max(right.height()));
-    let equalized_width = |source: Rect| source.width() * (height / source.height());
-    let left_width = equalized_width(left);
-    let frame_width = left_width + right.map_or(0.0, equalized_width);
-    let scale = (viewport.width() / frame_width).min(viewport.height() / height);
-    let center = viewport.center();
-    let x = center.x - frame_width * scale * 0.5;
-    let top = center.y - height * scale * 0.5;
-    let bottom = center.y + height * scale * 0.5;
-    let fit = |source: Rect, x: f64, width: f64| FittedPage {
-        destination: Rect::new(x, top, x + width * scale, bottom),
-        scale: scale * (height / source.height()),
-    };
-    (
-        fit(left, x, left_width),
-        right.map(|right| fit(right, x + left_width * scale - 1.0, equalized_width(right))),
-    )
+    crate::stretch::StretchPolicy::default()
+        .measure(left, right, viewport, 0.0, 1.0)
+        .expect("the viewport has positive extents")
+        .place(1.0, 1.0)
 }

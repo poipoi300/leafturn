@@ -1,6 +1,6 @@
 //! Typed parameters shared by bindings, replay and palette prompts.
 
-use lt_core::book_setting::ReadOrder;
+use lt_core::{book_setting::ReadOrder, stretch::StretchCycle};
 
 /// A physical direction in the viewport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,15 +93,8 @@ pub enum Argument {
     ReadOrder(ReadOrder),
     /// An explicit value or a toggle.
     Toggle(ToggleMode),
-    /// Cycle through the stretch presets available in Phase 1.
-    StretchCycle {
-        /// Return to the first enabled mode after the last.
-        wrap: bool,
-        /// Include actual size in the cycle.
-        actual_size: bool,
-        /// Include window fit in the cycle.
-        fit: bool,
-    },
+    /// Cycle through the configured stretch presets.
+    StretchCycle(StretchCycle),
     /// Apply the stretch preset as a toggle.
     StretchToggle(bool),
     /// Viewport movement.
@@ -171,7 +164,7 @@ argument_kinds! {
     /// A boolean value or toggle.
     Toggle(_),
     /// Which supported stretch presets to cycle through.
-    StretchCycle { .. },
+    StretchCycle(_),
     /// Whether a stretch preset toggles.
     StretchToggle(_),
     /// A viewport movement.

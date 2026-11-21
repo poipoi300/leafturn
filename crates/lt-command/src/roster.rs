@@ -5,7 +5,10 @@
 
 use std::fmt;
 
-use lt_core::book_setting::{PageMode, PageSortMode, ReadOrder};
+use lt_core::{
+    book_setting::{PageMode, PageSortMode, ReadOrder},
+    stretch::StretchCycle,
+};
 
 use crate::{
     Argument, ArgumentKind, Availability, Background, BookDirection, Checked, CommandSpec,
@@ -108,6 +111,7 @@ const EMPTY_BINDING: LegacyBinding = LegacyBinding {
 };
 
 const REVERSIBLE: ParameterSchema = ParameterSchema::Optional(Argument::Reversible(true));
+const STRETCH_PRESET: ParameterSchema = ParameterSchema::Optional(Argument::StretchToggle(false));
 const TOGGLE: ParameterSchema = ParameterSchema::Optional(Argument::Toggle(ToggleMode::Toggle));
 const SCROLL_PAGE: ParameterSchema = ParameterSchema::Optional(Argument::ScrollPage(ScrollPage {
     reversible: true,
@@ -243,18 +247,46 @@ roster! {
     CycleStretch => "view.stretch.toggle", "Cycle stretch mode", Pages, &[
         nv!("ToggleStretchMode", shortcut: "LeftButton+WheelDown", show_message: true, parameter_type: Some("ToggleStretchMode")),
     ],
-        parameters: ParameterSchema::Optional(Argument::StretchCycle { wrap: true, actual_size: true, fit: true }),
+        parameters: ParameterSchema::Optional(Argument::StretchCycle(StretchCycle::ALL)),
+        native_shortcut: Some("Z"),
         osd: OsdPolicy::WhenChromeHidden;
     ActualSize => "view.stretch.actual", "Actual size", Pages, &[nv!("SetStretchModeNone", show_message: true)],
         checked_state: Checked::Stretch(Stretch::ActualSize),
+        native_shortcut: Some("0"),
         osd: OsdPolicy::WhenChromeHidden;
     FitToWindow => "view.stretch.fit", "Fit to window", Pages, &[
         nv!("SetStretchModeUniform", show_message: true, parameter_type: Some("StretchMode")),
     ],
-        parameters: ParameterSchema::Optional(Argument::StretchToggle(false)),
+        parameters: STRETCH_PRESET,
         checked_state: Checked::Stretch(Stretch::Fit),
+        native_shortcut: Some("F"),
         osd: OsdPolicy::WhenChromeHidden;
-    RefitView => "view.refit", "Reapply stretch mode", Pages, &[nv!("ViewScaleStretch")];
+    FillWindow => "view.stretch.fill", "Fill window", Pages, &[
+        nv!("SetStretchModeUniformToFill", show_message: true, parameter_type: Some("StretchMode"), parameter_owner: Some("SetStretchModeUniform")),
+    ],
+        parameters: STRETCH_PRESET,
+        checked_state: Checked::Stretch(Stretch::Fill),
+        osd: OsdPolicy::WhenChromeHidden;
+    FitToArea => "view.stretch.area", "Match window area", Pages, &[
+        nv!("SetStretchModeUniformToSize", show_message: true, parameter_type: Some("StretchMode"), parameter_owner: Some("SetStretchModeUniform")),
+    ],
+        parameters: STRETCH_PRESET,
+        checked_state: Checked::Stretch(Stretch::MatchArea),
+        osd: OsdPolicy::WhenChromeHidden;
+    FitToHeight => "view.stretch.height", "Fit height", Pages, &[
+        nv!("SetStretchModeUniformToVertical", show_message: true, parameter_type: Some("StretchMode"), parameter_owner: Some("SetStretchModeUniform")),
+    ],
+        parameters: STRETCH_PRESET,
+        checked_state: Checked::Stretch(Stretch::FitHeight),
+        osd: OsdPolicy::WhenChromeHidden;
+    FitToWidth => "view.stretch.width", "Fit width", Pages, &[
+        nv!("SetStretchModeUniformToHorizontal", show_message: true, parameter_type: Some("StretchMode"), parameter_owner: Some("SetStretchModeUniform")),
+    ],
+        parameters: STRETCH_PRESET,
+        checked_state: Checked::Stretch(Stretch::FitWidth),
+        osd: OsdPolicy::WhenChromeHidden;
+    RefitView => "view.refit", "Reapply stretch mode", Pages, &[nv!("ViewScaleStretch")],
+        native_shortcut: Some("R");
     PanView => "view.pan", "Pan page", Pages, &[
         nv!("ViewScrollUp", parameter_type: Some("ViewScroll"), type_c: Some("WheelUp"), argument: pan(Direction::Up)),
         nv!("ViewScrollDown", parameter_type: Some("ViewScroll"), parameter_owner: Some("ViewScrollUp"), type_c: Some("WheelDown"), argument: pan(Direction::Down)),

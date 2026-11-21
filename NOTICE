@@ -25,6 +25,9 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
   `NeeView/Script/ScriptCommandSource.cs`; see `docs/rfcs/0001-command-ids.md`.
 - `crates/lt-core/src/spread.rs` follows frame composition, sizing and navigation
   from `NeeView/PageFrames/` and `NeeView/Book/PageRange.cs`.
+- `crates/lt-core/src/stretch.rs` follows stretch sizing and mode selection from
+  `NeeView/PageFrames/ContentSizeCalcurator.cs`, `NeeView/PageFrames/PageFrame.cs`
+  and `NeeView/MainView/ViewPropertyControl.cs`.
 - `crates/lt-ui/src/reader.rs` uses the page size fallback from `NeeView/Page/PageContent.cs`.
 - ZIP directory order and filename policy follow `NeeView/Archiver/ZipArchive.cs`
   and `NeeView/Config/ZipArchiveConfig.cs`. Leafturn defaults to Auto.

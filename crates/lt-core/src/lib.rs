@@ -12,3 +12,4 @@ pub mod pyramid;
 pub mod reading;
 pub mod residency;
 pub mod spread;
+pub mod stretch;

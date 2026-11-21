@@ -701,7 +701,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Switch stretch: Switch the stretch in sequence."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits", "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -717,7 +717,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.ToggleStretchModeReverse"
@@ -752,7 +751,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Original size: Display the image as it is."
-tests = []
+tests = ["test:lt-core::explicit_actual_size_and_window_fit_select_the_requested_mode", "test:lt-ui::actual_size_keeps_one_image_pixel_per_device_pixel"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -766,7 +765,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.SetStretchModeUniform"
@@ -775,7 +773,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Fit to window size: Scales the image to fit the window size."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits", "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -791,7 +789,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.SetStretchModeUniformToFill"
@@ -800,7 +797,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Extend it to fill the window: Scale up or down to fit the window size either vertically or horizontally. The image will be larger than the window size."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits", "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -817,7 +814,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetStretchModeUniformToSize"
@@ -826,7 +822,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Fit the area size to the window: Scales the image so that it is equal to the area size of ​​the window."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits", "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -843,7 +839,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetStretchModeUniformToVertical"
@@ -852,7 +847,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Fit height to window: Scales to fit the height of the image to the height of the window."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits", "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -869,7 +864,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetStretchModeUniformToHorizontal"
@@ -878,7 +872,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Fit width to window: Scales to fit the width of the image to the width of the window."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits", "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -895,7 +889,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleStretchAllowScaleUp"
@@ -2230,7 +2223,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Stretch: Apply stretch to scale."
-tests = []
+tests = ["test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection", "test:lt-ui::tracking_reapplies_stretch_without_changing_book_scale"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2244,7 +2237,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.ViewBaseScaleUp"
@@ -14700,7 +14692,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsScaleStretchTracking` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection", "test:lt-ui::tracking_reapplies_stretch_without_changing_book_scale"]
 
 [rows.defaults]
 default = false
@@ -14710,7 +14702,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsKeepScale"
@@ -14928,7 +14919,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.StretchMode` (PageStretchMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Uniform`."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
 default = "Uniform"
@@ -14938,7 +14929,6 @@ type = "PageStretchMode"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.AllowStretchScaleUp"
@@ -14947,7 +14937,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.AllowStretchScaleUp` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
 default = true
@@ -14957,7 +14947,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.AllowStretchScaleDown"
@@ -14966,7 +14955,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.AllowStretchScaleDown` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
 default = true
@@ -14976,7 +14965,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsBaseScaleEnabled"
@@ -14985,7 +14973,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.IsBaseScaleEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
 default = true
@@ -14995,7 +14983,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.AllowFileContentAutoRotate"
@@ -15042,7 +15029,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.View.MainViewMargin` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `0.0`."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
 default = 0.0
@@ -15052,7 +15039,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsKeepPageTransform"
@@ -17349,7 +17335,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.BaseScale` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`."
-tests = []
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
 default = 1.0
@@ -17359,7 +17345,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.EffectProfileId"
@@ -18545,7 +18530,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageStretchMode.None` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = []
+tests = ["test:lt-core::explicit_actual_size_and_window_fit_select_the_requested_mode", "test:lt-ui::actual_size_keeps_one_image_pixel_per_device_pixel"]
 
 [rows.defaults]
 enum = "PageStretchMode"
@@ -18555,7 +18540,6 @@ value = 0
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "mode.PageStretchMode.Uniform"
@@ -18564,7 +18548,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageStretchMode.Uniform` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = ["test:lt-core::facing_pages_share_height_and_fit_as_a_single_frame"]
+tests = ["test:lt-core::facing_pages_share_height_and_fit_as_a_single_frame", "test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
 enum = "PageStretchMode"
