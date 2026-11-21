@@ -1,0 +1,840 @@
+//! Still-image admission. The coordinator owns the tables. Workers get
+//! immutable work and an attempt token and return pixels to the coordinator.
+
+mod horizon;
+pub use horizon::Horizon;
+
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    hash::Hash,
+    ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+const MIB: u64 = 1 << 20;
+
+/// Dispatch priority groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    /// First drawable pixels in the current view.
+    VisiblePreview,
+    /// Better pixels in the current view.
+    VisibleRefinement,
+    /// Expected next turn or playback.
+    Imminent,
+    /// Filmstrip and other background consumers.
+    Background,
+}
+
+impl Group {
+    fn foreground(self) -> bool {
+        self <= Self::VisibleRefinement
+    }
+}
+
+/// All credits a worker needs before it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bytes {
+    /// Encoded input and staging.
+    pub input: u64,
+    /// Decoder and conversion workspace.
+    pub scratch: u64,
+    /// Peak output, including derivatives built by this attempt.
+    pub output: u64,
+}
+
+impl Bytes {
+    /// Combined credit, or no total if the request overflows.
+    #[must_use]
+    pub fn total(self) -> Option<u64> {
+        self.input
+            .checked_add(self.scratch)?
+            .checked_add(self.output)
+    }
+
+    fn reserved(self) -> u64 {
+        self.total().expect("admitted byte total fits u64")
+    }
+}
+
+/// Shared read bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Device {
+    /// Local filesystem volume.
+    Local(u64),
+    /// Seek-sensitive mount or solid group.
+    Serial(u64),
+}
+
+impl Device {
+    fn slots(self) -> usize {
+        match self {
+            Self::Local(_) => 2,
+            Self::Serial(_) => 1,
+        }
+    }
+}
+
+/// Machine-wide limits for the decode coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Combined input, scratch and decoded bytes.
+    pub bytes: u64,
+    /// Input and staging reservations.
+    pub input: u64,
+    /// Provider scratch reservations.
+    pub scratch: u64,
+    /// Decoded residency plus in-flight output.
+    pub decoded: u64,
+    /// Aggregate credit for speculation.
+    pub prefetch: u64,
+    /// Decode slots, including codec-internal threads.
+    pub workers: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            // The other 96 MiB are for index and thumbnails.
+            bytes: 416 * MIB,
+            input: 64 * MIB,
+            scratch: 128 * MIB,
+            decoded: 224 * MIB,
+            prefetch: 112 * MIB,
+            workers: 4,
+        }
+    }
+}
+
+impl Limits {
+    /// Decode allocation under the 192 MiB host profile.
+    #[must_use]
+    pub const fn low_memory() -> Self {
+        Self {
+            bytes: 156 * MIB,
+            input: 24 * MIB,
+            scratch: 48 * MIB,
+            decoded: 84 * MIB,
+            prefetch: 42 * MIB,
+            workers: 4,
+        }
+    }
+}
+
+/// One demand generation for one consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Subscriber {
+    /// Stable consumer identity.
+    pub owner: u64,
+    /// Increases on each replacement demand.
+    pub epoch: u64,
+}
+
+/// Queue policy specific to a subscriber.
+#[derive(Clone, Debug)]
+pub struct Demand<K> {
+    /// Scheduling priority.
+    pub group: Group,
+    /// Absolute time in the coordinator's monotonic clock.
+    pub deadline: Duration,
+    /// Earliest eligibility, used for speculative detail after a jump.
+    pub earliest: Duration,
+    /// Preview keys that must be resident before this demand starts.
+    pub after: Vec<K>,
+    /// Reading distance for cache eviction.
+    pub distance: u8,
+}
+
+/// Immutable work shared by subscribers to a content key.
+#[derive(Clone)]
+pub struct Work<W> {
+    /// Worker input.
+    pub data: W,
+    /// Read bucket.
+    pub device: Device,
+    /// Method and size bucket within the device, for service estimates.
+    pub service: u32,
+    /// Total CPU slots the codec consumes.
+    pub cpu: usize,
+    /// Peak reservation.
+    pub bytes: Bytes,
+}
+
+/// Admission result for a subscriber.
+#[derive(Debug)]
+pub enum Subscription<V> {
+    /// Already decoded. Clones pin its charged allocation.
+    Resident(Lease<V>),
+    /// Queued or joined a job.
+    Waiting,
+    /// This demand cannot fit the configured limits.
+    TooLarge,
+    /// The subscriber's generation has been superseded.
+    Stale,
+}
+
+/// Unique execution identity, independent of the content key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Attempt(u64);
+
+/// One admitted execution. Its reservation survives cancellation until the
+/// worker returns, including during a blocked device read.
+pub struct Dispatch<K, W> {
+    /// Content identity including revision and provider version.
+    pub key: K,
+    /// Unique execution identity.
+    pub attempt: Attempt,
+    /// Initial subscribers, including their demand epochs.
+    pub subscribers: Vec<Subscriber>,
+    /// Worker input.
+    pub data: W,
+    /// Cancellation flag checked by the worker.
+    pub cancelled: Arc<AtomicBool>,
+}
+
+/// Result publication to the still-current subscribers.
+pub struct Publication<V> {
+    /// Subscribers to this attempt that still want its result.
+    pub subscribers: Vec<Subscriber>,
+    /// Shared result, or no value on failure or lease overflow.
+    pub value: Option<Lease<V>>,
+}
+
+/// A pin on a charged decoded allocation. The last external pin must go
+/// away before its cache row can be reclaimed.
+#[derive(Debug)]
+pub struct Lease<V>(Arc<V>);
+
+impl<V> Clone for Lease<V> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<V> Deref for Lease<V> {
+    type Target = V;
+
+    fn deref(&self) -> &V {
+        &self.0
+    }
+}
+
+impl<V> Lease<V> {
+    /// Whether two handles pin the same allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+struct Interest<K, W> {
+    id: Subscriber,
+    demand: Demand<K>,
+    work: Work<W>,
+}
+
+struct Job<K, W> {
+    key: K,
+    attempt: Option<Attempt>,
+    subscribers: Vec<Interest<K, W>>,
+    sequence: u64,
+}
+
+struct Running<K> {
+    key: K,
+    bytes: Bytes,
+    device: Device,
+    service: u32,
+    cpu: usize,
+    speculative: bool,
+    started: Duration,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct Resident<K, V> {
+    key: K,
+    value: Lease<V>,
+    bytes: u64,
+    touched: u64,
+    distance: u8,
+    speculative: bool,
+    detail: bool,
+    protected: bool,
+}
+
+impl<K, V> Resident<K, V> {
+    fn tier(&self) -> u8 {
+        match (self.protected, self.speculative, self.detail) {
+            (true, _, _) => 3,
+            (_, true, _) => 0,
+            (_, _, true) => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// Dense job and cache tables. Hash maps resolve identity. The caller
+/// serializes transitions and supplies a monotonic clock.
+pub struct Scheduler<K, W, V> {
+    limits: Limits,
+    epochs: HashMap<u64, u64>,
+    jobs: Vec<Job<K, W>>,
+    job_index: HashMap<K, usize>,
+    active: HashMap<Attempt, Running<K>>,
+    cache: Vec<Resident<K, V>>,
+    cache_index: HashMap<K, usize>,
+    service: HashMap<(Device, u32), ServiceTimes>,
+    serial: u64,
+    resident: u64,
+    reserved: u64,
+    input: u64,
+    scratch: u64,
+    output: u64,
+    speculation: u64,
+    speculative_resident: u64,
+}
+
+#[derive(Default)]
+struct ServiceTimes {
+    next: usize,
+    samples: Vec<Duration>,
+}
+
+impl ServiceTimes {
+    fn observe(&mut self, sample: Duration) {
+        const WINDOW: usize = 16;
+        if self.samples.len() < WINDOW {
+            self.samples.push(sample);
+        } else {
+            self.samples[self.next] = sample;
+        }
+        self.next = (self.next + 1) % WINDOW;
+    }
+
+    fn p90(&self) -> Duration {
+        let mut samples = [Duration::ZERO; 16];
+        let samples = &mut samples[..self.samples.len()];
+        samples.copy_from_slice(&self.samples);
+        let nth = (samples.len() * 9).div_ceil(10) - 1;
+        *samples.select_nth_unstable(nth).1
+    }
+}
+
+impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
+    /// Creates an empty coordinator.
+    #[must_use]
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits: Limits {
+                workers: limits.workers.clamp(1, 4),
+                ..limits
+            },
+            epochs: HashMap::new(),
+            jobs: Vec::new(),
+            job_index: HashMap::new(),
+            active: HashMap::new(),
+            cache: Vec::new(),
+            cache_index: HashMap::new(),
+            service: HashMap::new(),
+            serial: 0,
+            resident: 0,
+            reserved: 0,
+            input: 0,
+            scratch: 0,
+            output: 0,
+            speculation: 0,
+            speculative_resident: 0,
+        }
+    }
+
+    /// Limits after clamping the worker range.
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Sum of charged resident allocations and in-flight reservations.
+    pub const fn charged_bytes(&self) -> u64 {
+        self.reserved + self.resident
+    }
+
+    /// Starts a demand generation and removes older subscriptions. Closed owner
+    /// IDs must never be reused.
+    pub fn advance(&mut self, subscriber: Subscriber) {
+        if self
+            .epochs
+            .get(&subscriber.owner)
+            .is_some_and(|old| *old >= subscriber.epoch)
+        {
+            return;
+        }
+        self.epochs.insert(subscriber.owner, subscriber.epoch);
+        self.detach(subscriber.owner);
+    }
+
+    /// Replaces a generation and carries work still wanted at the new cursor.
+    pub fn retarget(&mut self, subscriber: Subscriber, keep: &[K]) {
+        if self
+            .epochs
+            .get(&subscriber.owner)
+            .is_some_and(|old| *old >= subscriber.epoch)
+        {
+            return;
+        }
+        self.epochs.insert(subscriber.owner, subscriber.epoch);
+        for row in (0..self.jobs.len()).rev() {
+            let job = &mut self.jobs[row];
+            let retain = keep.contains(&job.key);
+            job.subscribers.retain_mut(|interest| {
+                if interest.id.owner != subscriber.owner {
+                    return true;
+                }
+                if retain {
+                    interest.id = subscriber;
+                }
+                retain
+            });
+            self.remove_or_cancel_empty(row);
+        }
+    }
+
+    /// Releases the demand of a closed window.
+    pub fn close(&mut self, owner: u64) {
+        self.epochs.remove(&owner);
+        self.detach(owner);
+    }
+
+    fn detach(&mut self, owner: u64) {
+        for row in (0..self.jobs.len()).rev() {
+            self.jobs[row]
+                .subscribers
+                .retain(|interest| interest.id.owner != owner);
+            self.remove_or_cancel_empty(row);
+        }
+    }
+
+    /// Drops one subscription without changing the owner's other demands.
+    pub fn cancel(&mut self, subscriber: Subscriber, key: &K) {
+        if let Some(&row) = self.job_index.get(key) {
+            self.jobs[row]
+                .subscribers
+                .retain(|interest| interest.id != subscriber);
+            self.remove_or_cancel_empty(row);
+        }
+    }
+
+    fn remove_or_cancel_empty(&mut self, row: usize) {
+        let job = &self.jobs[row];
+        if job.subscribers.is_empty() {
+            if let Some(attempt) = job.attempt {
+                self.active[&attempt]
+                    .cancelled
+                    .store(true, Ordering::Release);
+            }
+            self.remove_job(row);
+        } else {
+            self.reconcile_running(row);
+        }
+    }
+
+    fn reconcile_running(&mut self, row: usize) {
+        let job = &self.jobs[row];
+        let Some(attempt) = job.attempt else { return };
+        let speculative = job
+            .subscribers
+            .iter()
+            .all(|interest| !interest.demand.group.foreground());
+        let running = &self.active[&attempt];
+        if running.speculative == speculative {
+            return;
+        }
+        let bytes = running.bytes.reserved();
+        if speculative {
+            let cpu: usize = self
+                .active
+                .values()
+                .filter(|run| run.speculative)
+                .map(|run| run.cpu)
+                .sum();
+            let shared_device = matches!(running.device, Device::Local(_))
+                && self
+                    .active
+                    .values()
+                    .any(|run| run.speculative && run.device == running.device);
+            if cpu + running.cpu >= self.limits.workers
+                || shared_device
+                || bytes > self.limits.prefetch - self.speculation - self.speculative_resident
+            {
+                running.cancelled.store(true, Ordering::Release);
+                self.jobs[row].attempt = None;
+                return;
+            }
+            self.speculation += bytes;
+        } else {
+            self.speculation -= bytes;
+        }
+        self.active
+            .get_mut(&attempt)
+            .expect("job owns its execution")
+            .speculative = speculative;
+    }
+
+    /// Adds a demand or updates its priority. Keys must fully describe the
+    /// pixels, including revision, provider version and quality.
+    pub fn subscribe(
+        &mut self,
+        subscriber: Subscriber,
+        key: K,
+        demand: Demand<K>,
+        work: Work<W>,
+    ) -> Subscription<V> {
+        if self.epochs.get(&subscriber.owner) != Some(&subscriber.epoch) {
+            return Subscription::Stale;
+        }
+        if let Some(&row) = self.cache_index.get(&key) {
+            let now = self.next_serial();
+            let entry = &mut self.cache[row];
+            if demand.group.foreground() {
+                if entry.speculative {
+                    self.speculative_resident -= entry.bytes;
+                    entry.speculative = false;
+                }
+                entry.protected = true;
+            }
+            entry.touched = now;
+            entry.distance = demand.distance;
+            let value = entry.value.clone();
+            self.balance_protected();
+            return Subscription::Resident(value);
+        }
+        if !self.fits(work.bytes, work.cpu, demand.group) {
+            self.cancel(subscriber, &key);
+            return Subscription::TooLarge;
+        }
+        let interest = Interest {
+            id: subscriber,
+            demand,
+            work,
+        };
+        if let Some(&row) = self.job_index.get(&key) {
+            let job = &mut self.jobs[row];
+            if let Some(current) = job.subscribers.iter_mut().find(|old| old.id == subscriber) {
+                *current = interest;
+            } else {
+                job.subscribers.push(interest);
+            }
+            self.reconcile_running(row);
+        } else {
+            let sequence = self.next_serial();
+            self.job_index.insert(key.clone(), self.jobs.len());
+            self.jobs.push(Job {
+                key,
+                attempt: None,
+                subscribers: vec![interest],
+                sequence,
+            });
+        }
+        Subscription::Waiting
+    }
+
+    fn fits(&self, bytes: Bytes, cpu: usize, group: Group) -> bool {
+        let Some(total) = bytes.total() else {
+            return false;
+        };
+        cpu > 0
+            && cpu <= self.limits.workers
+            && total <= self.limits.bytes
+            && bytes.input <= self.limits.input
+            && bytes.scratch <= self.limits.scratch
+            && bytes.output <= self.limits.decoded
+            && (group.foreground() || (cpu < self.limits.workers && total <= self.limits.prefetch))
+    }
+
+    /// Earliest time eligibility may change after a failed dispatch. Pass the
+    /// same time sampled for that dispatch so a deadline crossing cannot be lost.
+    pub fn wake_after(&self, now: Duration) -> Option<Duration> {
+        self.jobs
+            .iter()
+            .filter(|job| job.attempt.is_none())
+            .flat_map(|job| &job.subscribers)
+            .map(|interest| interest.demand.earliest)
+            .filter(|earliest| *earliest > now)
+            .min()
+    }
+
+    /// Starts the highest priority job that can obtain all its resources now.
+    pub fn dispatch(&mut self, now: Duration) -> Option<Dispatch<K, W>> {
+        let mut candidates = Vec::new();
+        let occupied: usize = self.active.values().map(|running| running.cpu).sum();
+        for (row, job) in self.jobs.iter().enumerate() {
+            if job.attempt.is_some() || self.active.values().any(|running| running.key == job.key) {
+                continue;
+            }
+            for (index, interest) in job.subscribers.iter().enumerate() {
+                let demand = &interest.demand;
+                let work = &interest.work;
+                let reads = self
+                    .active
+                    .values()
+                    .filter(|active| active.device == work.device)
+                    .count();
+                if reads >= work.device.slots()
+                    || occupied + work.cpu > self.limits.workers
+                    || work.bytes.input > self.limits.input - self.input
+                    || work.bytes.scratch > self.limits.scratch - self.scratch
+                    || demand.earliest > now
+                    || !demand
+                        .after
+                        .iter()
+                        .all(|key| self.cache_index.contains_key(key))
+                    || (!demand.group.foreground()
+                        && (occupied + work.cpu == self.limits.workers
+                            || (matches!(work.device, Device::Local(_)) && reads != 0)))
+                {
+                    continue;
+                }
+                let service = self
+                    .service
+                    .get(&(work.device, work.service))
+                    .map_or(Duration::from_millis(20), ServiceTimes::p90);
+                let slack = i128::try_from(demand.deadline.as_nanos()).expect("Duration fits i128")
+                    - i128::try_from(service.as_nanos()).expect("Duration fits i128");
+                candidates.push((demand.group, slack, job.sequence, row, index));
+            }
+        }
+        candidates.sort_unstable();
+        for (group, _, _, row, index) in candidates {
+            let interest = &self.jobs[row].subscribers[index];
+            let bytes = interest.work.bytes;
+            let keep = interest.demand.after.clone();
+            let speculative = !group.foreground();
+            if !self.make_room(bytes, speculative, &keep) {
+                continue;
+            }
+            let attempt = Attempt(self.next_serial());
+            let job = &mut self.jobs[row];
+            let work = job.subscribers[index].work.clone();
+            job.attempt = Some(attempt);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.reserved += bytes.reserved();
+            self.input += bytes.input;
+            self.scratch += bytes.scratch;
+            self.output += bytes.output;
+            if speculative {
+                self.speculation += bytes.reserved();
+            }
+            self.active.insert(
+                attempt,
+                Running {
+                    key: job.key.clone(),
+                    bytes,
+                    device: work.device,
+                    service: work.service,
+                    cpu: work.cpu,
+                    speculative,
+                    started: now,
+                    cancelled: Arc::clone(&cancelled),
+                },
+            );
+            return Some(Dispatch {
+                key: job.key.clone(),
+                attempt,
+                data: work.data,
+                cancelled,
+                subscribers: job.subscribers.iter().map(|interest| interest.id).collect(),
+            });
+        }
+        None
+    }
+
+    /// Retires an execution exactly once and publishes only to its current
+    /// subscribers. The result includes the actual resident allocation size.
+    pub fn complete(
+        &mut self,
+        attempt: Attempt,
+        now: Duration,
+        result: Option<(V, u64)>,
+    ) -> Option<Publication<V>> {
+        let running = self.active.remove(&attempt)?;
+        self.reserved -= running.bytes.reserved();
+        self.input -= running.bytes.input;
+        self.scratch -= running.bytes.scratch;
+        self.output -= running.bytes.output;
+        if running.speculative {
+            self.speculation -= running.bytes.reserved();
+        }
+        let row = *self.job_index.get(&running.key)?;
+        if self.jobs[row].attempt != Some(attempt) {
+            return None;
+        }
+        let job = self.remove_job(row);
+        let demand = job
+            .subscribers
+            .iter()
+            .map(|interest| &interest.demand)
+            .min_by_key(|demand| (demand.group, demand.distance))
+            .expect("live job has subscribers");
+        let value = result
+            .filter(|(_, bytes)| {
+                *bytes <= running.bytes.output
+                    && (demand.group.foreground()
+                        || self.make_room(
+                            Bytes {
+                                input: 0,
+                                scratch: 0,
+                                output: *bytes,
+                            },
+                            true,
+                            &demand.after,
+                        ))
+            })
+            .map(|(value, bytes)| {
+                self.service
+                    .entry((running.device, running.service))
+                    .or_default()
+                    .observe(now.saturating_sub(running.started));
+                let speculative = !demand.group.foreground();
+                let touched = self.next_serial();
+                let value = Lease(Arc::new(value));
+                self.resident += bytes;
+                if speculative {
+                    self.speculative_resident += bytes;
+                }
+                self.cache_index.insert(job.key.clone(), self.cache.len());
+                self.cache.push(Resident {
+                    key: job.key,
+                    value: value.clone(),
+                    bytes,
+                    touched,
+                    distance: demand.distance,
+                    speculative,
+                    detail: demand.group == Group::VisibleRefinement || !demand.after.is_empty(),
+                    protected: false,
+                });
+                value
+            });
+        Some(Publication {
+            subscribers: job
+                .subscribers
+                .into_iter()
+                .map(|interest| interest.id)
+                .collect(),
+            value,
+        })
+    }
+
+    fn next_serial(&mut self) -> u64 {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .expect("scheduler sequence exhausted");
+        self.serial
+    }
+
+    fn remove_job(&mut self, row: usize) -> Job<K, W> {
+        let job = self.jobs.swap_remove(row);
+        self.job_index.remove(&job.key);
+        if let Some(moved) = self.jobs.get(row) {
+            self.job_index.insert(moved.key.clone(), row);
+        }
+        job
+    }
+
+    fn make_room(&mut self, bytes: Bytes, speculative: bool, keep: &[K]) -> bool {
+        let total_short = bytes
+            .reserved()
+            .saturating_sub(self.limits.bytes - self.charged_bytes());
+        let output_short = bytes
+            .output
+            .saturating_sub(self.limits.decoded - self.resident - self.output);
+        let required = total_short.max(output_short);
+        let prefetch_short = if speculative {
+            bytes
+                .reserved()
+                .saturating_sub(self.limits.prefetch - self.speculation - self.speculative_resident)
+        } else {
+            0
+        };
+        if required == 0 && prefetch_short == 0 {
+            return true;
+        }
+        let evictable = |entry: &Resident<K, V>| {
+            // Lease does not expose Weak handles, so once the table is the
+            // only owner, no other thread can acquire a new pin.
+            Arc::strong_count(&entry.value.0) == 1 && !keep.contains(&entry.key)
+        };
+        let (available, speculative_available) = self
+            .cache
+            .iter()
+            .filter(|entry| evictable(entry))
+            .fold((0, 0), |(all, prefetch), entry| {
+                (
+                    all + entry.bytes,
+                    prefetch + if entry.speculative { entry.bytes } else { 0 },
+                )
+            });
+        if available < required || speculative_available < prefetch_short {
+            return false;
+        }
+        let mut target = required;
+        if total_short > 0 {
+            target = target.max(total_short.saturating_add(self.limits.bytes / 100 * 15));
+        }
+        if output_short > 0 {
+            target = target.max(output_short.saturating_add(self.limits.decoded / 100 * 15));
+        }
+        let mut reclaimed = 0;
+        let mut reclaimed_prefetch = 0;
+        while reclaimed < target || reclaimed_prefetch < prefetch_short {
+            let Some((row, _)) = self
+                .cache
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    evictable(entry) && (reclaimed_prefetch >= prefetch_short || entry.speculative)
+                })
+                .min_by_key(|(_, entry)| (entry.tier(), Reverse(entry.distance), entry.touched))
+            else {
+                break;
+            };
+            let entry = self.cache.swap_remove(row);
+            self.cache_index.remove(&entry.key);
+            if let Some(moved) = self.cache.get(row) {
+                self.cache_index.insert(moved.key.clone(), row);
+            }
+            self.resident -= entry.bytes;
+            if entry.speculative {
+                self.speculative_resident -= entry.bytes;
+                reclaimed_prefetch += entry.bytes;
+            }
+            reclaimed += entry.bytes;
+        }
+        reclaimed >= required && reclaimed_prefetch >= prefetch_short
+    }
+
+    fn balance_protected(&mut self) {
+        let mut protected: u64 = self
+            .cache
+            .iter()
+            .filter(|entry| entry.protected)
+            .map(|entry| entry.bytes)
+            .sum();
+        while protected > self.limits.decoded / 4 * 3 {
+            let entry = self
+                .cache
+                .iter_mut()
+                .filter(|entry| entry.protected)
+                .min_by_key(|entry| entry.touched)
+                .expect("protected bytes have rows");
+            entry.protected = false;
+            protected -= entry.bytes;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "still/tests.rs"]
+mod tests;
