@@ -195,7 +195,7 @@ pub fn build(path: &Path, spec: &ArchiveSpec) -> io::Result<Archive> {
             };
             spans.push(Target {
                 ordinal,
-                member_span: 30 + name.len() as u64 + page.len() as u64,
+                member_span: 0,
             });
             zip.add(member, &page)?;
         } else {
@@ -209,6 +209,18 @@ pub fn build(path: &Path, spec: &ArchiveSpec) -> io::Result<Archive> {
     let len = file.metadata()?.len();
     let directory = locate_directory(&lt_source::FileSource::open(path)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    // What a reader must fetch is what is stored, which a deflated member
+    // makes different from the page's size: read it from the directory.
+    let source = lt_source::FileSource::open(path)?;
+    let index = lt_provider_zip::ZipIndex::open(&source, lt_provider_zip::DEFAULT_INDEX_BUDGET)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    for target in &mut spans {
+        let entry = index
+            .get(target.ordinal)
+            .expect("a target is an entry")
+            .entry;
+        target.member_span = 30 + entry.name.len() as u64 + entry.compressed_size;
+    }
     Ok(Archive {
         path: path.to_owned(),
         len,

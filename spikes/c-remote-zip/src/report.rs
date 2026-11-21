@@ -561,13 +561,11 @@ mod tests {
         let prefetched: Vec<_> = gate.seeks.iter().map(|seek| seek.member.time).collect();
         assert!(percentile(&prefetched, 95) < gate.link_p95());
         // Every byte is read once: the 64 KiB head the registry probes, the end
-        // record, the directory and the member, plus the member's own 64 KiB
-        // head once more when the reader's first credit is refused and the
-        // job is resubmitted (and its 30-byte local header again), which a
-        // JPEG's metadata credit always forces.
+        // record, the directory and the member. A JPEG's metadata credit
+        // always forces the reader to resubmit the job; the refused member is
+        // held for it, so the member is not fetched again.
         for seek in &gate.seeks {
-            let needed =
-                2 * 65_536 + 65_557 + 30 + gate.archive.directory.size + seek.target.member_span;
+            let needed = 65_536 + 65_557 + gate.archive.directory.size + seek.target.member_span;
             assert!(seek.bytes() <= needed, "{} > {needed}", seek.bytes());
         }
         assert_eq!(rows.len(), 2, "the PNG scaling row follows the gate row");

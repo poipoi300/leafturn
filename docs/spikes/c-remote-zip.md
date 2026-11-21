@@ -75,12 +75,15 @@ member is 34 round trips and a 6 MiB directory 98.
   `SpanCache` now holds the spans the opening fetched, on a sequential source only, until the listing is done.
   It never fetches ahead, so it can only lower the bytes served. It keeps at most 16 MiB (`SPAN_CACHE_BYTES`),
   enough for a hundred-entry prefix of 40 KB names; a prefix larger than that is read again.
-- **A refused credit costs one head, not a second member.** The reader reserves input credit before it knows the
-  codec; a JPEG's metadata credit always exceeds it, so the first attempt is refused and the job resubmitted. The
-  refusal came only after the whole member had been fetched, which doubled the member's bytes (a review measured
-  2,464,415 bytes against 1,802,565 allowed). On a sequential source the host now reads the member's first 64 KiB,
-  applies the credit check to it, and fetches the rest only if the credit holds. The harness decodes the way the
-  reader does, with the same credit functions and the same resubmission.
+- **A member refused for credit is held for its resubmission.** The reader reserves input credit before it knows the
+  codec, and scratch before the decoder has described the image. A JPEG's metadata credit always exceeds the first
+  input reservation, and a large progressive JPEG exceeds the first scratch lease; each refusal came after the whole
+  member had been fetched, and the resubmitted job fetched it again (a review measured 2,464,415 bytes against
+  1,802,565 allowed for one JPEG, and 9.9 MB against 5.4 MB for a progressive one needing both retries). On a sequential
+  source the host now keeps the refused member, one at most per book, for the job that follows, and drops it when
+  used or replaced. The bytes are the member's own, not charged to a lease while they wait; a retry that never comes
+  leaves them until the next decode on that book or its close. The harness decodes the way the reader does: the
+  same credit functions, a 22 MiB scratch workspace and 4 MiB frame, and resubmission for each refusal.
 - **A cancel is seen at every read of a member**, not only between 512 KiB output chunks. A deflated member takes
   several input reads to fill one chunk and acknowledged a cancel after 129 ms; it now stops within one read.
 - **A ZIP on a network mount takes the mount's single read slot** (`PageDecode::serial`), so a seek and the
@@ -101,21 +104,20 @@ Simulated link: 40 ms round trip, 20 MiB/s, reads of at most 1024 KiB; time is v
 
 | fixture | entries | directory KiB | member KiB | seeks | directory prefetch read KiB | member read KiB | total read KiB (max) | allowance KiB (min) | reads (open/dir/member) | cold p50 ms | cold p95 ms | prefetched p95 ms | bytes | cold p95 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| PLAN §12: stored JPEG pages | 3600 | 218 | 1030 | 12 | 346 | 1095 | 1441 | 1760 | 3/1/6 | 486 | 489 | 312 | pass | pass |
-| scaling: stored PNG pages | 10000 | 605 | 1025 | 12 | 733 | 1025 | 1759 | 2143 | 3/2/4 | 449 | 451 | 214 | pass | pass |
-| scaling: stored PNG pages | 100000 | 6055 | 1025 | 12 | 6183 | 1025 | 7208 | 7592 | 3/7/4 | 923 | 924 | 213 | pass | pass |
-| scaling: stored PNG pages | 1000000 | 60547 | 1025 | 12 | 60675 | 1025 | 61700 | 62084 | 3/60/4 | 5774 | 5776 | 213 | pass | over 1.5 s |
+| PLAN §12: stored JPEG pages | 3600 | 218 | 1030 | 12 | 346 | 1031 | 1377 | 1760 | 3/1/4 | 401 | 403 | 226 | pass | pass |
+| scaling: stored PNG pages | 10000 | 605 | 1025 | 12 | 733 | 1025 | 1759 | 2143 | 3/2/4 | 449 | 449 | 212 | pass | pass |
+| scaling: stored PNG pages | 100000 | 6055 | 1025 | 12 | 6183 | 1025 | 7208 | 7592 | 3/7/4 | 923 | 927 | 213 | pass | pass |
+| scaling: stored PNG pages | 1000000 | 60547 | 1025 | 12 | 60675 | 1025 | 61700 | 62084 | 3/60/4 | 5789 | 5792 | 213 | pass | over 1.5 s |
 
-Bytes: every seek stays inside the allowance, with at least 319 KiB to spare at every size. The reader spends
-about 190 KiB more than the member and the directory need on the JPEG fixture: the registry's 64 KiB head
-probe, the end record's 64 KiB window, and the 64 KiB head of the member that the reader's first, refused,
-credit attempt reads (below), each once.
+Bytes: every seek stays inside the allowance, with at least 383 KiB to spare at every size. The reader spends
+about 130 KiB more than the member and the directory need: the registry's 64 KiB head probe and the end
+record's 64 KiB window, each once.
 
-Time: the gate fixture passes at **489 ms** cold p95 (312 ms once the directory is already fetched). The
-100,000-entry directory (6 MiB) passes at 924 ms. A **cold** distant seek into a 1,000,000-entry archive (60 MiB of
+Time: the gate fixture passes at **403 ms** cold p95 (226 ms once the directory is already fetched). The
+100,000-entry directory (6 MiB) passes at 927 ms. A **cold** distant seek into a 1,000,000-entry archive (60 MiB of
 directory) takes 5.8 s: the directory alone is 3.0 s of transfer at 20 MiB/s plus 60 round trips of up to 1 MiB,
 so no read policy meets 1.5 s without the directory already fetched. The *prefetched* column is the seek once
-the directory is in: 213–312 ms. The reader already lists the directory in the background after opening
+the directory is in: 212–226 ms. The reader already lists the directory in the background after opening
 (`finish_listing`); keeping that prefetch ahead of a jump is what holds the gate at a million entries, and it is
 measured here only as the prefetched lane.
 
@@ -124,9 +126,9 @@ measured here only as the prefetched lane.
 | members | chunk KiB | member fetch ms | cancels raised | ack median ms | ack worst ms |
 | --- | --- | --- | --- | --- | --- |
 | stored | 64 | 770 | 154 | 22 | 43 |
-| stored | 128 | 450 | 90 | 23 | 46 |
-| stored | 256 | 290 | 58 | 25 | 52 |
-| stored | 512 | 210 | 42 | 27 | 62 |
+| stored | 128 | 450 | 90 | 23 | 45 |
+| stored | 256 | 290 | 58 | 24 | 52 |
+| stored | 512 | 210 | 42 | 29 | 64 |
 | deflated | 512 | 210 | 42 | 29 | 64 |
 
 A read in flight cannot be interrupted, so a cancel is acknowledged when the current read returns: at most
@@ -161,8 +163,10 @@ once the stuck read has gone and decodes the page again.
 `lt-sched::blocked_zip_mount_keeps_foreground_work_available_elsewhere` adds the bounds the end-to-end run does
 not repeat: two workers and two stuck mounts still leave a third mount and the local disk running; a retry runs
 one replacement, which, if also stuck, closes the mount after two stuck workers (`MAX_BLOCKED_PER_DEVICE`),
-never a third execution; overlapping retries are counted together, so four stuck workers anywhere
-(`MAX_BLOCKED_TOTAL`) leave no retry to grant and a reopened device offers only the slots its cap leaves; a
+never a third execution; overlapping retries are counted together with every read in flight, a reopened
+mount starts no read while stuck workers elsewhere (`MAX_BLOCKED_TOTAL`, four) and the reads in flight could fill
+the total, and it offers only the slots its own cap leaves (fresh demand on a mount with no stuck worker is never
+refused, so the total bounds what retries add, not every mount's first stuck worker); a
 replacement's pixels survive the stuck read's late result; and a job another subscriber can still run on a
 healthy device is kept when only one subscriber's mount is quarantined.
 
@@ -170,11 +174,11 @@ healthy device is kept when only one subscriber's mount is quarantined.
 
 | entries | seeks | page cache before each seek | max bytes read KiB | p50 ms | p95 ms |
 | --- | --- | --- | --- | --- | --- |
-| 10000 | 12 | eviction requested (posix_fadvise DONTNEED; residency not verified) | 1951 | 7 | 19 |
+| 10000 | 12 | eviction requested (posix_fadvise DONTNEED; residency not verified) | 1951 | 7 | 20 |
 
 The same seek reads the same 1,951 KiB (a local file is not cached, so the end record and first window are read
-twice) and returns in 5 ms at the median and 11 ms at p95. The cache was requested, not verified, to be evicted; the point
-is only that the local path is not the constraint, the share profile is.
+twice) and returns within the milliseconds in the table. The page cache was requested to be evicted, not verified;
+the point is only that the local path is not the constraint, the share profile is.
 
 ## What NeeView 46.3 does here (read from source, commit `686a433`)
 
@@ -197,8 +201,8 @@ the Windows captures of #19 (replayed under #80).
 
 | Criterion | Result |
 | --- | --- |
-| 1. Bytes ≤ member + directory + 512 KiB | **Pass** on PLAN's fixture (1,441 KiB against 1,760) and at 10k, 100k and 1M entries; ≥ 319 KiB headroom, measured through the reader's credit and retry path. |
-| 2. p95 first preview ≤ 1.5 s | **Pass** on PLAN's fixture (489 ms) and at 10k (451 ms) and 100k (924 ms) entries, including the wall-clock work of opening, listing and decoding. **Fails cold at 1M entries** (5.8 s); passes prefetched (213 ms). Simulated link. |
+| 1. Bytes ≤ member + directory + 512 KiB | **Pass** on PLAN's fixture (1,377 KiB against 1,760) and at 10k, 100k and 1M entries; ≥ 383 KiB headroom, measured through the reader's credit and retry path. |
+| 2. p95 first preview ≤ 1.5 s | **Pass** on PLAN's fixture (403 ms) and at 10k (449 ms) and 100k (927 ms) entries, including the wall-clock work of opening, listing and decoding. **Fails cold at 1M entries** (5.8 s); passes prefetched (213 ms). Simulated link. |
 | 3. Cancel acknowledgement | Source that returns: within one read, ≤ 65 ms by the model (62 and 64 ms sampled), stored and deflated. Kernel-blocked: not acknowledged; the mount is quarantined after the grace and the read is dropped on return. Captured separately above. |
 | 4. `blocked_zip_mount_keeps_foreground_work_available_elsewhere` | **Pass.** |
 

@@ -62,6 +62,8 @@ pub fn shaped(link: &Arc<Link>, chunk: usize) -> ZipOptions {
     }
 }
 
+const MIB: u64 = 1 << 20;
+
 /// The input credit the reader reserves for a member before it knows the codec.
 fn input_credit(encoded: u64) -> u64 {
     encoded + encoded.next_power_of_two()
@@ -95,27 +97,38 @@ pub fn decode_as_the_reader(
 ) -> Result<DecodedPage, BookError> {
     let encoded = page.encoded_bytes();
     let initial = input_credit(encoded);
-    let attempt = |reserved| {
+    // A preview's first reservation: a 24 MiB scratch lease less the 2 MiB of
+    // staging, and a 4 MiB frame.
+    let mut reserved = initial;
+    let mut workspace = 22 * MIB;
+    let mut outcome = None;
+    // The reader resubmits a refused job with the credit that was named, for
+    // input and then for scratch; the member must not be fetched again for it.
+    for _ in 0..3 {
         let budget = DecodeBudget {
             input: encoded,
             codec_input: Some(CodecInputBudget {
                 reserved,
                 required: codec_input_credit,
             }),
-            ..DecodeBudget::default()
+            scratch: workspace,
+            frame: 4 * MIB,
         };
-        page.decode(
+        match page.decode(
             &mut stills(),
             DecodeQuality::Preview,
             budget,
             Arc::clone(cancelled),
-        )
-    };
-    match attempt(initial) {
-        // The reader resubmits the job with the credit the codec named.
-        Err(BookError::InputRequired(required)) => attempt(required.max(initial)),
-        outcome => outcome,
+        ) {
+            Err(BookError::InputRequired(required)) => reserved = required.max(initial),
+            Err(BookError::ScratchRequired(required)) => workspace = required,
+            done => {
+                outcome = Some(done);
+                break;
+            }
+        }
     }
+    outcome.unwrap_or(Err(BookError::Empty))
 }
 
 /// Bytes and link time spent in one phase of a seek.
