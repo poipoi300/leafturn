@@ -36,6 +36,10 @@ displacement, which centres the page. A zoom stops at 100% when it crosses it, a
 `ViewScroll*`, `ViewScale*`, `ViewReset` and `*ScrollPage` commands take their
 NeeView parameters. Scrolls glide for `View.ScrollDuration` and page changes
 for `View.PageMoveDuration`; reduced motion in the OS or theme removes both.
+On Windows, GPUI reports a wheel notch only as the user's scroll-lines
+multiple, so each wheel event counts as one notch, and a high-resolution
+wheel that sends fractions of a notch turns pages and zooms faster than
+NeeView's 120-unit count.
 Dragging with the mouse to pan arrives with the drag actions.
 
 ## Rotation and flips

@@ -270,6 +270,12 @@ impl Transforms {
             .map(centre, automatic)
     }
 
+    /// A reset replaces a Snap that a rotation or flip left to the next
+    /// placement, as upstream adjusts at the flip and clears afterwards.
+    pub fn discard_pending_snap(&mut self) {
+        self.snap_pending = false;
+    }
+
     /// A rotation or flip moved the frame. Fitting again follows the origin,
     /// and anything else leaves the frame where the pivot put it.
     pub fn turned(&mut self, refit: bool) {

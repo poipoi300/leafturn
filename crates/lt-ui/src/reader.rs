@@ -605,6 +605,12 @@ pub struct ReaderView {
     /// The frame the loader last published, even when its pixels failed to
     /// load or were replaced by a fallback, and the book's page count.
     frame: Option<(PageFrame, NonZeroUsize)>,
+    /// Whether any page of that frame loaded. A failed frame keeps the
+    /// previous frame's pixels on screen as a fallback, which are not its.
+    frame_drawable: bool,
+    /// Counts actual frame changes, which tracking refits on. A republished
+    /// frame is not one.
+    fit_revision: u64,
 }
 
 impl ReaderView {
@@ -804,6 +810,8 @@ impl ReaderView {
             viewport_name: None,
             frame_revision: 0,
             frame: None,
+            frame_drawable: true,
+            fit_revision: 0,
         }
     }
 
@@ -952,6 +960,7 @@ impl ReaderView {
             self.transforms.awaiting_turn = false;
         }
         self.frame = Some((loaded.frame, loaded.count));
+        self.frame_drawable = loaded.pages.iter().any(|(_, page)| page.is_ok());
         self.loading = false;
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
@@ -986,6 +995,9 @@ impl ReaderView {
         self.progress = format!("{range}/{}", loaded.count);
         let mut title = format!("{} — {}", self.title, self.progress);
         let changed = self.transforms.apply_frame(&loaded, window);
+        if changed {
+            self.fit_revision += 1;
+        }
         let mut previous = std::mem::take(&mut self.visible);
         if !previous.is_empty() && !loaded.refinement {
             self.frame_revision += 1;
@@ -1352,7 +1364,7 @@ impl Render for ReaderView {
                 self.transforms.manual.angle(),
                 self.transforms.manual.scale(),
                 preferences.keep_scale,
-                self.frame_revision,
+                self.fit_revision,
             ) {
                 self.transforms.manual.set_scale(fit.scale);
                 self.transforms.glide.cancel();

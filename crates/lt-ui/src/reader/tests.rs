@@ -1053,12 +1053,16 @@ fn tracking_reapplies_stretch_without_changing_book_scale() {
     assert_eq!(sizing.fit(frame, 0.0, 1.5, false, 0), None);
     // A rotation is not a change tracking follows.
     assert_eq!(sizing.fit(frame, 90.0, 1.5, false, 0), None);
-    // A resize keeps the zoom's ratio to the fitted size and releases the
-    // frame from its origin.
+    // A resize keeps the zoom's ratio to the fitted size, both fitted at the
+    // angle in effect now, and releases the frame from its origin.
     let wider = measure(200.0);
-    let ratio = wider.refit_scale_at(0.0) * 1.5 / frame.refit_scale_at(0.0);
+    let ratio = wider.refit_scale_at(90.0) * 1.5 / frame.refit_scale_at(90.0);
+    assert_ne!(
+        ratio,
+        wider.refit_scale_at(0.0) * 1.5 / frame.refit_scale_at(0.0)
+    );
     assert_eq!(
-        sizing.fit(wider, 0.0, 1.5, false, 0),
+        sizing.fit(wider, 90.0, 1.5, false, 0),
         Some(Fit {
             scale: ratio,
             at_origin: false
@@ -1066,9 +1070,9 @@ fn tracking_reapplies_stretch_without_changing_book_scale() {
     );
     // A new frame fits again, at its origin.
     assert_eq!(
-        sizing.fit(wider, 0.0, 1.5, false, 1),
+        sizing.fit(wider, 90.0, 1.5, false, 1),
         Some(Fit {
-            scale: wider.refit_scale_at(0.0),
+            scale: wider.refit_scale_at(90.0),
             at_origin: true
         })
     );
@@ -2789,17 +2793,21 @@ mod viewport {
         let mut app = TestApp::new();
         let mut one = reader(&mut app);
         let first = content(&one);
-        lines(&mut one, -6.0);
+        let notches = |window: &mut TestAppWindow<ReaderView>, count| {
+            window.update(|view, window, cx| view.wheel_notches(count, window, cx));
+            window.draw();
+        };
+        notches(&mut one, -2);
         let mut other = TestApp::new();
         let mut two = reader(&mut other);
-        lines(&mut two, -3.0);
+        notches(&mut two, -1);
         let after_first = content(&two);
         assert!(after_first.min.y < first.min.y, "the first notch scrolls");
-        lines(&mut two, -3.0);
+        notches(&mut two, -1);
         assert!(content(&two).min.y > after_first.min.y, "the second wraps");
         assert_eq!(content(&one), content(&two));
         // A backend that reports a screen per notch cannot flip through the book.
-        lines(&mut one, -1.0e7);
+        notches(&mut one, 1_000_000);
         assert!(one.read(|view, _| indices(view)).len() == 1);
     }
 
@@ -3195,6 +3203,134 @@ mod viewport {
         assert_eq!(
             window.read(|view, _| view.transforms.manual.offset()),
             before
+        );
+    }
+
+    fn open_scheduled(
+        app: &mut TestApp,
+        book: ScheduledTestBook,
+        transforms: TransformPreferences,
+    ) -> TestAppWindow<ReaderView> {
+        app.update(|cx| cx.set_reduce_motion(true));
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::with_scheduled_loader(
+                "Scheduled".into(),
+                ReaderOptions {
+                    transforms,
+                    ..ReaderOptions::default()
+                },
+                lt_sched::still::Limits {
+                    prefetch: 0,
+                    ..Default::default()
+                },
+                move || Ok((3.try_into().unwrap(), book)),
+                window,
+                cx,
+            )
+        });
+        for _ in 0..3 {
+            app.run_until_parked();
+            window.draw();
+        }
+        window
+    }
+
+    #[test]
+    fn a_damaged_page_does_not_hand_wheel_input_to_the_fallback_before_it() {
+        let mut app = TestApp::new();
+        let mut window = open_scheduled(
+            &mut app,
+            ScheduledTestBook {
+                bad_page: Some(1),
+                ..Default::default()
+            },
+            TransformPreferences::default(),
+        );
+        // Zoom the first page so the fallback has something to scroll.
+        assert!(run(&mut window, "ViewScaleUp", None));
+        window.simulate_keystroke("pagedown");
+        for _ in 0..3 {
+            app.run_until_parked();
+            window.draw();
+        }
+        let position = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| view.frame.unwrap().0.first())
+        };
+        assert_eq!(position(&window), 1);
+        assert!(!window.read(|view, _| view.frame_drawable));
+        let before = window.read(|view, _| view.transforms.manual.offset());
+        assert!(run(&mut window, "NextScrollPage", None));
+        for _ in 0..3 {
+            app.run_until_parked();
+            window.draw();
+        }
+        assert_eq!(position(&window), 2, "the damaged page is passed");
+        assert_eq!(
+            window.read(|view, _| view.transforms.manual.offset()),
+            before,
+            "the fallback was not scrolled"
+        );
+    }
+
+    #[test]
+    fn republishing_the_same_frame_does_not_refit_a_tracked_zoom() {
+        let mut app = TestApp::new();
+        let mut window = open_scheduled(
+            &mut app,
+            ScheduledTestBook::default(),
+            TransformPreferences::default(),
+        );
+        window.update(|view, _, _| view.sizing.preferences.tracking = true);
+        window.draw();
+        assert!(run(&mut window, "ViewScaleUp", None));
+        assert_eq!(scale(&window), 1.2);
+        // A turn at the book's start publishes the same frame again.
+        window.simulate_keystroke("pageup");
+        for _ in 0..3 {
+            app.run_until_parked();
+            window.draw();
+        }
+        assert_eq!(window.read(|view, _| indices(view)), [0]);
+        assert_eq!(scale(&window), 1.2);
+    }
+
+    #[test]
+    fn a_reset_discards_the_snap_a_flip_left_for_the_next_placement() {
+        let mut app = TestApp::new();
+        let mut window = open_with(
+            &mut app,
+            ReaderOptions {
+                transforms: TransformPreferences {
+                    movement: lt_core::pan_zoom::MovementConstraint::Snap,
+                    view_horizontal_origin: lt_core::pan_zoom::HorizontalOrigin::Left,
+                    view_vertical_origin: lt_core::pan_zoom::VerticalOrigin::Top,
+                    ..TransformPreferences::default()
+                },
+                ..ReaderOptions::default()
+            },
+            true,
+            (400, 300),
+        );
+        // Both commands run before the next draw, in one update.
+        let flip = resolve_neeview("ToggleViewFlipHorizontal")
+            .unwrap()
+            .invocation(Some(Argument::Toggle(lt_command::ToggleMode::On)))
+            .unwrap()
+            .unwrap();
+        let reset = resolve_neeview("ViewReset")
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        window.update(|view, window, cx| {
+            assert!(view.dispatch_transform(flip, window, cx));
+            assert!(view.dispatch_view(reset, window, cx));
+        });
+        window.draw();
+        window.draw();
+        assert_eq!(
+            window.read(|view, _| view.transforms.manual.offset()),
+            lt_core::geom::Point::default()
         );
     }
 }

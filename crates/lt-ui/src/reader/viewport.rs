@@ -71,8 +71,13 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.frame_drawable
+            && let Some(handled) = self.turn_from_failed_frame(command, window, cx)
+        {
+            return handled;
+        }
         let Some(geometry) = self.transforms.geometry else {
-            return self.turn_from_unplaced_frame(command, window, cx);
+            return false;
         };
         let reduced = self.transition(cx).is_zero();
         if reduced {
@@ -129,6 +134,7 @@ impl ReaderView {
             }
             (CommandId::ResetView, _) => {
                 transforms.glide.cancel();
+                transforms.discard_pending_snap();
                 transforms.memory.clear();
                 transforms.pan_zoom.reset(&mut transforms.manual);
                 self.sizing.refit_requested = false;
@@ -182,29 +188,29 @@ impl ReaderView {
         true
     }
 
-    /// A frame with nothing to scroll, because its pages failed to load, ends
-    /// at once, so scroll-then-turn turns past it. Nothing else applies.
-    fn turn_from_unplaced_frame(
+    /// A frame none of whose pages loaded has nothing to scroll, so
+    /// scroll-then-turn ends it at once, even while the previous frame's
+    /// pixels stay up as a fallback. Returns `None` for other commands.
+    fn turn_from_failed_frame(
         &mut self,
         command: Invocation,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<bool> {
         let turn = match command.id() {
             CommandId::NextScrollPage => Turn::Next,
             CommandId::PreviousScrollPage => Turn::Previous,
-            _ => return false,
+            _ => return None,
         };
-        let failed = !self.visible.is_empty() && self.visible.iter().all(Option::is_none);
-        if !failed || self.transforms.awaiting_turn {
-            return false;
+        if self.transforms.awaiting_turn {
+            return Some(false);
         }
         if self.can_turn(turn, TurnUnit::Frame)
             && self.queue_navigation(Command::Turn(turn, TurnUnit::Frame), window, cx)
         {
             self.transforms.awaiting_turn = true;
         }
-        true
+        Some(true)
     }
 
     /// Whether the loader has a frame beyond the published one in `turn`'s
@@ -259,8 +265,19 @@ impl ReaderView {
         let now = self.transforms.now();
         let notches = self.transforms.wheel.count_scaled(units, now);
         cx.stop_propagation();
-        // A wheel turned away from the user is WheelUp.
-        let id = match (buttons.right, notches > 0) {
+        self.wheel_notches(notches, window, cx);
+    }
+
+    /// Runs one command per notch. A positive count is a wheel turned away
+    /// from the user, WheelUp. Each command starts from where the last left
+    /// the frame.
+    pub(super) fn wheel_notches(
+        &mut self,
+        notches: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = match (self.transforms.buttons.right, notches > 0) {
             (true, true) => CommandId::ZoomIn,
             (true, false) => CommandId::ZoomOut,
             (false, true) => CommandId::PreviousScrollPage,
