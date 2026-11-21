@@ -136,12 +136,14 @@ fn facing_toggle_and_shift_arrows_build_the_requested_spread() {
         for page in view.visible.iter().flatten() {
             let settings = page.model.read(cx).settings();
             assert_eq!(settings.cpu_bytes, solo.cpu_bytes / 2);
-            assert_eq!(settings.atlas_bytes, solo.atlas_bytes / 2);
-            assert_eq!(
-                settings.upload_bytes_per_frame,
-                solo.upload_bytes_per_frame / 2
-            );
             assert_eq!(settings.max_in_flight, solo.max_in_flight / 2);
+            // The atlas cap is shared, not halved per page: the pages of a
+            // facing view split their window's part of it.
+            assert_eq!(settings.atlas_bytes, solo.atlas_bytes);
+            assert_eq!(
+                page.atlas.borrow().share_bytes(),
+                Some(AtlasLimits::DEFAULT.tracked_bytes / 2)
+            );
         }
     });
     window.simulate_keystroke("right");

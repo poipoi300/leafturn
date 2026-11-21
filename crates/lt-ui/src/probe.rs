@@ -230,7 +230,7 @@ impl Summary {
         }
     }
 
-    fn json(&self) -> String {
+    pub(crate) fn json(&self) -> String {
         format!(
             "{{\"n\":{},\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3}}}",
             self.count, self.p50, self.p95, self.p99, self.max

@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
+    atlas_budget::AtlasLimits,
     book_setting::{BookSetting, PageMode, PageSortMode},
     frame::View,
     geom::{Affine, Rect},
@@ -25,11 +26,12 @@ use lt_core::{
 use lt_raster::{compose::Filter, source::SpriteSource, viewport::Layer};
 use lt_theme::LengthToken;
 
-use crate::page::{AtlasState, PageElement, PageModel, PageSettings};
+use crate::page::{AtlasState, PageElement, PageModel, PageSettings, SharedAtlas};
 
 mod compositor;
 pub(crate) mod decode;
 mod page_list;
+pub mod probe;
 mod scheduled;
 mod theme;
 mod transforms;
@@ -68,6 +70,9 @@ pub struct ReaderOptions {
     pub transforms: TransformPreferences,
     /// Show a loading overlay while preserving the previous drawable pages.
     pub show_loading: bool,
+    /// Sprites every window may hold in its atlas, and the pace of new
+    /// uploads. The first reader of the process sets them.
+    pub atlas: AtlasLimits,
 }
 
 impl Default for ReaderOptions {
@@ -79,6 +84,7 @@ impl Default for ReaderOptions {
             stretch: ReaderStretch::default(),
             transforms: TransformPreferences::default(),
             show_loading: true,
+            atlas: AtlasLimits::DEFAULT,
         }
     }
 }
@@ -608,6 +614,14 @@ pub struct ReaderView {
     /// Whether any page of that frame loaded. A failed frame keeps the
     /// previous frame's pixels on screen as a fallback, which are not its.
     frame_drawable: bool,
+    /// The process-wide atlas budget this reader's pages draw from.
+    atlas_budget: SharedAtlas,
+    /// When this reader was created, for the first-preview clock.
+    created: std::time::Instant,
+    /// Whether new page atlases record per-frame reports for a probe.
+    recording: bool,
+    /// Reports of pages that left the screen since the last drain.
+    retired: crate::page::AtlasReport,
 }
 
 impl ReaderView {
@@ -808,7 +822,29 @@ impl ReaderView {
             frame_revision: 0,
             frame: None,
             frame_drawable: true,
+            atlas_budget: SharedAtlas::shared(cx, options.atlas),
+            created: std::time::Instant::now(),
+            recording: false,
+            retired: crate::page::AtlasReport::default(),
         }
+    }
+
+    /// Starts recording a report for every painted frame of every visible
+    /// page, for measurement probes; drain it with [`Self::take_atlas_report`].
+    pub fn record_atlas(&mut self) {
+        self.recording = true;
+        for page in self.visible.iter().flatten() {
+            page.atlas.borrow_mut().record();
+        }
+    }
+
+    /// Takes what the visible and departed pages recorded since the last call.
+    pub fn take_atlas_report(&mut self) -> crate::page::AtlasReport {
+        let mut report = std::mem::take(&mut self.retired);
+        for page in self.visible.iter().flatten() {
+            report.merge(page.atlas.borrow_mut().take_report());
+        }
+        report
     }
 
     /// Select a built-in theme or watch and validate a theme file.
@@ -992,6 +1028,7 @@ impl ReaderView {
         let mut title = format!("{} — {}", self.title, self.progress);
         let changed = self.transforms.apply_frame(&loaded, window);
         let mut previous = std::mem::take(&mut self.visible);
+        let first_frame = previous.is_empty() && self.frame_revision == 0;
         // Only a different frame animates and refits: the same one published
         // again, such as by a turn at the book's end, changes nothing.
         if !previous.is_empty() && !loaded.refinement && changed {
@@ -1006,8 +1043,6 @@ impl ReaderView {
             if loaded.pages.len() == 2 && loaded.pages.iter().all(|(_, page)| page.is_ok()) {
                 PageSettings {
                     cpu_bytes: defaults.cpu_bytes / 2,
-                    atlas_bytes: defaults.atlas_bytes / 2,
-                    upload_bytes_per_frame: defaults.upload_bytes_per_frame / 2,
                     max_in_flight: defaults.max_in_flight / 2,
                     ..defaults
                 }
@@ -1070,7 +1105,14 @@ impl ReaderView {
                     model
                 });
                 cx.observe(&model, |_, _, cx| cx.notify()).detach();
-                let atlas = Rc::new(RefCell::new(AtlasState::new(id, settings)));
+                let mut state = AtlasState::new(id, settings).budgeted(&self.atlas_budget);
+                if first_frame {
+                    state = state.opened_at(self.created);
+                }
+                if self.recording {
+                    state.record();
+                }
+                let atlas = Rc::new(RefCell::new(state));
                 VisiblePage {
                     placement,
                     model,
@@ -1088,7 +1130,9 @@ impl ReaderView {
                 model.release_window(id);
                 model.pause_tiles();
             });
-            page.atlas.borrow_mut().release(window);
+            let mut atlas = page.atlas.borrow_mut();
+            self.retired.merge(atlas.take_report());
+            atlas.release(window);
         }
         window.set_window_title(&title);
         cx.notify();

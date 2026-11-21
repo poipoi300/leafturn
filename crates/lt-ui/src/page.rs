@@ -8,7 +8,7 @@
 //! gutter, which GPUI's rounded sub-rectangle maps to whole texels; viewport
 //! and image clipping use content masks, so no other rounding applies.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, AppContext as _, Bounds, ContentMask, Context, Corners, Element, ElementId, Entity,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels,
+    Global, GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels,
     Position, Render, RenderImage, Rgba, Style, Styled as _, Window, div, point, px, relative,
 };
+use lt_core::atlas_budget::{AtlasBudget, AtlasLimits};
 use lt_core::frame::{FramePlan, Layer, PlanOptions, View, plan_frame};
 use lt_core::geom::{Affine, Point, Rect};
 use lt_core::pyramid::TileKey;
@@ -426,9 +427,72 @@ fn image_bytes(image: &RenderImage) -> u64 {
     image.as_bytes(0).expect("sprites have one frame").len() as u64
 }
 
+/// The process's atlas budget, shared by every window and page: the tracked
+/// sprite cap and the upload pacing of [`AtlasBudget`], in a GPUI global.
+#[derive(Clone)]
+pub struct SharedAtlas {
+    budget: Rc<RefCell<AtlasBudget>>,
+    start: Instant,
+    holders: Rc<Cell<u64>>,
+}
+
+impl Global for SharedAtlas {}
+
+impl SharedAtlas {
+    /// The process's budget. The first caller's limits are kept, as with the
+    /// decode service.
+    pub fn shared(cx: &mut App, limits: AtlasLimits) -> Self {
+        if let Some(shared) = cx.try_global::<Self>() {
+            return shared.clone();
+        }
+        let shared = Self {
+            budget: Rc::new(RefCell::new(AtlasBudget::new(limits))),
+            start: Instant::now(),
+            holders: Rc::new(Cell::new(1)),
+        };
+        cx.set_global(shared.clone());
+        shared
+    }
+
+    /// Bytes every window's atlas reports holding for any page.
+    #[must_use]
+    pub fn tracked_bytes(&self) -> u64 {
+        self.budget.borrow().tracked_bytes()
+    }
+
+    /// The limits in force.
+    #[must_use]
+    pub fn limits(&self) -> AtlasLimits {
+        self.budget.borrow().limits()
+    }
+
+    fn enrol(&self, window: u64) -> Membership {
+        let holder = self.holders.get();
+        self.holders.set(holder + 1);
+        self.budget.borrow_mut().enrol(holder, window);
+        Membership {
+            shared: self.clone(),
+            holder,
+        }
+    }
+}
+
+/// One atlas state's place in the shared budget, left on drop.
+struct Membership {
+    shared: SharedAtlas,
+    holder: u64,
+}
+
+impl Drop for Membership {
+    fn drop(&mut self) {
+        self.shared.budget.borrow_mut().leave(self.holder);
+    }
+}
+
 /// What one window's atlas holds for one page, and its per-frame counters.
 pub struct AtlasState {
     window: u64,
+    membership: Option<Membership>,
     images: HashMap<TileKey, RenderSprite>,
     residency: Residency<TileKey>,
     meter: UploadMeter,
@@ -446,6 +510,37 @@ struct Recording {
     frames: Vec<FrameReport>,
     latencies: Vec<Duration>,
     exposed: HashMap<TileKey, Instant>,
+    milestones: Vec<Milestone>,
+}
+
+/// A first-time event of one page in one window, with its time since the page
+/// was opened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Milestone {
+    /// Every visible tile had detail or a fallback drawn.
+    Preview(Duration),
+    /// Every visible tile had its detail drawn.
+    Complete(Duration),
+}
+
+/// What one recording window gathered since it was last drained.
+#[derive(Debug, Default, PartialEq)]
+pub struct AtlasReport {
+    /// One report per paint.
+    pub frames: Vec<FrameReport>,
+    /// Exposure-to-detail latencies.
+    pub latencies: Vec<Duration>,
+    /// First-time events.
+    pub milestones: Vec<Milestone>,
+}
+
+impl AtlasReport {
+    /// Appends everything `other` gathered.
+    pub fn merge(&mut self, other: Self) {
+        self.frames.extend(other.frames);
+        self.latencies.extend(other.latencies);
+        self.milestones.extend(other.milestones);
+    }
 }
 
 impl AtlasState {
@@ -454,6 +549,7 @@ impl AtlasState {
     pub fn new(window: u64, settings: PageSettings) -> Self {
         Self {
             window,
+            membership: None,
             images: HashMap::new(),
             residency: Residency::new(settings.atlas_bytes),
             meter: UploadMeter::new(settings.upload_bytes_per_frame),
@@ -463,6 +559,14 @@ impl AtlasState {
             first_complete: None,
             recording: None,
         }
+    }
+
+    /// Takes this state's cap and upload allowance from the shared budget,
+    /// so that every window's pages together stay inside it.
+    #[must_use]
+    pub fn budgeted(mut self, shared: &SharedAtlas) -> Self {
+        self.membership = Some(shared.enrol(self.window));
+        self
     }
 
     /// Starts keeping a report per frame and the exposure latency of every
@@ -481,6 +585,20 @@ impl AtlasState {
                 .drop_image(image.image.clone())
                 .expect("dropping an atlas image cannot fail");
         }
+        if let Some(membership) = &self.membership {
+            membership
+                .shared
+                .budget
+                .borrow_mut()
+                .report(membership.holder, 0);
+        }
+    }
+
+    /// Counts the open clock from `opened`, such as when its reader started.
+    #[must_use]
+    pub const fn opened_at(mut self, opened: Instant) -> Self {
+        self.opened = opened;
+        self
     }
 
     /// Restarts the open clock, as when a new page is shown.
@@ -506,10 +624,32 @@ impl AtlasState {
         self.first_complete
     }
 
+    /// The bytes the shared budget currently lets this state keep, if it
+    /// draws from one.
+    #[must_use]
+    pub fn share_bytes(&self) -> Option<u64> {
+        self.membership
+            .as_ref()
+            .map(|membership| membership.shared.budget.borrow().share(membership.holder))
+    }
+
     /// Bytes this window's atlas holds for the page.
     #[must_use]
     pub const fn atlas_bytes(&self) -> u64 {
         self.residency.used_bytes()
+    }
+
+    /// Takes everything recorded since the last call; an atlas that is not
+    /// recording reports nothing.
+    pub fn take_report(&mut self) -> AtlasReport {
+        self.recording
+            .as_mut()
+            .map(|recording| AtlasReport {
+                frames: std::mem::take(&mut recording.frames),
+                latencies: std::mem::take(&mut recording.latencies),
+                milestones: std::mem::take(&mut recording.milestones),
+            })
+            .unwrap_or_default()
     }
 
     /// Takes the frame reports gathered since the last call.
@@ -676,6 +816,16 @@ impl Element for PageElement {
         } else {
             pyramid.select_level(view.source_per_device(), state.level, settings.hysteresis)
         };
+        // Under a shared cap, a frame never draws more tiles than its share
+        // holds: eviction cannot touch what the frame uses.
+        let level = match &state.membership {
+            Some(membership) if !pixel_exact => {
+                let share = membership.shared.budget.borrow().share(membership.holder);
+                let visible = view.visible_source(&pyramid.bounds());
+                lt_core::atlas_budget::level_within_share(&pyramid, &visible, level, share)
+            }
+            _ => level,
+        };
         let view = if settings.snap_to_tiles && !pixel_exact {
             view.snapped_to_tiles(&pyramid, level)
                 .expect("the page view never rotates")
@@ -683,6 +833,15 @@ impl Element for PageElement {
             view
         };
         state.level = Some(level);
+        if let Some(membership) = &state.membership {
+            let shared = &membership.shared;
+            let mut budget = shared.budget.borrow_mut();
+            let allowance = budget.begin_upload(membership.holder, shared.start.elapsed());
+            state
+                .residency
+                .set_budget_bytes(budget.share(membership.holder));
+            state.meter.set_limit_bytes(allowance);
+        }
         state.residency.begin_frame();
         state.meter.begin_frame();
         let mut uploads = 0;
@@ -837,10 +996,18 @@ impl Element for PageElement {
             track_exposure(recording, &plan, now);
         }
         if state.first_preview.is_none() && plan.uncovered_detail == 0 {
-            state.first_preview = Some(now - state.opened);
+            let since = now - state.opened;
+            state.first_preview = Some(since);
+            if let Some(recording) = &mut state.recording {
+                recording.milestones.push(Milestone::Preview(since));
+            }
         }
         if state.first_complete.is_none() && plan.is_complete() {
-            state.first_complete = Some(now - state.opened);
+            let since = now - state.opened;
+            state.first_complete = Some(since);
+            if let Some(recording) = &mut state.recording {
+                recording.milestones.push(Milestone::Complete(since));
+            }
         }
         let report = FrameReport {
             at: started,
@@ -860,6 +1027,11 @@ impl Element for PageElement {
         }
         let window_id = state.window;
         let needs_frame = state.meter.deferred() > 0;
+        if let Some(membership) = &state.membership {
+            let mut budget = membership.shared.budget.borrow_mut();
+            budget.report(membership.holder, state.residency.used_bytes());
+            budget.spent_upload(upload_bytes);
+        }
         drop(atlas);
         self.model.update(cx, |model, cx| {
             if let Some(keep) = keep {
