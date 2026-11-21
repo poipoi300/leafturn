@@ -20,6 +20,8 @@ use crate::page::{AtlasState, Camera, PageElement, PageModel, PageSettings, logi
 /// A page prepared by the background loader.
 #[derive(Clone)]
 pub struct LoadedPage {
+    /// Physical pixel width divided by height after orientation.
+    pub pixel_aspect: f64,
     /// The archive member's display name.
     pub name: String,
     /// The oriented image pyramid behind the stock atlas element.
@@ -69,17 +71,21 @@ impl<F: FnMut(usize) -> PageResult> FrameLoader<F> {
             decode,
             cache,
         } = self;
-        let frame = PageFrame::resolve(anchor, *count, &options.book, options.frames, |index| {
-            let dimensions = match cached_page(cache, decode, index) {
-                Ok(page) => {
-                    let pyramid = page.sprites.pyramid();
-                    (pyramid.width(), pyramid.height())
-                }
-                Err(_) => FAILED_PAGE_SIZE,
-            };
-            Some(dimensions)
-        })
-        .expect("reader anchors stay in the book");
+        let frame =
+            PageFrame::resolve_display(anchor, *count, &options.book, options.frames, |index| {
+                let dimensions = match cached_page(cache, decode, index) {
+                    Ok(page) => {
+                        let pyramid = page.sprites.pyramid();
+                        (
+                            f64::from(pyramid.width()) * page.pixel_aspect,
+                            f64::from(pyramid.height()),
+                        )
+                    }
+                    Err(_) => (f64::from(FAILED_PAGE_SIZE.0), f64::from(FAILED_PAGE_SIZE.1)),
+                };
+                Some(dimensions)
+            })
+            .expect("reader anchors stay in the book");
         let pages = frame
             .placements(options.book.read_order)
             .map(|placement| {
@@ -137,12 +143,29 @@ struct VisiblePage {
     atlas: Rc<RefCell<AtlasState>>,
 }
 
+#[derive(Clone, Copy)]
+struct PageGeometry {
+    /// Crop in oriented level-0 pixels, for tile selection and the camera.
+    source: Rect,
+    /// Physical extent of the crop, for fitting facing pages together.
+    display: Rect,
+}
+
 impl VisiblePage {
-    fn source_rect(&self, config: FrameConfig, cx: &gpui_kit::App) -> Rect {
-        let pyramid = self.model.read(cx).source().pyramid();
-        self.placement
+    fn geometry(&self, config: FrameConfig, cx: &gpui_kit::App) -> PageGeometry {
+        let model = self.model.read(cx);
+        let pyramid = model.source().pyramid();
+        let source = self
+            .placement
             .portion
-            .source_rect(pyramid.width(), pyramid.height(), config)
+            .source_rect(pyramid.width(), pyramid.height(), config);
+        PageGeometry {
+            source,
+            display: Rect::from_size(
+                source.width() * model.settings().pixel_aspect,
+                source.height(),
+            ),
+        }
     }
 
     fn element(&self, source: Rect, fitted: FittedPage, device_scale: f64) -> impl IntoElement {
@@ -328,6 +351,10 @@ impl ReaderView {
                 title.push_str(" — ");
                 title.push_str(&page.name.replace(char::is_control, "�"));
             }
+            let settings = PageSettings {
+                pixel_aspect: page.pixel_aspect,
+                ..settings
+            };
             let retained = previous.iter().position(|p| {
                 p.as_ref().is_some_and(|p| {
                     let model = p.model.read(cx);
@@ -403,7 +430,7 @@ impl Render for ReaderView {
             f64::from(f32::from(size.height)),
         );
         let pages = [self.visible_page(0), self.visible_page(1)];
-        let [left, right] = pages.map(|page| page.map(|page| page.source_rect(self.frames, cx)));
+        let [left, right] = pages.map(|page| page.map(|page| page.geometry(self.frames, cx)));
         if (left.is_some() || right.is_some()) && !viewport.is_empty() {
             let gutter = self.theme.length(LengthToken::ViewerGutter);
             let center = viewport.center();
@@ -418,17 +445,17 @@ impl Render for ReaderView {
             let (width, height) = FAILED_PAGE_SIZE;
             let failed = Rect::from_size(f64::from(width), f64::from(height));
             let (left_fit, right_fit) = fit_frame(
-                left.unwrap_or(failed),
-                (self.visible.len() == 2).then_some(right.unwrap_or(failed)),
+                left.map_or(failed, |page| page.display),
+                (self.visible.len() == 2).then_some(right.map_or(failed, |page| page.display)),
                 padded,
             );
             let scale = f64::from(window.scale_factor());
-            for (page, source, fit) in [
+            for (page, geometry, fit) in [
                 (pages[0], left, Some(left_fit)),
                 (pages[1], right, right_fit),
             ] {
-                if let (Some(page), Some(source), Some(fit)) = (page, source, fit) {
-                    root = root.child(page.element(source, fit, scale));
+                if let (Some(page), Some(geometry), Some(fit)) = (page, geometry, fit) {
+                    root = root.child(page.element(geometry.source, fit, scale));
                 }
             }
         }

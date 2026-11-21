@@ -19,6 +19,10 @@ pub const READ_CHUNK: u32 = 256 << 10;
 /// Bytes of output rows handed to the sink per call.
 pub const WRITE_BATCH: usize = 256 << 10;
 
+// A streaming region may come from a larger canvas. Adam7 needs the full
+// canvas as scratch even for a region, so it shares the full-frame ceiling.
+const MAX_RGBA_PIXELS: u64 = (64 << 20) / 4;
+
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 /// The PNG provider.
@@ -67,8 +71,8 @@ impl FormatProvider for PngProvider {
         if head[..read] != SIGNATURE {
             return Err(ProviderError::Unsupported);
         }
-        let description = {
-            let reader = decoder(&*source).read_info().map_err(map_error)?;
+        let (description, pixel_aspect) = {
+            let reader = bounded_reader(&*source, None)?;
             let info = reader.info();
             let alpha = if info.color_type.samples() == 4
                 || info.color_type == ColorType::GrayscaleAlpha
@@ -78,26 +82,34 @@ impl FormatProvider for PngProvider {
             } else {
                 AlphaMode::Opaque
             };
-            Description {
-                width: info.width,
-                height: info.height,
-                format: PixelFormat::Rgba8,
-                alpha,
-                frames: Vec::new(),
-                page_count: 0,
-                orientation: 0,
-                icc_profile: info.icc_profile.as_ref().map(|profile| profile.to_vec()),
-                modes: DecodeModes {
-                    full: true,
-                    scaled: false,
-                    region: true,
+            let pixel_aspect = info.pixel_dims.and_then(|density| {
+                // Density is pixels per unit, the reciprocal of pixel size.
+                Some((density.yppu.try_into().ok()?, density.xppu.try_into().ok()?))
+            });
+            (
+                Description {
+                    width: info.width,
+                    height: info.height,
+                    format: PixelFormat::Rgba8,
+                    alpha,
+                    frames: Vec::new(),
+                    page_count: 0,
+                    orientation: 0,
+                    icc_profile: info.icc_profile.as_ref().map(|profile| profile.to_vec()),
+                    modes: DecodeModes {
+                        full: true,
+                        scaled: false,
+                        region: true,
+                    },
+                    peak_working_set: working_set(info.width, info.height, info.interlaced),
                 },
-                peak_working_set: working_set(info.width, info.height, info.interlaced),
-            }
+                pixel_aspect,
+            )
         };
         Ok(Box::new(PngSession {
             source,
             description,
+            pixel_aspect,
         }))
     }
 }
@@ -121,6 +133,27 @@ fn decoder(source: &dyn ByteSource) -> Decoder<SourceReader<'_>> {
     decoder
 }
 
+fn bounded_reader(
+    source: &dyn ByteSource,
+    expected: Option<(u32, u32)>,
+) -> Result<png::Reader<SourceReader<'_>>, ProviderError> {
+    let mut decoder = decoder(source);
+    let header = decoder.read_header_info().map_err(map_error)?;
+    if header.width > 16_384
+        || header.height > 16_384
+        || (header.interlaced
+            && u64::from(header.width) * u64::from(header.height) > MAX_RGBA_PIXELS)
+    {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+    }
+    if expected.is_some_and(|shape| shape != (header.width, header.height)) {
+        return Err(ProviderError::Corrupt(
+            "PNG dimensions changed after open".into(),
+        ));
+    }
+    decoder.read_info().map_err(map_error)
+}
+
 fn map_error(error: DecodingError) -> ProviderError {
     match error {
         DecodingError::IoError(io) => match io
@@ -140,11 +173,16 @@ fn map_error(error: DecodingError) -> ProviderError {
 struct PngSession {
     source: Box<dyn ByteSource>,
     description: Description,
+    pixel_aspect: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
 }
 
 impl Session for PngSession {
     fn describe(&mut self) -> Result<Description, ProviderError> {
         Ok(self.description.clone())
+    }
+
+    fn pixel_aspect(&self) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
+        self.pixel_aspect
     }
 
     fn decode(
@@ -166,7 +204,16 @@ impl Session for PngSession {
         if request.index != 0 {
             return Err(ProviderError::Unsupported);
         }
-        let mut reader = decoder(&*self.source).read_info().map_err(map_error)?;
+        if u64::from(region.width) * u64::from(region.height) > MAX_RGBA_PIXELS {
+            return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+        }
+        lt_format_api::OutputContract::for_request(
+            &self.description,
+            request.index,
+            request.target,
+            MAX_RGBA_PIXELS * 4,
+        )?;
+        let mut reader = bounded_reader(&*self.source, Some((width, height)))?;
         let (color, depth) = reader.output_color_type();
         let samples = match (color, depth) {
             (ColorType::Rgba, BitDepth::Eight) => 4,

@@ -6,6 +6,7 @@ pub mod conformance;
 mod deadline;
 pub mod registry;
 pub mod source;
+pub mod still;
 #[cfg(target_os = "linux")]
 pub mod stream;
 #[cfg(feature = "wasm")]

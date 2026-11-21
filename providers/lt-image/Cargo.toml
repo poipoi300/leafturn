@@ -9,7 +9,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-image = { workspace = true, features = ["jpeg"] }
+image = { workspace = true, features = ["bmp", "dds", "gif", "ico", "jpeg", "qoi", "tiff"] }
+tiff = { version = "0.11.3", default-features = false }
 image-webp = "0.2.4"
 lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
 

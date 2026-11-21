@@ -44,6 +44,8 @@ pub struct DecodedPage {
     pub frame: Frame,
     /// The EXIF transform to apply before display, 0 when unknown.
     pub orientation: u8,
+    /// Physical pixel width divided by height after orientation and reader policy.
+    pub pixel_aspect: f64,
 }
 
 struct Page {
@@ -111,6 +113,13 @@ impl Book {
         if description.peak_working_set > WORKING_BYTES {
             return Err(ProviderError::LimitExceeded(Limit::Memory).into());
         }
+        if description.width > 16_384
+            || description.height > 16_384
+            || u64::from(description.width) * u64::from(description.height)
+                > FRAME_BYTES / u64::from(description.format.bytes_per_pixel())
+        {
+            return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+        }
         let request = DecodeRequest {
             index: 0,
             target: DecodeTarget::Full,
@@ -119,8 +128,25 @@ impl Book {
             OutputContract::for_request(&description, request.index, request.target, FRAME_BYTES)?;
         let mut sink = FrameBuf::new(contract);
         still.decode(&request, &mut sink)?;
+        let mut frame = sink.finish()?;
+        if let Some(maximum) = self.stills.still_policy.maximum_source_size {
+            crate::still::fit_frame(&mut frame, maximum);
+        }
+        let mut pixel_aspect = 1.0;
+        if self.stills.still_policy.use_pixel_aspect {
+            if let Some((width, height)) = still.pixel_aspect() {
+                pixel_aspect = f64::from(width.get()) / f64::from(height.get());
+            }
+            // Integer resize rounding can change the physical shape of a sample.
+            pixel_aspect *= (f64::from(description.width) * f64::from(frame.shape.height))
+                / (f64::from(description.height) * f64::from(frame.shape.width));
+            if (5..=8).contains(&description.orientation) {
+                pixel_aspect = 1.0 / pixel_aspect;
+            }
+        }
         Ok(DecodedPage {
-            frame: sink.finish()?,
+            frame,
+            pixel_aspect,
             orientation: description.orientation,
         })
     }

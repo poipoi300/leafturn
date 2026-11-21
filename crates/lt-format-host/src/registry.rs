@@ -92,6 +92,8 @@ pub enum OpenFailure {
 /// The set of installed providers.
 #[derive(Default)]
 pub struct Registry {
+    /// Extension, source size and presentation settings for still images.
+    pub still_policy: crate::still::StillPolicy,
     entries: BTreeMap<String, Registration>,
     pins: BTreeMap<String, String>,
     probe_failures: Vec<(String, ProviderError)>,
@@ -130,33 +132,46 @@ impl Registry {
     /// Whether an installed provider lists this extension for the media class.
     #[must_use]
     pub fn supports_extension(&self, media: MediaClass, extension: &str) -> bool {
+        if media == MediaClass::Still && self.still_policy.excluded(extension) {
+            return false;
+        }
+        let added = media == MediaClass::Still && self.still_policy.added(extension);
         self.entries.values().any(|entry| {
             let info = entry.provider.info();
             info.media.contains(&media)
-                && info
-                    .extensions
-                    .iter()
-                    .any(|ext| ext.eq_ignore_ascii_case(extension))
+                && (added
+                    || info
+                        .extensions
+                        .iter()
+                        .any(|ext| ext.eq_ignore_ascii_case(extension)))
         })
     }
 
     /// Probes every provider and orders those that claim `head`.
     pub fn candidates(&mut self, head: &[u8], name_hint: Option<&str>) -> Vec<Candidate> {
         let head = &head[..head.len().min(MAX_PROBE_HEAD)];
-        let pinned = name_hint
+        let extension = name_hint
+            .and_then(|name| name.rsplit(['/', '\\']).next())
             .and_then(|name| name.rsplit_once('.'))
-            .and_then(|(_, extension)| self.pins.get(&extension.to_ascii_lowercase()))
+            .map(|(_, ext)| ext);
+        let exclude_still = extension.is_some_and(|ext| self.still_policy.excluded(ext));
+        let pinned = extension
+            .and_then(|ext| self.pins.get(&ext.to_ascii_lowercase()))
             .cloned();
         let mut candidates = Vec::new();
         for (id, registration) in &mut self.entries {
             match registration.provider.probe(head, name_hint) {
-                Ok(probe) if probe.score > 0 => candidates.push(Candidate {
-                    id: id.clone(),
-                    probe,
-                    pinned: pinned.as_ref() == Some(id),
-                    priority: registration.priority,
-                    executor: registration.executor,
-                }),
+                Ok(probe)
+                    if probe.score > 0 && !(exclude_still && probe.media == MediaClass::Still) =>
+                {
+                    candidates.push(Candidate {
+                        id: id.clone(),
+                        probe,
+                        pinned: pinned.as_ref() == Some(id),
+                        priority: registration.priority,
+                        executor: registration.executor,
+                    })
+                }
                 Ok(_) => {}
                 Err(error) => self.probe_failures.push((id.clone(), error)),
             }

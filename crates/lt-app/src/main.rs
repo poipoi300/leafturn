@@ -11,6 +11,7 @@ use gpui_kit::{
     AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use lt_format_api::{FormatProvider, PixelFormat};
+use lt_format_host::still::StillPolicy;
 use lt_format_host::{
     book::Book,
     registry::{Executor, Registration, Registry},
@@ -18,24 +19,88 @@ use lt_format_host::{
 use lt_raster::source::LevelSprites;
 use lt_ui::reader::{LoadedPage, ReaderView};
 
-const USAGE: &str = "Usage: lt-app <file.cbz|file.cbr>\nLeft or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.";
+fn arguments() -> clap::Command {
+    use clap::{Arg, ArgAction, Command, value_parser};
+    Command::new("lt-app")
+        .override_usage("lt-app <file.cbz|file.cbr> [OPTIONS]")
+        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.")
+        .arg(
+            Arg::new("archive")
+                .required(true)
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("add-extension")
+                .long("add-extension")
+                .value_name("EXT")
+                .action(ArgAction::Append)
+                .help("Include archive pages with this extension; content must be recognisable"),
+        )
+        .arg(
+            Arg::new("exclude-extension")
+                .long("exclude-extension")
+                .value_name("EXT")
+                .action(ArgAction::Append)
+                .help("Skip archive pages with this extension"),
+        )
+        .arg(
+            Arg::new("pixel-aspect")
+                .long("pixel-aspect")
+                .action(ArgAction::SetTrue)
+                .help("Use the image's physical pixel aspect ratio"),
+        )
+        .arg(
+            Arg::new("maximum-source-size")
+                .long("maximum-source-size")
+                .value_name("WIDTHxHEIGHT")
+                .value_parser(parse_size)
+                .help("Fit the loaded page within these dimensions"),
+        )
+}
+
+fn parse_size(text: &str) -> Result<(std::num::NonZeroU32, std::num::NonZeroU32), String> {
+    let invalid = || "expected positive WIDTHxHEIGHT".to_owned();
+    let (w, h) = text.split_once('x').ok_or_else(invalid)?;
+    Ok((
+        w.parse().map_err(|_| invalid())?,
+        h.parse().map_err(|_| invalid())?,
+    ))
+}
+
+fn reader_policy(args: &clap::ArgMatches) -> StillPolicy {
+    let mut policy = StillPolicy::default();
+    for ext in args
+        .get_many::<String>("add-extension")
+        .into_iter()
+        .flatten()
+    {
+        policy.add_extension(ext);
+    }
+    for ext in args
+        .get_many::<String>("exclude-extension")
+        .into_iter()
+        .flatten()
+    {
+        policy.exclude_extension(ext);
+    }
+    policy.use_pixel_aspect = args.get_flag("pixel-aspect");
+    policy.maximum_source_size = args.get_one("maximum-source-size").copied();
+    policy
+}
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let Some(arg) = args.next().filter(|_| args.next().is_none()) else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    let path = PathBuf::from(arg);
-    if path == Path::new("--help") || path == Path::new("-h") {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    if !extension_is(&path, "cbz") && !extension_is(&path, "cbr") {
-        eprintln!("Expected a .cbz or .cbr archive.\n{USAGE}");
+    let args = arguments().get_matches();
+    let path = args
+        .get_one::<PathBuf>("archive")
+        .expect("required archive");
+    if !extension_is(path, "cbz") && !extension_is(path, "cbr") {
+        eprintln!(
+            "Expected a .cbz or .cbr archive.\n{}",
+            arguments().render_usage()
+        );
         return ExitCode::from(2);
     }
-    run(path)
+    run(path.clone(), reader_policy(&args))
 }
 
 fn extension_is(path: &Path, extension: &str) -> bool {
@@ -44,13 +109,13 @@ fn extension_is(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn run(path: PathBuf) -> ExitCode {
+fn run(path: PathBuf, policy: StillPolicy) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
     gpui_kit::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
-            if let Err(error) = open_window(path, cx) {
+            if let Err(error) = open_window(path, policy, cx) {
                 eprintln!("Could not open the reader window: {error}");
                 window_failed.store(true, Ordering::Relaxed);
                 cx.quit();
@@ -65,6 +130,7 @@ fn run(path: PathBuf) -> ExitCode {
 
 fn open_window(
     path: PathBuf,
+    policy: StillPolicy,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
     let title = format!(
@@ -87,7 +153,7 @@ fn open_window(
             ReaderView::new(
                 title,
                 move || {
-                    let mut book = open(&path)?;
+                    let mut book = open(&path, policy)?;
                     Ok((book.count(), move |index| load_page(&mut book, index)))
                 },
                 window,
@@ -97,7 +163,7 @@ fn open_window(
     })
 }
 
-fn open(path: &Path) -> Result<Book, String> {
+fn open(path: &Path, policy: StillPolicy) -> Result<Book, String> {
     let mut archives = Registry::default();
     if extension_is(path, "cbr") {
         register(&mut archives, rar_worker()?, Executor::Worker);
@@ -113,6 +179,7 @@ fn open(path: &Path) -> Result<Book, String> {
         );
     }
     let mut stills = Registry::default();
+    stills.still_policy = policy;
     register(
         &mut stills,
         Box::new(lt_png::PngProvider::default()),
@@ -145,6 +212,7 @@ fn load_page(book: &mut Book, index: usize) -> Result<LoadedPage, String> {
         .to_owned();
     Ok(LoadedPage {
         name,
+        pixel_aspect: page.pixel_aspect,
         sprites: Arc::new(sprites),
     })
 }
@@ -218,13 +286,14 @@ mod tests {
 
     #[test]
     fn the_app_wires_cbz_members_to_display_sprites() {
-        let mut book = open(&fixture("sample.cbz")).unwrap_or_else(|error| panic!("{error}"));
+        let mut book = open(&fixture("sample.cbz"), StillPolicy::default())
+            .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(book.count().get(), 3);
         let first = load_page(&mut book, 0).unwrap();
         assert_eq!(first.name, "page 10.png");
         assert_eq!(first.sprites.pyramid().height(), 560);
         assert!(load_page(&mut book, 3).is_err());
-        assert!(open(&fixture("absent.cbz")).is_err());
+        assert!(open(&fixture("absent.cbz"), StillPolicy::default()).is_err());
         assert!(extension_is(Path::new("Comic.CBZ"), "cbz"));
     }
 
@@ -232,9 +301,45 @@ mod tests {
     fn the_application_opens_a_reader_window_on_the_test_platform() {
         let mut app = gpui_kit::TestApp::new();
         let window = app
-            .update(|cx| open_window(fixture("sample.cbz"), cx))
+            .update(|cx| open_window(fixture("sample.cbz"), StillPolicy::default(), cx))
             .unwrap();
         app.update(|cx| window.read_with(cx, |_, _| ()).unwrap());
+    }
+
+    #[test]
+    fn cli_policy_changes_the_opened_pages_and_their_geometry() {
+        let args = arguments()
+            .try_get_matches_from([
+                "lt-app",
+                "book.cbz",
+                "--add-extension",
+                "scan",
+                "--exclude-extension",
+                "png",
+                "--maximum-source-size",
+                "16x3",
+                "--pixel-aspect",
+            ])
+            .unwrap();
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/baseline-stills/pages.cbz");
+        let mut book = open(&path, reader_policy(&args)).unwrap();
+        let custom = (0..book.count().get())
+            .find(|&i| book.name(i) == Some("custom.scan"))
+            .unwrap();
+        let page = load_page(&mut book, custom).unwrap();
+        assert_eq!(
+            (
+                page.sprites.pyramid().width(),
+                page.sprites.pyramid().height()
+            ),
+            (6, 3)
+        );
+        assert!((page.pixel_aspect - 2.0).abs() < 0.001);
+        assert!(!(0..book.count().get()).any(|i| book.name(i) == Some("wide.png")));
+        for invalid in ["2", "0x4", "4x0"] {
+            assert!(parse_size(invalid).is_err());
+        }
     }
 
     #[cfg(target_os = "linux")]

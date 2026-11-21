@@ -398,6 +398,7 @@ fn divided_reader_page_renders_only_the_selected_half() {
                                 })
                                 .collect();
                             Ok(LoadedPage {
+                                pixel_aspect: 1.0,
                                 name: "Spread".into(),
                                 sprites: Arc::new(LevelSprites::from_rgba(801, 560, pixels, 1)),
                             })
@@ -453,6 +454,7 @@ fn a_failed_page_leaves_its_side_empty_in_a_facing_frame() {
                                     return Err("damaged page".into());
                                 }
                                 Ok(LoadedPage {
+                                    pixel_aspect: 1.0,
                                     name: "Facing page".into(),
                                     sprites: Arc::new(LevelSprites::from_rgba(
                                         400,

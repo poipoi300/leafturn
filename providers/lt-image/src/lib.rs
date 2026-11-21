@@ -1,4 +1,6 @@
-//! Built-in JPEG and WebP stills over the format provider contract.
+//! Built-in standard raster stills over the format provider contract.
+
+mod ico;
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 
@@ -15,7 +17,7 @@ const CHUNK: u32 = 64 << 10;
 const MAX_DECODE_BYTES: u64 = 64 << 20;
 const MAX_METADATA_BYTES: usize = 1 << 20;
 
-/// The built-in JPEG and WebP decoder.
+/// The built-in raster decoder. PNG has its own streaming provider.
 pub struct ImageProvider(ProviderInfo);
 
 impl Default for ImageProvider {
@@ -24,14 +26,25 @@ impl Default for ImageProvider {
             id: "org.leafturn.image".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             media: vec![MediaClass::Still],
-            extensions: vec!["jpg".into(), "jpeg".into(), "webp".into()],
+            extensions: [
+                "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "ico", "dds", "qoi",
+            ]
+            .map(String::from)
+            .into(),
         })
     }
 }
 
 fn format(head: &[u8]) -> Option<ImageFormat> {
     match image::guess_format(head).ok()? {
-        format @ (ImageFormat::Jpeg | ImageFormat::WebP) => Some(format),
+        format @ (ImageFormat::Jpeg
+        | ImageFormat::WebP
+        | ImageFormat::Gif
+        | ImageFormat::Bmp
+        | ImageFormat::Tiff
+        | ImageFormat::Ico
+        | ImageFormat::Dds
+        | ImageFormat::Qoi) => Some(format),
         _ => None,
     }
 }
@@ -58,40 +71,70 @@ impl FormatProvider for ImageProvider {
         let read = source.read_at(0, &mut head)?;
         let format = format(&head[..read]).ok_or(ProviderError::Unsupported)?;
         let description = match format {
-            ImageFormat::Jpeg => {
-                let mut decoder = jpeg_decoder(&*source)?;
+            ImageFormat::WebP => {
+                let mut decoder = webp_decoder(&*source, MAX_METADATA_BYTES)?;
                 let dimensions = decoder.dimensions();
-                let bytes = rgba_bytes(dimensions)?;
-                let orientation = orientation(decoder.exif_metadata().map_err(image_error)?);
+                let working = webp_working_set(dimensions, decoder.is_animated())?;
+                let orientation = orientation(decoder.exif_metadata().map_err(webp_error)?);
+                let profile = decoder.icc_profile().map_err(webp_error)?;
+                describe(
+                    dimensions,
+                    working,
+                    decoder.has_alpha(),
+                    orientation,
+                    profile,
+                )
+            }
+            _ => {
+                let mut decoder = raster_decoder(&*source, format)?;
+                let dimensions = decoder.dimensions();
+                let bytes = rgba_bytes(dimensions)?.max(decoder.total_bytes());
+                let orientation = if format == ImageFormat::Tiff {
+                    tiff::decoder::Decoder::new(SourceReader::new(&*source, CHUNK))
+                        .and_then(|mut tiff| {
+                            tiff.find_tag_unsigned::<u8>(tiff::tags::Tag::Orientation)
+                        })
+                        .map_err(|e| ProviderError::Corrupt(e.to_string()))?
+                        .filter(|tag| (1..=8).contains(tag))
+                        .unwrap_or(0)
+                } else {
+                    orientation(decoder.exif_metadata().map_err(image_error)?)
+                };
                 let profile = decoder.icc_profile().map_err(image_error)?;
                 describe(
                     dimensions,
-                    bytes,
+                    bytes * 2
+                        + if format == ImageFormat::Ico {
+                            source
+                                .len()
+                                .unwrap_or(u64::MAX)
+                                .min(u64::from(ico::MAX_ENTRY_BYTES))
+                                + MAX_METADATA_BYTES as u64
+                        } else {
+                            0
+                        },
                     decoder.color_type().has_alpha(),
                     orientation,
                     profile,
                 )
             }
-            ImageFormat::WebP => {
-                let mut decoder = webp_decoder(&*source, MAX_METADATA_BYTES)?;
-                let dimensions = decoder.dimensions();
-                let bytes = rgba_bytes(dimensions)?;
-                let orientation = orientation(decoder.exif_metadata().map_err(webp_error)?);
-                let profile = decoder.icc_profile().map_err(webp_error)?;
-                describe(dimensions, bytes, decoder.has_alpha(), orientation, profile)
-            }
-            _ => return Err(ProviderError::Unsupported),
         };
         Ok(Box::new(ImageSession {
             source,
             format,
             description,
+            gif_aspect: (format == ImageFormat::Gif)
+                .then_some(head[12])
+                .filter(|&aspect| aspect != 0),
         }))
     }
 }
 
 fn rgba_bytes((width, height): (u32, u32)) -> Result<u64, ProviderError> {
     let bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
+    if width == 0 || height == 0 {
+        return Err(ProviderError::Corrupt("empty image".into()));
+    }
     if width > 16_384 || height > 16_384 || bytes > MAX_DECODE_BYTES {
         return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
     }
@@ -106,7 +149,7 @@ fn orientation(exif: Option<Vec<u8>>) -> u8 {
 
 fn describe(
     (width, height): (u32, u32),
-    bytes: u64,
+    peak_working_set: u64,
     has_alpha: bool,
     orientation: u8,
     icc_profile: Option<Vec<u8>>,
@@ -128,18 +171,38 @@ fn describe(
             full: true,
             ..DecodeModes::default()
         },
-        peak_working_set: bytes * 2,
+        peak_working_set,
     }
 }
 
-fn jpeg_decoder(source: &dyn ByteSource) -> Result<impl ImageDecoder + '_, ProviderError> {
-    let mut reader = ImageReader::with_format(SourceReader::new(source, CHUNK), ImageFormat::Jpeg);
+fn raster_decoder(
+    source: &dyn ByteSource,
+    format: ImageFormat,
+) -> Result<Box<dyn ImageDecoder + '_>, ProviderError> {
+    let mut reader = ImageReader::with_format(SourceReader::new(source, CHUNK), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
+    if format == ImageFormat::Ico {
+        return ico::decoder(source, limits);
+    }
     reader.limits(limits);
-    reader.into_decoder().map_err(image_error)
+    let decoder = reader.into_decoder().map_err(image_error)?;
+    rgba_bytes(decoder.dimensions())?;
+    if decoder.total_bytes() > MAX_DECODE_BYTES {
+        return Err(ProviderError::LimitExceeded(Limit::Memory));
+    }
+    Ok(Box::new(decoder))
+}
+
+fn webp_working_set(dimensions: (u32, u32), animated: bool) -> Result<u64, ProviderError> {
+    // The animated decoder also holds a compositing canvas and decoded subframe.
+    let bytes = rgba_bytes(dimensions)? * if animated { 4 } else { 2 };
+    if bytes > 128 << 20 {
+        return Err(ProviderError::LimitExceeded(Limit::Memory));
+    }
+    Ok(bytes)
 }
 
 fn webp_decoder(
@@ -150,23 +213,28 @@ fn webp_decoder(
     // image's ImageDecoder limits constrain dimensions only for WebP.
     // Set the codec's limit before asking it to allocate any metadata.
     decoder.set_memory_limit(limit);
-    if decoder.is_animated() {
-        return Err(ProviderError::Unsupported);
-    }
-    if decoder.is_lossy() {
-        check_lossy_frame(source, decoder.dimensions())?;
+    webp_working_set(decoder.dimensions(), decoder.is_animated())?;
+    if decoder.is_animated() || decoder.is_lossy() {
+        check_webp_frame(source, decoder.dimensions(), decoder.is_animated())?;
     }
     Ok(decoder)
 }
 
 /// The codec allocates the VP8 planes from the frame header before it checks
 /// that the frame agrees with the RIFF canvas used for the output budget.
-fn check_lossy_frame(source: &dyn ByteSource, canvas: (u32, u32)) -> Result<(), ProviderError> {
+fn check_webp_frame(
+    source: &dyn ByteSource,
+    canvas: (u32, u32),
+    animated: bool,
+) -> Result<(), ProviderError> {
     let mut input = SourceReader::new(source, CHUNK);
     let mut riff = [0; 12];
     input.read_exact(&mut riff).map_err(io_error)?;
-    let end = 8 + u64::from(u32::from_le_bytes(riff[4..8].try_into().unwrap()));
+    let mut end = 8 + u64::from(u32::from_le_bytes(riff[4..8].try_into().unwrap()));
     let mut position = 12;
+    let mut expected = canvas;
+    let mut inside_frame = false;
+    let mut after_alpha = false;
     while position + 8 <= end {
         let mut chunk = [0; 8];
         input.read_exact(&mut chunk).map_err(io_error)?;
@@ -175,20 +243,53 @@ fn check_lossy_frame(source: &dyn ByteSource, canvas: (u32, u32)) -> Result<(), 
         if position > end {
             return Err(ProviderError::Truncated);
         }
-        if &chunk[..4] == b"VP8 " {
+        if animated && !inside_frame && &chunk[..4] == b"ANMF" {
+            if size < 16 {
+                return Err(ProviderError::Truncated);
+            }
+            let mut frame = [0; 16];
+            input.read_exact(&mut frame).map_err(io_error)?;
+            let field = |i: usize| u32::from_le_bytes([frame[i], frame[i + 1], frame[i + 2], 0]);
+            expected = (field(6) + 1, field(9) + 1);
+            if field(0) * 2 + expected.0 > canvas.0 || field(3) * 2 + expected.1 > canvas.1 {
+                return Err(ProviderError::Corrupt("WebP frame outside canvas".into()));
+            }
+            position = input.stream_position().map_err(io_error)?;
+            end = position + size - 16;
+            inside_frame = true;
+            continue;
+        }
+        if after_alpha && &chunk[..4] != b"VP8 " {
+            return Err(ProviderError::Corrupt(
+                "expected VP8 after WebP alpha".into(),
+            ));
+        }
+        if inside_frame && &chunk[..4] == b"VP8L" {
+            // The lossless decoder validates the inner size before decoding.
+            return Ok(());
+        }
+        if (!animated || inside_frame) && &chunk[..4] == b"VP8 " {
             let mut header = [0; 10];
             if size < header.len() as u64 {
                 return Err(ProviderError::Truncated);
             }
             input.read_exact(&mut header).map_err(io_error)?;
             let extent = |at| u32::from(u16::from_le_bytes([header[at], header[at + 1]]) & 0x3fff);
-            return if (extent(6), extent(8)) == canvas {
+            return if (extent(6), extent(8)) == expected {
                 Ok(())
             } else {
                 Err(ProviderError::Corrupt(
                     "WebP frame and canvas dimensions differ".into(),
                 ))
             };
+        }
+        if inside_frame {
+            if &chunk[..4] != b"ALPH" {
+                return Err(ProviderError::Corrupt(
+                    "unknown WebP animation frame payload".into(),
+                ));
+            }
+            after_alpha = true;
         }
         input.seek(SeekFrom::Start(position)).map_err(io_error)?;
     }
@@ -203,13 +304,11 @@ fn io_error(error: std::io::Error) -> ProviderError {
     }
 }
 
-fn decode_webp(source: &dyn ByteSource) -> Result<image::RgbaImage, ProviderError> {
-    let mut decoder = webp_decoder(
-        source,
-        usize::try_from(MAX_DECODE_BYTES).expect("64 MiB fits usize"),
-    )?;
+fn decode_webp(
+    mut decoder: WebPDecoder<SourceReader<'_>>,
+) -> Result<image::RgbaImage, ProviderError> {
     let (width, height) = decoder.dimensions();
-    rgba_bytes((width, height))?;
+    decoder.set_memory_limit(usize::try_from(MAX_DECODE_BYTES).expect("64 MiB fits usize"));
     let count = decoder
         .output_buffer_size()
         .ok_or(ProviderError::LimitExceeded(Limit::OutputBytes))?;
@@ -237,11 +336,19 @@ struct ImageSession {
     source: Box<dyn ByteSource>,
     format: ImageFormat,
     description: Description,
+    gif_aspect: Option<u8>,
 }
 
 impl Session for ImageSession {
     fn describe(&mut self) -> Result<Description, ProviderError> {
         Ok(self.description.clone())
+    }
+
+    fn pixel_aspect(&self) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
+        Some((
+            (u32::from(self.gif_aspect?) + 15).try_into().unwrap(),
+            64.try_into().unwrap(),
+        ))
     }
 
     fn decode(
@@ -259,22 +366,38 @@ impl Session for ImageSession {
             alpha,
             ..
         } = self.description;
-        sink.reserve(FrameShape {
+        let expected = (width, height);
+        let shape = FrameShape {
             width,
             height,
             format,
             alpha,
-        })?;
-        let pixels = match self.format {
-            ImageFormat::Jpeg => DynamicImage::from_decoder(jpeg_decoder(&*self.source)?)
+        };
+        let pixels = if self.format == ImageFormat::WebP {
+            let decoder = webp_decoder(&*self.source, MAX_METADATA_BYTES)?;
+            check_dimensions(decoder.dimensions(), expected)?;
+            sink.reserve(shape)?;
+            decode_webp(decoder)?
+        } else {
+            let decoder = raster_decoder(&*self.source, self.format)?;
+            check_dimensions(decoder.dimensions(), expected)?;
+            sink.reserve(shape)?;
+            DynamicImage::from_decoder(decoder)
                 .map_err(image_error)?
-                .into_rgba8(),
-            ImageFormat::WebP => decode_webp(&*self.source)?,
-            _ => return Err(ProviderError::Unsupported),
+                .into_rgba8()
         };
         sink.write_rows(0, pixels.as_raw())?;
         sink.commit()
     }
+}
+
+fn check_dimensions(actual: (u32, u32), expected: (u32, u32)) -> Result<(), ProviderError> {
+    if actual != expected {
+        return Err(ProviderError::Corrupt(
+            "image dimensions changed after open".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn image_error(error: ImageError) -> ProviderError {
@@ -294,7 +417,7 @@ mod tests {
     use lt_format_api::{FrameBuf, OutputContract, ReadError};
     use std::io::Cursor;
 
-    struct Bytes(Vec<u8>);
+    pub(super) struct Bytes(pub(super) Vec<u8>);
 
     impl ByteSource for Bytes {
         fn len(&self) -> Option<u64> {
@@ -363,6 +486,28 @@ mod tests {
     }
 
     #[test]
+    fn first_frame_compositing_fits_the_working_set() {
+        assert_eq!(
+            webp_working_set((4096, 4096), true),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        );
+        assert_eq!(webp_working_set((4096, 4096), false), Ok(128 << 20));
+        assert_eq!(webp_working_set((4096, 2048), true), Ok(128 << 20));
+    }
+
+    #[test]
+    fn untagged_tiff_has_unknown_orientation() {
+        let mut data = Cursor::new(Vec::new());
+        image::RgbImage::new(3, 2)
+            .write_to(&mut data, ImageFormat::Tiff)
+            .unwrap();
+        let mut session = ImageProvider::default()
+            .open(Box::new(Bytes(data.into_inner())))
+            .unwrap();
+        assert_eq!(session.describe().unwrap().orientation, 0);
+    }
+
+    #[test]
     fn webp_metadata_over_the_budget_is_rejected() {
         let mut encoded = Vec::new();
         let mut encoder = image_webp::WebPEncoder::new(&mut encoded);
@@ -381,12 +526,12 @@ mod tests {
     fn lossy_webp_frames_must_match_the_budgeted_canvas() {
         // A generated flat 3 by 2 gray bitmap encoded as lossy WebP.
         let record = Bytes(b"RIFF\x24\0\0\0WEBPVP8 \x18\0\0\0\x30\x01\0\x9d\x01\x2a\x03\0\x02\0\0\xc0\x12\x25\xa4\0\x03\x70\0\xfe\xf1\xd3\x80\0".to_vec());
-        assert_eq!(check_lossy_frame(&record, (3, 2)), Ok(()));
+        assert_eq!(check_webp_frame(&record, (3, 2), false), Ok(()));
         assert!(matches!(
-            check_lossy_frame(&record, (2, 2)),
+            check_webp_frame(&record, (2, 2), false),
             Err(ProviderError::Corrupt(_))
         ));
-        let image = decode_webp(&record).unwrap();
+        let image = decode_webp(webp_decoder(&record, MAX_METADATA_BYTES).unwrap()).unwrap();
         assert_eq!(image.dimensions(), (3, 2));
     }
 }

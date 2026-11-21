@@ -7165,7 +7165,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Performance.MaximumSize` (Size) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new(4096, 4096)`."
-tests = []
+tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation"]
 
 [rows.defaults]
 default_expr = "new(4096, 4096)"
@@ -7175,7 +7175,6 @@ type = "Size"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Performance.IsLimitSourceSize"
@@ -7184,7 +7183,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Performance.IsLimitSourceSize` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation"]
 
 [rows.defaults]
 default = false
@@ -7194,7 +7193,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Performance.IsLoadingPageVisible"
@@ -7302,7 +7300,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Image.Standard.SupportFileTypesAdd` (FileTypeCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new()`."
-tests = []
+tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation"]
 
 [rows.defaults]
 default_expr = "new()"
@@ -7312,7 +7310,6 @@ type = "FileTypeCollection"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Image.Standard.SupportFileTypesExcept"
@@ -7321,7 +7318,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Image.Standard.SupportFileTypesExcept` (FileTypeCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new()`."
-tests = []
+tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation"]
 
 [rows.defaults]
 default_expr = "new()"
@@ -7331,7 +7328,6 @@ type = "FileTypeCollection"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Image.Standard.IsAspectRatioEnabled"
@@ -7340,7 +7336,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.Image.Standard.IsAspectRatioEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation"]
 
 [rows.defaults]
 default = false
@@ -7350,7 +7346,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Image.Standard.IsAnimatedGifEnabled"

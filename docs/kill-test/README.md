@@ -12,10 +12,17 @@ target/debug/lt-app fixtures/kill-test/sample.cbr
 Substitute a comic path to try your own archive. **Left** and **Page Up** go back a frame.
 **Right** and **Page Down** advance a frame. Press **S** to switch between single and facing pages.
 Facing pages are laid out right to left. Hold **Shift** with a navigation key to shift the
-spread by one page. JPEG, PNG and still WebP pages appear in
+spread by one page. JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, DDS and QOI pages appear in
 NeeView 46.3's **Entry** order. Exact duplicate names keep separate positions.
 ZIP names use UTF-8 when flagged or valid throughout the archive and Windows-1252
 as the legacy fallback.
+
+The reader uses the first frame or fallback image for animated files.
+`--add-extension scan` admits renamed images to the listing, and
+`--exclude-extension gif` skips GIF names. The provider probes the bytes
+before opening either a standard or an added extension. Use `--pixel-aspect`
+to honour non-square pixels, and `--maximum-source-size 2048x1536` to fit
+the loaded page within a pixel budget while preserving its proportions.
 
 CBR uses the optional `lt-archive-worker` executable and libarchive. The
 reader looks for the worker beside its own executable or at the path in
