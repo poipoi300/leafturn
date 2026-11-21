@@ -822,6 +822,33 @@ tier = "P2"
 note = "Registration of the URL scheme is per platform; the argument form is accepted everywhere."
 
 # --- evidence -------------------------------------------------------------
+[[rules]]
+ids = ["cmd.SetSortModeEntry", "cmd.SetSortModeFileName", "cmd.ToggleSortMode"]
+tests = [
+    "test:lt-command::mvp_sort_commands_expose_only_entry_filename_and_toggle",
+    "test:lt-app::reader_sort_preserves_the_selected_archive_duplicate",
+    "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order",
+]
+note = "Leafturn cycles between Entry and Filename. NeeView 46.3 reserves Entry for playlists and cycles through additional modes."
+
+[[rules]]
+ids = ["mode.PageSortMode.Entry", "mode.PageSortMode.FileName"]
+tests = [
+    "test:lt-core::book_sort_is_total_and_keeps_the_current_occurrence",
+    "test:lt-core::reader_sort_cycle_skips_every_other_upstream_mode",
+    "test:lt-format-host::replay_sort_natural_corpus",
+    "test:lt-format-host::replay_sort_jp_names",
+    "test:lt-format-host::million_zip64_pages_publish_the_first_hundred_within_the_reader_budget",
+]
+note = "Managed natural-sort orders are replayed from the source-derived corpus through the folder and ZIP readers. Windows collation capture remains pending."
+
+[[rules]]
+ids = ["cfg.BookSetting.SortMode"]
+tests = [
+    "test:lt-settings::native_reader_settings_preserve_current_and_default_book_values",
+    "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order",
+]
+
 # Native schema evidence. The full upstream round-trip expectation also
 # covers the settings UI, nv.Config and the NeeView file.
 

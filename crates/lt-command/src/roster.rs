@@ -237,12 +237,15 @@ roster! {
         checked_state: Checked::DividePage,
         osd: OsdPolicy::WhenChromeHidden;
     TogglePageSort => "page.sort.toggle", "Toggle page sort order", Book, &[nv!("ToggleSortMode", show_message: true)],
+        native_shortcut: Some("O"),
         osd: OsdPolicy::WhenChromeHidden;
     SortPagesByEntry => "page.sort.entry", "Sort pages by entry", Book, &[nv!("SetSortModeEntry", show_message: true)],
         checked_state: Checked::PageSort(PageSortMode::Entry),
+        native_shortcut: Some("1"),
         osd: OsdPolicy::WhenChromeHidden;
     SortPagesByName => "page.sort.filename", "Sort pages by filename", Book, &[nv!("SetSortModeFileName", show_message: true)],
         checked_state: Checked::PageSort(PageSortMode::FileName),
+        native_shortcut: Some("2"),
         osd: OsdPolicy::WhenChromeHidden;
     CycleStretch => "view.stretch.toggle", "Cycle stretch mode", Pages, &[
         nv!("ToggleStretchMode", shortcut: "LeftButton+WheelDown", show_message: true, parameter_type: Some("ToggleStretchMode")),

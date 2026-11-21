@@ -12,8 +12,10 @@ target/debug/lt-app fixtures/kill-test/sample.cbr
 Substitute a comic path to try your own archive. **Left** and **Page Up** go back a frame.
 **Right** and **Page Down** advance a frame. Press **S** to switch between single and facing pages.
 Facing pages are laid out right to left. Hold **Shift** with a navigation key to shift the
-spread by one page. JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, DDS and QOI pages appear in
-NeeView 46.3's **Entry** order. Exact duplicate names keep separate positions.
+spread by one page. JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, DDS and QOI pages open in
+**Entry** order. Press **O** to toggle between Entry and natural Filename order,
+or press **1** for Entry and **2** for Filename. Exact duplicate names keep
+separate positions and sorting keeps the current occurrence selected.
 The built-in reader also opens `.zip` files. It displays an early frame from the
 first central-directory rows and then publishes the full listing. ZIP and CBZ
 members are read-only. A corrupt member, unsupported compression method or
@@ -42,7 +44,7 @@ reader looks for the worker beside its own executable or at the path in
 Landlock and seccomp. Encrypted and multivolume RAR are outside this slice.
 The file member cap is 32 MiB unpacked and the decoded frame cap is 64 MiB.
 
-Open a folder path to read its images in natural filename order. Open a supported
+Folder Entry order follows the snapshot's native relative-path order. Open a supported
 loose image to read it as a one-page book. Use `--recursive` to include
 subfolders or `--no-recursive` to keep the listing at the root. With neither flag,
 a newly opened folder with one eligible subfolder and no image pages includes
@@ -58,11 +60,12 @@ The CBR listing was checked against `7z l -slt`, which uses the same
 archive backend family as NeeView's `7z.dll`. The image sequence was
 cream, blue, pink in both archives.
 
-To measure the first 100 rows and resident metadata of a one-million-entry
-ZIP64 book through the reader, run:
+To measure the first 100 rows, resident metadata and full natural sort of a
+shuffled one-million-entry ZIP64 book through the reader, run the release test.
+It checks the resulting order and enforces the ten-second sort budget.
 
 ```sh
-cargo test --locked -p lt-format-host --test zip_books million_zip64_pages -- --nocapture
+cargo test --locked --release -p lt-format-host --no-default-features --test zip_books million_zip64_pages -- --nocapture
 ```
 
 To capture the single and facing modes and check the navigation keys, use sway,

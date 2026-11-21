@@ -24,6 +24,12 @@ Leafturn fits pages to the window by default. Press **0** for actual size,
 reapply the current stretch. In actual size at the default book scale, each
 image pixel occupies one device pixel, including on fractional-scale displays.
 
+## Page order
+
+Choose the current order in the reader toolbar or press **O** to toggle. **1**
+selects Entry order and **2** selects natural Filename order. Sorting keeps
+the selected page, including when an archive contains repeated names.
+
 ## Reader themes
 
 Choose Light or Dark in the reader toolbar, or press **T** to cycle themes.

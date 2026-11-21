@@ -568,6 +568,90 @@ fn a_completed_listing_keeps_the_initial_page_at_its_new_ordinal() {
 }
 
 #[test]
+fn sort_commands_keep_the_occurrence_and_decode_in_the_new_order() {
+    struct Listing([usize; 3]);
+
+    impl PageLoader for Listing {
+        fn decode(&mut self, index: usize) -> PageResult {
+            let slot = self.0[index];
+            Ok(picture(slot, 400 + 10 * u32::try_from(slot).unwrap(), 560))
+        }
+
+        fn sort(&mut self, mode: PageSortMode, anchor: usize) -> Option<usize> {
+            let selected = self.0[anchor];
+            self.0 = match mode {
+                PageSortMode::Entry => [0, 1, 2],
+                PageSortMode::FileName => [1, 2, 0],
+                _ => panic!("reader sent an unsupported order"),
+            };
+            self.0.iter().position(|&slot| slot == selected)
+        }
+    }
+
+    let anchor = FrameAnchor::from_edge(1, Turn::Previous);
+    let mut loader = FrameLoader {
+        count: 3.try_into().unwrap(),
+        options: ReaderOptions {
+            book: BookSetting {
+                page_mode: PageMode::WidePage,
+                ..BookSetting::default()
+            },
+            ..ReaderOptions::default()
+        },
+        decode: Listing([0, 1, 2]),
+        cache: VecDeque::new(),
+        sortable: true,
+    };
+    let spread = loader.load(anchor).frame;
+    assert_eq!((spread.first(), spread.last()), (0, 1));
+    assert_eq!(
+        loader.command(spread, anchor, Command::Sort(SortCommand::Toggle)),
+        Some(FrameAnchor::from_edge(0, Turn::Previous))
+    );
+
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_loader(
+            "Sort test".into(),
+            ReaderOptions {
+                book: BookSetting {
+                    sort_mode: PageSortMode::FileName,
+                    ..BookSetting::default()
+                },
+                ..ReaderOptions::default()
+            },
+            || Ok((3.try_into().unwrap(), Listing([0, 1, 2]))),
+            window,
+            cx,
+        )
+    });
+    let check = |view: &ReaderView, cx: &gpui_kit::App, mode, index, width| {
+        assert_eq!(view.sort_mode, Some(mode));
+        assert_eq!(indices(view), [index]);
+        let page = view.visible_page(0).unwrap().model.read(cx);
+        assert_eq!(page.source().pyramid().width(), width);
+    };
+    window.read(|view, cx| check(view, cx, PageSortMode::FileName, 0, 410));
+    window.simulate_keystrokes("1 left right");
+    window.read(|view, cx| check(view, cx, PageSortMode::Entry, 1, 410));
+    window.simulate_keystroke("2");
+    window.read(|view, cx| check(view, cx, PageSortMode::FileName, 0, 410));
+    window.simulate_keystroke("o");
+    window.read(|view, cx| check(view, cx, PageSortMode::Entry, 1, 410));
+    window.simulate_keystrokes("o right");
+    window.read(|view, cx| check(view, cx, PageSortMode::FileName, 1, 420));
+
+    window.update(|view, window, cx| view.sort_focus.focus(window, cx));
+    activate_focused(&mut window);
+    window.read(|view, cx| check(view, cx, PageSortMode::Entry, 2, 420));
+
+    window.read(|view, _| {
+        let unrelated = CommandId::ActualSize.spec().invocation(None).unwrap();
+        assert!(!view.dispatch_sort(unrelated));
+    });
+}
+
+#[test]
 fn a_late_listing_failure_is_visible_and_preserves_the_preview() {
     struct InvalidListing;
 
