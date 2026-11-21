@@ -8,5 +8,11 @@ publish.workspace = true
 [dependencies]
 lt-core = { version = "0.1.0", path = "../lt-core" }
 
+rusqlite = { version = "0.43", default-features = false, features = ["backup", "bundled"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+tempfile = "3"
+thiserror = "2"
+
 [lints]
 workspace = true

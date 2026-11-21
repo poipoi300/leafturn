@@ -1,0 +1,475 @@
+//! A single-writer SQLite catalog for book memory and history.
+
+mod codec;
+mod schema;
+
+use std::{
+    ffi::OsString,
+    io,
+    num::NonZeroU16,
+    path::{Path, PathBuf},
+};
+
+use lt_core::{book_setting::BookSetting, locator::PageLocator};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    library::{BookRecord, LocatorKey, Timestamp},
+    neeview_location::{Location, Scheme},
+};
+
+/// A book's catalog identity. Relinking may merge this ID into another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BookId(i64);
+
+/// Where the catalog can try to open a book.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BookResolution {
+    /// The legacy origin has no native mapping yet.
+    Unresolved,
+    /// A native path or a mapping hint that still needs an archive-boundary probe.
+    Mapped {
+        /// Exact path for a hint, normalized absolute filesystem path once confirmed.
+        path: PathBuf,
+        /// Whether the resolver has identified a filesystem book at this path.
+        confirmed: bool,
+    },
+    /// A NeeView virtual place with no native path.
+    Virtual,
+}
+
+/// A persisted legacy alias for a book.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookOrigin {
+    /// Normalized NeeView path or query.
+    pub key: LocatorKey,
+    /// First spelling supplied for this key, preserved across relinks.
+    pub spelling: String,
+}
+
+/// A saved page with evidence from opening the book.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum SavedOccurrence {
+    /// The reader identified the actual page occurrence.
+    Exact(#[serde(with = "codec::Locator")] PageLocator),
+    /// NeeView had only a name and the reader selected the first of multiple matches.
+    LegacyFirstMatch(#[serde(with = "codec::Locator")] PageLocator),
+}
+
+/// Seed and algorithm used to reproduce a random page order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Shuffle {
+    /// NeeView 46.3 uses the seeded .NET Random to produce keys within each folder.
+    NeeView46 {
+        /// Original signed 32-bit seed.
+        seed: i32,
+    },
+    /// A Leafturn order with an explicitly versioned shuffle algorithm.
+    Leafturn {
+        /// Seed interpreted by the specified version.
+        seed: u64,
+        /// Algorithm version.
+        algorithm_version: NonZeroU16,
+    },
+}
+
+/// Per-book values shared by every membership of this book.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct ReadingMemory {
+    /// Per-book settings. The page field retains the legacy relative entry name when supplied.
+    #[serde(with = "codec::Setting")]
+    pub setting: BookSetting,
+    /// Recorded random order, if any.
+    pub shuffle: Option<Shuffle>,
+    /// Saved occurrence. A nonempty page name without an occurrence is a name-only resume.
+    pub occurrence: Option<SavedOccurrence>,
+}
+
+impl ReadingMemory {
+    /// Uses NeeView's algorithm for a seed carried by staged legacy book memory.
+    /// The record's access time belongs to the history write.
+    #[must_use]
+    pub fn from_neeview(record: BookRecord) -> Self {
+        Self {
+            setting: record.setting,
+            shuffle: (record.sort_seed != 0).then_some(Shuffle::NeeView46 {
+                seed: record.sort_seed,
+            }),
+            occurrence: None,
+        }
+    }
+}
+
+/// One book's state independently of its history membership.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Book {
+    /// Stable ID for use in other tables and views.
+    pub id: BookId,
+    /// Current resolution.
+    pub resolution: BookResolution,
+    /// Reading memory, if written.
+    pub memory: Option<ReadingMemory>,
+    /// When the memory was recorded, if known. Independent of history ordering.
+    pub remembered_at: Option<Timestamp>,
+}
+
+/// A book listed in history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// Identity of the shared book memory.
+    pub book: BookId,
+    /// Last access, stored in 100 ns ticks since the Unix epoch.
+    pub last_access: Timestamp,
+}
+
+/// A catalog operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// SQLite could not complete the operation.
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    /// A backup could not be staged or persisted.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Book data could not be encoded or decoded.
+    #[error(transparent)]
+    Data(#[from] serde_json::Error),
+    /// The file is a different application's database.
+    #[error("file is not a Leafturn library database")]
+    ForeignDatabase,
+    /// The catalog's version cannot be opened by this build.
+    #[error("unsupported library schema version {0}")]
+    SchemaVersion(i32),
+    /// A legacy path does not identify a place.
+    #[error("empty NeeView origin")]
+    EmptyOrigin,
+    /// A mapped path must be absolute.
+    #[error("expected an absolute native path: {0:?}")]
+    RelativePath(PathBuf),
+    /// A virtual origin cannot be mapped to a filesystem path.
+    #[error("a virtual origin cannot be mapped to a native path")]
+    VirtualPath,
+    /// A write referred to an ID that no longer exists.
+    #[error("book {0:?} does not exist")]
+    UnknownBook(BookId),
+    /// Reading memory cannot represent this scale.
+    #[error("book base scale must be finite and positive")]
+    BaseScale,
+}
+
+/// Owns the catalog's write connection. Hand it to the library coordinator.
+pub struct Catalog {
+    connection: Connection,
+}
+
+impl Catalog {
+    /// Opens or creates the database at `path` and applies any pending schema migrations.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Ok(Self {
+            connection: schema::open(path)?,
+        })
+    }
+
+    /// Commits the operation as a unit on success and rolls back on error or unwinding.
+    pub fn write<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Writer<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut writer = Writer {
+            transaction: self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?,
+        };
+        let result = operation(&mut writer)?;
+        writer.transaction.commit()?;
+        Ok(result)
+    }
+
+    /// Looks up a book by the same NeeView normalization used by the importer.
+    pub fn find_neeview(&self, spelling: &str) -> Result<Option<BookId>, StoreError> {
+        find_origin(&self.connection, &parse_origin(spelling)?.key)
+    }
+
+    /// Looks up the confirmed absolute filesystem path.
+    pub fn find_native(&self, path: &Path) -> Result<Option<BookId>, StoreError> {
+        find_path(&self.connection, &native_path_key(path)?)
+    }
+
+    /// Loads a book's location and memory.
+    pub fn book(&self, id: BookId) -> Result<Option<Book>, StoreError> {
+        read_book(&self.connection, id)
+    }
+
+    /// Returns every imported origin attached to the book, in canonical key order.
+    pub fn origins(&self, id: BookId) -> Result<Vec<BookOrigin>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT key, spelling FROM book_origin WHERE book_id = ?1 ORDER BY key")?;
+        let origins = statement
+            .query_map([id.0], |row| {
+                Ok(BookOrigin {
+                    key: LocatorKey(row.get(0)?),
+                    spelling: row.get(1)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(origins)
+    }
+
+    /// Lists history newest first. Equal instants are ordered by ascending book ID.
+    pub fn history(&self) -> Result<Vec<HistoryEntry>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT book_id, last_access FROM history ORDER BY last_access DESC, book_id",
+        )?;
+        let entries = statement
+            .query_map([], |row| {
+                Ok(HistoryEntry {
+                    book: BookId(row.get(0)?),
+                    last_access: Timestamp(row.get(1)?),
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(entries)
+    }
+}
+
+/// Operations on the catalog's current write transaction.
+pub struct Writer<'a> {
+    transaction: Transaction<'a>,
+}
+
+impl Writer<'_> {
+    /// Finds or creates the book for a confirmed absolute filesystem path.
+    pub fn native_book(&mut self, path: &Path) -> Result<BookId, StoreError> {
+        let path = native_path_key(path)?;
+        find_path(&self.transaction, &path)?
+            .map_or_else(|| insert_book(&self.transaction, "native", Some(&path)), Ok)
+    }
+
+    /// Finds an imported origin or registers it with an optional mapping hint.
+    /// A hint preserves its spelling while the resolver identifies the filesystem
+    /// root and any archive selectors. A later hint can replace an unconfirmed
+    /// mapping. A confirmed filesystem book changes location through `relink`.
+    pub fn neeview_book(
+        &mut self,
+        spelling: &str,
+        mapped: Option<&Path>,
+    ) -> Result<BookId, StoreError> {
+        let place = parse_origin(spelling)?;
+        if place.scheme != Scheme::File && mapped.is_some() {
+            return Err(StoreError::VirtualPath);
+        }
+        let hint = match mapped {
+            Some(path) => Some(serde_json::to_string(absolute(path)?.as_os_str())?),
+            None => None,
+        };
+        if let Some(id) = find_origin(&self.transaction, &place.key)? {
+            if let Some(hint) = hint {
+                self.transaction.execute(
+                    "UPDATE book SET resolution = 'mapped_hint', mapped_path = ?2
+                     WHERE id = ?1 AND resolution IN ('unresolved', 'mapped_hint')",
+                    params![id.0, hint],
+                )?;
+            }
+            return Ok(id);
+        }
+
+        let (resolution, path) = match (place.scheme, hint.as_deref()) {
+            (Scheme::File, Some(path)) => ("mapped_hint", Some(path)),
+            (Scheme::File, None) => ("unresolved", None),
+            _ => ("virtual", None),
+        };
+        let transaction = self.transaction.savepoint()?;
+        let id = insert_book(&transaction, resolution, path)?;
+        transaction.execute(
+            "INSERT INTO book_origin (key, spelling, book_id) VALUES (?1, ?2, ?3)",
+            params![place.key.0, spelling, id.0],
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    /// Loads the current memory within the write transaction.
+    pub fn book(&self, id: BookId) -> Result<Option<Book>, StoreError> {
+        read_book(&self.transaction, id)
+    }
+
+    /// Replaces the book's memory independently of history membership.
+    pub fn set_memory(
+        &mut self,
+        id: BookId,
+        memory: &ReadingMemory,
+        remembered_at: Option<Timestamp>,
+    ) -> Result<(), StoreError> {
+        put_memory(&self.transaction, id, memory, remembered_at)
+    }
+
+    /// Sets or removes history membership without changing the book's memory.
+    pub fn set_history(&mut self, id: BookId, access: Option<Timestamp>) -> Result<(), StoreError> {
+        match access {
+            Some(access) => {
+                self.transaction.execute(
+                    "INSERT INTO history (book_id, last_access) VALUES (?1, ?2)
+                     ON CONFLICT (book_id) DO UPDATE SET last_access = excluded.last_access",
+                    params![id.0, access.0],
+                )?;
+            }
+            None => {
+                self.transaction
+                    .execute("DELETE FROM history WHERE book_id = ?1", [id.0])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a confirmed filesystem book path. If that path names another catalog book,
+    /// that ID survives. The newest memory and newest history access win independently,
+    /// the destination wins memory ties, and every imported alias follows the survivor.
+    pub fn relink(&mut self, id: BookId, path: &Path) -> Result<BookId, StoreError> {
+        let from = self.book(id)?.ok_or(StoreError::UnknownBook(id))?;
+        if from.resolution == BookResolution::Virtual {
+            return Err(StoreError::VirtualPath);
+        }
+        let path = native_path_key(path)?;
+        let other = find_path(&self.transaction, &path)?.filter(|&other| other != id);
+        let Some(other) = other else {
+            self.transaction.execute(
+                "UPDATE book SET resolution = 'native', mapped_path = ?2 WHERE id = ?1",
+                params![id.0, path],
+            )?;
+            return Ok(id);
+        };
+
+        let to = self.book(other)?.ok_or(StoreError::UnknownBook(other))?;
+        let transaction = self.transaction.savepoint()?;
+        if let Some(memory) = &from.memory
+            && (to.memory.is_none() || from.remembered_at > to.remembered_at)
+        {
+            put_memory(&transaction, other, memory, from.remembered_at)?;
+        }
+        transaction.execute(
+            "INSERT INTO history (book_id, last_access)
+             SELECT ?2, last_access FROM history WHERE book_id = ?1
+             ON CONFLICT (book_id) DO UPDATE
+             SET last_access = max(history.last_access, excluded.last_access)",
+            params![id.0, other.0],
+        )?;
+        transaction.execute(
+            "UPDATE book_origin SET book_id = ?2 WHERE book_id = ?1",
+            params![id.0, other.0],
+        )?;
+        transaction.execute("DELETE FROM history WHERE book_id = ?1", [id.0])?;
+        transaction.execute("DELETE FROM book WHERE id = ?1", [id.0])?;
+        transaction.commit()?;
+        Ok(other)
+    }
+}
+
+fn parse_origin(spelling: &str) -> Result<Location, StoreError> {
+    Location::parse(spelling).ok_or(StoreError::EmptyOrigin)
+}
+
+fn absolute(path: &Path) -> Result<&Path, StoreError> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(StoreError::RelativePath(path.to_owned()))
+    }
+}
+
+fn native_path_key(path: &Path) -> Result<String, StoreError> {
+    let normalized: PathBuf = absolute(path)?.components().collect();
+    Ok(serde_json::to_string(normalized.as_os_str())?)
+}
+
+fn find_origin(connection: &Connection, key: &LocatorKey) -> Result<Option<BookId>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT book_id FROM book_origin WHERE key = ?1",
+            [&key.0],
+            |row| row.get(0).map(BookId),
+        )
+        .optional()?)
+}
+
+fn find_path(connection: &Connection, path: &str) -> Result<Option<BookId>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT id FROM book WHERE resolution = 'native' AND mapped_path = ?1",
+            [path],
+            |row| row.get(0).map(BookId),
+        )
+        .optional()?)
+}
+
+fn insert_book(
+    connection: &Connection,
+    resolution: &str,
+    path: Option<&str>,
+) -> Result<BookId, StoreError> {
+    connection.execute(
+        "INSERT INTO book (resolution, mapped_path) VALUES (?1, ?2)",
+        params![resolution, path],
+    )?;
+    Ok(BookId(connection.last_insert_rowid()))
+}
+
+fn read_book(connection: &Connection, id: BookId) -> Result<Option<Book>, StoreError> {
+    let fields = connection
+        .query_row(
+            "SELECT resolution, mapped_path, memory, remembered_at FROM book WHERE id = ?1",
+            [id.0],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((state, path, memory, remembered_at)) = fields else {
+        return Ok(None);
+    };
+    let resolution = match (state.as_str(), path) {
+        ("unresolved", None) => BookResolution::Unresolved,
+        ("virtual", None) => BookResolution::Virtual,
+        ("mapped_hint" | "native", Some(path)) => BookResolution::Mapped {
+            path: serde_json::from_str::<OsString>(&path)?.into(),
+            confirmed: state == "native",
+        },
+        _ => return Err(rusqlite::Error::InvalidQuery.into()),
+    };
+    Ok(Some(Book {
+        id,
+        resolution,
+        memory: memory.as_deref().map(serde_json::from_str).transpose()?,
+        remembered_at: remembered_at.map(Timestamp),
+    }))
+}
+
+fn put_memory(
+    connection: &Connection,
+    id: BookId,
+    memory: &ReadingMemory,
+    remembered_at: Option<Timestamp>,
+) -> Result<(), StoreError> {
+    let scale = memory.setting.base_scale;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(StoreError::BaseScale);
+    }
+    let changed = connection.execute(
+        "UPDATE book SET memory = ?2, remembered_at = ?3 WHERE id = ?1",
+        params![
+            id.0,
+            serde_json::to_string(memory)?,
+            remembered_at.map(|time| time.0)
+        ],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::UnknownBook(id));
+    }
+    Ok(())
+}

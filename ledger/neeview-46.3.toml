@@ -17151,7 +17151,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSetting.Page` is not serialised: UserSetting.json neither carries nor restores it."
-tests = []
+tests = ["test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity", "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants"]
 
 [rows.defaults]
 default = ""
@@ -17162,7 +17162,6 @@ type = "string"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSetting.PageMode"
@@ -17371,7 +17370,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`Config.BookSettingDefault.Page` is not serialised: UserSetting.json neither carries nor restores it."
-tests = []
+tests = ["test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity", "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants"]
 
 [rows.defaults]
 default = ""
@@ -17382,7 +17381,6 @@ type = "string"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.BookSettingDefault.PageMode"
@@ -19802,7 +19800,7 @@ tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`HistoryPanel` can be shown, hidden, docked on either side and floated, and keeps its place in the saved layout under that key."
-tests = []
+tests = ["test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity", "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants"]
 
 [rows.defaults]
 
@@ -19810,7 +19808,6 @@ tests = []
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "panel.ImageEffectPanel"
