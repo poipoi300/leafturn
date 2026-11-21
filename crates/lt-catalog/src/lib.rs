@@ -2,3 +2,4 @@
 //! May use lt-core and database crates.
 
 pub mod library;
+pub mod neeview_location;
