@@ -186,17 +186,42 @@ impl Compositor {
                 })
                 .await;
             let _ = reader.update(cx, |reader, cx| {
-                let compositor = &mut reader.transforms.compositor;
-                if compositor.refinement.finish(generation) {
-                    compositor.retired = compositor
-                        .shown
-                        .replace((extent, image))
-                        .map(|(_, old)| old);
-                }
+                reader
+                    .transforms
+                    .compositor
+                    .install(generation, extent, image);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Presents a finished composite, unless the view it was made for has
+    /// since changed. Returns whether it was presented.
+    fn install(&mut self, generation: u64, extent: Rect, image: Arc<RenderImage>) -> bool {
+        let current = self.refinement.finish(generation);
+        if current {
+            self.retired = self.shown.replace((extent, image)).map(|(_, old)| old);
+        }
+        current
+    }
+
+    /// The generation a response must carry to be presented.
+    #[cfg(test)]
+    pub fn generation(&self) -> u64 {
+        self.refinement.generation
+    }
+
+    /// The extent of the composite on screen.
+    #[cfg(test)]
+    pub fn extent(&self) -> Option<Rect> {
+        self.shown.as_ref().map(|(extent, _)| *extent)
+    }
+
+    /// Delivers a response, as the background job does.
+    #[cfg(test)]
+    pub fn deliver(&mut self, generation: u64, extent: Rect, image: Arc<RenderImage>) -> bool {
+        self.install(generation, extent, image)
     }
 
     pub fn image(&self, clip: Rect) -> Option<impl gpui_kit::IntoElement> {

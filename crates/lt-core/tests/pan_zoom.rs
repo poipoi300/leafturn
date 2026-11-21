@@ -383,6 +383,26 @@ fn zoom_and_pan_keep_configured_anchor_and_bounds() {
     let content = snap.geometry().content;
     assert!(content.min.x <= 0.0 && content.max.x >= 200.0);
 
+    // A rotation or flip that left small content off its side is brought back
+    // by the same correction, and only under Snap.
+    let mut flipped = Rig::new(snapping, LeftToRight, (100.0, 50.0));
+    flipped.transform.shift(Point::new(60.0, 20.0));
+    let moved = flipped.geometry();
+    let before = flipped.transform.offset();
+    let loose = ViewContext {
+        preferences: &default,
+        order: LeftToRight,
+        geometry: moved,
+    };
+    flipped.state.snap(loose, &mut flipped.transform);
+    assert_eq!(flipped.transform.offset(), before, "not under Snap");
+    let tight = ViewContext {
+        preferences: &snapping,
+        ..loose
+    };
+    flipped.state.snap(tight, &mut flipped.transform);
+    assert_eq!(flipped.geometry().content.min, Point::new(0.0, 0.0));
+
     // Zoom anchors. Content is wider than the view and right aligned
     // (right to left, next): content spans [-200, 200] by [0, 100].
     let zoomed = |centre: TransformCenter, pointer: Point| {
@@ -443,15 +463,23 @@ fn zoom_and_pan_keep_configured_anchor_and_bounds() {
     limit.transform.set_scale(ZOOM_LIMITS.0);
     assert!(!limit.zoom(centre, false));
 
-    // Reset clears the transform and follows the origin again.
+    // Reset clears the transform and leaves the frame centred, as a cleared
+    // transform map does upstream. The lock keeps its state.
     let mut rig = Rig::new(default, RightToLeft, (400.0, 300.0));
     rig.pan(Direction::Left, true);
     rig.zoom(centre, true);
     rig.transform.rotate(90.0, 0.0, centre, centre);
-    rig.state.reset(&default, &mut rig.transform);
+    let lock = rig.state.lock();
+    rig.state.reset(&mut rig.transform);
     assert_eq!(rig.transform, ViewTransform::default());
-    assert!(rig.state.anchored());
-    assert_eq!(rig.state.lock().locked(), (true, true));
+    assert!(!rig.state.anchored());
+    assert_eq!(rig.state.lock(), lock);
+    assert_eq!(
+        rig.geometry().content,
+        Rect::new(-100.0, -100.0, 300.0, 200.0)
+    );
+    assert!(!rig.settle(Turn::Next), "reset does not follow the origin");
+    rig.state.reanchor();
     assert!(rig.settle(Turn::Next));
     assert_eq!(rig.geometry().content.min.x, -200.0);
     rig.state.detach();
@@ -460,6 +488,19 @@ fn zoom_and_pan_keep_configured_anchor_and_bounds() {
     assert!(rig.state.anchored());
     rig.state.unlock();
     assert_eq!(rig.state.lock().locked(), (false, false));
+
+    // Stored displacements stay on whole device pixels: a pan of a third of
+    // a pixel moves nothing, and two of them reach one pixel together only
+    // after rounding each.
+    let mut pixel = ViewTransform::default();
+    assert!(!pixel.shift(Point::new(0.3744, -0.3744)));
+    assert_eq!(pixel.offset(), Point::new(0.0, 0.0));
+    assert!(pixel.shift(Point::new(0.5, 1.5)));
+    assert_eq!(pixel.offset(), Point::new(0.0, 2.0), "ties go to even");
+    for _ in 0..10 {
+        pixel.shift(Point::new(0.3744, 0.0));
+    }
+    assert_eq!(pixel.offset().x, 0.0);
 
     // A resize snaps a moved frame back inside; an anchored one is left to
     // the origin instead.
@@ -586,6 +627,18 @@ fn zoom_and_pan_keep_configured_anchor_and_bounds() {
     let mut fresh = ViewTransform::default();
     plain.arrive(&1, &mut fresh, default);
     assert_eq!(fresh, ViewTransform::default());
+    // Toggling a sharing setting forgets that part of every page.
+    let mut partial = memory.clone();
+    partial.clear_scale();
+    let mut restored = ViewTransform::default();
+    partial.arrive(&1, &mut restored, paged);
+    assert_eq!(restored.scale(), 1.0);
+    assert_eq!(restored.angle(), first.angle());
+    partial.clear_angle();
+    partial.clear_flip();
+    let mut restored = ViewTransform::default();
+    partial.arrive(&1, &mut restored, paged);
+    assert_eq!(restored, ViewTransform::default());
     memory.clear();
     memory.arrive(&1, &mut fresh, paged);
     assert_eq!(fresh, ViewTransform::default());
@@ -657,7 +710,11 @@ fn glides_ease_out_and_restart_from_the_drawn_position() {
     // A second scroll adds to what is still undrawn and restarts the clock.
     glide.glide(Point::new(10.0, 0.0), ms(1100), ms(200));
     assert_eq!(glide.residual(ms(1100)), Point::new(35.0, -10.0));
-    assert_eq!(glide.residual(ms(1200)), Point::new(8.75, -2.5));
+    // Only the horizontal target changed, so the vertical glide keeps its
+    // own clock and ends on time.
+    assert_eq!(glide.residual(ms(1200)), Point::new(8.75, 0.0));
+    let mid = glide.residual(ms(1150));
+    assert!((mid.x - 35.0 * 0.5625).abs() < 1e-9 && (mid.y + 40.0 * 0.0625).abs() < 1e-9);
     // No duration, or a cancel, draws the logical position at once.
     glide.glide(Point::new(5.0, 5.0), ms(1150), Duration::ZERO);
     assert_eq!(glide.residual(ms(1150)), Point::new(0.0, 0.0));
@@ -849,15 +906,15 @@ fn smart_scroll_turns_only_after_reaching_the_page_edge() {
     }
     assert_eq!(overlap.press(Turn::Next, &half), Turned);
 
-    // The end margin forgives a few pixels: five of 105 do not scroll.
-    let mut margin = Book::new(LeftToRight, &[(200.0, 105.0), (200.0, 100.0)]);
+    // The end margin forgives a few pixels: four of 104 do not scroll.
+    let mut margin = Book::new(LeftToRight, &[(200.0, 104.0), (200.0, 100.0)]);
     assert_eq!(margin.press(Turn::Next, &n_type), Turned);
     assert_eq!(margin.cursor.index(), 1);
     let strict = ScrollPageParams {
         end_margin: 1.0,
         ..n_type
     };
-    let mut exact = Book::new(LeftToRight, &[(200.0, 105.0), (200.0, 100.0)]);
+    let mut exact = Book::new(LeftToRight, &[(200.0, 104.0), (200.0, 100.0)]);
     assert_eq!(exact.press(Turn::Next, &strict), Scrolled);
     assert_eq!(exact.content().max.y, 100.0);
     assert_eq!(exact.press(Turn::Next, &strict), Turned);

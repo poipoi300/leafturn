@@ -29,8 +29,8 @@ image pixel occupies one device pixel, including on fractional-scale displays.
 The wheel scrolls through a page and turns to the next one only at its end:
 **WheelDown** goes forward and **WheelUp** goes back, by N-type lines, in the
 reading direction of the book. Hold the right mouse button and turn the wheel
-to zoom, or press **+** and **-**. **Shift+R** resets the zoom, angle, flips and
-position. A zoom stops at 100% when it crosses it, and keeps the point set by
+to zoom, or press **+** and **-**. **Shift+R** clears the zoom, angle, flips and
+displacement, which centres the page. A zoom stops at 100% when it crosses it, and keeps the point set by
 `View.ScaleCenter` fixed. A page appears at the edge you approach it from, and
 `View.MovementConstraint` limits how far you can move it. The registered
 `ViewScroll*`, `ViewScale*`, `ViewReset` and `*ScrollPage` commands take their

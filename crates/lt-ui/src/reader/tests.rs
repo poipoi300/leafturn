@@ -1046,19 +1046,28 @@ fn tracking_reapplies_stretch_without_changing_book_scale() {
             .unwrap()
     };
     let frame = measure(150.0);
-    let zoom = sizing.fit(frame, 0.0, false, 0).unwrap();
+    let zoom = sizing.fit(frame, 0.0, 1.0, false, 0).unwrap();
     assert_eq!(frame.place(sizing.base_scale, zoom).0.scale, 3.0);
     // Tracking waits for a change: a zoom the user made is not undone.
-    assert_eq!(sizing.fit(frame, 0.0, false, 0), None);
-    // A resize, rotation or new frame fits again.
-    assert!(sizing.fit(measure(200.0), 0.0, false, 0).is_some());
-    assert!(sizing.fit(measure(200.0), 90.0, false, 0).is_some());
-    assert!(sizing.fit(measure(200.0), 90.0, false, 1).is_some());
+    assert_eq!(sizing.fit(frame, 0.0, 1.5, false, 0), None);
+    // A resize keeps the zoom's ratio to the fitted size.
+    let wider = measure(200.0);
+    let ratio = wider.refit_scale_at(0.0) * 1.5 / frame.refit_scale_at(0.0);
+    assert_eq!(sizing.fit(wider, 0.0, 1.5, false, 0), Some(ratio));
+    // A rotation or a new frame fits again.
+    assert_eq!(
+        sizing.fit(wider, 90.0, 1.5, false, 0),
+        Some(wider.refit_scale_at(90.0))
+    );
+    assert_eq!(
+        sizing.fit(wider, 90.0, 1.5, false, 1),
+        Some(wider.refit_scale_at(90.0))
+    );
     // A shared zoom is never tracked, but an explicit refit still applies.
     let frame = measure(150.0);
-    assert_eq!(sizing.fit(frame, 0.0, true, 1), None);
+    assert_eq!(sizing.fit(frame, 0.0, 1.0, true, 1), None);
     sizing.refit_requested = true;
-    assert!(sizing.fit(frame, 0.0, true, 1).is_some());
+    assert!(sizing.fit(frame, 0.0, 1.0, true, 1).is_some());
 }
 
 #[test]
@@ -2246,6 +2255,15 @@ mod viewport {
         transforms: TransformPreferences,
         reduced_motion: bool,
     ) -> TestAppWindow<ReaderView> {
+        open_sized(app, transforms, reduced_motion, 8000)
+    }
+
+    fn open_sized(
+        app: &mut TestApp,
+        transforms: TransformPreferences,
+        reduced_motion: bool,
+        height: u32,
+    ) -> TestAppWindow<ReaderView> {
         app.update(|cx| cx.set_reduce_motion(reduced_motion));
         let mut window = app.open_window(|window, cx| {
             ReaderView::with_options(
@@ -2261,9 +2279,9 @@ mod viewport {
                     transforms,
                     ..ReaderOptions::default()
                 },
-                || {
-                    Ok((3.try_into().unwrap(), |index| {
-                        Ok(picture(index, 6000, 8000))
+                move || {
+                    Ok((3.try_into().unwrap(), move |index| {
+                        Ok(picture(index, 6000, height))
                     }))
                 },
                 window,
@@ -2349,13 +2367,18 @@ mod viewport {
         assert!(run(&mut window, "ViewScaleDown", None));
         assert_eq!(scale(&window), 1.0);
 
-        // Reset clears the zoom and follows the origin again.
+        // Reset clears the zoom and the displacement, as upstream's cleared
+        // transform map does: the frame is centred, not at its origin.
         assert!(run(&mut window, "ViewScaleUp", None));
         assert!(run(&mut window, "ViewReset", None));
         assert_eq!(scale(&window), 1.0);
+        assert_eq!(
+            window.read(|view, _| view.transforms.manual.offset()),
+            lt_core::geom::Point::default()
+        );
         let reset = geometry(&window);
-        assert!((reset.content.max.x - reset.view.max.x).abs() < 1e-6);
-        assert!((reset.content.min.y - reset.view.min.y).abs() < 1e-6);
+        assert!((reset.content.center().x - reset.view.center().x).abs() < 1.0);
+        assert!((reset.content.center().y - reset.view.center().y).abs() < 1.0);
 
         // Other commands are not the viewport's.
         assert!(!window.update(|view, window, cx| view.dispatch_view(
@@ -2670,6 +2693,12 @@ mod viewport {
         // page: turn while a composite is being made for the previous one.
         assert!(run(&mut window, "ViewScrollRight", None));
         let old_source = window.read(|view, _| view.transforms.compositor.scene_source().unwrap());
+        let (old_generation, old_extent) = window.read(|view, _| {
+            (
+                view.transforms.compositor.generation(),
+                view.transforms.compositor.extent().unwrap(),
+            )
+        });
         window.simulate_keystroke("pagedown");
         settle(&mut app, &mut window);
         window.read(|view, cx| {
@@ -2688,6 +2717,245 @@ mod viewport {
             );
             assert!(!Arc::ptr_eq(&scene, &old_source));
         });
-        assert!(presented(&window).0.is_some(), "the new page has a preview");
+        let current = presented(&window);
+        assert!(current.0.is_some(), "the new page has a preview");
+        // The old view's response arrives after the turn. It is refused, and
+        // what is on screen stays the new page's composite.
+        let stale = Arc::new(crate::page::render_image(
+            lt_raster::image::Bgra8Image::filled(2, 2, [255, 0, 255, 255]),
+        ));
+        let delivered = window.update(|view, _, _| {
+            view.transforms
+                .compositor
+                .deliver(old_generation, old_extent, stale.clone())
+        });
+        assert!(!delivered);
+        assert_eq!(presented(&window), current);
+        // A response for the current view is presented.
+        let fresh = Arc::new(crate::page::render_image(
+            lt_raster::image::Bgra8Image::filled(2, 2, [0, 255, 0, 255]),
+        ));
+        let delivered = window.update(|view, _, _| {
+            let compositor = &mut view.transforms.compositor;
+            compositor.deliver(compositor.generation(), old_extent, fresh.clone())
+        });
+        assert!(delivered);
+        assert_eq!(presented(&window).0, Some(Arc::as_ptr(&fresh) as usize));
+    }
+
+    fn content(window: &TestAppWindow<ReaderView>) -> lt_core::geom::Rect {
+        geometry(window).content
+    }
+
+    #[test]
+    fn notches_in_one_event_scroll_from_the_position_the_last_one_left() {
+        // A page whose overflow is a single step: the second notch must start
+        // the next line instead of repeating the step off the page's end.
+        let mut probe = TestApp::new();
+        let view = geometry(&open(&mut probe, TransformPreferences::default(), true)).view;
+        let height = 2 * lt_core::geom::floor_clamped(view.height(), 100_000) - 3;
+        let reader =
+            |app: &mut TestApp| open_sized(app, TransformPreferences::default(), true, height);
+        let mut app = TestApp::new();
+        let mut one = reader(&mut app);
+        let first = content(&one);
+        lines(&mut one, -6.0);
+        let mut other = TestApp::new();
+        let mut two = reader(&mut other);
+        lines(&mut two, -3.0);
+        let after_first = content(&two);
+        assert!(after_first.min.y < first.min.y, "the first notch scrolls");
+        lines(&mut two, -3.0);
+        assert!(content(&two).min.y > after_first.min.y, "the second wraps");
+        assert_eq!(content(&one), content(&two));
+        // A backend that reports a screen per notch cannot flip through the book.
+        lines(&mut one, -1.0e7);
+        assert!(one.read(|view, _| indices(view)).len() == 1);
+    }
+
+    #[test]
+    fn a_redraw_cannot_reopen_a_frame_whose_turn_is_pending() {
+        use crate::reader::transforms::Transforms;
+        use lt_core::{geom::Rect, stretch::FittedPage};
+
+        let mut transforms = Transforms::new(&ReaderOptions::default());
+        let canvas = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let fit = Some(FittedPage {
+            destination: canvas,
+            scale: 1.0,
+        });
+        let place = |transforms: &mut Transforms| {
+            transforms.place(canvas.center(), 0.0, canvas, [fit, None]);
+        };
+        place(&mut transforms);
+        assert!(transforms.geometry.is_some());
+        // A turn is requested: until the next frame is published every
+        // render shows the frame that ended, which must not scroll again.
+        transforms.awaiting_turn = true;
+        transforms.geometry = None;
+        place(&mut transforms);
+        assert!(transforms.geometry.is_none());
+        transforms.awaiting_turn = false;
+        place(&mut transforms);
+        assert!(transforms.geometry.is_some());
+    }
+
+    #[test]
+    fn a_published_turn_makes_the_new_page_scrollable() {
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::new(
+                "Fit".into(),
+                || Ok((3.try_into().unwrap(), |index| Ok(page(index)))),
+                window,
+                cx,
+            )
+        });
+        window.draw();
+        window.draw();
+        // A fitted page ends at once, so the first notch asks for the turn.
+        assert!(run(&mut window, "NextScrollPage", None));
+        window.simulate_keystroke("escape");
+        window.draw();
+        assert_eq!(window.read(|view, _| indices(view)), [1]);
+        assert!(!window.read(|view, _| view.transforms.awaiting_turn));
+        assert!(run(&mut window, "NextScrollPage", None));
+    }
+
+    #[test]
+    fn scrolling_back_at_the_start_changes_nothing() {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, TransformPreferences::default(), true);
+        let start = content(&window);
+        assert!(run(&mut window, "PrevScrollPage", None));
+        assert_eq!(content(&window), start, "no turn, so no new origin");
+        assert_eq!(window.read(|view, _| indices(view)), [0]);
+        // Nor does a scroll past the last page's end.
+        for _ in 0..2 {
+            window.simulate_keystroke("pagedown");
+            window.draw();
+        }
+        assert_eq!(window.read(|view, _| indices(view)), [2]);
+        let enter = content(&window);
+        assert!(run(&mut window, "NextScrollPage", None));
+        assert!(content(&window).min.y < enter.min.y);
+        for _ in 0..80 {
+            run(&mut window, "NextScrollPage", None);
+        }
+        assert_eq!(window.read(|view, _| indices(view)), [2]);
+        let end = content(&window);
+        run(&mut window, "NextScrollPage", None);
+        assert_eq!(content(&window), end);
+        run(&mut window, "PrevScrollPage", None);
+        assert!(content(&window) != end, "back scrolls the last page");
+    }
+
+    #[test]
+    fn other_mouse_chords_leave_the_wheel_alone() {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, TransformPreferences::default(), true);
+        let position = point(px(300.0), px(250.0));
+        let before = content(&window);
+        for button in [MouseButton::Left, MouseButton::Middle] {
+            window.simulate_mouse_down(position, button);
+            lines(&mut window, -3.0);
+            window.simulate_mouse_up(position, button);
+            assert_eq!(content(&window), before, "{button:?}");
+        }
+        lines(&mut window, -3.0);
+        assert_ne!(content(&window), before);
+    }
+
+    #[test]
+    fn tracking_keeps_a_zoom_through_a_resize() {
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, TransformPreferences::default(), true);
+        window.update(|view, _, _| view.sizing.preferences.tracking = true);
+        window.draw();
+        assert!(run(&mut window, "ViewScaleUp", None));
+        assert_eq!(scale(&window), 1.2);
+        window.simulate_resize(gpui_kit::size(px(700.0), px(500.0)));
+        window.draw();
+        window.draw();
+        assert_eq!(scale(&window), 1.2);
+    }
+
+    #[test]
+    fn snap_keeps_flips_inside_the_view() {
+        let flipped = |movement| {
+            let mut app = TestApp::new();
+            let mut window = open(
+                &mut app,
+                TransformPreferences {
+                    movement,
+                    flip_center: lt_core::view_transform::TransformCenter::Cursor,
+                    ..TransformPreferences::default()
+                },
+                true,
+            );
+            let view = geometry(&window).view;
+            window.simulate_mouse_move(point(
+                px(lt_core::geom::floor_clamped(view.max.x * 0.9, 100_000) as f32),
+                px(250.0),
+            ));
+            window.simulate_keystroke("h");
+            window.draw();
+            window.draw();
+            let g = geometry(&window);
+            (g.content.min.x, g.view.min.x)
+        };
+        let (free, edge) = flipped(lt_core::pan_zoom::MovementConstraint::LockUntilResized);
+        assert!(free > edge + 1.0, "without Snap a gap opens at the left");
+        let (snapped, edge) = flipped(lt_core::pan_zoom::MovementConstraint::Snap);
+        assert!((snapped - edge).abs() < 1.0, "Snap closes it");
+    }
+
+    #[test]
+    fn toggling_zoom_sharing_forgets_every_pages_zoom() {
+        let preferences = TransformPreferences {
+            keep_page_transform: true,
+            ..TransformPreferences::default()
+        };
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, preferences, true);
+        assert!(run(&mut window, "ViewScaleUp", None));
+        window.simulate_keystroke("pagedown");
+        window.draw();
+        for keep in [true, false] {
+            window.update(|view, _, cx| {
+                view.set_transform_preferences(
+                    TransformPreferences {
+                        keep_scale: keep,
+                        ..preferences
+                    },
+                    cx,
+                );
+            });
+        }
+        window.simulate_keystroke("pageup");
+        window.draw();
+        assert_eq!(window.read(|view, _| indices(view)), [0]);
+        assert_eq!(scale(&window), 1.0);
+    }
+
+    #[test]
+    fn a_new_page_ends_the_previous_pages_slide() {
+        let preferences = TransformPreferences {
+            page_move_duration: 5.0,
+            ..TransformPreferences::default()
+        };
+        let mut app = TestApp::new();
+        let mut window = open(&mut app, preferences, false);
+        let sliding = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| view.transforms.slide.is_active(view.transforms.now()))
+        };
+        window.simulate_keystroke("pagedown");
+        window.draw();
+        assert!(sliding(&window));
+        app.update(|cx| cx.set_reduce_motion(true));
+        window.simulate_keystroke("pagedown");
+        window.draw();
+        assert_eq!(window.read(|view, _| indices(view)), [2]);
+        assert!(!sliding(&window), "reduced motion changes pages at once");
     }
 }

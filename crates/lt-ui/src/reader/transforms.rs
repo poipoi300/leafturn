@@ -24,6 +24,25 @@ pub(super) enum FrameKey {
     Index(usize, PagePortion),
 }
 
+/// The frame as last placed, from which the content rectangle follows any
+/// later pan or zoom without waiting for the next render.
+#[derive(Clone, Copy)]
+struct Placed {
+    /// Bounds of the frame at the placed zoom and zero displacement.
+    unmoved: Rect,
+    centre: Point,
+    scale: f64,
+    canvas: Rect,
+}
+
+/// Which mouse buttons are held, for wheel chords.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Buttons {
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
+}
+
 pub(super) struct Transforms {
     pub preferences: TransformPreferences,
     pub manual: ViewTransform,
@@ -46,7 +65,13 @@ pub(super) struct Transforms {
     /// How far an incoming frame still has to slide.
     pub slide: Glide,
     pub wheel: WheelNotches,
-    pub right_button: bool,
+    pub buttons: Buttons,
+    /// A scroll asked for a turn that has not been published yet. Until it
+    /// is, the visible frame is the one that ended, so nothing scrolls it.
+    pub awaiting_turn: bool,
+    /// A rotation or flip must be kept inside the view when next placed.
+    snap_pending: bool,
+    placed: Option<Placed>,
     epoch: Instant,
     frame_pages: Vec<(PagePlacement, Option<PageHandle>)>,
     frame_key: Option<FrameKey>,
@@ -69,7 +94,10 @@ impl Transforms {
             glide: Glide::default(),
             slide: Glide::default(),
             wheel: WheelNotches::default(),
-            right_button: false,
+            buttons: Buttons::default(),
+            awaiting_turn: false,
+            snap_pending: false,
+            placed: None,
             epoch: Instant::now(),
             frame_pages: Vec::new(),
             frame_key: None,
@@ -125,6 +153,8 @@ impl Transforms {
             self.frame_key = key;
             self.pan_zoom.begin_frame(&preferences);
             self.glide.cancel();
+            self.slide.cancel();
+            self.placed = None;
             self.geometry = None;
             self.canvas = None;
             self.centres = None;
@@ -141,6 +171,27 @@ impl Transforms {
     pub fn is_gliding(&self) -> bool {
         let now = self.now();
         self.glide.is_active(now) || self.slide.is_active(now)
+    }
+
+    /// The content rectangle after the commands since the last placement.
+    pub fn refresh_geometry(&mut self) {
+        let (Some(placed), Some(_)) = (self.placed, self.geometry) else {
+            return;
+        };
+        let rate = self.manual.scale() / placed.scale;
+        let offset = self.manual.offset();
+        let c = placed.centre;
+        let about = |v: f64, c: f64| c + (v - c) * rate;
+        let content = Rect::new(
+            about(placed.unmoved.min.x, c.x) + offset.x,
+            about(placed.unmoved.min.y, c.y) + offset.y,
+            about(placed.unmoved.max.x, c.x) + offset.x,
+            about(placed.unmoved.max.y, c.y) + offset.y,
+        );
+        self.geometry = Some(Geometry {
+            content,
+            view: placed.canvas,
+        });
     }
 
     /// Places the frame in the canvas: follows the origin while the frame is
@@ -173,6 +224,12 @@ impl Transforms {
                 view: canvas,
             }
         };
+        self.placed = Some(Placed {
+            unmoved,
+            centre,
+            scale: self.manual.scale(),
+            canvas,
+        });
         let context = ViewContext {
             preferences: &preferences,
             order,
@@ -180,6 +237,13 @@ impl Transforms {
         };
         if self.pan_zoom.settle(context, self.turn, &mut self.manual) {
             self.glide.cancel();
+        }
+        if std::mem::take(&mut self.snap_pending) {
+            let context = ViewContext {
+                geometry: geometry(&self.manual),
+                ..context
+            };
+            self.pan_zoom.snap(context, &mut self.manual);
         }
         let resized = self.canvas.replace(canvas).is_some_and(|old| old != canvas);
         let snapped = resized && {
@@ -189,7 +253,7 @@ impl Transforms {
         if snapped {
             self.glide.cancel();
         }
-        self.geometry = Some(geometry(&self.manual));
+        self.geometry = (!self.awaiting_turn).then(|| geometry(&self.manual));
         let now = self.now();
         let (lag, slide) = (self.glide.residual(now), self.slide.residual(now));
         let offset = self.manual.offset();
@@ -205,6 +269,7 @@ impl Transforms {
     /// and anything else leaves the frame where the pivot put it.
     pub fn turned(&mut self, refit: bool) {
         self.glide.cancel();
+        self.snap_pending = true;
         self.pan_zoom.unlock();
         if refit {
             self.manual.recenter();
@@ -321,9 +386,17 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         let transforms = &mut self.transforms;
-        transforms
-            .manual
-            .change_preferences(transforms.preferences, preferences);
+        let previous = transforms.preferences;
+        transforms.manual.change_preferences(previous, preferences);
+        if previous.keep_scale != preferences.keep_scale {
+            transforms.memory.clear_scale();
+        }
+        if previous.keep_angle != preferences.keep_angle {
+            transforms.memory.clear_angle();
+        }
+        if previous.keep_flip != preferences.keep_flip {
+            transforms.memory.clear_flip();
+        }
         transforms.preferences = preferences;
         cx.notify();
     }

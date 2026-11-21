@@ -239,11 +239,15 @@ impl ViewTransform {
         Self { offset, ..self }
     }
 
-    /// Moves the frame, returning whether it moved.
+    /// Moves the frame by `delta`, keeping the stored displacement on whole
+    /// device pixels as NeeView does, and returns whether it moved.
     pub fn shift(&mut self, delta: Point) -> bool {
-        let moved = delta.x != 0.0 || delta.y != 0.0;
-        self.offset = Point::new(self.offset.x + delta.x, self.offset.y + delta.y);
-        moved
+        let before = self.offset;
+        self.offset = Point::new(
+            (before.x + delta.x).round_ties_even(),
+            (before.y + delta.y).round_ties_even(),
+        );
+        self.offset != before
     }
 
     /// Clears the zoom, angle, flips and displacement.
@@ -460,6 +464,28 @@ impl<K: Eq + Hash> PageMemory<K> {
         if !preferences.keep_flip {
             transform.horizontal = snapshot.horizontal;
             transform.vertical = snapshot.vertical;
+        }
+    }
+
+    /// Forgets every page's own zoom, as toggling zoom sharing does.
+    pub fn clear_scale(&mut self) {
+        for snapshot in self.pages.values_mut() {
+            snapshot.scale = 1.0;
+        }
+    }
+
+    /// Forgets every page's own angle, as toggling angle sharing does.
+    pub fn clear_angle(&mut self) {
+        for snapshot in self.pages.values_mut() {
+            snapshot.angle = 0.0;
+        }
+    }
+
+    /// Forgets every page's own flips, as toggling flip sharing does.
+    pub fn clear_flip(&mut self) {
+        for snapshot in self.pages.values_mut() {
+            snapshot.horizontal = false;
+            snapshot.vertical = false;
         }
     }
 

@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use gpui_kit::{Context, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, Window};
+use gpui_kit::{
+    Context, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, Window,
+};
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
     book_setting::ReadOrder,
@@ -14,9 +16,15 @@ use lt_core::{
 
 use super::{Command, ReaderView, transforms::Transforms};
 
-/// A wheel notch is 120 rotation units, which a line delta of 3 reports on
-/// every backend, and a pixel delta counts as one unit per pixel.
+/// A wheel notch is 120 rotation units. Wayland and X11 report a notch as
+/// three lines, which this assumes: GPUI's Windows backend reports the user's
+/// scroll-lines setting instead, so a different setting scales a notch.
+/// A pixel delta counts as one unit per pixel.
 const UNITS_PER_LINE: f64 = 40.0;
+
+/// The most notches one event can turn. A backend that reports a whole
+/// screen per notch must not flip through the book.
+const MAX_NOTCHES: u32 = 8;
 
 impl Transforms {
     /// The cursor in device pixels.
@@ -101,9 +109,7 @@ impl ReaderView {
             (CommandId::ResetView, _) => {
                 transforms.glide.cancel();
                 transforms.memory.clear();
-                transforms
-                    .pan_zoom
-                    .reset(&preferences, &mut transforms.manual);
+                transforms.pan_zoom.reset(&mut transforms.manual);
                 self.sizing.refit_requested = false;
             }
             (
@@ -134,19 +140,34 @@ impl ReaderView {
                     ScrollOutcome::Scrolled => {
                         transforms.glided(before, preferences.scroll_time(reduced));
                     }
+                    // At the end of the book the turn goes nowhere, and the
+                    // frame stays as it is.
+                    ScrollOutcome::Turn if !self.can_turn(turn) => {}
                     ScrollOutcome::Turn => {
-                        // Until the next frame is placed there is nothing to
-                        // scroll, so further notches cannot skip a page.
-                        transforms.geometry = None;
-                        self.queue_navigation(Command::Turn(turn, TurnUnit::Frame), window, cx);
+                        // Until the next frame is published the visible one is
+                        // the frame that ended, so nothing may scroll it.
+                        if self.queue_navigation(Command::Turn(turn, TurnUnit::Frame), window, cx) {
+                            self.transforms.awaiting_turn = true;
+                            self.transforms.geometry = None;
+                        }
                     }
                     ScrollOutcome::Held => {}
                 }
             }
             _ => return false,
         }
+        self.transforms.refresh_geometry();
         cx.notify();
         true
+    }
+
+    /// Whether a frame lies beyond the visible one in `turn`'s direction.
+    pub(super) fn can_turn(&self, turn: Turn) -> bool {
+        self.frame_span
+            .is_none_or(|(first, last, count)| match turn {
+                Turn::Next => last + 1 < count,
+                Turn::Previous => first > 0,
+            })
     }
 
     /// Keys for the view commands that have no NeeView default.
@@ -180,7 +201,14 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         let modifiers = event.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
+        let buttons = self.transforms.buttons;
+        // Other chords, such as the left button with the wheel, are not ours.
+        if modifiers.control
+            || modifiers.alt
+            || modifiers.platform
+            || buttons.left
+            || buttons.middle
+        {
             return;
         }
         let units = match event.delta {
@@ -191,7 +219,7 @@ impl ReaderView {
         let notches = self.transforms.wheel.count_scaled(units, now);
         cx.stop_propagation();
         // A wheel turned away from the user is WheelUp.
-        let id = match (self.transforms.right_button, notches > 0) {
+        let id = match (buttons.right, notches > 0) {
             (true, true) => CommandId::ZoomIn,
             (true, false) => CommandId::ZoomOut,
             (false, true) => CommandId::PreviousScrollPage,
@@ -201,27 +229,37 @@ impl ReaderView {
             .spec()
             .invocation(None)
             .expect("wheel commands have default arguments");
-        for _ in 0..notches.unsigned_abs() {
+        for _ in 0..notches.unsigned_abs().min(MAX_NOTCHES) {
             self.dispatch_view(command, window, cx);
         }
     }
 
-    pub(super) fn right_button(
+    pub(super) fn button_pressed(
         &mut self,
-        _: &MouseDownEvent,
+        event: &MouseDownEvent,
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        self.transforms.right_button = true;
+        self.set_button(event.button, true);
     }
 
-    pub(super) fn right_button_released(
+    pub(super) fn button_released(
         &mut self,
-        _: &MouseUpEvent,
+        event: &MouseUpEvent,
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        self.transforms.right_button = false;
+        self.set_button(event.button, false);
+    }
+
+    fn set_button(&mut self, button: MouseButton, down: bool) {
+        let buttons = &mut self.transforms.buttons;
+        match button {
+            MouseButton::Left => buttons.left = down,
+            MouseButton::Right => buttons.right = down,
+            MouseButton::Middle => buttons.middle = down,
+            _ => {}
+        }
     }
 
     /// Starts the incoming frame displaced towards where it lies, when page

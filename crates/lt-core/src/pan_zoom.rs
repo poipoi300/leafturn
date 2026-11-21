@@ -1128,11 +1128,19 @@ impl PanZoom {
         true
     }
 
-    /// `ViewReset`: clear the scale, angle, flips and offset, then follow the
-    /// origin again.
-    pub fn reset(&mut self, preferences: &TransformPreferences, transform: &mut ViewTransform) {
+    /// `ViewReset`: clear the zoom, angle, flips and displacement. Upstream
+    /// clears its transform map and leaves the frame where a zero
+    /// displacement puts it, centred, without following the origin or
+    /// touching the lock.
+    pub fn reset(&mut self, transform: &mut ViewTransform) {
         transform.clear();
-        self.begin_frame(preferences);
+        self.anchored = false;
+    }
+
+    /// Keeps the result of a rotation or flip inside the view under the Snap
+    /// constraint, as upstream's `AdjustPosition` does after each of them.
+    pub fn snap(&self, context: ViewContext, transform: &mut ViewTransform) {
+        self.adjust(context.preferences, transform, context.geometry);
     }
 
     /// Scroll-then-turn (`NextScrollPage` and `PrevScrollPage`).
@@ -1165,53 +1173,72 @@ impl PanZoom {
     }
 }
 
-/// A displayed position that eases towards its logical one.
-///
-/// A glide hides the gap between the content's logical offset, which changes
-/// at once, and where it is drawn. NeeView eases quadratically out and
-/// restarts from the drawn position when scrolls overlap.
+/// One axis of a [`Glide`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Glide {
-    residual: Point,
+struct Lane {
+    residual: f64,
     start: Duration,
     length: Duration,
 }
 
-impl Glide {
+impl Lane {
     fn fraction(self, now: Duration) -> Option<f64> {
         let elapsed = now.saturating_sub(self.start);
         (elapsed < self.length).then(|| elapsed.as_secs_f64() / self.length.as_secs_f64())
     }
 
-    /// How far the drawn position lags behind the logical one.
-    #[must_use]
-    pub fn residual(self, now: Duration) -> Point {
-        self.fraction(now).map_or(Point::new(0.0, 0.0), |t| {
-            // Quadratic ease-out leaves (1 - t)² of the distance.
-            let left = (1.0 - t) * (1.0 - t);
-            Point::new(self.residual.x * left, self.residual.y * left)
-        })
+    fn residual(self, now: Duration) -> f64 {
+        // Quadratic ease-out leaves (1 - t)² of the distance.
+        self.fraction(now)
+            .map_or(0.0, |t| self.residual * (1.0 - t) * (1.0 - t))
     }
 
-    /// Whether the drawn position still moves.
-    #[must_use]
-    pub fn is_active(self, now: Duration) -> bool {
-        self.fraction(now).is_some()
-    }
-
-    /// The logical position moved by `delta` at `now`. A zero `length` draws
-    /// the new position at once.
-    pub fn glide(&mut self, delta: Point, now: Duration, length: Duration) {
+    fn glide(&mut self, delta: f64, now: Duration, length: Duration) {
+        if delta == 0.0 {
+            return;
+        }
         let lag = self.residual(now);
         *self = if length.is_zero() {
             Self::default()
         } else {
             Self {
-                residual: Point::new(lag.x + delta.x, lag.y + delta.y),
+                residual: lag + delta,
                 start: now,
                 length,
             }
         };
+    }
+}
+
+/// A displayed position that eases towards its logical one.
+///
+/// A glide hides the gap between the content's logical offset, which changes
+/// at once, and where it is drawn. NeeView eases quadratically out and
+/// restarts from the drawn position, on the axes whose target changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Glide {
+    x: Lane,
+    y: Lane,
+}
+
+impl Glide {
+    /// How far the drawn position lags behind the logical one.
+    #[must_use]
+    pub fn residual(self, now: Duration) -> Point {
+        Point::new(self.x.residual(now), self.y.residual(now))
+    }
+
+    /// Whether the drawn position still moves.
+    #[must_use]
+    pub fn is_active(self, now: Duration) -> bool {
+        self.x.fraction(now).is_some() || self.y.fraction(now).is_some()
+    }
+
+    /// The logical position moved by `delta` at `now`. A zero `length` draws
+    /// the new position at once.
+    pub fn glide(&mut self, delta: Point, now: Duration, length: Duration) {
+        self.x.glide(delta.x, now, length);
+        self.y.glide(delta.y, now, length);
     }
 
     /// Draws the logical position at once.

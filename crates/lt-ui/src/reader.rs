@@ -128,7 +128,7 @@ struct ReaderSizing {
     refit_requested: bool,
     /// A stretch preset was chosen: the zoom starts again from 100%.
     zoom_reset: bool,
-    last_fit: Option<FitKey>,
+    last_fit: Option<(FitKey, f64)>,
 }
 
 impl ReaderSizing {
@@ -187,6 +187,7 @@ impl ReaderSizing {
         &mut self,
         frame: StretchFrame,
         angle: f64,
+        zoom: f64,
         keep_scale: bool,
         revision: u64,
     ) -> Option<f64> {
@@ -197,10 +198,29 @@ impl ReaderSizing {
             mode: self.selection.mode(),
             revision,
         };
-        let changed = self.last_fit.replace(key) != Some(key);
+        let refit = frame.refit_scale_at(angle);
+        let before = self.last_fit.replace((key, refit));
         let tracking = self.preferences.tracking && !keep_scale;
-        (std::mem::take(&mut self.refit_requested) || (tracking && changed))
-            .then(|| frame.refit_scale_at(angle))
+        if std::mem::take(&mut self.refit_requested) {
+            return Some(refit);
+        }
+        let Some((previous, before_refit)) = before else {
+            return tracking.then_some(refit);
+        };
+        if previous == key || !tracking {
+            return None;
+        }
+        // A resize alone keeps the zoom's ratio to the fitted size, as
+        // upstream's stored stretch scale rate does.
+        let resized = FitKey {
+            canvas: previous.canvas,
+            ..key
+        } == previous;
+        Some(if resized && before_refit > 0.0 {
+            refit * zoom / before_refit
+        } else {
+            refit
+        })
     }
 }
 
@@ -564,6 +584,8 @@ pub struct ReaderView {
     progress: String,
     viewport_name: Option<String>,
     frame_revision: u64,
+    /// First and last page of the visible frame, and the book's page count.
+    frame_span: Option<(usize, usize, usize)>,
 }
 
 impl ReaderView {
@@ -762,6 +784,7 @@ impl ReaderView {
             progress: String::new(),
             viewport_name: None,
             frame_revision: 0,
+            frame_span: None,
         }
     }
 
@@ -892,6 +915,7 @@ impl ReaderView {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.loading = false;
+                self.transforms.awaiting_turn = false;
                 self.status = Some(error);
                 cx.notify();
                 return;
@@ -904,6 +928,9 @@ impl ReaderView {
             if !loaded.refinement {
                 self.completed_intent = intent;
             }
+        }
+        if !loaded.refinement {
+            self.transforms.awaiting_turn = false;
         }
         self.loading = false;
         if !loaded.refinement {
@@ -931,6 +958,7 @@ impl ReaderView {
         }
         let first = loaded.frame.first();
         let last = loaded.frame.last();
+        self.frame_span = Some((first, last, loaded.count.get()));
         let range = if first == last {
             (first + 1).to_string()
         } else {
@@ -1185,10 +1213,13 @@ impl ReaderView {
                 page.atlas.borrow_mut().release(window);
             }
         }
-        self.transforms.turn = match command {
-            Command::Turn(turn, _) => turn,
-            _ => Turn::Next,
-        };
+        // A turn at the end of the book moves nowhere, so it leaves the
+        // direction the visible frame was approached from.
+        match command {
+            Command::Turn(turn, _) if self.can_turn(turn) => self.transforms.turn = turn,
+            Command::Turn(..) => {}
+            _ => self.transforms.turn = Turn::Next,
+        }
         self.intent += 1;
         let queued = self
             .commands
@@ -1235,9 +1266,6 @@ impl Render for ReaderView {
             .size_full()
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::scroll_wheel))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_button))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::right_button_released))
-            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::right_button_released))
             .role(if self.viewport_name.is_some() {
                 Role::Image
             } else {
@@ -1248,6 +1276,12 @@ impl Render for ReaderView {
                     .clone()
                     .unwrap_or_else(|| "Reader".into()),
             );
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            viewport_element = viewport_element
+                .on_mouse_down(button, cx.listener(Self::button_pressed))
+                .on_mouse_up(button, cx.listener(Self::button_released))
+                .on_mouse_up_out(button, cx.listener(Self::button_released));
+        }
         let size = window.viewport_size();
         let scale = f64::from(window.scale_factor());
         let viewport = Rect::new(
@@ -1297,6 +1331,7 @@ impl Render for ReaderView {
             if let Some(zoom) = self.sizing.fit(
                 frame,
                 self.transforms.manual.angle(),
+                self.transforms.manual.scale(),
                 preferences.keep_scale,
                 self.frame_revision,
             ) {
