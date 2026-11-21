@@ -353,6 +353,34 @@ unsafe extern "C" fn on_update(context: *mut c_void) {
 /// What `mpv_render_context_update` can ask for.
 pub const UPDATE_FRAME: u64 = sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64;
 
+/// The renderer's next picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingPicture {
+    /// No picture is waiting.
+    Empty,
+    /// libmpv needs another render of the previous picture.
+    Repeat,
+    /// A new picture is waiting.
+    New,
+}
+
+impl PendingPicture {
+    fn from_flags(flags: u64) -> Self {
+        let present = u64::from(sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_PRESENT);
+        let repeat = u64::from(
+            sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REDRAW
+                | sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REPEAT,
+        );
+        if flags & present == 0 {
+            return Self::Empty;
+        }
+        if flags & repeat != 0 {
+            return Self::Repeat;
+        }
+        Self::New
+    }
+}
+
 /// libmpv's software renderer for one player.
 pub struct RenderContext {
     raw: NonNull<sys::mpv_render_context>,
@@ -409,12 +437,10 @@ impl RenderContext {
         unsafe { sys::mpv_render_context_update(self.raw.as_ptr()) }
     }
 
-    /// Whether the frame `update` announced is a new picture, as opposed to
-    /// a redraw or a repeat of the one before. Under load libmpv asks for
-    /// redraws between pictures, and sending one would show a picture twice.
-    /// A context that cannot say counts every frame as new.
+    /// The picture pending in the renderer. The frame announced by `update`
+    /// can expire before the renderer checks its flags.
     #[must_use]
-    pub fn next_frame_is_new(&self) -> bool {
+    pub fn pending_picture(&self) -> PendingPicture {
         let mut info = sys::mpv_render_frame_info {
             flags: 0,
             target_time: 0,
@@ -426,13 +452,9 @@ impl RenderContext {
         // SAFETY: valid context and a parameter pointing at a live struct of
         // the type this parameter fills.
         if unsafe { sys::mpv_render_context_get_info(self.raw.as_ptr(), param) } < 0 {
-            return true;
+            return PendingPicture::New;
         }
-        let not_new = u64::from(
-            sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REDRAW
-                | sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REPEAT,
-        );
-        info.flags & not_new == 0
+        PendingPicture::from_flags(info.flags)
     }
 
     /// Renders the current frame as `bgr0` into `target`, `width` by
@@ -519,5 +541,27 @@ impl Drop for RenderContext {
             sys::mpv_render_context_free(self.raw.as_ptr());
         }
         let _ = &self.wake;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_flags_distinguish_a_discarded_frame_from_a_repeat() {
+        let present = u64::from(sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_PRESENT);
+        let redraw = u64::from(sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REDRAW);
+        let repeat = u64::from(sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REPEAT);
+        assert_eq!(PendingPicture::from_flags(0), PendingPicture::Empty);
+        assert_eq!(PendingPicture::from_flags(present), PendingPicture::New);
+        assert_eq!(
+            PendingPicture::from_flags(present | redraw),
+            PendingPicture::Repeat
+        );
+        assert_eq!(
+            PendingPicture::from_flags(present | repeat),
+            PendingPicture::Repeat
+        );
     }
 }

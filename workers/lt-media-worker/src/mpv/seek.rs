@@ -2,10 +2,8 @@
 //!
 //! mpv's events are not tagged with the request that caused them, so seeks
 //! are sent serially: the next one waits for the `PLAYBACK_RESTART` of the
-//! last. A frame belongs to a seek's generation from the moment mpv announces
-//! the seek started (`SEEK`), because mpv resets its video queue before it
-//! announces. Until then, and from the moment a newer request is made, frames
-//! are stale and must not be sent.
+//! last. mpv can draw a pending picture from the old position after announcing
+//! `SEEK`. Publish pictures only after `PLAYBACK_RESTART` confirms the seek.
 
 use lt_format_api::stream::SeekMode;
 
@@ -83,34 +81,31 @@ impl Seeks {
         Some(request)
     }
 
-    /// mpv announced that the seek in flight started: its frames are new.
+    /// mpv announced that the seek in flight started.
     pub fn on_seek_started(&mut self) {
-        if let Some((request, started)) = &mut self.in_flight
+        if let Some((_, started)) = &mut self.in_flight
             && !*started
         {
             *started = true;
-            let request = *request;
-            self.accepted = Some(request.generation);
-            self.first_frame = Some((request.mode == SeekMode::Exact).then_some(request.pts_us));
-            self.last_label = None;
             self.eof = false;
-            self.last_signature = None;
-            self.watch_for_replays();
         }
     }
 
-    /// mpv finished the seek in flight. A seek it never announced, such as
-    /// one it merged with the playback it was already doing, is accepted now.
-    pub fn on_restart(&mut self) {
-        if let Some((request, started)) = self.in_flight.take()
-            && !started
-        {
-            self.accepted = Some(request.generation);
-            self.first_frame = Some(None);
-            self.last_label = None;
-            self.last_signature = None;
-            self.watch_for_replays();
+    /// mpv finished the seek in flight. Returns whether to show its picture.
+    pub fn on_restart(&mut self) -> bool {
+        let Some((request, started)) = self.in_flight.take() else {
+            return false;
+        };
+        if self.desired.is_some() {
+            return false;
         }
+        self.accepted = Some(request.generation);
+        self.first_frame =
+            Some((started && request.mode == SeekMode::Exact).then_some(request.pts_us));
+        self.last_label = None;
+        self.last_signature = None;
+        self.watch_for_replays();
+        true
     }
 
     /// Whether output of `generation` may be sent.
@@ -201,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn frames_are_new_only_once_mpv_announces_the_seek() {
+    fn a_seek_accepts_pictures_only_after_mpv_restarts() {
         let mut seeks = Seeks::starting();
         seeks.request(request(1, 10_000_000, SeekMode::Exact));
         // The request alone stops output: pictures from before it are stale.
@@ -214,10 +209,11 @@ mod tests {
         // Sent but not started: mpv may still be showing the old position.
         assert!(!seeks.accepts(1));
         seeks.on_seek_started();
+        assert!(!seeks.accepts(1));
+        assert_eq!(seeks.take_first_frame(), None);
+        assert!(seeks.on_restart());
         assert!(seeks.accepts(1));
         assert_eq!(seeks.take_first_frame(), Some(Some(10_000_000)));
-        seeks.on_restart();
-        assert!(seeks.accepts(1));
         assert_eq!(seeks.take_first_frame(), None);
     }
 
@@ -234,12 +230,13 @@ mod tests {
         assert!(!seeks.accepts(1));
         assert!(!seeks.accepts(3));
         assert_eq!(seeks.next_to_send(), None);
-        seeks.on_restart();
+        assert!(!seeks.on_restart());
         assert_eq!(
             seeks.next_to_send(),
             Some(request(3, 3_000_000, SeekMode::Keyframe))
         );
         seeks.on_seek_started();
+        assert!(seeks.on_restart());
         assert!(seeks.accepts(3));
         // Generation 2 was never sent and never accepted.
         assert!(!seeks.accepts(2));
@@ -252,12 +249,12 @@ mod tests {
         let mut seeks = Seeks::starting();
         seeks.request(request(1, 5_000_000, SeekMode::Exact));
         seeks.next_to_send().unwrap();
-        seeks.on_restart();
+        assert!(seeks.on_restart());
         assert!(seeks.accepts(1));
         assert_eq!(seeks.take_first_frame(), Some(None));
         // Events with nothing in flight change nothing.
         seeks.on_seek_started();
-        seeks.on_restart();
+        assert!(!seeks.on_restart());
         assert!(seeks.accepts(1));
     }
 
@@ -272,6 +269,7 @@ mod tests {
         seeks.request(request(1, 7_000_000, SeekMode::Exact));
         seeks.next_to_send().unwrap();
         seeks.on_seek_started();
+        assert!(seeks.on_restart());
         let first = seeks.take_first_frame();
         assert_eq!(seeks.label(first, Some(7_067_000)), 7_000_000);
     }
@@ -295,6 +293,7 @@ mod tests {
         seeks.request(request(1, 0, SeekMode::Exact));
         seeks.next_to_send().unwrap();
         seeks.on_seek_started();
+        assert!(seeks.on_restart());
         assert!(seeks.needs_signature());
         assert!(!seeks.is_replay(8));
     }
@@ -310,7 +309,10 @@ mod tests {
         seeks.request(request(1, 0, SeekMode::Exact));
         // A new request clears the end of file.
         seeks.next_to_send().unwrap();
+        // A notification from the old position can still arrive before SEEK.
+        seeks.on_end_of_file();
         seeks.on_seek_started();
+        assert!(seeks.on_restart());
         assert!(!seeks.should_end(1));
         seeks.on_end_of_file();
         assert!(seeks.should_end(1));

@@ -158,6 +158,7 @@ pub fn summarize_memwatch(text: &str) -> Result<serde_json::Value, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
     use super::*;
@@ -216,20 +217,37 @@ mod tests {
 
     #[test]
     fn a_child_is_part_of_its_parents_tree() {
-        let mut child = Command::new("sleep")
-            .arg("5")
-            .stdout(Stdio::null())
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        // The echo proves exec has set the process name. The open input pipe
+        // keeps the child alive across both /proc snapshots.
+        let mut input = child.stdin.take().unwrap();
+        let marker = b"ready\n";
+        input.write_all(marker).unwrap();
+        let mut echo = [0; 6];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut echo)
+            .unwrap();
+        let pid = child.id();
         let pids = tree(std::process::id());
-        assert!(pids.contains(&child.id()), "{pids:?}");
         let samples = sample_tree(std::process::id());
-        assert!(samples.iter().any(|s| s.name == "sleep"));
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(&echo, marker);
+        assert!(pids.contains(&pid), "{pids:?}");
+        assert!(
+            samples.iter().any(|s| s.pid == pid && s.name == "cat"),
+            "{samples:?}"
+        );
         let line = record(1.5, &samples);
         assert!(line["processes"].as_array().unwrap().len() >= 2);
         assert!(line["rss_mib"].as_f64().unwrap() > 1.0);
-        child.kill().unwrap();
-        child.wait().unwrap();
         assert_eq!(tree(u32::MAX), vec![u32::MAX]);
     }
 }

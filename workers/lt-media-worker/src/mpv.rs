@@ -21,8 +21,8 @@
 //! that caused them. The backend therefore issues one seek at a time and waits
 //! for `PLAYBACK_RESTART` before accepting output for that seek's generation;
 //! a newer request replaces any request still waiting. Frames rendered while a
-//! seek is in flight are consumed without drawing, so a picture from before
-//! the seek can never carry a newer generation.
+//! seek is in flight are consumed without drawing. Playback stays paused
+//! until the worker has drawn the position mpv reached on restart.
 //!
 //! # Frame timestamps
 //!
@@ -72,7 +72,9 @@ use lt_source::ByteSource;
 
 use crate::backend::Backend;
 use crate::output::Output;
-use handle::{EndReason, Event, Handle, MpvError, RenderContext, UPDATE_FRAME, Wake};
+use handle::{
+    EndReason, Event, Handle, MpvError, PendingPicture, RenderContext, UPDATE_FRAME, Wake,
+};
 use seek::{Request, Seeks};
 use value::{Track, Value, parse_tracks};
 
@@ -254,13 +256,19 @@ struct Shared {
     output: Output,
     tracks: Vec<Track>,
     stop: AtomicBool,
-    playing: AtomicBool,
+    playback: Mutex<Playback>,
     seeks: Mutex<Seeks>,
     max_width: u32,
     max_height: u32,
     stride: usize,
     fallback: (u32, u32),
     frame_duration_us: i64,
+}
+
+#[derive(Default)]
+struct Playback {
+    playing: bool,
+    held_for_seek: bool,
 }
 
 impl Shared {
@@ -271,6 +279,32 @@ impl Shared {
     fn request(&self, request: Request) {
         lock(&self.seeks).request(request);
         self.player.wake.notify();
+    }
+
+    fn set_paused(&self, paused: bool) -> Result<(), MpvError> {
+        self.handle()
+            .set_property("pause", if paused { "yes" } else { "no" })
+    }
+
+    fn set_playing(&self, playing: bool) {
+        let mut playback = lock(&self.playback);
+        playback.playing = playing;
+        if !playback.held_for_seek {
+            // A refusal means the player is already shutting down.
+            let _ = self.set_paused(!playing);
+        }
+    }
+
+    /// libmpv renders its pending picture ahead of its cached one. The seek
+    /// must stay paused until the target is copied out of the renderer.
+    fn hold_for_seek(&self, hold: bool) -> Result<(), MpvError> {
+        let mut playback = lock(&self.playback);
+        if playback.held_for_seek == hold {
+            return Ok(());
+        }
+        self.set_paused(hold || !playback.playing)?;
+        playback.held_for_seek = hold;
+        Ok(())
     }
 
     /// Whether output of the current generation may be sent.
@@ -321,7 +355,9 @@ impl Shared {
             SeekMode::Exact => "absolute+exact",
             SeekMode::Keyframe => "absolute+keyframes",
         };
-        if self.handle().command(&["seek", &target, flags]).is_err() {
+        if self.hold_for_seek(true).is_err()
+            || self.handle().command(&["seek", &target, flags]).is_err()
+        {
             self.output.fail(ProviderError::Unsupported);
         }
     }
@@ -333,7 +369,18 @@ impl Shared {
             match self.handle().wait_event(Duration::ZERO) {
                 Event::None => return,
                 Event::Seek => lock(&self.seeks).on_seek_started(),
-                Event::PlaybackRestart => lock(&self.seeks).on_restart(),
+                Event::PlaybackRestart => {
+                    let ready = lock(&self.seeks).on_restart();
+                    if ready {
+                        // mpv waits for its first post-seek frame to pass
+                        // through the renderer before announcing restart.
+                        // That picture can now be redrawn from its cache.
+                        self.deliver(true);
+                        if self.hold_for_seek(false).is_err() {
+                            self.output.fail(ProviderError::Unsupported);
+                        }
+                    }
+                }
                 Event::Property {
                     id: OBSERVE_EOF,
                     value,
@@ -371,19 +418,22 @@ impl Shared {
 
     /// Renders the frame mpv has ready into a slot and hands it to the host,
     /// or consumes it without drawing when its output could not be sent.
-    fn deliver(&self) {
+    fn deliver(&self, restarted: bool) {
         let player = &self.player;
         let consume = || {
             // Consuming a frame cannot fail in a way that matters: the next
             // update says whether another is waiting.
             let _ = player.render.render(None, 1, 1, 4, false);
         };
-        // A seek's first frame is only known to be new once the events that
-        // queued before it have been applied.
-        self.drain_events();
-        if !player.render.next_frame_is_new() {
-            consume();
-            return;
+        if !restarted {
+            match player.render.pending_picture() {
+                PendingPicture::Empty => return,
+                PendingPicture::Repeat => {
+                    consume();
+                    return;
+                }
+                PendingPicture::New => {}
+            }
         }
         let Some(generation) = self.accepting() else {
             consume();
@@ -542,7 +592,7 @@ impl Backend for Mpv {
             output,
             tracks: loaded.tracks,
             stop: AtomicBool::new(false),
-            playing: AtomicBool::new(false),
+            playback: Mutex::default(),
             seeks: Mutex::new(Seeks::starting()),
             max_width: layout.max_width(),
             max_height: layout.max_height(),
@@ -567,18 +617,14 @@ impl Backend for Mpv {
 
     fn play(&mut self) {
         if let Some(run) = &self.run {
-            run.shared.playing.store(true, Ordering::Release);
             lock(&run.shared.seeks).watch_for_replays();
-            // A refusal means the player is already shutting down.
-            let _ = run.shared.handle().set_property("pause", "no");
+            run.shared.set_playing(true);
         }
     }
 
     fn pause(&mut self) {
         if let Some(run) = &self.run {
-            run.shared.playing.store(false, Ordering::Release);
-            // A refusal means the player is already shutting down.
-            let _ = run.shared.handle().set_property("pause", "yes");
+            run.shared.set_playing(false);
         }
     }
 
@@ -663,7 +709,8 @@ fn wait_for_load(handle: &Handle) -> Result<Loaded, ProviderError> {
 fn clock(shared: &Shared) {
     while !shared.stop.load(Ordering::Acquire) {
         std::thread::sleep(CLOCK_PERIOD);
-        if shared.playing.load(Ordering::Acquire) {
+        let playing = lock(&shared.playback).playing;
+        if playing {
             shared.report_position();
         }
     }
@@ -677,13 +724,14 @@ fn pump(shared: &Shared) {
     let mut idle_after_eof = 0;
     while !shared.stop.load(Ordering::Acquire) {
         shared.player.wake.wait(Duration::from_millis(10));
-        shared.issue_pending_seek();
         shared.drain_events();
+        shared.issue_pending_seek();
         let mut delivered = false;
         while !shared.stop.load(Ordering::Acquire)
             && shared.player.render.update() & UPDATE_FRAME != 0
         {
-            shared.deliver();
+            shared.drain_events();
+            shared.deliver(false);
             delivered = true;
         }
         idle_after_eof = if delivered { 0 } else { idle_after_eof + 1 };
@@ -699,7 +747,85 @@ fn pump(shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use lt_format_api::stream::{
+        ClockMaster, FrameArena, FrameLayout, SLOTS, StreamWorker, pattern,
+    };
+    use lt_format_api::transport::Channel;
+    use lt_source::FileSource;
+    use media_fixtures::{Clip, Container};
+
     use super::*;
+
+    #[test]
+    fn an_exact_seek_during_playback_sends_the_target_picture_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut clip = Clip::new(Container::Mp4);
+        clip.width = 160;
+        clip.height = 96;
+        clip.fps = 60;
+        clip.seconds = 2;
+        let path = clip.generate(dir.path()).unwrap();
+        let layout = FrameLayout::new(clip.width, clip.height, SLOTS).unwrap();
+        let (fd, arena) = FrameArena::create(layout).unwrap();
+        let host_arena = FrameArena::map(&fd, layout).unwrap();
+        let (worker, host) = UnixStream::pair().unwrap();
+        let host = Channel::new(host);
+        let output = Output::new(Channel::new(worker), arena, None, 0);
+        output.open_stream();
+
+        let mut mpv = Mpv::default();
+        let source = Arc::new(FileSource::open(&path).unwrap());
+        mpv.open(source, Some("seek.mp4")).unwrap();
+        let caps = StreamCaps {
+            max_width: clip.width,
+            max_height: clip.height,
+            max_fps: 0,
+            audio: None,
+            audio_lead_ms: 0,
+            clock: ClockMaster::Worker,
+        };
+        mpv.bind(&caps, output.clone()).unwrap();
+        mpv.play();
+
+        // Read worker messages directly, before a late host presenter can
+        // drop one due picture in favour of a newer one.
+        let wait_for = |generation, minimum| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while let Ok((message, _)) = host.recv::<StreamWorker>(Some(deadline)) {
+                match message {
+                    StreamWorker::FrameReady(meta) => {
+                        // SAFETY: the slot belongs to the host until release below.
+                        let bytes = unsafe { host_arena.frame(meta.slot, meta.width, meta.height) }
+                            .unwrap();
+                        let number = pattern::frame_index(
+                            bytes,
+                            layout.row_stride() as usize,
+                            meta.width,
+                            meta.height,
+                        );
+                        output.release(meta.slot).unwrap();
+                        if meta.generation == generation && number >= minimum {
+                            return number;
+                        }
+                    }
+                    StreamWorker::Failed(_) => break,
+                    _ => {}
+                }
+            }
+            None
+        };
+        let before = wait_for(0, Some(2));
+        output.begin_generation(1);
+        mpv.seek(1, 500_000, SeekMode::Exact).unwrap();
+        let target = wait_for(1, None);
+        let after = wait_for(1, Some(31));
+        output.shutdown();
+        assert!(before.is_some());
+        assert_eq!(target, Some(30));
+        assert!(after.is_some(), "playback did not resume");
+    }
 
     #[test]
     fn urls_carry_a_safe_extension_for_format_probing() {

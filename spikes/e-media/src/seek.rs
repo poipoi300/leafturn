@@ -302,20 +302,26 @@ mod tests {
     #[test]
     fn a_benchmark_lands_exactly_and_reports_where_the_time_went() {
         let (session, worker) = scripted_session(3000);
+        // The scripted worker keeps filling slots while the host holds each
+        // seek target. The benchmark still measures elapsed seek time.
+        session.set_rate(0).unwrap();
         let samples = benchmark(
             &session,
             30,
             100_000_000,
             12,
             7,
-            Duration::from_millis(20),
+            Duration::ZERO,
             Duration::from_secs(5),
         )
         .unwrap();
         assert_eq!(samples.len(), 12);
         assert!(samples.iter().all(|s| s.exact), "{samples:?}");
-        assert!(samples.iter().all(|s| s.latency_ms < 500.0));
-        assert!(samples.iter().all(|s| s.first_frame_ms.is_some()));
+        for sample in &samples {
+            let flushed = sample.flush_ms.unwrap();
+            let received = sample.first_frame_ms.unwrap();
+            assert!(0.0 <= flushed && flushed <= received && received <= sample.latency_ms);
+        }
         let summary = summarize(&samples, BackendKind::Synthetic).unwrap();
         assert_eq!(summary["seeks"], 12);
         assert_eq!(summary["exact"], 12);
@@ -350,6 +356,7 @@ mod tests {
     #[test]
     fn a_storm_with_a_correct_session_has_no_violations() {
         let (session, worker) = scripted_session(3000);
+        session.set_rate(0).unwrap();
         let report = storm(
             &session,
             30,

@@ -469,16 +469,23 @@ pub fn a_stored_archive_member_plays_in_place(under: Under) {
         let source = media_fixtures::archive::member_source(&zip, "clips/intro.mp4").unwrap();
         let (session, _) = under.start(&source, 640, 360, true).unwrap();
         session.play().unwrap();
-        let seen = play_for(&session, Duration::from_millis(1200));
-        assert!(seen.len() >= 20, "{storage:?}: {} frames", seen.len());
-        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{storage:?}");
-        session.seek(2_000_000, SeekMode::Exact).unwrap();
+        let mut previous = None;
+        present(&session, |lease| {
+            let frame = counter(lease);
+            assert!(previous.is_none_or(|last| last < frame), "{storage:?}");
+            previous = Some(frame);
+            frame >= 20
+        });
+        session.pause().unwrap();
+        let generation = session.seek(2_000_000, SeekMode::Exact).unwrap();
         let mut first = None;
         present(&session, |lease| {
+            assert_eq!(lease.generation(), generation, "{storage:?}");
             first = Some(counter(lease));
             true
         });
-        assert_eq!(first, Some(60), "{storage:?}");
+        let log = session.close();
+        assert_eq!(first, Some(60), "{storage:?}\n{log}");
     }
 }
 
