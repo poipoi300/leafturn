@@ -1,6 +1,9 @@
 import os
 import socket
+import subprocess
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -87,20 +90,26 @@ def test_the_guard_refuses_a_group_readable_directory(tmp_path):
         )
 
 
+@pytest.fixture
+def socket_dir():
+    # Keep bound paths within macOS's 104-byte sun_path even when TMPDIR is long.
+    with TemporaryDirectory(dir="/tmp") as directory:
+        yield Path(directory)
+
+
 def listening_socket(path):
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(path))
     return server
 
 
-def test_the_guard_returns_the_socket_path_for_a_private_directory(tmp_path):
-    tmp_path.chmod(0o700)
-    server = listening_socket(tmp_path / "wayland-9")
+def test_the_guard_returns_the_socket_path_for_a_private_directory(socket_dir):
+    server = listening_socket(socket_dir / "wayland-9")
     path = wl.check_private_runtime_dir(
-        {"XDG_RUNTIME_DIR": str(tmp_path), "WAYLAND_DISPLAY": "wayland-9"}, os.getuid()
+        {"XDG_RUNTIME_DIR": str(socket_dir), "WAYLAND_DISPLAY": "wayland-9"}, os.getuid()
     )
     server.close()
-    assert path == str(tmp_path / "wayland-9")
+    assert path == str(socket_dir / "wayland-9")
 
 
 def test_the_guard_reports_a_missing_socket(tmp_path):
@@ -129,11 +138,11 @@ def test_the_guard_refuses_a_display_that_names_a_path(tmp_path, display):
         )
 
 
-def test_the_guard_refuses_a_symlink_to_a_socket_outside_the_runtime_dir(tmp_path):
-    outside = tmp_path / "outside"
+def test_the_guard_refuses_a_symlink_to_a_socket_outside_the_runtime_dir(socket_dir):
+    outside = socket_dir / "outside"
     outside.mkdir()
     server = listening_socket(outside / "real")
-    runtime = tmp_path / "runtime"
+    runtime = socket_dir / "runtime"
     runtime.mkdir(mode=0o700)
     (runtime / "wayland-9").symlink_to(outside / "real")
     with pytest.raises(SystemExit, match="outside the private runtime dir"):
@@ -427,8 +436,8 @@ def test_serve_writes_one_result_line_per_command_until_quit(driver, tmp_path):
     assert lines[2] == "quit"
 
 
-def test_connect_reaches_a_listening_socket(tmp_path):
-    path = tmp_path / "wayland-test"
+def test_connect_reaches_a_listening_socket(socket_dir):
+    path = socket_dir / "wayland-test"
     server = listening_socket(path)
     server.listen(1)
     client = wl.Client.connect(str(path))
@@ -483,3 +492,18 @@ def test_a_protocol_error_names_the_code_and_message_when_dispatched_directly():
     client = wl.Client(ours)
     with pytest.raises(SystemExit, match="error 7: boom"):
         client.dispatch(1, 0, wl.enc_uint(5) + wl.enc_uint(7) + wl.enc_string("boom"))
+
+
+def test_socket_cases_pass_with_a_long_tmpdir(tmp_path, monkeypatch):
+    long_tmpdir = tmp_path / ("x" * 110)
+    long_tmpdir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(long_tmpdir))
+    cases = [
+        "test_the_guard_returns_the_socket_path_for_a_private_directory",
+        "test_the_guard_refuses_a_symlink_to_a_socket_outside_the_runtime_dir",
+        "test_connect_reaches_a_listening_socket",
+    ]
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", *(f"{__file__}::{case}" for case in cases)],
+        check=True,
+    )
