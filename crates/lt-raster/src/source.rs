@@ -293,9 +293,7 @@ struct ReducedAxis {
 
 fn reduce_samples(xs: &[u32], ys: &[u32], limit: RegionChunks) -> (ReducedAxis, ReducedAxis) {
     let thin = |axis: &[u32], step: usize| {
-        let indices: Vec<_> = (0..axis.len())
-            .filter(|&i| i < 2 || i >= axis.len().saturating_sub(2) || i.is_multiple_of(step))
-            .collect();
+        let indices: Vec<_> = (0..axis.len()).step_by(step).collect();
         let samples: Vec<_> = indices.iter().map(|&i| axis[i]).collect();
         (indices, samples)
     };
@@ -303,7 +301,9 @@ fn reduce_samples(xs: &[u32], ys: &[u32], limit: RegionChunks) -> (ReducedAxis, 
         (0..length)
             .map(|i| {
                 let right = indices.partition_point(|&j| j < i);
-                if right > 0 && i - indices[right - 1] <= indices[right] - i {
+                if right == indices.len()
+                    || (right > 0 && i - indices[right - 1] <= indices[right] - i)
+                {
                     right - 1
                 } else {
                     right
@@ -447,6 +447,21 @@ mod tests {
     use lt_core::pyramid::TileGrid;
 
     use super::*;
+
+    #[test]
+    fn compressed_interior_can_fall_back_to_one_native_chunk() {
+        let axis: Vec<_> = (0..512).map(|i| i * 8).collect();
+        let chunks = RegionChunks {
+            width: 64,
+            height: 64,
+            count: 1,
+        };
+        let (x, y) = reduce_samples(&axis, &axis, chunks);
+        assert!(chunks.fits(&x.samples, &y.samples));
+        assert_eq!(x.samples, [0]);
+        assert_eq!(y.samples, [0]);
+        assert_eq!(x.nearest[511], 0);
+    }
 
     #[test]
     fn level_sprites_cut_from_their_levels() {
