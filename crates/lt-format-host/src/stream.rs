@@ -288,6 +288,13 @@ impl PcmSink for CaptureSink {
     }
 }
 
+fn format_last_event(event: Option<&StreamWorker>) -> String {
+    match event {
+        Some(event) => format!("{event:?}"),
+        None => "none".to_owned(),
+    }
+}
+
 /// Why a stream failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -295,9 +302,19 @@ pub enum StreamError {
     #[error("spawn failed: {0}")]
     Spawn(#[from] io::Error),
     /// The connection failed or the worker broke the protocol; the worker's
-    /// stderr tail follows.
-    #[error("{0}; stderr: {1}")]
-    Wire(WireError, String),
+    /// last typed event (if any) and stderr tail follow.
+    #[error(
+        "{error}; last event: {}; stderr: {stderr}",
+        format_last_event(last_event.as_deref())
+    )]
+    Wire {
+        /// What failed on the wire.
+        error: WireError,
+        /// The last typed message received from the worker before the failure.
+        last_event: Option<Box<StreamWorker>>,
+        /// The tail of the worker's stderr.
+        stderr: String,
+    },
     /// The worker reported a typed failure.
     #[error("worker failed: {0}")]
     Worker(#[from] ProviderError),
@@ -394,6 +411,7 @@ struct State {
     cue: Vec<Cue>,
     ended: bool,
     error: Option<ProviderError>,
+    last_event: Option<StreamWorker>,
     stats: HostStats,
     worker_stats: Option<StreamStats>,
     presents: Vec<PresentRecord>,
@@ -439,7 +457,12 @@ impl Shared {
         let sent = lock(&self.send).send(message, &[]);
         sent.map_err(|error| {
             self.transport_failed(&error);
-            StreamError::Wire(error, String::new())
+            let last_event = lock(&self.state).last_event.clone().map(Box::new);
+            StreamError::Wire {
+                error,
+                last_event,
+                stderr: String::new(),
+            }
         })
     }
 
@@ -543,6 +566,8 @@ impl Shared {
     }
 
     fn on_message(&self, message: StreamWorker) {
+        let recorded = message.clone();
+        lock(&self.state).last_event = Some(recorded);
         match message {
             StreamWorker::FrameReady(meta) => self.on_frame(meta),
             StreamWorker::Flushed { generation } | StreamWorker::FlushComplete { generation } => {
@@ -721,13 +746,19 @@ pub struct MediaSession {
 fn expect_reply<T>(
     channel: &Channel,
     deadline: Instant,
+    last_event: &mut Option<StreamWorker>,
     pick: impl FnOnce(StreamWorker) -> Option<T>,
     child: &mut Option<ChildProcess>,
 ) -> Result<T, StreamError> {
-    let fail = |error: WireError, child: &mut Option<ChildProcess>| {
-        let tail = child.take().map(ChildProcess::stop).unwrap_or_default();
-        StreamError::Wire(error, tail)
-    };
+    let fail =
+        |error: WireError, last_event: &Option<StreamWorker>, child: &mut Option<ChildProcess>| {
+            let stderr = child.take().map(ChildProcess::stop).unwrap_or_default();
+            StreamError::Wire {
+                error,
+                last_event: last_event.clone().map(Box::new),
+                stderr,
+            }
+        };
     match channel.recv::<StreamWorker>(Some(deadline)) {
         Ok((StreamWorker::Failed(error), _)) => {
             if let Some(child) = child.take() {
@@ -736,10 +767,19 @@ fn expect_reply<T>(
             Err(StreamError::Worker(error))
         }
         Ok((message, fds)) if fds.is_empty() => {
-            pick(message).ok_or_else(|| fail(WireError::Protocol("unexpected reply"), child))
+            *last_event = Some(message.clone());
+            pick(message)
+                .ok_or_else(|| fail(WireError::Protocol("unexpected reply"), last_event, child))
         }
-        Ok(_) => Err(fail(WireError::Protocol("worker sent a descriptor"), child)),
-        Err(error) => Err(fail(error, child)),
+        Ok((message, _)) => {
+            *last_event = Some(message);
+            Err(fail(
+                WireError::Protocol("worker sent a descriptor"),
+                last_event,
+                child,
+            ))
+        }
+        Err(error) => Err(fail(error, last_event, child)),
     }
 }
 
@@ -790,13 +830,15 @@ impl MediaSession {
         sink: Option<Box<dyn PcmSink>>,
     ) -> Result<Self, StreamError> {
         let mut child = child;
+        let mut last_event: Option<StreamWorker> = None;
         let recv = Channel::new(ours.try_clone()?);
         let send = Channel::new(ours.try_clone()?);
-        let wire = |error: WireError, child: &mut Option<ChildProcess>| {
-            StreamError::Wire(
-                error,
-                child.take().map(ChildProcess::stop).unwrap_or_default(),
-            )
+        let wire = |error: WireError,
+                    last_event: &Option<StreamWorker>,
+                    child: &mut Option<ChildProcess>| StreamError::Wire {
+            error,
+            last_event: last_event.clone().map(Box::new),
+            stderr: child.take().map(ChildProcess::stop).unwrap_or_default(),
         };
         send.send(
             &StreamHost::Hello {
@@ -805,10 +847,11 @@ impl MediaSession {
             },
             &[],
         )
-        .map_err(|error| wire(error, &mut child))?;
+        .map_err(|error| wire(error, &last_event, &mut child))?;
         let library = expect_reply(
             &recv,
             Instant::now() + spec.start,
+            &mut last_event,
             |message| match message {
                 StreamWorker::HelloAck {
                     protocol,
@@ -827,10 +870,11 @@ impl MediaSession {
             },
             &[source.file.as_fd()],
         )
-        .map_err(|error| wire(error, &mut child))?;
+        .map_err(|error| wire(error, &last_event, &mut child))?;
         let info = expect_reply(
             &recv,
             Instant::now() + spec.open,
+            &mut last_event,
             |message| match message {
                 StreamWorker::Opened(opened) => Some(opened),
                 _ => None,
@@ -869,10 +913,11 @@ impl MediaSession {
             fds.push(fd.as_fd());
         }
         send.send(&StreamHost::Bind(caps), &fds)
-            .map_err(|error| wire(error, &mut child))?;
+            .map_err(|error| wire(error, &last_event, &mut child))?;
         let bound = expect_reply(
             &recv,
             Instant::now() + spec.open,
+            &mut last_event,
             |message| match message {
                 StreamWorker::Bound(bound) => Some(bound),
                 _ => None,
@@ -889,7 +934,7 @@ impl MediaSession {
         // cannot finish in time means it stopped reading, and kills it. The
         // option belongs to the socket, so every clone obeys it.
         ours.set_write_timeout(Some(spec.send_timeout))
-            .map_err(|error| wire(WireError::Io(error), &mut child))?;
+            .map_err(|error| wire(WireError::Io(error), &last_event, &mut child))?;
         let audio_active = ring.is_some();
         let shared = Arc::new(Shared {
             start: Instant::now(),
@@ -908,6 +953,7 @@ impl MediaSession {
                 cue: Vec::new(),
                 ended: false,
                 error: None,
+                last_event,
                 stats: HostStats::default(),
                 worker_stats: None,
                 presents: Vec::new(),
@@ -1210,6 +1256,12 @@ impl MediaSession {
     #[must_use]
     pub fn error(&self) -> Option<ProviderError> {
         lock(&self.shared.state).error.clone()
+    }
+
+    /// The last typed event received from the worker.
+    #[must_use]
+    pub fn last_event(&self) -> Option<StreamWorker> {
+        lock(&self.shared.state).last_event.clone()
     }
 
     /// Counters since the start.
@@ -1728,8 +1780,109 @@ mod tests {
         let started = MediaSession::attach(&spec, ours, &source(), caps(), None);
         assert!(matches!(
             started,
-            Err(StreamError::Wire(WireError::Protocol(_), _))
+            Err(StreamError::Wire {
+                error: WireError::Protocol(_),
+                last_event: Some(event),
+                ..
+            }) if matches!(*event, StreamWorker::FrameReady(_))
         ));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn start_timeouts_report_the_workers_last_typed_event() {
+        // Silent before HelloAck: no typed event yet.
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let mut spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        spec.start = Duration::from_millis(40);
+        let err = MediaSession::attach(&spec, ours, &source(), caps(), None)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            StreamError::Wire {
+                error: WireError::Timeout,
+                last_event: None,
+                ..
+            }
+        ));
+        let display = err.to_string();
+        assert!(display.contains("deadline passed"), "{display}");
+        assert!(display.contains("last event: none"), "{display}");
+
+        // Answers HelloAck, then stalls on Open: last event is HelloAck.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let channel = Channel::new(theirs);
+            let _ = channel.recv::<StreamHost>(None).unwrap();
+            let ack = StreamWorker::HelloAck {
+                protocol: STREAM_PROTOCOL,
+                backend: BackendKind::Gstreamer,
+                library: "GStreamer test".into(),
+            };
+            channel.send(&ack, &[]).unwrap();
+            let _ = channel.recv::<StreamHost>(None).unwrap();
+            // Hold the connection open until the host's open deadline fires.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let mut spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Gstreamer);
+        spec.open = Duration::from_millis(40);
+        let err = MediaSession::attach(&spec, ours, &source(), caps(), None)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            &err,
+            StreamError::Wire {
+                error: WireError::Timeout,
+                last_event: Some(event),
+                ..
+            } if matches!(
+                event.as_ref(),
+                StreamWorker::HelloAck {
+                    backend: BackendKind::Gstreamer,
+                    ..
+                }
+            )
+        ));
+        let display = err.to_string();
+        assert!(display.contains("deadline passed"), "{display}");
+        assert!(display.contains("HelloAck"), "{display}");
+        assert!(display.contains("GStreamer test"), "{display}");
+        worker.join().unwrap();
+
+        // Answers HelloAck and Opened, then stalls on Bind: last event is Opened.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let channel = Channel::new(theirs);
+            let _ = channel.recv::<StreamHost>(None).unwrap();
+            let ack = StreamWorker::HelloAck {
+                protocol: STREAM_PROTOCOL,
+                backend: BackendKind::Synthetic,
+                library: "fake".into(),
+            };
+            channel.send(&ack, &[]).unwrap();
+            let _ = channel.recv::<StreamHost>(None).unwrap();
+            channel
+                .send(&StreamWorker::Opened(Ok(info())), &[])
+                .unwrap();
+            let _ = channel.recv::<StreamHost>(None).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let mut spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        spec.open = Duration::from_millis(40);
+        let err = MediaSession::attach(&spec, ours, &source(), caps(), None)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            &err,
+            StreamError::Wire {
+                error: WireError::Timeout,
+                last_event: Some(event),
+                ..
+            } if matches!(event.as_ref(), StreamWorker::Opened(Ok(_)))
+        ));
+        let display = err.to_string();
+        assert!(display.contains("Opened"), "{display}");
         worker.join().unwrap();
     }
 
@@ -2007,14 +2160,29 @@ mod tests {
         let started = Instant::now();
         // Fill the socket: each command is a few bytes, the buffer is
         // a couple of hundred kilobytes.
-        while session.set_rate(1000).is_ok() {
-            assert!(started.elapsed() < Duration::from_secs(10), "never blocked");
-        }
+        let send_err = loop {
+            match session.set_rate(1000) {
+                Ok(()) => assert!(started.elapsed() < Duration::from_secs(10), "never blocked"),
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(
+            &send_err,
+            StreamError::Wire {
+                error: WireError::Timeout,
+                last_event: Some(event),
+                ..
+            } if matches!(event.as_ref(), StreamWorker::Bound(Ok(_)))
+        ));
         let error = session.error();
         assert!(
             matches!(&error, Some(ProviderError::OutputRejected(text)) if text.contains("protocol")),
             "{error:?}"
         );
+        assert!(matches!(
+            session.last_event(),
+            Some(StreamWorker::Bound(Ok(_)))
+        ));
         drop(session);
         worker.join().unwrap();
     }
