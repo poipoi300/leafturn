@@ -5243,6 +5243,7 @@ name = "lt-ui"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "futures-channel",
  "futures-lite",
  "gpui-kit",
  "image",
@@ -5258,10 +5259,12 @@ dependencies = [
  "lt-settings",
  "lt-theme",
  "notify",
+ "raw-window-handle",
  "rustix",
  "serde_json",
  "tempfile",
  "toml 1.2.1+spec-1.1.0",
+ "windows 0.62.2",
 ]
 
 [[package]]

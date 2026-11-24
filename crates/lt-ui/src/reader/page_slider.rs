@@ -176,6 +176,11 @@ impl PageSlider {
         }
     }
 
+    /// Whether a pointer is dragging the thumb.
+    pub fn dragging(&self) -> bool {
+        self.dragging
+    }
+
     /// The bar's height when it is shown.
     pub fn height(&self) -> f32 {
         if self.visible { HEIGHT } else { 0.0 }
@@ -215,8 +220,9 @@ impl ReaderView {
             ToggleMode::Off => false,
         };
         if visible != slider.visible {
+            self.end_drag(cx);
+            let slider = &mut self.page_slider;
             slider.visible = visible;
-            slider.dragging = false;
             slider.hovered = false;
             slider.hover = None;
             if !visible && slider.focus.is_focused(window) {
@@ -455,8 +461,7 @@ impl ReaderView {
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
-            self.page_slider.dragging = false;
-            cx.notify();
+            self.end_drag(cx);
             return;
         }
         self.scrub_at(event.position.x, window, cx);
@@ -474,6 +479,11 @@ impl ReaderView {
     /// Ends a drag, also one whose release this window will not see.
     pub(super) fn end_drag(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.page_slider.dragging) {
+            // The drag announces where it ended, once that page is up. A
+            // page still on its way announces itself when it arrives.
+            if self.settled() {
+                self.announcer.settle();
+            }
             cx.notify();
         }
     }
