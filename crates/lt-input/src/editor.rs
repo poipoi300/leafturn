@@ -7,7 +7,7 @@
 //! trigger that another slot lists is refused unless the caller resolves the
 //! conflict explicitly; nothing is ever moved silently.
 
-use lt_command::{CommandId, CommandSpec};
+use lt_command::{CommandId, CommandSpec, RetiredAlias};
 
 use crate::{
     keymap::{Assignment, Keymap, KeymapError, Overrides, Slot},
@@ -56,9 +56,22 @@ impl Shortcut {
     /// a trigger's spelling.
     fn matches_text(&self, query: &str) -> bool {
         let spec = self.spec();
+        // A slot of a command with several upstream names answers to its
+        // own name and the retired names it succeeds, not its siblings'.
+        let aliases: Vec<&str> = match self.upstream {
+            Some(name) => std::iter::once(name)
+                .chain(
+                    RetiredAlias::ALL
+                        .iter()
+                        .filter(|alias| alias.successor == Some(name))
+                        .map(|alias| alias.name),
+                )
+                .collect(),
+            None => spec.aliases().collect(),
+        };
         let haystack: Vec<String> = [spec.title, spec.id.as_str()]
             .into_iter()
-            .chain(spec.aliases())
+            .chain(aliases)
             .map(str::to_lowercase)
             .chain(self.triggers.iter().map(|t| t.to_string().to_lowercase()))
             .collect();
@@ -452,6 +465,18 @@ mod tests {
         assert_eq!(found[..2], [pan_up, first_slot(CommandId::RefitView)]);
         assert_eq!(editor.find("  ").len(), editor.shortcuts().len());
         assert!(refit.bindable);
+        // An upstream name finds its own slot, not the command's others.
+        let down = Slot {
+            command: CommandId::PanView,
+            variant: 1,
+        };
+        assert_eq!(editor.shortcut(down).upstream, Some("ViewScrollDown"));
+        let found: Vec<Slot> = editor
+            .find("viewscrolldown")
+            .iter()
+            .map(|row| row.slot)
+            .collect();
+        assert_eq!(found, [down]);
     }
 
     #[test]

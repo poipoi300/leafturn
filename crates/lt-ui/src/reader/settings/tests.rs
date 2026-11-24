@@ -1274,6 +1274,74 @@ fn shortcuts_page_names_its_controls_and_cancels_cleanly() {
             Some("r already runs Reapply stretch mode.")
         );
         assert!(view.model.read(cx).shortcuts().overrides().is_empty());
+        // The earlier refusal is gone with it.
+        assert_eq!(view.error, None);
+    });
+
+    // A click waiting for a second press is dropped once a key is
+    // recorded instead: it never binds behind the user's back.
+    let at = point(px(10.0), px(10.0));
+    let up = |button| gpui_kit::MouseUpEvent {
+        button,
+        position: at,
+        modifiers: gpui_kit::Modifiers::default(),
+        click_count: 1,
+    };
+    let down = |button| gpui_kit::MouseDownEvent {
+        button,
+        position: at,
+        modifiers: gpui_kit::Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    window.update(|view, window, cx| {
+        view.record(refit, window, cx);
+        view.pad_pressed(&down(MouseButton::Left), window, cx);
+        view.pad_released(&up(MouseButton::Left), window, cx);
+    });
+    window.draw();
+    window.simulate_keystroke("ctrl-f12");
+    app.advance_clock(std::time::Duration::from_secs(1));
+    app.run_until_parked();
+    window.read(|view, cx| {
+        let row = view.model.read(cx).shortcuts().shortcut(refit);
+        assert_eq!(row.triggers, [trigger("R"), trigger("Ctrl+F12")]);
+        assert_eq!(view.conflict(), None);
+    });
+    // A button released outside the recorder is no longer held, and input
+    // waits while a conflict is open.
+    window.update(|view, window, cx| {
+        view.record(refit, window, cx);
+        view.pad_pressed(&down(MouseButton::Right), window, cx);
+        view.pad_released_away(&up(MouseButton::Right), window, cx);
+        let wheel = gpui_kit::ScrollEvent {
+            position: at,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(120.0))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        };
+        view.pad_wheel(&wheel, window, cx);
+        let (held, _) = view.conflict().unwrap();
+        assert_eq!(held, trigger("WheelUp"));
+        view.pad_pressed(&down(MouseButton::Left), window, cx);
+        view.pad_released(&up(MouseButton::Left), window, cx);
+        view.pad_wheel(&wheel, window, cx);
+        assert_eq!(view.conflict().unwrap().0, held);
+        // Leaving the page ends the recording.
+        view.select_page(Section::Settings(Page::View), window, cx);
+        assert_eq!(view.shortcuts.recording(), None);
+    });
+    // Removing the key a search found hands the keyboard to the page tab.
+    window.update(|view, window, cx| view.select_page(Section::Shortcuts, window, cx));
+    search(&mut window, "Ctrl+F12");
+    window.update(|view, window, cx| {
+        view.shortcuts.remove[&(refit, trigger("Ctrl+F12"))].focus(window, cx);
+    });
+    activate_focused(&mut window);
+    window.update(|view, window, cx| {
+        assert!(view.visible_shortcuts(cx).is_empty());
+        assert!(view.tabs[Section::Shortcuts.index()].is_focused(window));
     });
 
     // A command that needs a page number offers no Add button, and a key

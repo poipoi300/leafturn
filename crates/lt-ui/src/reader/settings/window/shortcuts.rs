@@ -18,7 +18,7 @@ use lt_input::{
     trigger::{MouseAction, MouseTrigger, Wheel},
 };
 
-use super::{Palette, RING, SettingsWindow, indicator};
+use super::{Palette, RING, Section, SettingsWindow, indicator};
 use crate::reader::{
     input::{button as mouse_button, modifiers, point, tilt_units, wheel_units},
     theme::alpha,
@@ -86,6 +86,20 @@ impl State {
     pub(super) fn recording(&self) -> Option<Slot> {
         self.recording.as_ref().map(|recording| recording.slot)
     }
+
+    /// The recording, while it still takes input: not while a conflict
+    /// waits for the user's choice.
+    fn listening(&mut self) -> Option<&mut Recording> {
+        self.recording
+            .as_mut()
+            .filter(|recording| recording.conflict.is_none())
+    }
+
+    /// Stops recording without moving focus, as when its row leaves the
+    /// screen. A click waiting for a second press goes with it.
+    pub(super) fn drop_recording(&mut self) {
+        self.recording = None;
+    }
 }
 
 impl SettingsWindow {
@@ -121,6 +135,9 @@ impl SettingsWindow {
     /// Focuses the first row the search shows.
     pub(super) fn go_to_found_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(first) = self.visible_shortcuts(cx).first().map(|row| row.slot) else {
+            // Nothing to land on: the page's tab keeps the keyboard.
+            self.tabs[Section::Shortcuts.index()].focus(window, cx);
+            cx.notify();
             return;
         };
         self.shortcuts.add[self.shortcuts.position(first)].focus(window, cx);
@@ -147,6 +164,7 @@ impl SettingsWindow {
         let Some(recording) = self.shortcuts.recording.take() else {
             return;
         };
+        self.error = None;
         self.shortcuts.notice = Some(format!(
             "Nothing changed for {}.",
             self.title(recording.slot, cx)
@@ -220,9 +238,12 @@ impl SettingsWindow {
         let Some(pressed) = mouse_button(event.button) else {
             return;
         };
-        let Some(recording) = &mut self.shortcuts.recording else {
+        let Some(recording) = self.shortcuts.listening() else {
             return;
         };
+        // A press completes the click waiting for it as a double click, or
+        // starts over.
+        recording.click = None;
         let double = recording.mouse.press(
             pressed,
             point(event.position),
@@ -231,7 +252,6 @@ impl SettingsWindow {
         );
         if let Some(double) = double {
             recording.mouse.cancel();
-            recording.click = None;
             self.recorded(Trigger::Mouse(double), window, cx);
         }
         cx.stop_propagation();
@@ -246,7 +266,7 @@ impl SettingsWindow {
         let Some(released) = mouse_button(event.button) else {
             return;
         };
-        let Some(recording) = &mut self.shortcuts.recording else {
+        let Some(recording) = self.shortcuts.listening() else {
             return;
         };
         cx.stop_propagation();
@@ -274,13 +294,28 @@ impl SettingsWindow {
         recording.click = Some((Trigger::Mouse(click), wait));
     }
 
+    /// A button came up outside the recorder: no click, and no longer held.
+    pub(super) fn pad_released_away(
+        &mut self,
+        event: &MouseUpEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if let (Some(released), Some(recording)) = (
+            mouse_button(event.button),
+            self.shortcuts.recording.as_mut(),
+        ) {
+            recording.mouse.release_elsewhere(released);
+        }
+    }
+
     pub(super) fn pad_wheel(
         &mut self,
         event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(recording) = &mut self.shortcuts.recording else {
+        let Some(recording) = self.shortcuts.listening() else {
             return;
         };
         cx.stop_propagation();
@@ -308,9 +343,12 @@ impl SettingsWindow {
     /// Binds a recorded trigger, or holds it for a choice when other slots
     /// have it.
     fn recorded(&mut self, trigger: Trigger, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(slot) = self.shortcuts.recording() else {
+        let Some(recording) = self.shortcuts.listening() else {
             return;
         };
+        recording.click = None;
+        let slot = recording.slot;
+        self.error = None;
         let proposal = self.model.read(cx).shortcuts().propose(slot, trigger);
         let title = self.title(slot, cx);
         match proposal {
@@ -444,7 +482,17 @@ impl SettingsWindow {
     }
 
     /// Returns the keyboard to the row's add button.
+    /// A row the search no longer shows hands it to the first row that
+    /// remains.
     fn finish(&mut self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .visible_shortcuts(cx)
+            .iter()
+            .any(|row| row.slot == slot && row.bindable)
+        {
+            self.go_to_found_shortcut(window, cx);
+            return;
+        }
         self.shortcuts.add[self.shortcuts.position(slot)].focus(window, cx);
         cx.notify();
     }
@@ -718,7 +766,8 @@ impl SettingsWindow {
         ] {
             pad = pad
                 .on_mouse_down(pressed, cx.listener(Self::pad_pressed))
-                .on_mouse_up(pressed, cx.listener(Self::pad_released));
+                .on_mouse_up(pressed, cx.listener(Self::pad_released))
+                .on_mouse_up_out(pressed, cx.listener(Self::pad_released_away));
         }
         div().flex().items_center().gap_2().child(pad).child(
             button(

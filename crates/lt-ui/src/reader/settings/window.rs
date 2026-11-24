@@ -352,6 +352,15 @@ impl SettingsWindow {
             self.section = Section::Shortcuts;
             self.scroll.scroll_to_item(0);
         }
+        // A recording whose row is no longer shown ends.
+        if self.section != Section::Shortcuts
+            || self
+                .shortcuts
+                .recording()
+                .is_some_and(|slot| rows.iter().all(|row| row.slot != slot))
+        {
+            self.shortcuts.drop_recording();
+        }
         cx.notify();
     }
 
@@ -417,6 +426,9 @@ impl SettingsWindow {
     }
 
     fn select_page(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        if section != Section::Shortcuts {
+            self.shortcuts.drop_recording();
+        }
         self.section = section;
         self.scroll.scroll_to_item(0);
         self.tabs[section.index()].focus(window, cx);
