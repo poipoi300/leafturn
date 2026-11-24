@@ -377,10 +377,15 @@ struct LoadedFrame {
     sort_mode: Option<PageSortMode>,
     listing: Option<Arc<dyn PageListing>>,
     intent: Option<u64>,
+    /// The intent a loader without intents says it has answered.
+    answers: Option<u64>,
     refinement: bool,
     /// The direction of a turn the loader could not make, which the reader
     /// answers as it answers one it refuses itself.
     edge: Option<Turn>,
+    /// The loader publishes the frame it is already on again, as the answer to
+    /// a command that changed nothing.
+    restated: bool,
     seeds: Vec<PageSeed>,
     detail_error: Option<String>,
 }
@@ -449,8 +454,10 @@ impl<F: PageLoader> FrameLoader<F> {
             sort_mode: sortable.then_some(options.book.sort_mode),
             listing: listing.clone(),
             intent: None,
+            answers: None,
             refinement: false,
             edge: None,
+            restated: false,
             seeds: Vec::new(),
             detail_error: None,
         }
@@ -753,11 +760,18 @@ impl ReaderView {
                     let Ok(command) = input.recv().await else {
                         return;
                     };
-                    let Some(next) = loader.command(frame, anchor, command.command) else {
-                        continue;
-                    };
-                    anchor = next;
-                    let loaded = loader.load(anchor);
+                    let next = loader.command(frame, anchor, command.command);
+                    anchor = next.unwrap_or(anchor);
+                    let mut loaded = loader.load(anchor);
+                    loaded.answers = Some(command.intent);
+                    if next.is_none() {
+                        // Nothing moved, but the reader has dropped the frames
+                        // of earlier intents, so it needs this one again.
+                        loaded.restated = true;
+                        if let Command::Turn(turn, _) = command.command {
+                            loaded.edge = Some(turn);
+                        }
+                    }
                     frame = loaded.frame;
                     if completed.send(Ok(loaded)).await.is_err() {
                         return;
@@ -1109,7 +1123,7 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let loaded = match update {
+        let mut loaded = match update {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.loading = false;
@@ -1119,6 +1133,9 @@ impl ReaderView {
                 return;
             }
         };
+        if let Some(answered) = loaded.answers {
+            self.completed_intent = self.completed_intent.max(answered);
+        }
         if let Some(intent) = loaded.intent {
             if intent != self.intent {
                 return;
@@ -1130,7 +1147,8 @@ impl ReaderView {
         if !loaded.refinement {
             self.transforms.awaiting_turn = false;
         }
-        if let Some(turn) = loaded.edge {
+        // The notice is shown once, and not again when the frame is a fallback.
+        if let Some(turn) = loaded.edge.take() {
             self.end_of_book(turn, cx);
         }
         self.frame = Some((loaded.frame, loaded.count));
@@ -1153,7 +1171,9 @@ impl ReaderView {
             cx.notify();
             return;
         }
-        if loaded.intent.is_some() {
+        // A frame the loader only restates keeps the fallback of the one it
+        // restates, which may have been refined since.
+        if loaded.intent.is_some() && !loaded.restated {
             self.detailed = loaded.refinement;
             if !loaded.refinement {
                 self.fallback = Some(loaded.clone());
@@ -1421,7 +1441,7 @@ impl ReaderView {
         // While commands are in flight the published frame is not where they
         // end, so then the loader decides.
         if let Command::Turn(turn, unit) = command
-            && !self.loading
+            && self.completed_intent == self.intent
             && !self.can_turn(turn, unit)
         {
             self.end_of_book(turn, cx);
@@ -1441,13 +1461,10 @@ impl ReaderView {
                 page.atlas.borrow_mut().release(window);
             }
         }
-        // A turn at the end of the book moves nowhere, so it leaves the
-        // direction the visible frame was approached from.
-        match command {
-            Command::Turn(turn, unit) if self.can_turn(turn, unit) => self.transforms.turn = turn,
-            Command::Turn(..) => {}
-            _ => self.transforms.turn = Turn::Next,
-        }
+        self.transforms.turn = match command {
+            Command::Turn(turn, _) => turn,
+            _ => Turn::Next,
+        };
         self.intent += 1;
         let queued = self
             .commands

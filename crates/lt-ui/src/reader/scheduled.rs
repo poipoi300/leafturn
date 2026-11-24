@@ -498,8 +498,10 @@ impl ReadState {
             sort_mode: self.sortable.then_some(self.options.book.sort_mode),
             listing: self.listing.clone(),
             intent: Some(self.intent),
+            answers: None,
             refinement,
             edge: None,
+            restated: false,
             seeds,
             detail_error: self.detail_error.clone(),
         }
@@ -549,7 +551,7 @@ pub(super) async fn run(
                 }
                 Navigated::Stayed(turn) => {
                     stayed = true;
-                    edge = turn;
+                    edge = turn.or(edge);
                 }
             }
         }
@@ -559,6 +561,7 @@ pub(super) async fn run(
             // earlier intent, so it gets this one again under the new one.
             let mut loaded = state.loaded(&client, false);
             loaded.edge = edge;
+            loaded.restated = true;
             if completed.send(Ok(loaded)).await.is_err() {
                 return;
             }

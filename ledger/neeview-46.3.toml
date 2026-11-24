@@ -18695,7 +18695,7 @@ tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageEndAction.None` is accepted wherever upstream stores it and selects the 46.3 behaviour: a turn past the first or last page of a book keeps the current frame on screen, shows no loading placeholder and shows the 'First page' or 'Last page' notice for one second. NeeView's cannot-move sound and the stop of a running slideshow wait for those features."
-tests = ["test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame"]
+tests = ["test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame", "test:lt-ui::an_edge_notice_is_a_status_that_clears_itself_when_its_time_is_up"]
 
 [rows.defaults]
 enum = "PageEndAction"

@@ -1625,6 +1625,7 @@ struct ScheduledTestBook {
     large: bool,
     asymmetric: bool,
     wide_neighbor: bool,
+    wide_first: bool,
     refuse_detail: bool,
     listing_error: bool,
     listing_update: Option<(NonZeroUsize, usize)>,
@@ -1667,7 +1668,7 @@ impl ScheduledBook for ScheduledTestBook {
             [(320, 600), (1536, 600)][index]
         } else if self.large {
             (1024, 1024)
-        } else if self.wide_neighbor && index == 1 {
+        } else if (self.wide_neighbor && index == 1) || (self.wide_first && index == 0) {
             (40, 32)
         } else {
             (24, 32)
@@ -1905,10 +1906,12 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
                     Ok(page(2)),
                 )],
                 intent: Some(0),
+                answers: None,
                 sort_mode: None,
                 listing: None,
                 refinement: false,
                 edge: None,
+                restated: false,
                 seeds: vec![],
                 detail_error: None,
             };
@@ -4099,11 +4102,20 @@ mod book_edge {
         assert_eq!(resident(view), before.resident, "{case}: atlas reset");
     }
 
-    /// Opens a book whose second page is wide, with a count of decodes.
+    /// Which page of a test book is wide.
+    #[derive(Clone, Copy, Debug)]
+    enum Wide {
+        Nowhere,
+        First,
+        Second,
+    }
+
+    /// Opens a book, with a count of its decodes.
     fn open(
         app: &mut TestApp,
         loader: Loader,
         count: usize,
+        wide: Wide,
         book: BookSetting,
     ) -> (TestAppWindow<ReaderView>, Box<dyn Fn() -> usize>) {
         let options = ReaderOptions {
@@ -4122,11 +4134,14 @@ mod book_edge {
                         move || {
                             Ok((count, move |index| {
                                 counted.fetch_add(1, Ordering::SeqCst);
-                                Ok(if index == 1 {
-                                    picture(index, 560, 400)
-                                } else {
-                                    page(index)
-                                })
+                                Ok(
+                                    if matches!((wide, index), (Wide::First, 0) | (Wide::Second, 1))
+                                    {
+                                        picture(index, 560, 400)
+                                    } else {
+                                        page(index)
+                                    },
+                                )
                             }))
                         },
                         window,
@@ -4148,7 +4163,8 @@ mod book_edge {
                                 count,
                                 ScheduledTestBook {
                                     requests,
-                                    wide_neighbor: true,
+                                    wide_neighbor: matches!(wide, Wide::Second),
+                                    wide_first: matches!(wide, Wide::First),
                                     ..ScheduledTestBook::default()
                                 },
                             ))
@@ -4202,7 +4218,15 @@ mod book_edge {
     #[test]
     fn turning_past_a_book_edge_keeps_the_current_frame() {
         for loader in [Loader::Plain, Loader::Scheduled] {
-            for count in [1, 2, 3] {
+            for (count, wide) in [
+                (1, Wide::Nowhere),
+                (1, Wide::First),
+                (2, Wide::Nowhere),
+                (2, Wide::First),
+                (2, Wide::Second),
+                (3, Wide::Nowhere),
+                (3, Wide::Second),
+            ] {
                 for (layout, page_mode, divide_page) in [
                     ("single", PageMode::SinglePage, false),
                     ("divided", PageMode::SinglePage, true),
@@ -4216,14 +4240,22 @@ mod book_edge {
                             divide_page,
                             ..BookSetting::default()
                         };
-                        let (mut window, decodes) = open(&mut app, loader, count, book);
+                        let (mut window, decodes) = open(&mut app, loader, count, wide, book);
                         for turn in [Turn::Next, Turn::Previous] {
                             let case = format!(
-                                "{loader:?} {count} pages {layout} {read_order:?} {turn:?}"
+                                "{loader:?} {count} pages, wide {wide:?}, {layout} {read_order:?} {turn:?}"
                             );
                             go_to_the_edge(&mut window, turn, &case);
                             let before = window.read(|view, _| shown(view));
                             assert!(!before.indices.is_empty(), "{case}");
+                            assert!(before.resident > 0, "{case}: nothing is in the atlas");
+                            if layout == "facing"
+                                && matches!(wide, Wide::Nowhere)
+                                && count >= 2
+                                && (count == 2 || turn == Turn::Previous)
+                            {
+                                assert_eq!(before.indices.len(), 2, "{case}: not a spread");
+                            }
                             let decoded = decodes();
                             let notice = match turn {
                                 Turn::Next => "Last page",
@@ -4280,7 +4312,13 @@ mod book_edge {
     #[test]
     fn a_turn_the_loader_cannot_make_publishes_its_frame_for_the_latest_intent() {
         let mut app = TestApp::new();
-        let (mut window, decodes) = open(&mut app, Loader::Scheduled, 2, BookSetting::default());
+        let (mut window, decodes) = open(
+            &mut app,
+            Loader::Scheduled,
+            2,
+            Wide::Second,
+            BookSetting::default(),
+        );
         window.simulate_keystroke("right");
         let (shown, decoded) = window.read(|view, _| (shown(view), decodes()));
         assert_eq!(shown.indices, [1]);
@@ -4308,22 +4346,51 @@ mod book_edge {
     }
 
     #[test]
-    fn a_second_turn_queued_at_the_last_page_still_shows_the_notice() {
-        let mut app = TestApp::new();
-        let (mut window, _) = open(&mut app, Loader::Scheduled, 2, BookSetting::default());
-        // Both turns queue against the published first page, so the reader
-        // cannot tell that the second has nowhere to go.
-        window.update(|view, window, cx| {
-            view.key_down(&key("right"), window, cx);
-            view.key_down(&key("right"), window, cx);
-            assert!(view.loading);
-            assert!(view.notice.is_none());
-        });
-        window.read(|view, _| {
-            assert_eq!(indices(view), [1]);
-            assert!(!view.loading);
-            assert_eq!(view.notice.as_ref().map(|n| n.text), Some("Last page"));
-        });
+    fn a_second_turn_queued_at_the_last_page_still_shows_the_notice_once() {
+        for loader in [Loader::Plain, Loader::Scheduled] {
+            let mut app = TestApp::new();
+            let (mut window, _) = open(&mut app, loader, 2, Wide::Nowhere, BookSetting::default());
+            // Both turns queue against the published first page, so the reader
+            // cannot tell that the second has nowhere to go.
+            window.update(|view, window, cx| {
+                view.key_down(&key("right"), window, cx);
+                view.key_down(&key("right"), window, cx);
+                assert!(view.notice.is_none());
+            });
+            window.read(|view, _| {
+                assert_eq!(indices(view), [1], "{loader:?}");
+                assert!(!view.loading);
+                assert_eq!(view.completed_intent, view.intent);
+                assert_eq!(view.notice.as_ref().map(|n| n.text), Some("Last page"));
+            });
+            // Moving away, even from the detailed frame the scheduled reader
+            // falls back from, does not say it again.
+            window.update(|view, _, _| view.notice = None);
+            window.simulate_keystroke("left");
+            window.read(|view, _| {
+                assert_eq!(indices(view), [0], "{loader:?}");
+                assert!(view.notice.is_none(), "{loader:?}: a phantom notice");
+            });
+        }
+    }
+
+    #[test]
+    fn turns_queued_behind_each_other_are_not_refused_against_a_stale_frame() {
+        for loader in [Loader::Plain, Loader::Scheduled] {
+            let mut app = TestApp::new();
+            let (mut window, _) = open(&mut app, loader, 3, Wide::Nowhere, BookSetting::default());
+            // At the first page, a turn back that follows a turn forward is
+            // not past the edge: the forward turn has not been answered yet.
+            window.update(|view, window, cx| {
+                view.key_down(&key("right"), window, cx);
+                view.key_down(&key("left"), window, cx);
+            });
+            window.read(|view, _| {
+                assert_eq!(indices(view), [0], "{loader:?}");
+                assert!(view.notice.is_none(), "{loader:?}: refused");
+                assert_eq!(view.completed_intent, view.intent);
+            });
+        }
     }
 
     #[test]
@@ -4331,7 +4398,13 @@ mod book_edge {
         use gpui_kit::Element as _;
 
         let mut app = TestApp::new();
-        let (mut window, _) = open(&mut app, Loader::Plain, 1, BookSetting::default());
+        let (mut window, _) = open(
+            &mut app,
+            Loader::Plain,
+            1,
+            Wide::Nowhere,
+            BookSetting::default(),
+        );
         let text = |window: &TestAppWindow<ReaderView>| {
             window.read(|view, _| view.notice.as_ref().map(|notice| notice.text))
         };
