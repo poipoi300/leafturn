@@ -1,6 +1,7 @@
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
@@ -543,12 +544,217 @@ fn a_book_that_cannot_open_says_why_in_its_badge_and_its_name() {
     );
 }
 
+/// A library that lists fixed rows and counts reopens, each of which opens
+/// the same book.
+struct Fixed {
+    books: Vec<RecentBook>,
+    journal: JournalHandle,
+    reopened: Rc<std::cell::Cell<usize>>,
+}
+
+impl HistoryHost for Fixed {
+    fn recent(&self, _: &App) -> Result<Vec<RecentBook>, String> {
+        Ok(self.books.clone())
+    }
+
+    fn reopen(
+        &self,
+        book: &RecentBook,
+        window: AnyWindowHandle,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        self.reopened.set(self.reopened.get() + 1);
+        let path = book.path.clone().unwrap();
+        let journal = self.journal.clone();
+        window
+            .downcast::<ReaderView>()
+            .unwrap()
+            .update(cx, |_, window, cx| {
+                window.replace_root(cx, |window, cx| reader(&path, &journal, window, cx));
+            })
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn fixed_rows() -> Vec<RecentBook> {
+    (1..=4)
+        .map(|key| RecentBook {
+            key,
+            name: format!("Book {key}.cbz"),
+            path: Some(PathBuf::from(format!("/books/Book {key}.cbz"))),
+            page: Some("002.png".into()),
+            unreachable: (key == 4).then_some(Unreachable::Missing),
+        })
+        .collect()
+}
+
+/// A reader over an empty library with `Fixed` installed as its host.
+fn fixed_reader(
+    app: &mut TestApp,
+    directory: &Path,
+) -> (
+    TestAppWindow<ReaderView>,
+    Journal,
+    Rc<std::cell::Cell<usize>>,
+) {
+    let journal = Journal::start(
+        Catalog::open(&directory.join("library.sqlite")).unwrap(),
+        JournalConfig::default(),
+    );
+    let reopened = Rc::new(std::cell::Cell::new(0));
+    let host = Fixed {
+        books: fixed_rows(),
+        journal: journal.handle(),
+        reopened: Rc::clone(&reopened),
+    };
+    app.update(|cx| install_history_host(host, cx));
+    let handle = journal.handle();
+    let window =
+        app.open_window(|window, cx| reader(Path::new("/books/Open.cbz"), &handle, window, cx));
+    (window, journal, reopened)
+}
+
+#[test]
+fn a_row_activated_twice_reopens_its_book_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = TestApp::new();
+    let (mut window, journal, reopened) = fixed_reader(&mut app, directory.path());
+    window.simulate_keystroke("h");
+    window.update(|view, window, cx| {
+        view.reopen_from_history(1, window, cx);
+        view.reopen_from_history(1, window, cx);
+    });
+    window.read(|view, _| {
+        assert_eq!(view.title, "/books/Book 2.cbz");
+        assert!(!view.history.open);
+    });
+    assert_eq!(reopened.get(), 1);
+    drop(window);
+    journal.close().unwrap();
+}
+
 #[test]
 fn history_rows_paint_from_list_tokens_and_meet_wcag() {
-    use crate::reader::theme::chrome_contrast::{BUILT_INS, contrast, over, theme};
+    use gpui_kit::{Bounds, MouseButton, Quad, ScaledPixels, point};
 
-    for (name, choice) in BUILT_INS {
-        let theme = theme(choice);
+    use crate::reader::theme::{
+        chrome_contrast::{BUILT_INS, contrast, over, theme},
+        paint,
+    };
+
+    // Each token differs from the ink here, so ink painted in place of a token fails.
+    let custom = lt_theme::ThemeSet::load(
+        br##"{"themes":[{"mode":"dark","colors":{"background":"#121417","foreground":"#E6E9EC"},
+        "leafturn":{"osd.background":"#1D2023","list.current.background":"#7FB0FF33",
+        "list.current.indicator":"#7FB0FF","list.focus.border":"#D0A860",
+        "list.hover.background":"#60D0A022","list.pressed.background":"#D060A044"}}]}"##,
+    )
+    .expect("custom row colours pass the lint")
+    .variants()[0]
+        .clone();
+    let mut cases = vec![("Custom", custom)];
+    cases.extend(BUILT_INS.map(|(name, choice)| (name, theme(choice))));
+    for (name, theme) in cases {
+        let colors = RowColors::new(&theme);
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = TestApp::new();
+        let (mut window, journal, _) = fixed_reader(&mut app, directory.path());
+        let muted = window.update(|view, _, cx| {
+            view.appearance.theme = theme.clone();
+            cx.notify();
+            view.appearance.foreground().opacity(alpha::MUTED_TEXT)
+        });
+        assert_eq!(
+            muted,
+            paint(theme.color(ColorToken::OsdForeground)).opacity(alpha::MUTED_TEXT)
+        );
+        window.simulate_keystrokes("h down");
+        window.draw();
+        let (list_top, center, scale) = window.update(|view, window, _| {
+            let bounds = view.history.scroll.0.borrow().base_handle.bounds();
+            (bounds.top(), bounds.center().x, window.scale_factor())
+        });
+        let row_top = |index: usize| list_top + px(ROW_HEIGHT * index as f32);
+        let row_center = |index: usize| point(center, row_top(index) + px(ROW_HEIGHT / 2.0));
+        let row_bounds = |index: usize| {
+            Bounds::new(
+                point(px(0.0), row_top(index)),
+                gpui_kit::size(px(10_000.0), px(ROW_HEIGHT)),
+            )
+            .scale(scale)
+        };
+        // A row's quads: GPUI may paint its fill and its outline as
+        // separate pieces, and its bar and badge lie inside it.
+        let painted = |window: &mut TestAppWindow<ReaderView>, index: usize| -> Vec<Quad> {
+            window.draw();
+            let bounds: Bounds<ScaledPixels> = row_bounds(index);
+            window
+                .update(|_, window, _| window.painted_quads())
+                .into_iter()
+                .filter(|quad| bounds.contains(&quad.bounds.origin))
+                .collect()
+        };
+        let whole = |quad: &&Quad| {
+            (quad.bounds.size.height - px(ROW_HEIGHT).scale(scale))
+                .0
+                .abs()
+                < 0.5
+        };
+        let fills = |quads: &[Quad]| -> Vec<Hsla> {
+            quads
+                .iter()
+                .filter(whole)
+                .filter_map(|quad| quad.background.as_solid())
+                .filter(|fill| fill.a > 0.0)
+                .collect()
+        };
+        let outlines = |quads: &[Quad]| -> Vec<Hsla> {
+            quads
+                .iter()
+                .filter(whole)
+                .filter(|quad| quad.border_color.a > 0.0)
+                .map(|quad| quad.border_color)
+                .collect()
+        };
+
+        // The selected row, under the keyboard cursor of the focused list.
+        window.simulate_mouse_move(row_center(2));
+        let selected = painted(&mut window, 1);
+        assert_eq!(fills(&selected), [colors.current], "{name}");
+        let outline = outlines(&selected);
+        assert!(
+            !outline.is_empty() && outline.iter().all(|color| *color == colors.focus),
+            "{name}: {outline:?}"
+        );
+        let bar = selected
+            .iter()
+            .find(|quad| quad.background.as_solid() == Some(colors.indicator))
+            .expect("the selected row paints its bar");
+        assert_eq!(bar.bounds.size.width, px(3.0).scale(scale), "{name}");
+
+        let hovered = painted(&mut window, 2);
+        assert_eq!(fills(&hovered), [colors.hover], "{name}");
+        assert!(
+            outlines(&hovered).is_empty(),
+            "{name}: only focus outlines a row"
+        );
+
+        // The missing book's badge is outlined in the muted ink.
+        let missing = painted(&mut window, 3);
+        assert!(
+            missing.iter().any(|quad| quad.border_color == muted),
+            "{name}: the badge is outlined in the muted ink"
+        );
+        window.simulate_mouse_move(row_center(3));
+        window.simulate_mouse_down(row_center(3), MouseButton::Left);
+        assert_eq!(fills(&painted(&mut window, 3)), [colors.pressed], "{name}");
+        // Release away from the rows, so nothing is reopened.
+        window.simulate_mouse_up(point(px(20.0), px(150.0)), MouseButton::Left);
+        drop(window);
+        journal.close().unwrap();
+
+        // WCAG 1.4.3 for the names, saved pages and badge labels, and 1.4.11
+        // for the badge outline and the row marks, on every row fill.
         let ink = theme.color(ColorToken::OsdForeground);
         for mode in [
             BackgroundMode::Themed,
@@ -563,8 +769,6 @@ fn history_rows_paint_from_list_tokens_and_meet_wcag() {
                 ("hover fill", fill(ColorToken::ListHoverBackground)),
                 ("pressed fill", fill(ColorToken::ListPressedBackground)),
             ] {
-                // WCAG 1.4.3 for the names, saved pages and badge labels,
-                // and 1.4.11 for the badge outline and the row marks.
                 for (pair, color, opacity, minimum) in [
                     ("book name", ink, 1.0, 4.5),
                     ("saved page and badge", ink, alpha::MUTED_TEXT, 4.5),

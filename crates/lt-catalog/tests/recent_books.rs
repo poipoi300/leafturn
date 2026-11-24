@@ -262,3 +262,32 @@ fn turning_history_off_keeps_the_list_and_adds_nothing() {
     assert!(listed[0].entry.last_access > listed[1].entry.last_access);
     journal.close().unwrap();
 }
+
+#[test]
+fn a_new_report_is_newer_than_every_access_the_library_holds() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("library.sqlite");
+    let [a, b] = ["A.cbz", "B.cbz"].map(|name| directory.path().join(name));
+    // B was read at an instant the clock has not reached, as after the
+    // clock stepped back.
+    let mut catalog = Catalog::open(&database).unwrap();
+    let future = Timestamp(i64::MAX / 2);
+    let b_id = catalog
+        .write(|writer| {
+            let id = writer.native_book(&b)?;
+            writer.set_history(id, Some(future))?;
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(catalog.latest_access().unwrap(), Some(future));
+
+    let journal = Journal::start(catalog, NEVER);
+    journal.handle().record(reading(&a, "001.png"));
+    let listed = journal.handle().recent_books().unwrap();
+    assert_eq!(listed[1].entry.book, b_id);
+    assert_eq!(listed[0].entry.last_access, Timestamp(future.0 + 1));
+    journal.close().unwrap();
+
+    let empty = Catalog::open(&directory.path().join("empty.sqlite")).unwrap();
+    assert_eq!(empty.latest_access().unwrap(), None);
+}

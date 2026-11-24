@@ -50,7 +50,7 @@ impl HistoryHost for RecentBooks {
 }
 
 /// How the panel shows a book the library remembers. A book with a
-/// confirmed path is missing when nothing can be read there now.
+/// confirmed path is missing when nothing is there now.
 fn row(remembered: Remembered) -> RecentBook {
     let Remembered {
         entry,
@@ -62,7 +62,9 @@ fn row(remembered: Remembered) -> RecentBook {
             path,
             confirmed: true,
         } => {
-            let missing = std::fs::metadata(&path).is_err();
+            // Any other failure is the reopen's to report, with its reason.
+            let missing = std::fs::metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
             (Some(path), missing.then_some(Unreachable::Missing))
         }
         // A hint may still name a place inside an archive. Only a resolver

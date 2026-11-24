@@ -15,7 +15,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
@@ -88,7 +88,7 @@ struct Pending {
 }
 
 enum Message {
-    Record(Box<Reading>, Instant, Timestamp),
+    Record(Box<Reading>, Instant),
     Recall(
         PathBuf,
         mpsc::Sender<Result<Option<ReadingMemory>, StoreError>>,
@@ -129,10 +129,6 @@ pub enum JournalError {
 
 struct Shared {
     save_history: AtomicBool,
-    /// The last instant a report was stamped with. Stamps strictly increase,
-    /// so books reported one after another keep that order in history even
-    /// when the clock is coarse or one transaction writes them together.
-    clock: AtomicI64,
     commits: AtomicU64,
     failed_writes: AtomicU64,
     failure: Mutex<Option<String>>,
@@ -159,7 +155,6 @@ impl Journal {
         let (sender, receiver) = mpsc::channel();
         let shared = Arc::new(Shared {
             save_history: AtomicBool::new(config.save_history),
-            clock: AtomicI64::new(i64::MIN),
             commits: AtomicU64::new(0),
             failed_writes: AtomicU64::new(0),
             failure: Mutex::new(None),
@@ -216,25 +211,10 @@ impl JournalHandle {
     /// does not save history.
     pub fn record(&self, reading: Reading) {
         if self.shared.save_history.load(Ordering::Acquire) {
-            let at = self.stamp();
             let _ = self
                 .sender
-                .send(Message::Record(Box::new(reading), Instant::now(), at));
+                .send(Message::Record(Box::new(reading), Instant::now()));
         }
-    }
-
-    /// The current wall-clock instant, or one tick past the last stamp when
-    /// the clock has not moved past it.
-    fn stamp(&self) -> Timestamp {
-        let now = now().0;
-        let previous = self
-            .shared
-            .clock
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |last| {
-                Some(now.max(last.saturating_add(1)))
-            })
-            .expect("the update always stores a value");
-        Timestamp(now.max(previous.saturating_add(1)))
     }
 
     /// Turns writing on or off while the journal runs, as `History.IsSaveHistory`
@@ -357,6 +337,11 @@ fn run(
     shared: &Shared,
 ) -> Result<(), StoreError> {
     let mut pending: HashMap<PathBuf, Pending> = HashMap::new();
+    // Reports are stamped here, in the order they arrive, and every stamp is
+    // past the last one and past every access the library already holds. So
+    // books read one after another keep that order in history when one
+    // transaction writes them together, the clock is coarse or it stepped back.
+    let mut clock = catalog.latest_access()?.map_or(i64::MIN, |latest| latest.0);
     loop {
         // Reports past their deadline are written before more messages are
         // read, so a steady stream of reports cannot starve the ceiling.
@@ -385,7 +370,8 @@ fn run(
                 let _ = done.send(());
             }
             Ok(Message::Record(..)) if !shared.save_history.load(Ordering::Acquire) => {}
-            Ok(Message::Record(reading, at, stamp)) => {
+            Ok(Message::Record(reading, at)) => {
+                clock = self::now().0.max(clock.saturating_add(1));
                 let key = reading.page.root.path.clone();
                 let window = match pending.get(&key) {
                     Some(waiting) => Window {
@@ -402,7 +388,7 @@ fn run(
                     Pending {
                         reading: *reading,
                         window,
-                        at: stamp,
+                        at: Timestamp(clock),
                     },
                 );
             }

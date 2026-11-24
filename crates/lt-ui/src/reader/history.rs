@@ -328,8 +328,7 @@ fn row(
     let mut row = div()
         .id(ElementId::NamedInteger(
             "history-row".into(),
-            // Record IDs are allocated positive and never reused.
-            u64::try_from(book.key).expect("record IDs are positive"),
+            book.key.cast_unsigned(),
         ))
         .role(Role::ListBoxOption)
         .aria_label(book.spoken())
@@ -518,6 +517,11 @@ impl ReaderView {
         let handle = window.window_handle();
         let reader = cx.entity().downgrade();
         cx.defer(move |cx| {
+            // A book opened meanwhile, such as by a second activation of this
+            // row, has replaced this reader; this one no longer asks.
+            if reader.upgrade().is_none() {
+                return;
+            }
             if let Err(error) = host.reopen(&book, handle, cx) {
                 let message = format!("Cannot open {} — {error}", clean(&book.name));
                 // The host refused before it replaced the reader, unless the
@@ -578,6 +582,10 @@ impl ReaderView {
                         }
                     }
                 };
+                if next != index {
+                    // The refusal was about the row the cursor leaves.
+                    history.refusal = None;
+                }
                 history.reveal(next);
                 cx.notify();
             }

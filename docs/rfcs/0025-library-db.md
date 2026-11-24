@@ -91,12 +91,13 @@ delete.
 The thread writes any report past its deadline before it reads another
 message, and a failed write waits out another pause.
 
-A report is stamped when it is made, and that instant is both the history
-access and the memory's observation time. One transaction can write several
-books, so the commit time cannot order them. Stamps strictly increase within
-a process: a report made when the clock has not passed the last stamp takes
-the last stamp plus one tick. Books read one after another therefore keep that
-order however coarse the clock is.
+The writer thread stamps each report as it arrives, and that instant is both
+the history access and the memory's observation time. One transaction can
+write several books, so the commit time cannot order them. Stamps strictly
+increase: a report that arrives before the clock has passed the last stamp,
+or the newest access the library held when the journal started, takes one
+tick more. Books read one after another therefore keep that order however
+coarse the clock is, or if it stepped back.
 
 ## Recent books
 

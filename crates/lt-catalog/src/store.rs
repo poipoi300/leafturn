@@ -269,6 +269,16 @@ impl Catalog {
         Ok(entries)
     }
 
+    /// The most recent access in history, if any book is in it.
+    pub fn latest_access(&self) -> Result<Option<Timestamp>, StoreError> {
+        Ok(self
+            .connection
+            .query_row("SELECT max(last_access) FROM history", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })?
+            .map(Timestamp))
+    }
+
     /// Lists history in the order of [`Self::history`], newest first with
     /// equal instants by ascending book ID, with each book's location, memory
     /// and first origin. Rows are keyed by record identity: a relinked book
