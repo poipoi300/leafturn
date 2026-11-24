@@ -137,5 +137,26 @@ fn thumbnail_default_keeps_aspect_at_the_configured_size() {
     assert!(policy.max_output_bytes() >= u64::try_from(thumbnail.image.as_bytes().len()).unwrap());
     assert_eq!(policy.max_output_bytes(), 256 * 256 * 4);
     assert!(policy.max_scratch_bytes() > policy.max_output_bytes());
-    assert!(thumbnail.resident_bytes() > 256 * 128 * 4);
+    assert_eq!(thumbnail.resident_bytes(), 256 * 128 * 4);
+
+    // The charge covers a square, high-entropy, top-quality thumbnail too.
+    let noise = Bgra8Image::from_fn(600, 600, |x, y| {
+        let h = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
+        h.to_le_bytes()[..3]
+            .try_into()
+            .map_or([0; 4], |[a, b, c]: [u8; 3]| [a, b, c, 255])
+    });
+    let top = ThumbnailPolicy::new(256, 100);
+    let square = render(&noise, top).unwrap();
+    assert!(square.resident_bytes() <= top.max_output_bytes());
+    assert_eq!(square.resident_bytes(), top.max_output_bytes());
+
+    // A page with no pixels has no thumbnail, and says so.
+    let empty = Bgra8Image::from_raw(0, 5, Vec::new());
+    assert!(
+        render(&empty, policy)
+            .unwrap_err()
+            .to_string()
+            .contains("no pixels")
+    );
 }

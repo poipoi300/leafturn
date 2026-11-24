@@ -106,22 +106,56 @@ impl OsThumbnailLocations {
         Self::new(home.as_deref(), xdg.as_deref(), local.as_deref())
     }
 
-    /// Whether `path` is an OS thumbnail store or lies inside one. Paths are
-    /// compared by component, ignoring case where the platform's file systems
-    /// usually do, and symbolic links in the existing part of the path are
-    /// resolved first.
+    /// Whether `path` is an OS thumbnail store or lies inside one. A relative
+    /// path is taken from the current directory, `.` and `..` are folded, and
+    /// symbolic links in the existing part of the path and of each store are
+    /// resolved, so neither a link nor a `..` can disguise a store. Paths are
+    /// compared by component, ignoring case where the platform's file
+    /// systems usually do.
     #[must_use]
     pub fn contains(&self, path: &Path) -> bool {
-        let resolved = resolve_existing(path);
-        [path, resolved.as_path()].into_iter().any(|path| {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let folded = fold_dots(&absolute);
+        let candidates = [
+            resolve_existing(&absolute),
+            resolve_existing(&folded),
+            folded,
+        ];
+        let roots: Vec<PathBuf> = self
+            .roots
+            .iter()
+            .flat_map(|root| {
+                let folded = fold_dots(&std::path::absolute(root).unwrap_or_else(|_| root.clone()));
+                [resolve_existing(&folded), folded]
+            })
+            .collect();
+        candidates.iter().any(|path| {
             path.components().any(|component| match component {
                 Component::Normal(name) => OS_STORE_NAMES
                     .iter()
                     .any(|store| name.eq_ignore_ascii_case(store)),
                 _ => false,
-            }) || self.roots.iter().any(|root| starts_with(path, root))
+            }) || roots.iter().any(|root| starts_with(path, root))
         })
     }
+}
+
+/// Removes `.` and applies `..` to the component before it, without touching
+/// the file system.
+fn fold_dots(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(folded.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                folded.pop();
+            }
+            other => folded.push(other),
+        }
+    }
+    folded
 }
 
 fn starts_with(path: &Path, root: &Path) -> bool {
@@ -140,12 +174,30 @@ fn starts_with(path: &Path, root: &Path) -> bool {
 }
 
 /// Resolves links in the longest existing prefix, so a link that points into
-/// an OS store cannot disguise it. The rest of the path is kept as written.
+/// an OS store cannot disguise it. A link whose target does not exist yet is
+/// followed too, because creating the file would create it there. The rest of
+/// the path is kept as written.
 fn resolve_existing(path: &Path) -> PathBuf {
+    resolve_links(path, 0)
+}
+
+fn resolve_links(path: &Path, depth: u8) -> PathBuf {
+    const MAX_LINKS: u8 = 16;
     let mut tail = Vec::new();
     let mut head = path;
     loop {
-        if let Ok(resolved) = fs::canonicalize(head) {
+        let resolved = match fs::canonicalize(head) {
+            Ok(resolved) => Some(resolved),
+            // A dangling link: its target is where a created file would land.
+            Err(_) if depth < MAX_LINKS => fs::read_link(head).ok().map(|target| {
+                let target = head
+                    .parent()
+                    .map_or(target.clone(), |parent| parent.join(&target));
+                resolve_links(&fold_dots(&target), depth + 1)
+            }),
+            Err(_) => None,
+        };
+        if let Some(resolved) = resolved {
             return tail
                 .iter()
                 .rev()
@@ -172,7 +224,9 @@ pub struct ThumbnailId {
     pub source: [u8; 32],
     /// The occurrence inside the source.
     pub page: [u8; 32],
-    /// The stamp of the source and of the occurrence.
+    /// The stamp of the source alone: it changes for every page at once.
+    pub source_revision: [u8; 32],
+    /// The stamp of the source and of the occurrence's own evidence.
     pub revision: [u8; 32],
     /// Scale and encoding that make the pixels.
     pub generation: u32,
@@ -185,9 +239,11 @@ impl ThumbnailId {
     #[must_use]
     pub fn of(locator: &PageLocator, generation: u32) -> Self {
         let root = &locator.root;
-        let mut revision = Sha256::new();
+        let mut source_revision = Sha256::new();
+        source_revision.update(b"lt-thumbnail-source-revision-v1");
+        hash_stamp(&mut source_revision, &root.stamp);
+        let mut revision = source_revision.clone();
         revision.update(b"lt-thumbnail-revision-v1");
-        hash_stamp(&mut revision, &root.stamp);
         hash_evidence(&mut revision, &locator.occurrence);
         Self {
             source: Sha256::digest(
@@ -199,6 +255,7 @@ impl ThumbnailId {
             )
             .into(),
             page: page_digest(&locator.occurrence.selector),
+            source_revision: source_revision.finalize().into(),
             revision: revision.finalize().into(),
             generation,
         }
@@ -326,13 +383,13 @@ impl ThumbnailCache {
         cap: u64,
         os: &OsThumbnailLocations,
     ) -> Result<Self, ThumbnailCacheError> {
-        if os.contains(dir) {
+        let path = dir.join(FILE_NAME);
+        if os.contains(dir) || os.contains(&path) {
             return Err(ThumbnailCacheError::OsThumbnailLocation(dir.to_owned()));
         }
         fs::create_dir_all(dir)?;
-        let path = dir.join(FILE_NAME);
-        let connection = match open_current(&path) {
-            Ok(connection) => connection,
+        let (connection, bytes, clock) = match open_current(&path) {
+            Ok(opened) => opened,
             Err(Unusable::Foreign) => return Err(ThumbnailCacheError::ForeignDatabase(path)),
             Err(Unusable::Other(error)) => return Err(error),
             Err(Unusable::Disposable) => {
@@ -347,21 +404,16 @@ impl ThumbnailCache {
                     }
                 }
                 match open_current(&path) {
-                    Ok(connection) => connection,
+                    Ok(opened) => opened,
                     Err(Unusable::Other(error)) => return Err(error),
                     Err(_) => return Err(ThumbnailCacheError::ForeignDatabase(path)),
                 }
             }
         };
-        let (bytes, clock): (i64, i64) = connection.query_row(
-            "SELECT COALESCE(SUM(size), 0), COALESCE(MAX(used), 0) FROM thumbnail",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
         Ok(Self {
             inner: Mutex::new(Inner {
                 connection,
-                bytes: u64::try_from(bytes).unwrap_or(0),
+                bytes,
                 clock,
             }),
             cap,
@@ -452,12 +504,14 @@ impl ThumbnailCache {
         let used = inner.tick();
         let transaction = inner.connection.unchecked_transaction()?;
         transaction.execute(
-            "INSERT OR REPLACE INTO thumbnail (source, page, generation, revision, bytes, size, used)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR REPLACE INTO thumbnail
+                 (source, page, generation, source_revision, revision, bytes, size, used)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id.source,
                 id.page,
                 id.generation,
+                id.source_revision,
                 id.revision,
                 jpeg,
                 i64::try_from(size).expect("fits i64"),
@@ -470,13 +524,15 @@ impl ThumbnailCache {
             .saturating_sub(old.map_or(0, |old| u64::try_from(old).unwrap_or(0)))
             + size;
         if inner.bytes > self.cap {
-            inner.evict(self.cap / 100 * RECLAIM_PERCENT)?;
+            // The row just stored is the newest and is never its own victim.
+            inner.evict((self.cap / 100 * RECLAIM_PERCENT).max(size))?;
         }
         Ok(true)
     }
 
-    /// Deletes what any revision other than `current` left for a source. Call
-    /// it when a source is seen to have changed.
+    /// Deletes what any source revision other than `current` left for a
+    /// source, for every page at once. Call it when a source is seen to have
+    /// changed, with the `source_revision` of its new thumbnail ids.
     ///
     /// # Errors
     ///
@@ -486,7 +542,10 @@ impl ThumbnailCache {
         source: &[u8; 32],
         current: &[u8; 32],
     ) -> Result<u64, ThumbnailCacheError> {
-        self.delete_where("source = ?1 AND revision <> ?2", params![source, current])
+        self.delete_where(
+            "source = ?1 AND source_revision <> ?2",
+            params![source, current],
+        )
     }
 
     /// Deletes every thumbnail of a source, for example when it is removed.
@@ -581,7 +640,9 @@ enum Unusable {
     Other(ThumbnailCacheError),
 }
 
-fn open_current(path: &Path) -> Result<Connection, Unusable> {
+/// Opens the file as this cache and totals what it holds. Damage in the
+/// tables, not only in the header, makes the file disposable.
+fn open_current(path: &Path) -> Result<(Connection, u64, i64), Unusable> {
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
@@ -612,7 +673,14 @@ fn open_current(path: &Path) -> Result<Connection, Unusable> {
              PRAGMA trusted_schema = OFF;",
         )
         .map_err(classify)?;
-    Ok(connection)
+    let (bytes, clock): (i64, i64) = connection
+        .query_row(
+            "SELECT COALESCE(SUM(size), 0), COALESCE(MAX(used), 0) FROM thumbnail",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(classify)?;
+    Ok((connection, u64::try_from(bytes).unwrap_or(0), clock))
 }
 
 /// A file that SQLite calls corrupt or not a database is a cache to recreate.
@@ -633,6 +701,7 @@ fn create(connection: &Connection) -> rusqlite::Result<()> {
              source BLOB NOT NULL,
              page BLOB NOT NULL,
              generation INTEGER NOT NULL,
+             source_revision BLOB NOT NULL,
              revision BLOB NOT NULL,
              bytes BLOB NOT NULL,
              size INTEGER NOT NULL,
@@ -640,7 +709,7 @@ fn create(connection: &Connection) -> rusqlite::Result<()> {
              PRIMARY KEY (source, page, generation)
          ) WITHOUT ROWID;
          CREATE INDEX thumbnail_used ON thumbnail (used);
-         CREATE INDEX thumbnail_revision ON thumbnail (source, revision);
+         CREATE INDEX thumbnail_revision ON thumbnail (source, source_revision);
          PRAGMA user_version = {VERSION};"
     ))
 }

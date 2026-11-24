@@ -15,7 +15,7 @@
 use std::{fmt, io::Cursor};
 
 use image::{
-    ExtendedColorType, ImageFormat,
+    ExtendedColorType,
     codecs::jpeg::{JpegDecoder, JpegEncoder},
 };
 
@@ -134,6 +134,8 @@ pub enum ThumbnailError {
     Encode(image::ImageError),
     /// The stored bytes are not a JPEG this policy could have written.
     Decode(image::ImageError),
+    /// The page has no pixels.
+    Empty,
     /// The stored JPEG is larger than any policy allows.
     TooLarge {
         /// Declared width.
@@ -148,6 +150,7 @@ impl fmt::Display for ThumbnailError {
         match self {
             Self::Encode(error) => write!(f, "thumbnail encoding failed: {error}"),
             Self::Decode(error) => write!(f, "stored thumbnail is unreadable: {error}"),
+            Self::Empty => f.write_str("a page with no pixels has no thumbnail"),
             Self::TooLarge { width, height } => {
                 write!(
                     f,
@@ -162,7 +165,7 @@ impl std::error::Error for ThumbnailError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Encode(error) | Self::Decode(error) => Some(error),
-            Self::TooLarge { .. } => None,
+            Self::Empty | Self::TooLarge { .. } => None,
         }
     }
 }
@@ -178,10 +181,13 @@ pub struct Thumbnail {
 }
 
 impl Thumbnail {
-    /// Bytes this thumbnail holds in memory, for the scheduler's charge.
+    /// Bytes the pixels hold in memory, for the scheduler's charge, never
+    /// more than [`ThumbnailPolicy::max_output_bytes`]. Publish the
+    /// [`image`](Self::image) and drop the JPEG once the cache has it: the JPEG
+    /// is only for the disk and is not part of the resident charge.
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
-        u64::try_from(self.image.as_bytes().len() + self.jpeg.len()).expect("fits u64")
+        u64::try_from(self.image.as_bytes().len()).expect("fits u64")
     }
 
     /// Rebuilds a thumbnail from the JPEG a cache stored.
@@ -196,7 +202,7 @@ impl Thumbnail {
         if width.max(height) > MAX_LONG_EDGE {
             return Err(ThumbnailError::TooLarge { width, height });
         }
-        let rgb = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)
+        let rgb = image::DynamicImage::from_decoder(decoder)
             .map_err(ThumbnailError::Decode)?
             .into_rgb8();
         let mut bytes = Vec::with_capacity(byte_len(width, height));
@@ -214,8 +220,11 @@ impl Thumbnail {
 ///
 /// # Errors
 ///
-/// Fails when the JPEG encoder rejects the image.
+/// Fails when the page has no pixels or the JPEG encoder rejects the image.
 pub fn render(source: &Bgra8Image, policy: ThumbnailPolicy) -> Result<Thumbnail, ThumbnailError> {
+    if source.width() == 0 || source.height() == 0 {
+        return Err(ThumbnailError::Empty);
+    }
     let (width, height) = policy.fit(source.width(), source.height());
     let image = scale_flat(source, width, height);
     let mut rgb = Vec::with_capacity(byte_len(width, height) / 4 * 3);

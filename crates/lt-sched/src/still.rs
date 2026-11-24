@@ -659,7 +659,11 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             return false;
         };
         interest.demand = demand.clone();
+        let (device, cpu, bytes) = (interest.work.device, interest.work.cpu, interest.work.bytes);
         self.reconcile_running(row);
+        if self.jobs[row].attempt.is_none() {
+            self.preempt_background(device, cpu, bytes);
+        }
         true
     }
 
@@ -698,7 +702,8 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             self.cancel(subscriber, &key);
             return Subscription::TooLarge;
         }
-        let (device, cpu, foreground) = (work.device, work.cpu, demand.group.foreground());
+        let (device, cpu, bytes, foreground) =
+            (work.device, work.cpu, work.bytes, demand.group.foreground());
         let interest = Interest {
             id: subscriber,
             demand,
@@ -723,7 +728,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             });
         }
         if foreground {
-            self.preempt_background(device, cpu);
+            self.preempt_background(device, cpu, bytes);
         }
         Subscription::Waiting
     }
@@ -732,7 +737,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
     /// CPU or the read slot they hold. Workers check the flag between read
     /// chunks, so the resource returns promptly. Their jobs stay queued
     /// for later. Imminent prefetch is left alone: it serves the next turn.
-    fn preempt_background(&mut self, device: Device, cpu: usize) {
+    fn preempt_background(&mut self, device: Device, cpu: usize, bytes: Bytes) {
         let live = || self.active.values().filter(|running| !running.blocked);
         let cpu_short =
             live().map(|running| running.cpu).sum::<usize>() + cpu > self.limits.workers;
@@ -740,7 +745,15 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             .filter(|running| self.same_reads(running.device, device))
             .count()
             >= self.device_slots(device);
-        if !cpu_short && !read_short {
+        // Executions in flight hold input, scratch and total credit that
+        // eviction cannot return, so a foreground job short of them waits
+        // on the executions unless the background ones stop.
+        let credit_short = bytes.input > self.limits.input - self.input
+            || bytes.scratch > self.limits.scratch - self.scratch
+            || bytes
+                .total()
+                .is_some_and(|total| total > self.limits.bytes - self.reserved);
+        if !cpu_short && !read_short && !credit_short {
             return;
         }
         let preempted: Vec<usize> = self
@@ -751,7 +764,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 job.attempt.is_some_and(|attempt| {
                     let running = &self.active[&attempt];
                     !running.blocked
-                        && (cpu_short || self.same_reads(running.device, device))
+                        && (cpu_short || credit_short || self.same_reads(running.device, device))
                         && job
                             .subscribers
                             .iter()
@@ -828,10 +841,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     || work.bytes.input > self.limits.input - self.input
                     || work.bytes.scratch > self.limits.scratch - self.scratch
                     || demand.earliest > now
-                    || !demand
-                        .after
-                        .iter()
-                        .all(|key| self.cache_index.contains_key(key))
+                    || !demand.after.iter().all(|key| self.is_resident(key))
                     || (!demand.group.foreground()
                         && (occupied + work.cpu == self.limits.workers
                             || (matches!(work.device, Device::Local(_)) && reads != 0)))
@@ -853,7 +863,14 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             let bytes = interest.work.bytes;
             let keep = interest.demand.after.clone();
             let speculative = !group.foreground();
-            if !self.make_room(bytes, speculative, &keep) {
+            // A thumbnail waits for room. It never evicts a decoded page or
+            // imminent prefetch to start.
+            let admitted = if group == Group::Background {
+                self.shortage(bytes, true) == (0, 0, 0)
+            } else {
+                self.make_room(bytes, speculative, &keep)
+            };
+            if !admitted {
                 continue;
             }
             let attempt = Attempt(self.next_serial());
@@ -915,10 +932,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     !self.is_quarantined(interest.work.device)
                         && demand.group.foreground()
                         && demand.earliest <= now
-                        && demand
-                            .after
-                            .iter()
-                            .all(|key| self.cache_index.contains_key(key))
+                        && demand.after.iter().all(|key| self.is_resident(key))
                 })
         })?;
         let stuck: Vec<bool> = self.jobs[row]
@@ -1263,14 +1277,16 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         job
     }
 
-    fn make_room(&mut self, bytes: Bytes, speculative: bool, keep: &[K]) -> bool {
+    /// Bytes an execution is short of the shared pools, and of the prefetch
+    /// allowance when it is speculative. `total` and `output` are the two
+    /// shortages whose larger one eviction must cover.
+    fn shortage(&self, bytes: Bytes, speculative: bool) -> (u64, u64, u64) {
         let total_short = bytes
             .reserved()
             .saturating_sub(self.limits.bytes - self.charged_bytes());
         let output_short = bytes
             .output
             .saturating_sub(self.limits.decoded - self.resident - self.output);
-        let required = total_short.max(output_short);
         let prefetch_short = if speculative {
             bytes
                 .reserved()
@@ -1278,6 +1294,12 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         } else {
             0
         };
+        (total_short, output_short, prefetch_short)
+    }
+
+    fn make_room(&mut self, bytes: Bytes, speculative: bool, keep: &[K]) -> bool {
+        let (total_short, output_short, prefetch_short) = self.shortage(bytes, speculative);
+        let required = total_short.max(output_short);
         if required == 0 && prefetch_short == 0 {
             return true;
         }
@@ -1318,7 +1340,14 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 .filter(|(_, entry)| {
                     evictable(entry) && (reclaimed_prefetch >= prefetch_short || entry.speculative)
                 })
-                .min_by_key(|(_, entry)| (entry.tier(), Reverse(entry.distance), entry.touched))
+                .min_by_key(|(_, entry)| {
+                    (
+                        !entry.stale,
+                        entry.tier(),
+                        Reverse(entry.distance),
+                        entry.touched,
+                    )
+                })
             else {
                 break;
             };
@@ -1372,7 +1401,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         if bytes > self.limits.background || self.limits.background_entries == 0 {
             return false;
         }
-        while self.background_resident + bytes > self.limits.background
+        while self.background_resident > self.limits.background - bytes
             || self.background_count >= self.limits.background_entries
         {
             if !self.evict_background() {

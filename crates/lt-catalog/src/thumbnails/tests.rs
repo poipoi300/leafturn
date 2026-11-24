@@ -26,8 +26,11 @@ fn locator(path: &str, size: u64, member: &str) -> PageLocator {
                 raw_name: Arc::from(member.as_bytes()),
                 duplicate: 0,
             },
+            // Each page has evidence of its own, as archive members do.
             evidence: PageEvidence::Member {
-                size: Some(10),
+                size: Some(
+                    10 + u64::try_from(member.len()).unwrap() + u64::from(member.as_bytes()[0]),
+                ),
                 digest: None,
             },
         },
@@ -70,14 +73,21 @@ fn thumbnails_round_trip_and_follow_the_revision() {
 
     // Eager invalidation deletes what other revisions left for a source and
     // keeps the current one and other sources.
-    let stale = ThumbnailId::of(&locator("/books/a.cbz", 100, "2.jpg"), 7);
+    let stale = ThumbnailId::of(&locator("/books/a.cbz", 100, "3.jpg"), 7);
     cache.put(&stale, b"stale").unwrap();
     cache.put(&book_b, b"elsewhere").unwrap();
-    let removed = cache.invalidate_source(&new.source, &new.revision).unwrap();
+    // A sibling page of the current revision has evidence of its own and stays.
+    assert_ne!(page2.revision, new.revision);
+    assert_eq!(page2.source_revision, new.source_revision);
+    cache.put(&page2, b"sibling").unwrap();
+    let removed = cache
+        .invalidate_source(&new.source, &new.source_revision)
+        .unwrap();
     assert_eq!(removed, 1);
     assert!(cache.get(&new).unwrap().is_some());
+    assert!(cache.get(&page2).unwrap().is_some());
     assert!(cache.get(&book_b).unwrap().is_some());
-    assert_eq!(cache.forget_source(&new.source).unwrap(), 2);
+    assert_eq!(cache.forget_source(&new.source).unwrap(), 3);
     assert_eq!(cache.stats().unwrap().entries, 1);
     assert_eq!(cache.clear().unwrap(), 1);
     assert_eq!(
@@ -274,4 +284,96 @@ fn a_cache_directory_beside_the_library_never_touches_it() {
     assert_ne!(dir.path().join(FILE_NAME), library_path);
     assert_eq!(fs::read(&library_path).unwrap(), before);
     assert!(library.book(book).unwrap().is_some());
+}
+
+#[test]
+fn a_thumbnail_that_fits_only_after_evicting_the_rest_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = 100 + ROW_OVERHEAD;
+    let big = 880 + ROW_OVERHEAD;
+    let cache = open(dir.path(), 1200);
+    let first = ThumbnailId::of(&locator("/books/a.cbz", 1, "a"), 1);
+    let second = ThumbnailId::of(&locator("/books/a.cbz", 1, "b"), 1);
+    cache.put(&first, &[0; 100]).unwrap();
+    // Over the cap, and over 85% of it alone: only the new row can remain.
+    assert!(cache.put(&second, &[0; 880]).unwrap());
+    assert!(cache.get(&first).unwrap().is_none());
+    assert_eq!(
+        cache.get(&second).unwrap().map(|bytes| bytes.len()),
+        Some(880)
+    );
+    assert_eq!(cache.stats().unwrap().bytes, big);
+    assert!(big > small);
+}
+
+#[test]
+fn damage_inside_the_tables_makes_the_cache_disposable() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7);
+    {
+        let cache = open(dir.path(), GIB);
+        for n in 0..40 {
+            cache
+                .put(
+                    &ThumbnailId::of(&locator("/books/a.cbz", 100, &format!("{n}.jpg")), 7),
+                    &[7; 3000],
+                )
+                .unwrap();
+        }
+    }
+    // Keep the header page and wreck the rest, as a torn write would.
+    let path = dir.path().join(FILE_NAME);
+    let mut bytes = fs::read(&path).unwrap();
+    for byte in &mut bytes[4096..] {
+        *byte = 0xA5;
+    }
+    fs::write(&path, bytes).unwrap();
+    let cache = open(dir.path(), GIB);
+    assert_eq!(cache.get(&id).unwrap(), None);
+    assert!(cache.put(&id, b"fresh").unwrap());
+}
+
+#[test]
+fn dots_relative_paths_and_a_linked_file_do_not_hide_an_os_store() {
+    let root = tempfile::tempdir().unwrap();
+    let os = OsThumbnailLocations::new(Some(root.path()), None, None);
+    let store = root.path().join(".cache").join("thumbnails");
+    let mine = root.path().join(".cache").join("leafturn");
+    fs::create_dir_all(&mine).unwrap();
+
+    // `..` folds into the store.
+    assert!(os.contains(&mine.join("..").join("thumbnails")));
+    assert!(os.contains(&mine.join(".").join("..").join("thumbnails").join("large")));
+    assert!(!os.contains(&mine.join("..").join("leafturn")));
+    // A relative path is taken from the working directory.
+    let relative = Path::new("a-private-directory-that-is-not-a-store");
+    assert!(!os.contains(relative));
+    let from_here =
+        OsThumbnailLocations::new(std::env::current_dir().unwrap().parent(), None, None);
+    assert!(
+        !from_here.contains(relative)
+            || from_here.contains(&std::path::absolute(relative).unwrap())
+    );
+    let error = ThumbnailCache::open(&mine.join("..").join("thumbnails").join("x"), GIB, &os)
+        .err()
+        .unwrap();
+    assert!(matches!(error, ThumbnailCacheError::OsThumbnailLocation(_)));
+    assert!(!store.exists());
+
+    // A store reached through a link in the root itself is still a store.
+    #[cfg(unix)]
+    {
+        let real_home = tempfile::tempdir().unwrap();
+        let home_link = root.path().join("home-link");
+        std::os::unix::fs::symlink(real_home.path(), &home_link).unwrap();
+        let linked = OsThumbnailLocations::new(Some(&home_link), None, None);
+        assert!(linked.contains(&real_home.path().join(".cache").join("thumbnails")));
+
+        // The cache file may itself be a link into a store.
+        fs::create_dir_all(&store).unwrap();
+        let file = mine.join(FILE_NAME);
+        std::os::unix::fs::symlink(store.join("cache.sqlite"), &file).unwrap();
+        assert!(ThumbnailCache::open(&mine, GIB, &os).is_err());
+        assert!(!store.join("cache.sqlite").exists());
+    }
 }

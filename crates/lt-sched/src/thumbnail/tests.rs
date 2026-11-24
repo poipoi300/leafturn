@@ -136,6 +136,7 @@ fn thumbnail_demand_is_coalesced_bounded_and_cannot_delay_a_foreground_turn() {
     memory_is_bounded_and_the_decode_pool_is_untouched();
     decodes_are_reused_before_a_page_is_decoded_again();
     late_results_and_revision_changes_are_dropped();
+    pools_stay_isolated_and_credit_pressure_preempts();
 }
 
 fn coalesced_across_concurrent_subscribers() {
@@ -670,4 +671,126 @@ fn late_results_and_revision_changes_are_dropped() {
         "{other:?} outlives the stale page"
     );
     assert!(table.is_resident(&thumb(1, 5, 2)) && table.is_resident(&thumb(1, 8, 2)));
+}
+
+fn pools_stay_isolated_and_credit_pressure_preempts() {
+    let (reader, window) = (subscriber(1, 1), subscriber(2, 1));
+
+    // A thumbnail waits for room rather than evicting a decoded page.
+    let tight = Limits {
+        decoded: 4 * MIB + MIB / 2,
+        ..Limits::default()
+    };
+    let mut table = Table::new(tight);
+    table.advance(reader);
+    table.advance(window);
+    page(
+        &mut table,
+        reader,
+        1,
+        Group::VisiblePreview,
+        Device::Memory,
+        1,
+    );
+    let shown = table.dispatch(ms(1)).expect("page");
+    finish(&mut table, &shown, 4 * MIB);
+    ask(&mut table, window, thumb(1, 1, 1), 1, Device::Memory);
+    assert!(table.dispatch(ms(2)).is_none(), "no room without eviction");
+    assert!(table.is_resident(&Id::Page(1)));
+
+    // Scratch held by a thumbnail's decode is given back to a turn that needs it.
+    let mut table = Table::new(Limits::default());
+    table.advance(reader);
+    table.advance(window);
+    let decode = Source::<u32>::Decode(DecodeCost {
+        input: MIB,
+        scratch: 100 * MIB,
+        output: 0,
+    });
+    request(
+        &mut table,
+        window,
+        thumb(1, 1, 1),
+        visible(1),
+        work(0, &decode, (Device::Memory, Device::Memory), SCALE),
+    );
+    let thumbnail = table
+        .dispatch(ms(1))
+        .expect("the decode fits the prefetch allowance");
+    let big_page = |number, group| {
+        (
+            number,
+            Demand {
+                group,
+                deadline: ms(1),
+                earliest: Duration::ZERO,
+                after: Vec::new(),
+                distance: 0,
+            },
+            Work {
+                data: number,
+                device: Device::Memory,
+                service: 1,
+                cpu: 1,
+                bytes: Bytes {
+                    input: MIB,
+                    scratch: 60 * MIB,
+                    output: 4 * MIB,
+                },
+            },
+        )
+    };
+    let (number, queued, job) = big_page(7, Group::Imminent);
+    table.subscribe(reader, Id::Page(number), queued, job);
+    assert!(
+        table.dispatch(ms(2)).is_none(),
+        "scratch is short while the thumbnail decodes"
+    );
+    assert!(!cancelled(&thumbnail), "imminent prefetch does not preempt");
+    let (_, promoted, _) = big_page(7, Group::VisiblePreview);
+    assert!(table.promote_waiting(reader, &Id::Page(7), &promoted));
+    assert!(
+        cancelled(&thumbnail),
+        "promoting the turn takes the scratch back"
+    );
+    table.complete(thumbnail.attempt, ms(3), None);
+    assert_eq!(
+        table.dispatch(ms(3)).expect("the turn runs").key,
+        Id::Page(7)
+    );
+
+    // A page invalidated while leased is evicted first once released, ahead
+    // of a valid page that was used longer ago.
+    let two_pages = Limits {
+        decoded: 10 * MIB,
+        ..Limits::default()
+    };
+    let mut table = Table::new(two_pages);
+    table.advance(reader);
+    for number in [1, 2] {
+        page(
+            &mut table,
+            reader,
+            number,
+            Group::VisiblePreview,
+            Device::Memory,
+            1,
+        );
+        let shown = table.dispatch(ms(1)).expect("page");
+        finish(&mut table, &shown, 4 * MIB);
+    }
+    let held = table.peek(&Id::Page(2)).expect("resident");
+    table.invalidate(|id| *id == Id::Page(2));
+    drop(held);
+    page(
+        &mut table,
+        reader,
+        3,
+        Group::VisiblePreview,
+        Device::Memory,
+        1,
+    );
+    table.dispatch(ms(2)).expect("room is made");
+    assert!(table.is_resident(&Id::Page(1)));
+    assert!(!table.is_resident(&Id::Page(2)));
 }
