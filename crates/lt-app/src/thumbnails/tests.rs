@@ -6,12 +6,12 @@ use std::{
 
 use lt_catalog::thumbnails::ThumbnailId;
 use lt_core::page_order::PageHandle;
-use lt_format_host::still::StillPolicy;
+use lt_format_host::{book::BookError, still::StillPolicy};
 use lt_raster::{image::Bgra8Image, thumbnail::ThumbnailPolicy};
 use lt_sched::{still::Limits, thumbnail::ThumbnailBudget};
 use lt_ui::reader::{DecodeCredit, DecodeFailure, Quality, ThumbnailSource as _};
 
-use super::{BookThumbnails, open_cache};
+use super::{BookThumbnails, Reserved, open_cache};
 use crate::{MIB, OpenOptions, open, still_version, stills};
 
 fn fixture(name: &str) -> PathBuf {
@@ -87,6 +87,24 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
         assert_eq!(retry.work.bytes.input, more.input);
         assert_eq!(Some(retry.work.bytes.scratch), more.scratch);
         assert_eq!(retry.key, job.key);
+
+        // A page that needs more input before any scratch was learned is
+        // fitted again; under low memory the first attempt's guess would not
+        // fit beside it.
+        let input = DecodeCredit {
+            input: job.work.bytes.input + 16 * MIB,
+            scratch: None,
+        };
+        let guess = input.input + job.work.bytes.scratch + job.work.bytes.output;
+        assert_eq!(guess > limits.prefetch, limits == Limits::low_memory());
+        let retry = source
+            .job(pages[0], ThumbnailPolicy::default(), Some(input), limits)
+            .unwrap();
+        assert_eq!(retry.work.bytes.input, input.input);
+        assert!(
+            retry.work.bytes.total().unwrap() <= limits.prefetch,
+            "{limits:?}"
+        );
     }
 
     for &page in &pages {
@@ -133,4 +151,53 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
         ..source
     };
     assert!(run(&uncached, pages[1]).is_ok());
+}
+
+#[test]
+fn a_shortfall_carries_only_what_the_page_asked_for() {
+    let credit = |failure| match failure {
+        DecodeFailure::Credit { bytes, .. } => bytes,
+        other => panic!("expected a credit, got {other:?}"),
+    };
+    let guessed = Reserved {
+        learned: DecodeCredit {
+            input: MIB,
+            scratch: None,
+        },
+        total: 20 * MIB,
+        workspace: 10 * MIB,
+    };
+    assert_eq!(
+        credit(guessed.shortfall(BookError::InputRequired(3 * MIB))),
+        DecodeCredit {
+            input: 3 * MIB,
+            scratch: None,
+        }
+    );
+    // The scratch total grows by what the decoder lacked.
+    assert_eq!(
+        credit(guessed.shortfall(BookError::ScratchRequired(12 * MIB))),
+        DecodeCredit {
+            input: MIB,
+            scratch: Some(22 * MIB),
+        }
+    );
+    let learned = Reserved {
+        learned: DecodeCredit {
+            input: MIB,
+            scratch: Some(20 * MIB),
+        },
+        ..guessed
+    };
+    assert_eq!(
+        credit(learned.shortfall(BookError::InputRequired(3 * MIB))),
+        DecodeCredit {
+            input: 3 * MIB,
+            scratch: Some(20 * MIB),
+        }
+    );
+    assert!(matches!(
+        guessed.shortfall(BookError::Changed),
+        DecodeFailure::Page(_)
+    ));
 }

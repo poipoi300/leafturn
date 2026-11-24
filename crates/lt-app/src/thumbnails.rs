@@ -98,19 +98,25 @@ impl ThumbnailSource for BookThumbnails {
         // The scheduler charges the decoded preview and the scaler to scratch
         // beside the decoder's workspace, and a credit names that total.
         let beyond = PREVIEW_OUTPUT + scale.scratch;
-        let scratch = match credit.and_then(|credit| credit.scratch) {
+        let learned = DecodeCredit {
+            input,
+            scratch: credit.and_then(|credit| credit.scratch),
+        };
+        let scratch = match learned.scratch {
             Some(total) => total.saturating_sub(beyond),
             // A first attempt fits background work's share, as a prefetch
             // does, and asks for more only when the page needs it.
             None => limits
                 .prefetch
                 .saturating_sub(input + beyond + scale.output)
-                .min(PREVIEW_SCRATCH.min(limits.scratch)),
+                .min(PREVIEW_SCRATCH)
+                .min(limits.scratch.saturating_sub(beyond)),
         }
         .max(STAGING_BYTES);
-        let reserved = DecodeCredit {
-            input,
-            scratch: Some(scratch + beyond),
+        let reserved = Reserved {
+            learned,
+            total: scratch + beyond,
+            workspace: scratch - STAGING_BYTES,
         };
         let root = decode.root();
         let volume = root.stamp.id.map_or(0, |id| id.volume);
@@ -135,7 +141,7 @@ impl ThumbnailSource for BookThumbnails {
                 reserved: input,
                 required: codec_input_credit,
             }),
-            scratch: scratch - STAGING_BYTES,
+            scratch: reserved.workspace,
             frame: PREVIEW_FRAME,
         };
         // A stored thumbnail is found only by reading the cache, which is the
@@ -191,19 +197,51 @@ fn recall(cache: &ThumbnailCache, id: &ThumbnailId) -> Option<lt_raster::image::
     }
 }
 
+/// What one attempt holds, in the scheduler's terms.
+#[derive(Clone, Copy, Debug)]
+struct Reserved {
+    /// The input, and the scratch total a page has asked for before. A first
+    /// attempt's scratch is a guess, so it is not learned.
+    learned: DecodeCredit,
+    /// The scratch total held: the decoder's workspace with the rest.
+    total: u64,
+    /// The decoder's share of `total`.
+    workspace: u64,
+}
+
+impl Reserved {
+    /// The credit a shortfall asks for. Only what the page has asked for is
+    /// carried, so a larger input leaves an unlearned scratch to be fitted
+    /// again.
+    fn shortfall(self, error: BookError) -> DecodeFailure {
+        let bytes = match error {
+            BookError::InputRequired(required) => DecodeCredit {
+                input: required,
+                ..self.learned
+            },
+            BookError::ScratchRequired(required) => DecodeCredit {
+                scratch: Some(self.total - self.workspace + required),
+                ..self.learned
+            },
+            _ => return DecodeFailure::Page(error.to_string()),
+        };
+        DecodeFailure::Credit {
+            bytes,
+            error: error.to_string(),
+        }
+    }
+}
+
 /// Decodes the page's preview and scales it into a thumbnail. A shortfall
-/// asks for credit in the scheduler's terms: the input, and the scratch total
-/// of `reserved`, which holds the decoder's workspace with the rest.
+/// asks for credit (`Reserved::shortfall`).
 fn make(
     decode: &lt_format_host::book::PageDecode,
     still: &StillPolicy,
     budget: DecodeBudget,
-    reserved: DecodeCredit,
+    reserved: Reserved,
     policy: ThumbnailPolicy,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Thumbnail, DecodeFailure> {
-    let total = reserved.scratch.unwrap_or_default();
-    let workspace = budget.scratch;
     let page = decode
         .decode(
             &mut stills(still.clone()),
@@ -211,24 +249,7 @@ fn make(
             budget,
             cancelled,
         )
-        .map_err(|error| match error {
-            // The scratch learned so far is kept for the next attempt.
-            BookError::InputRequired(required) => DecodeFailure::Credit {
-                bytes: DecodeCredit {
-                    input: required,
-                    ..reserved
-                },
-                error: error.to_string(),
-            },
-            BookError::ScratchRequired(required) => DecodeFailure::Credit {
-                bytes: DecodeCredit {
-                    scratch: Some(total - workspace + required),
-                    ..reserved
-                },
-                error: error.to_string(),
-            },
-            _ => DecodeFailure::Page(error.to_string()),
-        })?;
+        .map_err(|error| reserved.shortfall(error))?;
     let frame = page.frame;
     if frame.shape.format != PixelFormat::Rgba8 {
         return Err(DecodeFailure::Page("Unsupported pixel format".into()));
