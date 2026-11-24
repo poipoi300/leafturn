@@ -5,7 +5,9 @@ with keyboard focus on the **System** icon of the theme toggle. The checked
 theme is a filled ink tile with its icon in the surface colour. The toolbar
 holds the title and position, the theme toggle, the page order, **Pages** and
 **Settings**; the canvas is chosen in the settings window or with
-`view.background.set` (#94). The reader starts in Dark, NeeView's default
+`view.background.set` (#94). The page slider (#44) runs along the bottom, as
+NeeView shows it by default. The sample book reads right to left, so its
+first page puts the thumb at the right end, beside the page number. The reader starts in Dark, NeeView's default
 `Theme.ThemeType`. **T** then moves to System and Light. The private sway has
 no desktop portal, so GPUI reports a light OS appearance and System paints
 the light theme.
@@ -73,6 +75,9 @@ them as ink opacities:
 | Keyboard focus | 2 px outline | 0.60 | 0.50 | 0.60 |
 | Hover | fill | 0.06 | 0.06 | 0.14 |
 | Pressed | fill | 0.12 | 0.12 | 0.26 |
+
+The page slider paints its thumb, focus outline and track fills from the
+same tokens; RFC 92 lists them.
 
 The current page's name is also medium weight. The resolver rejects a theme
 whose bar or focus outline falls below 3:1 on the surface. The

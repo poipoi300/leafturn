@@ -168,8 +168,8 @@ impl ReaderView {
             FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage, NextOnePage, NextPage,
             NextScrollPage, OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage,
             PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight,
-            SetBackground, SortPagesByEntry, SortPagesByName, TogglePageList, TogglePageSort,
-            ZoomIn, ZoomOut,
+            SetBackground, SortPagesByEntry, SortPagesByName, TogglePageList, TogglePageSlider,
+            TogglePageSort, ZoomIn, ZoomOut,
         };
         match command.id() {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -200,6 +200,7 @@ impl ReaderView {
                 self.dispatch_sort(command, window, cx)
             }
             TogglePageList => self.dispatch_page_list(command, window, cx),
+            TogglePageSlider => self.dispatch_page_slider(command, window, cx),
             JumpPage => self.dispatch_jump(command, window, cx),
             SetBackground => self.dispatch_background(command, cx),
             OpenSettings => self.dispatch_settings(command, window, cx),

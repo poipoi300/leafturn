@@ -1289,8 +1289,8 @@ source = "NeeView/Command/Commands/ToggleVisiblePageSliderCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle slider: Toggle visible / hide of the slider."
-tests = []
+expected = "Toggle slider: Toggle visible / hide of the slider. The command shows, hides or toggles the slider, reports its checked state to the registry and returns the keyboard to the page when it hides a focused slider. Its state is not saved yet (#126). The Windows reference replay remains pending."
+tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions"]
 
 [rows.defaults]
 group = "Window"
@@ -1306,7 +1306,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleHidePageSlider"
@@ -2748,8 +2747,8 @@ source = "NeeView/Command/Commands/JumpPageCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Jump page: Enter the page number and move. List activation dispatches the one-based command and returns focus to the reader. The Windows reference replay remains pending."
-tests = ["test:lt-ui::registered_jump_uses_one_based_positions_and_keeps_book_bounds", "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns"]
+expected = "Jump page: Enter the page number and move. List activation and the page slider dispatch the one-based command, and the reader keeps the keyboard. A burst of jumps decodes only the last, and a frame for a jump that a later command replaced is never shown. The Windows reference replay remains pending."
+tests = ["test:lt-ui::registered_jump_uses_one_based_positions_and_keeps_book_bounds", "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns", "test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions", "test:lt-ui::rapid_page_scrubbing_publishes_only_the_committed_revision"]
 
 [rows.defaults]
 group = "Move"
@@ -2900,7 +2899,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "First page and Last page move to the ends of the book. Ctrl+Right and Ctrl+Left are the preset's shortcuts and are named by screen edge, so in the default preset Ctrl+Right is the first page of a right-to-left book and a left-to-right book runs the partner command (`Command.IsReversePageMove`). Leafturn adds Home and End, which name the ends of the book and never reverse, and a held key runs once."
-tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
+tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands", "test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions"]
 
 [rows.defaults]
 group = "Move"
@@ -2925,7 +2924,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "First page and Last page move to the ends of the book. Ctrl+Right and Ctrl+Left are the preset's shortcuts and are named by screen edge, so in the default preset Ctrl+Right is the first page of a right-to-left book and a left-to-right book runs the partner command (`Command.IsReversePageMove`). Leafturn adds Home and End, which name the ends of the book and never reverse, and a held key runs once."
-tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
+tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands", "test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions"]
 
 [rows.defaults]
 group = "Move"
@@ -25876,8 +25875,8 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "The page slider scrubs through the open book and shows the page number according to its index layout."
-tests = []
+expected = "The page slider scrubs through the open book and shows the page number according to its index layout. The slider is a bar below the canvas, shown by default as `Slider.IsEnabled` is, with the page number at its right as the default `SliderIndexLayout` places it. It follows the default `SyncBookReadDirection`, so a right-to-left book starts at the right end, and it stands on the first page of a spread as NeeView's slider value does. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`; the thumb shows the page asked for while the canvas keeps its last frame. The remaining `Slider` settings (#126) and the Windows reference replay are pending."
+tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions", "test:lt-ui::rapid_page_scrubbing_publishes_only_the_committed_revision", "test:lt-ui::page_slider_colours_come_from_theme_tokens_and_meet_wcag"]
 
 [rows.defaults]
 side_panel = false
@@ -25886,7 +25885,6 @@ side_panel = false
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "panel.MenuBar"
