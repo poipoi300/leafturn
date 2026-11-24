@@ -4840,8 +4840,8 @@ source = "NeeView/Command/Commands/OpenOptionsWindowCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Open settings window: Open the settings window. Registered as `app.settings`, from the toolbar and Ctrl+, (Cmd+, on macOS), where upstream binds no key. The window holds the native settings, generated from one catalogue and searchable by Leafturn and NeeView names; upstream's other pages arrive with their settings."
-tests = ["test:lt-command::reading_command_roster_uses_unique_typed_ids", "test:lt-ui::the_shortcut_toolbar_and_command_open_one_settings_window", "test:lt-ui::settings_window_is_keyboard_navigable_with_accessible_names"]
+expected = "Open settings window: Open the settings window. Registered as `app.settings`, from the toolbar and Ctrl+, (Cmd+, on macOS), where upstream binds no key. The window holds the native settings, generated from one catalogue and searchable by Leafturn and NeeView names; upstream's other pages arrive with their settings. Its Shortcuts page stands in for upstream's command list: it lists every command's keyboard and mouse shortcuts, finds a command by name or by key, records and removes bindings with explicit conflict resolution, resets one command or all, and saves the changes sparsely to `keymap.toml` (RFC 95). Touch and mouse-gesture editing wait for those inputs."
+tests = ["test:lt-command::reading_command_roster_uses_unique_typed_ids", "test:lt-ui::the_shortcut_toolbar_and_command_open_one_settings_window", "test:lt-ui::settings_window_is_keyboard_navigable_with_accessible_names", "test:lt-ui::shortcut_editor_rebinds_a_command_and_reports_conflicts"]
 
 [rows.defaults]
 group = "Other"
@@ -5695,8 +5695,8 @@ source = "NeeView/Command/CommandTable.cs"
 tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Resetting bindings with input scheme `TypeA` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`. The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features."
-tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::every_preset_parses_and_binds_no_trigger_twice", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
+expected = "Resetting bindings with input scheme `TypeA` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`. The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features. The user's shortcut changes sit on top of the scheme in `keymap.toml`, which holds only what differs from it."
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::every_preset_parses_and_binds_no_trigger_twice", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-input::keymap_overrides_round_trip_sparsely_over_presets", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 shortcuts = {}
@@ -5712,8 +5712,8 @@ source = "NeeView/Command/CommandTable.cs"
 tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Resetting bindings with input scheme `TypeB` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`. The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features."
-tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::every_preset_parses_and_binds_no_trigger_twice", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
+expected = "Resetting bindings with input scheme `TypeB` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`. The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features. The user's shortcut changes sit on top of the scheme in `keymap.toml`, which holds only what differs from it."
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::every_preset_parses_and_binds_no_trigger_twice", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-input::keymap_overrides_round_trip_sparsely_over_presets", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 shortcuts = { NextPage = "Left,WheelDown", NextScrollPage = "", OpenContextMenu = "RightClick", PrevPage = "Right,WheelUp", PrevScrollPage = "" }
@@ -5729,8 +5729,8 @@ source = "NeeView/Command/CommandTable.cs"
 tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Resetting bindings with input scheme `TypeC` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`. The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features."
-tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::every_preset_parses_and_binds_no_trigger_twice", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
+expected = "Resetting bindings with input scheme `TypeC` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`. The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features. The user's shortcut changes sit on top of the scheme in `keymap.toml`, which holds only what differs from it."
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::every_preset_parses_and_binds_no_trigger_twice", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-input::keymap_overrides_round_trip_sparsely_over_presets", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 shortcuts = { NextPage = "Left,LeftClick", NextScrollPage = "", PrevPage = "Right,RightClick", PrevScrollPage = "", ViewScrollDown = "WheelDown", ViewScrollUp = "WheelUp" }
@@ -17741,8 +17741,8 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.PresetInputScheme` (InputScheme) selects the default keyboard, mouse and wheel bindings: Type A clicks and scrolls, Type B turns with the wheel and Type C turns with either click and pans with the wheel. Upstream default `TypeA`. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
-tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
+expected = "`Config.Command.PresetInputScheme` (InputScheme) selects the default keyboard, mouse and wheel bindings: Type A clicks and scrolls, Type B turns with the wheel and Type C turns with either click and pans with the wheel. Upstream default `TypeA`. Phase 1 reads it from the `Command` table of `keymap.toml`, which the shortcut editor writes with the user's changes to that preset; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-input::keymap_overrides_round_trip_sparsely_over_presets", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 default = "TypeA"
@@ -17759,8 +17759,8 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.PresetPageReadOrder` (PageReadOrder) is the reading direction the default shortcuts assume, and the direction a book must have for them to run as bound. Upstream default `RightToLeft`; `LeftToRight` swaps each command pair's shortcuts (`cmdpreset.PageReadOrder.LeftToRight`). Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
-tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
+expected = "`Config.Command.PresetPageReadOrder` (PageReadOrder) is the reading direction the default shortcuts assume, and the direction a book must have for them to run as bound. Upstream default `RightToLeft`; `LeftToRight` swaps each command pair's shortcuts (`cmdpreset.PageReadOrder.LeftToRight`). Phase 1 reads it from the `Command` table of `keymap.toml`, which the shortcut editor writes with the user's changes to that preset; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::keymap_overrides_round_trip_sparsely_over_presets", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 default = "RightToLeft"

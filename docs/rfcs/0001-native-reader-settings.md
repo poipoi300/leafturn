@@ -193,6 +193,10 @@ current contents and saves sparsely. Values edited elsewhere survive, and a
 value returned to its default leaves the file. Without `--settings`, edits
 last for the session.
 
+The window's last page, Shortcuts, is not part of the catalogue. It edits the
+keymap, which [RFC 95](0095-keymap-file.md) saves to `keymap.toml` beside
+this file, and the window's search also filters it.
+
 ## Validation and recovery
 
 Report syntax errors, unsupported versions and default sources, unknown keys,

@@ -96,6 +96,9 @@ unbinds it. The saved difference names the preset it is from. A trigger a user
 binds beats the same trigger on a default, and the shortcut editor
 ([#95](https://github.com/poipoi300/leafturn/issues/95)) lists the pairs
 the keymap reports as conflicts.
+[RFC 95](0095-keymap-file.md) saves that difference as `keymap.toml` and
+defines the editor, which never moves a trigger between commands without an
+explicit choice.
 
 ## Phase 1 roster
 
