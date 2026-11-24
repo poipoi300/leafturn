@@ -11,7 +11,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Toggled,
     WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
     component::Theme as KitTheme,
-    component::input::{Input, InputEvent, InputState},
+    component::input::{Enter, Escape, Input, InputEvent, InputState},
     div, px, size, transparent_black,
 };
 use lt_input::{Key, Modifiers, Trigger};
@@ -20,7 +20,7 @@ use lt_theme::{BackgroundMode, ColorToken, ReaderTheme, ThemeType};
 
 use super::{KeymapEdited, SettingEdited, SettingsModel};
 use crate::reader::{
-    ReaderView,
+    ReaderView, composition,
     page_list::RowColors,
     theme::{alpha, built_in_theme, is_dark, paint},
 };
@@ -207,12 +207,22 @@ impl SettingsWindow {
             })
             .collect();
         let mut subscriptions = vec![
-            cx.subscribe(&search, |view, search, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let query = search.read(cx).value().to_string();
-                    view.set_query(&query, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &search,
+                window,
+                |view, search, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let query = search.read(cx).value().to_string();
+                        view.set_query(&query, cx);
+                    }
+                    // Focus left the field mid-composition: the preedit is
+                    // dropped, and the query stays what was accepted.
+                    InputEvent::Blur => {
+                        composition::cancel(search, window, cx);
+                    }
+                    _ => {}
+                },
+            ),
             // Edits from readers, such as the toolbar theme, show here. A
             // theme edit restyles the window even after its reader is gone.
             cx.subscribe_in(
@@ -249,6 +259,8 @@ impl SettingsWindow {
                 window,
                 move |view, field, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        // A preedit is not part of the colour.
+                        composition::cancel(field, window, cx);
                         view.commit_colour(setting, field, window, cx);
                     }
                 },
@@ -474,7 +486,32 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// The search or colour field whose input method has a composition open.
+    fn composing(&self, window: &mut Window, cx: &mut App) -> Option<Entity<InputState>> {
+        std::iter::once(&self.search)
+            .chain(self.hex.iter().flatten())
+            .find(|field| composition::composing(field, window, cx))
+            .cloned()
+    }
+
+    /// Escape while an input method composes cancels the preedit and nothing
+    /// else: the field's own Escape would accept it as text, and the window's
+    /// would clear the search or close. Enter belongs to the candidate window.
+    fn composition_action(&mut self, escape: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.composing(window, cx) {
+            if escape {
+                composition::cancel(&field, window, cx);
+            }
+            cx.stop_propagation();
+        }
+    }
+
     fn capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The input method owns every key while it composes.
+        if self.composing(window, cx).is_some() {
+            cx.stop_propagation();
+            return;
+        }
         // A binding being recorded takes every key, and Escape cancels it.
         if self.record_key(event, window, cx) {
             cx.stop_propagation();
@@ -605,6 +642,12 @@ impl Render for SettingsWindow {
             .text_color(palette.ink)
             .text_size(px(13.0))
             .capture_key_down(cx.listener(Self::capture_key))
+            .capture_action(cx.listener(|view, _: &Escape, window, cx| {
+                view.composition_action(true, window, cx);
+            }))
+            .capture_action(cx.listener(|view, _: &Enter, window, cx| {
+                view.composition_action(false, window, cx);
+            }))
             .child(self.search_bar(palette, window, cx))
             .child(
                 div()

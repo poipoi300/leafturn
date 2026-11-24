@@ -7,8 +7,8 @@
 //! script would use.
 
 use gpui_kit::{
-    Context, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    NavigationDirection, ScrollDelta, ScrollEvent, Window,
+    App, Context, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, ScrollDelta, ScrollEvent, Window,
 };
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
 use lt_core::{reading::Turn, spread::TurnUnit, stretch::StretchCycle};
@@ -185,24 +185,28 @@ impl ReaderView {
     }
 
     /// Whether a text field in the window has focus.
-    pub(super) fn typing(&self, window: &Window) -> bool {
-        self.scene(window).context == lt_input::Context::TextInput
+    pub(super) fn typing(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.scene(window, cx).context.in_text()
     }
 
-    fn scene(&self, window: &Window) -> Scene {
+    pub(super) fn scene(&self, window: &mut Window, cx: &mut App) -> Scene {
+        // The open palette is a text field even while a click inside it
+        // has left its field without focus. An input method that is
+        // composing in it owns every key.
+        let context = if self.palette_composing(window, cx) {
+            lt_input::Context::Composing
+        } else if self.palette_open()
+            || self
+                .text_inputs
+                .iter()
+                .any(|handle| handle.is_focused(window))
+        {
+            lt_input::Context::TextInput
+        } else {
+            lt_input::Context::Viewer
+        };
         Scene {
-            // The open palette is a text field even while a click inside it
-            // has left its field without focus.
-            context: if self.palette_open()
-                || self
-                    .text_inputs
-                    .iter()
-                    .any(|handle| handle.is_focused(window))
-            {
-                lt_input::Context::TextInput
-            } else {
-                lt_input::Context::Viewer
-            },
+            context,
             book: self.transforms.book.read_order,
             at: self.transforms.now(),
         }
@@ -333,7 +337,7 @@ impl ReaderView {
         else {
             return false;
         };
-        let scene = self.scene(window);
+        let scene = self.scene(window, cx);
         let outcome = self.input.key(scene, chord, event.is_held);
         self.apply_input(outcome, window, cx)
     }
@@ -347,7 +351,7 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
-        let scene = self.scene(window);
+        let scene = self.scene(window, cx);
         if scene.context == lt_input::Context::Viewer {
             // A click on the page puts the keyboard there, as NeeView does.
             self.focus.focus(window, cx);
@@ -373,7 +377,7 @@ impl ReaderView {
         let Some(button) = button(event.button) else {
             return;
         };
-        let scene = self.scene(window);
+        let scene = self.scene(window, cx);
         let outcome = self
             .input
             .release(scene, button, modifiers(event.modifiers));
@@ -411,7 +415,7 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scene = self.scene(window);
+        let scene = self.scene(window, cx);
         let setting = lt_platform::wheel_scroll_lines();
         let tilt_setting = lt_platform::wheel_scroll_chars();
         let modifiers = modifiers(event.modifiers);
@@ -438,7 +442,7 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scene = self.scene(window);
+        let scene = self.scene(window, cx);
         let outcome = self.input.wheel(
             scene,
             lt_input::Modifiers::default(),

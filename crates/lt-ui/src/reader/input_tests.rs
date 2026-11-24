@@ -418,7 +418,7 @@ fn a_focused_text_field_keeps_every_viewer_binding_quiet() {
         field.focus(window, cx);
         field
     });
-    assert!(window.update(|view, window, _| view.typing(window)));
+    assert!(window.update(|view, window, cx| view.typing(window, cx)));
     for keys in ["pagedown", "left", "right", "home", "end", "ctrl-left", "x"] {
         window.simulate_keystroke(keys);
     }
@@ -430,7 +430,7 @@ fn a_focused_text_field_keeps_every_viewer_binding_quiet() {
     click(&mut window, MouseButton::Left);
     settle(&mut app, &mut window);
     assert_eq!(shown(&window), [START], "the first click only moved focus");
-    assert!(!window.update(|view, window, _| view.typing(window)));
+    assert!(!window.update(|view, window, cx| view.typing(window, cx)));
     click(&mut window, MouseButton::Left);
     settle(&mut app, &mut window);
     assert_eq!(shown(&window), [START + 1], "the second one turns");

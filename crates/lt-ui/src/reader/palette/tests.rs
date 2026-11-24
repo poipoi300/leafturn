@@ -6,7 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, TestApp, TestAppWindow, point};
+use gpui_kit::{
+    EntityInputHandler as _, Modifiers, ScrollDelta, ScrollEvent, TestApp, TestAppWindow, point,
+};
 use lt_command::{Argument, ArgumentKind, Preset, ToggleMode};
 use lt_core::{
     book_setting::{PageMode, PageSortMode, ReadOrder},
@@ -586,7 +588,7 @@ fn palette_restores_focus_without_dispatching_viewer_bindings_while_typing() {
         view.focus.clone()
     });
     window.simulate_keystroke("ctrl-shift-p");
-    assert!(window.update(|view, window, _| view.typing(window)));
+    assert!(window.update(|view, window, cx| view.typing(window, cx)));
     window.simulate_input("zfr0 12 ophst");
     for key in [
         "left", "right", "z", "f", "r", "o", "p", "s", "t", "1", "2", "0",
@@ -605,7 +607,7 @@ fn palette_restores_focus_without_dispatching_viewer_bindings_while_typing() {
     assert!(window.read(|view, _| view.palette_open()));
     // Tab stays in the palette.
     window.simulate_keystroke("tab");
-    assert!(window.update(|view, window, _| view.typing(window)));
+    assert!(window.update(|view, window, cx| view.typing(window, cx)));
 
     // The list, by keyboard.
     retype(&mut window, "");
@@ -912,7 +914,7 @@ fn clicks_run_rows_and_choices_and_a_closed_palette_ignores_them() {
     window.simulate_keystroke("pagedown");
     settle(&mut app, &mut window);
     assert_eq!(window.read(|view, _| indices(view)), [0]);
-    assert!(window.update(|view, window, _| view.typing(window)));
+    assert!(window.update(|view, window, cx| view.typing(window, cx)));
     window.update(|view, window, cx| {
         let field = view.palette.field().clone();
         field.update(cx, |field, cx| field.focus(window, cx));
@@ -1067,4 +1069,300 @@ fn a_shortcut_the_reader_does_not_own_reaches_the_application_host() {
         ]
     );
     assert_eq!(*ran.borrow(), expected);
+}
+
+/// What the window system's input method asks of the focused field, as GPUI's
+/// platform input handler forwards it.
+fn ime(
+    window: &mut TestAppWindow<ReaderView>,
+    call: impl FnOnce(&mut InputState, &mut Window, &mut Context<InputState>),
+) {
+    window.update(|view, window, cx| {
+        let field = view.palette.field().clone();
+        field.update(cx, |field, cx| call(field, window, cx));
+    });
+    window.draw();
+}
+
+fn preedit(window: &mut TestAppWindow<ReaderView>, text: &str) {
+    ime(window, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, text, None, window, cx);
+    });
+}
+
+fn commit(window: &mut TestAppWindow<ReaderView>, text: &str) {
+    ime(window, |field, window, cx| {
+        field.replace_text_in_range(None, text, window, cx);
+    });
+}
+
+/// The marked range, in UTF-16 units.
+fn marked(window: &mut TestAppWindow<ReaderView>) -> Option<std::ops::Range<usize>> {
+    window.update(|view, window, cx| {
+        let field = view.palette.field().clone();
+        field.update(cx, |field, cx| field.marked_text_range(window, cx))
+    })
+}
+
+/// The text the palette searches for: what the field accepted.
+fn query(window: &TestAppWindow<ReaderView>) -> String {
+    window.read(|view, _| view.palette.session.as_ref().unwrap().query.clone())
+}
+
+fn context(window: &mut TestAppWindow<ReaderView>) -> lt_input::Context {
+    window.update(|view, window, cx| view.scene(window, cx).context)
+}
+
+fn ids(window: &TestAppWindow<ReaderView>) -> Vec<CommandId> {
+    rows(window).0.iter().map(|row| row.id).collect()
+}
+
+/// Everything a viewer command could change.
+fn viewer(window: &TestAppWindow<ReaderView>) -> String {
+    window.read(|view, _| {
+        format!(
+            "{:?}",
+            (
+                indices(view),
+                view.sizing.selection.mode(),
+                view.sort_mode,
+                view.page_list.open,
+                view.appearance.source(),
+                view.appearance.background,
+                view.transforms.book.page_mode,
+                view.transforms.manual.angle(),
+            )
+        )
+    })
+}
+
+/// A reader with the palette open on the query `ne`, a host that records what
+/// it is asked to run, and a window that is not fullscreen.
+fn composing_in_the_palette() -> (
+    TestApp,
+    TestAppWindow<ReaderView>,
+    Rc<RefCell<Vec<Invocation>>>,
+) {
+    let mut app = TestApp::new();
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    app.update(|cx| install_command_host(Recorder(ran.clone()), cx));
+    let mut window = open(&mut app, ReaderOptions::default(), true);
+    // Focus events reach a field only in the window the user is typing in.
+    window.update(|_, window, _| window.activate_window());
+    settle(&mut app, &mut window);
+    assert!(window.update(|_, window, _| window.is_window_active()));
+    window.simulate_keystroke("ctrl-shift-p");
+    window.simulate_input("ne");
+    window.draw();
+    assert_eq!(
+        (query(&window), field(&mut window)),
+        ("ne".into(), "ne".into())
+    );
+    (app, window, ran)
+}
+
+#[test]
+fn native_preedit_marks_the_field_and_commits_once_without_running_a_command() {
+    let (app, mut window, ran) = composing_in_the_palette();
+    let before = viewer(&window);
+    let rows_for_ne = ids(&window);
+    let windows = app.windows().len();
+
+    // Each update replaces the last: the field shows the preedit as marked
+    // text and the palette keeps searching for what was accepted.
+    preedit(&mut window, "に");
+    preedit(&mut window, "にほ");
+    assert_eq!(field(&mut window), "neにほ");
+    assert_eq!(marked(&mut window), Some(2..4));
+    assert_eq!(query(&window), "ne", "a preedit is not a query");
+    assert_eq!(ids(&window), rows_for_ne);
+    assert_eq!(context(&mut window), lt_input::Context::Composing);
+    assert!(window.update(|view, window, cx| view.typing(window, cx)));
+
+    // The keys an engine reads reach nothing: not the candidate list, not
+    // the palette's own shortcut, not a viewer or application binding, and
+    // the characters of the keystrokes are not typed a second time.
+    for key in [
+        "enter",
+        "down",
+        "up",
+        "pagedown",
+        "pageup",
+        "home",
+        "end",
+        "tab",
+        "shift-tab",
+        "ctrl-shift-p",
+        "ctrl-,",
+        "f6",
+        "f11",
+        "space",
+        "n",
+        "i",
+        "ctrl-o",
+        "alt-x",
+    ] {
+        window.simulate_keystroke(key);
+        window.draw();
+        assert!(
+            window.read(|view, _| view.palette_open()),
+            "{key} closed it"
+        );
+        assert_eq!(prompt(&window), None, "{key} asked for a value");
+        assert_eq!(rows(&window).1, 0, "{key} moved the cursor");
+    }
+    assert_eq!(
+        field(&mut window),
+        "neにほ",
+        "no key was typed beside the preedit"
+    );
+    assert_eq!(marked(&mut window), Some(2..4));
+    assert_eq!(viewer(&window), before);
+    assert_eq!(app.windows().len(), windows, "no settings window opened");
+    assert!(ran.borrow().is_empty(), "the application ran nothing");
+
+    // The commit lands once, clears the mark, and is the query.
+    commit(&mut window, "日本");
+    assert_eq!(field(&mut window), "ne日本");
+    assert_eq!(marked(&mut window), None);
+    assert_eq!(query(&window), "ne日本");
+    assert_eq!(context(&mut window), lt_input::Context::TextInput);
+    assert_eq!(
+        ids(&window),
+        search::search("ne日本", CommandId::all())
+            .iter()
+            .map(|hit| hit.id)
+            .filter(|id| *id != CommandId::CommandPalette)
+            .collect::<Vec<_>>()
+    );
+    window.simulate_input("x");
+    assert_eq!(field(&mut window), "ne日本x", "typing is the field's again");
+    assert_eq!(viewer(&window), before);
+}
+
+#[test]
+fn unmark_accepts_the_preedit_in_place_once() {
+    let (_app, mut window, _ran) = composing_in_the_palette();
+    preedit(&mut window, "かな");
+    ime(&mut window, |field, window, cx| {
+        field.unmark_text(window, cx)
+    });
+    assert_eq!(field(&mut window), "neかな");
+    assert_eq!(marked(&mut window), None);
+    assert_eq!(query(&window), "neかな");
+}
+
+#[test]
+fn every_cancel_clears_the_preedit_and_leaves_the_query() {
+    let (_app, mut window, ran) = composing_in_the_palette();
+    let before = viewer(&window);
+
+    // The engine's own cancel is an empty preedit.
+    preedit(&mut window, "かな");
+    assert_eq!(field(&mut window), "neかな");
+    preedit(&mut window, "");
+    assert_eq!(field(&mut window), "ne");
+    assert_eq!((marked(&mut window), query(&window)), (None, "ne".into()));
+
+    // Escape that reaches the palette cancels the composition first: the
+    // palette stays open, nothing is accepted and nothing runs.
+    preedit(&mut window, "かな");
+    window.simulate_keystroke("escape");
+    window.draw();
+    assert!(
+        window.read(|view, _| view.palette_open()),
+        "Escape closed it"
+    );
+    assert_eq!(field(&mut window), "ne");
+    assert_eq!((marked(&mut window), query(&window)), (None, "ne".into()));
+    assert_eq!(context(&mut window), lt_input::Context::TextInput);
+
+    // With nothing marked Escape closes, as before.
+    window.simulate_keystroke("escape");
+    assert!(!window.read(|view, _| view.palette_open()));
+    assert_eq!(viewer(&window), before);
+    assert!(ran.borrow().is_empty());
+}
+
+#[test]
+fn escape_cancels_a_composition_in_a_prompt_without_leaving_it() {
+    let (_app, mut window, _ran) = composing_in_the_palette();
+    retype(&mut window, "jump");
+    window.simulate_keystroke("enter");
+    assert!(prompt(&window).is_some());
+    window.simulate_input("1");
+    preedit(&mut window, "に");
+    window.simulate_keystroke("enter");
+    assert!(prompt(&window).is_some(), "Enter belongs to the engine");
+    assert_eq!(prompt(&window).unwrap().2, None);
+    window.simulate_keystroke("escape");
+    assert!(
+        prompt(&window).is_some(),
+        "the first Escape cancels the preedit"
+    );
+    assert_eq!(
+        (field(&mut window), marked(&mut window)),
+        ("1".into(), None)
+    );
+    window.simulate_keystroke("escape");
+    assert_eq!(prompt(&window), None, "the second leaves the prompt");
+    assert!(window.read(|view, _| view.palette_open()));
+}
+
+#[test]
+fn losing_focus_while_composing_drops_the_preedit_and_keeps_the_query() {
+    let (mut app, mut window, ran) = composing_in_the_palette();
+    let before = viewer(&window);
+
+    // FocusMainView takes the keyboard from the field mid-composition.
+    preedit(&mut window, "にほ");
+    let focus = CommandId::FocusReader
+        .spec()
+        .invocation(Some(Argument::Focus {
+            close_panels: false,
+            toggle: false,
+        }))
+        .unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_registered(focus, window, cx)));
+    settle(&mut app, &mut window);
+    assert_eq!(field(&mut window), "ne", "the preedit was never accepted");
+    assert_eq!((marked(&mut window), query(&window)), (None, "ne".into()));
+    assert!(window.read(|view, _| view.palette_open()));
+
+    // A blur to any other holder does the same.
+    window.update(|view, window, cx| view.close_palette(window, cx));
+    window.simulate_keystroke("ctrl-shift-p");
+    window.simulate_input("ne");
+    preedit(&mut window, "にほ");
+    window.update(|view, window, cx| view.sort_focus.focus(window, cx));
+    settle(&mut app, &mut window);
+    assert_eq!(
+        (marked(&mut window), field(&mut window)),
+        (None, "ne".into())
+    );
+
+    // Closing the palette mid-composition leaves nothing for the next one.
+    window.update(|view, window, cx| view.palette.field().update(cx, |f, cx| f.focus(window, cx)));
+    preedit(&mut window, "かな");
+    window.update(|view, window, cx| view.close_palette(window, cx));
+    window.simulate_keystroke("ctrl-shift-p");
+    window.draw();
+    assert_eq!(
+        (field(&mut window), marked(&mut window)),
+        (String::new(), None)
+    );
+    assert_eq!(query(&window), "");
+    assert_eq!(viewer(&window), before);
+    assert!(ran.borrow().is_empty());
+}
+
+#[test]
+fn a_composition_beside_a_palette_chord_does_not_close_it_but_the_chord_does_afterwards() {
+    let (_app, mut window, _ran) = composing_in_the_palette();
+    preedit(&mut window, "か");
+    window.simulate_keystroke("ctrl-shift-p");
+    assert!(window.read(|view, _| view.palette_open()));
+    preedit(&mut window, "");
+    window.simulate_keystroke("ctrl-shift-p");
+    assert!(!window.read(|view, _| view.palette_open()));
 }

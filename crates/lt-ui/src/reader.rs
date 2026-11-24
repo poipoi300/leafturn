@@ -32,6 +32,7 @@ use crate::page::{AtlasState, PageElement, PageModel, PageSettings, SharedAtlas}
 
 mod accessibility;
 mod canvas;
+mod composition;
 mod compositor;
 pub(crate) mod decode;
 mod filmstrip;
@@ -1806,7 +1807,7 @@ impl ReaderView {
             return;
         }
         // A text field owns the rest, except that Tab still moves on.
-        let typing = self.typing(window);
+        let typing = self.typing(window, cx);
         if typing && key != "tab" {
             return;
         }
