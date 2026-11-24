@@ -327,14 +327,13 @@ fn a_reading_mvp_row_claims_no_entry_point_that_ships_later() {
             row.id,
             row.expected
         );
-        let claims_import_or_script =
-            row.expected.contains("nv.Config") || row.expected.contains("UserSetting.json import");
-        if claims_import_or_script && row.id.starts_with("cfg.") {
+        if !row.id.starts_with("cfg.") {
+            continue;
+        }
+        for (claim, issue) in [("nv.Config", "#9"), ("UserSetting.json import", "#6")] {
             assert!(
-                row.expected.contains("#6")
-                    || row.expected.contains("#9")
-                    || row.expected.contains("not serialised"),
-                "{} names the import or the script map without the issue that decides it",
+                !row.expected.contains(claim) || row.expected.contains(issue),
+                "{} names {claim} without {issue}, which decides it",
                 row.id
             );
         }
