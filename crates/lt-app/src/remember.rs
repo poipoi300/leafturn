@@ -61,10 +61,8 @@ impl Library {
         }
     }
 
-    /// Whether the book rooted at `root` is bookmarked. A library that cannot
-    /// answer says no. Only tests read it until the command palette shows the
-    /// checkmark.
-    #[cfg(test)]
+    /// Whether the book rooted at `root` is bookmarked, for the command
+    /// palette's checkmark. A library that cannot answer says no.
     pub fn is_bookmarked(&self, root: &Path) -> bool {
         match self.journal.handle().is_bookmarked(root.to_owned()) {
             Ok(bookmarked) => bookmarked,

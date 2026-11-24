@@ -1,0 +1,1151 @@
+//! The command palette (PLAN §8.4, `app.palette`): every registered command,
+//! found by its title, its dotted ID or a NeeView name, with whether it can run
+//! now, whether it is on, and the shortcuts that run it in this reader's
+//! keymap. A command that needs a value asks for it in the same field.
+//!
+//! The palette is a text field, so while it is open no viewer binding runs:
+//! keys type or move through the list, and the page beneath takes no mouse or
+//! wheel. Closing it gives the keyboard back to whatever had it before.
+
+mod search;
+
+use std::rc::Rc;
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, ClickEvent, Context, CursorStyle, ElementId, Entity,
+    FocusHandle, Focusable as _, FontWeight, Global, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Role, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Toggled, UniformListScrollHandle,
+    WeakEntity, Window, WindowId,
+    component::Theme as KitTheme,
+    component::input::{
+        Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveEnd, MoveHome,
+        MovePageDown, MovePageUp, MoveUp, OutdentInline,
+    },
+    div, px, transparent_black, uniform_list,
+};
+use lt_command::{
+    Background, BookState, CommandId, CommandSpec, DisabledReason, Invocation, ParameterSchema,
+    ReaderState, WindowState,
+};
+use lt_core::{reading::Turn, view_transform::FlipAxis};
+use lt_input::{Chord, Keymap, Trigger};
+use lt_theme::{BackgroundMode, ColorToken};
+
+use self::search::{Ask, Field, Hit};
+use super::{
+    ReaderView, TOOLBAR_HEIGHT,
+    page_list::RowColors,
+    theme::{alpha, paint},
+};
+
+const WIDTH: f32 = 600.0;
+const ROW_HEIGHT: f32 = 36.0;
+/// Rows the list shows before it scrolls.
+const VISIBLE_ROWS: usize = 10;
+/// Width of the keyboard cursor's outline. Every row reserves it.
+const ROW_BORDER: f32 = 2.0;
+/// Width of the field's outline, which marks where typing goes.
+const RING: f32 = 2.0;
+
+/// Commands a reader window does not run itself, which the application runs
+/// for it: opening, reloading and closing books, moving between books and
+/// bookmarks. The palette offers them once a host is installed.
+pub trait CommandHost: 'static {
+    /// Whether the application runs `id`.
+    fn runs(&self, id: CommandId) -> bool;
+
+    /// Adds what the application knows about the reader in `window`, such as
+    /// whether its book can be reloaded or bookmarked, to `state`.
+    fn describe(&self, window: WindowId, state: &mut ReaderState, cx: &App);
+
+    /// Runs `invocation` for the reader in `window`, once the palette has
+    /// closed and the window is free.
+    fn run(&self, invocation: Invocation, window: AnyWindowHandle, cx: &mut App);
+}
+
+#[derive(Clone)]
+struct Host(Rc<dyn CommandHost>);
+
+impl Global for Host {}
+
+/// Makes `host` run the commands it owns for every reader window.
+pub fn install_command_host(host: impl CommandHost, cx: &mut App) {
+    cx.set_global(Host(Rc::new(host)));
+}
+
+/// Why the palette will not run a command now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    /// The registry's reason, from the reader's state.
+    Disabled(DisabledReason),
+    /// This window has nothing the command acts on, such as a book that
+    /// cannot be sorted or has no page list.
+    NotHere,
+    /// Nothing in this build runs the command yet.
+    NotYet,
+}
+
+impl Unavailable {
+    /// The reason, as the palette shows it.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Disabled(reason) => match reason {
+                DisabledReason::NoWindow => "No reader window",
+                DisabledReason::NoBook => "No book is open",
+                DisabledReason::Loading => "The book is loading",
+                DisabledReason::NoPages => "The book has no pages",
+                DisabledReason::PageBoundary => "No page that way",
+                DisabledReason::PageOutOfRange => "Not a page of this book",
+                DisabledReason::FolderGrantDenied => "Needs access to the folder",
+                DisabledReason::NoAdjacentBook => "No book that way",
+                DisabledReason::NoParent => "No parent folder",
+                DisabledReason::CannotBookmark => "Bookmarks need a library",
+                DisabledReason::AlreadyInFullscreenState => "Already that way",
+            },
+            Self::NotHere => "Not available here",
+            Self::NotYet => "Not available yet",
+        }
+    }
+}
+
+/// One command as the palette lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaletteRow {
+    /// The command.
+    pub id: CommandId,
+    /// The NeeView name the query matched, shown beside the title.
+    pub alias: Option<&'static str>,
+    /// Whether it can run, and why not.
+    pub availability: Result<(), Unavailable>,
+    /// Whether it is on, for a command that has a state.
+    pub checked: Option<bool>,
+    /// The triggers that run it in this reader's keymap, in roster order.
+    /// A trigger another command took is left out.
+    pub bindings: Vec<Trigger>,
+    /// It asks for a value before it runs.
+    pub asks: bool,
+}
+
+impl PaletteRow {
+    /// The title, with an ellipsis when the command asks for a value.
+    #[must_use]
+    pub fn title(&self) -> String {
+        let title = self.id.spec().title;
+        if self.asks {
+            format!("{title}…")
+        } else {
+            title.to_owned()
+        }
+    }
+
+    /// The bindings, comma-separated.
+    #[must_use]
+    pub fn shortcuts(&self) -> String {
+        let shortcuts: Vec<String> = self.bindings.iter().map(ToString::to_string).collect();
+        shortcuts.join(", ")
+    }
+
+    /// What assistive technology reads for the row.
+    fn spoken(&self) -> String {
+        let mut spoken = self.title();
+        if let Some(alias) = self.alias {
+            spoken.push_str(&format!(", NeeView {alias}"));
+        }
+        match self.checked {
+            Some(true) => spoken.push_str(", on"),
+            Some(false) => spoken.push_str(", off"),
+            None => {}
+        }
+        if let Err(reason) = self.availability {
+            spoken.push_str(&format!(", unavailable: {}", reason.text()));
+        }
+        spoken
+    }
+}
+
+/// The value prompt of the command being given its parameter.
+#[derive(Clone, Debug)]
+struct Prompt {
+    id: CommandId,
+    ask: Ask,
+    /// The choice under the keyboard cursor.
+    cursor: usize,
+    /// Why the last submission was refused.
+    error: Option<String>,
+    /// The query to restore on going back to the list.
+    query: String,
+}
+
+struct Session {
+    /// What had the keyboard when the palette opened.
+    previous: Option<FocusHandle>,
+    query: String,
+    rows: Vec<PaletteRow>,
+    cursor: usize,
+    /// Why the last command chosen could not run.
+    refusal: Option<String>,
+    prompt: Option<Prompt>,
+    state: ReaderState,
+}
+
+/// The palette's field, its subscription and the open session, if any.
+pub(super) struct Palette {
+    field: Option<(Entity<InputState>, Subscription)>,
+    session: Option<Session>,
+    scroll: UniformListScrollHandle,
+}
+
+impl Palette {
+    pub fn new() -> Self {
+        Self {
+            field: None,
+            session: None,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn field(&self) -> &Entity<InputState> {
+        &self.field.as_ref().expect("an open palette has a field").0
+    }
+}
+
+/// Whether this reader runs `id` itself, through [`ReaderView::dispatch_registered`].
+pub(super) const fn reader_runs(id: CommandId) -> bool {
+    use CommandId::{
+        ActualSize, CommandPalette, CycleStretch, FillWindow, FirstPage, FitToArea, FitToHeight,
+        FitToWidth, FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage, NextOnePage,
+        NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage,
+        PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight,
+        SetBackground, SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry,
+        SortPagesByName, ToggleDividePages, TogglePageList, TogglePageMode, TogglePageSort,
+        ToggleReadOrder, ToggleWidePages, ZoomIn, ZoomOut,
+    };
+    matches!(
+        id,
+        PreviousPage
+            | NextPage
+            | PreviousOnePage
+            | NextOnePage
+            | PageLeft
+            | PageRight
+            | FirstPage
+            | LastPage
+            | PanView
+            | ZoomIn
+            | ZoomOut
+            | ResetView
+            | NextScrollPage
+            | PreviousScrollPage
+            | RotateLeft
+            | RotateRight
+            | FlipHorizontal
+            | FlipVertical
+            | CycleStretch
+            | ActualSize
+            | FitToWindow
+            | FillWindow
+            | FitToArea
+            | FitToHeight
+            | FitToWidth
+            | RefitView
+            | TogglePageSort
+            | SortPagesByEntry
+            | SortPagesByName
+            | TogglePageList
+            | JumpPage
+            | SetBackground
+            | OpenSettings
+            | TogglePageMode
+            | SetSinglePage
+            | SetFacingPages
+            | ToggleReadOrder
+            | SetReadOrder
+            | ToggleWidePages
+            | ToggleDividePages
+            | CommandPalette
+    )
+}
+
+/// The registry's canvas name for the reader's canvas.
+const fn background(mode: BackgroundMode) -> Background {
+    match mode {
+        BackgroundMode::Themed => Background::Themed,
+        BackgroundMode::Black => Background::Black,
+        BackgroundMode::White => Background::White,
+        BackgroundMode::Auto => Background::Auto,
+    }
+}
+
+/// The effective triggers of every command, in roster order: those the keymap
+/// lists for one of its slots and actually runs for that slot.
+fn bindings(keymap: &Keymap) -> Vec<Vec<Trigger>> {
+    let mut bindings = vec![Vec::new(); CommandId::all().len()];
+    for slot in keymap.slots() {
+        for assignment in keymap.assignments(slot) {
+            if keymap
+                .lookup(&assignment.trigger)
+                .is_some_and(|binding| binding.slot == slot)
+            {
+                bindings[slot.command as usize].push(assignment.trigger);
+            }
+        }
+    }
+    bindings
+}
+
+impl ReaderView {
+    /// Opens the palette, or closes it when it is open, for `app.palette`.
+    pub fn dispatch_palette(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if command.id() != CommandId::CommandPalette {
+            return false;
+        }
+        if self.palette.session.is_some() {
+            self.close_palette(window, cx);
+        } else {
+            self.open_palette(window, cx);
+        }
+        true
+    }
+
+    /// Whether the palette is open.
+    #[must_use]
+    pub fn palette_open(&self) -> bool {
+        self.palette.session.is_some()
+    }
+
+    /// The commands the palette lists now, best match first, and the row under
+    /// the keyboard cursor. Empty while it is closed.
+    #[must_use]
+    pub fn palette_rows(&self) -> (&[PaletteRow], usize) {
+        self.palette
+            .session
+            .as_ref()
+            .map_or((&[], 0), |session| (&session.rows, session.cursor))
+    }
+
+    /// The command whose value the palette asks for, the label of the choice
+    /// under the cursor, and why the last value was refused.
+    #[must_use]
+    pub fn palette_prompt(&self) -> Option<(CommandId, Option<&'static str>, Option<&str>)> {
+        let prompt = self.palette.session.as_ref()?.prompt.as_ref()?;
+        Some((
+            prompt.id,
+            prompt
+                .ask
+                .choices()
+                .get(prompt.cursor)
+                .map(|choice| choice.label),
+            prompt.error.as_deref(),
+        ))
+    }
+
+    /// Why the last command chosen from the list did not run.
+    #[must_use]
+    pub fn palette_refusal(&self) -> Option<&str> {
+        self.palette.session.as_ref()?.refusal.as_deref()
+    }
+
+    /// The state the registry decides availability and checkmarks from: what
+    /// this reader shows, and what the application adds.
+    pub fn command_state(&self, window: &Window, cx: &App) -> ReaderState {
+        let book = self.frame.map(|(_, count)| BookState {
+            settings: self.transforms.book.clone(),
+            page_count: count.get(),
+            can_turn_next: self.can_turn(Turn::Next, self.turn_unit),
+            can_turn_previous: self.can_turn(Turn::Previous, self.turn_unit),
+            stretch: self.sizing.selection.mode(),
+            flipped_horizontal: self.transforms.manual.flipped(FlipAxis::Horizontal),
+            flipped_vertical: self.transforms.manual.flipped(FlipAxis::Vertical),
+            ..BookState::default()
+        });
+        let mut state = ReaderState {
+            book,
+            window: Some(WindowState {
+                fullscreen: window.is_fullscreen(),
+                maximized: window.is_maximized(),
+                page_list_visible: self.page_list.open,
+                background: Some(background(self.appearance.background)),
+                ..WindowState::default()
+            }),
+            loading: self.loading,
+            retryable: false,
+        };
+        if let Some(Host(host)) = cx.try_global::<Host>() {
+            host.describe(window.window_handle().window_id(), &mut state, cx);
+        }
+        state
+    }
+
+    /// Whether `id` can run now, from `state`.
+    fn availability(
+        &self,
+        spec: &CommandSpec,
+        state: &ReaderState,
+        host: Option<&Host>,
+    ) -> Result<(), Unavailable> {
+        let id = spec.id;
+        let owned = reader_runs(id);
+        if !owned && !host.is_some_and(|Host(host)| host.runs(id)) {
+            return Err(Unavailable::NotYet);
+        }
+        spec.enabled(state).map_err(Unavailable::Disabled)?;
+        let here = match id {
+            CommandId::TogglePageSort
+            | CommandId::SortPagesByEntry
+            | CommandId::SortPagesByName => self.sort_mode.is_some(),
+            CommandId::TogglePageList => self.page_list.listing.is_some(),
+            _ => true,
+        };
+        here.then_some(()).ok_or(Unavailable::NotHere)
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = window.focused(cx);
+        if self.palette.field.is_none() {
+            if !cx.has_global::<KitTheme>() {
+                // The field is a Kit component.
+                gpui_kit::init(cx);
+            }
+            let field = cx.new(|cx| InputState::new(window, cx));
+            let changes = cx.subscribe_in(
+                &field,
+                window,
+                |reader, field, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let text = field.read(cx).value().to_string();
+                        reader.palette_typed(text, cx);
+                    }
+                },
+            );
+            self.track_text_input(field.read(cx).focus_handle(cx));
+            self.palette.field = Some((field, changes));
+        }
+        super::settings::style_search(&self.appearance.theme, cx);
+        let field = self.palette.field().clone();
+        field.update(cx, |field, cx| {
+            field.set_placeholder("Search commands by name, ID or NeeView name", window, cx);
+            field.set_value("", window, cx);
+            field.focus(window, cx);
+        });
+        let state = self.command_state(window, cx);
+        self.palette.session = Some(Session {
+            previous,
+            query: String::new(),
+            rows: Vec::new(),
+            cursor: 0,
+            refusal: None,
+            prompt: None,
+            state,
+        });
+        self.refresh_rows(cx);
+        cx.notify();
+    }
+
+    /// Closes the palette and gives the keyboard back to what had it.
+    pub fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.palette.session.take() else {
+            return;
+        };
+        session
+            .previous
+            .unwrap_or_else(|| self.focus.clone())
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    /// Ranks the commands for the session's query and states each one.
+    fn refresh_rows(&mut self, cx: &App) {
+        let host = cx.try_global::<Host>();
+        let keymap = self.input.keymap();
+        let mut bindings = bindings(keymap);
+        let Some(session) = self.palette.session.as_ref() else {
+            return;
+        };
+        let specs = CommandId::all()
+            .iter()
+            .filter(|spec| spec.id != CommandId::CommandPalette);
+        let rows: Vec<PaletteRow> = search::search(&session.query, specs)
+            .into_iter()
+            .map(|Hit { id, field, .. }| {
+                let spec = id.spec();
+                let asks = matches!(spec.parameters, ParameterSchema::Required(_));
+                PaletteRow {
+                    id,
+                    alias: match field {
+                        Field::Alias(alias) => Some(alias),
+                        Field::Title | Field::Id => None,
+                    },
+                    availability: self.availability(spec, &session.state, host),
+                    checked: spec.checked(&session.state),
+                    bindings: std::mem::take(&mut bindings[id as usize]),
+                    asks,
+                }
+            })
+            .collect();
+        let session = self.palette.session.as_mut().expect("checked above");
+        session.rows = rows;
+        session.cursor = 0;
+        session.refusal = None;
+        self.palette.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn palette_typed(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(session) = self.palette.session.as_mut() else {
+            return;
+        };
+        if let Some(prompt) = session.prompt.as_mut() {
+            prompt.error = None;
+            // A typed choice moves the cursor to it.
+            let spec = prompt.id.spec();
+            if let Ok(argument) = prompt.ask.parse(&text, spec)
+                && let Some(position) = prompt
+                    .ask
+                    .choices()
+                    .iter()
+                    .position(|choice| choice.argument == argument)
+            {
+                prompt.cursor = position;
+            }
+        } else {
+            session.query = text;
+            self.refresh_rows(cx);
+        }
+        cx.notify();
+    }
+
+    /// Keys the field does not take as actions while the palette is open:
+    /// the palette's own shortcut closes it, and Tab keeps focus inside.
+    pub(super) fn palette_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        // The shortcut that opened the palette closes it, as bound now.
+        if let Ok(chord) =
+            Chord::from_event(super::input::modifiers(modifiers), &event.keystroke.key)
+            && self
+                .input
+                .keymap()
+                .lookup(&Trigger::Key(chord))
+                .is_some_and(|binding| binding.invocation.id() == CommandId::CommandPalette)
+        {
+            if !event.is_held {
+                self.close_palette(window, cx);
+            }
+            cx.stop_propagation();
+        } else if event.keystroke.key == "tab" {
+            cx.stop_propagation();
+        }
+    }
+
+    /// What the field's navigation keys do in the palette. The field turns
+    /// them into actions before any key listener hears them, so the palette
+    /// takes the actions on their way down to it.
+    fn palette_act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let Some(session) = self.palette.session.as_ref() else {
+            return;
+        };
+        let prompting = session.prompt.is_some();
+        match act {
+            Act::Back if prompting => self.leave_prompt(window, cx),
+            Act::Back => self.close_palette(window, cx),
+            Act::Submit if prompting => self.submit_prompt(window, cx),
+            Act::Submit => self.choose(window, cx),
+            Act::Step(step) if prompting => self.move_in_prompt(step, window, cx),
+            Act::Step(step) => self.move_cursor(step, cx),
+            Act::Stay => {}
+        }
+    }
+
+    fn move_cursor(&mut self, step: Step, cx: &mut Context<Self>) {
+        let session = self.palette.session.as_mut().expect("the palette is open");
+        let Some(last) = session.rows.len().checked_sub(1) else {
+            return;
+        };
+        let cursor = session.cursor;
+        session.cursor = match step {
+            Step::Up => cursor.saturating_sub(1),
+            Step::Down => (cursor + 1).min(last),
+            Step::PageUp => cursor.saturating_sub(VISIBLE_ROWS),
+            Step::PageDown => (cursor + VISIBLE_ROWS).min(last),
+            Step::Home => 0,
+            Step::End => last,
+        };
+        session.refusal = None;
+        self.palette
+            .scroll
+            .scroll_to_item(session.cursor, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Runs the command under the cursor, or asks for its value. A command
+    /// that cannot run now says why and stays listed.
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.palette.session.as_mut().expect("the palette is open");
+        let Some(row) = session.rows.get(session.cursor) else {
+            return;
+        };
+        let spec = row.id.spec();
+        if let Err(reason) = row.availability {
+            session.refusal = Some(format!("{} — {}", spec.title, reason.text()));
+            cx.notify();
+            return;
+        }
+        let ParameterSchema::Required(kind) = spec.parameters else {
+            let invocation = spec
+                .invocation(None)
+                .expect("a command without a required value takes its default");
+            self.run_from_palette(invocation, window, cx);
+            return;
+        };
+        let count = session
+            .state
+            .book
+            .as_ref()
+            .map_or(0, |book| book.page_count);
+        let Some(ask) = Ask::new(kind, count) else {
+            session.refusal = Some(format!("{} — {}", spec.title, Unavailable::NotHere.text()));
+            cx.notify();
+            return;
+        };
+        // The NeeView name the query matched names a value, which the field
+        // starts with. A page jump starts at the page on screen, as NeeView's
+        // dialog does.
+        let start = row
+            .alias
+            .and_then(|alias| spec.legacy.iter().find(|source| source.name == alias))
+            .and_then(|source| source.argument)
+            .and_then(|argument| ask.label(argument))
+            .map(str::to_owned)
+            .or_else(|| match ask {
+                Ask::Page { .. } => self.frame.map(|(frame, _)| (frame.first() + 1).to_string()),
+                Ask::Choice(_) => None,
+            });
+        let session = self.palette.session.as_mut().expect("the palette is open");
+        let cursor = start
+            .as_deref()
+            .and_then(|text| ask.parse(text, spec).ok())
+            .and_then(|argument| {
+                ask.choices()
+                    .iter()
+                    .position(|choice| choice.argument == argument)
+            })
+            .unwrap_or(0);
+        session.prompt = Some(Prompt {
+            id: spec.id,
+            ask,
+            cursor,
+            error: None,
+            query: session.query.clone(),
+        });
+        session.refusal = None;
+        let field = self.palette.field().clone();
+        field.update(cx, |field, cx| {
+            field.set_placeholder(ask.placeholder(), window, cx);
+            field.set_value(start.unwrap_or_default(), window, cx);
+            // What is typed replaces the value it starts with.
+            field.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn leave_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.palette.session.as_mut().expect("the palette is open");
+        let Some(prompt) = session.prompt.take() else {
+            return;
+        };
+        let field = self.palette.field().clone();
+        field.update(cx, |field, cx| {
+            field.set_placeholder("Search commands by name, ID or NeeView name", window, cx);
+            field.set_value(prompt.query.clone(), window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Arrows step through the choices, or the page number as NeeView's
+    /// dialog does, and the field shows the result.
+    fn move_in_prompt(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.palette.field().read(cx).value().to_string();
+        let session = self.palette.session.as_mut().expect("the palette is open");
+        let prompt = session.prompt.as_mut().expect("a prompt is open");
+        let text = match prompt.ask {
+            Ask::Page { count } => {
+                let current = typed.trim().parse::<usize>().unwrap_or(1).clamp(1, count);
+                let page = match step {
+                    Step::Up => current.saturating_add(1),
+                    Step::Down => current.saturating_sub(1),
+                    Step::PageUp => current.saturating_add(10),
+                    Step::PageDown => current.saturating_sub(10),
+                    Step::Home => 1,
+                    Step::End => count,
+                };
+                page.clamp(1, count).to_string()
+            }
+            Ask::Choice(choices) => {
+                let last = choices.len() - 1;
+                prompt.cursor = match step {
+                    Step::Up | Step::PageUp => prompt.cursor.saturating_sub(1),
+                    Step::Down | Step::PageDown => (prompt.cursor + 1).min(last),
+                    Step::Home => 0,
+                    Step::End => last,
+                };
+                choices[prompt.cursor].label.to_owned()
+            }
+        };
+        prompt.error = None;
+        let field = self.palette.field().clone();
+        field.update(cx, |field, cx| {
+            field.set_value(text, window, cx);
+            field.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Runs the prompted command with the value typed, or says why the value
+    /// will not do and leaves the prompt open.
+    fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.palette.field().read(cx).value().to_string();
+        let session = self.palette.session.as_mut().expect("the palette is open");
+        let prompt = session.prompt.as_mut().expect("a prompt is open");
+        let spec = prompt.id.spec();
+        let checked = prompt
+            .ask
+            .parse(&typed, spec)
+            .map_err(|error| error.to_string());
+        let invocation = checked.and_then(|argument| {
+            let invocation = spec
+                .invocation(Some(argument))
+                .expect("a prompt supplies the kind its command needs");
+            invocation
+                .enabled(&session.state)
+                .map(|()| invocation)
+                .map_err(|reason| Unavailable::Disabled(reason).text().to_owned())
+        });
+        match invocation {
+            Ok(invocation) => self.run_from_palette(invocation, window, cx),
+            Err(error) => {
+                prompt.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Closes the palette, so the keyboard is back where it was, and then
+    /// runs `invocation` through the dispatcher that owns it.
+    fn run_from_palette(
+        &mut self,
+        invocation: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+        if reader_runs(invocation.id()) {
+            self.dispatch_registered(invocation, window, cx);
+        } else if let Some(Host(host)) = cx.try_global::<Host>().cloned() {
+            let handle = window.window_handle();
+            cx.defer(move |cx| host.run(invocation, handle, cx));
+        }
+    }
+
+    /// The palette over the reader while it is open.
+    pub(super) fn palette_overlay(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let session = self.palette.session.as_ref()?;
+        let theme = &self.appearance.theme;
+        let ink = paint(theme.color(ColorToken::OsdForeground));
+        let muted = ink.opacity(alpha::MUTED_TEXT);
+        // The canvas choice is for pages, not chrome.
+        let surface = paint(theme.osd_background(BackgroundMode::Themed));
+        let colors = RowColors::new(theme);
+        let field = self.palette.field();
+        let focused = field.read(cx).focus_handle(cx).is_focused(window);
+        let reader = cx.entity().downgrade();
+        let (heading, list, detail, alert) = match &session.prompt {
+            Some(prompt) => (
+                prompt.id.spec().title,
+                choice_list(prompt, &session.state, reader, ink, colors).into_any_element(),
+                prompt
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| prompt_hint(prompt.ask)),
+                prompt.error.is_some(),
+            ),
+            None => (
+                "Command palette",
+                command_list(session, &self.palette.scroll, reader, ink, colors).into_any_element(),
+                session
+                    .refusal
+                    .clone()
+                    .unwrap_or_else(|| selection_detail(session)),
+                session.refusal.is_some(),
+            ),
+        };
+        Some(
+            div()
+                .id("command-palette-scrim")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(TOOLBAR_HEIGHT + 16.0))
+                .px_4()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|reader, _: &MouseDownEvent, window, cx| {
+                        reader.close_palette(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("command-palette")
+                        .role(Role::Dialog)
+                        .aria_label(heading)
+                        .capture_key_down(cx.listener(Self::palette_key))
+                        .capture_action(act(cx, |_: &Escape| Act::Back))
+                        .capture_action(act(cx, |_: &Enter| Act::Submit))
+                        .capture_action(act(cx, |_: &MoveUp| Act::Step(Step::Up)))
+                        .capture_action(act(cx, |_: &MoveDown| Act::Step(Step::Down)))
+                        .capture_action(act(cx, |_: &MovePageUp| Act::Step(Step::PageUp)))
+                        .capture_action(act(cx, |_: &MovePageDown| Act::Step(Step::PageDown)))
+                        .capture_action(act(cx, |_: &MoveHome| Act::Step(Step::Home)))
+                        .capture_action(act(cx, |_: &MoveEnd| Act::Step(Step::End)))
+                        // Focus stays in the palette while it is open.
+                        .capture_action(act(cx, |_: &IndentInline| Act::Stay))
+                        .capture_action(act(cx, |_: &OutdentInline| Act::Stay))
+                        // A press inside the panel is not a press outside it.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .w(px(WIDTH))
+                        .max_w_full()
+                        .flex()
+                        .flex_col()
+                        .rounded_lg()
+                        .bg(surface)
+                        .text_color(ink)
+                        .text_size(px(13.0))
+                        .border_1()
+                        .border_color(ink.opacity(alpha::RULE))
+                        .child(
+                            div()
+                                .px_4()
+                                .pt_3()
+                                .pb_2()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(heading),
+                        )
+                        .child(
+                            div()
+                                .mx_3()
+                                .h(px(36.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .border(px(RING))
+                                .border_color(if focused {
+                                    ink
+                                } else {
+                                    ink.opacity(alpha::HOVER_BORDER)
+                                })
+                                .child(Input::new(field).appearance(false).aria_label(
+                                    if session.prompt.is_some() {
+                                        "Value"
+                                    } else {
+                                        "Search commands"
+                                    },
+                                )),
+                        )
+                        .child(div().p_2().child(list))
+                        .child(
+                            div()
+                                .id("command-palette-detail")
+                                .role(if alert { Role::Alert } else { Role::Status })
+                                .aria_label(detail.clone())
+                                .px_4()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(ink.opacity(alpha::RULE))
+                                .text_color(if alert { ink } else { muted })
+                                .font_weight(if alert {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(detail),
+                        ),
+                ),
+        )
+    }
+}
+
+/// The selected command's ID, NeeView names and why it cannot run.
+fn selection_detail(session: &Session) -> String {
+    let Some(row) = session.rows.get(session.cursor) else {
+        return "No command matches".into();
+    };
+    let spec = row.id.spec();
+    let mut detail = spec.id.as_str().to_owned();
+    let names: Vec<&str> = spec.legacy.iter().map(|source| source.name).collect();
+    if !names.is_empty() {
+        detail.push_str(&format!(" · NeeView {}", names.join(", ")));
+    }
+    if let Err(reason) = row.availability {
+        detail.push_str(&format!(" · {}", reason.text()));
+    }
+    detail
+}
+
+fn command_list(
+    session: &Session,
+    scroll: &UniformListScrollHandle,
+    reader: WeakEntity<ReaderView>,
+    ink: Hsla,
+    colors: RowColors,
+) -> impl IntoElement {
+    let rows = session.rows.clone();
+    let count = rows.len();
+    let cursor = session.cursor;
+    let shown = VISIBLE_ROWS.min(count.max(1));
+    let list = uniform_list("command-palette-rows", count, move |range, _, _| {
+        range
+            .map(|index| {
+                let reader = reader.clone();
+                command_row(&rows[index], index, count, index == cursor, ink, colors).on_click(
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = reader.update(cx, |reader, cx| {
+                            if let Some(session) = reader.palette.session.as_mut() {
+                                session.cursor = index;
+                            }
+                            reader.choose(window, cx);
+                        });
+                    },
+                )
+            })
+            .collect()
+    })
+    .track_scroll(scroll)
+    .w_full()
+    .h(px(ROW_HEIGHT) * shown as f32);
+    div()
+        .id("command-palette-list")
+        .role(Role::ListBox)
+        .aria_label("Commands")
+        .child(list)
+}
+
+fn choice_list(
+    prompt: &Prompt,
+    state: &ReaderState,
+    reader: WeakEntity<ReaderView>,
+    ink: Hsla,
+    colors: RowColors,
+) -> impl IntoElement {
+    let spec = prompt.id.spec();
+    let choices = prompt.ask.choices();
+    let count = choices.len();
+    div()
+        .id("command-palette-choices")
+        .role(Role::ListBox)
+        .aria_label(spec.title)
+        .flex()
+        .flex_col()
+        .children(choices.iter().enumerate().map(|(index, choice)| {
+            let checked = spec
+                .invocation(Some(choice.argument))
+                .ok()
+                .and_then(|invocation| invocation.checked(state));
+            let selected = index == prompt.cursor;
+            let reader = reader.clone();
+            let label = choice.label;
+            row_frame(
+                ElementId::NamedInteger("command-palette-choice".into(), index as u64),
+                selected,
+                colors,
+            )
+            .aria_label(if checked == Some(true) {
+                format!("{label}, current")
+            } else {
+                label.to_owned()
+            })
+            .aria_position_in_set(index + 1)
+            .aria_size_of_set(count)
+            .aria_selected(selected)
+            .aria_toggled(toggled(checked))
+            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = reader.update(cx, |reader, cx| {
+                    let field = reader.palette.field().clone();
+                    field.update(cx, |field, cx| field.set_value(label, window, cx));
+                    reader.submit_prompt(window, cx);
+                });
+            })
+            .child(check_mark(checked, ink))
+            .child(div().flex_1().min_w_0().truncate().child(label))
+        }))
+}
+
+/// A move through the list or a prompt's values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// What a navigation key does in the palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    /// Leave the prompt, or close the palette.
+    Back,
+    /// Run the command or the value, or ask for the value.
+    Submit,
+    Step(Step),
+    /// Nothing, but the key goes no further.
+    Stay,
+}
+
+/// A capture listener that turns the field's action `A` into `act`.
+fn act<A: gpui_kit::Action>(
+    cx: &Context<ReaderView>,
+    act: impl Fn(&A) -> Act + 'static,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    cx.listener(move |reader, action: &A, window, cx| {
+        reader.palette_act(act(action), window, cx);
+    })
+}
+
+/// What a prompt says before anything is refused.
+fn prompt_hint(ask: Ask) -> String {
+    match ask {
+        Ask::Page { count } => {
+            format!(
+                "Type a page from 1 to {count}. Up and Down step, Enter jumps, Escape goes back."
+            )
+        }
+        Ask::Choice(_) => "Type or pick a value. Enter runs, Escape goes back.".into(),
+    }
+}
+
+const fn toggled(checked: Option<bool>) -> Toggled {
+    match checked {
+        Some(true) => Toggled::True,
+        Some(false) | None => Toggled::False,
+    }
+}
+
+/// A row's box: fixed height, a reserved outline for the keyboard cursor and
+/// the theme's list fills.
+fn row_frame(
+    id: ElementId,
+    selected: bool,
+    colors: RowColors,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let row = div()
+        .id(id)
+        .role(Role::ListBoxOption)
+        .cursor(CursorStyle::PointingHand)
+        .relative()
+        .h(px(ROW_HEIGHT))
+        .w_full()
+        .px_2()
+        .gap_2()
+        .flex()
+        .items_center()
+        .rounded_md()
+        .border(px(ROW_BORDER))
+        .border_color(if selected {
+            colors.focus
+        } else {
+            transparent_black()
+        })
+        .bg(if selected {
+            colors.current
+        } else {
+            transparent_black()
+        })
+        .active(move |style| style.bg(colors.pressed));
+    if selected {
+        row.aria_active_descendant()
+    } else {
+        row.hover(move |style| style.bg(colors.hover))
+    }
+}
+
+/// A checkmark column that keeps titles aligned when nothing is checked.
+fn check_mark(checked: Option<bool>, ink: Hsla) -> impl IntoElement {
+    div()
+        .w(px(16.0))
+        .flex_shrink_0()
+        .text_color(ink)
+        .child(if checked == Some(true) { "✓" } else { "" })
+}
+
+fn command_row(
+    row: &PaletteRow,
+    index: usize,
+    count: usize,
+    selected: bool,
+    ink: Hsla,
+    colors: RowColors,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let muted = ink.opacity(alpha::MUTED_TEXT);
+    let available = row.availability.is_ok();
+    let mut frame = row_frame(
+        ElementId::NamedInteger("command-palette-row".into(), row.id as u64),
+        selected,
+        colors,
+    )
+    .aria_label(row.spoken())
+    .aria_position_in_set(index + 1)
+    .aria_size_of_set(count)
+    .aria_selected(selected);
+    if row.checked.is_some() {
+        frame = frame.aria_toggled(toggled(row.checked));
+    }
+    if !row.bindings.is_empty() {
+        frame = frame.aria_keyshortcuts(row.shortcuts());
+    }
+    let mut title = div().flex_1().min_w_0().flex().gap_2().child(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_color(if available { ink } else { muted })
+            .child(row.title()),
+    );
+    if let Some(alias) = row.alias {
+        title = title.child(div().flex_shrink_0().text_color(muted).child(alias));
+    }
+    frame
+        .child(check_mark(row.checked, ink))
+        .child(title)
+        .child(
+            div()
+                .flex_shrink_0()
+                .max_w(px(220.0))
+                .truncate()
+                .text_color(muted)
+                .child(match row.availability {
+                    Ok(()) => row.shortcuts(),
+                    Err(reason) => reason.text().to_owned(),
+                }),
+        )
+}
+
+#[cfg(test)]
+mod tests;

@@ -25,6 +25,7 @@ use lt_settings::{
     },
 };
 
+pub(super) use window::style_search;
 pub use window::{Section, SettingsWindow};
 
 use super::{

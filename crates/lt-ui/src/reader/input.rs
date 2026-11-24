@@ -164,12 +164,13 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> bool {
         use CommandId::{
-            ActualSize, CycleStretch, FillWindow, FirstPage, FitToArea, FitToHeight, FitToWidth,
-            FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage, NextOnePage, NextPage,
-            NextScrollPage, OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage,
-            PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight,
-            SetBackground, SortPagesByEntry, SortPagesByName, TogglePageList, TogglePageSort,
-            ZoomIn, ZoomOut,
+            ActualSize, CommandPalette, CycleStretch, FillWindow, FirstPage, FitToArea,
+            FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage,
+            NextOnePage, NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView,
+            PreviousOnePage, PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft,
+            RotateRight, SetBackground, SetFacingPages, SetReadOrder, SetSinglePage,
+            SortPagesByEntry, SortPagesByName, ToggleDividePages, TogglePageList, TogglePageMode,
+            TogglePageSort, ToggleReadOrder, ToggleWidePages, ZoomIn, ZoomOut,
         };
         match command.id() {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -203,6 +204,9 @@ impl ReaderView {
             JumpPage => self.dispatch_jump(command, window, cx),
             SetBackground => self.dispatch_background(command, cx),
             OpenSettings => self.dispatch_settings(command, window, cx),
+            TogglePageMode | SetSinglePage | SetFacingPages | ToggleReadOrder | SetReadOrder
+            | ToggleWidePages | ToggleDividePages => self.dispatch_book(command, window, cx),
+            CommandPalette => self.dispatch_palette(command, window, cx),
             _ => false,
         }
     }
