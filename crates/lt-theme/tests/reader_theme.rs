@@ -187,7 +187,7 @@ fn kit_gradients_and_palette_scaling_supply_the_reader_solid_color() {
     let builtin = ReaderTheme::default();
     assert_eq!(
         builtin.background(BackgroundMode::Themed),
-        [23, 25, 28, 255]
+        [0x12, 0x14, 0x17, 255]
     );
     assert_eq!(builtin.length(LengthToken::ViewerGutter), 8.0);
 }

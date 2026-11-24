@@ -954,8 +954,8 @@ impl ReaderView {
                 .items_center()
                 .rounded_md()
                 .border_2()
-                .border_color(ink.opacity(0.22))
-                .hover(move |style| style.border_color(ink.opacity(0.65)))
+                .border_color(ink.opacity(theme::alpha::RULE))
+                .hover(move |style| style.border_color(ink.opacity(theme::alpha::HOVER_BORDER)))
                 .focus_visible(move |style| style.border_color(ink))
                 .on_click(cx.listener(|reader, _: &ClickEvent, window, cx| {
                     reader.dispatch_sort(sort_invocation(CommandId::TogglePageSort), window, cx);
@@ -1559,7 +1559,7 @@ fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
         .rounded_md()
         .bg(surface)
         .border_1()
-        .border_color(ink.opacity(0.48))
+        .border_color(ink.opacity(theme::alpha::DIAGNOSTIC_BORDER))
         .px_4()
         .py_3()
         .text_size(px(14.0))

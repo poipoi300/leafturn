@@ -8,6 +8,31 @@ underline.
 
 ![Dark reader theme](dark.png)
 
+The [page list goldens](../page-list/) come from the same session. **P** opens
+the list, which takes keyboard focus on page 1.
+
+## Palette
+
+Dark is a neutral slate with a slight cool tint. Light uses soft neutral
+surfaces and never pure white. Canvases and surfaces have an OKLCH chroma of
+0.0075 or less, and no colour exceeds 0.011.
+
+| Token | Light | Dark |
+| --- | --- | --- |
+| Canvas (`colors.background`) | `#E2E4E7` | `#121417` |
+| Surface (`osd.background`) | `#F3F4F6` | `#1D2023` |
+| Ink (`colors.foreground`) | `#22262B` | `#E6E9EC` |
+
+Borders, focus rings and fills use the ink at the fixed opacities in
+`crates/lt-ui/src/reader/theme.rs`. The `chrome_contrast` test checks the
+built-in themes in each canvas mode. It requires 4.5:1 for text and muted text
+and 3:1 for focus outlines, hover outlines and the solid ink that marks the
+selected row and the open Pages button. Each pair is measured on the surface,
+the selected-row fill and the hover fill. Dividers, the diagnostic outline and
+the fills themselves are not measured. The dividers and the outline are
+decorative. Every fill state also carries an ink mark, except mouse hover,
+which WCAG 1.4.11 does not cover.
+
 ## Reproduce the captures
 
 With the repository's dev dependencies installed, build `lt-app` and run the
@@ -18,13 +43,16 @@ available GL/Vulkan renderer.
 cargo build --locked -p lt-app
 uv run --locked python scripts/check-reader-themes-wayland.py \
   "${CARGO_TARGET_DIR:-target}/debug/lt-app" /tmp/leafturn-theme-captures \
-  --goldens docs/reader-themes
+  --goldens docs
 ```
 
-The checker starts a private headless sway, verifies the reader's process
-environment and window ownership, then captures both 1280×800 compositions.
-The comparison allows a per-channel delta of 12, with at most 0.3% of pixels
-outside that tolerance for font rasterization and resampling.
+The checker starts a private headless sway and verifies the reader's process
+environment and window ownership. It then captures four 1280×800 compositions,
+the reader and the page list in each theme. Before each capture it waits until
+the frame stops changing for half a second, so the focus ring and the fine
+page level are on screen. The comparison allows a per-channel delta of 12,
+with at most 0.3% of pixels outside that tolerance for font rasterization and
+resampling.
 
 To measure warm interactions at the PLAN §12 viewport, replace the
 `--goldens` argument with `--size 2560x1440 --samples 30`. The checker
@@ -44,7 +72,7 @@ approximation of the PLAN §12 reference profile.
 | Built-in switch | 30 | 33.27 ms | 33.41 ms | ≤50 ms |
 | Hot reload | 30 | 50.51 ms | 50.72 ms | <100 ms |
 
-Both 1280×800 goldens passed. The light chrome foreground and surface reach
-10.58:1, dark reaches 12.14:1 and safe mode reaches 21:1. The resolver checks
-the same combinations with each canvas override. The sample CBZ SHA-256 is
+All four 1280×800 goldens passed. The light ink and surface reach 13.83:1,
+dark reaches 13.43:1 and safe mode reaches 21:1. The resolver checks the same
+combinations with each canvas override. The sample CBZ SHA-256 is
 `28316de48c7ac03c1e6c927e7a2ab47d082d2dd34d3e5684b93cc3c70c47705b`.

@@ -237,7 +237,7 @@ fn theme_hot_reload_keeps_the_last_valid_theme_and_reader_position() {
         assert_eq!(view.appearance.choice, Choice::Dark);
         assert_eq!(
             view.appearance.theme.background(BackgroundMode::Themed),
-            [23, 25, 28, 255]
+            [18, 20, 23, 255]
         );
     });
     window.simulate_keystroke("tab");
@@ -253,7 +253,7 @@ fn theme_hot_reload_keeps_the_last_valid_theme_and_reader_position() {
         assert_eq!(view.appearance.choice, Choice::Light);
         assert_eq!(
             view.appearance.theme.background(BackgroundMode::Themed),
-            [233, 225, 209, 255]
+            [226, 228, 231, 255]
         );
     });
     window.simulate_keystrokes("tab tab tab");
@@ -1227,7 +1227,7 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
 
     const WIDTH: u32 = 521;
     const HEIGHT: u32 = 127;
-    const BG: [u8; 4] = [23, 25, 28, 255];
+    const BG: [u8; 4] = [18, 20, 23, 255];
     let pattern = Pattern::Checker1px;
     let mut app =
         HeadlessAppContext::with_platform(Arc::new(NoopTextSystem::new()), Arc::new(()), || {

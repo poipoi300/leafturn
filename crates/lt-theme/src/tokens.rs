@@ -103,9 +103,9 @@ impl ReaderTheme {
 impl Default for ReaderTheme {
     /// Leafturn's built-in reader palette, available before a file is loaded.
     fn default() -> Self {
-        let canvas = [0x17, 0x19, 0x1c, 255];
+        let canvas = [0x12, 0x14, 0x17, 255];
         Self {
-            colors: [canvas, canvas, [0xf0, 0xf1, 0xf2, 255]],
+            colors: [canvas, canvas, [0xe6, 0xe9, 0xec, 255]],
             lengths: [8.0],
             durations: [Duration::from_millis(120), Duration::ZERO],
         }
