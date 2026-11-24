@@ -144,6 +144,12 @@ impl Profile {
         self.data.join("library.sqlite")
     }
 
+    /// Where the private thumbnail cache lives, beside the library and away
+    /// from every OS thumbnail store.
+    pub fn thumbnail_directory(&self) -> PathBuf {
+        self.data.join("thumbnails")
+    }
+
     /// Where the running instance publishes how to reach it.
     pub fn instance_directory(&self) -> &Path {
         &self.config
@@ -235,6 +241,10 @@ mod tests {
             profile.library_path(),
             at("/srv/data/leafturn/library.sqlite")
         );
+        assert_eq!(
+            profile.thumbnail_directory(),
+            at("/srv/data/leafturn/thumbnails")
+        );
         assert_eq!(profile.instance_directory(), at("/etc/xdg/leafturn"));
     }
 
@@ -284,6 +294,10 @@ mod tests {
         assert_eq!(profile.mode(), ProfileMode::Portable);
         assert_eq!(profile.settings_path(), at("/opt/leafturn/settings.toml"));
         assert_eq!(profile.library_path(), at("/opt/leafturn/library.sqlite"));
+        assert_eq!(
+            profile.thumbnail_directory(),
+            at("/opt/leafturn/thumbnails")
+        );
         assert_eq!(profile.instance_directory(), at("/opt/leafturn"));
         // The two modes never share an instance.
         assert_ne!(
