@@ -107,6 +107,95 @@ pub struct TileDraw {
     pub clip: Rect,
 }
 
+/// How far past the visible part [`TileDraw::raster_bounds`] may reach to find
+/// an edge that lands on a whole device pixel, in device pixels.
+const RASTER_REACH: f64 = 32.0;
+/// The most texel boundaries [`TileDraw::raster_bounds`] weighs for one edge.
+const RASTER_CANDIDATES: u32 = 16;
+
+impl TileDraw {
+    /// The part of the interior worth rasterising, or `None` when that is not
+    /// smaller than the interior: the visible part with each edge moved out to
+    /// a texel boundary of the sprite.
+    ///
+    /// GPUI applies a content mask in the fragment shader (`gpui-pre-wgpu`
+    /// 0.3.12 waits for Naga to support `clip_distance`), so a draw
+    /// rasterises its whole bounds and discards what the mask excludes. A
+    /// fallback standing in for one missing detail tile can be a coarse
+    /// sprite scaled over most of the page: with every tile of a cold fit
+    /// view missing, ninety-six such draws cost 1.7 gigapixels a frame, 56 ms
+    /// on a Radeon 610M. Painting only this rectangle, with the sprite's own
+    /// bounds as the image bounds, keeps every texel where it was: the edges
+    /// are texel boundaries, so GPUI maps whole texels onto the rectangle,
+    /// and the mask still trims the pixels beyond the clip.
+    ///
+    /// GPUI snaps the rectangle to whole device pixels, which moves content by
+    /// the snap of its edges: half a pixel at worst, as the interior's own
+    /// rounding already does. Each edge is therefore the texel boundary,
+    /// within [`RASTER_REACH`] pixels of the visible part, that lies nearest a
+    /// whole pixel, or the interior's own edge, which is always on one.
+    ///
+    /// `texels` is the sprite's edge length in texels, gutters included.
+    #[must_use]
+    pub fn raster_bounds(&self, texels: u32) -> Option<Rect> {
+        if self.interior.is_empty() {
+            return None;
+        }
+        let visible = self.interior.intersect(&self.clip);
+        let axis = |lo: f64, hi: f64, origin: f64, size: f64, bounds: (f64, f64)| {
+            let step = size / f64::from(texels);
+            if !step.is_finite() || step <= 0.0 {
+                return None;
+            }
+            // The edge nearest a whole pixel among the texel boundaries from
+            // one pixel outside the visible part to `RASTER_REACH` beyond it;
+            // the first boundary outside it always qualifies, however far.
+            let nearest = |wanted: f64, outward: f64, limit: f64| {
+                let first = ((wanted - origin) / step).floor();
+                let mut best: Option<(f64, f64)> = None;
+                let mut line = if outward < 0.0 { first } else { first + 1.0 };
+                for _ in 0..RASTER_CANDIDATES {
+                    let at = origin + line * step;
+                    if (at - limit) * outward >= 0.0 {
+                        return limit;
+                    }
+                    if best.is_some() && (at - wanted) * outward > RASTER_REACH {
+                        break;
+                    }
+                    let error = (at - at.round()).abs();
+                    if best.is_none_or(|(_, least)| error < least - 1e-9) {
+                        best = Some((at, error));
+                    }
+                    line += outward;
+                }
+                best.map_or(limit, |(at, _)| at)
+            };
+            Some((
+                nearest(lo - 1.0, -1.0, bounds.0),
+                nearest(hi + 1.0, 1.0, bounds.1),
+            ))
+        };
+        let (x0, x1) = axis(
+            visible.min.x,
+            visible.max.x,
+            self.sprite.min.x,
+            self.sprite.width(),
+            (self.interior.min.x, self.interior.max.x),
+        )?;
+        let (y0, y1) = axis(
+            visible.min.y,
+            visible.max.y,
+            self.sprite.min.y,
+            self.sprite.height(),
+            (self.interior.min.y, self.interior.max.y),
+        )?;
+        let bounds = Rect::new(x0, y0, x1, y1);
+        let smaller =
+            bounds.width() * bounds.height() < self.interior.width() * self.interior.height();
+        (!bounds.is_empty() && smaller).then_some(bounds)
+    }
+}
+
 /// Knobs for [`plan_frame`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlanOptions {
@@ -674,5 +763,256 @@ mod tests {
             assert_eq!(plan.uncovered_detail, 0, "a gap at {scale}");
             assert!(!plan.wanted.contains(&top));
         }
+    }
+
+    /// The cold fit view of the 24k × 16k page at 4K: every detail tile is
+    /// missing and the resident top tile stands in for each.
+    fn cold_fit_plan() -> (Pyramid, FramePlan) {
+        cold_plan(2160.0 / 16_000.0, (0.0, 0.0), true)
+    }
+
+    /// The same page at `scale` device pixels per source pixel, panned to
+    /// `origin` (or centred when fitting), with only the top tile resident.
+    fn cold_plan(scale: f64, origin: (f64, f64), fit: bool) -> (Pyramid, FramePlan) {
+        let pyramid = Pyramid::new(24_000, 16_000, TileGrid::DEFAULT);
+        let origin = if fit {
+            ((3840.0 - 24_000.0 * scale) / 2.0, 0.0)
+        } else {
+            origin
+        };
+        let view = View {
+            source_to_device: Affine::scale(scale, scale)
+                .then(Affine::translate(origin.0, origin.1)),
+            viewport: Rect::from_size(3840.0, 2160.0),
+        };
+        let level = pyramid.select_level(view.source_per_device(), None, 0.0);
+        let top = TileKey {
+            level: pyramid.top_level(),
+            col: 0,
+            row: 0,
+        };
+        let plan = plan_frame(&pyramid, &view, level, PlanOptions::default(), |key| {
+            key == top
+        })
+        .expect("axis aligned");
+        (pyramid, plan)
+    }
+
+    fn area(rect: &Rect) -> f64 {
+        rect.width().max(0.0) * rect.height().max(0.0)
+    }
+
+    #[test]
+    fn a_cold_fit_view_rasterises_the_gaps_not_ninety_six_whole_stand_ins() {
+        let (pyramid, plan) = cold_fit_plan();
+        let edge = pyramid.grid().sprite_edge();
+        let fallbacks: Vec<_> = plan
+            .draws
+            .iter()
+            .filter(|d| matches!(d.layer, Layer::Fallback { .. }))
+            .collect();
+        assert_eq!(fallbacks.len(), 96, "one stand-in per missing tile");
+        let whole: f64 = fallbacks.iter().map(|d| area(&d.interior)).sum();
+        let trimmed: f64 = fallbacks
+            .iter()
+            .map(|d| area(&d.raster_bounds(edge).unwrap_or(d.interior)))
+            .sum();
+        let visible: f64 = fallbacks
+            .iter()
+            .map(|d| area(&d.interior.intersect(&d.clip)))
+            .sum();
+        // Measured on the Radeon 610M: 1.7 gigapixels a frame took 56 ms.
+        assert!(whole > 1.0e9, "the whole stand-ins are {whole} px");
+        assert!(
+            trimmed < 1.2 * visible + 96.0 * 4.0 * 600.0,
+            "trimmed {trimmed} px against {visible} px visible"
+        );
+        assert!(trimmed < 0.01 * whole);
+    }
+
+    #[test]
+    fn raster_bounds_cover_the_visible_part_on_whole_texel_boundaries() {
+        let (pyramid, plan) = cold_fit_plan();
+        let edge = pyramid.grid().sprite_edge();
+        for draw in &plan.draws {
+            let Some(bounds) = draw.raster_bounds(edge) else {
+                continue;
+            };
+            let visible = draw.interior.intersect(&draw.clip);
+            assert!(
+                bounds.min.x <= visible.min.x
+                    && bounds.min.y <= visible.min.y
+                    && bounds.max.x >= visible.max.x
+                    && bounds.max.y >= visible.max.y,
+                "{:?} does not cover its visible part",
+                draw.key
+            );
+            assert!(
+                bounds.min.x >= draw.interior.min.x
+                    && bounds.min.y >= draw.interior.min.y
+                    && bounds.max.x <= draw.interior.max.x
+                    && bounds.max.y <= draw.interior.max.y,
+                "{:?} leaves its interior",
+                draw.key
+            );
+            let step = draw.sprite.width() / f64::from(edge);
+            for (value, origin, interior_edge) in [
+                (bounds.min.x, draw.sprite.min.x, draw.interior.min.x),
+                (bounds.max.x, draw.sprite.min.x, draw.interior.max.x),
+            ] {
+                let texels = (value - origin) / step;
+                assert!(
+                    (texels - texels.round()).abs() < 1e-6 || value == interior_edge,
+                    "{:?} has an edge inside a texel ({texels})",
+                    draw.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_draw_that_shows_all_of_its_interior_keeps_its_bounds() {
+        let pyramid = Pyramid::new(4000, 4000, TileGrid::new(500, 1));
+        let view = View {
+            source_to_device: Affine::IDENTITY,
+            viewport: Rect::from_size(1000.0, 1000.0),
+        };
+        let plan =
+            plan_frame(&pyramid, &view, 0, PlanOptions::default(), |_| true).expect("axis aligned");
+        let edge = pyramid.grid().sprite_edge();
+        let inside = plan
+            .draws
+            .iter()
+            .find(|d| d.key.col == 0 && d.key.row == 0)
+            .expect("a tile in the viewport corner");
+        assert_eq!(inside.raster_bounds(edge), None);
+        // A tile cut by the viewport edge is trimmed to what shows, plus the
+        // margin.
+        let mut cut = *inside;
+        cut.clip = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let bounds = cut.raster_bounds(edge).expect("a quarter shows");
+        assert!(bounds.max.x >= 100.0 && bounds.max.x <= 103.0, "{bounds:?}");
+        assert!(bounds.max.y >= 100.0 && bounds.max.y <= 103.0, "{bounds:?}");
+    }
+
+    #[test]
+    fn a_draw_without_texels_or_interior_has_no_raster_bounds() {
+        let pyramid = Pyramid::new(4000, 4000, TileGrid::new(500, 1));
+        let view = View {
+            source_to_device: Affine::IDENTITY,
+            viewport: Rect::from_size(1000.0, 1000.0),
+        };
+        let plan =
+            plan_frame(&pyramid, &view, 0, PlanOptions::default(), |_| true).expect("axis aligned");
+        let draw = plan.draws[0];
+        assert_eq!(draw.raster_bounds(0), None, "no texels to align to");
+        let flat = TileDraw {
+            sprite: Rect::new(10.0, 10.0, 10.0, 10.0),
+            ..draw
+        };
+        assert_eq!(flat.raster_bounds(502), None, "a sprite without extent");
+        let empty = TileDraw {
+            interior: Rect::new(10.0, 10.0, 10.0, 10.0),
+            ..draw
+        };
+        assert_eq!(empty.raster_bounds(502), None, "no interior");
+    }
+
+    #[test]
+    fn a_draw_with_nothing_visible_has_no_raster_bounds() {
+        let pyramid = Pyramid::new(4000, 4000, TileGrid::new(500, 1));
+        let view = View {
+            source_to_device: Affine::IDENTITY,
+            viewport: Rect::from_size(1000.0, 1000.0),
+        };
+        let plan =
+            plan_frame(&pyramid, &view, 0, PlanOptions::default(), |_| true).expect("axis aligned");
+        let mut draw = plan.draws[0];
+        draw.clip = Rect::new(5000.0, 5000.0, 5100.0, 5100.0);
+        assert_eq!(draw.raster_bounds(pyramid.grid().sprite_edge()), None);
+    }
+
+    #[test]
+    fn trimming_a_stand_in_moves_its_content_by_half_a_pixel_at_most() {
+        // GPUI paints the sub-rectangle `[T0, T1]` texels across the snapped
+        // rectangle `[round(x0), round(x1)]`; compare with the exact mapping.
+        for (scale, origin, fit) in [
+            (2160.0 / 16_000.0, (0.0, 0.0), true),
+            (0.3, (-1000.3, -700.7), false),
+            (0.5, (-3333.1, -2222.9), false),
+            (0.0625, (-100.3, -50.7), false),
+            (0.9, (-9000.7, -6000.1), false),
+            (2.5, (-1000.3, -700.7), false),
+            // 64 pixels to a texel: the top tile magnified over a 100% view.
+            (1.0, (-5000.3, -3333.7), false),
+        ] {
+            let (pyramid, plan) = cold_plan(scale, origin, fit);
+            let edge = pyramid.grid().sprite_edge();
+            let mut checked = 0;
+            for draw in &plan.draws {
+                let Some(bounds) = draw.raster_bounds(edge) else {
+                    continue;
+                };
+                let visible = draw.interior.intersect(&draw.clip);
+                for (lo, hi, sprite_lo, sprite_size, b_lo, b_hi) in [
+                    (
+                        visible.min.x,
+                        visible.max.x,
+                        draw.sprite.min.x,
+                        draw.sprite.width(),
+                        bounds.min.x,
+                        bounds.max.x,
+                    ),
+                    (
+                        visible.min.y,
+                        visible.max.y,
+                        draw.sprite.min.y,
+                        draw.sprite.height(),
+                        bounds.min.y,
+                        bounds.max.y,
+                    ),
+                ] {
+                    let step = sprite_size / f64::from(edge);
+                    let (snapped_lo, snapped_hi) = (b_lo.round(), b_hi.round());
+                    let (t_lo, t_hi) = ((b_lo - sprite_lo) / step, (b_hi - sprite_lo) / step);
+                    for i in 0..=8 {
+                        let x = lo + (hi - lo) * f64::from(i) / 8.0;
+                        let exact = (x - sprite_lo) / step;
+                        let painted =
+                            t_lo + (x - snapped_lo) / (snapped_hi - snapped_lo) * (t_hi - t_lo);
+                        assert!(
+                            (painted - exact).abs() * step < 0.51,
+                            "scale {scale}: {:?} is {} px off",
+                            draw.key,
+                            (painted - exact).abs() * step
+                        );
+                    }
+                }
+                checked += 1;
+            }
+            assert!(checked > 0, "scale {scale} trimmed nothing");
+        }
+    }
+
+    #[test]
+    fn a_stand_in_magnified_past_the_reach_is_still_trimmed_to_its_gap() {
+        // At 100% the resident top tile stands in at 64 pixels a texel, so
+        // its whole bounds are a gigapixel; each gap takes a few texels.
+        let (pyramid, plan) = cold_plan(1.0, (-5000.3, -3333.7), false);
+        let edge = pyramid.grid().sprite_edge();
+        let fallbacks: Vec<_> = plan
+            .draws
+            .iter()
+            .filter(|d| matches!(d.layer, Layer::Fallback { .. }))
+            .collect();
+        assert!(!fallbacks.is_empty());
+        let whole: f64 = fallbacks.iter().map(|d| area(&d.interior)).sum();
+        let trimmed: f64 = fallbacks
+            .iter()
+            .map(|d| area(&d.raster_bounds(edge).unwrap_or(d.interior)))
+            .sum();
+        let viewport = 3840.0 * 2160.0;
+        assert!(whole > 100.0 * viewport, "{whole} px");
+        assert!(trimmed < 6.0 * viewport, "{trimmed} px for {viewport} px");
     }
 }

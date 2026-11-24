@@ -302,8 +302,10 @@ Some numbers to keep in mind: a 24k × 16k RGBA bitmap is about 1.43 GiB. A 6,00
 2. **Pyramid and tiles.** Use 512 × 512 interior tiles plus a filter gutter, with power-of-two levels
    built lazily. Choose the level from source-to-device derivatives, with hysteresis. Plan visible
    tiles in source coordinates from the inverse viewport matrix. Draw a coarse underlay until fine
-   tiles cover it, and keep the old level until the new one is drawable. Below 4096 px per side, one
-   level-0 image plus a screen-fit level is enough.
+   tiles cover it, and keep the old level until the new one is drawable. Paint each underlay only
+   where it shows: GPUI applies a content mask in the fragment shader, so a whole coarse sprite per
+   missing tile costs gigapixels a frame on an integrated GPU (`docs/atlas-budget`). Below 4096 px
+   per side, one level-0 image plus a screen-fit level is enough.
 3. **Present** through one custom page element: a short ordered list of clipped `RenderImage`
    tiles with stable IDs. Cap new atlas uploads per frame (start at 8 MiB and 2 ms, then adapt).
    Text, overlays and chrome stay ordinary GPUI elements.
