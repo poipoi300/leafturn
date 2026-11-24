@@ -140,7 +140,7 @@ const fn pan(direction: Direction) -> Option<Argument> {
 }
 
 use Availability::{
-    Always, Book, Close, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Turn, Window,
+    Always, Book, Close, Filmstrip, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Turn, Window,
 };
 
 roster! {
@@ -366,7 +366,7 @@ roster! {
     ],
         parameters: TOGGLE,
         checked_state: Checked::Filmstrip;
-    ToggleHideFilmstrip => "panel.filmstrip.hide-toggle", "Toggle filmstrip auto-hide", Window, &[
+    ToggleHideFilmstrip => "panel.filmstrip.hide-toggle", "Toggle filmstrip auto-hide", Filmstrip, &[
         nv!("ToggleHideFilmStrip", parameter_type: Some("Toggle")),
     ],
         parameters: TOGGLE,
