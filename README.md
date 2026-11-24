@@ -48,7 +48,9 @@ vertically. **N** switches between filtered and exact nearest-neighbour
 sampling. Leafturn composes an interactive preview, then redraws at device
 resolution when the view settles.
 
-Use `--settings PATH` to load [native book and view settings](docs/rfcs/0001-native-reader-settings.md).
+Use `--settings PATH` to load [native book, view and appearance settings](docs/rfcs/0001-native-reader-settings.md).
+The settings window (the toolbar's gear, **Ctrl+,** or **Cmd+,**) edits them, finds
+them by Leafturn or NeeView name, and saves changes to that file.
 Set `BookSetting.AutoRotate` to `Left`, `Right`, `ForcedLeft` or `ForcedRight`.
 Set the centres, angle snap and retention in `View`. **Ctrl+O** opens a file
 in the same reader, and **Ctrl+Shift+O** opens a folder. Use **Cmd** on macOS.

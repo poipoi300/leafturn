@@ -244,6 +244,25 @@ impl Appearance {
         self.select(choice, window, cx);
         if let Some(theme) = choice.theme_type() {
             cx.emit(ThemeTypeChanged(theme));
+            super::settings::remember("Theme.ThemeType", |settings| settings.theme = theme, cx);
+        }
+    }
+
+    /// Follows a `Theme.ThemeType` edit from the settings, leaving a session
+    /// theme such as safe mode for it.
+    pub fn apply_theme_type(
+        &mut self,
+        theme: ThemeType,
+        window: &mut Window,
+        cx: &mut Context<ReaderView>,
+    ) {
+        let choice = match theme {
+            ThemeType::System => Choice::System,
+            ThemeType::Light => Choice::Light,
+            ThemeType::Dark => Choice::Dark,
+        };
+        if choice != self.choice {
+            self.select(choice, window, cx);
         }
     }
 
@@ -325,8 +344,7 @@ impl Appearance {
         cx: &Context<ReaderView>,
     ) -> Div {
         let ink = self.foreground();
-        // The full toolbar must fit the File icon, Safe theme heading and Filename order.
-        let compact = width < px(800.0);
+        let compact = compact(width);
         // Safe mode checks no theme, so the wide toolbar names it instead.
         let safe = self.choice == Choice::Safe;
         let mut theme = if safe {
@@ -355,7 +373,7 @@ impl Appearance {
             canvas = canvas.pl_2();
         }
         for button in &self.canvas_buttons {
-            canvas = canvas.child(button.render(self, ink, cx));
+            canvas = canvas.child(button.render(self, ink, compact, cx));
         }
         let toolbar = div()
             .absolute()
@@ -389,7 +407,7 @@ impl Appearance {
             .child(theme)
             .child(canvas);
         if compact {
-            toolbar.gap_2().px_3()
+            toolbar.gap_1p5().px_2()
         } else {
             toolbar
         }
@@ -483,6 +501,17 @@ pub(super) struct Tip {
     surface: Hsla,
 }
 
+impl Tip {
+    /// A tooltip in the colours of the reader's chrome.
+    pub(super) fn new(text: impl Into<SharedString>, appearance: &Appearance) -> Self {
+        Self {
+            text: text.into(),
+            ink: appearance.foreground(),
+            surface: appearance.surface(),
+        }
+    }
+}
+
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -512,6 +541,18 @@ fn canvas_mode(color: Background) -> BackgroundMode {
     }
 }
 
+/// Whether the toolbar drops its headings and tightens its spacing. The full
+/// toolbar must fit the File icon, Safe theme heading and Filename order, and
+/// the compact one the same controls at the 570 px minimum window width.
+pub(super) fn compact(width: Pixels) -> bool {
+    width < px(800.0)
+}
+
+/// Inline padding of a toolbar text button.
+pub(super) fn button_padding(compact: bool) -> Pixels {
+    px(if compact { 6.0 } else { 8.0 })
+}
+
 fn group(id: &'static str, label: &'static str, show_heading: bool) -> Stateful<Div> {
     let group = div()
         .id(id)
@@ -533,6 +574,7 @@ impl Button {
         &self,
         appearance: &Appearance,
         ink: Hsla,
+        compact: bool,
         cx: &Context<ReaderView>,
     ) -> impl IntoElement {
         let canvas = self.canvas;
@@ -557,7 +599,7 @@ impl Button {
                 Toggled::False
             })
             .cursor(CursorStyle::PointingHand)
-            .px_2()
+            .px(button_padding(compact))
             .h_8()
             .flex()
             .items_center()
@@ -570,6 +612,11 @@ impl Button {
                 cx.listener(move |reader, _: &ClickEvent, _, cx| match canvas {
                     Canvas::Themed => {
                         reader.appearance.background = BackgroundMode::Themed;
+                        super::settings::remember(
+                            "Background.BackgroundType",
+                            |settings| settings.background = BackgroundMode::Themed,
+                            cx,
+                        );
                         cx.notify();
                     }
                     Canvas::Background(color) => {

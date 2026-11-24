@@ -338,6 +338,8 @@ roster! {
     ],
         parameters: ParameterSchema::Optional(Argument::Focus { close_panels: false, toggle: true });
     CloseApplication => "app.close", "Close application", Always, &[nv!("CloseApplication")];
+    OpenSettings => "app.settings", "Open settings", Always, &[nv!("OpenOptionsWindow")],
+        native_shortcut: Some("Ctrl+OemComma");
     TogglePageList => "panel.page-list.toggle", "Toggle page list", Window, &[
         nv!("ToggleVisiblePageList", shortcut: "P", parameter_type: Some("Toggle")),
     ],

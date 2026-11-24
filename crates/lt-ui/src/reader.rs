@@ -33,6 +33,7 @@ pub(crate) mod decode;
 mod page_list;
 pub mod probe;
 mod scheduled;
+pub mod settings;
 mod theme;
 mod transforms;
 mod viewport;
@@ -42,7 +43,7 @@ pub use decode::{
     Quality, ScheduledBook,
 };
 
-pub use lt_theme::ThemeType;
+pub use lt_theme::{BackgroundMode, ThemeType};
 pub use theme::{ThemeSource, ThemeTypeChanged};
 
 /// A page prepared by the background loader.
@@ -69,6 +70,8 @@ pub struct ReaderOptions {
     pub stretch: ReaderStretch,
     /// Rotation, flip and retention preferences.
     pub transforms: TransformPreferences,
+    /// The canvas behind the pages.
+    pub background: BackgroundMode,
     /// Show a loading overlay while preserving the previous drawable pages.
     pub show_loading: bool,
     /// Sprites every window may hold in its atlas, and the pace of new
@@ -84,6 +87,7 @@ impl Default for ReaderOptions {
             turn_unit: TurnUnit::default(),
             stretch: ReaderStretch::default(),
             transforms: TransformPreferences::default(),
+            background: BackgroundMode::Themed,
             show_loading: true,
             atlas: AtlasLimits::DEFAULT,
         }
@@ -623,6 +627,9 @@ pub struct ReaderView {
     recording: bool,
     /// Reports of pages that left the screen since the last drain.
     retired: crate::page::AtlasReport,
+    /// Applies edits from the shared settings model.
+    settings: Option<gpui_kit::Subscription>,
+    settings_focus: FocusHandle,
 }
 
 impl ReaderView {
@@ -790,6 +797,8 @@ impl ReaderView {
             view.appearance.follow_os(window.appearance(), cx);
         })
         .detach();
+        let mut appearance = theme::Appearance::new(window, cx);
+        appearance.background = options.background;
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(update) = updates.recv().await {
                 if view
@@ -801,9 +810,9 @@ impl ReaderView {
             }
         })
         .detach();
-        Self {
+        let mut view = Self {
             title,
-            appearance: theme::Appearance::new(window, cx),
+            appearance,
             focus,
             sort_focus: cx.focus_handle().tab_stop(true),
             page_list: page_list::PageList::new(cx),
@@ -831,7 +840,76 @@ impl ReaderView {
             created: std::time::Instant::now(),
             recording: false,
             retired: crate::page::AtlasReport::default(),
+            settings: None,
+            settings_focus: cx.focus_handle().tab_stop(true),
+        };
+        if let Some(model) = settings::SettingsModel::global(cx) {
+            view.follow_settings(&model, window, cx);
         }
+        view
+    }
+
+    /// Applies every later edit of `model` to this reader.
+    fn follow_settings(
+        &mut self,
+        model: &gpui_kit::Entity<settings::SettingsModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = Some(cx.subscribe_in(
+            model,
+            window,
+            |view, model, settings::SettingEdited(setting), window, cx| {
+                let settings = model.read(cx).settings();
+                // Book defaults and opening policies apply when a book opens.
+                match setting.table() {
+                    "Theme" => {
+                        let theme = settings.theme;
+                        view.appearance.apply_theme_type(theme, window, cx);
+                    }
+                    "Background" => {
+                        view.appearance.background = settings.background;
+                        cx.notify();
+                    }
+                    "View" => {
+                        let preferences = settings.view_transforms;
+                        view.set_transform_preferences(preferences, cx);
+                    }
+                    _ => {}
+                }
+            },
+        ));
+    }
+
+    /// Opens the settings window, or brings it forward, for `app.settings`.
+    pub fn dispatch_settings(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if command.id() != CommandId::OpenSettings {
+            return false;
+        }
+        if self.settings.is_none() {
+            // A host without settings still gets a window for this session.
+            let model = settings::SettingsModel::global(cx).unwrap_or_else(|| {
+                settings::SettingsModel::install(
+                    lt_settings::native::NativeSettings::default(),
+                    None,
+                    cx,
+                )
+            });
+            self.follow_settings(&model, window, cx);
+        }
+        let reader = cx.entity();
+        // The window reads this reader's theme, so it opens after this update.
+        cx.defer(move |cx| {
+            if let Err(error) = settings::SettingsWindow::open(&reader, cx) {
+                eprintln!("Could not open the settings window — {error}");
+            }
+        });
+        true
     }
 
     /// Starts recording a report for every painted frame of every visible
@@ -883,6 +961,12 @@ impl ReaderView {
     pub fn dispatch_background(&mut self, command: Invocation, cx: &mut Context<Self>) -> bool {
         let handled = self.appearance.run_background_command(command);
         if handled {
+            let background = self.appearance.background;
+            settings::remember(
+                "Background.BackgroundType",
+                |settings| settings.background = background,
+                cx,
+            );
             cx.notify();
         }
         handled
@@ -955,7 +1039,12 @@ impl ReaderView {
         self.queue_navigation(Command::Sort(command), window, cx)
     }
 
-    fn sort_button(&self, ink: Hsla, cx: &Context<Self>) -> Option<impl IntoElement> {
+    fn sort_button(
+        &self,
+        ink: Hsla,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
         let mode = self.sort_mode?;
         let (label, accessible_label) = if mode == PageSortMode::Entry {
             ("Entry", "Entry order. Switch to Filename.")
@@ -970,7 +1059,7 @@ impl ReaderView {
                 .aria_label(accessible_label)
                 .cursor(CursorStyle::PointingHand)
                 .flex_shrink_0()
-                .px_2()
+                .px(theme::button_padding(compact))
                 .h_8()
                 .flex()
                 .items_center()
@@ -1175,6 +1264,13 @@ impl ReaderView {
         {
             if !event.is_held {
                 self.select_theme(ThemeSource::Safe, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "," && modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 {
+            if !event.is_held {
+                self.dispatch_settings(settings_invocation(), window, cx);
             }
             cx.stop_propagation();
             return;
@@ -1554,12 +1650,14 @@ impl Render for ReaderView {
                     ),
             );
         }
+        let compact = theme::compact(size.width);
         root.child(reader)
             .child(
                 appearance
                     .toolbar(&self.title, &self.progress, size.width, cx)
-                    .children(self.sort_button(ink, cx))
-                    .children(self.page_list.button(ink, cx)),
+                    .children(self.sort_button(ink, compact, cx))
+                    .children(self.page_list.button(ink, compact, cx))
+                    .child(self.settings_button(cx)),
             )
             .children(self.page_list.render(
                 ink,
@@ -1569,6 +1667,13 @@ impl Render for ReaderView {
                 cx,
             ))
     }
+}
+
+fn settings_invocation() -> Invocation {
+    CommandId::OpenSettings
+        .spec()
+        .invocation(None)
+        .expect("settings takes no argument")
 }
 
 fn sort_invocation(id: CommandId) -> Invocation {

@@ -263,7 +263,12 @@ impl PageList {
         )
     }
 
-    pub fn button(&self, ink: Hsla, cx: &Context<ReaderView>) -> Option<gpui_kit::Stateful<Div>> {
+    pub fn button(
+        &self,
+        ink: Hsla,
+        compact: bool,
+        cx: &Context<ReaderView>,
+    ) -> Option<gpui_kit::Stateful<Div>> {
         self.listing.as_ref()?;
         let open = self.open;
         Some(
@@ -276,7 +281,7 @@ impl PageList {
                 .aria_keyshortcuts("P")
                 .cursor(CursorStyle::PointingHand)
                 .flex_shrink_0()
-                .px_2()
+                .px(super::theme::button_padding(compact))
                 .h_8()
                 .flex()
                 .items_center()

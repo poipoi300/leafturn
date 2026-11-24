@@ -1,0 +1,209 @@
+//! The native settings every reader window shares, and the window that edits
+//! them.
+//!
+//! One [`SettingsModel`] holds the settings. An edit applies to every open
+//! reader at once and is saved sparsely, in edit order, off the UI thread.
+
+mod window;
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{
+    App, AppContext as _, ClickEvent, Context, CursorStyle, Entity, EventEmitter, Global,
+    InteractiveElement as _, IntoElement, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Styled as _, div, px, svg,
+};
+use lt_settings::native::{
+    NativeSettings, SettingIssue, SettingsFile,
+    catalog::{self, Setting, SettingValue},
+};
+
+pub use window::SettingsWindow;
+
+use super::{
+    ReaderView, settings_invocation,
+    theme::{Tip, alpha, tooltip},
+};
+
+/// A setting was edited. Every reader applies it, even when the stored value
+/// did not change, so an explicit choice replaces a session override such as
+/// `--theme`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingEdited(pub &'static Setting);
+
+type Edit = (&'static Setting, SettingValue);
+
+/// The reader's native settings and where edits to them are saved.
+pub struct SettingsModel {
+    settings: NativeSettings,
+    file: Option<PathBuf>,
+    writer: Option<async_channel::Sender<Edit>>,
+}
+
+impl EventEmitter<SettingEdited> for SettingsModel {}
+
+struct Installed(Entity<SettingsModel>);
+
+impl Global for Installed {}
+
+impl SettingsModel {
+    /// Shares `settings` with every reader window opened afterwards. With a
+    /// file, each edit is written to it in edit order off the UI thread, and
+    /// quitting waits for the queued writes within GPUI's shutdown timeout.
+    pub fn install(settings: NativeSettings, file: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
+        let writer = file
+            .clone()
+            .map(|path| spawn_writer(SettingsFile::new(path), cx));
+        let model = cx.new(|_| Self {
+            settings,
+            file,
+            writer,
+        });
+        cx.set_global(Installed(model.clone()));
+        model
+    }
+
+    /// The installed model, if any.
+    #[must_use]
+    pub fn global(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<Installed>()
+            .map(|Installed(model)| model.clone())
+    }
+
+    /// The current settings.
+    #[must_use]
+    pub fn settings(&self) -> &NativeSettings {
+        &self.settings
+    }
+
+    /// The file edits are saved to, if any.
+    #[must_use]
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// Changes a setting for every reader and queues it for saving.
+    ///
+    /// # Errors
+    ///
+    /// Returns the issue loading the file would report for the value, and
+    /// leaves the settings unchanged.
+    pub fn edit(
+        &mut self,
+        setting: &'static Setting,
+        value: SettingValue,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SettingIssue> {
+        setting.set(&mut self.settings, &value)?;
+        if let Some(writer) = &self.writer {
+            // An unbounded channel only refuses sends after quitting closes it.
+            let _ = writer.try_send((setting, value));
+        }
+        cx.emit(SettingEdited(setting));
+        cx.notify();
+        Ok(())
+    }
+}
+
+/// Records a change the reader made itself, such as a toolbar theme, as an
+/// edit of the setting at `path`. Without an installed model nothing is kept.
+pub(super) fn remember(path: &str, change: impl FnOnce(&mut NativeSettings), cx: &mut App) {
+    let Some(model) = SettingsModel::global(cx) else {
+        return;
+    };
+    let setting = catalog::find(path).expect("the reader remembers catalogued settings");
+    model.update(cx, |model, cx| {
+        let mut changed = model.settings.clone();
+        change(&mut changed);
+        model
+            .edit(setting, setting.value(&changed), cx)
+            .expect("the reader offers only valid values");
+    });
+}
+
+impl ReaderView {
+    /// The toolbar's settings icon, last on the toolbar.
+    pub(super) fn settings_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let ink = self.appearance.foreground();
+        let (shortcut, aria) = if cfg!(target_os = "macos") {
+            ("Cmd+,", "Meta+,")
+        } else {
+            ("Ctrl+,", "Control+,")
+        };
+        div()
+            .id("open-settings")
+            .track_focus(&self.settings_focus)
+            .role(Role::Button)
+            .aria_label("Settings")
+            .aria_keyshortcuts(aria)
+            .tooltip(tooltip(Tip::new(
+                format!("Settings · {shortcut}"),
+                &self.appearance,
+            )))
+            .cursor(CursorStyle::PointingHand)
+            .flex_shrink_0()
+            .size(px(30.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .border_2()
+            .border_color(ink.opacity(0.0))
+            .hover(move |style| style.border_color(ink.opacity(alpha::HOVER_BORDER)))
+            .focus_visible(move |style| style.border_color(ink))
+            .on_click(cx.listener(|reader, _: &ClickEvent, window, cx| {
+                reader.dispatch_settings(settings_invocation(), window, cx);
+            }))
+            .child(
+                svg()
+                    .data(include_bytes!("../../data/icons/settings.svg"))
+                    .size(px(16.0))
+                    .text_color(ink),
+            )
+    }
+}
+
+fn spawn_writer(file: SettingsFile, cx: &mut App) -> async_channel::Sender<Edit> {
+    let (sender, edits) = async_channel::unbounded::<Edit>();
+    let writer = cx.background_spawn(async move {
+        while let Ok(first) = edits.recv().await {
+            // A burst of edits is written once.
+            let mut burst = vec![first];
+            while let Ok(next) = edits.try_recv() {
+                burst.push(next);
+            }
+            if let Err(error) = write(&file, &burst) {
+                eprintln!("Could not save settings — {error}");
+            }
+        }
+    });
+    let mut writer = Some(writer);
+    let closing = sender.clone();
+    cx.on_app_quit(move |_| {
+        closing.close();
+        let writer = writer.take();
+        async move {
+            if let Some(writer) = writer {
+                writer.await;
+            }
+        }
+    })
+    .detach();
+    sender
+}
+
+/// Applies edits to the file's current contents, so values edited elsewhere
+/// survive. An unreadable file is left for the user to correct.
+fn write(file: &SettingsFile, edits: &[Edit]) -> Result<(), String> {
+    let mut settings = file
+        .load()
+        .map_err(|error| error.to_string())?
+        .settings()
+        .clone();
+    for (setting, value) in edits {
+        setting
+            .set(&mut settings, value)
+            .map_err(|error| error.to_string())?;
+    }
+    file.save(&settings).map_err(|error| error.to_string())
+}

@@ -39,14 +39,13 @@ const MIB: u64 = 1 << 20;
 const STAGING_BYTES: u64 = 2 * MIB;
 
 mod book_open;
-mod theme_setting;
 use book_open::ReaderLaunch;
 
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
         .override_usage("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]")
-        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, H and V flip, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file and Ctrl+Shift+O opens a folder (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
+        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, H and V flip, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
                 .required(true)
@@ -57,7 +56,7 @@ fn arguments() -> clap::Command {
                 .long("settings")
                 .value_name("PATH")
                 .value_parser(value_parser!(PathBuf))
-                .help("Read book and view preferences from a native settings.toml"),
+                .help("Read book, view and appearance settings from a native settings.toml and save edits to it"),
         )
         .arg(
             Arg::new("recursive")

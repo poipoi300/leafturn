@@ -65,6 +65,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
     let expected = NativeSettings {
         view_transforms: TransformPreferences::default(),
         theme: ThemeType::Dark,
+        background: lt_theme::BackgroundMode::Themed,
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,

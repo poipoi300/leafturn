@@ -4,7 +4,7 @@ use lt_core::book_setting::{
 };
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
-use lt_theme::ThemeType;
+use lt_theme::{BackgroundMode, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
@@ -21,6 +21,10 @@ const VIEW: &str = "View";
 const VIEW_SOURCE: &str = "neeview-46.3-view-config";
 const THEME: &str = "Theme";
 const THEME_SOURCE: &str = "neeview-46.3-theme-config";
+const BACKGROUND: &str = "Background";
+const BACKGROUND_SOURCE: &str = "leafturn-1-background-config";
+/// Every native table, in file order.
+pub(super) const TABLES: [&str; 6] = [CURRENT, DEFAULT, POLICY, VIEW, THEME, BACKGROUND];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
 
@@ -92,6 +96,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         read_table(document.remove(POLICY), POLICY, POLICY_SOURCE, &mut issues);
     let view: ViewValues = read_table(document.remove(VIEW), VIEW, VIEW_SOURCE, &mut issues);
     let theme: ThemeValues = read_table(document.remove(THEME), THEME, THEME_SOURCE, &mut issues);
+    let background: BackgroundValues = read_table(
+        document.remove(BACKGROUND),
+        BACKGROUND,
+        BACKGROUND_SOURCE,
+        &mut issues,
+    );
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -112,6 +122,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         book_policy: policy.0,
         view_transforms: view.0,
         theme: theme.theme_type,
+        background: background.background_type,
     })
 }
 
@@ -158,8 +169,86 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
                 THEME_SOURCE,
             )?),
         ),
+        (
+            BACKGROUND.into(),
+            Value::Table(write_table(
+                BackgroundValues {
+                    background_type: settings.background,
+                },
+                BACKGROUND_SOURCE,
+            )?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
+}
+
+/// Every value of one native table, defaults included, or `None` for a name
+/// outside the schema.
+pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table> {
+    let full = match table {
+        CURRENT => Table::try_from(BookValues(settings.current_book.clone())),
+        DEFAULT => Table::try_from(BookValues(settings.default_book.clone())),
+        POLICY => Table::try_from(PolicyValues(settings.book_policy.clone())),
+        VIEW => Table::try_from(ViewValues(settings.view_transforms)),
+        THEME => Table::try_from(ThemeValues {
+            theme_type: settings.theme,
+        }),
+        BACKGROUND => Table::try_from(BackgroundValues {
+            background_type: settings.background,
+        }),
+        _ => return None,
+    };
+    Some(full.expect("native settings serialize to a TOML table"))
+}
+
+/// Replaces one value, validated as a load would validate it. On failure the
+/// settings are unchanged.
+pub(super) fn assign(
+    settings: &mut NativeSettings,
+    table: &str,
+    key: &str,
+    value: Value,
+) -> Result<(), SettingIssue> {
+    let unknown = || SettingIssue::UnknownKey(format!("{table}.{key}"));
+    let mut full = full_table(settings, table).ok_or_else(unknown)?;
+    *full.get_mut(key).ok_or_else(unknown)? = value;
+    let name = TABLES
+        .into_iter()
+        .find(|name| *name == table)
+        .expect("full_table knows the table");
+    let invalid = |error: toml::de::Error| SettingIssue::InvalidValue {
+        table: name,
+        reason: error.to_string(),
+    };
+    match name {
+        CURRENT | DEFAULT => {
+            let BookValues(book) = full.try_into().map_err(invalid)?;
+            validate_book(name, &book)?;
+            if name == CURRENT {
+                settings.current_book = book;
+            } else {
+                settings.default_book = book;
+            }
+        }
+        POLICY => {
+            let PolicyValues(policy) = full.try_into().map_err(invalid)?;
+            settings.book_policy = policy;
+        }
+        VIEW => {
+            let ViewValues(view) = full.try_into().map_err(invalid)?;
+            validate_view(view)?;
+            settings.view_transforms = view;
+        }
+        THEME => {
+            let theme: ThemeValues = full.try_into().map_err(invalid)?;
+            settings.theme = theme.theme_type;
+        }
+        _ => {
+            let background: BackgroundValues = full.try_into().map_err(invalid)?;
+            settings.background = background.background_type;
+        }
+    }
+    Ok(())
 }
 
 fn validate_book(table: &'static str, values: &BookSetting) -> Result<(), SettingIssue> {
@@ -520,4 +609,19 @@ enum ThemeTypeDef {
     System,
     Light,
     Dark,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct BackgroundValues {
+    #[serde(rename = "BackgroundType", with = "BackgroundModeDef")]
+    background_type: BackgroundMode,
+}
+
+// `Themed` is Leafturn's: NeeView 46.3 has no canvas that follows the theme.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "BackgroundMode")]
+enum BackgroundModeDef {
+    Themed,
+    Black,
+    White,
 }
