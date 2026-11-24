@@ -139,15 +139,19 @@ const fn pan(direction: Direction) -> Option<Argument> {
     })
 }
 
-/// The shortcut that uses the platform's command key on macOS, where
-/// NeeView's Ctrl shortcuts stay listed beside it. Elsewhere Ctrl is it.
-const fn macos_command(shortcut: &'static str) -> Option<&'static str> {
-    if cfg!(target_os = "macos") {
-        Some(shortcut)
-    } else {
-        None
-    }
+/// A shortcut that uses the platform's command key on macOS, where NeeView's
+/// Ctrl shortcut stays listed beside it. Elsewhere Ctrl is all there is.
+macro_rules! macos_command {
+    ($name:ident, $shortcut:literal) => {
+        #[cfg(target_os = "macos")]
+        const $name: Option<&str> = Some($shortcut);
+        #[cfg(not(target_os = "macos"))]
+        const $name: Option<&str> = None;
+    };
 }
+
+macos_command!(OPEN_BOOK_MACOS, "Meta+O");
+macos_command!(BOOKMARK_MACOS, "Meta+D");
 
 /// Ctrl and Shift with a key, or Command and Shift on macOS.
 const CLOSE_BOOK: &str = if cfg!(target_os = "macos") {
@@ -162,7 +166,7 @@ use Availability::{
 
 roster! {
     OpenBook => "book.open", "Open book", Window, &[nv!("LoadAs", shortcut: "Ctrl+O")],
-        native_shortcut: macos_command("Meta+O");
+        native_shortcut: OPEN_BOOK_MACOS;
     ReloadBook => "book.reload", "Reload book", Reload, &[nv!("ReLoad", mouse_gesture: "UD")],
         native_shortcut: Some("F5");
     CloseBook => "book.close", "Close book", Close, &[nv!("Unload")],
@@ -179,7 +183,7 @@ roster! {
     BookmarkToggle => "bookmark.toggle", "Toggle bookmark", Availability::Bookmark, &[
         nv!("ToggleBookmark", shortcut: "Ctrl+D", show_message: true, parameter_type: Some("ToggleBookmark")),
     ],
-        native_shortcut: macos_command("Meta+D"),
+        native_shortcut: BOOKMARK_MACOS,
         parameters: TOGGLE,
         checked_state: Checked::Bookmark,
         osd: OsdPolicy::Always;

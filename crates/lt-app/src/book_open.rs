@@ -55,6 +55,13 @@ gpui_kit::actions!(
     ]
 );
 
+/// Ctrl+Shift+O, with Cmd for Ctrl on macOS.
+const OPEN_FOLDER_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-o"
+} else {
+    "ctrl-shift-o"
+};
+
 #[derive(Clone, Default)]
 pub(super) struct ReaderLaunch {
     book: OpenOptions,
@@ -210,12 +217,7 @@ impl ReaderLaunch {
         // The book and bookmark commands run from the reader's keymap, where
         // the shortcut editor sets their keys. Only choosing a folder has no
         // command to bind.
-        let open_folder = if cfg!(target_os = "macos") {
-            "cmd-shift-o"
-        } else {
-            "ctrl-shift-o"
-        };
-        cx.bind_keys([KeyBinding::new(open_folder, OpenBookFolder, None)]);
+        cx.bind_keys([KeyBinding::new(OPEN_FOLDER_KEY, OpenBookFolder, None)]);
         let folders = self.clone();
         cx.on_action(move |_: &OpenBookFolder, cx| folders.prompt(true, cx));
         // The reader runs these commands through the same host as its palette.
