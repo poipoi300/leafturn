@@ -38,6 +38,7 @@ use lt_ui::reader::{
 const MIB: u64 = 1 << 20;
 const STAGING_BYTES: u64 = 2 * MIB;
 
+mod adjacent;
 mod book_open;
 mod remember;
 use book_open::ReaderLaunch;
