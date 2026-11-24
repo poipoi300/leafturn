@@ -1,0 +1,207 @@
+//! Which book `book.previous`, `book.next` and `book.parent` would open.
+//!
+//! The reader asks the command registry whether each command can run, with a
+//! [`ReaderState`] built from one listing of the open book's parent directory.
+//! The collection is `lt_format_host::adjacent`'s: the supported folders and
+//! archives beside the open book in natural name order, which is what the
+//! Reading MVP uses where NeeView uses the bookshelf's current folder list.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+use gpui_kit::{App, Global, WindowId};
+use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
+use lt_format_host::adjacent::{AdjacentBooks, AdjacentError};
+
+/// What a reader window shows, and which book command may still act for it.
+struct Shown {
+    path: PathBuf,
+    /// Changes whenever the book does or a move starts, so a listing that
+    /// finishes after either is stale.
+    generation: u64,
+}
+
+/// The book each reader window shows, as the path it was opened from.
+#[derive(Default)]
+pub(super) struct ActiveBooks(HashMap<WindowId, Shown>);
+
+impl Global for ActiveBooks {}
+
+impl ActiveBooks {
+    /// Notes that `window` now shows the book at `path`, and forgets windows
+    /// that have closed. A move still listing for the old book is stale.
+    pub fn record(window: WindowId, path: &Path, cx: &mut App) {
+        let open: Vec<_> = cx
+            .windows()
+            .iter()
+            .map(|handle| handle.window_id())
+            .collect();
+        let books = cx.default_global::<Self>();
+        books.0.retain(|id, _| open.contains(id));
+        let generation = books.0.get(&window).map_or(0, |shown| shown.generation + 1);
+        books.0.insert(
+            window,
+            Shown {
+                path: path.to_owned(),
+                generation,
+            },
+        );
+    }
+
+    /// Starts a move from the book `window` shows, which supersedes any move
+    /// still listing, and returns that book with the move's ticket.
+    pub fn begin_move(window: WindowId, cx: &mut App) -> Option<(PathBuf, u64)> {
+        if !cx.has_global::<Self>() {
+            return None;
+        }
+        let shown = cx.global_mut::<Self>().0.get_mut(&window)?;
+        shown.generation += 1;
+        Some((shown.path.clone(), shown.generation))
+    }
+
+    /// Whether the move that took `ticket` is still the latest for `window`.
+    pub fn is_current(window: WindowId, ticket: u64, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|books| books.0.get(&window))
+            .is_some_and(|shown| shown.generation == ticket)
+    }
+}
+
+/// The books around one open book, and what the commands may do with them.
+pub(super) struct Neighbours {
+    book: BookState,
+    previous: Option<PathBuf>,
+    next: Option<PathBuf>,
+    parent: Option<PathBuf>,
+}
+
+impl Neighbours {
+    /// What one listing of the open book's parent directory found. A listing
+    /// that failed leaves every move disabled, and a refusal by the system is
+    /// reported as the missing folder grant.
+    pub fn new(listing: Result<AdjacentBooks, AdjacentError>) -> Self {
+        let mut book = BookState::default();
+        let (previous, next, parent) = match listing {
+            Ok(books) => (
+                books.previous(),
+                books.next(),
+                books.parent().map(Path::to_owned),
+            ),
+            Err(error) => {
+                book.folder_grant_denied = error.is_access_denied();
+                (None, None, None)
+            }
+        };
+        book.has_previous_book = previous.is_some();
+        book.has_next_book = next.is_some();
+        book.has_parent = parent.is_some();
+        Self {
+            book,
+            previous,
+            next,
+            parent,
+        }
+    }
+
+    /// The state the registry decides availability from.
+    pub fn reader_state(&self) -> ReaderState {
+        ReaderState {
+            book: Some(self.book.clone()),
+            window: Some(WindowState::default()),
+            loading: false,
+        }
+    }
+
+    /// The book `id` opens, or the reason it cannot run.
+    pub fn target(&self, id: CommandId) -> Result<&Path, DisabledReason> {
+        id.spec().enabled(&self.reader_state())?;
+        let target = match id {
+            CommandId::PreviousBook => &self.previous,
+            CommandId::NextBook => &self.next,
+            CommandId::ParentBook => &self.parent,
+            _ => &None,
+        };
+        target.as_deref().ok_or(DisabledReason::NoBook)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use lt_format_host::{adjacent::AdjacentLimits, book::FolderOptions};
+
+    use super::*;
+
+    fn listing(active: &Path) -> Neighbours {
+        Neighbours::new(AdjacentBooks::scan(
+            active,
+            &FolderOptions::default().exclusions,
+            AdjacentLimits::default(),
+            |_| false,
+            |path| path.extension().is_some_and(|extension| extension == "png"),
+        ))
+    }
+
+    #[test]
+    fn the_registry_decides_each_move_from_one_listing() {
+        use CommandId::{NextBook, ParentBook, PreviousBook};
+
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir(directory.path().join(name)).unwrap();
+        }
+        let middle = listing(&directory.path().join("b"));
+        assert_eq!(
+            middle.target(PreviousBook),
+            Ok(directory.path().join("a").as_path())
+        );
+        assert_eq!(
+            middle.target(NextBook),
+            Ok(directory.path().join("c").as_path())
+        );
+        assert_eq!(middle.target(ParentBook), Err(DisabledReason::NoParent));
+        // The ends do not wrap.
+        assert_eq!(
+            listing(&directory.path().join("a")).target(PreviousBook),
+            Err(DisabledReason::NoAdjacentBook)
+        );
+        assert_eq!(
+            listing(&directory.path().join("c")).target(NextBook),
+            Err(DisabledReason::NoAdjacentBook)
+        );
+        // A page beside the books makes the parent a book of its own.
+        std::fs::write(directory.path().join("cover.png"), b"x").unwrap();
+        let covered = listing(&directory.path().join("b"));
+        assert_eq!(covered.target(ParentBook), Ok(directory.path()));
+        // Commands that do not move between books have no book to open.
+        assert_eq!(
+            covered.target(CommandId::OpenBook),
+            Err(DisabledReason::NoBook)
+        );
+    }
+
+    #[test]
+    fn a_listing_that_failed_disables_every_move() {
+        use CommandId::{NextBook, ParentBook, PreviousBook};
+
+        let denied = Neighbours::new(Err(AdjacentError::Unreadable(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        ))));
+        for id in [PreviousBook, NextBook, ParentBook] {
+            assert_eq!(denied.target(id), Err(DisabledReason::FolderGrantDenied));
+        }
+        // A root has neither neighbours nor a parent, and the state reports no
+        // grant problem.
+        let root = Neighbours::new(Err(AdjacentError::NoParent));
+        assert_eq!(
+            root.target(PreviousBook),
+            Err(DisabledReason::NoAdjacentBook)
+        );
+        assert_eq!(root.target(NextBook), Err(DisabledReason::NoAdjacentBook));
+        assert_eq!(root.target(ParentBook), Err(DisabledReason::NoParent));
+        assert!(!root.reader_state().book.unwrap().folder_grant_denied);
+    }
+}

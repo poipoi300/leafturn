@@ -5,8 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::adjacent::{ActiveBooks, Neighbours};
 use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
-use lt_format_host::{book::is_still, still::StillPolicy};
+use lt_command::{CommandId, DisabledReason};
+use lt_format_host::{
+    adjacent::{AdjacentBooks, AdjacentError, AdjacentLimits},
+    book::{FolderOptions, is_still},
+    still::StillPolicy,
+};
 use lt_settings::native::{LoadOutcome, NativeSettings, SettingsFile};
 use lt_ui::reader::{
     ReaderOptions, ReaderView, ThemeSource,
@@ -18,7 +24,16 @@ use super::{
     theme_source,
 };
 
-gpui_kit::actions!(leafturn, [OpenBookFile, OpenBookFolder]);
+gpui_kit::actions!(
+    leafturn,
+    [
+        OpenBookFile,
+        OpenBookFolder,
+        OpenPreviousBook,
+        OpenNextBook,
+        OpenParentBook
+    ]
+);
 
 #[derive(Clone, Default)]
 pub(super) struct ReaderLaunch {
@@ -65,10 +80,12 @@ impl ReaderLaunch {
     }
 
     pub fn supports(&self, path: &Path) -> bool {
-        path.is_dir()
-            || self.book.zip.matches(path)
-            || extension_is(path, "cbr")
-            || is_still(&stills(self.still.clone()), path)
+        path.is_dir() || self.is_archive(path) || is_still(&stills(self.still.clone()), path)
+    }
+
+    /// Whether `path` opens as an archive book.
+    fn is_archive(&self, path: &Path) -> bool {
+        self.book.zip.matches(path) || extension_is(path, "cbr")
     }
 
     /// Binds the open shortcuts and shares the settings with every window,
@@ -98,14 +115,29 @@ impl ReaderLaunch {
         } else {
             ("ctrl-o", "ctrl-shift-o")
         };
+        // NeeView's Up and Down also move through the page list and the
+        // settings window here, so Leafturn moves between books with the
+        // modified keys until the shortcut editor lets a reader choose.
+        let (previous, next, parent) = ("alt-pageup", "alt-pagedown", "alt-up");
         cx.bind_keys([
             KeyBinding::new(open_file, OpenBookFile, None),
             KeyBinding::new(open_folder, OpenBookFolder, None),
+            KeyBinding::new(previous, OpenPreviousBook, None),
+            KeyBinding::new(next, OpenNextBook, None),
+            KeyBinding::new(parent, OpenParentBook, None),
         ]);
         let files = self.clone();
         let folders = self.clone();
         cx.on_action(move |_: &OpenBookFile, cx| files.prompt(false, cx));
         cx.on_action(move |_: &OpenBookFolder, cx| folders.prompt(true, cx));
+        let previous = self.clone();
+        let next = self.clone();
+        let parent = self.clone();
+        cx.on_action(move |_: &OpenPreviousBook, cx| {
+            previous.move_book(CommandId::PreviousBook, cx);
+        });
+        cx.on_action(move |_: &OpenNextBook, cx| next.move_book(CommandId::NextBook, cx));
+        cx.on_action(move |_: &OpenParentBook, cx| parent.move_book(CommandId::ParentBook, cx));
     }
 
     fn prompt(&self, directory: bool, cx: &mut App) {
@@ -132,6 +164,56 @@ impl ReaderLaunch {
             Ok(Ok(None)) | Err(_) => {}
         })
         .detach();
+    }
+
+    /// Runs `book.previous`, `book.next` or `book.parent` in the active reader
+    /// window. Nothing happens when the registry says the command cannot run.
+    fn move_book(&self, id: CommandId, cx: &mut App) {
+        if let Some(window) = cx
+            .active_window()
+            .and_then(|handle| handle.downcast::<ReaderView>())
+        {
+            self.open_adjacent(id, window, cx);
+        }
+    }
+
+    /// Lists the open book's parent directory off the main thread, asks the
+    /// registry whether `id` can run against that listing and, if it can,
+    /// replaces the window's book as the picker does, so the book opens with
+    /// its remembered page and settings and the one it leaves is saved.
+    fn open_adjacent(&self, id: CommandId, window: WindowHandle<ReaderView>, cx: &mut App) {
+        let Some((active, ticket)) = ActiveBooks::begin_move(window.window_id(), cx) else {
+            return;
+        };
+        let listing = cx.background_executor().spawn(self.clone().listing(active));
+        let launch = self.clone();
+        cx.spawn(async move |cx| {
+            let neighbours = Neighbours::new(listing.await);
+            // The latest move wins, and a book opened meanwhile ends them all.
+            if !cx.update(|cx| ActiveBooks::is_current(window.window_id(), ticket, cx)) {
+                return;
+            }
+            match neighbours.target(id) {
+                Ok(target) => {
+                    let _ = launch.replace(target.to_owned(), window, cx);
+                }
+                Err(DisabledReason::NoAdjacentBook | DisabledReason::NoParent) => {}
+                Err(reason) => eprintln!("Cannot open another book — {reason:?}"),
+            }
+        })
+        .detach();
+    }
+
+    /// The books around `active`, in the order the commands use.
+    async fn listing(self, active: PathBuf) -> Result<AdjacentBooks, AdjacentError> {
+        let stills = stills(self.still.clone());
+        AdjacentBooks::scan(
+            &active,
+            &FolderOptions::default().exclusions,
+            AdjacentLimits::default(),
+            |path| self.is_archive(path),
+            |path| is_still(&stills, path),
+        )
     }
 
     fn replace(
@@ -198,6 +280,7 @@ impl ReaderLaunch {
         window: &mut Window,
         cx: &mut Context<ReaderView>,
     ) -> ReaderView {
+        ActiveBooks::record(window.window_handle().window_id(), &path, cx);
         let this = self.edited(cx);
         let theme = this.theme.clone();
         let remembered = this
@@ -618,6 +701,132 @@ PageEndAction = "Loop"
                 PageMode::WidePage
             );
         });
+    }
+
+    /// A series folder with `Vol 1`, `Vol 2` and `Vol 10` archives (which sort
+    /// in that order and not `Vol 1`, `Vol 10`, `Vol 2`), an `Extras` folder
+    /// that sorts before them and a cover image beside them.
+    fn series(root: &Path) -> PathBuf {
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
+        let series = root.join("Series");
+        let extras = series.join("Extras");
+        std::fs::create_dir_all(&extras).unwrap();
+        for name in ["Vol 10.cbz", "Vol 2.cbz", "Vol 1.cbz"] {
+            std::fs::copy(&source, series.join(name)).unwrap();
+        }
+        for page in [extras.join("extra.png"), series.join("cover.png")] {
+            image::RgbaImage::from_pixel(3, 3, image::Rgba([40, 80, 120, 255]))
+                .save(page)
+                .unwrap();
+        }
+        series
+    }
+
+    #[test]
+    fn parent_and_sibling_commands_open_through_the_reader_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let series = series(directory.path());
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--library".as_ref(),
+                library.as_os_str(),
+                series.join("Vol 2.cbz").as_os_str(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(series.join("Vol 2.cbz"), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
+        let root =
+            |app: &gpui_kit::TestAppContext| app.update(|cx| window.root(cx).unwrap().entity_id());
+        let settle = |app: &mut gpui_kit::TestAppContext| {
+            app.run_until_parked();
+            app.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        assert!(visual.window_title().unwrap().contains("Vol 2.cbz"));
+
+        // Read a page, leave for the next volume and come back: the book
+        // reopens where it was left, as it does from the picker.
+        app.simulate_keystrokes(window.into(), "right");
+        app.run_until_parked();
+        let page_two = visual.window_title().unwrap();
+        assert!(page_two.ends_with(" — chapter/page 2.PNG"), "{page_two}");
+        let first = root(&app);
+        app.simulate_keystrokes(window.into(), "alt-pagedown");
+        settle(&mut app);
+        let last = visual.window_title().unwrap();
+        assert!(last.contains("Vol 10.cbz"), "{last}");
+        assert_ne!(root(&app), first);
+
+        // The last volume is the end of the collection: no wrap, no new book.
+        let at_end = root(&app);
+        app.dispatch_action(window.into(), OpenNextBook);
+        settle(&mut app);
+        assert_eq!(root(&app), at_end);
+        assert_eq!(visual.window_title().unwrap(), last);
+        // Two commands before either has listed: the later one is the move, and
+        // here it has nowhere to go, so the earlier does not open a book.
+        app.update(|cx| {
+            launch.open_adjacent(CommandId::PreviousBook, window, cx);
+            launch.open_adjacent(CommandId::NextBook, window, cx);
+        });
+        settle(&mut app);
+        assert_eq!(root(&app), at_end);
+
+        app.simulate_keystrokes(window.into(), "alt-pageup");
+        settle(&mut app);
+        assert_eq!(visual.window_title().unwrap(), page_two);
+        // Volume 1, then the folder that sorts before the archives.
+        app.dispatch_action(window.into(), OpenPreviousBook);
+        settle(&mut app);
+        assert!(visual.window_title().unwrap().contains("Vol 1.cbz"));
+        app.dispatch_action(window.into(), OpenPreviousBook);
+        settle(&mut app);
+        let extras = visual.window_title().unwrap();
+        assert!(
+            extras.contains("Extras") && extras.ends_with(" — extra.png"),
+            "{extras}"
+        );
+        let at_start = root(&app);
+        app.dispatch_action(window.into(), OpenPreviousBook);
+        settle(&mut app);
+        assert_eq!(root(&app), at_start);
+
+        // The parent has a cover page to open as a folder book. Its own parent
+        // holds only this folder and the library, so there is nothing above.
+        app.simulate_keystrokes(window.into(), "alt-up");
+        settle(&mut app);
+        let parent = visual.window_title().unwrap();
+        assert!(
+            parent.contains("Series") && parent.ends_with(" — cover.png"),
+            "{parent}"
+        );
+        let top = root(&app);
+        app.dispatch_action(window.into(), OpenParentBook);
+        settle(&mut app);
+        assert_eq!(root(&app), top);
+        app.dispatch_action(window.into(), OpenPreviousBook);
+        settle(&mut app);
+        assert_eq!(root(&app), top);
+        app.dispatch_action(window.into(), OpenNextBook);
+        settle(&mut app);
+        assert_eq!(root(&app), top);
+        app.update(|cx| cx.shutdown());
     }
 
     /// Reads a book in one process and reopens it in another, as a user does.

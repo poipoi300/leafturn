@@ -958,6 +958,14 @@ tests = [
 note = "Leafturn cycles between Entry and Filename. NeeView 46.3 reserves Entry for playlists and cycles through additional modes."
 
 [[rules]]
+ids = ["cmd.PrevBook", "cmd.NextBook", "cmd.MoveToParentBook"]
+tests = [
+    "test:lt-format-host::adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books",
+    "test:lt-app::parent_and_sibling_commands_open_through_the_reader_queue",
+]
+note = "The Reading MVP has no bookshelf, so the collection is the supported folders and archive books in the open book's parent directory, as the bookshelf would list that place: folders before archives, then NeeView's natural name order with the name's bytes breaking ties, with the folder-book `ExcludeRegexes` and hidden entries left out and no wrap at either end. A parent too large to list within 100,000 entries is refused, not cut short. Moving to the parent opens the directory as a folder book, so it needs a supported page of its own. A book that is gone keeps its place in the order. The commands are disabled with no neighbour, when the system refuses the directory (the folder grant), and at a filesystem root. Phase 2's bookshelf supplies the panel's own collection. Leafturn binds Alt+PageUp, Alt+PageDown and Alt+Up, because Up and Down already move through the page list and the settings window."
+
+[[rules]]
 ids = ["mode.PageSortMode.Entry", "mode.PageSortMode.FileName"]
 tests = [
     "test:lt-core::book_sort_is_total_and_keeps_the_current_occurrence",
