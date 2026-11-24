@@ -134,14 +134,23 @@ impl SettingsWindow {
 
     /// Focuses the first row the search shows.
     pub(super) fn go_to_found_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(first) = self.visible_shortcuts(cx).first().map(|row| row.slot) else {
+        // The first row with an Add button; a row that cannot take a
+        // shortcut has none.
+        let first = self
+            .visible_shortcuts(cx)
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.bindable)
+            .map(|(rank, row)| (rank, row.slot));
+        let Some((rank, first)) = first else {
             // Nothing to land on: the page's tab keeps the keyboard.
             self.tabs[Section::Shortcuts.index()].focus(window, cx);
             cx.notify();
             return;
         };
         self.shortcuts.add[self.shortcuts.position(first)].focus(window, cx);
-        self.scroll.scroll_to_item(1);
+        // The page heading is the first child.
+        self.scroll.scroll_to_item(rank + 1);
         cx.notify();
     }
 
@@ -485,6 +494,7 @@ impl SettingsWindow {
     /// A row the search no longer shows hands it to the first row that
     /// remains.
     fn finish(&mut self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts.drop_recording();
         if !self
             .visible_shortcuts(cx)
             .iter()

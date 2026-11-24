@@ -1362,4 +1362,13 @@ fn shortcuts_page_names_its_controls_and_cancels_cleanly() {
         assert_eq!(view.shortcuts.recording(), None);
         assert!(view.model.read(cx).shortcuts().overrides().is_empty());
     });
+    // With no row that can take a shortcut, the keyboard stays on the tab.
+    window.update(|view, window, _| {
+        assert!(view.tabs[Section::Shortcuts.index()].is_focused(window));
+    });
+    window.simulate_keystroke("secondary-f");
+    window.simulate_keystroke("enter");
+    window.update(|view, window, _| {
+        assert!(view.tabs[Section::Shortcuts.index()].is_focused(window));
+    });
 }
