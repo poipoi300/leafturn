@@ -57,7 +57,33 @@ unchanged build: those tables say *before* and *after*, and the older tables kee
 | --- | --- | --- |
 | `cfg.Performance.CacheMemorySize` | MB, default 200, clamped to `max(RAM − 2 GB, RAM / 2)`; the bitmap cache | The decoded-bytes lease in `lt-sched` (224 MiB, PLAN §4.4). The atlas is app-owned and has no upstream counterpart. The row's own test, `lt-sched::shared_decode_uses_one_lease…`, still covers the lease; the ledger adds this change's atlas-cap tests beside it because the issue ties the two, and they do not assert the separation themselves |
 | `cfg.Performance.MaximumSize` | 4096 × 4096, at least 1024; limits the resize filter, and the loaded source only with `IsLimitSourceSize` (default off) | `--maximum-source-size` (#32). Tiles keep detail up to native size |
-| `cfg.Performance.IsLoadingPageVisible` | Default true. **46.3 declares it and lists it in settings but nothing reads it**: the loading content is built whenever a page has no data | `ReaderOptions::show_loading`, the user's off switch |
+| `cfg.Performance.IsLoadingPageVisible` | Default true. **46.3 declares it and lists it in settings but nothing reads it**: the loading content is built whenever a page has no data | `ReaderOptions::show_loading`, the user's off switch (#91). Off, the placeholder never appears. It is the `Performance` table of `settings.toml`, in the settings window, and `--hide-page-loading` turns it off for a session |
+| `cfg.Notice.NowLoadingShowMessageStyle` | `None`, `Normal`, `NormalIconOnly`, `Tiny`, `TinyIconOnly`, default `Normal`. `NowLoadingView` fades its overlay in **after a 0.5 s delay** (`BeginTime`, then a 0.5 s fade) and out over 0.25 s. `None` skips it. The overlay is not tied to the page: it covers whatever is loading | `ReaderOptions::loading_style`, with the same five looks and the same 0.5 s delay and 0.5 s fade-in. Leafturn adds the rule that the placeholder is for a page with nothing to draw (below) |
+
+### The loading placeholder (#91)
+
+"Loading page" must never flash on an ordinary turn. The reader shows it only
+while it has **nothing to draw at any level**: no retained frame from the
+previous page, no preview and no tile. The loader publishes a frame only once
+its previews are decoded, and the previous frame stays up until then, so that is
+the reader holding no visible page: a book still opening, or an error with
+nothing under it. A turn from a page that is up never shows the placeholder,
+however slow the next page is. Even with nothing to draw, it waits out a grace
+period first.
+
+The grace period is `GRACE` in `crates/lt-ui/src/reader/placeholder.rs`, **500
+ms**. NeeView 46.3 defines no other delay: `NowLoadingView` animates the
+overlay's opacity with `BeginTime = 0.5 s`. It sits well above PLAN §12's
+warm-turn budget (p95 ≤ 50 ms, p99 ≤ 85 ms), so a turn inside the budget, and a
+cold one that is only a little over it, finishes before the placeholder could
+come up. It is also short enough that a page that really is stuck gets its
+stand-in within half a second.
+
+One timer serves the wait. It is created when a reader with nothing to draw
+starts waiting, restarted by a turn (the new page gets its own grace period
+unless the placeholder is already up) and dropped by pixels, an error, the
+setting going off and closing the window, so an idle reader holds none. The
+placeholder hides the moment pixels arrive, with no fade-out.
 
 ## Setup
 

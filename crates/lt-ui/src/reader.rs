@@ -16,6 +16,7 @@ use lt_core::{
     book_setting::{BookSetting, PageMode, PageSortMode},
     frame::View,
     geom::{Affine, Rect},
+    notice::ShowMessageStyle,
     page_order::{PageListing, PageRequest},
     pan_zoom::PageMoveType,
     reading::{PageEndAction, Turn},
@@ -33,6 +34,7 @@ use crate::page::{AtlasState, PageElement, PageModel, PageSettings, SharedAtlas}
 mod compositor;
 pub(crate) mod decode;
 mod page_list;
+mod placeholder;
 pub mod probe;
 mod scheduled;
 pub mod settings;
@@ -74,8 +76,11 @@ pub struct ReaderOptions {
     pub transforms: TransformPreferences,
     /// The canvas behind the pages.
     pub background: BackgroundMode,
-    /// Show a loading overlay while preserving the previous drawable pages.
+    /// Show the loading placeholder for a page that has nothing to draw yet,
+    /// after a short grace period. `Performance.IsLoadingPageVisible`.
     pub show_loading: bool,
+    /// How that placeholder looks. `Notice.NowLoadingShowMessageStyle`.
+    pub loading_style: ShowMessageStyle,
     /// What a turn past either end of the book does.
     pub page_end_action: PageEndAction,
     /// Sprites every window may hold in its atlas, and the pace of new
@@ -93,6 +98,7 @@ impl Default for ReaderOptions {
             transforms: TransformPreferences::default(),
             background: BackgroundMode::Themed,
             show_loading: true,
+            loading_style: ShowMessageStyle::default(),
             page_end_action: PageEndAction::default(),
             atlas: AtlasLimits::DEFAULT,
         }
@@ -634,6 +640,14 @@ pub struct ReaderView {
     completed_intent: u64,
     loading: bool,
     show_loading: bool,
+    loading_style: ShowMessageStyle,
+    /// Whether the loading placeholder is on screen.
+    placeholder_shown: bool,
+    /// Counts the placeholder's appearances, so each fades in on its own.
+    placeholder_serial: u64,
+    /// Shows the placeholder when its grace period is up. Dropping it cancels
+    /// the wait, so it exists only while a page has nothing to show.
+    grace: Option<Task<()>>,
     page_end_action: PageEndAction,
     notice: Option<Notice>,
     notice_serial: u64,
@@ -873,6 +887,10 @@ impl ReaderView {
             completed_intent: 0,
             loading: false,
             show_loading: options.show_loading,
+            loading_style: options.loading_style,
+            placeholder_shown: false,
+            placeholder_serial: 0,
+            grace: None,
             page_end_action: options.page_end_action,
             notice: None,
             notice_serial: 0,
@@ -885,7 +903,7 @@ impl ReaderView {
             sizing,
             transforms,
             visible: Vec::new(),
-            status: options.show_loading.then(|| "Opening archive…".into()),
+            status: None,
             progress: String::new(),
             viewport_name: None,
             frame_revision: 0,
@@ -901,6 +919,8 @@ impl ReaderView {
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);
         }
+        // Until the first frame the reader has nothing to draw.
+        view.sync_placeholder(cx);
         view
     }
 
@@ -929,6 +949,13 @@ impl ReaderView {
                     "View" => {
                         let preferences = settings.view_transforms;
                         view.set_transform_preferences(preferences, cx);
+                    }
+                    "Performance" | "Notice" => {
+                        view.set_placeholder(
+                            settings.loading_page_visible,
+                            settings.loading_style,
+                            cx,
+                        );
                     }
                     _ => {}
                 }
@@ -1131,6 +1158,17 @@ impl ReaderView {
     }
 
     fn apply(
+        &mut self,
+        update: Result<LoadedFrame, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_update(update, window, cx);
+        // Pixels, or an error, may have ended the wait.
+        self.sync_placeholder(cx);
+    }
+
+    fn apply_update(
         &mut self,
         update: Result<LoadedFrame, String>,
         window: &mut Window,
@@ -1502,6 +1540,7 @@ impl ReaderView {
             .is_ok();
         if queued && self.scheduled {
             self.loading = true;
+            self.restart_grace(cx);
             cx.notify();
         }
         queued
@@ -1544,15 +1583,6 @@ impl ReaderView {
             });
         }));
         cx.notify();
-    }
-
-    /// The message that stands in for the page, if one does.
-    fn overlay_status(&self) -> Option<&str> {
-        if self.loading && self.show_loading {
-            Some("Loading page…")
-        } else {
-            self.status.as_deref()
-        }
     }
 
     fn transition(&self, cx: &Context<Self>) -> std::time::Duration {
@@ -1760,7 +1790,9 @@ impl Render for ReaderView {
         if let Some(error) = &appearance.diagnostic {
             reader = reader.child(theme_diagnostic(error, ink, appearance.surface()));
         }
-        if let Some(status) = self.overlay_status() {
+        if let Some(placeholder) = self.placeholder_element(cx) {
+            reader = reader.child(placeholder);
+        } else if let Some(status) = self.status.as_deref() {
             reader = reader.child(
                 div()
                     .absolute()
