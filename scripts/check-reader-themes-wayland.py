@@ -19,9 +19,12 @@ sys.path.insert(0, str(ROOT / "spikes/a-windows-input/scripts"))
 from wl_input import KEYCODES, Client, Driver, check_private_runtime_dir, compile_keymap
 
 BOOK = ROOT / "fixtures/kill-test/sample.cbz"
-DARK = bytes.fromhex("17191c")
-LIGHT = bytes.fromhex("e9e1d1")
+DARK = bytes.fromhex("121417")
+LIGHT = bytes.fromhex("e2e4e7")
 PAPER = bytes.fromhex("ffedca")
+# Chrome surfaces, sampled inside the open page list.
+SURFACE = {DARK: bytes.fromhex("1d2023"), LIGHT: bytes.fromhex("f3f4f6")}
+NAME = {DARK: "dark", LIGHT: "light"}
 
 
 def until(check: Callable[[], bool], description: str) -> None:
@@ -57,6 +60,21 @@ def read_pixel(env: dict[str, str], x: int, y: int) -> bytes:
     if not ppm.startswith(header) or len(ppm) != len(header) + 3:
         raise ValueError(f"unexpected grim pixel: {ppm!r}")
     return ppm[len(header):]
+
+
+def settle(env: dict[str, str]) -> None:
+    """Wait for focus rings and the fine page level to finish painting."""
+    previous = None
+    stable_since = time.monotonic()
+    deadline = stable_since + 10
+    while time.monotonic() < deadline:
+        frame = subprocess.check_output(["grim", "-o", "HEADLESS-1", "-t", "ppm", "-"], env=env, timeout=3)
+        if frame != previous:
+            previous, stable_since = frame, time.monotonic()
+        elif time.monotonic() - stable_since >= 0.5:
+            return
+        time.sleep(0.05)
+    raise TimeoutError("frame did not settle")
 
 
 def wait_canvas(env: dict[str, str], color: bytes) -> None:
@@ -106,15 +124,15 @@ def verify_isolation(reader: subprocess.Popen, binary: str, env: dict[str, str])
 def verify_golden(reference: Path, capture: Path) -> None:
     with Image.open(reference) as expected, Image.open(capture) as observed:
         if expected.size != observed.size:
-            raise ValueError(f"{capture.name} dimensions differ from the golden")
+            raise ValueError(f"{capture.parent.name}/{capture.name} dimensions differ from the golden")
         diff = ImageChops.difference(expected.convert("RGB"), observed.convert("RGB"))
         # Permit a small number of font antialiasing and resampling differences.
         red, green, blue = diff.split()
         changed = ImageChops.lighter(ImageChops.lighter(red, green), blue)
         fraction = sum(changed.histogram()[13:]) / (expected.width * expected.height)
         if fraction > 0.003:
-            raise ValueError(f"{capture.name} differs from its golden in {fraction:.2%} of pixels")
-        print(f"{capture.name} golden passed ({fraction:.2%} of pixels outside tolerance)")
+            raise ValueError(f"{capture.parent.name}/{capture.name} differs from its golden in {fraction:.2%} of pixels")
+        print(f"{capture.parent.name}/{capture.name} golden passed ({fraction:.2%} of pixels outside tolerance)")
 
 
 def summary(samples: list[float], budget: float) -> dict:
@@ -174,17 +192,38 @@ def main() -> None:
                 until(lambda: read_pixel(env, width // 2, 155) == PAPER, "page did not appear")
                 # Tab gives the same real keyboard focus ring in both goldens.
                 driver.press_chord("tab")
-                switch = []
-                for name, color in (("dark", DARK), ("light", LIGHT)):
-                    if color == LIGHT:
-                        measure(lambda: key(driver, "t"), color, env)
-                    screenshot = args.output / f"{name}.png"
+
+                def capture(view: str, color: bytes) -> None:
+                    screenshot = args.output / view / f"{NAME[color]}.png"
+                    screenshot.parent.mkdir(exist_ok=True)
+                    settle(env)
                     subprocess.run(["grim", "-o", "HEADLESS-1", str(screenshot)], env=env, check=True)
                     if args.goldens:
-                        verify_golden(args.goldens / screenshot.name, screenshot)
+                        verify_golden(args.goldens / view / screenshot.name, screenshot)
+
+                switch = []
+                for color in (DARK, LIGHT):
+                    if color == LIGHT:
+                        measure(lambda: key(driver, "t"), color, env)
+                    capture("reader-themes", color)
                 for index in range(args.samples):
                     color = DARK if index % 2 == 0 else LIGHT
                     switch.append(measure(lambda: key(driver, "t"), color, env))
+                # P opens the page list and moves keyboard focus to its first row.
+                current = LIGHT if args.samples % 2 == 0 else DARK
+                key(driver, "p")
+                until(
+                    lambda: read_pixel(env, width - 20, height - 20) == SURFACE[current],
+                    "page list did not open",
+                )
+                for color in (current, DARK if current == LIGHT else LIGHT):
+                    if color != current:
+                        measure(lambda: key(driver, "t"), color, env)
+                        until(
+                            lambda: read_pixel(env, width - 20, height - 20) == SURFACE[color],
+                            "page list did not change theme",
+                        )
+                    capture("page-list", color)
             if not args.samples:
                 return
             theme = runtime / "reader.json5"
