@@ -2,8 +2,10 @@
 
 The goldens show the same original page from `fixtures/kill-test/sample.cbz`
 with keyboard focus on the **System** icon of the theme toggle. The checked
-theme is a filled ink tile with its icon in the surface colour, and the canvas
-source has an underline. The reader starts in Dark, NeeView's default
+theme is a filled ink tile with its icon in the surface colour. The toolbar
+holds the title and position, the theme toggle, the page order, **Pages** and
+**Settings**; the canvas is chosen in the settings window or with
+`view.background.set` (#94). The reader starts in Dark, NeeView's default
 `Theme.ThemeType`. **T** then moves to System and Light. The private sway has
 no desktop portal, so GPUI reports a light OS appearance and System paints
 the light theme.
@@ -13,6 +15,15 @@ the light theme.
 ![System reader theme, following a light OS](system.png)
 
 ![Light reader theme](light.png)
+
+A third reader starts in Dark with a `--settings` file that selects the Auto
+canvas (`Background.BackgroundType = "Auto"`). The page's top-left pixel is
+its paper colour, `#FFEDCA`. At the default intensity the canvas would take
+it whole, but the Dark ink drawn on the canvas, such as the small loading
+icon, would then fall below 3:1, so the clamp stops at `#8C8575`, the paper
+hue at the darkest tone that still reads.
+
+![Auto canvas under the Dark theme](auto.png)
 
 The [page list goldens](../page-list/) come from the same session, plus a
 second reader started with `--safe-theme`. **P** opens the list with keyboard
@@ -40,7 +51,10 @@ surfaces and never pure white. Canvases and surfaces have an OKLCH chroma of
 
 Toolbar borders, focus rings and fills use the ink at the fixed opacities in
 `crates/lt-ui/src/reader/theme.rs`. The `chrome_contrast` test checks the
-built-in themes in each canvas mode. It requires 4.5:1 for text and muted text
+built-in themes on the themed canvas and on black and white. The Auto canvas
+holds every one of these pairs, the page list's below and the ink on the bare
+canvas at 3:1 for whatever page it follows (`crates/lt-ui/src/reader/canvas.rs`).
+Configured Black and White colours are painted as chosen. It requires 4.5:1 for text and muted text
 and 3:1 for focus outlines, hover outlines, the underline that marks the
 open Pages button and the checked theme tile. The tile's icon is the surface
 colour on the ink, the same pair as the text, so it reaches the text's ratio.
@@ -81,8 +95,9 @@ uv run --locked python scripts/check-reader-themes-wayland.py \
 ```
 
 The checker starts a private headless sway and verifies the reader's process
-environment and window ownership. It then captures six 1280×800 compositions:
-the reader in Dark, System and Light, and the page list in Light, Dark and Safe. Before each capture it waits until
+environment and window ownership. It then captures seven 1280×800 compositions:
+the reader in Dark, System and Light, the page list in Light, Dark and Safe, and
+the Auto canvas. Before each capture it waits until
 the frame stops changing for half a second, so the focus ring and the fine
 page level are on screen. The comparison allows a per-channel delta of 12,
 with at most 0.3% of pixels outside that tolerance for font rasterization and
