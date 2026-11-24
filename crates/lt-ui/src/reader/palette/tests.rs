@@ -276,7 +276,7 @@ fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
         Some("Previous page — No page that way".into())
     );
     for (query, id, reason) in [
-        ("ToggleFullScreen", Fullscreen, Unavailable::NotYet),
+        ("CloseApplication", CloseApplication, Unavailable::NotYet),
         ("ToggleSortMode", TogglePageSort, Unavailable::NotHere),
         (
             "ToggleVisiblePageList",

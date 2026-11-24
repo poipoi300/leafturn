@@ -318,7 +318,7 @@ impl ReaderView {
             book,
             window: Some(WindowState {
                 fullscreen: window.is_fullscreen(),
-                maximized: window.is_maximized(),
+                maximized: self.maximized(window),
                 background: Some(background(self.appearance.background)),
                 ..self.window_state()
             }),
@@ -804,10 +804,28 @@ impl ReaderView {
         self.close_palette(window, cx);
         if reader_runs(invocation.id()) {
             self.dispatch_registered(invocation, window, cx);
-        } else if let Some(Host(host)) = cx.try_global::<Host>().cloned() {
-            let handle = window.window_handle();
-            cx.defer(move |cx| host.run(invocation, handle, cx));
+        } else {
+            self.dispatch_hosted(invocation, window, cx);
         }
+    }
+
+    /// Hands `invocation` to the application, once the window is free, if it
+    /// runs the command. Returns whether it will.
+    pub(super) fn dispatch_hosted(
+        &mut self,
+        invocation: Invocation,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(Host(host)) = cx.try_global::<Host>().cloned() else {
+            return false;
+        };
+        if !host.runs(invocation.id()) {
+            return false;
+        }
+        let handle = window.window_handle();
+        cx.defer(move |cx| host.run(invocation, handle, cx));
+        true
     }
 
     /// The palette over the reader while it is open.

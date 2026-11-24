@@ -47,6 +47,7 @@ mod thumbnails;
 mod transforms;
 mod transition;
 mod viewport;
+mod window_commands;
 
 pub use decode::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
@@ -797,6 +798,10 @@ pub struct ReaderView {
     text_inputs: Vec<FocusHandle>,
     /// The command palette, closed until `app.palette` opens it.
     palette: palette::Palette,
+    /// How the platform window maximizes.
+    chrome: Box<dyn window_commands::Chrome>,
+    /// What had the keyboard before `window.focus.reader` took it.
+    focus_return: window_commands::FocusReturn,
 }
 
 impl ReaderView {
@@ -1071,6 +1076,8 @@ impl ReaderView {
             input: options.input.clone(),
             text_inputs: Vec::new(),
             palette: palette::Palette::new(),
+            chrome: Box::new(window_commands::NativeChrome),
+            focus_return: None,
         };
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);
@@ -1713,6 +1720,14 @@ impl ReaderView {
         // A text field owns the rest, except that Tab still moves on.
         let typing = self.typing(window);
         if typing && key != "tab" {
+            return;
+        }
+        if !typing
+            && key == "escape"
+            && !modifiers.modified()
+            && self.escape_fullscreen(event.is_held, window, cx)
+        {
+            cx.stop_propagation();
             return;
         }
         if modifiers.control || modifiers.alt || modifiers.platform {

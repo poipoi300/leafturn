@@ -44,6 +44,7 @@ pub(super) enum Owner {
     Settings,
     Book,
     Palette,
+    Window,
 }
 
 impl Owner {
@@ -51,13 +52,14 @@ impl Owner {
     pub(super) const fn of(id: CommandId) -> Option<Self> {
         use CommandId::{
             ActualSize, CommandPalette, CycleStretch, FillWindow, FirstPage, FitToArea,
-            FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage,
-            NextOnePage, NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView,
-            PreviousOnePage, PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft,
-            RotateRight, SetBackground, SetFacingPages, SetReadOrder, SetSinglePage,
-            SortPagesByEntry, SortPagesByName, ToggleDividePages, ToggleFilmstrip,
-            ToggleHideFilmstrip, TogglePageList, TogglePageMode, TogglePageSlider, TogglePageSort,
-            ToggleReadOrder, ToggleWidePages, ZoomIn, ZoomOut,
+            FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical, FocusReader,
+            Fullscreen, JumpPage, LastPage, MaximizeWindow, NextOnePage, NextPage, NextScrollPage,
+            OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage, PreviousPage,
+            PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight, SetBackground,
+            SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName,
+            ToggleDividePages, ToggleFilmstrip, ToggleHideFilmstrip, TogglePageList,
+            TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages,
+            ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -79,6 +81,7 @@ impl Owner {
             TogglePageMode | SetSinglePage | SetFacingPages | ToggleReadOrder | SetReadOrder
             | ToggleWidePages | ToggleDividePages => Self::Book,
             CommandPalette => Self::Palette,
+            Fullscreen | MaximizeWindow | FocusReader => Self::Window,
             _ => return None,
         })
     }
@@ -226,7 +229,11 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(owner) = Owner::of(command.id()) else {
-            return false;
+            // The application's other commands have shortcuts of their own
+            // outside the keymap (poipoi300/leafturn#125). Closing the
+            // application has none, so a trigger a user binds runs it here.
+            return command.id() == CommandId::CloseApplication
+                && self.dispatch_hosted(command, window, cx);
         };
         match owner {
             Owner::Turn => self.dispatch_turn(command, window, cx),
@@ -256,6 +263,7 @@ impl ReaderView {
             Owner::Settings => self.dispatch_settings(command, window, cx),
             Owner::Book => self.dispatch_book(command, window, cx),
             Owner::Palette => self.dispatch_palette(command, window, cx),
+            Owner::Window => self.dispatch_window(command, window, cx),
         }
     }
 
