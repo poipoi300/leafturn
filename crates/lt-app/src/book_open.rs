@@ -8,10 +8,14 @@ use std::{
 use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
 use lt_format_host::{book::is_still, still::StillPolicy};
 use lt_settings::native::{LoadOutcome, NativeSettings, SettingsFile};
-use lt_ui::reader::{ReaderOptions, ReaderView, ThemeSource, settings::SettingsModel};
+use lt_ui::reader::{
+    ReaderOptions, ReaderView, ThemeSource,
+    settings::{SettingEdited, SettingsModel},
+};
 
 use super::{
-    OpenOptions, ReaderBook, extension_is, open, reader_policy, still_version, stills, theme_source,
+    OpenOptions, ReaderBook, extension_is, open, reader_policy, remember, still_version, stills,
+    theme_source,
 };
 
 gpui_kit::actions!(leafturn, [OpenBookFile, OpenBookFolder]);
@@ -24,6 +28,8 @@ pub(super) struct ReaderLaunch {
     settings: NativeSettings,
     /// Where settings edits are saved, from `--settings`.
     settings_path: Option<PathBuf>,
+    /// Where reading position is remembered, from `--library`.
+    library: Option<remember::Library>,
 }
 
 impl ReaderLaunch {
@@ -40,13 +46,22 @@ impl ReaderLaunch {
         if !book.reader.show_loading {
             settings.loading_page_visible = false;
         }
+        let library = args
+            .get_one::<PathBuf>("library")
+            .and_then(|path| remember::Library::open(path, settings.history.is_save_history));
         Ok(Self {
             book,
             still: reader_policy(args),
             theme: theme_source(args).unwrap_or_else(|| settings.theme.into()),
             settings,
             settings_path,
+            library,
         })
+    }
+
+    /// The library that remembers reading, if one was given.
+    pub fn library(&self) -> Option<remember::Library> {
+        self.library.clone()
     }
 
     pub fn supports(&self, path: &Path) -> bool {
@@ -59,7 +74,25 @@ impl ReaderLaunch {
     /// Binds the open shortcuts and shares the settings with every window,
     /// saving edits when a settings file was given.
     pub fn bind_open(&self, cx: &mut App) {
-        SettingsModel::install(self.settings.clone(), self.settings_path.clone(), cx);
+        let model = SettingsModel::install(self.settings.clone(), self.settings_path.clone(), cx);
+        if let Some(library) = self.library.clone() {
+            cx.subscribe(&model, {
+                let library = library.clone();
+                move |model, SettingEdited(setting), cx| {
+                    if setting.path == "History.IsSaveHistory" {
+                        library.set_save_history(model.read(cx).settings().history.is_save_history);
+                    }
+                }
+            })
+            .detach();
+            // Reading memory waits out a pause before it is written, so the
+            // app flushes it as it quits.
+            cx.on_app_quit(move |_| {
+                library.flush();
+                async {}
+            })
+            .detach();
+        }
         let (open_file, open_folder) = if cfg!(target_os = "macos") {
             ("cmd-o", "cmd-shift-o")
         } else {
@@ -127,9 +160,18 @@ impl ReaderLaunch {
         })
     }
 
+    #[cfg(test)]
     fn options(&self) -> ReaderOptions {
+        self.options_for(None)
+    }
+
+    /// The options for a book with `remembered` settings, if any.
+    fn options_for(
+        &self,
+        remembered: Option<&lt_core::book_setting::BookSetting>,
+    ) -> ReaderOptions {
         ReaderOptions {
-            book: self.settings.settings_for_open(None, false),
+            book: self.settings.settings_for_open(remembered, false),
             transforms: self.settings.view_transforms,
             background: self.settings.background,
             page_end_action: self.settings.page_end_action,
@@ -158,13 +200,22 @@ impl ReaderLaunch {
     ) -> ReaderView {
         let this = self.edited(cx);
         let theme = this.theme.clone();
+        let remembered = this
+            .library
+            .as_ref()
+            .and_then(|library| library.recall(&path));
+        let options = this.options_for(remembered.as_ref().map(|memory| &memory.setting));
+        let policy = this.settings.book_policy.clone();
+        let opened = options.book.clone();
+        let journal = this.library.as_ref().map(remember::Library::handle);
         let mut reader = ReaderView::with_scheduled_loader(
             title(&path),
-            this.options(),
+            options,
             this.book.decode,
             move || {
                 let provider = still_version(&this.still);
-                let book = open(&path, &this.book, stills(this.still.clone()))?;
+                let mut book = open(&path, &this.book, stills(this.still.clone()))?;
+                let start = remember::start(&mut book, remembered.as_ref(), &policy, &opened)?;
                 let count = NonZeroUsize::new(book.count())
                     .ok_or("This folder has no supported image pages")?;
                 Ok((
@@ -173,6 +224,8 @@ impl ReaderLaunch {
                         book,
                         policy: this.still,
                         provider,
+                        start,
+                        journal,
                     },
                 ))
             },
@@ -565,5 +618,127 @@ PageEndAction = "Loop"
                 PageMode::WidePage
             );
         });
+    }
+
+    /// Reads a book in one process and reopens it in another, as a user does.
+    #[test]
+    fn a_reopened_book_returns_to_the_remembered_duplicate_member() {
+        use lt_catalog::store::SavedOccurrence;
+        use lt_core::locator::PageSelector;
+
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let book = directory.path().join("sample.cbz");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz"),
+            &book,
+        )
+        .unwrap();
+        let launch_with = |options: &[&str]| {
+            let args = super::super::arguments()
+                .try_get_matches_from(
+                    [
+                        "lt-app".as_ref(),
+                        "--library".as_ref(),
+                        library.as_os_str(),
+                        book.as_os_str(),
+                    ]
+                    .into_iter()
+                    .chain(options.iter().map(AsRef::as_ref)),
+                )
+                .unwrap();
+            ReaderLaunch::from_args(&args).unwrap()
+        };
+        // The members are `page 10.png`, `chapter/page 2.PNG` and a second
+        // `page 10.png`. Press through to the last one, then leave.
+        let session = |keys: &str, launch: &ReaderLaunch| {
+            let mut app = gpui_kit::TestAppContext::single();
+            let window = app.update(|cx| {
+                launch.bind_open(cx);
+                super::super::open_window(book.clone(), launch.clone(), cx).unwrap()
+            });
+            app.run_until_parked();
+            app.update_window(window.into(), |_, window, cx| {
+                window.activate_window();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
+            for key in keys.split_whitespace() {
+                app.simulate_keystrokes(window.into(), key);
+                app.run_until_parked();
+            }
+            let title = visual.window_title().unwrap();
+            // The app flushes the library as it quits.
+            app.update(|cx| cx.shutdown());
+            title
+        };
+        let launch = launch_with(&[]);
+        assert!(session("right right", &launch).ends_with(" — page 10.png"));
+        let memory = launch.library().unwrap().recall(&book).unwrap();
+        assert_eq!(memory.setting.page, "page 10.png");
+        let Some(SavedOccurrence::Exact(saved)) = &memory.occurrence else {
+            panic!("the reader saves the occurrence it showed");
+        };
+        assert!(matches!(
+            saved.occurrence.selector,
+            PageSelector::Member { duplicate: 1, .. }
+        ));
+        drop(launch);
+
+        // The next process starts on the second `page 10.png`; one step back
+        // shows the page before it, not the book's first page.
+        let reopened = launch_with(&[]);
+        let title = session("left", &reopened);
+        assert!(title.ends_with(" — chapter/page 2.PNG"), "{title}");
+
+        // With Page = Default the same record starts at the first page.
+        let mut by_default = launch_with(&[]);
+        by_default.settings.book_policy.page = lt_core::book_setting::PageSelectMode::Default;
+        let first = session("right", &by_default);
+        assert!(first.ends_with(" — chapter/page 2.PNG"), "{first}");
+        drop((reopened, by_default));
+
+        // With History.IsSaveHistory off nothing new is written.
+        let settings = directory.path().join("settings.toml");
+        std::fs::write(
+            &settings,
+            "schema_version = 1\n[History]\ndefault_source = \"neeview-46.3-history-config\"\nIsSaveHistory = false\n",
+        )
+        .unwrap();
+        let unsaved = launch_with(&["--settings", settings.to_str().unwrap()]);
+        let before = unsaved.library().unwrap().recall(&book).unwrap();
+        assert!(session("left left", &unsaved).ends_with(" — page 10.png"));
+        assert_eq!(unsaved.library().unwrap().recall(&book).unwrap(), before);
+
+        // Turning it off in the settings window stops the writes at once.
+        let live = launch_with(&[]);
+        let before = live.library().unwrap().recall(&book).unwrap();
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            live.bind_open(cx);
+            let model = SettingsModel::global(cx).unwrap();
+            model.update(cx, |model, cx| {
+                let setting = lt_settings::native::catalog::find("History.IsSaveHistory").unwrap();
+                model
+                    .edit(
+                        setting,
+                        lt_settings::native::catalog::SettingValue::Bool(false),
+                        cx,
+                    )
+                    .unwrap();
+            });
+            super::super::open_window(book.clone(), live.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        app.simulate_keystrokes(window.into(), "left");
+        app.run_until_parked();
+        app.update(|cx| cx.shutdown());
+        assert_eq!(live.library().unwrap().recall(&book).unwrap(), before);
     }
 }

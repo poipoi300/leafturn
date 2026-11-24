@@ -10,7 +10,7 @@ use lt_theme::{BackgroundMode, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
-use super::NativeSettings;
+use super::{HistorySettings, NativeSettings};
 use crate::neeview::schema::Schema;
 
 const VERSION: i64 = 1;
@@ -31,8 +31,10 @@ const PERFORMANCE: &str = "Performance";
 const PERFORMANCE_SOURCE: &str = "neeview-46.3-performance-config";
 const NOTICE: &str = "Notice";
 const NOTICE_SOURCE: &str = "neeview-46.3-notice-config";
+const HISTORY: &str = "History";
+const HISTORY_SOURCE: &str = "neeview-46.3-history-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 9] = [
+pub(super) const TABLES: [&str; 10] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -42,6 +44,7 @@ pub(super) const TABLES: [&str; 9] = [
     BACKGROUND,
     PERFORMANCE,
     NOTICE,
+    HISTORY,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
@@ -130,6 +133,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     );
     let notice: NoticeValues =
         read_table(document.remove(NOTICE), NOTICE, NOTICE_SOURCE, &mut issues);
+    let history: HistoryValues = read_table(
+        document.remove(HISTORY),
+        HISTORY,
+        HISTORY_SOURCE,
+        &mut issues,
+    );
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -154,6 +163,9 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         background: background.background_type,
         loading_page_visible: performance.is_loading_page_visible,
         loading_style: notice.now_loading_show_message_style,
+        history: HistorySettings {
+            is_save_history: history.is_save_history,
+        },
     })
 }
 
@@ -236,6 +248,15 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
                 NOTICE_SOURCE,
             )?),
         ),
+        (
+            HISTORY.into(),
+            Value::Table(write_table(
+                HistoryValues {
+                    is_save_history: settings.history.is_save_history,
+                },
+                HISTORY_SOURCE,
+            )?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -262,6 +283,9 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         }),
         NOTICE => Table::try_from(NoticeValues {
             now_loading_show_message_style: settings.loading_style,
+        }),
+        HISTORY => Table::try_from(HistoryValues {
+            is_save_history: settings.history.is_save_history,
         }),
         _ => return None,
     };
@@ -322,9 +346,13 @@ pub(super) fn assign(
             let performance: PerformanceValues = full.try_into().map_err(invalid)?;
             settings.loading_page_visible = performance.is_loading_page_visible;
         }
-        _ => {
+        NOTICE => {
             let notice: NoticeValues = full.try_into().map_err(invalid)?;
             settings.loading_style = notice.now_loading_show_message_style;
+        }
+        _ => {
+            let history: HistoryValues = full.try_into().map_err(invalid)?;
+            settings.history.is_save_history = history.is_save_history;
         }
     }
     Ok(())
@@ -705,6 +733,20 @@ enum ThemeTypeDef {
     System,
     Light,
     Dark,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HistoryValues {
+    #[serde(rename = "IsSaveHistory")]
+    is_save_history: bool,
+}
+
+impl Default for HistoryValues {
+    fn default() -> Self {
+        Self {
+            is_save_history: HistorySettings::default().is_save_history,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]

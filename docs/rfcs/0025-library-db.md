@@ -59,9 +59,43 @@ reader observed it, including after a relink.
 
 An imported name alone leaves the occurrence absent. A reader recording
 NeeView's first match among repeats can retain the selected occurrence with
-an explicit ambiguity flag. Resume behavior after reorder or revision change
-belongs to [#37](https://github.com/poipoi300/leafturn/issues/37). Version 1
-records whole-page identity, matching the upstream save format.
+an explicit ambiguity flag. Version 1 records whole-page identity, matching
+the upstream save format, and [#37](https://github.com/poipoi300/leafturn/issues/37)
+adds an optional `half`, `Left` or `Right`, the physical side of a divided
+page that was showing. Records written before it read as no half.
+
+## Reading position
+
+The reader reports the settled frame: its lowest page ordinal, the half of a
+divided page, and the book's current settings, including the wide-page flag.
+A journal keeps the latest report per book and writes it, with the history
+access, in one transaction once reading has paused for two seconds, at most
+fifteen seconds after the first report of a burst, on a flush, and when the
+app closes. One thread owns the writer. The memory is the shared book memory
+of this RFC; it never enters the thumbnail cache, whose database a purge can
+delete.
+
+The thread writes any report past its deadline before it reads another
+message, and a failed write waits out another pause.
+
+On open the page policy decides first. The book is completed and sorted as
+the opened settings ask before a page is looked up, because the last-frame
+test and the ordinal are counted in the order the reader shows, as in 46.3. `Default` always starts at the first
+page. Otherwise the saved occurrence is reconciled with the opened pages by
+exact selector and revision, then by evidence that only one page carries
+(a digest, or the same file). A page that is missing, whose place holds a
+different scan, or that several pages could be, starts at the first page and
+the reader reports why. An imported name-only record resumes by name, as 46.3
+does, and flags a first match among repeats. `RestoreOrDefaultReset` starts a
+book left on its last frame at the first page, counting two pages in that
+frame in facing mode as 46.3 does. The half applies only if the page still
+divides, in the physical side it was seen on whatever the reading order is
+now. 46.3 stores no half and reopens on a page's first part.
+
+`IsWide` is written to a `Props` string only when set, and read from a blank
+memory that has it set, so 46.3 loses `IsSupportedWidePage = false` across a
+restart. Leafturn stores the flag. An imported `Props` string still reads as
+46.3 reads it.
 
 ## Upgrades and recovery
 

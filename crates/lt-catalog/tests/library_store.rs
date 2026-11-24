@@ -19,6 +19,7 @@ use lt_core::{
     locator::{
         FileId, FileStamp, OccurrenceLocator, PageEvidence, PageLocator, PageSelector, RootLocator,
     },
+    spread::Half,
 };
 
 fn memory(page: &str) -> ReadingMemory {
@@ -42,6 +43,7 @@ fn memory(page: &str) -> ReadingMemory {
             algorithm_version: NonZeroU16::new(2).unwrap(),
         }),
         occurrence: None,
+        half: Some(Half::Right),
     }
 }
 

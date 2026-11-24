@@ -966,12 +966,26 @@ tests = [
 input_accepted = true
 
 [[rules]]
+ids = ["cfg.History.IsSaveHistory"]
+tests = [
+    "test:lt-settings::native_reader_settings_preserve_current_and_default_book_values",
+    "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder",
+    "test:lt-catalog::history_can_be_turned_off_and_on_while_the_journal_runs",
+    "test:lt-catalog::a_failing_write_is_reported_kept_and_not_retried_in_a_loop",
+    "test:lt-app::a_reopened_book_returns_to_the_remembered_duplicate_member",
+]
+input_accepted = true
+note = "Native settings.toml carries `[History] IsSaveHistory` (default true) and the settings window offers it. Off, including when switched off in the settings window mid-session, the journal writes neither memory nor history, and memory already saved still resumes books. 46.3 also deletes History.json at exit; clearing the library is the history panel's. The UserSetting.json import and nv.Config remain."
+
+[[rules]]
 ids = ["file.History.json"]
 tests = [
     "test:lt-settings::history_records_carry_per_book_settings_and_instants",
     "test:lt-settings::legacy_library_files_are_converted_through_their_retired_members",
+    "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder",
 ]
 input_accepted = true
+note = "Leafturn keeps what History.json holds in library.sqlite, written through a debounced journal and flushed on close, never in the thumbnail cache. Where 46.3 loses state on its round trip, Leafturn keeps it: the displayed half of a divided page and `IsSupportedWidePage = false` (replay IDs divide-resume-right-half and history-wide-flag-roundtrip). A Windows capture (#19, replayed under #80) decides whether the loss is observable upstream."
 
 [[rules]]
 ids = [
@@ -1094,6 +1108,60 @@ ids = [
 ]
 tests = ["test:lt-core::page_policy_resumes_unless_reset_finds_the_last_frame"]
 
+# Source-derived cases for the policy traces. They run the policy against a
+# library written and reread across a simulated restart; the Windows
+# captures are #80's.
+[[rules]]
+ids = ["cfg.BookSettingPolicy.Page"]
+tests = [
+    "test:lt-core::each_field_follows_its_own_mode",
+    "test:lt-settings::settings_and_policy_are_typed_from_the_profile",
+    "test:lt-settings::source_case_policy_page_default",
+    "test:lt-settings::source_case_policy_page_reset_last",
+]
+input_accepted = true
+
+[[rules]]
+ids = ["cfg.BookSettingPolicy.PageMode"]
+tests = [
+    "test:lt-core::each_field_follows_its_own_mode",
+    "test:lt-settings::settings_and_policy_are_typed_from_the_profile",
+    "test:lt-settings::source_case_policy_page_mode_restore_or_default",
+]
+input_accepted = true
+
+[[rules]]
+ids = ["cfg.BookSettingPolicy.AutoRotate"]
+tests = [
+    "test:lt-core::each_field_follows_its_own_mode",
+    "test:lt-settings::settings_and_policy_are_typed_from_the_profile",
+    "test:lt-settings::source_case_policy_autorotate_restore_or_continue",
+]
+input_accepted = true
+
+[[rules]]
+ids = [
+    "mode.BookSettingPageSelectMode.Default",
+    "mode.BookSettingPageSelectMode.RestoreOrDefault",
+    "mode.BookSettingPageSelectMode.RestoreOrDefaultReset",
+]
+tests = [
+    "test:lt-core::page_policy_resumes_unless_reset_finds_the_last_frame",
+    "test:lt-settings::source_case_policy_page_default",
+    "test:lt-settings::source_case_policy_page_reset_last",
+]
+
+[[rules]]
+ids = [
+    "mode.BookSettingSelectMode.Continue",
+    "mode.BookSettingSelectMode.RestoreOrContinue",
+]
+tests = [
+    "test:lt-core::each_field_follows_its_own_mode",
+    "test:lt-core::upstream_default_policy_restores_everything_but_the_effect_profile",
+    "test:lt-settings::source_case_policy_autorotate_restore_or_continue",
+]
+
 # The frame tests derive their cases from the 46.3 source. Oracle replay
 # evidence and platform verification are recorded when the traces exist.
 [[rules]]
@@ -1133,7 +1201,10 @@ tests = [
     "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order",
     "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
     "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
+    "test:lt-core::a_remembered_half_returns_to_the_same_physical_side_in_either_reading_order",
+    "test:lt-settings::source_case_divide_resume_right_half",
 ]
+note = "A remembered half is a physical side, so it survives a change of reading order."
 
 [[rules]]
 ids = ["cfg.BookSetting.IsSupportedDividePage", "cfg.BookSettingDefault.IsSupportedDividePage"]
@@ -1165,7 +1236,10 @@ tests = [
     "test:lt-settings::native_reader_settings_preserve_current_and_default_book_values",
     "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order",
     "test:lt-core::a_wide_insert_breaks_pairing_only_when_wide_pages_count_as_two",
+    "test:lt-settings::source_case_history_wide_flag_roundtrip",
+    "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder",
 ]
+note = "Disposition of the upstream loss: 46.3 writes `IsWide` to `Props` only when the flag is on and reads from a blank memory that has it on, so a book saved with the flag off reopens with it on. Leafturn stores the flag and restores it off. The importer still follows 46.3's reader for a `Props` string."
 
 [[rules]]
 ids = ["cfg.Book.WideRatio"]
@@ -1362,11 +1436,33 @@ ids = [
 tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [[rules]]
-ids = ["cfg.BookSetting.Page", "cfg.BookSettingDefault.Page", "panel.HistoryPanel"]
+ids = ["panel.HistoryPanel"]
 tests = [
     "test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity",
     "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants",
 ]
+
+# Evidence for resuming is source-derived: the replay IDs below name the
+# Windows traces of docs/oracle that #80 will replay against these cases.
+[[rules]]
+ids = ["cfg.BookSetting.Page", "cfg.BookSettingDefault.Page"]
+tests = [
+    "test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity",
+    "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants",
+    "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder",
+    "test:lt-catalog::a_book_remembered_by_name_resumes_by_name_and_says_when_it_guessed",
+    "test:lt-catalog::a_paused_reader_writes_without_a_flush_and_a_long_read_writes_at_the_ceiling",
+    "test:lt-settings::source_case_policy_page_default",
+    "test:lt-settings::source_case_policy_page_reset_last",
+    "test:lt-settings::source_case_policy_page_mode_restore_or_default",
+    "test:lt-catalog::a_record_from_before_halves_were_kept_reads_as_no_half",
+    "test:lt-ui::a_reopened_book_starts_on_the_remembered_page_and_reports_what_settles",
+    "test:lt-app::a_reopened_book_returns_to_the_remembered_duplicate_member",
+    "test:lt-app::a_remembered_page_is_found_in_the_order_the_reader_will_show",
+    "test:lt-app::the_last_page_policy_judges_the_book_in_the_shown_order",
+    "test:lt-app::a_page_past_the_preview_listing_is_found_and_judged_against_the_whole_book",
+]
+note = "Reopening resumes the saved occurrence (root, archive member bytes with duplicate ordinal, revision evidence), not an ordinal or the first page of that name as 46.3 does. A missing, changed or ambiguous page starts at the first page and says why; a name-only record from an import resumes by name and flags a first match among repeats. Source-derived cases for the Windows traces policy-page-default, policy-page-reset-last and policy-page-mode-restore-or-default; the traces themselves are #80."
 
 [[rules]]
 ids = ["cfg.Performance.CacheMemorySize", "cfg.Performance.JobWorkerSize"]

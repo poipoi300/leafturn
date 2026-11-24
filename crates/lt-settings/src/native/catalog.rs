@@ -547,6 +547,13 @@ static SETTINGS: &[Setting] = &[
     // Opening books
     setting(
         Page::Opening,
+        "History.IsSaveHistory",
+        "Remember reading",
+        "Save where each book was left, and its settings, to the library. Turning this off stops new writes; books already saved still resume.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Opening,
         "BookSettingPolicy.Page",
         "Page position",
         "",

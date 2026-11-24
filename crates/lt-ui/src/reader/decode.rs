@@ -13,8 +13,10 @@ use async_channel::{Receiver, Sender, WeakSender};
 use futures_lite::future;
 use gpui_kit::{App, BackgroundExecutor, Global, RenderImage};
 use lt_core::{
+    book_setting::BookSetting,
     locator::{DecodeMember, RootLocator},
     pyramid::{Pyramid, TileKey},
+    spread::Half,
 };
 use lt_raster::{
     image::Bgra8Image,
@@ -140,8 +142,39 @@ pub struct DecodeJob {
     pub work: Work<DecodeFn>,
 }
 
+/// Where a reopened book starts, in the order the book is in when the reader
+/// asks. The reader keeps that page through its own sort.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartPage {
+    /// The page ordinal.
+    pub index: usize,
+    /// The physical half to show if that page divides.
+    pub half: Option<Half>,
+}
+
+/// What a reader has on screen, reported once it settles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown<'a> {
+    /// The lowest page ordinal in the frame, in the current order.
+    pub index: usize,
+    /// The half of a divided page, if the frame is one.
+    pub half: Option<Half>,
+    /// The settings of the open book.
+    pub setting: &'a BookSetting,
+}
+
 /// Native still-image book access.
 pub trait ScheduledBook: Send + 'static {
+    /// The page to reopen on, for a book remembered from an earlier session.
+    /// `None` opens on the first page of the order the reader asks for.
+    fn start(&self) -> Option<StartPage> {
+        None
+    }
+
+    /// Called off the foreground thread whenever the frame on screen or the
+    /// book's settings change, so the book can be remembered.
+    fn shown(&mut self, _shown: Shown<'_>) {}
+
     /// Shares the current metadata and order when the book supports page lists.
     fn listing(&self) -> Option<Arc<dyn lt_core::page_order::PageListing>> {
         None

@@ -12,6 +12,7 @@ use lt_core::{
     locator::{
         FileId, FileStamp, OccurrenceLocator, PageEvidence, PageLocator, PageSelector, RootLocator,
     },
+    spread::Half,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
@@ -74,6 +75,34 @@ enum AutoRotateData {
     Right,
     ForcedLeft,
     ForcedRight,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Half")]
+enum HalfData {
+    Left,
+    Right,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Side(#[serde(with = "HalfData")] Half);
+
+/// The displayed half of a divided page, absent for a whole page.
+pub(super) mod displayed_half {
+    use super::*;
+
+    pub(in crate::store) fn serialize<S: Serializer>(
+        value: &Option<Half>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.map(Side).serialize(serializer)
+    }
+
+    pub(in crate::store) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Half>, D::Error> {
+        Ok(Option::<Side>::deserialize(deserializer)?.map(|Side(half)| half))
+    }
 }
 
 #[derive(Serialize, Deserialize)]

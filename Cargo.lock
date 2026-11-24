@@ -4883,6 +4883,7 @@ dependencies = [
  "clap",
  "gpui-kit",
  "image",
+ "lt-catalog",
  "lt-core",
  "lt-format-api",
  "lt-format-host",

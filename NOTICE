@@ -34,6 +34,9 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
 - `crates/lt-ui/src/reader.rs` uses the page size fallback from `NeeView/Page/PageContent.cs`.
 - ZIP directory order and filename policy follow `NeeView/Archiver/ZipArchive.cs`
   and `NeeView/Config/ZipArchiveConfig.cs`. Leafturn defaults to Auto.
+- `crates/lt-catalog/src/resume.rs` follows the start-page rules of `NeeView/Book/Book.cs`
+  (`SetStartPage`, `CreateMemento`) and `NeeView/Book/BookMemento.cs`; `crates/lt-catalog/src/journal.rs`
+  follows the save rules of `NeeView/SaveData/SaveData.cs` and `NeeView/Config/HistoryConfig.cs`.
 - `crates/lt-settings/src/neeview/` reimplements the save-file readers and version migrations
   (`NeeView/SaveData/`, `NeeView/Config/`, `NeeView/Book/BookMemento.cs`, `NeeView/Playlist/`,
   `NeeView/Command/`); each module names the upstream files it follows.

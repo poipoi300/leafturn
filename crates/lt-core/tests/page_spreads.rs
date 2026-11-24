@@ -6,7 +6,7 @@ use lt_core::{
     book_setting::{BookSetting, PageMode, ReadOrder},
     geom::Rect,
     reading::Turn,
-    spread::{FrameAnchor, FrameConfig, PageFrame, PagePortion, TurnUnit, fit_frame},
+    spread::{FrameAnchor, FrameConfig, Half, PageFrame, PagePortion, TurnUnit, fit_frame},
 };
 
 const PORTRAIT: (u32, u32) = (400, 600);
@@ -297,6 +297,69 @@ fn divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse() {
             assert_eq!((placement.index, placement.portion), (index, side));
         }
     }
+}
+
+#[test]
+fn a_remembered_half_returns_to_the_same_physical_side_in_either_reading_order() {
+    let dimensions = [Some(PORTRAIT), Some(LANDSCAPE), Some(PORTRAIT)];
+    for (saved_order, resumed_order) in [
+        (ReadOrder::RightToLeft, ReadOrder::RightToLeft),
+        (ReadOrder::LeftToRight, ReadOrder::LeftToRight),
+        (ReadOrder::RightToLeft, ReadOrder::LeftToRight),
+    ] {
+        for turn in [Turn::Next, Turn::Previous] {
+            let divide = |read_order| BookSetting {
+                divide_page: true,
+                read_order,
+                ..BookSetting::default()
+            };
+            let shown = resolve(
+                &dimensions,
+                &divide(saved_order),
+                FrameAnchor::from_edge(1, turn),
+            );
+            let (index, half) = shown.remembered(saved_order);
+            let side = shown.placements(saved_order).next().unwrap().portion;
+            assert_eq!((index, half), (1, side.half()));
+            let resumed = resolve(
+                &dimensions,
+                &divide(resumed_order),
+                FrameAnchor::resume(index, half, resumed_order),
+            );
+            assert_eq!(
+                resumed.placements(resumed_order).next().unwrap().portion,
+                side,
+                "{saved_order:?} to {resumed_order:?} after {turn:?}"
+            );
+        }
+    }
+    // A whole page, a wide page that no longer divides and a facing pair
+    // carry no half, so a stored half cannot move them.
+    let (index, half) = resolve(&dimensions, &BookSetting::default(), FrameAnchor::at(0))
+        .remembered(ReadOrder::RightToLeft);
+    assert_eq!((index, half), (0, None));
+    let undivided = resolve(
+        &dimensions,
+        &BookSetting::default(),
+        FrameAnchor::resume(1, Some(Half::Left), ReadOrder::RightToLeft),
+    );
+    assert_eq!(
+        undivided
+            .placements(ReadOrder::RightToLeft)
+            .next()
+            .unwrap()
+            .portion,
+        PagePortion::Whole
+    );
+    let pair = resolve(
+        &dimensions,
+        &BookSetting {
+            wide_page: false,
+            ..facing()
+        },
+        FrameAnchor::at(1),
+    );
+    assert_eq!(pair.remembered(ReadOrder::RightToLeft), (1, None));
 }
 
 #[test]

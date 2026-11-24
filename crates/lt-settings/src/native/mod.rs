@@ -38,6 +38,25 @@ pub struct NativeSettings {
     pub loading_page_visible: bool,
     /// `Notice.NowLoadingShowMessageStyle`: how that placeholder looks.
     pub loading_style: ShowMessageStyle,
+    /// Whether reading memory and history are written.
+    pub history: HistorySettings,
+}
+
+/// NeeView's `Config.History`, narrowed to what the reader honours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistorySettings {
+    /// `History.IsSaveHistory`: write reading memory and history. Turning it
+    /// off stops the writes; memory already saved still resumes books.
+    pub is_save_history: bool,
+}
+
+impl Default for HistorySettings {
+    /// NeeView 46.3's `HistoryConfig` initialiser.
+    fn default() -> Self {
+        Self {
+            is_save_history: true,
+        }
+    }
 }
 
 impl Default for NativeSettings {
@@ -52,6 +71,7 @@ impl Default for NativeSettings {
             background: BackgroundMode::default(),
             loading_page_visible: true,
             loading_style: ShowMessageStyle::default(),
+            history: HistorySettings::default(),
         }
     }
 }

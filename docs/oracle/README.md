@@ -506,6 +506,13 @@ single-page mode.
 The spike F pass row needs the `spread-*`, `divide-*` and `rotate-*` groups. The `policy-*`,
 `history-*` and `import-*` groups back the identity and settings decision.
 
+Until the Windows captures exist, the resume cases are covered by source-derived tests of the
+same names in `crates/lt-settings/tests/reader_resume_cases.rs`
+(`source_case_divide_resume_right_half`, `source_case_history_wide_flag_roundtrip`,
+`source_case_policy_page_*` and `source_case_policy_autorotate_restore_or_continue`). Each states
+what 46.3's source does and where Leafturn keeps state it loses. A captured trace replaces the
+test's expectation, never its name (issue #80).
+
 ## 9. From trace to test
 
 For command traces, `xtask::oracle::trace::Trace::parse` takes the trace JSON and manifest bytes.

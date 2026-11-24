@@ -10,9 +10,10 @@ use std::{
 use async_channel::{Receiver, Sender};
 use futures_lite::future;
 use lt_core::{
+    book_setting::BookSetting,
     page_order::PageListing,
     reading::Turn,
-    spread::{FrameAnchor, PageFrame, TurnUnit},
+    spread::{FrameAnchor, Half, PageFrame, TurnUnit},
 };
 use lt_sched::still::{Demand, Group, Horizon};
 
@@ -20,7 +21,7 @@ use super::{
     Command, FAILED_PAGE_SIZE, LoadedFrame, Navigation, PageSeed, ReaderOptions,
     decode::{
         Client, DecodeFailure, DecodeKey, DecodeUrgency, DetailHint, Fetch, PagePixels, Quality,
-        Ready, ScheduledBook,
+        Ready, ScheduledBook, Shown, StartPage,
     },
     jump_anchor,
 };
@@ -68,18 +69,34 @@ struct ReadState {
     edge: Option<Turn>,
     /// Whether a page of the current frame holds detail pixels.
     refined: bool,
+    /// What the book was last told is on screen.
+    reported: Option<(usize, Option<Half>, BookSetting)>,
 }
 
 impl ReadState {
     fn new(mut options: ReaderOptions, count: NonZeroUsize, book: &mut impl ScheduledBook) -> Self {
         options.book.sort_mode = options.book.sort_mode.reader_mode();
-        let sortable = book.sort(options.book.sort_mode, 0).is_some();
+        let start = book.start().map(|start| StartPage {
+            index: start.index.min(count.get() - 1),
+            ..start
+        });
+        let moved = book.sort(options.book.sort_mode, start.map_or(0, |start| start.index));
+        let sortable = moved.is_some();
+        // Sorting keeps a remembered page; a fresh book opens on the first
+        // page of the order it was asked for.
+        let anchor = start.map_or(FrameAnchor::at(0), |start| {
+            FrameAnchor::resume(
+                moved.unwrap_or(start.index),
+                start.half,
+                options.book.read_order,
+            )
+        });
         Self {
             options,
             sortable,
             listing: book.listing(),
             count,
-            anchor: FrameAnchor::at(0),
+            anchor,
             direction: Turn::Next,
             intent: 0,
             epoch: 0,
@@ -94,6 +111,7 @@ impl ReadState {
             preview_sent: false,
             edge: None,
             refined: false,
+            reported: None,
         }
     }
 
@@ -461,6 +479,22 @@ impl ReadState {
         client.submit(self.epoch, false, jobs);
     }
 
+    /// Tells the book what settled on screen, once per change.
+    fn remember(&mut self, book: &mut impl ScheduledBook) {
+        let (index, half) = self
+            .frame(self.anchor, false)
+            .remembered(self.options.book.read_order);
+        let current = (index, half, self.options.book.clone());
+        if self.reported.as_ref() != Some(&current) {
+            book.shown(Shown {
+                index,
+                half,
+                setting: &current.2,
+            });
+            self.reported = Some(current);
+        }
+    }
+
     fn drawable(&self) -> bool {
         self.current.iter().all(|page| page.result.is_some())
     }
@@ -596,6 +630,7 @@ pub(super) async fn run(
                 return;
             }
             state.preview_sent = true;
+            state.remember(&mut book);
             if std::mem::take(&mut listing) {
                 match book.finish_listing(state.anchor.index()) {
                     Ok(Some((count, index))) => {
@@ -637,14 +672,15 @@ pub(super) async fn run(
                 }
             }
             Event::Ready(Ok(ready)) => {
-                if state.accept(ready, &client, &book)
-                    && state.preview_sent
-                    && completed
+                if state.accept(ready, &client, &book) && state.preview_sent {
+                    state.remember(&mut book);
+                    if completed
                         .send(Ok(state.loaded(&client, true)))
                         .await
                         .is_err()
-                {
-                    return;
+                    {
+                        return;
+                    }
                 }
             }
             _ => return,
