@@ -2,48 +2,16 @@
 
 use std::time::Duration;
 
-use gpui_kit::{
-    Context, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, Window,
-};
+use gpui_kit::{Context, Window};
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
     geom::Point,
-    pan_zoom::{PageMoveType, ScrollOutcome, ScrollPageParams, ViewContext, WheelNotches, Zoom},
+    pan_zoom::{PageMoveType, ScrollOutcome, ScrollPageParams, ViewContext, Zoom},
     reading::Turn,
     spread::TurnUnit,
 };
 
 use super::{Command, ReaderView, transforms::Transforms};
-
-/// A wheel notch is 120 rotation units. Wayland and X11 report a notch as
-/// three lines, Windows as the user's scroll-lines setting, and a pixel delta
-/// counts as one unit per pixel.
-const UNITS_PER_LINE: f64 = 40.0;
-
-/// The most notches one event can turn. A backend that reports a whole
-/// screen per notch must not flip through the book.
-const MAX_NOTCHES: u32 = 8;
-
-/// Wheel rotation in 120-unit notches' worth of units.
-///
-/// `setting` is the lines a notch scrolls under the user's setting where the
-/// platform multiplies by it before GPUI reports the event, which this
-/// undoes: a fractional notch from a high-resolution wheel then accumulates
-/// like NeeView's raw rotation. Elsewhere a notch is three lines.
-pub(super) fn wheel_units(delta: ScrollDelta, setting: Option<u32>) -> f64 {
-    match (delta, setting) {
-        (ScrollDelta::Lines(lines), Some(setting)) => {
-            // A zero setting turns wheel scrolling off.
-            if setting == 0 {
-                0.0
-            } else {
-                f64::from(lines.y) * f64::from(WheelNotches::NOTCH) / f64::from(setting)
-            }
-        }
-        (ScrollDelta::Lines(lines), None) => f64::from(lines.y) * UNITS_PER_LINE,
-        (ScrollDelta::Pixels(pixels), _) => f64::from(f32::from(pixels.y)),
-    }
-}
 
 /// The scroll-then-turn command's settings in device pixels.
 fn scroll_params(page: lt_command::ScrollPage, window: &Window) -> ScrollPageParams {
@@ -254,84 +222,6 @@ impl ReaderView {
             .invocation(None)
             .expect("view commands have default arguments");
         self.dispatch_view(command, window, cx)
-    }
-
-    /// One command per wheel notch: the wheel scrolls towards the previous or
-    /// next page, and with the right button held it zooms.
-    pub(super) fn scroll_wheel(
-        &mut self,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let modifiers = event.modifiers;
-        let buttons = self.transforms.buttons;
-        // Other chords, such as the left button with the wheel, are not ours.
-        if modifiers.control
-            || modifiers.alt
-            || modifiers.platform
-            || buttons.left
-            || buttons.middle
-        {
-            return;
-        }
-        let units = wheel_units(event.delta, lt_platform::wheel_scroll_lines());
-        let now = self.transforms.now();
-        let notches = self.transforms.wheel.count_scaled(units, now);
-        cx.stop_propagation();
-        self.wheel_notches(notches, window, cx);
-    }
-
-    /// Runs one command per notch. A positive count is a wheel turned away
-    /// from the user, WheelUp. Each command starts from where the last left
-    /// the frame.
-    pub(super) fn wheel_notches(
-        &mut self,
-        notches: i32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let id = match (self.transforms.buttons.right, notches > 0) {
-            (true, true) => CommandId::ZoomIn,
-            (true, false) => CommandId::ZoomOut,
-            (false, true) => CommandId::PreviousScrollPage,
-            (false, false) => CommandId::NextScrollPage,
-        };
-        let command = id
-            .spec()
-            .invocation(None)
-            .expect("wheel commands have default arguments");
-        for _ in 0..notches.unsigned_abs().min(MAX_NOTCHES) {
-            self.dispatch_view(command, window, cx);
-        }
-    }
-
-    pub(super) fn button_pressed(
-        &mut self,
-        event: &MouseDownEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) {
-        self.set_button(event.button, true);
-    }
-
-    pub(super) fn button_released(
-        &mut self,
-        event: &MouseUpEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) {
-        self.set_button(event.button, false);
-    }
-
-    fn set_button(&mut self, button: MouseButton, down: bool) {
-        let buttons = &mut self.transforms.buttons;
-        match button {
-            MouseButton::Left => buttons.left = down,
-            MouseButton::Right => buttons.right = down,
-            MouseButton::Middle => buttons.middle = down,
-            _ => {}
-        }
     }
 
     /// Starts the incoming frame displaced towards where it lies, when page

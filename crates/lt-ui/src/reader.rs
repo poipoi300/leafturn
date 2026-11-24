@@ -9,7 +9,7 @@ use gpui_kit::{
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
 };
-use lt_command::{Argument, CommandId, Invocation};
+use lt_command::{Argument, CommandId, InputSettings, Invocation, TurnDirection};
 use lt_core::{
     atlas_budget::AtlasLimits,
     book_setting::{BookSetting, PageMode, PageSortMode},
@@ -24,6 +24,7 @@ use lt_core::{
     },
     view_transform::TransformPreferences,
 };
+use lt_input::{InputRouter, Overrides};
 use lt_raster::{compose::Filter, source::SpriteSource, viewport::Layer};
 use lt_theme::LengthToken;
 
@@ -32,6 +33,7 @@ use crate::page::{AtlasState, PageElement, PageModel, PageSettings, SharedAtlas}
 mod canvas;
 mod compositor;
 pub(crate) mod decode;
+mod input;
 mod page_list;
 mod placeholder;
 pub mod probe;
@@ -89,6 +91,9 @@ pub struct ReaderOptions {
     /// Sprites every window may hold in its atlas, and the pace of new
     /// uploads. The first reader of the process sets them.
     pub atlas: AtlasLimits,
+    /// What keys, clicks and the wheel do: the `Command` settings and the
+    /// user's keymap changes.
+    pub input: InputRouter,
 }
 
 impl Default for ReaderOptions {
@@ -105,6 +110,8 @@ impl Default for ReaderOptions {
             loading_style: ShowMessageStyle::default(),
             page_end_action: PageEndAction::default(),
             atlas: AtlasLimits::DEFAULT,
+            input: InputRouter::new(InputSettings::default(), &Overrides::default())
+                .expect("NeeView's default shortcuts are triggers"),
         }
     }
 }
@@ -703,6 +710,10 @@ pub struct ReaderView {
     /// Applies edits from the shared settings model.
     settings: Option<gpui_kit::Subscription>,
     settings_focus: FocusHandle,
+    /// What keys, clicks and the wheel mean.
+    input: InputRouter,
+    /// Text fields in this window. While one has focus, no viewer binding runs.
+    text_inputs: Vec<FocusHandle>,
 }
 
 impl ReaderView {
@@ -939,6 +950,8 @@ impl ReaderView {
             retired: crate::page::AtlasReport::default(),
             settings: None,
             settings_focus: cx.focus_handle().tab_stop(true),
+            input: options.input.clone(),
+            text_inputs: Vec::new(),
         };
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);
@@ -1477,69 +1490,37 @@ impl ReaderView {
             cx.stop_propagation();
             return;
         }
+        // The keymap decides first: page turns, scrolling and zoom, stretch,
+        // sort order, the page list and settings, in any preset.
+        if self.keymap_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // A text field owns the rest, except that Tab still moves on.
+        let typing = self.typing(window);
+        if typing && key != "tab" {
+            return;
+        }
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
-        if !event.is_held && self.transform_key(key, modifiers.shift, window, cx) {
+        if !typing && !event.is_held && self.transform_key(key, modifiers.shift, window, cx) {
             cx.stop_propagation();
             return;
         }
-        if self.view_key(key, modifiers.shift, event.is_held, window, cx) {
+        if !typing && self.view_key(key, modifiers.shift, event.is_held, window, cx) {
             cx.stop_propagation();
             return;
         }
-        if !event.is_held && !modifiers.shift {
-            if key == "p"
-                && self.dispatch_page_list(
-                    page_list::toggle(lt_command::ToggleMode::Toggle),
-                    window,
-                    cx,
-                )
-            {
-                cx.stop_propagation();
-                return;
+        if !event.is_held && !modifiers.shift && key == "f6" && self.page_list.open {
+            if self.page_list.focus.is_focused(window) {
+                self.focus.focus(window, cx);
+            } else {
+                self.page_list.focus(window, cx);
             }
-            if key == "f6" && self.page_list.open {
-                if self.page_list.focus.is_focused(window) {
-                    self.focus.focus(window, cx);
-                } else {
-                    self.page_list.focus(window, cx);
-                }
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            let sort = match key {
-                "o" => Some(CommandId::TogglePageSort),
-                "1" => Some(CommandId::SortPagesByEntry),
-                "2" => Some(CommandId::SortPagesByName),
-                _ => None,
-            };
-            if let Some(id) = sort
-                && self.dispatch_sort(sort_invocation(id), window, cx)
-            {
-                cx.stop_propagation();
-                return;
-            }
-            let command = match key {
-                "0" => Some((CommandId::ActualSize, None)),
-                "f" => Some((CommandId::FitToWindow, None)),
-                "z" => Some((
-                    CommandId::CycleStretch,
-                    Some(Argument::StretchCycle(self.sizing.preferences.cycle)),
-                )),
-                "r" => Some((CommandId::RefitView, None)),
-                _ => None,
-            };
-            if let Some((id, argument)) = command {
-                let command = id
-                    .spec()
-                    .invocation(argument)
-                    .expect("the key supplies the command's argument");
-                self.dispatch_stretch(command, cx);
-                cx.stop_propagation();
-                return;
-            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
         }
         match key {
             "tab" => {
@@ -1551,14 +1532,16 @@ impl ReaderView {
             }
             "t" if !event.is_held && !modifiers.shift => self.appearance.toggle(window, cx),
             _ => {
-                self.navigation_key(key, event, window, cx);
+                self.step_key(key, event, window, cx);
                 return;
             }
         }
         cx.stop_propagation();
     }
 
-    fn navigation_key(
+    /// The keys the keymap does not bind: Shift with a turning key steps one
+    /// page, and S switches between single and facing pages.
+    fn step_key(
         &mut self,
         key: &str,
         event: &KeyDownEvent,
@@ -1566,14 +1549,21 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         let modifiers = event.keystroke.modifiers;
-        let unit = if modifiers.shift {
-            TurnUnit::Page
-        } else {
-            self.turn_unit
-        };
         let command = match key {
-            "left" | "pageup" => Command::Turn(Turn::Previous, unit),
-            "right" | "pagedown" => Command::Turn(Turn::Next, unit),
+            "left" | "right" if modifiers.shift => {
+                let direction = if key == "left" {
+                    TurnDirection::Left
+                } else {
+                    TurnDirection::Right
+                };
+                let forward = direction.is_forward(self.transforms.book.read_order);
+                Command::Turn(
+                    if forward { Turn::Next } else { Turn::Previous },
+                    TurnUnit::Page,
+                )
+            }
+            "pageup" if modifiers.shift => Command::Turn(Turn::Previous, TurnUnit::Page),
+            "pagedown" if modifiers.shift => Command::Turn(Turn::Next, TurnUnit::Page),
             "s" if !event.is_held && !modifiers.shift => Command::TogglePageMode,
             _ => return,
         };
@@ -1726,6 +1716,7 @@ impl Render for ReaderView {
             .size_full()
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::scroll_wheel))
+            .on_mouse_move(cx.listener(Self::pointer_moved))
             .role(if self.viewport_name.is_some() {
                 Role::Image
             } else {
@@ -1740,7 +1731,7 @@ impl Render for ReaderView {
             viewport_element = viewport_element
                 .on_mouse_down(button, cx.listener(Self::button_pressed))
                 .on_mouse_up(button, cx.listener(Self::button_released))
-                .on_mouse_up_out(button, cx.listener(Self::button_released));
+                .on_mouse_up_out(button, cx.listener(Self::button_released_away));
         }
         let size = window.viewport_size();
         let scale = f64::from(window.scale_factor());
@@ -2013,5 +2004,7 @@ fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
         .child(message)
 }
 
+#[cfg(test)]
+mod input_tests;
 #[cfg(test)]
 mod tests;

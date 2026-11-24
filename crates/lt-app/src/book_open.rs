@@ -826,7 +826,7 @@ PageEndAction = "Loop"
 
         // Read a page, leave for the next volume and come back: the book
         // reopens where it was left, as it does from the picker.
-        app.simulate_keystrokes(window.into(), "right");
+        app.simulate_keystrokes(window.into(), "pagedown");
         app.run_until_parked();
         let page_two = visual.window_title().unwrap();
         assert!(page_two.ends_with(" — chapter/page 2.PNG"), "{page_two}");
@@ -1126,7 +1126,7 @@ PageEndAction = "Loop"
             title
         };
         let launch = launch_with(&[]);
-        assert!(session("right right", &launch).ends_with(" — page 10.png"));
+        assert!(session("pagedown pagedown", &launch).ends_with(" — page 10.png"));
         let memory = launch.library().unwrap().recall(&book).unwrap();
         assert_eq!(memory.setting.page, "page 10.png");
         let Some(SavedOccurrence::Exact(saved)) = &memory.occurrence else {
@@ -1141,13 +1141,13 @@ PageEndAction = "Loop"
         // The next process starts on the second `page 10.png`; one step back
         // shows the page before it, not the book's first page.
         let reopened = launch_with(&[]);
-        let title = session("left", &reopened);
+        let title = session("pageup", &reopened);
         assert!(title.ends_with(" — chapter/page 2.PNG"), "{title}");
 
         // With Page = Default the same record starts at the first page.
         let mut by_default = launch_with(&[]);
         by_default.settings.book_policy.page = lt_core::book_setting::PageSelectMode::Default;
-        let first = session("right", &by_default);
+        let first = session("pagedown", &by_default);
         assert!(first.ends_with(" — chapter/page 2.PNG"), "{first}");
         drop((reopened, by_default));
 
@@ -1160,7 +1160,7 @@ PageEndAction = "Loop"
         .unwrap();
         let unsaved = launch_with(&["--settings", settings.to_str().unwrap()]);
         let before = unsaved.library().unwrap().recall(&book).unwrap();
-        assert!(session("left left", &unsaved).ends_with(" — page 10.png"));
+        assert!(session("pageup pageup", &unsaved).ends_with(" — page 10.png"));
         assert_eq!(unsaved.library().unwrap().recall(&book).unwrap(), before);
 
         // Turning it off in the settings window stops the writes at once.
@@ -1188,7 +1188,7 @@ PageEndAction = "Loop"
             window.draw(cx).clear(cx);
         })
         .unwrap();
-        app.simulate_keystrokes(window.into(), "left");
+        app.simulate_keystrokes(window.into(), "pageup");
         app.run_until_parked();
         app.update(|cx| cx.shutdown());
         assert_eq!(live.library().unwrap().recall(&book).unwrap(), before);

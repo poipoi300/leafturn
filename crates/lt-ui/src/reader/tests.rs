@@ -62,9 +62,9 @@ fn keys_turn_single_pages_and_stop_at_book_ends() {
         assert_eq!(indices(view), [0]);
         assert!(view.status.is_none());
     });
-    window.simulate_keystrokes("pageup right pagedown escape");
+    window.simulate_keystrokes("pageup pagedown pagedown escape");
     window.read(|view, _| assert_eq!(indices(view), [1]));
-    window.simulate_keystroke("left");
+    window.simulate_keystroke("pageup");
     window.read(|view, _| assert_eq!(indices(view), [0]));
 }
 
@@ -148,17 +148,17 @@ fn facing_toggle_and_shift_arrows_build_the_requested_spread() {
             );
         }
     });
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     let retained = window.read(|view, _| {
         assert_eq!(indices(view), [3, 2]);
         view.visible_page(1).unwrap().model.clone()
     });
-    window.simulate_keystroke("shift-left");
+    window.simulate_keystroke("shift-pageup");
     window.read(|view, _| {
         assert_eq!(indices(view), [2, 1]);
         assert_eq!(view.visible_page(0).unwrap().model, retained);
     });
-    window.simulate_keystroke("shift-right");
+    window.simulate_keystroke("shift-pagedown");
     window.read(|view, _| assert_eq!(indices(view), [3, 2]));
     window.simulate_keystroke("s");
     window.read(|view, _| assert_eq!(indices(view), [2]));
@@ -232,7 +232,7 @@ fn theme_hot_reload_keeps_the_last_valid_theme_and_reader_position() {
             cx,
         )
     });
-    window.simulate_keystrokes("s right");
+    window.simulate_keystrokes("s pagedown");
     let position = window.read(|view, _| indices(view));
     assert_eq!(position, [3, 2]);
     let models = window.read(|view, _| {
@@ -537,7 +537,7 @@ fn system_theme_follows_os_appearance_changes() {
     let canvas = |view: &ReaderView| view.appearance.theme.background(BackgroundMode::Themed);
     let mut app = TestApp::new();
     let (mut window, chosen) = theme_reader(&mut app, ThemeSource::System);
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     let (position, models, reader) = window.read(|view, _| {
         assert_eq!(view.appearance.choice, Choice::System);
         assert_eq!(canvas(view), light);
@@ -666,9 +666,9 @@ fn queued_turns_use_the_latest_frame_and_the_configured_step() {
     window.read(|view, _| assert_eq!(indices(view), [0, 1]));
     window.update(|view, window, cx| {
         for (key, is_held) in [
-            ("right", false),
-            ("right", true),
-            ("left", false),
+            ("pagedown", false),
+            ("pagedown", true),
+            ("pageup", false),
             ("ctrl-s", false),
             ("s", true),
             ("shift-s", false),
@@ -715,7 +715,7 @@ fn a_wide_neighbor_is_reused_and_divided_halves_share_one_page_model() {
         )
     });
     window.read(|view, _| assert_eq!(indices(view), [0]));
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     let model = window.read(|view, _| {
         assert_eq!(indices(view), [1]);
         assert_eq!(
@@ -734,7 +734,7 @@ fn a_wide_neighbor_is_reused_and_divided_halves_share_one_page_model() {
         );
         assert_eq!(visible.model, model);
     });
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     window.read(|view, _| {
         assert_eq!(
             view.visible_page(0).unwrap().placement.portion,
@@ -756,7 +756,7 @@ fn an_open_or_decode_error_is_visible_and_page_turns_can_recover() {
             cx,
         )
     });
-    failed.simulate_keystroke("right");
+    failed.simulate_keystroke("pagedown");
     failed.read(|view, _| assert_eq!(view.status.as_deref(), Some("could not open")));
     let mut attempts = 0;
     let mut window = app.open_window(|window, cx| {
@@ -786,7 +786,7 @@ fn an_open_or_decode_error_is_visible_and_page_turns_can_recover() {
         assert_eq!(indices(view), [1]);
         assert!(view.status.is_none());
     });
-    window.simulate_keystroke("left");
+    window.simulate_keystroke("pageup");
     window.read(|view, _| {
         assert_eq!(indices(view), [0]);
         assert!(view.status.is_none());
@@ -878,7 +878,7 @@ fn a_completed_listing_keeps_the_initial_page_at_its_new_ordinal() {
         assert_eq!(indices(view), [1]);
         assert_eq!(view.appearance.choice, theme::Choice::Dark);
     });
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     window.read(|view, _| assert_eq!(indices(view), [2]));
     assert_eq!(*decoded.lock().unwrap(), [0, 1, 2]);
 }
@@ -949,13 +949,13 @@ fn sort_commands_keep_the_occurrence_and_decode_in_the_new_order() {
         assert_eq!(page.source().pyramid().width(), width);
     };
     window.read(|view, cx| check(view, cx, PageSortMode::FileName, 0, 410));
-    window.simulate_keystrokes("1 left right");
+    window.simulate_keystrokes("1 pageup pagedown");
     window.read(|view, cx| check(view, cx, PageSortMode::Entry, 1, 410));
     window.simulate_keystroke("2");
     window.read(|view, cx| check(view, cx, PageSortMode::FileName, 0, 410));
     window.simulate_keystroke("o");
     window.read(|view, cx| check(view, cx, PageSortMode::Entry, 1, 410));
-    window.simulate_keystrokes("o right");
+    window.simulate_keystrokes("o pagedown");
     window.read(|view, cx| check(view, cx, PageSortMode::FileName, 1, 420));
 
     window.update(|view, window, cx| view.sort_focus.focus(window, cx));
@@ -1118,7 +1118,7 @@ fn a_reopened_book_starts_on_the_remembered_page_and_reports_what_settles() {
         assert_eq!(indices(view), [1]);
     });
     assert_eq!(reported.lock().unwrap().as_slice(), [(1, None)]);
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     window.read(|view, _| assert_eq!(indices(view), [2]));
     assert_eq!(reported.lock().unwrap().as_slice(), [(1, None), (2, None)]);
 
@@ -1199,7 +1199,7 @@ fn scheduled_sort_remaps_the_occurrence_and_ignores_the_old_frame() {
         assert_eq!(lease.key().member, Some(DecodeMember::ZipSlot(slot)));
     };
     window.read(|view, _| check(view, PageSortMode::FileName, 0, 1));
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     window.update(|view, window, cx| {
         check(view, PageSortMode::FileName, 1, 2);
         let stale = view.fallback.clone().unwrap();
@@ -1213,7 +1213,7 @@ fn scheduled_sort_remaps_the_occurrence_and_ignores_the_old_frame() {
         assert!(!view.loading);
         check(view, PageSortMode::Entry, 2, 2);
     });
-    window.simulate_keystrokes("o right 2");
+    window.simulate_keystrokes("o pagedown 2");
     window.read(|view, _| {
         assert!(!view.loading);
         check(view, PageSortMode::FileName, 2, 0);
@@ -1263,7 +1263,7 @@ fn selecting_the_current_sort_keeps_the_displayed_detail() {
     let unavailable = Arc::new(AtomicBool::new(false));
     let mut window =
         open_sortable_reader(&mut app, BookSetting::default(), Arc::clone(&unavailable));
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     let check = |view: &ReaderView| {
         assert!(view.detailed);
         assert!(view.status.is_none());
@@ -1304,7 +1304,7 @@ fn a_late_listing_failure_is_visible_and_preserves_the_preview() {
         assert_eq!(indices(view), [0]);
         assert_eq!(view.status.as_deref(), Some("central directory is corrupt"));
     });
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     window.read(|view, _| assert_eq!(indices(view), [1]));
 }
 
@@ -1476,7 +1476,7 @@ fn a_divided_actual_size_page_keeps_a_pixel_when_its_crop_is_subpixel() {
             assert_eq!(page.placement.portion, portion);
             assert_eq!(page.geometry(view.frames, true, cx).source, rect);
         });
-        window.simulate_keystroke("right");
+        window.simulate_keystroke("pagedown");
     }
 }
 
@@ -1892,7 +1892,7 @@ fn the_reader_retries_visible_and_speculative_previews_with_measured_credit() {
         (DecodeUrgency::PrefetchRetry(credit), 4096),
     ];
     assert_eq!(previews(1), prefetched);
-    window.simulate_keystrokes("right");
+    window.simulate_keystrokes("pagedown");
     window.read(|view, _| {
         assert_eq!(indices(view), [1]);
         assert!(view.status.is_none());
@@ -1927,7 +1927,7 @@ fn a_scheduled_listing_remaps_the_anchor_and_reports_a_missing_future_page() {
         assert_eq!(indices(view), [1]);
         assert!(view.status.is_none());
     });
-    window.simulate_keystrokes("right");
+    window.simulate_keystrokes("pagedown");
     window.read(|view, _| {
         assert_eq!(
             view.status.as_deref(),
@@ -1981,7 +1981,7 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
         });
         window.update(|view, window, cx| {
             let turn = KeyDownEvent {
-                keystroke: Keystroke::parse("right").unwrap(),
+                keystroke: Keystroke::parse("pagedown").unwrap(),
                 is_held: false,
                 prefer_character_input: false,
             };
@@ -2027,7 +2027,7 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
             assert!(!view.loading);
         });
         assert!(records.lock().unwrap().contains(&(1, Quality::Detail)));
-        window.simulate_keystrokes("right right");
+        window.simulate_keystrokes("pagedown pagedown");
         window.read(|view, _| {
             assert!(!view.loading);
             assert_eq!(view.status.as_deref(), Some("Page 4 — damaged member"));
@@ -2081,7 +2081,7 @@ fn the_next_spread_gets_both_previews_before_detail_in_the_reader() {
             }
         }
     }
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     window.read(|view, _| assert_eq!(indices(view), [3, 2]));
     let log = log.lock().unwrap();
     for page in [2, 3] {
@@ -2201,7 +2201,7 @@ fn two_preview_spreads_fit_the_minimum_reader_cache() {
         )
     });
     window.read(|view, _| assert_eq!(indices(view), [1, 0]));
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     window.read(|view, _| {
         assert_eq!(indices(view), [3, 2], "reader status: {:?}", view.status);
         assert!(!view.loading);
@@ -2239,7 +2239,7 @@ fn facing_navigation_keeps_the_width_that_excluded_a_neighbor() {
         )
     });
     window.read(|view, _| assert_eq!(indices(view), [0]));
-    window.simulate_keystrokes("left right");
+    window.simulate_keystrokes("pageup pagedown");
     window.read(|view, _| assert_eq!(indices(view), [1]));
 }
 
@@ -2433,7 +2433,7 @@ fn registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retentio
         assert_eq!(view.transforms.manual.angle(), -45.0);
         assert!(view.transforms.manual.flipped(FlipAxis::Horizontal));
     });
-    window.simulate_keystrokes("v [ right");
+    window.simulate_keystrokes("v [ pagedown");
     window.read(|view, _| {
         assert_eq!(indices(view), [1]);
         assert!(view.transforms.manual.flipped(FlipAxis::Horizontal));
@@ -2596,7 +2596,7 @@ fn transform_survives_a_scheduled_source_revision_with_its_own_sample_grid() {
 
     let mut app = TestApp::new();
     let mut window = open_sortable_reader(&mut app, BookSetting::default(), Arc::default());
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     app.update(|cx| {
         cx.update_window(window.handle().into(), |_, window, cx| {
             window.draw(cx).clear(cx)
@@ -3281,12 +3281,11 @@ mod viewport {
         let mut window = open(&mut app, TransformPreferences::default(), true);
         let position = point(px(300.0), px(250.0));
         let before = content(&window);
-        for button in [MouseButton::Left, MouseButton::Middle] {
-            window.simulate_mouse_down(position, button);
-            lines(&mut window, -3.0);
-            window.simulate_mouse_up(position, button);
-            assert_eq!(content(&window), before, "{button:?}");
-        }
+        // No command is bound to the middle button with the wheel.
+        window.simulate_mouse_down(position, MouseButton::Middle);
+        lines(&mut window, -3.0);
+        window.simulate_mouse_up(position, MouseButton::Middle);
+        assert_eq!(content(&window), before);
         lines(&mut window, -3.0);
         assert_ne!(content(&window), before);
     }
@@ -3391,7 +3390,7 @@ mod viewport {
 
     #[test]
     fn wheel_units_undo_the_platforms_scroll_lines_setting() {
-        use super::super::viewport::wheel_units;
+        use super::super::input::wheel_units;
         use gpui_kit::{ScrollDelta, point};
         use lt_core::pan_zoom::WheelNotches;
         let lines = |y| ScrollDelta::Lines(point(0.0, y));
@@ -4051,7 +4050,7 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
             );
         }
         // A turn keeps the old pixels until the new page's first arrive.
-        key(&mut app, "right");
+        key(&mut app, "pagedown");
         for window in &windows {
             app.update_window((*window).into(), |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
@@ -4302,8 +4301,8 @@ mod book_edge {
     /// Turns until the book has no frame beyond this one in `turn`'s direction.
     fn go_to_the_edge(window: &mut TestAppWindow<ReaderView>, turn: Turn, case: &str) {
         let name = match turn {
-            Turn::Next => "right",
-            Turn::Previous => "left",
+            Turn::Next => "pagedown",
+            Turn::Previous => "pageup",
         };
         for _ in 0..8 {
             if !window.read(|view, _| view.can_turn(turn, view.turn_unit)) {
@@ -4375,10 +4374,10 @@ mod book_edge {
                                     window.update(|view, window, cx| {
                                         match (action, turn) {
                                             (Action::Key, Turn::Next) => {
-                                                view.key_down(&key("right"), window, cx);
+                                                view.key_down(&key("pagedown"), window, cx);
                                             }
                                             (Action::Key, Turn::Previous) => {
-                                                view.key_down(&key("left"), window, cx);
+                                                view.key_down(&key("pageup"), window, cx);
                                             }
                                             (Action::ScrollPage, turn) => {
                                                 view.dispatch_view(scroll_page(turn), window, cx);
@@ -4422,7 +4421,7 @@ mod book_edge {
             Wide::Second,
             BookSetting::default(),
         );
-        window.simulate_keystroke("right");
+        window.simulate_keystroke("pagedown");
         let (shown, decoded) = window.read(|view, _| (shown(view), decodes()));
         assert_eq!(shown.indices, [1]);
         // A second turn queued while the reader's published frame was still the
@@ -4457,8 +4456,8 @@ mod book_edge {
             // Both turns queue against the published first page, so the reader
             // cannot tell that the second has nowhere to go.
             window.update(|view, window, cx| {
-                view.key_down(&key("right"), window, cx);
-                view.key_down(&key("right"), window, cx);
+                view.key_down(&key("pagedown"), window, cx);
+                view.key_down(&key("pagedown"), window, cx);
                 assert!(view.notice.is_none());
             });
             window.read(|view, _| {
@@ -4470,7 +4469,7 @@ mod book_edge {
             // Moving away, even from the detailed frame the scheduled reader
             // falls back from, does not say it again.
             window.update(|view, _, _| view.notice = None);
-            window.simulate_keystroke("left");
+            window.simulate_keystroke("pageup");
             window.read(|view, _| {
                 assert_eq!(indices(view), [0], "{loader:?}");
                 assert!(view.notice.is_none(), "{loader:?}: a phantom notice");
@@ -4486,8 +4485,8 @@ mod book_edge {
             // At the first page, a turn back that follows a turn forward is
             // not past the edge: the forward turn has not been answered yet.
             window.update(|view, window, cx| {
-                view.key_down(&key("right"), window, cx);
-                view.key_down(&key("left"), window, cx);
+                view.key_down(&key("pagedown"), window, cx);
+                view.key_down(&key("pageup"), window, cx);
             });
             window.read(|view, _| {
                 assert_eq!(indices(view), [0], "{loader:?}");
@@ -4529,7 +4528,7 @@ mod book_edge {
         assert_eq!(state(&window), (false, Some(0), vec![0], false));
         // The second has, and the restated frame shows it while the preview
         // it replaced stays the fallback.
-        window.simulate_keystroke("right");
+        window.simulate_keystroke("pagedown");
         assert_eq!(state(&window), (true, Some(1), vec![1], false));
         nowhere(&mut window);
         assert_eq!(state(&window), (true, Some(1), vec![1], false));
@@ -4556,7 +4555,7 @@ mod book_edge {
             window.read(|view, _| view.notice.as_ref().map(|notice| notice.text))
         };
         assert_eq!(text(&window), None);
-        window.simulate_keystroke("right");
+        window.simulate_keystroke("pagedown");
         window.draw();
         assert_eq!(text(&window), Some("Last page"));
         let toast = notice_toast("Last page", gpui_kit::white(), gpui_kit::black()).into_element();
@@ -4567,7 +4566,7 @@ mod book_edge {
 
         // Another notice restarts the time rather than ending with the first.
         app.advance_clock(NOTICE_TIME / 2);
-        window.simulate_keystroke("left");
+        window.simulate_keystroke("pageup");
         assert_eq!(text(&window), Some("First page"));
         app.advance_clock(NOTICE_TIME * 3 / 4);
         assert_eq!(text(&window), Some("First page"));
@@ -4669,7 +4668,7 @@ mod loading_placeholder {
             false,
         );
         assert!(pixels(&cached.window));
-        cached.window.simulate_keystroke("right");
+        cached.window.simulate_keystroke("pagedown");
         assert_eq!(cached.window.read(|view, _| indices(view)), [1]);
         app.advance_clock(GRACE * 2);
         assert_eq!(appearances(&cached.window), 0, "a cached page showed it");
@@ -4687,7 +4686,7 @@ mod loading_placeholder {
             },
             false,
         );
-        preview.window.simulate_keystroke("right");
+        preview.window.simulate_keystroke("pagedown");
         preview.window.read(|view, _| {
             assert_eq!(indices(view), [1]);
             assert!(view.status.is_some(), "the detail was not refused");
@@ -6111,7 +6110,7 @@ mod auto_canvas {
     fn check_a_sort_keeps_the_page() {
         let mut app = TestApp::new();
         let mut window = open_sortable_reader(&mut app, BookSetting::default(), Arc::default());
-        window.simulate_keystroke("right");
+        window.simulate_keystroke("pagedown");
         window.update(|view, _, cx| {
             assert!(view.dispatch_background(set_background(Background::Auto), cx));
         });
@@ -6133,7 +6132,7 @@ mod auto_canvas {
             assert_eq!(view.appearance.auto.shown(), shown);
         });
         // A different page is sampled.
-        window.simulate_keystroke("right");
+        window.simulate_keystroke("pagedown");
         settle(&mut app, &mut window);
         window.read(|view, _| assert_eq!(view.appearance.auto.samples, samples + 1));
     }
