@@ -10,8 +10,18 @@
 //! window; and a field that loses focus drops the preedit instead of keeping
 //! it as text. These helpers read and end the mark so the palette and the
 //! settings window follow those rules.
+//!
+//! The keys must be stopped before GPUI turns them into Kit's editing
+//! actions, which run ahead of every key listener: Backspace, the arrows,
+//! Undo and Select all would otherwise edit the field beneath the preedit.
+//! [`intercept`] does that from the keystroke interceptors, which run first.
+//! GPUI still offers the key to the first key listener on the way down, so
+//! the settings window's returns at once while a composition is open.
 
-use gpui_kit::{App, Entity, EntityInputHandler as _, Window, component::input::InputState};
+use gpui_kit::{
+    AnyWindowHandle, App, Entity, EntityInputHandler as _, Subscription, Window,
+    component::input::InputState,
+};
 
 /// Whether `field` has a composition open: a marked preedit the input method
 /// has neither committed nor cancelled.
@@ -29,7 +39,45 @@ pub(super) fn cancel(field: &Entity<InputState>, window: &mut Window, cx: &mut A
         if open {
             // What an engine sends for a cancel: an empty preedit.
             field.replace_and_mark_text_in_range(None, "", None, window, cx);
+            // Ends the engine's edit with the text as it stands: the field
+            // reports a change if cancelling over a selection took the
+            // selected text with it, and forgets the text it kept for undoing
+            // the composition.
+            field.unmark_text(window, cx);
         }
         open
+    })
+}
+
+/// Stops every key typed in `window` while one of `fields` has a composition
+/// open. The input method owns the keyboard then: Escape cancels the preedit,
+/// and nothing else reaches the field, a binding or the page.
+pub(super) fn intercept(
+    window: AnyWindowHandle,
+    fields: impl Fn(&Window, &App) -> Vec<Entity<InputState>> + 'static,
+    cx: &mut App,
+) -> Subscription {
+    cx.intercept_keystrokes(move |event, typed_in, cx| {
+        if typed_in.window_handle() != window {
+            return;
+        }
+        let Some(field) = fields(typed_in, cx)
+            .into_iter()
+            .find(|field| composing(field, typed_in, cx))
+        else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            // After the key has been offered to the listeners, which return
+            // at once while the preedit is open: an Escape that has ended it
+            // must not also close what it is in.
+            cx.defer(move |cx| {
+                window
+                    .update(cx, |_, window, cx| cancel(&field, window, cx))
+                    .ok();
+            });
+        }
+        cx.stop_propagation();
     })
 }

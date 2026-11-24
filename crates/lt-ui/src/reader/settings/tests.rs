@@ -1426,7 +1426,22 @@ fn search_composition_commits_once_and_escape_cancels_without_clearing_or_closin
         ("canvasにほ".into(), Some(6..8))
     );
     assert_eq!(query(&window), "canvas");
-    for key in ["enter", "down", "tab", "f", "secondary-f", "n"] {
+    for key in [
+        "enter",
+        "down",
+        "tab",
+        "f",
+        "secondary-f",
+        "n",
+        "backspace",
+        "delete",
+        "left",
+        "right",
+        "home",
+        "end",
+        "secondary-a",
+        "secondary-z",
+    ] {
         window.simulate_keystroke(key);
         window.draw();
     }
@@ -1492,4 +1507,48 @@ fn a_colour_field_commits_the_accepted_text_when_focus_leaves_mid_composition() 
     window.draw();
     window.read(|view, _| assert_eq!(view.error, None));
     assert_eq!(field(&window, path), "#1C1814");
+}
+
+#[test]
+fn leaving_the_search_mid_composition_drops_the_preedit_and_a_colour_escape_cancels_it() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    search(&mut window, "canvas");
+    ime(&mut app, &mut window, search_field, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "か", None, window, cx);
+    });
+    // The keyboard moves to a page tab: the preedit goes with the focus.
+    window.update(|view, window, cx| {
+        let tab = view.tabs[view.section.index()].clone();
+        tab.focus(window, cx);
+    });
+    app.run_until_parked();
+    window.draw();
+    assert_eq!(
+        (typed(&window), marked(&mut window)),
+        ("canvas".into(), None)
+    );
+
+    // In a colour field Escape cancels the preedit, and Enter waits.
+    let path = "Background.BlackColor";
+    type_colour(&mut window, path, "1c1814");
+    let hex = |view: &SettingsWindow| view.hex[index(setting(path))].clone().unwrap();
+    for key in ["escape", "enter"] {
+        ime(&mut app, &mut window, hex, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "か", None, window, cx);
+        });
+        window.simulate_keystroke(key);
+        window.draw();
+        window.read(|view, _| assert_eq!(view.error, None, "{key}"));
+        if key == "escape" {
+            assert_eq!(field(&window, path), "1c1814");
+        } else {
+            assert_eq!(
+                field(&window, path),
+                "1c1814か",
+                "Enter belongs to the engine"
+            );
+        }
+    }
 }

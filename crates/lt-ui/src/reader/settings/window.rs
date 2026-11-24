@@ -11,7 +11,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Toggled,
     WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
     component::Theme as KitTheme,
-    component::input::{Enter, Escape, Input, InputEvent, InputState},
+    component::input::{Input, InputEvent, InputState},
     div, px, size, transparent_black,
 };
 use lt_input::{Key, Modifiers, Trigger};
@@ -266,6 +266,23 @@ impl SettingsWindow {
                 },
             ));
         }
+        // While an input method composes in the field that has the keyboard,
+        // it owns every key. A field the keyboard has left is not composing:
+        // its preedit is dropped when the blur arrives.
+        let typing: Vec<_> = std::iter::once(search.clone())
+            .chain(hex.iter().flatten().cloned())
+            .collect();
+        subscriptions.push(composition::intercept(
+            window.window_handle(),
+            move |window, cx| {
+                typing
+                    .iter()
+                    .filter(|field| field.read(cx).focus_handle(cx).is_focused(window))
+                    .cloned()
+                    .collect()
+            },
+            cx,
+        ));
         let theme = reader.read(cx).appearance.theme.clone();
         style_search(&theme, cx);
         let mut view = Self {
@@ -486,30 +503,19 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// The search or colour field whose input method has a composition open.
-    fn composing(&self, window: &mut Window, cx: &mut App) -> Option<Entity<InputState>> {
+    /// Whether the field that has the keyboard has an input-method
+    /// composition open. The keys are the engine's then.
+    fn composing(&self, window: &mut Window, cx: &mut App) -> bool {
         std::iter::once(&self.search)
             .chain(self.hex.iter().flatten())
-            .find(|field| composition::composing(field, window, cx))
-            .cloned()
-    }
-
-    /// Escape while an input method composes cancels the preedit and nothing
-    /// else: the field's own Escape would accept it as text, and the window's
-    /// would clear the search or close. Enter belongs to the candidate window.
-    fn composition_action(&mut self, escape: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(field) = self.composing(window, cx) {
-            if escape {
-                composition::cancel(&field, window, cx);
-            }
-            cx.stop_propagation();
-        }
+            .any(|field| {
+                field.read(cx).focus_handle(cx).is_focused(window)
+                    && composition::composing(field, window, cx)
+            })
     }
 
     fn capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // The input method owns every key while it composes.
-        if self.composing(window, cx).is_some() {
-            cx.stop_propagation();
+        if self.composing(window, cx) {
             return;
         }
         // A binding being recorded takes every key, and Escape cancels it.
@@ -642,12 +648,6 @@ impl Render for SettingsWindow {
             .text_color(palette.ink)
             .text_size(px(13.0))
             .capture_key_down(cx.listener(Self::capture_key))
-            .capture_action(cx.listener(|view, _: &Escape, window, cx| {
-                view.composition_action(true, window, cx);
-            }))
-            .capture_action(cx.listener(|view, _: &Enter, window, cx| {
-                view.composition_action(false, window, cx);
-            }))
             .child(self.search_bar(palette, window, cx))
             .child(
                 div()

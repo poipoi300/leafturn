@@ -1201,6 +1201,19 @@ fn native_preedit_marks_the_field_and_commits_once_without_running_a_command() {
         "i",
         "ctrl-o",
         "alt-x",
+        // Kit's own editing keys act on the field beneath the preedit.
+        "backspace",
+        "delete",
+        "left",
+        "right",
+        "shift-left",
+        "ctrl-a",
+        "ctrl-x",
+        "ctrl-v",
+        "ctrl-z",
+        "ctrl-y",
+        // The reader's theme key.
+        "ctrl-alt-shift-t",
     ] {
         window.simulate_keystroke(key);
         window.draw();
@@ -1345,6 +1358,10 @@ fn losing_focus_while_composing_drops_the_preedit_and_keeps_the_query() {
     window.update(|view, window, cx| view.palette.field().update(cx, |f, cx| f.focus(window, cx)));
     preedit(&mut window, "かな");
     window.update(|view, window, cx| view.close_palette(window, cx));
+    assert_eq!(
+        (marked(&mut window), field(&mut window)),
+        (None, "ne".into())
+    );
     window.simulate_keystroke("ctrl-shift-p");
     window.draw();
     assert_eq!(
@@ -1365,4 +1382,58 @@ fn a_composition_beside_a_palette_chord_does_not_close_it_but_the_chord_does_aft
     preedit(&mut window, "");
     window.simulate_keystroke("ctrl-shift-p");
     assert!(!window.read(|view, _| view.palette_open()));
+}
+
+#[test]
+fn cancelling_over_a_selection_tells_the_palette_what_the_field_holds() {
+    let (_app, mut window, _ran) = composing_in_the_palette();
+    // The preedit replaces the selected query, as typing over it would.
+    window.simulate_keystroke("ctrl-a");
+    preedit(&mut window, "に");
+    assert_eq!(field(&mut window), "に");
+    window.simulate_keystroke("escape");
+    window.draw();
+    assert_eq!(
+        (field(&mut window), marked(&mut window)),
+        (String::new(), None)
+    );
+    assert_eq!(
+        query(&window),
+        "",
+        "the palette searches for what the field holds"
+    );
+    // Nothing is left over to be undone or committed by the next composition.
+    preedit(&mut window, "か");
+    commit(&mut window, "火");
+    assert_eq!(
+        (field(&mut window), query(&window)),
+        ("火".into(), "火".into())
+    );
+}
+
+#[test]
+fn a_click_on_a_row_ends_the_composition_and_a_closed_palette_keeps_none() {
+    let (_app, mut window, _ran) = composing_in_the_palette();
+    let blocked = rows(&window)
+        .0
+        .iter()
+        .position(|row| row.availability.is_err())
+        .expect("a query with an unavailable row");
+    preedit(&mut window, "に");
+    window.update(|view, window, cx| view.click_row(blocked, window, cx));
+    window.draw();
+    assert!(window.read(|view, _| view.palette_open()));
+    assert_eq!(
+        (marked(&mut window), field(&mut window)),
+        (None, "ne".into())
+    );
+    assert_eq!(query(&window), "ne");
+
+    // Closing the palette mid-composition leaves no mark behind.
+    preedit(&mut window, "か");
+    window.update(|view, window, cx| view.close_palette(window, cx));
+    assert_eq!(
+        (marked(&mut window), field(&mut window)),
+        (None, "ne".into())
+    );
 }

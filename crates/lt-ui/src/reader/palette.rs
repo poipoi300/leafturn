@@ -193,6 +193,8 @@ struct Session {
 /// The palette's field, its subscription and the open session, if any.
 pub(super) struct Palette {
     field: Option<(Entity<InputState>, Subscription)>,
+    /// Keeps keys from the field's editing actions while it composes.
+    guard: Option<Subscription>,
     session: Option<Session>,
     scroll: UniformListScrollHandle,
 }
@@ -201,6 +203,7 @@ impl Palette {
     pub fn new() -> Self {
         Self {
             field: None,
+            guard: None,
             session: None,
             scroll: UniformListScrollHandle::new(),
         }
@@ -411,6 +414,12 @@ impl ReaderView {
                 },
             );
             self.track_text_input(field.read(cx).focus_handle(cx));
+            let guarded = field.clone();
+            self.palette.guard = Some(composition::intercept(
+                window.window_handle(),
+                move |_, _| vec![guarded.clone()],
+                cx,
+            ));
             self.palette.field = Some((field, changes));
         }
         super::settings::style_search(&self.appearance.theme, cx);
@@ -484,6 +493,8 @@ impl ReaderView {
             return;
         }
         session.cursor = index;
+        // A click ends the composition, as a change of focus does.
+        composition::cancel(self.palette.field(), window, cx);
         self.choose(window, cx);
     }
 
@@ -500,6 +511,7 @@ impl ReaderView {
             return;
         };
         let field = self.palette.field().clone();
+        composition::cancel(&field, window, cx);
         field.update(cx, |field, cx| field.set_value(label, window, cx));
         self.submit_prompt(window, cx);
     }
@@ -586,13 +598,6 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         let modifiers = event.keystroke.modifiers;
-        // The input method owns every key while it composes. A key that
-        // reached the palette anyway neither closes it nor types a second
-        // copy of what the engine will commit.
-        if self.palette_composing(window, cx) {
-            cx.stop_propagation();
-            return;
-        }
         // The shortcut that opened the palette closes it, as bound now,
         // unless the field uses it: a character or an editing key bound to
         // it still goes to the field.
@@ -632,15 +637,6 @@ impl ReaderView {
         let Some(session) = self.palette.session.as_ref() else {
             return;
         };
-        // While the input method composes, Enter and the arrows belong to its
-        // candidate window and run nothing. Escape cancels the preedit, and
-        // only then does it mean what it meant before.
-        if self.palette_composing(window, cx) {
-            if act == Act::Back {
-                composition::cancel(self.palette.field(), window, cx);
-            }
-            return;
-        }
         let prompting = session.prompt.is_some();
         match act {
             Act::Back if prompting => self.leave_prompt(window, cx),
