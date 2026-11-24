@@ -288,6 +288,10 @@ fn resolved_metadata(entry: &fs::DirEntry, path: &Path) -> Option<(fs::Metadata,
 /// The member that `active` is, when it was spelled differently from the
 /// directory entry (a filesystem that ignores case lets either open it).
 fn spelled_on_disk(active: &Path, directory: &Path, books: &[SiblingBook]) -> Option<usize> {
+    // A link is its own entry, never the book it points to.
+    if fs::symlink_metadata(active).ok()?.is_symlink() {
+        return None;
+    }
     let real = fs::canonicalize(active).ok()?;
     if real.parent()? != fs::canonicalize(directory).ok()? {
         return None;

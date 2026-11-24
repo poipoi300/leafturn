@@ -83,8 +83,9 @@ fn adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books() {
     ]);
     // A leading dot hides an entry only where the platform says so.
     #[cfg(unix)]
-    for name in [".hidden", ".hidden.cbz"] {
-        fs::create_dir(parent.path().join(name)).unwrap();
+    {
+        fs::create_dir(parent.path().join(".hidden")).unwrap();
+        fs::write(parent.path().join(".hidden.cbz"), b"x").unwrap();
     }
     let active = parent.path().join("Vol 2");
     let books = scan(&active).unwrap();
@@ -215,7 +216,8 @@ fn natural_ties_and_invalid_names_keep_one_total_order() {
     assert_eq!(listed.previous(), Some(parent.path().join("a 2")));
     assert_eq!(names(&listed), names(&books));
 
-    #[cfg(unix)]
+    // Other filesystems, macOS's among them, refuse names that are not UTF-8.
+    #[cfg(target_os = "linux")]
     {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
         // Both names show as `a-\u{fffd}`, so only their bytes tell them apart.
@@ -313,6 +315,12 @@ fn symbolic_links_count_as_what_they_point_to() {
     assert_eq!(names(&books), ["Book", "Linked", "Linked.cbz"]);
     assert_eq!(file_name(books.previous()), Some("Book".into()));
     assert_eq!(file_name(books.next()), Some("Linked.cbz".into()));
+
+    // A link that is not a member, here a hidden one, is not the book it
+    // points to, so the book keeps its own place beside it.
+    symlink(parent.path().join("Book"), parent.path().join(".link")).unwrap();
+    let alias = scan(&parent.path().join(".link")).unwrap();
+    assert!(!alias.contains_active());
 
     // A symbolic link to an image is no page of a folder book, so it does not
     // make the parent a book.
