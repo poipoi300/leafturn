@@ -120,18 +120,11 @@ impl AccessKitApp {
         }
     }
 
-    /// Delivers pointer events to `window` together, before any task they
-    /// start can run, then a frame.
-    pub fn input<V: 'static>(
-        &mut self,
-        window: WindowHandle<V>,
-        events: impl IntoIterator<Item = PlatformInput>,
-    ) {
+    /// Delivers a pointer event to `window`, then a frame.
+    pub fn input<V: 'static>(&mut self, window: WindowHandle<V>, event: PlatformInput) {
         self.update(|cx| {
             gpui_kit::AppContext::update_window(cx, window.into(), |_, window, cx| {
-                for event in events {
-                    window.dispatch_event(event, cx);
-                }
+                window.dispatch_event(event, cx);
             })
             .expect("the window is open while the test uses it");
         });
@@ -735,9 +728,12 @@ fn the_recording_platform_keeps_the_desktop_out_of_reach() {
         let layout = cx.keyboard_layout();
         assert_eq!((layout.id(), layout.name()), ("us", "English (US)"));
         cx.write_to_clipboard(ClipboardItem::new_string("copied".into()));
-        cx.write_to_primary(ClipboardItem::new_string("selected".into()));
         assert!(cx.read_from_clipboard().is_none());
-        assert!(cx.read_from_primary().is_none());
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            cx.write_to_primary(ClipboardItem::new_string("selected".into()));
+            assert!(cx.read_from_primary().is_none());
+        }
         cx.set_menus(Vec::new());
         cx.set_dock_menu(Vec::new());
         cx.activate(true);

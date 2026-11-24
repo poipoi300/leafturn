@@ -528,12 +528,12 @@ fn reader_announces_each_completed_page_change_once() {
         .expect("the slider is laid out");
     let y = f32::from(track.center().y);
     let at = |fraction: f32| f32::from(track.left()) + f32::from(track.size.width) * fraction;
-    app.input(window, [pressed(at(0.5), y)]);
-    app.input(window, [dragged(at(0.25), y)]);
-    app.input(window, [dragged(at(0.0), y)]);
+    app.input(window, pressed(at(0.5), y));
+    app.input(window, dragged(at(0.25), y));
+    app.input(window, dragged(at(0.0), y));
     assert_eq!(app.announcements(window).len(), 2, "nothing while dragging");
     assert_eq!(app.update(|cx| indices(window.read(cx).unwrap())), [4]);
-    app.input(window, [released(at(0.0), y)]);
+    app.input(window, released(at(0.0), y));
     assert_eq!(
         app.announcements(window),
         [
@@ -543,15 +543,32 @@ fn reader_announces_each_completed_page_change_once() {
         ]
     );
     // A drag that comes back to where it began changed nothing.
-    app.input(window, [pressed(at(0.5), y)]);
-    app.input(window, [dragged(at(0.0), y)]);
-    app.input(window, [released(at(0.0), y)]);
+    app.input(window, pressed(at(0.5), y));
+    app.input(window, dragged(at(0.0), y));
+    app.input(window, released(at(0.0), y));
     assert_eq!(app.announcements(window).len(), 3);
-    // A drag let go before its page arrives: the page announces itself when
-    // it does, once.
-    app.input(window, [pressed(at(0.0), y)]);
-    app.update_window(window, |view, _, _| assert!(view.settled()));
-    app.input(window, [dragged(at(1.0), y), released(at(1.0), y)]);
+    // A drag let go before its page arrives waits for it: the page it was
+    // passing says nothing, and the page that arrives speaks once.
+    app.input(window, pressed(at(0.5), y));
+    let at_release = app.update(|cx| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(dragged(at(1.0), y), cx);
+            window.dispatch_event(released(at(1.0), y), cx);
+        })
+        .unwrap();
+        let view = window.read(cx).unwrap();
+        (
+            indices(view),
+            view.settled(),
+            view.announcer.spoken().map(str::to_owned),
+        )
+    });
+    assert_eq!(
+        at_release,
+        (vec![2], false, Some("Page 5 of 5, page 4".to_owned())),
+        "released on the way to the first page"
+    );
+    app.frame();
     assert_eq!(app.update(|cx| indices(window.read(cx).unwrap())), [0]);
     assert_eq!(
         app.announcements(window)[3..],
