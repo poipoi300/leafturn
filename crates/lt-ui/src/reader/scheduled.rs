@@ -27,6 +27,14 @@ use super::{
 
 type Pixels = Result<PagePixels, String>;
 
+/// What a command did to the reading position.
+#[derive(Clone, Copy)]
+enum Navigated {
+    Moved,
+    /// Nothing changed. A turn names its direction.
+    Stayed(Option<Turn>),
+}
+
 struct PageDemand {
     index: usize,
     key: Option<DecodeKey>,
@@ -56,6 +64,8 @@ struct ReadState {
     detail: HashMap<DecodeKey, usize>,
     detail_error: Option<String>,
     preview_sent: bool,
+    /// The turn the loader could not make, until a frame reports it.
+    edge: Option<Turn>,
 }
 
 impl ReadState {
@@ -80,6 +90,7 @@ impl ReadState {
             detail: HashMap::new(),
             detail_error: None,
             preview_sent: false,
+            edge: None,
         }
     }
 
@@ -114,7 +125,15 @@ impl ReadState {
         self.frame(self.anchor, true) == self.resolve(self.anchor, Some((f64::MAX, 1.0)))
     }
 
-    fn navigate(&mut self, input: Navigation, now: Duration, book: &mut impl ScheduledBook) {
+    /// Applies a command and says whether it changed the reading position or
+    /// order. A turn past either end of the book changes nothing, and the
+    /// frame on screen is then left as it is.
+    fn navigate(
+        &mut self,
+        input: Navigation,
+        now: Duration,
+        book: &mut impl ScheduledBook,
+    ) -> Navigated {
         let frame = self.frame(self.anchor, false);
         self.intent = input.intent;
         match input.command {
@@ -128,7 +147,9 @@ impl ReadState {
                     self.horizon.turn(now, predicted, ready);
                     self.anchor = anchor;
                     self.direction = direction;
+                    return Navigated::Moved;
                 }
+                return Navigated::Stayed(Some(direction));
             }
             Command::Jump(index, occurrence) => {
                 if let Some(anchor) =
@@ -141,11 +162,13 @@ impl ReadState {
                     };
                     self.anchor = anchor;
                     self.horizon.turn(now, false, false);
+                    return Navigated::Moved;
                 }
             }
             Command::TogglePageMode => {
                 super::toggle_page_mode(&mut self.options.book);
                 self.anchor = frame.restart();
+                return Navigated::Moved;
             }
             Command::Sort(command) => {
                 let current = self.options.book.sort_mode;
@@ -162,14 +185,17 @@ impl ReadState {
                     self.predicted.clear();
                     self.prefetched.clear();
                     self.horizon = Horizon::default();
+                    return Navigated::Moved;
                 }
             }
         }
+        Navigated::Stayed(None)
     }
 
     fn begin(&mut self, client: &Client, book: &impl ScheduledBook) {
         self.epoch += 1;
         self.preview_sent = false;
+        self.edge = None;
         self.current.clear();
         self.detail.clear();
         self.detail_error = None;
@@ -473,6 +499,7 @@ impl ReadState {
             listing: self.listing.clone(),
             intent: Some(self.intent),
             refinement,
+            edge: None,
             seeds,
             detail_error: self.detail_error.clone(),
         }
@@ -508,16 +535,40 @@ pub(super) async fn run(
     let mut pending = VecDeque::<Navigation>::new();
     loop {
         let mut moved = false;
+        let mut stayed = false;
+        let mut edge = None;
         while pending
             .front()
             .is_some_and(|input| state.can_navigate(input.command))
         {
             let input = pending.pop_front().unwrap();
-            state.navigate(input, client.now(), &mut book);
-            moved = true;
+            match state.navigate(input, client.now(), &mut book) {
+                Navigated::Moved => {
+                    moved = true;
+                    edge = None;
+                }
+                Navigated::Stayed(turn) => {
+                    stayed = true;
+                    edge = turn;
+                }
+            }
+        }
+        if stayed && !moved && state.preview_sent && state.drawable() {
+            // A turn that moved nowhere keeps the demands and pixels of the
+            // frame it is on. The reader has dropped any frame sent for an
+            // earlier intent, so it gets this one again under the new one.
+            let mut loaded = state.loaded(&client, false);
+            loaded.edge = edge;
+            if completed.send(Ok(loaded)).await.is_err() {
+                return;
+            }
+        } else if !moved && edge.is_some() {
+            // The frame it is on has not been sent yet. It carries the edge.
+            state.edge = edge;
         }
         if moved {
             state.begin(&client, &book);
+            state.edge = edge;
             // A rejected job can supply dimensions without sending a Ready event.
             if pending
                 .front()
@@ -527,7 +578,8 @@ pub(super) async fn run(
             }
         }
         if !state.preview_sent && state.drawable() {
-            let loaded = state.loaded(&client, false);
+            let mut loaded = state.loaded(&client, false);
+            loaded.edge = state.edge.take();
             let frame = loaded.frame;
             if completed.send(Ok(loaded)).await.is_err() {
                 return;

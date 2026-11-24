@@ -11,6 +11,25 @@ pub enum Turn {
     Next,
 }
 
+/// What a turn past either end of the book does.
+///
+/// The variants and their order are NeeView 46.3's `PageEndAction`, and `None`
+/// is the default of `BookConfig.PageEndAction`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PageEndAction {
+    /// Stay on the page and say which end of the book it is.
+    #[default]
+    None,
+    /// Open the neighbouring book.
+    NextBook,
+    /// Wrap to the other end of the book and say so.
+    Loop,
+    /// Wrap to the other end without a message.
+    SeamlessLoop,
+    /// Ask which of the other actions to take.
+    Dialog,
+}
+
 /// A cursor anchored to the order of one open book.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageCursor {
@@ -49,6 +68,11 @@ impl PageCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_end_action_defaults_to_the_upstream_none() {
+        assert_eq!(PageEndAction::default(), PageEndAction::None);
+    }
 
     #[test]
     fn turns_stop_at_both_ends_of_the_book() {

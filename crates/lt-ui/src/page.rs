@@ -611,6 +611,12 @@ impl AtlasState {
         }
     }
 
+    /// How many sprites this state holds in its window's atlas.
+    #[cfg(test)]
+    pub(crate) fn resident_images(&self) -> usize {
+        self.images.len()
+    }
+
     /// Counts the open clock from `opened`, such as when its reader started.
     #[must_use]
     pub const fn opened_at(mut self, opened: Instant) -> Self {

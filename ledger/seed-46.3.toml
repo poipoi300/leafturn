@@ -878,6 +878,27 @@ tests = [
     "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order",
 ]
 
+[[rules]]
+ids = ["cfg.Book.PageEndAction"]
+owner = "lt-ui"
+tests = [
+    "test:lt-settings::native_page_end_action_keeps_the_neeview_default_and_spellings",
+    "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame",
+]
+expected = "`Config.Book.PageEndAction` (PageEndAction) is read from the native `Book` table and from UserSetting.json, and written sparsely; upstream default `None`. Only `None` has a behaviour so far: a turn past either end of the book stays on the page and shows the First page or Last page notice. The other four values are stored and act as `None`; the settings window does not list the key yet."
+input_accepted = true
+note = "Not behaviour_matches until every PageEndAction member behaves. The nv.Config view waits for the script host."
+
+[[rules]]
+ids = ["mode.PageEndAction.None"]
+owner = "lt-ui"
+tests = [
+    "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame",
+]
+expected = "`PageEndAction.None` is accepted wherever upstream stores it and selects the 46.3 behaviour: a turn past the first or last page of a book keeps the current frame on screen, shows no loading placeholder and shows the 'First page' or 'Last page' notice for one second. NeeView's cannot-move sound and the stop of a running slideshow wait for those features."
+input_accepted = true
+behaviour_matches = true
+
 # Native schema evidence. The full upstream round-trip expectation also
 # covers the settings UI, nv.Config and the NeeView file.
 
@@ -1169,8 +1190,9 @@ tests = [
     "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
     "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end",
     "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
+    "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame",
 ]
-expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends."
+expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends. A turn that cannot move leaves the frame, its pixels and its atlas as they are, shows no loading placeholder and, under the default PageEndAction None, shows the First page or Last page notice."
 
 [[rules]]
 ids = ["cmd.NextOnePage", "cmd.PrevOnePage"]
@@ -1296,6 +1318,7 @@ tests = [
     "test:lt-core::held_scrolls_wait_at_line_and_page_breaks",
     "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages",
     "test:lt-ui::wheel_notches_scroll_pages_and_the_right_button_zooms",
+    "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame",
 ]
 
 [[rules]]

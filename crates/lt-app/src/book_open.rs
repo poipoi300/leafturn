@@ -125,6 +125,7 @@ impl ReaderLaunch {
             book: self.settings.settings_for_open(None, false),
             transforms: self.settings.view_transforms,
             background: self.settings.background,
+            page_end_action: self.settings.page_end_action,
             ..self.book.reader.clone()
         }
     }
@@ -199,6 +200,7 @@ mod tests {
     use super::*;
     use lt_core::{
         book_setting::{AutoRotate, PageMode, SelectMode},
+        reading::PageEndAction,
         view_transform::TransformCenter,
     };
 
@@ -230,12 +232,16 @@ default_source = "neeview-46.3-view-config"
 RotateCenter = "Cursor"
 IsKeepAngle = true
 IsKeepAngleBooks = true
+[Book]
+default_source = "neeview-46.3-book-config"
+PageEndAction = "Loop"
 "#,
         )
         .unwrap();
         let launch = ReaderLaunch::from_args(&args).unwrap();
         assert_eq!(launch.options().book.auto_rotate, AutoRotate::ForcedLeft);
         assert!(!launch.options().show_loading);
+        assert_eq!(launch.options().page_end_action, PageEndAction::Loop);
         assert_eq!(launch.book.decode, lt_sched::still::Limits::low_memory());
         let view = launch.options().transforms;
         assert_eq!(view.rotate_center, TransformCenter::Cursor);

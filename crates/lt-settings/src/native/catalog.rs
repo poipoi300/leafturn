@@ -321,6 +321,10 @@ pub const HIDDEN: &[(&str, &str)] = &[
         "Current book values change from the reader's commands.",
     ),
     (
+        "Book.PageEndAction",
+        "Only None has a behaviour yet: the others wait for the bookshelf, loop and dialog work.",
+    ),
+    (
         "BookSettingDefault.EffectProfileId",
         "Leafturn has no effect profiles yet.",
     ),
