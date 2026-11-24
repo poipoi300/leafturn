@@ -3,6 +3,7 @@
 //! are translated at the UI boundary, and files are read and written by lt-settings.
 //!
 //! - [`chord`]: platform-neutral key chords with one canonical spelling.
+//! - [`compose`]: an input method's preedit, commit and cancel in a text field.
 //! - [`trigger`]: keys, clicks and wheel turns in NeeView's shortcut grammar.
 //! - [`keymap`]: the preset defaults under sparse user overrides.
 //! - [`keymap_file`]: those overrides as a sparse `keymap.toml` document.
@@ -14,6 +15,7 @@
 //!   scopes each region contributes.
 
 pub mod chord;
+pub mod compose;
 pub mod editor;
 pub mod focus;
 pub mod keymap;
@@ -24,6 +26,7 @@ pub mod trigger;
 pub mod wheel;
 
 pub use chord::{Chord, ChordError, Key, Modifiers, NamedKey};
+pub use compose::{Composition, Ime};
 pub use editor::{EditError, Proposal, Resolution, Shortcut, ShortcutEditor};
 pub use focus::{Direction, FocusError, FocusRing, RegionId, RegionSpec};
 pub use keymap::{Assignment, Binding, Conflict, Keymap, KeymapError, Overrides, Slot};
