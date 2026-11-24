@@ -247,9 +247,13 @@ impl ReaderLaunch {
     /// left at. A window whose open failed tries again, which is how a book
     /// is retried once its folder is granted or its file has come back.
     pub fn reload_active(&self, cx: &mut App) {
-        let Some(window) = cx.active_window().and_then(reader_window) else {
-            return;
-        };
+        if let Some(window) = cx.active_window().and_then(reader_window) {
+            self.reload(window, cx);
+        }
+    }
+
+    /// `book.reload` for `window`.
+    pub fn reload(&self, window: WindowHandle<ReaderView>, cx: &mut App) {
         let id = window.window_id();
         let status = ActiveBooks::status(id, cx);
         let address = ActiveBooks::address(id, cx);
@@ -275,9 +279,13 @@ impl ReaderLaunch {
     /// `book.close`: closes the active window's book, or stops it opening,
     /// and leaves the window empty.
     pub fn close_active(&self, cx: &mut App) {
-        let Some(window) = cx.active_window().and_then(reader_window) else {
-            return;
-        };
+        if let Some(window) = cx.active_window().and_then(reader_window) {
+            self.close(window, cx);
+        }
+    }
+
+    /// `book.close` for `window`.
+    pub fn close(&self, window: WindowHandle<ReaderView>, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         if let Err(reason) = gate(CommandId::CloseBook, status.as_ref(), false) {
             eprintln!("Cannot close — {reason:?}");

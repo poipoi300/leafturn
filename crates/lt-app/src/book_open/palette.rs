@@ -3,8 +3,8 @@
 //! moving to a neighbouring book, and its bookmark.
 
 use gpui_kit::{AnyWindowHandle, App, WindowId};
-use lt_command::{Argument, CommandId, Invocation, ReaderState, ToggleMode};
-use lt_ui::reader::CommandHost;
+use lt_command::{Argument, CommandId, Invocation, ReaderState};
+use lt_ui::reader::{CommandHost, ReaderView};
 
 use super::ReaderLaunch;
 use crate::adjacent::{ActiveBooks, Status};
@@ -46,23 +46,25 @@ impl CommandHost for PaletteCommands {
         }
     }
 
-    /// The palette runs in the window it opened in, which is the active one,
-    /// as it is for the shortcuts.
-    fn run(&self, invocation: Invocation, _: AnyWindowHandle, cx: &mut App) {
+    /// Each command acts on the reader window the palette ran it from, even
+    /// when another window has become active since.
+    fn run(&self, invocation: Invocation, window: AnyWindowHandle, cx: &mut App) {
+        let Some(window) = window.downcast::<ReaderView>() else {
+            return;
+        };
         let launch = &self.0;
         match invocation.id() {
-            CommandId::OpenBook => launch.prompt(false, cx),
-            CommandId::ReloadBook => launch.reload_active(cx),
-            CommandId::CloseBook => launch.close_active(cx),
+            CommandId::OpenBook => launch.prompt_for(false, window, cx),
+            CommandId::ReloadBook => launch.reload(window, cx),
+            CommandId::CloseBook => launch.close(window, cx),
             id @ (CommandId::PreviousBook | CommandId::NextBook | CommandId::ParentBook) => {
-                launch.move_book(id, cx);
+                launch.open_adjacent(id, window, cx);
             }
             CommandId::BookmarkToggle => {
-                let mode = match invocation.argument() {
-                    Some(Argument::Toggle(mode)) => mode,
-                    _ => ToggleMode::Toggle,
-                };
-                launch.bookmark_active(mode, cx);
+                // The registry gives the command its toggle by default.
+                if let Some(Argument::Toggle(mode)) = invocation.argument() {
+                    launch.bookmark_book(mode, window, cx);
+                }
             }
             _ => {}
         }

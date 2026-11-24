@@ -40,7 +40,12 @@ pub(super) fn search<'a>(
     query: &str,
     commands: impl IntoIterator<Item = &'a CommandSpec>,
 ) -> Vec<Hit> {
-    let terms: Vec<Vec<char>> = query.split_whitespace().map(compact).collect();
+    // A word of punctuation alone asks for nothing.
+    let terms: Vec<Vec<char>> = query
+        .split_whitespace()
+        .map(compact)
+        .filter(|term| !term.is_empty())
+        .collect();
     let mut hits: Vec<(usize, Hit)> = commands
         .into_iter()
         .enumerate()
@@ -329,6 +334,12 @@ impl Ask {
             }
             Self::Choice(choices) => {
                 let typed = compact(text);
+                if typed.is_empty() {
+                    return Err(PromptError::Unknown {
+                        typed: text.to_owned(),
+                        choices: self.placeholder(),
+                    });
+                }
                 let names = choices
                     .iter()
                     .map(|choice| (choice.label, choice.argument))

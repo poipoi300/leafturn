@@ -132,7 +132,12 @@ fn find(window: &mut TestAppWindow<ReaderView>, query: &str) -> PaletteRow {
 }
 
 fn retype(window: &mut TestAppWindow<ReaderView>, text: &str) {
-    window.simulate_keystroke("ctrl-a");
+    // The field's Select All, which macOS spells with Cmd.
+    window.simulate_keystroke(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
     window.simulate_input(text);
     window.draw();
 }
@@ -187,6 +192,11 @@ fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
         (SetFacingPages, Alias("SetPageModeTwo"))
     );
     assert_eq!(top("pages facing"), (SetFacingPages, Title));
+    assert_eq!(
+        top("pages - facing"),
+        (SetFacingPages, Title),
+        "punctuation is ignored"
+    );
     assert_eq!(top("reapply"), (RefitView, Title));
     // A retired NeeView name finds its successor.
     assert_eq!(
@@ -410,6 +420,13 @@ fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
         window.read(|view, _| view.appearance.background),
         BackgroundMode::White
     );
+    // Found by its title, a choice starts at the current value.
+    find(&mut window, "canvas background");
+    window.simulate_keystroke("enter");
+    assert_eq!(field(&mut window), "White");
+    assert_eq!(prompt(&window), Some((SetBackground, Some("White"), None)));
+    window.simulate_keystroke("escape");
+    window.simulate_keystroke("escape");
     // Reading order and panning take named values too.
     find(&mut window, "SetBookReadOrderLeft");
     window.simulate_keystroke("enter");
@@ -453,6 +470,14 @@ fn prompts_parse_every_value_their_commands_name() {
     assert_eq!(
         background.parse("  ", SetBackground.spec()),
         Err(PromptError::Empty)
+    );
+    assert_eq!(
+        background.parse(".", SetBackground.spec()),
+        Err(PromptError::Unknown {
+            typed: ".".into(),
+            choices: "Themed, Black, White, Auto".into()
+        }),
+        "punctuation names no choice"
     );
     // "SetBackground…" names three values, so it picks none.
     assert_eq!(
@@ -806,4 +831,70 @@ fn every_reason_reads_as_its_own_sentence() {
     texts.sort_unstable();
     texts.dedup();
     assert_eq!(texts.len(), count);
+}
+
+#[test]
+fn clicks_run_rows_and_choices_and_a_closed_palette_ignores_them() {
+    let mut overrides = Overrides::new(Preset::default());
+    // A palette bound to a key that types still takes that key as text.
+    overrides.set(
+        slot(CommandId::CommandPalette),
+        vec![Assignment {
+            trigger: "Q".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    let options = ReaderOptions {
+        input: InputRouter::new(lt_command::InputSettings::default(), &overrides).unwrap(),
+        ..ReaderOptions::default()
+    };
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, options, false);
+    let open = |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.palette_open());
+
+    // Late clicks after the palette closed do nothing.
+    window.update(|view, window, cx| {
+        view.click_row(0, window, cx);
+        view.click_choice(0, window, cx);
+    });
+    assert!(!open(&window));
+
+    window.simulate_keystroke("q");
+    assert!(open(&window));
+    window.simulate_input("q");
+    window.simulate_keystroke("q");
+    assert!(open(&window), "typing the palette's key does not close it");
+    assert_eq!(field(&mut window), "qq");
+
+    // Focus that leaves the field still leaves the viewer out.
+    window.update(|_, window, cx| window.blur(cx));
+    window.simulate_keystroke("pagedown");
+    settle(&mut app, &mut window);
+    assert_eq!(window.read(|view, _| indices(view)), [0]);
+    assert!(window.update(|view, window, _| view.typing(window)));
+    window.update(|view, window, cx| {
+        let field = view.palette.field().clone();
+        field.update(cx, |field, cx| field.focus(window, cx));
+    });
+
+    // A click on a row asks or runs; a click on a choice runs it.
+    retype(&mut window, "SetBackground");
+    window.update(|view, window, cx| {
+        view.click_choice(0, window, cx);
+        let count = view.palette_rows().0.len();
+        view.click_row(count, window, cx);
+        assert!(view.palette_prompt().is_none());
+        view.click_row(0, window, cx);
+    });
+    assert_eq!(prompt(&window).unwrap().0, CommandId::SetBackground);
+    window.update(|view, window, cx| {
+        // The list is not under the prompt.
+        view.click_row(0, window, cx);
+        view.click_choice(1, window, cx);
+    });
+    assert!(!open(&window));
+    assert_eq!(
+        window.read(|view, _| view.appearance.background),
+        BackgroundMode::Black
+    );
 }

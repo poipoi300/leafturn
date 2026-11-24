@@ -12,11 +12,11 @@ mod search;
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ClickEvent, Context, CursorStyle, ElementId, Entity,
-    FocusHandle, Focusable as _, FontWeight, Global, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Role, ScrollStrategy,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Toggled, UniformListScrollHandle,
-    WeakEntity, Window, WindowId,
+    AccessibleAction, AnyWindowHandle, App, AppContext as _, ClickEvent, Context, CursorStyle,
+    ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Global, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, Role, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Toggled, UniformListScrollHandle, WeakEntity, Window, WindowId,
     component::Theme as KitTheme,
     component::input::{
         Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveEnd, MoveHome,
@@ -213,59 +213,7 @@ impl Palette {
 
 /// Whether this reader runs `id` itself, through [`ReaderView::dispatch_registered`].
 pub(super) const fn reader_runs(id: CommandId) -> bool {
-    use CommandId::{
-        ActualSize, CommandPalette, CycleStretch, FillWindow, FirstPage, FitToArea, FitToHeight,
-        FitToWidth, FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage, NextOnePage,
-        NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage,
-        PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight,
-        SetBackground, SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry,
-        SortPagesByName, ToggleDividePages, TogglePageList, TogglePageMode, TogglePageSort,
-        ToggleReadOrder, ToggleWidePages, ZoomIn, ZoomOut,
-    };
-    matches!(
-        id,
-        PreviousPage
-            | NextPage
-            | PreviousOnePage
-            | NextOnePage
-            | PageLeft
-            | PageRight
-            | FirstPage
-            | LastPage
-            | PanView
-            | ZoomIn
-            | ZoomOut
-            | ResetView
-            | NextScrollPage
-            | PreviousScrollPage
-            | RotateLeft
-            | RotateRight
-            | FlipHorizontal
-            | FlipVertical
-            | CycleStretch
-            | ActualSize
-            | FitToWindow
-            | FillWindow
-            | FitToArea
-            | FitToHeight
-            | FitToWidth
-            | RefitView
-            | TogglePageSort
-            | SortPagesByEntry
-            | SortPagesByName
-            | TogglePageList
-            | JumpPage
-            | SetBackground
-            | OpenSettings
-            | TogglePageMode
-            | SetSinglePage
-            | SetFacingPages
-            | ToggleReadOrder
-            | SetReadOrder
-            | ToggleWidePages
-            | ToggleDividePages
-            | CommandPalette
-    )
+    super::input::Owner::of(id).is_some()
 }
 
 /// The registry's canvas name for the reader's canvas.
@@ -448,6 +396,67 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// Brings the open palette up to date with the reader: availability,
+    /// checkmarks and bindings change with the book, the window and the
+    /// keymap, while the order and the cursor stay where the reader left them.
+    pub(super) fn restate_palette(&mut self, window: &Window, cx: &App) {
+        if self.palette.session.is_none() {
+            return;
+        }
+        let state = self.command_state(window, cx);
+        let host = cx.try_global::<Host>();
+        let mut bindings = bindings(self.input.keymap());
+        let session = self.palette.session.as_ref().expect("checked above");
+        let updated: Vec<_> = session
+            .rows
+            .iter()
+            .map(|row| {
+                let spec = row.id.spec();
+                (
+                    self.availability(spec, &state, host),
+                    spec.checked(&state),
+                    std::mem::take(&mut bindings[row.id as usize]),
+                )
+            })
+            .collect();
+        let session = self.palette.session.as_mut().expect("checked above");
+        for (row, (availability, checked, bindings)) in session.rows.iter_mut().zip(updated) {
+            row.availability = availability;
+            row.checked = checked;
+            row.bindings = bindings;
+        }
+        session.state = state;
+    }
+
+    /// A click on the row at `index` runs it, as Enter does.
+    fn click_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.palette.session.as_mut() else {
+            return;
+        };
+        if session.prompt.is_some() || index >= session.rows.len() {
+            return;
+        }
+        session.cursor = index;
+        self.choose(window, cx);
+    }
+
+    /// A click on the choice at `index` submits it.
+    fn click_choice(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(label) = self
+            .palette
+            .session
+            .as_ref()
+            .and_then(|session| session.prompt.as_ref())
+            .and_then(|prompt| prompt.ask.choices().get(index))
+            .map(|choice| choice.label)
+        else {
+            return;
+        };
+        let field = self.palette.field().clone();
+        field.update(cx, |field, cx| field.set_value(label, window, cx));
+        self.submit_prompt(window, cx);
+    }
+
     /// Closes the palette and gives the keyboard back to what had it.
     pub fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.palette.session.take() else {
@@ -529,9 +538,11 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         let modifiers = event.keystroke.modifiers;
-        // The shortcut that opened the palette closes it, as bound now.
+        // The shortcut that opened the palette closes it, as bound now,
+        // unless it types: a character bound to it still goes in the field.
         if let Ok(chord) =
             Chord::from_event(super::input::modifiers(modifiers), &event.keystroke.key)
+            && !chord.is_text_entry()
             && self
                 .input
                 .keymap()
@@ -591,7 +602,14 @@ impl ReaderView {
     /// Runs the command under the cursor, or asks for its value. A command
     /// that cannot run now says why and stays listed.
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.palette.session.as_mut().expect("the palette is open");
+        // The registry decides from the reader as it is now.
+        self.restate_palette(window, cx);
+        let Some(session) = self.palette.session.as_mut() else {
+            return;
+        };
+        if session.prompt.is_some() {
+            return;
+        }
         let Some(row) = session.rows.get(session.cursor) else {
             return;
         };
@@ -619,19 +637,34 @@ impl ReaderView {
             return;
         };
         // The NeeView name the query matched names a value, which the field
-        // starts with. A page jump starts at the page on screen, as NeeView's
-        // dialog does.
-        let start = row
+        // starts with. Otherwise a page jump starts at the page on screen, as
+        // NeeView's dialog does, and a choice at the current value or the
+        // first one.
+        let named = row
             .alias
             .and_then(|alias| spec.legacy.iter().find(|source| source.name == alias))
             .and_then(|source| source.argument)
-            .and_then(|argument| ask.label(argument))
-            .map(str::to_owned)
-            .or_else(|| match ask {
-                Ask::Page { .. } => self.frame.map(|(frame, _)| (frame.first() + 1).to_string()),
-                Ask::Choice(_) => None,
-            });
-        let session = self.palette.session.as_mut().expect("the palette is open");
+            .and_then(|argument| ask.label(argument));
+        let start = match ask {
+            Ask::Page { .. } => self.frame.map(|(frame, _)| (frame.first() + 1).to_string()),
+            Ask::Choice(choices) => Some(
+                named
+                    .or_else(|| {
+                        choices
+                            .iter()
+                            .find(|choice| {
+                                spec.invocation(Some(choice.argument))
+                                    .ok()
+                                    .and_then(|invocation| invocation.checked(&session.state))
+                                    == Some(true)
+                            })
+                            .map(|choice| choice.label)
+                    })
+                    .unwrap_or(choices[0].label)
+                    .to_owned(),
+            ),
+        };
+        let session = self.palette.session.as_mut().expect("checked above");
         let cursor = start
             .as_deref()
             .and_then(|text| ask.parse(text, spec).ok())
@@ -714,9 +747,18 @@ impl ReaderView {
     /// Runs the prompted command with the value typed, or says why the value
     /// will not do and leaves the prompt open.
     fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.palette.field().read(cx).value().to_string();
-        let session = self.palette.session.as_mut().expect("the palette is open");
-        let prompt = session.prompt.as_mut().expect("a prompt is open");
+        // The registry decides from the reader as it is now.
+        self.restate_palette(window, cx);
+        let Some((field, _)) = &self.palette.field else {
+            return;
+        };
+        let typed = field.read(cx).value().to_string();
+        let Some(session) = self.palette.session.as_mut() else {
+            return;
+        };
+        let Some(prompt) = session.prompt.as_mut() else {
+            return;
+        };
         let spec = prompt.id.spec();
         let checked = prompt
             .ask
@@ -923,17 +965,8 @@ fn command_list(
     let list = uniform_list("command-palette-rows", count, move |range, _, _| {
         range
             .map(|index| {
-                let reader = reader.clone();
-                command_row(&rows[index], index, count, index == cursor, ink, colors).on_click(
-                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                        let _ = reader.update(cx, |reader, cx| {
-                            if let Some(session) = reader.palette.session.as_mut() {
-                                session.cursor = index;
-                            }
-                            reader.choose(window, cx);
-                        });
-                    },
-                )
+                let row = command_row(&rows[index], index, count, index == cursor, ink, colors);
+                activated(row, &reader, ReaderView::click_row, index)
             })
             .collect()
     })
@@ -969,9 +1002,8 @@ fn choice_list(
                 .ok()
                 .and_then(|invocation| invocation.checked(state));
             let selected = index == prompt.cursor;
-            let reader = reader.clone();
             let label = choice.label;
-            row_frame(
+            let mut row = row_frame(
                 ElementId::NamedInteger("command-palette-choice".into(), index as u64),
                 selected,
                 colors,
@@ -984,17 +1016,35 @@ fn choice_list(
             .aria_position_in_set(index + 1)
             .aria_size_of_set(count)
             .aria_selected(selected)
-            .aria_toggled(toggled(checked))
-            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let _ = reader.update(cx, |reader, cx| {
-                    let field = reader.palette.field().clone();
-                    field.update(cx, |field, cx| field.set_value(label, window, cx));
-                    reader.submit_prompt(window, cx);
-                });
-            })
             .child(check_mark(checked, ink))
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(div().flex_1().min_w_0().truncate().child(label));
+            if checked.is_some() {
+                row = row.aria_toggled(toggled(checked));
+            }
+            activated(row, &reader, ReaderView::click_choice, index)
         }))
+}
+
+/// Makes a row run `act` with its index on a click or an assistive
+/// technology's click.
+fn activated(
+    row: gpui_kit::Stateful<gpui_kit::Div>,
+    reader: &WeakEntity<ReaderView>,
+    act: fn(&mut ReaderView, usize, &mut Window, &mut Context<ReaderView>),
+    index: usize,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let run = {
+        let reader = reader.clone();
+        move |window: &mut Window, cx: &mut App| {
+            // A reader that has closed has nothing to run.
+            let _ = reader.update(cx, |reader, cx| act(reader, index, window, cx));
+        }
+    };
+    let click = run.clone();
+    row.on_click(move |_: &ClickEvent, window, cx| click(window, cx))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            run(window, cx)
+        })
 }
 
 /// A move through the list or a prompt's values.

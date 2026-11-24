@@ -1047,6 +1047,8 @@ impl ReaderView {
         let keymap = cx.subscribe(model, |view, model, settings::KeymapEdited, cx| {
             let overrides = model.read(cx).shortcuts().overrides().clone();
             view.use_shortcuts(&overrides);
+            // The palette lists the shortcuts as they are now.
+            cx.notify();
         });
         let edits = cx.subscribe_in(
             model,
@@ -1826,6 +1828,8 @@ impl Render for ReaderView {
             self.transforms.slide.cancel();
             self.clear_outgoing(window, cx);
         }
+        // The open palette follows the reader, its keymap and its window.
+        self.restate_palette(window, cx);
         // The Auto canvas changes once a page has settled, never mid-move.
         if !self.page_moving() {
             self.appearance.auto.settle();

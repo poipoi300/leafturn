@@ -293,12 +293,16 @@ impl ReaderLaunch {
     /// as a request of the picker's own. The first book replaces the window
     /// that asked, and each other book opens in a window of its own.
     fn prompt(&self, directory: bool, cx: &mut App) {
-        let Some(window) = cx
+        if let Some(window) = cx
             .active_window()
             .and_then(|handle| handle.downcast::<ReaderView>())
-        else {
-            return;
-        };
+        {
+            self.prompt_for(directory, window, cx);
+        }
+    }
+
+    /// `book.open` without a path for `window`.
+    fn prompt_for(&self, directory: bool, window: WindowHandle<ReaderView>, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         if let Err(reason) = flow::gate(CommandId::OpenBook, status.as_ref(), false) {
             eprintln!("Cannot open a book — {reason:?}");
@@ -1487,6 +1491,14 @@ PresetPageReadOrder = "LeftToRight"
         let next = run(&mut app, "NextBook");
         assert_eq!((next.id, next.availability), (CommandId::NextBook, Ok(())));
         let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
+        assert!(visual.window_title().unwrap().contains("Vol 10.cbz"));
+
+        // Reload opens the same book again, in the window it ran from.
+        let reload = run(&mut app, "ReLoad");
+        assert_eq!(
+            (reload.id, reload.availability),
+            (CommandId::ReloadBook, Ok(()))
+        );
         assert!(visual.window_title().unwrap().contains("Vol 10.cbz"));
 
         run(&mut app, "Unload");
