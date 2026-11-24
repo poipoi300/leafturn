@@ -538,7 +538,10 @@ impl Live {
         init()?;
         let pipeline = gst::Pipeline::new();
         let decodebin = make("decodebin3")?;
-        let appsrc = source_element(Arc::clone(&config.source))?;
+        let appsrc = source_element(
+            Arc::clone(&config.source),
+            gst_app::AppStreamType::RandomAccess,
+        )?;
         pipeline
             .add_many([appsrc.upcast_ref(), &decodebin])
             .map_err(|error| ProviderError::Corrupt(error.to_string()))?;
