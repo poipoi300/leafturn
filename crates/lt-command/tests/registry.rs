@@ -496,9 +496,28 @@ fn reading_command_roster_uses_unique_typed_ids() {
         // Shortcut lists separate with commas, so the key keeps NeeView's name.
         ("Ctrl+OemComma", CommandId::OpenSettings),
         ("Ctrl+Shift+P", CommandId::CommandPalette),
+        // Leafturn's book commands, which the reader runs from the keymap.
+        ("Ctrl+O", CommandId::OpenBook),
+        ("Ctrl+D", CommandId::BookmarkToggle),
+        ("Alt+Up", CommandId::ParentBook),
+        ("Alt+PageUp", CommandId::PreviousBook),
+        ("Alt+PageDown", CommandId::NextBook),
+        ("F5", CommandId::ReloadBook),
+        ("S", CommandId::TogglePageMode),
     ] {
         assert_eq!(shortcuts[trigger], id);
     }
+    // Up and Down move through the page list and the settings window, so the
+    // book commands that NeeView puts there give them up.
+    assert!(!shortcuts.contains_key("Up") && !shortcuts.contains_key("Down"));
+    assert_eq!(
+        shortcuts[if cfg!(target_os = "macos") {
+            "Meta+Shift+W"
+        } else {
+            "Ctrl+Shift+W"
+        }],
+        CommandId::CloseBook
+    );
 }
 
 fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
@@ -834,8 +853,24 @@ fn bookmark_command_is_disabled_without_a_book() {
     // The normal binding and the upstream name reach the same command, so a
     // shortcut and the palette both act on whichever book is open.
     let shortcuts = spec.preset_shortcuts(Preset::default());
-    assert_eq!(shortcuts.len(), 1);
-    assert_eq!(shortcuts[0].trigger, "Ctrl+D");
+    // macOS adds Command+D beside NeeView's Ctrl+D.
+    assert_eq!(
+        shortcuts[0].trigger,
+        if cfg!(target_os = "macos") {
+            "Meta+D"
+        } else {
+            "Ctrl+D"
+        }
+    );
+    assert_eq!(
+        shortcuts.len(),
+        if cfg!(target_os = "macos") { 2 } else { 1 }
+    );
+    assert!(
+        shortcuts
+            .iter()
+            .any(|shortcut| shortcut.trigger == "Ctrl+D")
+    );
     assert_eq!(spec.aliases().collect::<Vec<_>>(), ["ToggleBookmark"]);
     let LegacyResolution::Command {
         base: LegacyName::Registered { id, .. },
