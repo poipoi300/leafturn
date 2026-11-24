@@ -135,6 +135,16 @@ impl Strip {
         first.min(self.count)..end.min(self.count)
     }
 
+    /// The slots to build for a viewport at `offset`: the visible ones and
+    /// their overscan, and none while no cell is visible.
+    pub fn built(self, offset: f32, width: f32) -> Range<usize> {
+        let shown = self.visible(offset, width);
+        if shown.is_empty() {
+            return shown;
+        }
+        shown.start.saturating_sub(OVERSCAN)..(shown.end + OVERSCAN).min(self.count)
+    }
+
     /// The offset that shows all of `ordinal`'s cell, moving as little as
     /// possible from `offset`.
     pub fn reveal(self, offset: f32, width: f32, ordinal: usize) -> f32 {
@@ -364,9 +374,8 @@ impl ReaderView {
                 None => layout.clamp(strip.offset, width),
             };
             let shown = layout.visible(strip.offset, width);
-            let built =
-                shown.start.saturating_sub(OVERSCAN)..(shown.end + OVERSCAN).min(count.get());
-            let cells: Vec<_> = built
+            let cells: Vec<_> = layout
+                .built(strip.offset, width)
                 .map(|slot| {
                     let ordinal = layout.slot(slot);
                     let request = listing

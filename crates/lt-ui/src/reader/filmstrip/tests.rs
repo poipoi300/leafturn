@@ -377,6 +377,9 @@ fn filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order() 
     assert_eq!(ltr.visible(150.0, 100.0), 1..3);
     assert_eq!(ltr.visible(950.0, 300.0), 9..10);
     assert_eq!(ltr.visible(0.0, 0.0), 0..0);
+    assert_eq!(ltr.built(150.0, 100.0), 0..4);
+    assert_eq!(ltr.built(950.0, 300.0), 8..10);
+    assert_eq!(ltr.built(0.0, 0.0), 0..0, "no cell is built off screen");
     assert_eq!(ltr.clamp(-5.0, 300.0), 0.0);
     assert_eq!(ltr.clamp(5000.0, 300.0), 700.0);
     assert_eq!(ltr.clamp(f32::NAN, 300.0), 0.0);
