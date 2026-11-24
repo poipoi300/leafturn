@@ -1178,6 +1178,25 @@ tests = [
 note = "The slider is a bar below the canvas, shown by default as `Slider.IsEnabled` is, with the page number at its right as the default `SliderIndexLayout` places it. It follows the default `SyncBookReadDirection`, so a right-to-left book starts at the right end, and it stands on the first page of a spread as NeeView's slider value does. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`; the thumb shows the page asked for while the canvas keeps its last frame. The remaining `Slider` settings (#126) and the Windows reference replay are pending."
 
 [[rules]]
+ids = ["panel.FilmStrip"]
+tests = [
+    "test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order",
+    "test:lt-ui::slider_and_filmstrip_share_the_thumbnail_for_an_occurrence",
+    "test:lt-ui::filmstrip_colours_come_from_theme_tokens_and_meet_wcag",
+    "test:lt-app::book_thumbnails_are_private_cached_and_keyed_by_occurrence",
+    "test:lt-format-host::a_page_reader_reads_its_own_generation_in_any_order",
+]
+note = "Hidden by default, as `FilmStrip.IsEnabled` is, so the reader's screenshots are unchanged. When shown, the strip docks above the page slider and builds only the cells its viewport meets plus one either side, so it asks for those thumbnails alone; cells scrolled away withdraw their requests and a late reply is dropped. Cells are keyed by occurrence, so repeated names stay apart, and a right-to-left book mirrors the strip as the default `SyncBookReadDirection` does. The strip keeps the first page of the frame in view, marks the pages on screen and labels each cell with its name and page. Left and Right follow the screen, Home and End the book, Enter and Space jump through `page.jump`, Escape returns to the page, and a click jumps and leaves the keyboard on the page. A thumbnail that cannot be made shows the page number in a frame. The page slider previews the thumbnail under the pointer or the thumb from the same entry without moving the reader. The wheel scrolls the strip rather than following `MouseWheelAction`, and `IsVisibleNumber`, `IsSelectedCenter`, `IsDetailPopupEnabled`, `IsVisiblePlaylistMark` and the slider link (`Slider.IsSliderLinkedFilmStrip`) are pending, as is the Windows reference replay."
+
+[[rules]]
+ids = ["cmd.ToggleVisibleFilmStrip", "cmd.ToggleHideFilmStrip"]
+tests = [
+    "test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order",
+    "test:lt-command::filmstrip_commands_report_the_strip_and_need_it_for_auto_hide",
+]
+note = "`panel.filmstrip.toggle` shows, hides or toggles the strip and returns the keyboard to the page when it hides a focused strip. `panel.filmstrip.hide-toggle` is available only while the strip is shown, as NeeView's `CanExecute` asks; with it on, the strip lies over the page and appears while the pointer is over the slider or the strip, or either holds the keyboard. Both report their checked state to the registry. Neither state is saved yet, and the Windows reference replay remains pending."
+
+[[rules]]
 ids = ["cmd.ToggleVisiblePageSlider"]
 tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions"]
 note = "The command shows, hides or toggles the slider, reports its checked state to the registry and returns the keyboard to the page when it hides a focused slider. Its state is not saved yet (#126). The Windows reference replay remains pending."
@@ -1231,7 +1250,7 @@ tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_
 note = "Native settings.toml defaults and round trip are tested at the schema boundary."
 
 [[rules]]
-ids = ["cfg.FilmStrip.ThumbnailSize", "cfg.Thumbnail.ThumbnailPageCapacity"]
+ids = ["cfg.Thumbnail.ThumbnailPageCapacity"]
 tests = [
     "test:lt-sched::thumbnail_demand_is_coalesced_bounded_and_cannot_delay_a_foreground_turn",
     "test:lt-raster::thumbnail_default_keeps_aspect_at_the_configured_size",
@@ -1239,6 +1258,18 @@ tests = [
     "test:lt-catalog::the_cache_refuses_every_os_thumbnail_store_before_creating_anything",
 ]
 note = "The thumbnail service keeps NeeView's 256 px JPEG quality 80 default and 100 resident pages, with a 32 MiB memory pool and a profile-private disk cache. Settings round trip, UI and import remain."
+
+[[rules]]
+ids = ["cfg.FilmStrip.ThumbnailSize", "cfg.FilmStrip.ImageWidth"]
+tests = [
+    "test:lt-settings::native_film_strip_size_is_sparse_and_reads_the_retired_thumbnail_size",
+    "test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order",
+    "test:lt-ui::slider_and_filmstrip_share_the_thumbnail_for_an_occurrence",
+    "test:lt-app::book_thumbnails_are_private_cached_and_keyed_by_occurrence",
+    "test:lt-sched::thumbnail_demand_is_coalesced_bounded_and_cannot_delay_a_foreground_turn",
+    "test:lt-raster::thumbnail_default_keeps_aspect_at_the_configured_size",
+]
+note = "Native `settings.toml` keeps `FilmStrip.ImageWidth` sparsely (default 96, 32 to 512) and the settings window edits it; a change resizes every open strip. The retired `ThumbnailSize` still loads as its whole number of `ImageWidth`, as NeeView 46.3 reads it, loses to `ImageWidth` when both are present and is never written. Each cell fits its thumbnail in an `ImageWidth` square; the thumbnails themselves are made at 256 px, JPEG quality 80. UserSetting.json import (#6) and a script `Config` map (#9) remain."
 
 [[rules]]
 ids = ["cfg.Theme.ThemeType"]

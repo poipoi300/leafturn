@@ -167,6 +167,14 @@ flag in the reader state. `book.close` asks for an open or a loading book, as
 to either, so Leafturn binds **F5** to reload and **Ctrl+Shift+W** (**Cmd+Shift+W**
 on macOS) to close the book, which is not the shortcut for closing the window.
 
+[#46](https://github.com/poipoi300/leafturn/issues/46) gives
+`panel.filmstrip.toggle` and `panel.filmstrip.hide-toggle` their behaviour and
+keeps their IDs. The second gains a new availability, `Filmstrip`, which asks
+for a window whose filmstrip is shown and otherwise reports `NoFilmstrip`, as
+NeeView's `ToggleHideFilmStrip.CanExecute` returns `IsEnabled`. Both report
+their checked state from the reader's `filmstrip_visible` and
+`filmstrip_hidden`.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
