@@ -37,6 +37,7 @@ pub(super) enum Owner {
     Stretch,
     Sort,
     PageList,
+    History,
     PageSlider,
     Jump,
     Background,
@@ -54,8 +55,9 @@ impl Owner {
             NextOnePage, NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView,
             PreviousOnePage, PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft,
             RotateRight, SetBackground, SetFacingPages, SetReadOrder, SetSinglePage,
-            SortPagesByEntry, SortPagesByName, ToggleDividePages, TogglePageList, TogglePageMode,
-            TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages, ZoomIn, ZoomOut,
+            SortPagesByEntry, SortPagesByName, ToggleDividePages, ToggleHistory, TogglePageList,
+            TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages,
+            ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -69,6 +71,7 @@ impl Owner {
             | RefitView => Self::Stretch,
             TogglePageSort | SortPagesByEntry | SortPagesByName => Self::Sort,
             TogglePageList => Self::PageList,
+            ToggleHistory => Self::History,
             TogglePageSlider => Self::PageSlider,
             JumpPage => Self::Jump,
             SetBackground => Self::Background,
@@ -246,6 +249,7 @@ impl ReaderView {
             Owner::Stretch => self.dispatch_stretch(command, cx),
             Owner::Sort => self.dispatch_sort(command, window, cx),
             Owner::PageList => self.dispatch_page_list(command, window, cx),
+            Owner::History => self.dispatch_history(command, window, cx),
             Owner::PageSlider => self.dispatch_page_slider(command, window, cx),
             Owner::Jump => self.dispatch_jump(command, window, cx),
             Owner::Background => self.dispatch_background(command, cx),

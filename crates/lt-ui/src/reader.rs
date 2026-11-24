@@ -33,6 +33,7 @@ use crate::page::{AtlasState, PageElement, PageModel, PageSettings, SharedAtlas}
 mod canvas;
 mod compositor;
 pub(crate) mod decode;
+mod history;
 mod input;
 mod page_list;
 mod page_slider;
@@ -51,6 +52,7 @@ pub use decode::{
     Quality, ScheduledBook, Shown, StartPage,
 };
 
+pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
 pub use theme::{ThemeSource, ThemeTypeChanged};
@@ -723,6 +725,8 @@ pub struct ReaderView {
     focus: FocusHandle,
     sort_focus: FocusHandle,
     page_list: page_list::PageList,
+    /// The recent-books panel, closed until `panel.history.toggle` opens it.
+    history: history::HistoryPanel,
     page_slider: page_slider::PageSlider,
     sort_mode: Option<PageSortMode>,
     commands: async_channel::Sender<Navigation>,
@@ -1014,6 +1018,7 @@ impl ReaderView {
             focus,
             sort_focus: cx.focus_handle().tab_stop(true),
             page_list: page_list::PageList::new(cx),
+            history: history::HistoryPanel::new(cx),
             page_slider: page_slider::PageSlider::new(cx),
             commands,
             sort_mode: None,
@@ -1186,6 +1191,7 @@ impl ReaderView {
     pub fn window_state(&self) -> lt_command::WindowState {
         lt_command::WindowState {
             page_list_visible: self.page_list.open,
+            history_visible: self.history.open,
             slider_visible: self.page_slider.visible,
             ..lt_command::WindowState::default()
         }
@@ -1889,11 +1895,14 @@ impl Render for ReaderView {
         let appearance = &self.appearance;
         let theme = &appearance.theme;
         let ink = appearance.foreground();
-        let panel_width = if self.page_list.open {
+        let page_list_width = if self.page_list.open {
             page_list::WIDTH
         } else {
             0.0
         };
+        // The history panel docks beside the page list, and the canvas
+        // gives way to both.
+        let panel_width = page_list_width + self.history.width();
         let slider_height = self.page_slider.height();
         let root = div()
             .id("reader")
@@ -2153,6 +2162,14 @@ impl Render for ReaderView {
                 ink,
                 appearance.surface(),
                 page_list::RowColors::new(&appearance.theme),
+                window,
+                cx,
+            ))
+            .children(self.history.render(
+                ink,
+                appearance.surface(),
+                page_list::RowColors::new(&appearance.theme),
+                page_list_width,
                 window,
                 cx,
             ))
