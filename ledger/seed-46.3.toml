@@ -892,6 +892,16 @@ tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_
 note = "Native settings.toml defaults and round trip are tested at the schema boundary."
 
 [[rules]]
+ids = ["cfg.FilmStrip.ThumbnailSize", "cfg.Thumbnail.ThumbnailPageCapacity"]
+tests = [
+    "test:lt-sched::thumbnail_demand_is_coalesced_bounded_and_cannot_delay_a_foreground_turn",
+    "test:lt-raster::thumbnail_default_keeps_aspect_at_the_configured_size",
+    "test:lt-catalog::the_disk_cap_evicts_the_least_recently_used_down_to_85_percent",
+    "test:lt-catalog::the_cache_refuses_every_os_thumbnail_store_before_creating_anything",
+]
+note = "The thumbnail service keeps NeeView's 256 px JPEG quality 80 default and 100 resident pages, with a 32 MiB memory pool and a profile-private disk cache. Settings round trip, UI and import remain."
+
+[[rules]]
 ids = ["cfg.Theme.ThemeType"]
 tests = [
     "test:lt-settings::native_theme_type_keeps_the_neeview_default_and_spellings",

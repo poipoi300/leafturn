@@ -4,3 +4,4 @@
 pub mod library;
 pub mod neeview_location;
 pub mod store;
+pub mod thumbnails;

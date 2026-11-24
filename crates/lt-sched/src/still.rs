@@ -126,6 +126,14 @@ pub struct Limits {
     pub prefetch: u64,
     /// Decode slots, including codec-internal threads.
     pub workers: usize,
+    /// Resident bytes of results made for [`Group::Background`], the filmstrip's
+    /// thumbnails. This pool is separate from `decoded`: PLAN §4.4 gives
+    /// thumbnails their own 32 MiB beside the decode allocation, so a full
+    /// filmstrip never evicts a page the reader is looking at.
+    pub background: u64,
+    /// Most results [`Group::Background`] may keep resident at once, NeeView's
+    /// `ThumbnailPageCapacity`.
+    pub background_entries: usize,
 }
 
 impl Default for Limits {
@@ -138,6 +146,8 @@ impl Default for Limits {
             decoded: 224 * MIB,
             prefetch: 112 * MIB,
             workers: 4,
+            background: 32 * MIB,
+            background_entries: 100,
         }
     }
 }
@@ -153,6 +163,9 @@ impl Limits {
             decoded: 84 * MIB,
             prefetch: 42 * MIB,
             workers: 4,
+            // 32 MiB scaled by 192/512, the low-memory share of the host budget.
+            background: 12 * MIB,
+            background_entries: 100,
         }
     }
 }
@@ -295,6 +308,9 @@ struct Running<K> {
     service: u32,
     cpu: usize,
     speculative: bool,
+    /// Made for the background group: its output is charged to that pool's
+    /// in-flight total, not to the decode allocation.
+    background: bool,
     started: Duration,
     cancelled: Arc<AtomicBool>,
     /// Stuck in a read: it holds its byte credit but no CPU or read slot.
@@ -319,6 +335,10 @@ struct Resident<K, V> {
     speculative: bool,
     detail: bool,
     protected: bool,
+    /// Counted in the background pool, outside `resident`.
+    background: bool,
+    /// Its content changed. A lease may still read it; nothing new may.
+    stale: bool,
 }
 
 impl<K, V> Resident<K, V> {
@@ -351,6 +371,10 @@ pub struct Scheduler<K, W, V> {
     output: u64,
     speculation: u64,
     speculative_resident: u64,
+    /// Output reserved by running background executions.
+    background_output: u64,
+    background_resident: u64,
+    background_count: usize,
     /// Keyed by volume, so a loose file and a ZIP on one mount share a verdict.
     quarantine: HashMap<u64, Quarantine>,
 }
@@ -405,6 +429,9 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             output: 0,
             speculation: 0,
             speculative_resident: 0,
+            background_output: 0,
+            background_resident: 0,
+            background_count: 0,
             quarantine: HashMap::new(),
         }
     }
@@ -426,7 +453,78 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
 
     /// Whether this content can satisfy demand without a new execution.
     pub fn is_resident(&self, key: &K) -> bool {
-        self.cache_index.contains_key(key)
+        self.cache_index
+            .get(key)
+            .is_some_and(|&row| !self.cache[row].stale)
+    }
+
+    /// A pin on resident content without touching its eviction order or its
+    /// protection, so work that builds on a decode, such as a thumbnail, can
+    /// reuse it without making it look wanted by the reader.
+    pub fn peek(&self, key: &K) -> Option<Lease<V>> {
+        let entry = &self.cache[*self.cache_index.get(key)?];
+        (!entry.stale).then(|| entry.value.clone())
+    }
+
+    /// Resident bytes and results of the background pool.
+    pub const fn background_resident(&self) -> (u64, usize) {
+        (self.background_resident, self.background_count)
+    }
+
+    /// Changes the background pool's byte and result caps, evicting what no
+    /// longer fits. Leased results stay until released.
+    pub fn set_background(&mut self, bytes: u64, entries: usize) {
+        self.limits.background = bytes;
+        self.limits.background_entries = entries;
+        while self.background_resident > bytes || self.background_count > entries {
+            if !self.evict_background() {
+                break;
+            }
+        }
+    }
+
+    /// Drops everything whose content is no longer valid, for example every
+    /// result of a source whose revision changed, or of a closed book.
+    ///
+    /// Waiting and running jobs for stale keys leave the tables, and a running
+    /// one is cancelled, so a late result is never published or cached. Each
+    /// dropped demand is returned so its subscribers can be told. Unleased
+    /// residents go at once. A leased one stays readable by its holders but
+    /// can no longer be requested, and is the first to go when released.
+    pub fn invalidate(&mut self, stale: impl Fn(&K) -> bool) -> Vec<(K, Vec<Subscriber>)> {
+        let mut dropped = Vec::new();
+        for row in (0..self.jobs.len()).rev() {
+            if !stale(&self.jobs[row].key) {
+                continue;
+            }
+            if let Some(attempt) = self.jobs[row].attempt {
+                self.active[&attempt]
+                    .cancelled
+                    .store(true, Ordering::Release);
+            }
+            let job = self.remove_job(row);
+            dropped.push((
+                job.key,
+                job.subscribers
+                    .into_iter()
+                    .map(|interest| interest.id)
+                    .collect(),
+            ));
+        }
+        let mut row = 0;
+        while row < self.cache.len() {
+            if !stale(&self.cache[row].key) {
+                row += 1;
+            } else if Arc::strong_count(&self.cache[row].value.0) == 1 {
+                self.remove_resident(row);
+            } else {
+                let entry = &mut self.cache[row];
+                entry.stale = true;
+                entry.protected = false;
+                row += 1;
+            }
+        }
+        dropped
     }
 
     /// Starts a demand generation and removes older subscriptions. Closed owner
@@ -567,7 +665,11 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             return false;
         };
         interest.demand = demand.clone();
+        let (device, cpu, bytes) = (interest.work.device, interest.work.cpu, interest.work.bytes);
         self.reconcile_running(row);
+        if self.jobs[row].attempt.is_none() {
+            self.preempt_background(device, cpu, bytes);
+        }
         true
     }
 
@@ -584,9 +686,12 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             return Subscription::Stale;
         }
         if let Some(&row) = self.cache_index.get(&key) {
+            if self.cache[row].stale {
+                return Subscription::Stale;
+            }
             let now = self.next_serial();
             let entry = &mut self.cache[row];
-            if demand.group.foreground() {
+            if demand.group.foreground() && !entry.background {
                 if entry.speculative {
                     self.speculative_resident -= entry.bytes;
                     entry.speculative = false;
@@ -603,11 +708,16 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             self.cancel(subscriber, &key);
             return Subscription::TooLarge;
         }
+        let (device, cpu, bytes, foreground) =
+            (work.device, work.cpu, work.bytes, demand.group.foreground());
         let interest = Interest {
             id: subscriber,
             demand,
             work,
         };
+        // A job that already runs has its resources. Only one that waits
+        // may take them back from background work.
+        let waiting;
         if let Some(&row) = self.job_index.get(&key) {
             let job = &mut self.jobs[row];
             if let Some(current) = job.subscribers.iter_mut().find(|old| old.id == subscriber) {
@@ -616,7 +726,9 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 job.subscribers.push(interest);
             }
             self.reconcile_running(row);
+            waiting = self.jobs[row].attempt.is_none();
         } else {
+            waiting = true;
             let sequence = self.next_serial();
             self.job_index.insert(key.clone(), self.jobs.len());
             self.jobs.push(Job {
@@ -626,7 +738,69 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 sequence,
             });
         }
+        if foreground && waiting {
+            self.preempt_background(device, cpu, bytes);
+        }
         Subscription::Waiting
+    }
+
+    /// Asks background executions to stop when a foreground demand needs the
+    /// CPU or the read slot they hold. Workers check the flag between read
+    /// chunks, so the resource returns promptly. Their jobs stay queued
+    /// for later. Imminent prefetch is left alone: it serves the next turn.
+    fn preempt_background(&mut self, device: Device, cpu: usize, bytes: Bytes) {
+        let live = || self.active.values().filter(|running| !running.blocked);
+        let cpu_short =
+            live().map(|running| running.cpu).sum::<usize>() + cpu > self.limits.workers;
+        let read_short = live()
+            .filter(|running| self.same_reads(running.device, device))
+            .count()
+            >= self.device_slots(device);
+        // Executions in flight hold input, scratch and total credit that
+        // eviction cannot return, so a foreground job short of them waits
+        // on the executions unless the background ones stop.
+        // Leased pages cannot be evicted either, so they count with the
+        // executions against the total.
+        let pinned: u64 = self
+            .cache
+            .iter()
+            .filter(|entry| !entry.background && Arc::strong_count(&entry.value.0) > 1)
+            .map(|entry| entry.bytes)
+            .sum();
+        let credit_short = bytes.input > self.limits.input - self.input
+            || bytes.scratch > self.limits.scratch - self.scratch
+            || bytes.total().is_some_and(|total| {
+                total > self.limits.bytes.saturating_sub(self.reserved + pinned)
+            });
+        if !cpu_short && !read_short && !credit_short {
+            return;
+        }
+        let preempted: Vec<usize> = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| {
+                job.attempt.is_some_and(|attempt| {
+                    let running = &self.active[&attempt];
+                    !running.blocked
+                        && (cpu_short || credit_short || self.same_reads(running.device, device))
+                        && job
+                            .subscribers
+                            .iter()
+                            .all(|interest| interest.demand.group == Group::Background)
+                })
+            })
+            .map(|(row, _)| row)
+            .collect();
+        for row in preempted {
+            let attempt = self.jobs[row]
+                .attempt
+                .take()
+                .expect("selected with an attempt");
+            self.active[&attempt]
+                .cancelled
+                .store(true, Ordering::Release);
+        }
     }
 
     fn fits(&self, bytes: Bytes, cpu: usize, group: Group) -> bool {
@@ -639,7 +813,12 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             && bytes.input <= self.limits.input
             && bytes.scratch <= self.limits.scratch
             && bytes.output <= self.limits.decoded
-            && (group.foreground() || (cpu < self.limits.workers && total <= self.limits.prefetch))
+            && (group.foreground()
+                || (cpu < self.limits.workers
+                    && total <= self.limits.prefetch
+                    && (group != Group::Background
+                        || (bytes.output <= self.limits.background
+                            && self.limits.background_entries > 0))))
     }
 
     /// Earliest time eligibility may change after a failed dispatch. Pass the
@@ -663,6 +842,19 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             .filter(|running| !running.blocked)
             .map(|running| running.cpu)
             .sum();
+        // While a foreground job that could start is waiting for resources,
+        // nothing from the background group starts: the resources background
+        // work gave back are the foreground job's.
+        let foreground_waiting = self.jobs.iter().any(|job| {
+            job.attempt.is_none()
+                && job.subscribers.iter().any(|interest| {
+                    let demand = &interest.demand;
+                    demand.group.foreground()
+                        && demand.earliest <= now
+                        && !self.is_quarantined(interest.work.device)
+                        && demand.after.iter().all(|key| self.is_resident(key))
+                })
+        });
         for (row, job) in self.jobs.iter().enumerate() {
             if job.attempt.is_some()
                 || self
@@ -686,10 +878,8 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     || work.bytes.input > self.limits.input - self.input
                     || work.bytes.scratch > self.limits.scratch - self.scratch
                     || demand.earliest > now
-                    || !demand
-                        .after
-                        .iter()
-                        .all(|key| self.cache_index.contains_key(key))
+                    || !demand.after.iter().all(|key| self.is_resident(key))
+                    || (demand.group == Group::Background && foreground_waiting)
                     || (!demand.group.foreground()
                         && (occupied + work.cpu == self.limits.workers
                             || (matches!(work.device, Device::Local(_)) && reads != 0)))
@@ -711,7 +901,24 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             let bytes = interest.work.bytes;
             let keep = interest.demand.after.clone();
             let speculative = !group.foreground();
-            if !self.make_room(bytes, speculative, &keep) {
+            // A background job waits for room. It never evicts a decoded page
+            // or imminent prefetch to start, and its output is bounded by the
+            // background pool, so a full decode allocation cannot starve it.
+            let background = group == Group::Background;
+            let admitted = if background {
+                let (total_short, _, prefetch_short) = self.shortage(bytes, true);
+                total_short == 0
+                    && prefetch_short == 0
+                    && self.limits.background_entries > 0
+                    && bytes.output
+                        <= self
+                            .limits
+                            .background
+                            .saturating_sub(self.background_output)
+            } else {
+                self.make_room(bytes, speculative, &keep)
+            };
+            if !admitted {
                 continue;
             }
             let attempt = Attempt(self.next_serial());
@@ -722,7 +929,11 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             self.reserved += bytes.reserved();
             self.input += bytes.input;
             self.scratch += bytes.scratch;
-            self.output += bytes.output;
+            if background {
+                self.background_output += bytes.output;
+            } else {
+                self.output += bytes.output;
+            }
             if speculative {
                 self.speculation += bytes.reserved();
             }
@@ -735,6 +946,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     service: work.service,
                     cpu: work.cpu,
                     speculative,
+                    background,
                     started: now,
                     cancelled: Arc::clone(&cancelled),
                     blocked: false,
@@ -773,10 +985,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     !self.is_quarantined(interest.work.device)
                         && demand.group.foreground()
                         && demand.earliest <= now
-                        && demand
-                            .after
-                            .iter()
-                            .all(|key| self.cache_index.contains_key(key))
+                        && demand.after.iter().all(|key| self.is_resident(key))
                 })
         })?;
         let stuck: Vec<bool> = self.jobs[row]
@@ -821,7 +1030,11 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         self.reserved -= running.bytes.reserved();
         self.input -= running.bytes.input;
         self.scratch -= running.bytes.scratch;
-        self.output -= running.bytes.output;
+        if running.background {
+            self.background_output -= running.bytes.output;
+        } else {
+            self.output -= running.bytes.output;
+        }
         if running.speculative {
             self.speculation -= running.bytes.reserved();
         }
@@ -852,28 +1065,39 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         let value = result
             .filter(|(_, bytes)| {
                 *bytes <= running.bytes.output
-                    && (demand.group.foreground()
-                        || self.make_room(
-                            Bytes {
-                                input: 0,
-                                scratch: 0,
-                                output: *bytes,
-                            },
-                            true,
-                            &demand.after,
-                        ))
+                    // A turn's output was reserved in the decode allocation at
+                    // dispatch, unless the execution began as background work
+                    // and was joined by a turn since: that one must find room.
+                    && ((demand.group.foreground() && !running.background)
+                        || (demand.group == Group::Background && self.make_background_room(*bytes))
+                        || (demand.group != Group::Background
+                            && self.make_room(
+                                Bytes {
+                                    input: 0,
+                                    scratch: 0,
+                                    output: *bytes,
+                                },
+                                !demand.group.foreground(),
+                                &demand.after,
+                            )))
             })
             .map(|(value, bytes)| {
                 self.service
                     .entry((running.device, running.service))
                     .or_default()
                     .observe(now.saturating_sub(running.started));
-                let speculative = !demand.group.foreground();
+                let background = demand.group == Group::Background;
+                let speculative = !demand.group.foreground() && !background;
                 let touched = self.next_serial();
                 let value = Lease(Arc::new(value));
-                self.resident += bytes;
-                if speculative {
-                    self.speculative_resident += bytes;
+                if background {
+                    self.background_resident += bytes;
+                    self.background_count += 1;
+                } else {
+                    self.resident += bytes;
+                    if speculative {
+                        self.speculative_resident += bytes;
+                    }
                 }
                 self.cache_index.insert(job.key.clone(), self.cache.len());
                 self.cache.push(Resident {
@@ -885,6 +1109,8 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     speculative,
                     detail: demand.group == Group::VisibleRefinement || !demand.after.is_empty(),
                     protected: false,
+                    background,
+                    stale: false,
                 });
                 value
             });
@@ -1111,14 +1337,16 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         job
     }
 
-    fn make_room(&mut self, bytes: Bytes, speculative: bool, keep: &[K]) -> bool {
+    /// Bytes an execution is short of the shared pools, and of the prefetch
+    /// allowance when it is speculative. `total` and `output` are the two
+    /// shortages whose larger one eviction must cover.
+    fn shortage(&self, bytes: Bytes, speculative: bool) -> (u64, u64, u64) {
         let total_short = bytes
             .reserved()
             .saturating_sub(self.limits.bytes - self.charged_bytes());
         let output_short = bytes
             .output
             .saturating_sub(self.limits.decoded - self.resident - self.output);
-        let required = total_short.max(output_short);
         let prefetch_short = if speculative {
             bytes
                 .reserved()
@@ -1126,13 +1354,21 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         } else {
             0
         };
+        (total_short, output_short, prefetch_short)
+    }
+
+    fn make_room(&mut self, bytes: Bytes, speculative: bool, keep: &[K]) -> bool {
+        let (total_short, output_short, prefetch_short) = self.shortage(bytes, speculative);
+        let required = total_short.max(output_short);
         if required == 0 && prefetch_short == 0 {
             return true;
         }
         let evictable = |entry: &Resident<K, V>| {
             // Lease does not expose Weak handles, so once the table is the
             // only owner, no other thread can acquire a new pin.
-            Arc::strong_count(&entry.value.0) == 1 && !keep.contains(&entry.key)
+            Arc::strong_count(&entry.value.0) == 1
+                && !entry.background
+                && !keep.contains(&entry.key)
         };
         let (available, speculative_available) = self
             .cache
@@ -1164,23 +1400,75 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 .filter(|(_, entry)| {
                     evictable(entry) && (reclaimed_prefetch >= prefetch_short || entry.speculative)
                 })
-                .min_by_key(|(_, entry)| (entry.tier(), Reverse(entry.distance), entry.touched))
+                .min_by_key(|(_, entry)| {
+                    (
+                        !entry.stale,
+                        entry.tier(),
+                        Reverse(entry.distance),
+                        entry.touched,
+                    )
+                })
             else {
                 break;
             };
-            let entry = self.cache.swap_remove(row);
-            self.cache_index.remove(&entry.key);
-            if let Some(moved) = self.cache.get(row) {
-                self.cache_index.insert(moved.key.clone(), row);
-            }
-            self.resident -= entry.bytes;
+            let entry = self.remove_resident(row);
             if entry.speculative {
-                self.speculative_resident -= entry.bytes;
                 reclaimed_prefetch += entry.bytes;
             }
             reclaimed += entry.bytes;
         }
         reclaimed >= required && reclaimed_prefetch >= prefetch_short
+    }
+
+    /// Takes one resident out of the tables and its bytes out of its pool.
+    fn remove_resident(&mut self, row: usize) -> Resident<K, V> {
+        let entry = self.cache.swap_remove(row);
+        self.cache_index.remove(&entry.key);
+        if let Some(moved) = self.cache.get(row) {
+            self.cache_index.insert(moved.key.clone(), row);
+        }
+        if entry.background {
+            self.background_resident -= entry.bytes;
+            self.background_count -= 1;
+        } else {
+            self.resident -= entry.bytes;
+            if entry.speculative {
+                self.speculative_resident -= entry.bytes;
+            }
+        }
+        entry
+    }
+
+    /// Evicts one unleased background result: stale ones first, then those
+    /// farthest from the viewport, then the least recently used.
+    fn evict_background(&mut self) -> bool {
+        let Some((row, _)) = self
+            .cache
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.background && Arc::strong_count(&entry.value.0) == 1)
+            .min_by_key(|(_, entry)| (!entry.stale, Reverse(entry.distance), entry.touched))
+        else {
+            return false;
+        };
+        self.remove_resident(row);
+        true
+    }
+
+    /// Makes room in the background pool for one more result of `bytes`.
+    /// Leased results cannot be evicted, so the answer can be no.
+    fn make_background_room(&mut self, bytes: u64) -> bool {
+        if bytes > self.limits.background || self.limits.background_entries == 0 {
+            return false;
+        }
+        while self.background_resident > self.limits.background - bytes
+            || self.background_count >= self.limits.background_entries
+        {
+            if !self.evict_background() {
+                return false;
+            }
+        }
+        true
     }
 
     fn balance_protected(&mut self) {
