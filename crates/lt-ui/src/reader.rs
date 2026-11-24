@@ -5,10 +5,9 @@ use std::{
 };
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AppContext as _, ClickEvent, Context, CursorStyle, ElementId,
-    FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Task, Window,
-    div, px, rgba,
+    AppContext as _, ClickEvent, Context, CursorStyle, FocusHandle, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
 };
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
@@ -18,7 +17,6 @@ use lt_core::{
     geom::{Affine, Rect},
     notice::ShowMessageStyle,
     page_order::{PageListing, PageRequest},
-    pan_zoom::PageMoveType,
     reading::{PageEndAction, Turn},
     spread::{FrameAnchor, FrameConfig, PageFrame, PagePlacement, PagePortion, TurnUnit},
     stretch::{
@@ -40,6 +38,7 @@ mod scheduled;
 pub mod settings;
 mod theme;
 mod transforms;
+mod transition;
 mod viewport;
 
 pub use decode::{
@@ -537,6 +536,11 @@ struct VisiblePage {
     lease: Option<decode::PagePixels>,
     detail_size: Option<(u32, u32)>,
     display_size: Option<(f64, f64)>,
+    /// Where the last paint drew the page, if it drew it from the atlas. A
+    /// page the worker compositor drew (rotated, flipped, or sampled with the
+    /// nearest-neighbour filter) or that was off screen has none, and a page
+    /// move has nothing of it to keep.
+    drawn: Option<transition::Drawn>,
 }
 
 #[derive(Clone, Copy)]
@@ -661,6 +665,11 @@ pub struct ReaderView {
     sizing: ReaderSizing,
     transforms: transforms::Transforms,
     visible: Vec<Option<VisiblePage>>,
+    /// The frame a page move is moving out, until the move ends. With
+    /// `visible`, the second of PLAN §5.4's two scene snapshots.
+    outgoing: Option<transition::Outgoing>,
+    /// The cross-fade the visible frame is still part of.
+    fade: Option<transition::Fade>,
     status: Option<String>,
     progress: String,
     viewport_name: Option<String>,
@@ -903,6 +912,8 @@ impl ReaderView {
             sizing,
             transforms,
             visible: Vec::new(),
+            outgoing: None,
+            fade: None,
             status: None,
             progress: String::new(),
             viewport_name: None,
@@ -1003,10 +1014,12 @@ impl ReaderView {
         }
     }
 
-    /// Takes what the visible and departed pages recorded since the last call.
+    /// Takes what the visible, leaving and departed pages recorded since the
+    /// last call.
     pub fn take_atlas_report(&mut self) -> crate::page::AtlasReport {
         let mut report = std::mem::take(&mut self.retired);
-        for page in self.visible.iter().flatten() {
+        let leaving = self.outgoing.iter().flat_map(|outgoing| &outgoing.pages);
+        for page in self.visible.iter().flatten().chain(leaving) {
             report.merge(page.atlas.borrow_mut().take_report());
         }
         report
@@ -1258,9 +1271,11 @@ impl ReaderView {
         let first_frame = previous.is_empty() && self.frame_revision == 0;
         // Only a different frame animates and refits: the same one published
         // again, such as by a turn at the book's end, changes nothing.
+        let mut moving = None;
         if !previous.is_empty() && !loaded.refinement && changed {
             self.frame_revision += 1;
             self.start_page_slide(window, cx);
+            moving = self.begin_page_move(window, cx);
         }
         self.status = loaded.detail_error;
         self.viewport_name = None;
@@ -1347,22 +1362,45 @@ impl ReaderView {
                     lease: seed.map(|seed| seed.lease.clone()),
                     detail_size: seed.and_then(|seed| seed.detail_size),
                     display_size: seed.map(|seed| seed.display_size),
+                    drawn: None,
                 }
             };
             visible.model.update(cx, |model, _| model.resume_tiles());
             self.visible.push(Some(visible));
         }
+        // A page move keeps the pages it leaves, as they were drawn, until it
+        // ends. Any other page goes at once, and so does one that was never
+        // drawn: it has nothing to show.
+        let mut leaving = Vec::new();
         for page in previous.into_iter().flatten() {
-            page.model.update(cx, |model, _| {
-                model.release_window(id);
-                model.pause_tiles();
-            });
-            let mut atlas = page.atlas.borrow_mut();
-            self.retired.merge(atlas.take_report());
-            atlas.release(window);
+            if moving.is_some() && page.drawn.is_some() {
+                page.model.update(cx, |model, _| {
+                    model.release_window(id);
+                    model.hold_tiles();
+                });
+                leaving.push(page);
+            } else {
+                self.release_page(page, window, cx);
+            }
+        }
+        if let (Some((kind, time, carried)), false) = (moving, leaving.is_empty()) {
+            self.start_outgoing(leaving, kind, time, carried, window, cx);
         }
         window.set_window_title(&title);
         cx.notify();
+    }
+
+    /// Gives back what `page` holds: its tile work, atlas images and share of
+    /// the budget.
+    fn release_page(&mut self, page: VisiblePage, window: &mut Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id().as_u64();
+        page.model.update(cx, |model, _| {
+            model.release_window(id);
+            model.pause_tiles();
+        });
+        let mut atlas = page.atlas.borrow_mut();
+        self.retired.merge(atlas.take_report());
+        atlas.release(window);
     }
 
     fn visible_page(&self, slot: usize) -> Option<&VisiblePage> {
@@ -1595,6 +1633,12 @@ impl gpui_kit::EventEmitter<ThemeTypeChanged> for ReaderView {}
 
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Reduced motion, or a move set to take no time, ends a move at once.
+        let reduced = self.transition(cx).is_zero();
+        if self.transforms.preferences.page_move(reduced).1.is_zero() {
+            self.fade = None;
+            self.end_outgoing(window, cx);
+        }
         let appearance = &self.appearance;
         let theme = &appearance.theme;
         let ink = appearance.foreground();
@@ -1660,6 +1704,16 @@ impl Render for ReaderView {
         let margin =
             (theme.length(LengthToken::ViewerGutter) + self.sizing.preferences.margin) * scale;
         self.transforms.centres = None;
+        for page in self.visible.iter_mut().flatten() {
+            page.drawn = None;
+        }
+        let mut shown = [None; 2];
+        let moved_out = self.outgoing_layer(window);
+        let mut viewport_element = if let Some(layer) = moved_out {
+            viewport_element.child(layer)
+        } else {
+            viewport_element
+        };
         if (left.is_some() || right.is_some())
             && let Some(frame) = policy.measure(
                 left.map_or(failed, PageGeometry::display),
@@ -1737,6 +1791,11 @@ impl Render for ReaderView {
                         });
                     } else if !view.viewport.is_empty() {
                         drawn[slot] = true;
+                        shown[slot] = Some(transition::Drawn {
+                            view,
+                            pixel_exact,
+                            canvas: canvas.round_edges(),
+                        });
                         content = content.child(PageElement::positioned(
                             page.model.clone(),
                             page.atlas.clone(),
@@ -1755,19 +1814,19 @@ impl Render for ReaderView {
             if self.transforms.is_gliding() {
                 window.request_animation_frame();
             }
-            let (kind, time) = preferences.page_move(self.transition(cx).is_zero());
-            viewport_element =
-                if self.frame_revision > 0 && kind == PageMoveType::Fade && !time.is_zero() {
-                    viewport_element.child(content.with_animation(
-                        ElementId::NamedInteger("page-turn".into(), self.frame_revision),
-                        Animation::new(time),
-                        |page, progress| page.opacity(progress),
-                    ))
-                } else {
-                    viewport_element.child(content)
-                };
+            viewport_element = if let Some(opacity) = self.fade_opacity() {
+                window.request_animation_frame();
+                viewport_element.child(content.opacity(opacity))
+            } else {
+                viewport_element.child(content)
+            };
         } else {
             self.transforms.compositor.clear(window);
+        }
+        for (page, shown) in self.visible.iter_mut().zip(shown) {
+            if let Some(page) = page {
+                page.drawn = shown;
+            }
         }
         if self.scheduled {
             for (page, drawn) in self.visible.iter().zip(drawn) {

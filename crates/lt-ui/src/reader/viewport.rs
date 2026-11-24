@@ -7,7 +7,6 @@ use gpui_kit::{
 };
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
-    book_setting::ReadOrder,
     geom::Point,
     pan_zoom::{PageMoveType, ScrollOutcome, ScrollPageParams, ViewContext, WheelNotches, Zoom},
     reading::Turn,
@@ -345,16 +344,10 @@ impl ReaderView {
         if kind != PageMoveType::Scroll || time.is_zero() {
             return;
         }
-        let width =
-            f64::from(f32::from(window.viewport_size().width)) * f64::from(window.scale_factor());
-        // The next page lies to the right in a left-to-right book.
-        let towards = match (self.transforms.turn, self.transforms.book.read_order) {
-            (Turn::Next, ReadOrder::LeftToRight) | (Turn::Previous, ReadOrder::RightToLeft) => 1.0,
-            _ => -1.0,
-        };
+        let distance = self.slide_distance(window);
         let now = self.transforms.now();
         self.transforms
             .slide
-            .glide(Point::new(-width * towards, 0.0), now, time);
+            .glide(Point::new(-distance, 0.0), now, time);
     }
 }
