@@ -289,12 +289,25 @@ fn feed(src: &gst_app::AppSrc, source: &dyn ByteSource, cursor: &Mutex<u64>, hin
     }
 }
 
-/// An `appsrc` that serves `source` in random-access mode.
+/// An `appsrc` that serves `source` in `stream_type` mode.
+///
+/// Probing uses [`gst_app::AppStreamType::Seekable`] (push mode) rather than
+/// [`gst_app::AppStreamType::RandomAccess`] (pull mode): in pull mode,
+/// GStreamer's `parsebin` unlocks the demuxer's sink pad stream lock before
+/// calling `remove_error_filter`, so a demuxer that fails on a truncated
+/// container right after activation can have its error silently dropped and
+/// leave the probe pipeline stalled until its deadline. In push mode the
+/// demuxer runs on `appsrc`'s streaming thread after `parsebin` finishes
+/// removing the filter. Playback uses `RandomAccess` so demuxers such as
+/// `matroskademux` can seek by pulling clusters directly.
 ///
 /// # Errors
 ///
 /// [`ProviderError::DependencyMissing`] when the element is not installed.
-pub fn source_element(source: Arc<dyn ByteSource>) -> Result<gst_app::AppSrc, ProviderError> {
+pub fn source_element(
+    source: Arc<dyn ByteSource>,
+    stream_type: gst_app::AppStreamType,
+) -> Result<gst_app::AppSrc, ProviderError> {
     let len = source.len().unwrap_or(0);
     let cursor = Arc::new(Mutex::new(0_u64));
     let reader = Arc::clone(&source);
@@ -307,7 +320,7 @@ pub fn source_element(source: Arc<dyn ByteSource>) -> Result<gst_app::AppSrc, Pr
         })
         .build();
     Ok(gst_app::AppSrc::builder()
-        .stream_type(gst_app::AppStreamType::RandomAccess)
+        .stream_type(stream_type)
         .format(gst::Format::Bytes)
         .size(i64::try_from(len).unwrap_or(i64::MAX))
         .callbacks(callbacks)
@@ -369,11 +382,14 @@ pub fn probe(
     source: Arc<dyn ByteSource>,
     name_hint: Option<&str>,
 ) -> Result<Probed, ProviderError> {
+    if source.len().unwrap_or(0) == 0 {
+        return Err(ProviderError::Unsupported);
+    }
     let pipeline = gst::Pipeline::new();
     let decodebin = gst::ElementFactory::make("decodebin3")
         .build()
         .map_err(|_| ProviderError::DependencyMissing("decodebin3".into()))?;
-    let appsrc = source_element(source)?;
+    let appsrc = source_element(source, gst_app::AppStreamType::Seekable)?;
     pipeline
         .add_many([appsrc.upcast_ref(), &decodebin])
         .map_err(|error| ProviderError::Corrupt(error.to_string()))?;
@@ -813,5 +829,54 @@ mod tests {
         let mut buf = [0; 12];
         assert_eq!(read_full(&source, 15, &mut buf).unwrap(), 5);
         assert_eq!(read_full(&source, 40, &mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn empty_garbage_and_truncated_containers_fail_without_stalling() {
+        use media_fixtures::{Clip, Container};
+
+        super::super::live::init().unwrap();
+        let assert_unreadable = |label: &str, bytes: Vec<u8>, hint: Option<&str>| {
+            let err = probe(Arc::new(Memory(bytes)), hint).unwrap_err();
+            assert!(
+                !matches!(&err, ProviderError::Corrupt(text) if text.contains("timed out")),
+                "{label}: probe hit its own timeout: {err:?}"
+            );
+            assert!(
+                matches!(
+                    err,
+                    ProviderError::Unsupported
+                        | ProviderError::Corrupt(_)
+                        | ProviderError::Truncated
+                ),
+                "{label}: unexpected {err:?}"
+            );
+        };
+
+        assert_unreadable("empty", Vec::new(), Some("empty.mkv"));
+        assert_unreadable("one-byte", vec![0x42], Some("tiny.mp4"));
+        assert_unreadable(
+            "garbage",
+            (0..4096_u32).map(|n| (n * 7 % 251) as u8).collect(),
+            Some("noise.mp4"),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        for (container, prefixes) in [
+            (Container::Mp4, &[32_usize, 2000][..]),
+            (Container::Mov, &[32_usize, 2000][..]),
+            (Container::Mkv, &[32_usize][..]),
+            (Container::Avi, &[32_usize, 2000][..]),
+        ] {
+            let mut clip = Clip::new(container);
+            clip.seconds = 2;
+            let path = clip.generate(dir.path()).unwrap();
+            let full = std::fs::read(&path).unwrap();
+            for &prefix in prefixes {
+                let slice = full[..prefix.min(full.len())].to_vec();
+                let hint = format!("cut.{}", container.extension());
+                assert_unreadable(&format!("{container:?} ({prefix}B)"), slice, Some(&hint));
+            }
+        }
     }
 }
