@@ -330,7 +330,7 @@ impl ReaderLaunch {
         }
         cx.update(|cx| match outcome {
             Ok(Siblings::Folder(folder)) => {
-                let picture = is_still(&stills(self.still.clone()), &active);
+                let picture = !active.is_dir() && is_still(&stills(self.still.clone()), &active);
                 if id == CommandId::ParentBook && picture {
                     let opening = Opening {
                         focus: active.file_name().map(OsString::from),

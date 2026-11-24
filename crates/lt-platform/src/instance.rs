@@ -304,9 +304,12 @@ fn read_by(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> io::
             .filter(|left| !left.is_zero())
             .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
         stream.set_read_timeout(Some(remaining))?;
-        match stream.read(&mut buffer[filled..])? {
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            read => filled += read,
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => filled += read,
+            // A signal is not the peer's silence: read again before the deadline.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -316,11 +319,15 @@ fn read_by(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> io::
 /// never decide at once which of them is the running program. The system
 /// releases it if the holder dies.
 fn guard(directory: &Path) -> Result<File, InstanceError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    // Only this user may hold the guard, as only this user may read the lock.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
         .open(directory.join(GUARD_NAME))
         .map_err(io_error("cannot open the instance guard"))?;
     file.lock()
@@ -691,14 +698,21 @@ mod tests {
         let started = Instant::now();
         let received = thread::scope(|scope| {
             let receiver = scope.spawn(|| running.server.wait().unwrap());
-            // One byte of a header, then silence until the test ends.
-            let mut idle = TcpStream::connect(address).unwrap();
-            idle.write_all(&MAGIC[..1]).unwrap();
+            // A peer that sends one byte of a header every quarter second,
+            // which a per-read timeout would never end.
+            let mut slow = TcpStream::connect(address).unwrap();
+            let trickle = scope.spawn(move || {
+                while slow.write_all(&MAGIC[..1]).is_ok() {
+                    thread::sleep(Duration::from_millis(250));
+                }
+            });
             assert!(matches!(
                 claim(directory.path(), &real).unwrap(),
                 Claim::Delivered
             ));
-            receiver.join().unwrap()
+            let received = receiver.join().unwrap();
+            trickle.join().unwrap();
+            received
         });
         assert_eq!(received, real);
         assert!(started.elapsed() < TIMEOUT, "{:?}", started.elapsed());
