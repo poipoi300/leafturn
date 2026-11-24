@@ -315,6 +315,29 @@ source evidence is in Results; the oracle trace that would confirm it is named w
    is small and tested) but move the ledger row to P3 and drop "legacy `Pagemark.json`" from the
    P1 import promise in PLAN §9.
 
+### Where the retired and out-of-scope settings land (#36)
+
+Spike F found that the generated P0 rows included settings that Phase 1 cannot
+exercise, and that two generated sentences were wrong: `ViewOrigin` and
+`IsViewStartPositionCenter` do not map to nothing (46.3's setters assign
+`ViewHorizontalOrigin` and `ViewVerticalOrigin`), and every `nv.Config` claim is
+now open because the scripting runtime is being replaced (#9). The ledger settles
+the fourteen rows this way:
+
+| Row | Tier | Why |
+| --- | --- | --- |
+| `Archive.Zip.IsFileWriteAccessEnabled` | P0 | Phase 1 is read-only and the default stays `false`; writing is `archive.ZipArchive.WriteAccess`, P2, `phase-3` |
+| `Image.Standard.IsAnimated{Gif,Png,Webp}Enabled` | P1, `phase-2` | playback arrives with animation; the first frame is `mode.PageContent.AnimatedStill`, P0 |
+| `Image.Standard.SupportFileTypes` | P1, `phase-2` | the import converts a pre-46 list into additions and exceptions (#6) |
+| `Performance.PreExtractSolidSize` | P1, `phase-2` | solid 7z and RAR books |
+| `View.ViewOrigin`, `View.IsViewStartPositionCenter` | P1, `phase-2` | the importer reports them and does not convert them yet (#6) |
+| `View.MainViewMergin` | P1, `phase-2` | the importer stages it as `MainViewMargin`; reading it into the reader is the import (#6) |
+| `View.IsLimitMove`, `View.IsMoveLockStart` | P0 | upstream's setters discard the value, so reporting it is the whole result |
+| `View.AutoRotate`, `View.BaseScale`, `Performance.IsPreExtractToMemory` | P3 | script aliases and a retired no-op; declined with the scripts (#9) |
+
+A converter that does convert is #6's work. A P0 `cfg` row no longer claims the
+UserSetting.json round trip or `nv.Config`; it claims what its tests run.
+
 ### Revised estimates for alias and script coverage
 
 These are estimates from the counts above, not measurements.

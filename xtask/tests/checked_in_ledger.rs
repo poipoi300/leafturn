@@ -84,7 +84,8 @@ fn seed_parses_and_every_evidence_rule_selects_rows_by_id() {
     for rule in &seed.rules {
         let evidence = rule.tests.is_some()
             || rule.behaviour_matches.is_some()
-            || rule.verified_on_platform.is_some();
+            || rule.verified_on_platform.is_some()
+            || rule.pending.is_some();
         assert!(
             !evidence || rule.ids.is_some(),
             "evidence must name its rows: {rule:?}"

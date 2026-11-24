@@ -106,6 +106,55 @@ impl Source {
         unescape(&raw[1..raw.len() - 1])
     }
 
+    /// Value of a regular interpolated string token (`$"..."`) whose every hole
+    /// is `{nameof(Name)}`, which reads as the last identifier of its argument;
+    /// `None` for any other token and for any other kind of hole.
+    pub fn nameof_interpolation(&self, index: usize) -> Option<String> {
+        let token = self.tokens.get(index)?;
+        if token.kind != TokenKind::Str {
+            return None;
+        }
+        let raw = &self.text[token.span.clone()];
+        let body = raw.strip_prefix("$\"")?.strip_suffix('"')?;
+        let mut value = String::new();
+        let mut literal = String::new();
+        let mut chars = body.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '{' if chars.peek() == Some(&'{') => {
+                    chars.next();
+                    literal.push('{');
+                }
+                '}' if chars.peek() == Some(&'}') => {
+                    chars.next();
+                    literal.push('}');
+                }
+                '{' => {
+                    value.push_str(&unescape(&std::mem::take(&mut literal))?);
+                    let mut hole = String::new();
+                    loop {
+                        match chars.next()? {
+                            '}' => break,
+                            other => hole.push(other),
+                        }
+                    }
+                    let argument = hole.trim().strip_prefix("nameof(")?.strip_suffix(')')?;
+                    let name = argument.trim().rsplit('.').next()?;
+                    let identifier = !name.is_empty()
+                        && !name.starts_with(|c: char| c.is_ascii_digit())
+                        && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                    if !identifier {
+                        return None;
+                    }
+                    value.push_str(name);
+                }
+                other => literal.push(other),
+            }
+        }
+        value.push_str(&unescape(&literal)?);
+        Some(value)
+    }
+
     /// Index just past the bracket that closes the one at `open`, searching up to `end`.
     pub fn matching(&self, open: usize, end: usize) -> Result<usize, ScanError> {
         let (opener, closer) = match self.text_of(open) {
@@ -497,6 +546,34 @@ mod tests {
         );
         assert_eq!(
             Source::parse("a.cs", r#""\q""#).unwrap().string_value(0),
+            None
+        );
+    }
+
+    #[test]
+    fn interpolated_names_resolve_only_when_every_hole_is_nameof() {
+        let value = |text: &str| Source::parse("a.cs", text).unwrap().nameof_interpolation(0);
+        assert_eq!(
+            value(r#"$"{nameof(A)}, {nameof(B.C)}""#).as_deref(),
+            Some("A, C")
+        );
+        assert_eq!(
+            value(r#"$"nv.Config.X{{y}}\t""#).as_deref(),
+            Some("nv.Config.X{y}\t")
+        );
+        for text in [
+            r#"$"{other}""#,
+            r#"$"{nameof(1x)}""#,
+            r#"$"{nameof()}""#,
+            r#"$"{nameof(A}""#,
+            r#"$"\q""#,
+            r#""{nameof(A)}""#,
+            r#"@"x""#,
+        ] {
+            assert_eq!(value(text), None, "{text}");
+        }
+        assert_eq!(
+            Source::parse("a.cs", "x").unwrap().nameof_interpolation(0),
             None
         );
     }

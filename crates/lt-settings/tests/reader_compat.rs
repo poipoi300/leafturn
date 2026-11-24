@@ -1,0 +1,233 @@
+//! Phase 1 persistence contracts of the NeeView settings that cross the reading
+//! MVP boundary (#36). Three entry points answer for each: the schema generated
+//! from the 46.3 source, Leafturn's native `settings.toml`, and the importer's
+//! dry run. The three contracts differ, and the ledger rows credit this file.
+
+use std::collections::BTreeMap;
+
+use lt_core::pan_zoom::MovementConstraint;
+use lt_settings::native::{
+    DecodeError, LoadError, LoadOutcome, NativeSettings, SettingIssue, SettingsFile,
+    UnreadableSettings,
+};
+use lt_settings::neeview::dry_run;
+use lt_settings::neeview::paths::{PathMap, PathStyle};
+use lt_settings::neeview::report::Why;
+use lt_settings::neeview::schema::{ConfigProperty, JsonAccess, Kind, Schema};
+use lt_settings::neeview::source::Profile;
+use serde_json::{Value, json};
+use toml::Table;
+
+const VIEW_SOURCE: &str = "default_source = 'neeview-46.3-view-config'\n";
+const PERFORMANCE_SOURCE: &str = "default_source = 'neeview-46.3-performance-config'\n";
+
+fn upstream(path: &str) -> &'static ConfigProperty {
+    Schema::neeview_46_3()
+        .config
+        .get(path)
+        .unwrap_or_else(|| panic!("{path} is not in the 46.3 schema"))
+}
+
+/// What `settings.toml` says about a document that the loader refuses, in words.
+fn refused(text: &str) -> Vec<String> {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    std::fs::write(&path, format!("schema_version = 1\n{text}")).unwrap();
+    match SettingsFile::new(&path).load() {
+        Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) => issues.iter().map(ToString::to_string).collect(),
+        other => panic!("expected validation issues, got {other:?}"),
+    }
+}
+
+fn unknown(path: &str) -> String {
+    SettingIssue::UnknownKey(path.to_owned()).to_string()
+}
+
+fn retired(path: &str) -> String {
+    SettingIssue::RetiredKey(path.to_owned()).to_string()
+}
+
+/// The import's dry run of a `UserSetting.json` that holds `config`.
+fn imported(config: &Value) -> lt_settings::neeview::ImportPlan {
+    let document = json!({ "Format": "NeeView/46.3.0", "Config": config });
+    let files = BTreeMap::from([(
+        "UserSetting.json".to_owned(),
+        serde_json::to_vec(&document).unwrap(),
+    )]);
+    dry_run(
+        &Profile::from_files(files),
+        Schema::neeview_46_3(),
+        &PathMap::new(PathStyle::Posix),
+        None,
+    )
+    .unwrap()
+}
+
+fn reported(plan: &lt_settings::neeview::ImportPlan, path: &str) -> Option<Why> {
+    let at = format!("Config.{path}");
+    plan.report
+        .unmapped
+        .iter()
+        .find(|unmapped| unmapped.at == at)
+        .map(|unmapped| unmapped.why.clone())
+}
+
+/// The settings file that a save of `settings` leaves on disk.
+fn saved(settings: &NativeSettings) -> Table {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    SettingsFile::new(&path).save(settings).unwrap();
+    std::fs::read_to_string(path).unwrap().parse().unwrap()
+}
+
+#[test]
+fn reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts() {
+    // Contract 1, read and written upstream but absent from Phase 1: the
+    // schema gives the default, native settings reports the key as unknown,
+    // and the import stages the value without applying it.
+    let write = upstream("Archive.Zip.IsFileWriteAccessEnabled");
+    assert_eq!(
+        (write.value.kind, &write.value.default, write.json),
+        (Kind::Bool, &json!(false), JsonAccess::Rw)
+    );
+    assert!(write.obsolete.is_none());
+    let animation = [
+        "Image.Standard.IsAnimatedGifEnabled",
+        "Image.Standard.IsAnimatedPngEnabled",
+        "Image.Standard.IsAnimatedWebpEnabled",
+    ];
+    for path in animation {
+        let flag = upstream(path);
+        assert_eq!(
+            (flag.value.kind, &flag.value.default, flag.json),
+            (Kind::Bool, &json!(true), JsonAccess::Rw),
+            "{path}"
+        );
+        assert!(flag.obsolete.is_none(), "{path}");
+    }
+    assert_eq!(
+        refused("[Archive.Zip]\nIsFileWriteAccessEnabled = true\n"),
+        [unknown("Archive.Zip.IsFileWriteAccessEnabled")]
+    );
+    let mut flags = refused(
+        "[Image.Standard]\nIsAnimatedGifEnabled = false\nIsAnimatedPngEnabled = false\nIsAnimatedWebpEnabled = false\n",
+    );
+    flags.sort();
+    let mut expected = animation.map(unknown);
+    expected.sort();
+    assert_eq!(flags, expected);
+    let plan = imported(&json!({
+        "Archive": { "Zip": { "IsFileWriteAccessEnabled": true } },
+        "Image": { "Standard": {
+            "IsAnimatedGifEnabled": false,
+            "IsAnimatedPngEnabled": false,
+            "IsAnimatedWebpEnabled": false
+        } }
+    }));
+    for path in ["Archive.Zip.IsFileWriteAccessEnabled"]
+        .into_iter()
+        .chain(animation)
+    {
+        assert!(plan.settings.values.contains_key(path), "{path}");
+        assert_eq!(reported(&plan, path), None, "{path}");
+    }
+    // The saved file never carries them, whatever else it holds.
+    let mut changed = NativeSettings::default();
+    changed.view_transforms.keep_scale = true;
+    for settings in [NativeSettings::default(), changed] {
+        let file = saved(&settings);
+        assert!(!file.contains_key("Archive") && !file.contains_key("Image"));
+    }
+
+    // Contract 2, read from old files and never written, with a setter that
+    // discards the value: the schema says so, native settings reports the key
+    // as retired, and the import reports it as legacy. The successor is live.
+    for path in ["View.IsLimitMove", "View.IsMoveLockStart"] {
+        let legacy = upstream(path);
+        assert_eq!(
+            (legacy.json, legacy.value.kind),
+            (JsonAccess::Read, Kind::Bool)
+        );
+        let obsolete = legacy.obsolete.as_ref().expect(path);
+        assert_eq!(obsolete.alternative.as_deref(), Some("MovementConstraint"));
+        assert_eq!(obsolete.since, Some(46));
+        assert_eq!(obsolete.forwards_to, None, "{path} must not forward");
+    }
+    assert_eq!(
+        refused(&format!(
+            "[View]\n{VIEW_SOURCE}IsLimitMove = true\nIsMoveLockStart = false\n"
+        )),
+        [retired("View.IsLimitMove"), retired("View.IsMoveLockStart")]
+    );
+    let plan = imported(&json!({ "View": { "IsLimitMove": false, "IsMoveLockStart": true } }));
+    for path in ["View.IsLimitMove", "View.IsMoveLockStart"] {
+        assert_eq!(
+            reported(&plan, path),
+            Some(Why::LegacyNotMigrated),
+            "{path}"
+        );
+    }
+    assert!(plan.settings.values.is_empty());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    std::fs::write(
+        &path,
+        format!("schema_version = 1\n[View]\n{VIEW_SOURCE}MovementConstraint = 'Snap'\n"),
+    )
+    .unwrap();
+    let LoadOutcome::Primary(live) = SettingsFile::new(&path).load().unwrap() else {
+        panic!("the successor key must load");
+    };
+    assert_eq!(live.view_transforms.movement, MovementConstraint::Snap);
+    assert_eq!(
+        NativeSettings::default().view_transforms.movement,
+        MovementConstraint::LockUntilResized
+    );
+
+    // Contract 3, never serialised and reachable only from scripts: the schema
+    // says neither read nor written, native settings reports the key as
+    // retired, and the import reports it as ignored by upstream.
+    let script_only = [
+        (
+            "Performance.IsPreExtractToMemory",
+            "Performance",
+            PERFORMANCE_SOURCE,
+            None,
+        ),
+        (
+            "View.AutoRotate",
+            "View",
+            VIEW_SOURCE,
+            Some("nv.Config.BookSetting.AutoRotate"),
+        ),
+        (
+            "View.BaseScale",
+            "View",
+            VIEW_SOURCE,
+            Some("nv.Config.BookSetting.BaseScale"),
+        ),
+    ];
+    for (path, table, source, alternative) in script_only {
+        let property = upstream(path);
+        assert_eq!(property.json, JsonAccess::None, "{path}");
+        let obsolete = property.obsolete.as_ref().expect(path);
+        assert_eq!(obsolete.alternative.as_deref(), alternative, "{path}");
+        let key = path.rsplit('.').next().unwrap();
+        assert_eq!(
+            refused(&format!("[{table}]\n{source}{key} = 1\n")),
+            [retired(path)],
+            "{path}"
+        );
+        let (parent, name) = path.split_once('.').unwrap();
+        let plan = imported(&json!({ parent: { name: 1 } }));
+        assert_eq!(
+            reported(&plan, path),
+            Some(Why::IgnoredByUpstream),
+            "{path}"
+        );
+        assert!(!plan.settings.values.contains_key(path), "{path}");
+    }
+}

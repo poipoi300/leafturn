@@ -67,11 +67,40 @@ Pending is bounded three ways:
 - A row with tests carries no `pending`, and `behaviour_matches` or a non-empty
   `verified_on_platform` requires a test ID on any tier.
 
-P2 and P3 rows need neither tests nor `pending` until their phase begins.
+P2 and P3 rows need neither tests nor `pending` until their phase begins. A seed
+rule can still give one the milestone it waits for (`pending = "phase-3"`, by
+`ids` only), so a row that was split off a P0 or P1 row points at the phase that
+will test it.
 
 Evidence is recorded in the seed by exact row ID. A seed rule that sets `tests`,
-`behaviour_matches` or `verified_on_platform` must select with `ids`, never with
-`prefix` or `group`, so a test is never credited to a row it does not exercise.
+`behaviour_matches`, `verified_on_platform` or `pending` must select with `ids`,
+never with `prefix` or `group`, so a test is never credited to a row it does not
+exercise.
+
+## Rows that cross the reading MVP boundary
+
+A row sits in the tier of the phase that tests it (PLAN §13). When an upstream
+setting reaches past what Phase 1 keeps, the seed settles it one of three ways,
+and `xtask::reading_mvp_scope_dispositions_are_explicit` holds each named row to
+its disposition:
+
+- **Keep** the part Phase 1 has and test it. `cfg.Archive.Zip.IsFileWriteAccessEnabled`
+  stays P0 with its default `false` and no native key. The later behaviour is a
+  hand-written row (`extra_rows`) in a later tier: `archive.ZipArchive.WriteAccess`
+  is P2 and waits for `phase-3`. The Phase 1 behaviour of a later setting is also
+  such a row: `mode.PageContent.AnimatedStill`.
+- **Move** the row to the phase that delivers it, with the milestone it waits for
+  and the issue that decides it: the importer's converters are #6, and the runtime
+  that replaces QuickJS is #9.
+- **Decline** a script-only alias or a retired no-op as P3, with the written
+  reason in `expected`.
+
+The generator describes a settings property that upstream reads and writes as
+round-tripping through UserSetting.json, the settings UI and `nv.Config`. A P0 row
+does not claim that: the import is Phase 2 and no script map ships in Phase 1, so
+the seed rewrites the sentence for P0 rows and a row says only what its tests
+exercise. `behaviour_matches` is set only where the listed tests run the entry
+point the `expected` text names and check its result.
 
 ## Generating and checking
 
