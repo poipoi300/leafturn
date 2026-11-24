@@ -35,6 +35,7 @@ mod compositor;
 pub(crate) mod decode;
 mod input;
 mod page_list;
+mod page_slider;
 mod placeholder;
 pub mod probe;
 mod scheduled;
@@ -657,6 +658,7 @@ pub struct ReaderView {
     focus: FocusHandle,
     sort_focus: FocusHandle,
     page_list: page_list::PageList,
+    page_slider: page_slider::PageSlider,
     sort_mode: Option<PageSortMode>,
     commands: async_channel::Sender<Navigation>,
     intent: u64,
@@ -810,30 +812,56 @@ impl ReaderView {
                     }
                 }
                 loop {
-                    // Every step uses the result of the previous command. This matters
-                    // when a shift or a direction change regroups a spread.
                     let Ok(command) = input.recv().await else {
                         return;
                     };
-                    let mut loaded =
-                        if let Some(next) = loader.command(frame, anchor, command.command) {
-                            anchor = next;
-                            loader.load(anchor)
-                        } else {
-                            // Nothing moved. The frame it is on answers the command,
-                            // with the pages it already decoded.
-                            let mut loaded = last.clone();
-                            loaded.edge = match command.command {
-                                Command::Turn(turn, _) => Some(turn),
-                                _ => None,
+                    let mut batch = vec![command];
+                    while let Ok(command) = input.try_recv() {
+                        batch.push(command);
+                    }
+                    // The last jump decides where the reader lands, so what
+                    // queued before it decodes nothing. A sort or a page mode
+                    // change there still applies.
+                    let landing = batch
+                        .iter()
+                        .rposition(|queued| matches!(queued.command, Command::Jump(..)))
+                        .unwrap_or(0);
+                    let mut changed = false;
+                    for (position, command) in batch.into_iter().enumerate() {
+                        if position < landing {
+                            if matches!(command.command, Command::Sort(_) | Command::TogglePageMode)
+                                && let Some(next) = loader.command(frame, anchor, command.command)
+                            {
+                                anchor = next;
+                                changed = true;
+                            }
+                            continue;
+                        }
+                        // Every step uses the result of the previous command. This
+                        // matters when a shift or a direction change regroups a spread.
+                        let mut loaded =
+                            if let Some(next) = loader.command(frame, anchor, command.command) {
+                                anchor = next;
+                                loader.load(anchor)
+                            } else if std::mem::take(&mut changed) {
+                                loader.load(anchor)
+                            } else {
+                                // Nothing moved. The frame it is on answers the command,
+                                // with the pages it already decoded.
+                                let mut loaded = last.clone();
+                                loaded.edge = match command.command {
+                                    Command::Turn(turn, _) => Some(turn),
+                                    _ => None,
+                                };
+                                loaded
                             };
-                            loaded
-                        };
-                    loaded.answers = Some(command.intent);
-                    frame = loaded.frame;
-                    last = loaded.clone();
-                    if completed.send(Ok(loaded)).await.is_err() {
-                        return;
+                        changed = false;
+                        loaded.answers = Some(command.intent);
+                        frame = loaded.frame;
+                        last = loaded.clone();
+                        if completed.send(Ok(loaded)).await.is_err() {
+                            return;
+                        }
                     }
                 }
             },
@@ -922,6 +950,7 @@ impl ReaderView {
             focus,
             sort_focus: cx.focus_handle().tab_stop(true),
             page_list: page_list::PageList::new(cx),
+            page_slider: page_slider::PageSlider::new(cx),
             commands,
             sort_mode: None,
             intent: 0,
@@ -1059,6 +1088,17 @@ impl ReaderView {
             report.merge(page.atlas.borrow_mut().take_report());
         }
         report
+    }
+
+    /// The window's panels, for the registry's checked and availability
+    /// queries.
+    #[must_use]
+    pub fn window_state(&self) -> lt_command::WindowState {
+        lt_command::WindowState {
+            page_list_visible: self.page_list.open,
+            slider_visible: self.page_slider.visible,
+            ..lt_command::WindowState::default()
+        }
     }
 
     /// What the reader tells its user instead of a page: why the book did not
@@ -1236,6 +1276,7 @@ impl ReaderView {
             Err(error) => {
                 self.loading = false;
                 self.transforms.awaiting_turn = false;
+                self.page_slider.abandon();
                 self.status = Some(error);
                 cx.notify();
                 return;
@@ -1243,6 +1284,15 @@ impl ReaderView {
         };
         if let Some(answered) = loaded.answers {
             self.completed_intent = self.completed_intent.max(answered);
+            // A loader without intents answers every command in turn. A
+            // frame for one a later command replaces is never shown: the
+            // later one gets a frame of its own.
+            if loaded.intent.is_none() && answered < self.intent {
+                if let Some(turn) = loaded.edge {
+                    self.end_of_book(turn, cx);
+                }
+                return;
+            }
         }
         if let Some(intent) = loaded.intent {
             if intent != self.intent {
@@ -1731,6 +1781,7 @@ impl Render for ReaderView {
         } else {
             0.0
         };
+        let slider_height = self.page_slider.height();
         let root = div()
             .id("reader")
             .relative()
@@ -1739,6 +1790,8 @@ impl Render for ReaderView {
             .bg(rgba(u32::from_be_bytes(appearance.canvas())))
             .text_color(ink)
             .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_move(cx.listener(Self::slider_dragged))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::slider_released))
             .on_drop(cx.listener(|_, dropped: &gpui_kit::ExternalPaths, _, cx| {
                 cx.emit(PathsDropped(dropped.paths().to_vec()));
             }));
@@ -1777,7 +1830,7 @@ impl Render for ReaderView {
             0.0,
             f64::from(TOOLBAR_HEIGHT) * scale,
             f64::from(f32::from(size.width) - panel_width) * scale,
-            f64::from(f32::from(size.height)) * scale,
+            f64::from(f32::from(size.height) - slider_height) * scale,
         );
         let mode = self.sizing.selection.mode();
         let native_pixels = mode == StretchMode::ActualSize;
@@ -1937,6 +1990,7 @@ impl Render for ReaderView {
             .absolute()
             .inset_0()
             .right(px(panel_width))
+            .bottom(px(slider_height))
             .child(viewport_element);
         if let Some(error) = &appearance.diagnostic {
             reader = reader.child(theme_diagnostic(error, ink, appearance.surface()));
@@ -1974,6 +2028,13 @@ impl Render for ReaderView {
                     .children(self.page_list.button(ink, compact, cx))
                     .child(self.settings_button(cx)),
             )
+            .children(self.page_slider_bar(
+                ink,
+                appearance.surface(),
+                page_slider::SliderColors::new(&appearance.theme),
+                panel_width,
+                cx,
+            ))
             .children(self.page_list.render(
                 ink,
                 appearance.surface(),

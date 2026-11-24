@@ -27,7 +27,7 @@ pub(super) fn page(index: usize) -> LoadedPage {
     picture(index, 400, 560)
 }
 
-fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
+pub(super) fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
     LoadedPage {
         pixel_aspect: 1.0,
         name: format!("page {index}"),
@@ -45,6 +45,13 @@ pub(super) fn indices(view: &ReaderView) -> Vec<usize> {
         .flatten()
         .map(|p| p.placement.index)
         .collect()
+}
+
+/// Hides the page slider, for pixel tests that measure the page against the
+/// whole height below the toolbar.
+fn without_slider(mut view: ReaderView) -> ReaderView {
+    view.page_slider.visible = false;
+    view
 }
 
 #[test]
@@ -969,9 +976,9 @@ fn sort_commands_keep_the_occurrence_and_decode_in_the_new_order() {
 }
 
 #[derive(Clone)]
-struct SortableTestListing {
-    generation: PageGeneration,
-    order: PageOrder,
+pub(super) struct SortableTestListing {
+    pub generation: PageGeneration,
+    pub order: PageOrder,
 }
 
 impl PageListing for SortableTestListing {
@@ -1600,7 +1607,7 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
     let window = app
         .open_window(size(px(640.0), px(360.0)), |window, cx| {
             cx.new(|cx| {
-                ReaderView::new(
+                without_slider(ReaderView::new(
                     "Pixel grid".into(),
                     move || {
                         Ok((NonZeroUsize::MIN, move |_| {
@@ -1617,7 +1624,7 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
                     },
                     window,
                     cx,
-                )
+                ))
             })
         })
         .unwrap();
@@ -1712,8 +1719,8 @@ fn actual_size_keeps_one_image_pixel_per_device_pixel() {
 type PreviewAttempts = Arc<Mutex<Vec<(usize, DecodeUrgency, u64)>>>;
 
 #[derive(Default)]
-struct ScheduledTestBook {
-    requests: Arc<Mutex<Vec<(usize, Quality)>>>,
+pub(super) struct ScheduledTestBook {
+    pub requests: Arc<Mutex<Vec<(usize, Quality)>>>,
     bad_page: Option<usize>,
     large: bool,
     asymmetric: bool,
@@ -2490,7 +2497,7 @@ fn reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi() {
         .open_window(size(px(321.0), px(240.0)), |window, cx| {
             window.set_scale_factor(1.25);
             cx.new(|cx| {
-                ReaderView::with_options(
+                without_slider(ReaderView::with_options(
                     "Orientation".into(),
                     ReaderOptions {
                         book: BookSetting {
@@ -2523,7 +2530,7 @@ fn reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi() {
                     },
                     window,
                     cx,
-                )
+                ))
             })
         })
         .unwrap();
@@ -3927,7 +3934,7 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
                 app.open_window(logical, |window, cx| {
                     window.set_scale_factor(scale);
                     cx.new(|cx| {
-                        ReaderView::with_scheduled_loader(
+                        without_slider(ReaderView::with_scheduled_loader(
                             "Tiled".into(),
                             ReaderOptions {
                                 show_loading: false,
@@ -3938,7 +3945,7 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
                             || Ok((3.try_into().unwrap(), TiledBook)),
                             window,
                             cx,
-                        )
+                        ))
                     })
                 })
                 .expect("headless window opens")

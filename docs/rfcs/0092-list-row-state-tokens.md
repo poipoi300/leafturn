@@ -47,6 +47,27 @@ requires. The `page_list_row_states_resolve_from_theme_tokens` test checks
 4.5:1 for text and muted page numbers on every fill. It also checks 3:1 for
 both marks on every fill, and that the four row backgrounds differ.
 
+## Page slider
+
+Issue #44 paints the page slider from the same tokens, so one setting marks
+the current page in both places. No token is added and none changes its
+value.
+
+| Token | Also paints |
+| --- | --- |
+| `list.current.indicator` | the slider's thumb and the part of the track already read |
+| `list.focus.border` | 2 px outline of the focused slider track |
+| `list.hover.background` | fill of the slider track under the pointer |
+| `list.pressed.background` | fill of the slider track while the pointer drags it |
+
+The thumb has a 2 px ring in the surface colour, so it stays distinct where
+it crosses the read part of the track. The rest of the rail is the ink at the
+decorative divider opacity and is not measured. The resolver's 3:1 checks on
+`osd.background` cover the thumb and the focus outline as well. The
+`page_slider_colours_come_from_theme_tokens_and_meet_wcag` test holds the
+built-in themes to 3:1 for both on every track fill, and to 4.5:1 for the
+page number.
+
 ## Built-in values
 
 The built-in themes use the ink at these opacities. Only the focus outline
