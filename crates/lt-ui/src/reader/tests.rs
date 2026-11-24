@@ -1913,6 +1913,7 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
                 edge: None,
                 restated: false,
                 refined: false,
+                epoch: 0,
                 seeds: vec![],
                 detail_error: None,
             };
@@ -4430,6 +4431,11 @@ mod book_edge {
         assert_eq!(state(&window), (true, Some(1), vec![1], false));
         nowhere(&mut window);
         assert_eq!(state(&window), (true, Some(1), vec![1], false));
+        // A fallback from another frame, even one with the same ordinals as
+        // this one, is dropped rather than kept for the next turn to replay.
+        window.update(|view, _, _| view.fallback.as_mut().unwrap().epoch += 1);
+        nowhere(&mut window);
+        assert_eq!(state(&window), (false, None, vec![1], false));
     }
 
     #[test]

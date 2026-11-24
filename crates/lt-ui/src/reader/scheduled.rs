@@ -508,6 +508,7 @@ impl ReadState {
             edge: None,
             restated: false,
             refined: false,
+            epoch: self.epoch,
             seeds,
             detail_error: self.detail_error.clone(),
         }

@@ -387,6 +387,10 @@ struct LoadedFrame {
     /// a command that changed nothing, and whether its pixels hold detail.
     restated: bool,
     refined: bool,
+    /// The loader's count of frames begun, so equal values are one frame
+    /// whatever its ordinals have since come to mean. Zero from a loader that
+    /// does not count.
+    epoch: u64,
     seeds: Vec<PageSeed>,
     detail_error: Option<String>,
 }
@@ -460,6 +464,7 @@ impl<F: PageLoader> FrameLoader<F> {
             edge: None,
             restated: false,
             refined: false,
+            epoch: 0,
             seeds: Vec::new(),
             detail_error: None,
         }
@@ -1188,9 +1193,10 @@ impl ReaderView {
             } else if loaded.refined {
                 // Detail pixels are not a fallback. The one kept is this
                 // frame's preview, if the reader ever had it.
-                let kept = self.fallback.as_ref().is_some_and(|fallback| {
-                    fallback.frame == loaded.frame && fallback.anchor == loaded.anchor
-                });
+                let kept = self
+                    .fallback
+                    .as_ref()
+                    .is_some_and(|fallback| fallback.epoch == loaded.epoch);
                 self.detailed = kept;
                 if !kept {
                     self.fallback = None;
