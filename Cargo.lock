@@ -5159,6 +5159,7 @@ dependencies = [
  "lt-catalog",
  "lt-core",
  "lt-json",
+ "lt-theme",
  "serde",
  "serde_json",
  "sha2 0.11.1",
