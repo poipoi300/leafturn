@@ -707,8 +707,8 @@ pub struct ReaderView {
     recording: bool,
     /// Reports of pages that left the screen since the last drain.
     retired: crate::page::AtlasReport,
-    /// Applies edits from the shared settings model.
-    settings: Option<gpui_kit::Subscription>,
+    /// Applies setting and shortcut edits from the shared settings model.
+    settings: Option<[gpui_kit::Subscription; 2]>,
     settings_focus: FocusHandle,
     /// What keys, clicks and the wheel mean.
     input: InputRouter,
@@ -976,7 +976,11 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings = Some(cx.subscribe_in(
+        let keymap = cx.subscribe(model, |view, model, settings::KeymapEdited, cx| {
+            let overrides = model.read(cx).shortcuts().overrides().clone();
+            view.use_shortcuts(&overrides);
+        });
+        let edits = cx.subscribe_in(
             model,
             window,
             |view, model, settings::SettingEdited(setting), window, cx| {
@@ -1007,7 +1011,21 @@ impl ReaderView {
                     _ => {}
                 }
             },
-        ));
+        );
+        self.settings = Some([edits, keymap]);
+    }
+
+    /// Rebuilds the keymap from the user's shortcut changes, keeping the
+    /// other input settings and the buttons held. The changes name the
+    /// preset they are from, which becomes the reader's.
+    fn use_shortcuts(&mut self, overrides: &Overrides) {
+        let settings = InputSettings {
+            preset: overrides.base,
+            ..*self.input.settings()
+        };
+        self.input
+            .reconfigure(settings, overrides)
+            .expect("the settings model holds shortcuts that build a keymap");
     }
 
     /// Opens the settings window, or brings it forward, for `app.settings`.

@@ -1,8 +1,10 @@
 //! The native settings every reader window shares, and the window that edits
 //! them.
 //!
-//! One [`SettingsModel`] holds the settings. An edit applies to every open
-//! reader at once and is saved sparsely, in edit order, off the UI thread.
+//! One [`SettingsModel`] holds the settings and the user's shortcut changes.
+//! An edit applies to every open reader at once and is saved sparsely, in
+//! edit order, off the UI thread: settings to `settings.toml`, shortcuts to
+//! `keymap.toml`.
 
 mod window;
 
@@ -13,12 +15,17 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled as _, div, px, svg,
 };
-use lt_settings::native::{
-    NativeSettings, SettingIssue, SettingsFile,
-    catalog::{self, Setting, SettingValue},
+use lt_command::Preset;
+use lt_input::{Overrides, ShortcutEditor};
+use lt_settings::{
+    keymap::KeymapFile,
+    native::{
+        NativeSettings, SettingIssue, SettingsFile,
+        catalog::{self, Setting, SettingValue},
+    },
 };
 
-pub use window::SettingsWindow;
+pub use window::{Section, SettingsWindow};
 
 use super::{
     ReaderView, settings_invocation,
@@ -31,16 +38,27 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SettingEdited(pub &'static Setting);
 
+/// The user's shortcut changes were edited. Every reader rebuilds its keymap
+/// from [`SettingsModel::shortcuts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeymapEdited;
+
 type Edit = (&'static Setting, SettingValue);
 
-/// The reader's native settings and where edits to them are saved.
+/// The reader's native settings and shortcuts, and where edits to them are
+/// saved.
 pub struct SettingsModel {
     settings: NativeSettings,
     file: Option<PathBuf>,
     writer: Option<async_channel::Sender<Edit>>,
+    shortcuts: ShortcutEditor,
+    keymap_file: Option<PathBuf>,
+    keymap_writer: Option<async_channel::Sender<Overrides>>,
 }
 
 impl EventEmitter<SettingEdited> for SettingsModel {}
+
+impl EventEmitter<KeymapEdited> for SettingsModel {}
 
 struct Installed(Entity<SettingsModel>);
 
@@ -51,13 +69,19 @@ impl SettingsModel {
     /// file, each edit is written to it in edit order off the UI thread, and
     /// quitting waits for the queued writes within GPUI's shutdown timeout.
     pub fn install(settings: NativeSettings, file: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
-        let writer = file
-            .clone()
-            .map(|path| spawn_writer(SettingsFile::new(path), cx));
+        let writer = file.clone().map(|path| {
+            let file = SettingsFile::new(path);
+            spawn_writer(cx, "settings", move |burst: Vec<Edit>| write(&file, &burst))
+        });
+        let shortcuts = ShortcutEditor::new(&Overrides::new(Preset::default()))
+            .expect("the preset's shortcuts are triggers");
         let model = cx.new(|_| Self {
             settings,
             file,
             writer,
+            shortcuts,
+            keymap_file: None,
+            keymap_writer: None,
         });
         cx.set_global(Installed(model.clone()));
         model
@@ -80,6 +104,63 @@ impl SettingsModel {
     #[must_use]
     pub fn file(&self) -> Option<&Path> {
         self.file.as_deref()
+    }
+
+    /// The user's shortcut changes and the keymap they make.
+    #[must_use]
+    pub fn shortcuts(&self) -> &ShortcutEditor {
+        &self.shortcuts
+    }
+
+    /// The file shortcut changes are saved to, if any.
+    #[must_use]
+    pub fn keymap_file(&self) -> Option<&Path> {
+        self.keymap_file.as_deref()
+    }
+
+    /// Starts from the user's shortcut changes in `shortcuts`. With a file,
+    /// each later change is saved to it off the UI thread, the latest of a
+    /// burst once, and quitting waits for the queued save.
+    pub fn use_keymap(
+        &mut self,
+        shortcuts: ShortcutEditor,
+        file: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.keymap_writer = file.clone().map(|path| {
+            let file = KeymapFile::new(path);
+            spawn_writer(cx, "shortcuts", move |burst: Vec<Overrides>| {
+                let latest = burst.last().expect("a burst holds an edit");
+                file.save(latest).map_err(|error| error.to_string())
+            })
+        });
+        self.keymap_file = file;
+        self.shortcuts = shortcuts;
+        cx.emit(KeymapEdited);
+        cx.notify();
+    }
+
+    /// Changes the shortcuts for every reader and queues them for saving
+    /// when `change` reports a change.
+    ///
+    /// # Errors
+    ///
+    /// Returns the editor's refusal, with the shortcuts unchanged.
+    pub fn edit_shortcuts<E>(
+        &mut self,
+        change: impl FnOnce(&mut ShortcutEditor) -> Result<bool, E>,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, E> {
+        let changed = change(&mut self.shortcuts)?;
+        if changed {
+            if let Some(writer) = &self.keymap_writer {
+                // An unbounded channel only refuses sends after quitting closes it.
+                let _ = writer.try_send(self.shortcuts.overrides().clone());
+            }
+            cx.emit(KeymapEdited);
+            cx.notify();
+        }
+        Ok(changed)
     }
 
     /// Changes a setting for every reader and queues it for saving.
@@ -163,8 +244,14 @@ impl ReaderView {
     }
 }
 
-fn spawn_writer(file: SettingsFile, cx: &mut App) -> async_channel::Sender<Edit> {
-    let (sender, edits) = async_channel::unbounded::<Edit>();
+/// Runs `write` on each burst of values sent to the returned channel, in
+/// order, off the UI thread. A failure is reported and the next burst tried.
+fn spawn_writer<T: Send + 'static>(
+    cx: &mut App,
+    what: &'static str,
+    mut write: impl FnMut(Vec<T>) -> Result<(), String> + Send + 'static,
+) -> async_channel::Sender<T> {
+    let (sender, edits) = async_channel::unbounded::<T>();
     let writer = cx.background_spawn(async move {
         while let Ok(first) = edits.recv().await {
             // A burst of edits is written once.
@@ -172,8 +259,8 @@ fn spawn_writer(file: SettingsFile, cx: &mut App) -> async_channel::Sender<Edit>
             while let Ok(next) = edits.try_recv() {
                 burst.push(next);
             }
-            if let Err(error) = write(&file, &burst) {
-                eprintln!("Could not save settings — {error}");
+            if let Err(error) = write(burst) {
+                eprintln!("Could not save {what} — {error}");
             }
         }
     });

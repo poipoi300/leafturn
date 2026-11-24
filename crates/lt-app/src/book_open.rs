@@ -10,13 +10,18 @@ use crate::{
     bookmark,
 };
 use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
+use lt_command::InputSettings;
 use lt_command::{CommandId, DisabledReason, ToggleMode};
 use lt_format_host::{
     adjacent::{AdjacentBooks, AdjacentError, AdjacentLimits},
     book::{FolderOptions, is_still},
     still::StillPolicy,
 };
-use lt_settings::native::{LoadOutcome, NativeSettings, SettingsFile};
+use lt_input::{InputRouter, Overrides, ShortcutEditor};
+use lt_settings::{
+    keymap::{KeymapFile, KeymapLoad, KeymapLoadError},
+    native::{LoadError, LoadOutcome, NativeSettings, SettingsFile},
+};
 use lt_ui::reader::{
     ReaderOptions, ReaderView, ThemeSource,
     settings::{SettingEdited, SettingsModel},
@@ -54,16 +59,43 @@ pub(super) struct ReaderLaunch {
     settings: NativeSettings,
     /// Where settings edits are saved, from `--settings`.
     settings_path: Option<PathBuf>,
+    /// The user's shortcut changes, from `keymap.toml` beside the settings.
+    keymap: Overrides,
+    /// Where shortcut changes are saved: `keymap.toml` beside `--settings`.
+    keymap_path: Option<PathBuf>,
     /// Where reading position is remembered, from `--library`.
     library: Option<remember::Library>,
 }
 
+/// Why the reader could not start from its saved files.
+#[derive(Debug)]
+pub(super) enum LaunchError {
+    /// `settings.toml` and its previous copy do not load.
+    Settings(LoadError),
+    /// `keymap.toml` and its previous copy do not load.
+    Keymap(KeymapLoadError),
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Settings(error) => error.fmt(f),
+            Self::Keymap(error) => error.fmt(f),
+        }
+    }
+}
+
 impl ReaderLaunch {
-    pub fn from_args(args: &clap::ArgMatches) -> Result<Self, lt_settings::native::LoadError> {
+    pub fn from_args(args: &clap::ArgMatches) -> Result<Self, LaunchError> {
         let settings_path = args.get_one::<PathBuf>("settings").cloned();
         let settings = match &settings_path {
-            Some(path) => load_settings(path)?,
+            Some(path) => load_settings(path).map_err(LaunchError::Settings)?,
             None => NativeSettings::default(),
+        };
+        let keymap_file = settings_path.as_deref().map(KeymapFile::beside);
+        let keymap = match &keymap_file {
+            Some(file) => load_keymap(file).map_err(LaunchError::Keymap)?,
+            None => Overrides::default(),
         };
         let book = OpenOptions::from_args(args);
         let mut settings = settings;
@@ -81,6 +113,8 @@ impl ReaderLaunch {
             theme: theme_source(args).unwrap_or_else(|| settings.theme.into()),
             settings,
             settings_path,
+            keymap,
+            keymap_path: keymap_file.map(|file| file.path().to_path_buf()),
             library,
         })
     }
@@ -103,6 +137,11 @@ impl ReaderLaunch {
     /// saving edits when a settings file was given.
     pub fn bind_open(&self, cx: &mut App) {
         let model = SettingsModel::install(self.settings.clone(), self.settings_path.clone(), cx);
+        let shortcuts =
+            ShortcutEditor::new(&self.keymap).expect("a loaded keymap builds its keymap");
+        model.update(cx, |model, cx| {
+            model.use_keymap(shortcuts, self.keymap_path.clone(), cx);
+        });
         if let Some(library) = self.library.clone() {
             cx.subscribe(&model, {
                 let library = library.clone();
@@ -128,7 +167,8 @@ impl ReaderLaunch {
         };
         // NeeView's Up and Down also move through the page list and the
         // settings window here, so Leafturn moves between books with the
-        // modified keys until the shortcut editor lets a reader choose.
+        // modified keys. These run outside the keymap until the book
+        // commands are dispatched from it; see poipoi300/leafturn#125.
         let (previous, next, parent) = ("alt-pageup", "alt-pagedown", "alt-up");
         cx.bind_keys([
             KeyBinding::new(open_file, OpenBookFile, None),
@@ -305,6 +345,14 @@ impl ReaderLaunch {
             page_end_action: self.settings.page_end_action,
             show_loading: self.settings.loading_page_visible,
             loading_style: self.settings.loading_style,
+            input: InputRouter::new(
+                InputSettings {
+                    preset: self.keymap.base,
+                    ..*self.book.reader.input.settings()
+                },
+                &self.keymap,
+            )
+            .expect("a loaded keymap builds its keymap"),
             ..self.book.reader.clone()
         }
     }
@@ -316,6 +364,7 @@ impl ReaderLaunch {
             let current = self.settings.current_book.clone();
             self.settings = model.read(cx).settings().clone();
             self.settings.current_book = current;
+            self.keymap = model.read(cx).shortcuts().overrides().clone();
         }
         self
     }
@@ -384,7 +433,19 @@ impl ReaderLaunch {
     }
 }
 
-fn load_settings(path: &Path) -> Result<NativeSettings, lt_settings::native::LoadError> {
+fn load_keymap(file: &KeymapFile) -> Result<Overrides, KeymapLoadError> {
+    let loaded = file.load()?;
+    if let KeymapLoad::Recovered {
+        primary_error: Some(error),
+        ..
+    } = &loaded
+    {
+        eprintln!("{error}. Using the previous keymap copy.");
+    }
+    Ok(loaded.overrides().clone())
+}
+
+fn load_settings(path: &Path) -> Result<NativeSettings, LoadError> {
     let loaded = SettingsFile::new(path).load()?;
     if let LoadOutcome::Recovered {
         primary_error: Some(error),
@@ -622,6 +683,107 @@ PageEndAction = "Loop"
         // The file never held the window's current book values.
         assert_eq!(saved.settings().current_book.auto_rotate, AutoRotate::None);
         // Quit as the app does, so the writer finishes before the test ends.
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
+    fn the_keymap_beside_the_settings_reaches_readers_and_the_file() {
+        use lt_command::{CommandId, InputScheme, PageReadOrder, Preset};
+        use lt_input::{Resolution, editor::first_slot};
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.toml");
+        let keymap = directory.path().join("keymap.toml");
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--settings".as_ref(),
+                settings.as_os_str(),
+                "book.cbz".as_ref(),
+            ])
+            .unwrap();
+        let runs = |launch: &ReaderLaunch, key: &str| {
+            launch
+                .options()
+                .input
+                .keymap()
+                .lookup(&key.parse().unwrap())
+                .map(|binding| binding.slot.command)
+        };
+        // No file: the default preset.
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        assert_eq!(launch.keymap_path.as_deref(), Some(keymap.as_path()));
+        assert_eq!(runs(&launch, "r"), Some(CommandId::RefitView));
+
+        std::fs::write(
+            &keymap,
+            r#"
+schema_version = 1
+[Command]
+PresetInputScheme = "TypeB"
+PresetPageReadOrder = "LeftToRight"
+[Shortcuts]
+"view.rotate.right" = ["r"]
+"view.refit" = []
+"#,
+        )
+        .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let preset = Preset {
+            scheme: InputScheme::TypeB,
+            order: PageReadOrder::LeftToRight,
+        };
+        assert_eq!(launch.options().input.settings().preset, preset);
+        assert_eq!(runs(&launch, "r"), Some(CommandId::RotateRight));
+
+        // A broken keymap falls back to its previous copy, or stops the launch.
+        std::fs::copy(&keymap, directory.path().join("keymap.toml.previous")).unwrap();
+        std::fs::write(&keymap, "schema_version = 2").unwrap();
+        let recovered = ReaderLaunch::from_args(&args).unwrap();
+        assert_eq!(runs(&recovered, "r"), Some(CommandId::RotateRight));
+        std::fs::remove_file(directory.path().join("keymap.toml.previous")).unwrap();
+        let Err(error) = ReaderLaunch::from_args(&args) else {
+            panic!("the launch must fail");
+        };
+        assert!(matches!(error, LaunchError::Keymap(_)), "{error}");
+        assert!(error.to_string().contains("keymap.toml"), "{error}");
+        std::fs::write(&settings, "schema_version = 2").unwrap();
+        let Err(error) = ReaderLaunch::from_args(&args) else {
+            panic!("the launch must fail");
+        };
+        assert!(matches!(error, LaunchError::Settings(_)), "{error}");
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::remove_file(&keymap).unwrap();
+
+        // An edit reaches the next reader and is saved beside the settings.
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let app = gpui_kit::TestAppContext::single();
+        app.update(|cx| {
+            launch.bind_open(cx);
+            let model = SettingsModel::global(cx).unwrap();
+            assert_eq!(model.read(cx).keymap_file(), Some(keymap.as_path()));
+            model.update(cx, |model, cx| {
+                model
+                    .edit_shortcuts(
+                        |editor| {
+                            editor.bind(
+                                first_slot(CommandId::RotateRight),
+                                "Shift+R".parse().unwrap(),
+                                Resolution::Refuse,
+                            )
+                        },
+                        cx,
+                    )
+                    .unwrap();
+            });
+            assert_eq!(runs(&launch, "Shift+R"), None);
+            let edited = launch.clone().edited(cx);
+            assert_eq!(runs(&edited, "Shift+R"), Some(CommandId::RotateRight));
+        });
+        app.run_until_parked();
+        let saved = KeymapFile::new(&keymap).load().unwrap();
+        assert!(matches!(saved, KeymapLoad::Primary(_)));
+        assert!(!saved.overrides().is_empty());
         app.update(|cx| cx.shutdown());
     }
 

@@ -83,7 +83,7 @@ pub(super) fn modifiers(modifiers: Modifiers) -> lt_input::Modifiers {
     }
 }
 
-fn button(button: MouseButton) -> Option<Button> {
+pub(super) fn button(button: MouseButton) -> Option<Button> {
     Some(match button {
         MouseButton::Left => Button::Left,
         MouseButton::Right => Button::Right,
@@ -93,7 +93,7 @@ fn button(button: MouseButton) -> Option<Button> {
     })
 }
 
-fn point(position: gpui_kit::Point<gpui_kit::Pixels>) -> Point {
+pub(super) fn point(position: gpui_kit::Point<gpui_kit::Pixels>) -> Point {
     Point {
         x: f64::from(f32::from(position.x)),
         y: f64::from(f32::from(position.y)),

@@ -4889,6 +4889,7 @@ dependencies = [
  "lt-format-api",
  "lt-format-host",
  "lt-image",
+ "lt-input",
  "lt-png",
  "lt-provider-zip",
  "lt-raster",
