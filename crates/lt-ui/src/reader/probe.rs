@@ -252,6 +252,12 @@ fn mib(bytes: u64) -> f64 {
     value
 }
 
+fn mpx(pixels: u64) -> f64 {
+    #[allow(clippy::cast_precision_loss)] // Reporting precision.
+    let value = pixels as f64 / 1e6;
+    value
+}
+
 /// Everything one window measured over the run.
 #[derive(Default)]
 struct Totals {
@@ -266,6 +272,8 @@ struct Totals {
     completes: Vec<f64>,
     frames: usize,
     max_upload: u64,
+    /// The most device pixels one paint asked the GPU to rasterise.
+    max_raster: u64,
     deferred: u64,
     uncovered: usize,
     peak_atlas: u64,
@@ -291,6 +299,7 @@ impl Totals {
             self.frames += 1;
             self.paints.push(millis(frame.paint));
             self.max_upload = self.max_upload.max(frame.upload_bytes);
+            self.max_raster = self.max_raster.max(frame.raster_pixels);
             self.deferred += u64::from(frame.deferred);
             self.uncovered += usize::from(frame.uncovered_detail > 0);
             self.peak_atlas = self.peak_atlas.max(frame.atlas_bytes);
@@ -342,8 +351,8 @@ impl Totals {
                 "{{\"summary\":true,\"window\":{},\"frames\":{},\"paint_ms\":{},",
                 "\"input_to_paint_ms\":{},\"refine_after_rest_ms\":{},\"exposure_ms\":{},",
                 "\"first_preview_ms\":{:?},\"first_complete_ms\":{:?},",
-                "\"max_upload_mib_per_frame\":{:.3},\"deferred\":{},\"uncovered_frames\":{},",
-                "\"peak_atlas_mib\":{:.3}}}"
+                "\"max_upload_mib_per_frame\":{:.3},\"max_raster_mpx\":{:.3},",
+                "\"deferred\":{},\"uncovered_frames\":{},\"peak_atlas_mib\":{:.3}}}"
             ),
             window,
             self.frames,
@@ -354,6 +363,7 @@ impl Totals {
             self.previews,
             self.completes,
             mib(self.max_upload),
+            mpx(self.max_raster),
             self.deferred,
             self.uncovered,
             mib(self.peak_atlas),
@@ -382,6 +392,7 @@ fn second_json(
             "{{\"t\":{},\"window\":{},\"page_frames\":{},\"paint_ms\":{},",
             "\"input_to_paint_ms\":{},\"refine_after_rest_ms\":{},",
             "\"uploads\":{},\"upload_mib\":{:.3},\"max_upload_mib_per_frame\":{:.3},",
+            "\"max_raster_mpx\":{:.3},",
             "\"deferred\":{},\"evicted\":{},\"missing_frames\":{},\"uncovered_frames\":{},",
             "\"level\":{},\"atlas_mib\":{:.3},\"exposure_ms\":{},\"exposure_raw_ms\":[{}],",
             "\"milestones\":[{}]}}"
@@ -395,6 +406,7 @@ fn second_json(
         frames.iter().map(|f| u64::from(f.uploads)).sum::<u64>(),
         mib(frames.iter().map(|f| f.upload_bytes).sum()),
         mib(frames.iter().map(|f| f.upload_bytes).max().unwrap_or(0)),
+        mpx(frames.iter().map(|f| f.raster_pixels).max().unwrap_or(0)),
         frames.iter().map(|f| u64::from(f.deferred)).sum::<u64>(),
         frames.iter().map(|f| f.evicted).sum::<usize>(),
         frames.iter().filter(|f| f.missing_detail > 0).count(),
@@ -732,6 +744,7 @@ mod tests {
             missing_detail: missing,
             uncovered_detail: 0,
             atlas_bytes: 5 << 20,
+            raster_pixels: 3_000_000,
         }
     }
 

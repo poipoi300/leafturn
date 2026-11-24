@@ -4,9 +4,11 @@
 //! GPUI uploads a whole `RenderImage` the first time a window paints its id,
 //! so the element keeps one immutable sprite per tile, admits new uploads
 //! under a per-frame byte cap, tracks what each window's atlas holds and
-//! drops evicted sprites itself. Paint bounds only ever exclude a sprite's
-//! gutter, which GPUI's rounded sub-rectangle maps to whole texels; viewport
-//! and image clipping use content masks, so no other rounding applies.
+//! drops evicted sprites itself. Detail tiles' paint bounds only ever exclude
+//! a sprite's gutter, which GPUI's rounded sub-rectangle maps to whole texels;
+//! viewport and image clipping use content masks. A fallback's bounds are cut
+//! to the gap it fills by [`lt_core::frame::TileDraw::raster_bounds`], on texel boundaries, so
+//! the GPU does not shade a whole stand-in sprite for each missing tile.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -717,6 +719,10 @@ pub struct FrameReport {
     pub uncovered_detail: usize,
     /// Atlas bytes after the frame.
     pub atlas_bytes: u64,
+    /// Device pixels the frame's sprite draws ask the GPU to rasterise. GPUI
+    /// clips in the fragment shader, so this, not the visible area, is what
+    /// a slow GPU pays for.
+    pub raster_pixels: u64,
 }
 
 /// Paints one page through a window's atlas.
@@ -964,6 +970,8 @@ impl Element for PageElement {
         let plan = plan_frame(&pyramid, &view, level, settings.plan, drawable)
             .expect("the page camera never rotates");
         let mut used = Vec::with_capacity(plan.draws.len());
+        let mut raster_pixels = 0.0_f64;
+        let sprite_edge = pyramid.grid().sprite_edge();
         for draw in &plan.draws {
             let image = if let Some(image) = state.images.get(&draw.key) {
                 state.residency.touch(&draw.key);
@@ -983,10 +991,17 @@ impl Element for PageElement {
             let mask = ContentMask {
                 bounds: mask_bounds(draw.clip.intersect(&viewport), scale),
             };
+            // A stand-in rasterises only the part of its sprite the mask lets
+            // through; see `TileDraw::raster_bounds`.
+            let painted = match draw.layer {
+                Layer::Fallback { .. } => draw.raster_bounds(sprite_edge).unwrap_or(draw.interior),
+                Layer::Detail => draw.interior,
+            };
+            raster_pixels += painted.width() * painted.height();
             window.with_content_mask(Some(mask), |window| {
                 window
                     .paint_image(
-                        logical_bounds(draw.interior, scale),
+                        logical_bounds(painted, scale),
                         logical_bounds(draw.sprite, scale),
                         Corners::default(),
                         image.image,
@@ -1048,6 +1063,9 @@ impl Element for PageElement {
                 recording.milestones.push(Milestone::Complete(since));
             }
         }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        // A sum of non-negative areas, far below 2^64.
+        let raster_pixels = raster_pixels.round() as u64;
         let report = FrameReport {
             at: started,
             paint: started.elapsed(),
@@ -1061,6 +1079,7 @@ impl Element for PageElement {
             missing_detail: plan.missing.len(),
             uncovered_detail: plan.uncovered_detail,
             atlas_bytes: state.residency.used_bytes(),
+            raster_pixels,
         };
         if let Some(recording) = &mut state.recording {
             recording.frames.push(report);
@@ -1532,6 +1551,10 @@ mod scheduled_tests {
 
     impl Budgeted {
         fn new(limits: AtlasLimits, page: u32, camera: Camera) -> Self {
+            Self::sized(limits, page, camera, 300.0)
+        }
+
+        fn sized(limits: AtlasLimits, page: u32, camera: Camera, edge: f32) -> Self {
             let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
             let pyramid = Pyramid::new(page, page, TileGrid::DEFAULT);
             let top = TileKey {
@@ -1542,7 +1565,7 @@ mod scheduled_tests {
             let source = Arc::new(TestCard::new(pyramid, Pattern::Scene, Duration::ZERO));
             let shared = cx.update(|cx| SharedAtlas::shared(cx, limits));
             let window = cx
-                .open_window(size(px(300.0), px(300.0)), |_, cx| {
+                .open_window(size(px(edge), px(edge)), |_, cx| {
                     let model = cx.new(|_| PageModel::new(source, PageSettings::default()));
                     let shared = shared.clone();
                     cx.new(|cx| {
@@ -1751,5 +1774,59 @@ mod scheduled_tests {
         page.draw(1);
         let next = page.report();
         assert_eq!(next.frames[0].allowance, limits.upload_bytes_per_frame);
+    }
+
+    #[test]
+    fn a_cold_view_waiting_on_uploads_rasterises_about_its_own_area() {
+        // At most one sprite a frame reaches the atlas, so most of the 8 × 8
+        // detail tiles stay missing for a while, each stood in for by the
+        // resident top tile: a 24k page scaled to 3600 px behind a 1000 px
+        // window.
+        let limits = AtlasLimits {
+            tracked_bytes: 256 << 20,
+            upload_bytes_per_frame: 1 << 20,
+        };
+        let camera = Camera {
+            center: Point::new(12_000.0, 12_000.0),
+            device_per_source: 0.15,
+        };
+        let mut page = Budgeted::sized(limits, 24_000, camera, 1000.0);
+        let scale = page
+            .window
+            .update(&mut page.cx, |_, window, _| {
+                f64::from(window.scale_factor())
+            })
+            .unwrap();
+        let viewport = (1000.0 * scale).powi(2);
+        let mut reports = AtlasReport::default();
+        // One sprite a frame uploads in about 70 frames; allow for more.
+        for _ in 0..30 {
+            page.draw(10);
+            let missing = page.report();
+            let done = missing.frames.last().is_some_and(|f| f.missing_detail == 0);
+            reports.merge(missing);
+            if done {
+                break;
+            }
+        }
+        let report = reports;
+        let waiting: Vec<_> = report
+            .frames
+            .iter()
+            .filter(|frame| frame.missing_detail > 0 && frame.uncovered_detail == 0)
+            .collect();
+        assert!(
+            waiting.len() >= 8,
+            "{} frames drew stand-ins",
+            waiting.len()
+        );
+        let widest = report.frames.iter().map(|f| f.raster_pixels).max().unwrap();
+        // Whole stand-ins would rasterise one 13 megapixel top tile per gap,
+        // sixty-four times the window.
+        assert!(
+            (widest as f64) < 2.0 * viewport,
+            "a frame rasterised {widest} px for a {viewport} px window"
+        );
+        assert_eq!(report.frames.last().unwrap().missing_detail, 0);
     }
 }

@@ -1,11 +1,14 @@
-# Atlas budget for large still pages (#33)
+# Atlas budget for large still pages (#33, #103)
 
-What this change measures, what it fixes and what it leaves open. Every number is
+What these changes measure, what they fix and what they leave open. Every number is
 **measured** in the setup below or marked **not measured**. Raw per-second records
 (`probe.jsonl`, `memwatch.jsonl`) of every run quoted here were kept while the
-change was reviewed; the commands to repeat them are at the end. The hour and the
-matrix ran at `572c6e5`; later commits changed the probe's rest metric, a clock
-guard in the pacer and tests, not the paint path.
+changes were reviewed; the commands to repeat them are at the end. The hour and the
+matrix of #33 ran at `572c6e5`; later commits changed the probe's rest metric, a clock
+guard in the pacer and tests, not the paint path. #103 then changed the paint path
+(stand-ins, below) and re-measured the 4K cold open and its neighbours beside the
+unchanged build: those tables say *before* and *after*, and the older tables keep the
+#33 numbers as they were.
 
 ## What changed
 
@@ -34,6 +37,10 @@ guard in the pacer and tests, not the paint path.
   the OS, never capped). A sprite in the atlas still keeps its lease alive, because
   the `RenderImage` keeps its bytes. A page that was released while another view
   covered it leaves the budget and enrols again when it paints.
+- **Stand-ins are painted only where they show** (#103, `TileDraw::raster_bounds`).
+  A fallback standing in for a missing tile used to be painted over its whole sprite
+  and trimmed by a content mask, which GPUI applies in the fragment shader, so each
+  one cost the GPU its full bounds. See *The cold 4K reveal*.
 - **`lt-app --low-memory`** selects the 96 MiB profile; `ReaderOptions::atlas`
   carries the limits.
 - **A measurement driver.** The hidden `lt-app --probe SCENARIO[:SECONDS[:trace]]
@@ -98,9 +105,9 @@ steady result. The burst ceiling, read slots and CPU pinning were tried only on
 31 s pans, where the 8 MiB allowance was not binding, so those runs say nothing
 about it.
 
-### Exposed tiles and first preview (32 MiB, probe windows at display rate)
+### Exposed tiles and first preview (32 MiB, probe windows at display rate; before #103)
 
-Two windows each, so two values per row. "Steady" is after the first 10 s.
+These are the #33 numbers, before the stand-in change. Two windows each, so two values per row. "Steady" is after the first 10 s.
 **First preview** is reader creation to the first paint with every visible tile
 covered; **complete** is the first paint with all visible detail drawn. The file
 was in the page cache.
@@ -116,21 +123,22 @@ was in the page cache.
 | 4K churn 150 s, RTX 5090 | 1742, 1748 | 49, 54 | 50, 54 | 54, 4 | 174, 206 |
 | 4K churn 150 s, `--low-memory` | 629 each | 23, 21 | 66, 41 | 27, 205 | 104, 231 |
 
-- **Exposed tile p95 ≤ 150 ms: passes for newly exposed tiles** at 1440p and at two
-  4K windows, steady, and whole-run for every run of 150 s or more. **It fails
-  when the cold 4K fit view counts**: 96 tiles reach full detail 0.9 s after open
+- **Exposed tile p95 ≤ 150 ms** passed for newly exposed tiles at 1440p and at two
+  4K windows, steady, and whole-run for every run of 150 s or more. It failed
+  when the cold 4K fit view counted: 96 tiles reached full detail 0.9 s after open
   on the Radeon (0.17 s on the RTX 5090), and the 70 s and 100 s 4K runs, where that
-  view is 7–11% of the exposures, give whole-run p95 of 440, 843 and 431 ms for
-  the first window (it sets the p95 once it passes 5%; 5.5% of the 150 s run gave
-  114 ms). Over 600 s it is 1.6% (p99 440 ms, max 758 ms).
-  The issue does not exempt the cold open; #103 tracks it.
+  view is 7–11% of the exposures, gave whole-run p95 of 440, 843 and 431 ms for
+  the first window. #103 fixed that; its numbers follow in
+  [The cold 4K reveal](#the-cold-4k-reveal-103).
 - **First preview ≤ 1 s: passes** with the file cached, in all 45 window samples of
   the 30 repeated opens below. It **fails OS-cold**, below.
-- The cold 4K viewport takes 0.9 s to reach full detail in the first window and
-  0.5–0.6 s in the second. The first preview (27–155 ms; p95 99 ms over 15 repeated opens) is on screen by then, so
-  the page is never blank.
+- The first preview (27–155 ms; p95 99 ms over 15 repeated opens) is on screen
+  while the detail arrives, so the page is never blank.
 
 ### First preview, repeated opens
+
+The page-cache rows are the #33 numbers, before #103; its repeats are in the next
+section. #103 did not touch OS-cold and did not repeat it.
 
 | Output | File | Runs | Preview p50 / p95 / max (ms) | Complete p50 / p95 / max (ms) |
 | --- | --- | --- | --- | --- |
@@ -148,6 +156,125 @@ only filesystem here with room), `posix_fadvise(DONTNEED)` before each open, and
 of a raw tiled TIFF. This was not repeated on a native Linux filesystem, which
 could not hold the file, so it is not separated into provider read pattern and
 filesystem. Tracked in #105.
+
+### The cold 4K reveal (#103)
+
+#### What bound it
+
+**The GPU frame, because of how much it was asked to shade.** Not the upload, the driver
+copy, the compositor or the decode. Radeon 610M, two 4K windows, the `open` probe, the file
+in the page cache, `lt-app` at `f84e6b0` with temporary instrumentation (the method, the
+raw per-frame table and the programs are in [profiling.md](profiling.md)).
+
+At fit, the 24k × 16k page is 96 tiles of level 2 (12 × 8, 96 MiB). For each missing tile
+the plan draws the nearest resident coarser sprite as a stand-in, here the one top tile,
+masked to the missing tile's rectangle. GPUI does not clip geometry with a content mask: its
+shaders discard in the fragment stage (`gpui-pre-wgpu` 0.3.12 `shaders.wgsl`, where the
+vertex stage computes `clip_distances` for the fragment stage to test, because Naga lacks
+`clip_distance`), so the GPU rasterises each stand-in's **whole** bounds. The top tile scaled over
+the fit view covers 17.8 Mpx; 96 of them are **1,713 Mpx** in the first frame. The reader can
+present only as fast as the GPU finishes frames, and each frame replaced just the four
+stand-ins whose tiles had arrived.
+
+| Candidate | Measured | Verdict |
+| --- | --- | --- |
+| Tile selection, decode | 96 sprites of level 2; 1.6–3.1 ms each in the worker; two read slots. The trace shows finished tiles waiting 49 ms for the UI thread | not binding |
+| Atlas upload bytes, driver copy | A program with no window and no compositor writes the 96 sprites into 24 fresh 1024² textures like GPUI's atlas: 17–19 ms in frames of 1 or 4 sprites and 43–44 ms in one frame on the 610M, 7–10 ms and 11 ms on the RTX 5090. One 3328 × 2176 texture: 4.4–4.9 ms | at most 6% of the 0.8 s |
+| Frame cadence | One frame per batch of four tiles, 25 frames. Each is held up in `get_current_texture` for about as long as the GPU takes to finish the one before | a consequence: the cost is per frame |
+| Compositor | The main thread is in `ioctl(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT)` on the render node. With one window and a wait on the reader's **own** submission the frame takes 56 ms, and the GPU reads 99–100% busy at 2200 MHz (it sits at 600 MHz only when idle, so not a clock ramp) | not binding: our own GPU work |
+| GPU shading | Each frame's total sprite bounds against that frame's GPU time: **r = 0.9998** over 25 frames, **5.0 ms + 0.030 ms per Mpx** (33 Gpx/s). First frame 1,713 Mpx, 56 ms; last frame 6.7 Mpx, 5 ms | **the bound** |
+
+The same frames take 0.2–1.3 ms of GPU time on the RTX 5090, so the discrete GPU never
+noticed: that is the 0.17 s of #103. It also explains the other evidence in the issue. A
+128 MiB upload allowance and a lifted 30 fps cap both help because they present fewer,
+larger frames; more decode slots, cores and jobs in flight help nothing because decode was
+never waiting. #33's traced runs saw draw and present under 1 ms at p95 because those time
+the CPU side of the call: the GPU's time is spent in the next frame's `get_current_texture`.
+
+#### The change
+
+`TileDraw::raster_bounds` (`lt-core::frame`) gives the part of a stand-in's interior worth
+rasterising: the part that shows, one pixel more, with each edge moved out to a texel
+boundary of the sprite. `PageElement` paints a fallback into that rectangle instead of the
+whole interior, with the sprite's own bounds as the image bounds, so GPUI still maps whole
+texels, and keeps the mask for the exact clip. Detail tiles are unchanged. `FrameReport`
+gained `raster_pixels`, the pixels a paint asks the GPU to rasterise, and the probe reports
+its per-second maximum as `max_raster_mpx`; the largest frame of a cold 4K open went from
+1,713 Mpx to 8.2 Mpx (the 4K viewport is 8.3 Mpx).
+
+What it costs: GPUI snaps the rectangle to whole device pixels, so a stand-in's content can
+move by up to half a pixel (the rounding of the interior's own edges already moves it as
+much). Each edge is therefore the texel boundary within 32 px of the visible part that lies
+nearest a whole pixel. To see it, the same fit view was captured on a 4K output with the
+detail withheld, so only stand-ins show, before and after (`grim`, 8,294,400 pixels): the
+largest difference is 8 of 255, the mean 0.9, 3.5% of pixels differ by more than 2 and
+0.9% by more than 4. Without the search for a pixel-aligned edge, 12.5% differed by more
+than 2. A stand-in is a blurred copy that detail replaces within about 100 ms, and the
+tiles it stands beside are untouched, so seams between detail tiles are as before.
+
+#### Results
+
+Radeon 610M, two 4K windows, file in the page cache, probe windows at display rate. Each
+pair of rows ran in the same session, the unchanged and the changed build alternating
+(opens) or one after the other.
+
+**Fifteen cold opens, alternating** (ms):
+
+| Window | Build | First preview p50 / p95 / max | Complete p50 / p95 / max | Exposed-tile p95 per open, median / worst |
+| --- | --- | --- | --- | --- |
+| 0 | before | 25 / 32 / 32 | 919 / 930 / 939 | 890 / 913 |
+| 0 | **after** | 25 / 30 / 30 | **136 / 146 / 151** | **103 / 116** |
+| 1 | before | 226 / 227 / 227 | 666 / 704 / 708 | 218 / 257 |
+| 1 | **after** | 203 / 205 / 209 | **241 / 266 / 315** | **34 / 99** |
+
+**Exposed-tile latency over whole runs** (ms; two windows, so two values per row). The cold
+fit view is included, and all runs had **zero frames with a gap and no stand-in**:
+
+| Run | Exposed tiles | Build | p50 / p95 / p99 / max |
+| --- | --- | --- | --- |
+| 4K pan 70 s | 851 each | before | 16.5 / **869** / 893 / 893 and 16.2 / 49.5 / 241 / 275 |
+| | | **after** | 16.2 / **62.2** / 100 / 109 and 16.6 / 29.4 / 35.0 / 51 |
+| 4K churn 150 s | 1742 each | before | 16.3 / 58.6 / 870 / 894 and 16.6 / 49.8 / 104 / 235 |
+| | | **after** | 16.3 / 49.4 / 87.5 / 105 and 16.7 / 40.5 / 55.8 / 56 |
+| 4K churn 600 s | 6020, 6023 | **after** | 16.7 / 52.3 / 85.6 / 123 and 17.1 / 56.7 / 80.1 / 129 |
+| 4K churn 150 s, `--low-memory` | 629 each | **after** | 16.6 / 36.1 / 62.9 / 71 and 16.3 / 35.7 / 57.3 / 69 |
+
+- **The §12 gate, newly exposed tile p95 ≤ 150 ms with the cold fit view counted, now
+  passes on the Radeon 610M**: 62 and 29 ms over the 70 s 4K pan, where #33 measured
+  440 and 70 ms, and 103 ms for the first window's cold open itself (worst of 15: 116).
+  Over 600 s the p99 is 86 and 80 ms and the worst exposure 129 ms, where #33 had p99 440
+  and max 758 for the first window.
+- **Caps and gaps.** The 600 s run tracked at most 99 MiB per window (two windows, under the
+  256 MiB cap); `--low-memory` tracked 46 MiB per window against its 48 MiB share. RSS rose
+  from 308 MiB at start to a 505–538 MiB band, peak 550 MiB; GPU memory (resident VRAM
+  and GTT) stayed between 837 and 964 MiB. The second half's slope is +6.6 MiB/min
+  over 5 minutes, inside the ±60 MiB band of #33's runs. Input-to-paint p95 14.4 and 14.9 ms,
+  refinement after rest p95 13.3 and 6.8 ms, paint p95 0.20 and 0.16 ms.
+- **Per frame**, the GPU's own time for the cold fit view fell from 56 ms to 4.3–6.9 ms
+  (the same instrumented single-window open, `LT_WG_SYNC`, ten frames), and the window
+  completes in 163 ms with every frame waited for, against 825 ms.
+- **1440p shows no clear change.** Churn 150 s, three runs each, whole-run p95 per window: before
+  18.4, 17.2; 17.3, 17.8; 17.8, 19.0 ms; after 22.3, 22.6; 20.7, 21.8; 19.1, 17.4 ms.
+  The medians are equal (16.2–16.6 ms) and the after runs have a slightly longer upper
+  tail (p99 28–44 ms against 18–35 ms), which is far inside the gate and was not chased.
+- **The RTX 5090** is unchanged within the run-to-run spread. Churn 150 s, whole-run p95
+  per window: 56.3 and 39.9 ms before; 63.6 and 55.0, then 45.8 and 38.9 ms after (#33's
+  table above had 50 and 54 ms).
+
+#### What still misses
+
+- **The second window's first 200 ms.** Window 1 paints its first frame about 200 ms
+  after window 0 on the Radeon (203–209 ms in the table; 226 ms before) and gets its detail
+  200 ms in on the RTX 5090 (first paint at 3 ms, complete at 205 ms, in both builds). On the Radeon the
+  main thread sits in `ep_poll` and the GPU is idle for most of the wait, so it is not GPU work of ours.
+  It is not attributed. The exposed-tile latency of window 1 is measured from its
+  first paint, so it is 34 ms, but the window's first complete view is
+  240 ms after it opens.
+- **Detail draws are not trimmed.** A tile partly outside the viewport still rasterises
+  whole. At 4K and 100%, a frame is at most 14 Mpx of rasterised bounds (`max_raster_mpx`
+  14.0 in the 600 s run) against 8.3 Mpx visible, about 0.4 ms of 610M time at 30 Gpx/s.
+- **GPUI would remove the need.** Clip distances in its shaders would make the mask free.
+  This repository carries no GPUI patch; an upstream change is not filed from here.
 
 ### Frame work (GPUI's own draw and present timings, `:trace` runs of 150 s)
 
@@ -234,7 +361,6 @@ first section), so the cap is a bound with those two exceptions, not an invarian
 
 ## What still misses
 
-- **The cold 4K fit view** on the Radeon iGPU: 96 tiles, 0.9 s to full detail (#103).
 - **The OS-cold first preview** of a raw tiled TIFF: 8–10 s on NTFS (#105).
 
 ## Not measured here
@@ -249,16 +375,40 @@ first section), so the cap is a bound with those two exceptions, not an invarian
 
 ## §13 disposition
 
-Still images stay on rung 1 for now. 1440p passes every measured budget. At two 4K
-windows the steady stream of newly exposed tiles passes once the upload allowance
-is 32 MiB, but **the cold 4K fit view misses**: 0.9 s to full detail on the
-Radeon 610M, against 0.17 s on the RTX 5090, with a preview on screen at 27–155 ms.
-Because the same view is fast on a discrete GPU, an external-frame primitive
-(rung 4) is not indicated by this evidence, but it has not been ruled out for
-integrated GPUs either. This change does not claim the 4K criterion: #103 holds the
-attribution and the decision, and PLAN §13 asks that it be settled before parity UI
-work. The other open items are the OS-cold preview (#105) and the reference
-machines (#104).
+**Recommendation: still images stay on rung 1. Do not start rung 4 (the external-frame
+primitive) for stills, and do not reopen the GPUI decision on account of the cold 4K view.**
+
+- The miss was the reader's own draw pattern meeting GPUI's fragment-stage clip, not a
+  limit of the stock atlas path. A change confined to `lt-core::frame` and `PageElement`
+  took the cold 4K fit view on the Radeon 610M from 919 to 136 ms (first window, p50 of
+  15 opens), the 70 s 4K pan's whole-run exposed-tile p95 from 869 to 62 ms, and the
+  600 s churn's p99 from 440 to 86 ms. Detail draws, and with them the seam grid, are
+  untouched; stand-ins can move by half a pixel at most. The caps held and no run had a
+  frame with a gap and no stand-in.
+- The §12 row *24k × 16k tiled TIFF: newly exposed tile p95 ≤ 150 ms* now passes at
+  1440p and at two 4K windows with the cold fit view counted, on this machine's Linux
+  Wayland lane. Rung 4 costs up to eight engineer-weeks and a patch carried per backend;
+  nothing measured here asks for it.
+- The slowest GPU measured, the 610M (two compute units), pays 0.03 ms per Mpx rasterised.
+  The change cuts the rasterised area of the worst frame about 200×, to 8 Mpx, which costs
+  0.25 ms there. A reference iGPU would need to be about 60× slower per Mpx for that to fill
+  a 16.7 ms frame, and the reference Vega 7 and M1 are faster than the 610M, not slower.
+
+What this does not settle, and the coordinator should hold open:
+
+- **The reference machines (#104):** Metal and Windows capture, the 4-core iGPU laptop,
+  and the CPU-frame, interval and refinement gates. Whether GPUI's Metal and DirectX paths
+  pay the same fragment-stage clip was not measured; the change costs nothing where they
+  do not.
+- **The OS-cold preview (#105)**, which this change does not touch.
+- **The second window's 200 ms** (above), which is neither GPU work nor part of the
+  exposed-tile gate.
+
+If a reference machine misses with this change in, the cheaper steps come before rung 4:
+trim partly visible detail tiles the same way, merge the stand-ins of neighbouring gaps
+into one draw, and ask GPUI for clip distances. Two checks keep this change honest:
+`TileDraw::raster_bounds`' tests and the page-level test that a cold view's frames
+rasterise about the window's own area, and `max_raster_mpx` in every probe record.
 
 ## Reproduce
 
@@ -270,6 +420,11 @@ MEMWATCH=target/release/memwatch docs/atlas-budget/reader-session.sh \
   target/release/lt-app /tmp/huge-24k.tif --probe churn:150 \
   --probe-out runs/churn-4k/probe.jsonl --probe-windows 2
 ```
+
+The cold-open comparison of #103 repeats `--probe open:3` fifteen times per build and
+reads `first_complete_ms` and `exposure_ms` from the summary lines, with the unchanged
+build (`git worktree add` at `f84e6b0`) and the changed one alternating. Its attribution
+needs the instrumentation of [profiling.md](profiling.md).
 
 `PIN` sets the cpu list. `--low-memory` selects the 96 MiB profile. Add `:trace` to
 the scenario for draw and present timings; leave it off for long runs. `SHOT_AT=3`
