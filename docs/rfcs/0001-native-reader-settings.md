@@ -22,6 +22,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `Performance` | Whether a page with nothing to show gets a placeholder | `neeview-46.3-performance-config` |
 | `Notice` | How that placeholder looks | `neeview-46.3-notice-config` |
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
+| `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -153,6 +154,25 @@ another 0.5 s unless the OS asks for reduced motion. NeeView 46.3 reads
 placeholder's off switch. The settings window lists both keys on the View page,
 and an edit applies to every open reader at once. `--hide-page-loading` turns
 the first key off for a session without saving it, and an edit replaces it.
+
+[#46](https://github.com/poipoi300/leafturn/issues/46) adds the optional
+`FilmStrip` table, which also keeps version 1 files readable. `ImageWidth` is
+the side of the square each filmstrip thumbnail fits in, in logical pixels. It
+defaults to NeeView 46.3's `96` and must be a number from 32 to 512, the range
+NeeView's settings slider offers; anything else fails validation, where NeeView
+raises a smaller value to 32 and accepts a larger typed one. An integer loads
+like a float. NeeView retired `ThumbnailSize` in version 39 for `ImageWidth`
+but still reads it, so this table does too: it loads as the whole number of
+`ImageWidth`, as upstream's setter takes it, and then validates as that key
+does. When a file names both keys, `ImageWidth` wins whatever their order. The
+writer never writes `ThumbnailSize`. The settings window lists `ImageWidth` on
+the View page in steps of 8 px, and an edit resizes every open strip. The
+filmstrip's visibility and auto-hide (`IsEnabled`, `IsHideFilmStrip`) are
+session state for now, like the page slider's, and every other `FilmStrip` key
+is unknown to the native schema. The thumbnails themselves are made at NeeView's
+256 px and quality 80 and kept in a disposable cache in the profile's data
+directory (`thumbnails/thumbnails-v1.sqlite`, beside `library.sqlite`), never
+in an OS thumbnail store.
 
 At the settings boundary for opening a book, pass the resolved template, current
 values, optional remembered book values and the recursion hint to

@@ -74,6 +74,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         history: HistorySettings {
             is_save_history: false,
         },
+        film_strip: lt_settings::native::FilmStripSettings::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -601,5 +602,105 @@ fn native_page_end_action_keeps_the_neeview_default_and_spellings() {
             source: DecodeError::Validation(issues),
             ..
         })) if matches!(&issues[..], [SettingIssue::UnknownKey(key)] if key == "Book.WideRatio")
+    ));
+}
+
+#[test]
+fn native_film_strip_size_is_sparse_and_reads_the_retired_thumbnail_size() {
+    use lt_settings::native::FilmStripSettings;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    fs::write(&path, VERSION).unwrap();
+    // NeeView 46.3's `FilmStripConfig.ImageWidth` default.
+    assert_eq!(
+        file.load().unwrap().settings().film_strip,
+        FilmStripSettings { image_width: 96.0 }
+    );
+
+    for (width, written) in [(96.0, None), (128.0, Some(128.0)), (32.0, Some(32.0))] {
+        let settings = NativeSettings {
+            film_strip: FilmStripSettings { image_width: width },
+            ..NativeSettings::default()
+        };
+        file.save(&settings).unwrap();
+        let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        let table = document["FilmStrip"].as_table().unwrap();
+        assert_eq!(
+            table["default_source"].as_str(),
+            Some("neeview-46.3-film-strip-config")
+        );
+        assert_eq!(table.get("ImageWidth").and_then(Value::as_float), written);
+        assert!(!table.contains_key("ThumbnailSize"));
+        assert_eq!(file.load().unwrap().settings(), &settings);
+    }
+
+    let load = |table: &str| {
+        fs::write(
+            &path,
+            format!(
+                "{VERSION}[FilmStrip]\ndefault_source = 'neeview-46.3-film-strip-config'\n{table}"
+            ),
+        )
+        .unwrap();
+        file.load()
+            .map(|loaded| loaded.settings().film_strip.image_width)
+    };
+    // The key NeeView 39 retired still loads, as upstream's whole number of
+    // `ImageWidth`, and an integer loads like a float.
+    assert_eq!(load("ThumbnailSize = 200.7\n").unwrap(), 200.0);
+    assert_eq!(load("ThumbnailSize = 64\n").unwrap(), 64.0);
+    assert_eq!(load("ImageWidth = 120\n").unwrap(), 120.0);
+    // The current key wins over its retired alternative.
+    assert_eq!(
+        load("ThumbnailSize = 200.0\nImageWidth = 80.0\n").unwrap(),
+        80.0
+    );
+    // Saving writes only the current key.
+    let loaded = file.load().unwrap();
+    file.save(loaded.settings()).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(
+        document["FilmStrip"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["ImageWidth", "default_source"]
+    );
+
+    // Without the previous copy, a file that fails to load reports why.
+    fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    for table in [
+        "ImageWidth = 31.0\n",
+        "ImageWidth = 600.0\n",
+        "ImageWidth = nan\n",
+        "ThumbnailSize = 16.0\n",
+    ] {
+        let Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) = load(table)
+        else {
+            panic!("{table:?} loaded");
+        };
+        assert!(
+            matches!(&issues[..], [SettingIssue::InvalidValue { table: "FilmStrip", reason }] if reason.contains("between 32 and 512")),
+            "{table:?}: {issues:?}"
+        );
+    }
+    let invalid = NativeSettings {
+        film_strip: FilmStripSettings { image_width: 0.0 },
+        ..NativeSettings::default()
+    };
+    assert!(file.save(&invalid).is_err());
+    // Upstream's other FilmStrip keys are not native yet.
+    assert!(matches!(
+        load("IsVisibleNumber = true\n"),
+        Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) if matches!(&issues[..], [SettingIssue::UnknownKey(key)] if key == "FilmStrip.IsVisibleNumber")
     ));
 }

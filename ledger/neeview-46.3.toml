@@ -1723,8 +1723,8 @@ source = "NeeView/Command/Commands/ToggleVisibleFilmStripCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle filmstrip: Toggle visible / hide of the filmstrip."
-tests = []
+expected = "Toggle filmstrip: Toggle visible / hide of the filmstrip. `panel.filmstrip.toggle` shows, hides or toggles the strip and returns the keyboard to the page when it hides a focused strip. `panel.filmstrip.hide-toggle` is available only while the strip is shown, as NeeView's `CanExecute` asks; with it on, the strip lies over the page and appears while the pointer is over the slider or the strip, or either holds the keyboard. Both report their checked state to the registry, and the command palette runs both. Neither state is saved yet, and the Windows reference replay remains pending."
+tests = ["test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order", "test:lt-command::filmstrip_commands_report_the_strip_and_need_it_for_auto_hide", "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action"]
 
 [rows.defaults]
 group = "FilmStrip"
@@ -1740,7 +1740,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleHideFilmStrip"
@@ -1748,8 +1747,8 @@ source = "NeeView/Command/Commands/ToggleHideFilmStripCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle auto hide filmstrip: Display the film strip only when using the slider."
-tests = []
+expected = "Toggle auto hide filmstrip: Display the film strip only when using the slider. `panel.filmstrip.toggle` shows, hides or toggles the strip and returns the keyboard to the page when it hides a focused strip. `panel.filmstrip.hide-toggle` is available only while the strip is shown, as NeeView's `CanExecute` asks; with it on, the strip lies over the page and appears while the pointer is over the slider or the strip, or either holds the keyboard. Both report their checked state to the registry, and the command palette runs both. Neither state is saved yet, and the Windows reference replay remains pending."
+tests = ["test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order", "test:lt-command::filmstrip_commands_report_the_strip_and_need_it_for_auto_hide", "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action"]
 
 [rows.defaults]
 group = "FilmStrip"
@@ -1765,7 +1764,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleMainViewFloating"
@@ -10271,8 +10269,8 @@ source = "NeeView/Config/FilmStripConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.FilmStrip.ImageWidth` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `96.0`."
-tests = []
+expected = "`Config.FilmStrip.ImageWidth` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `96.0`. Native `settings.toml` keeps `FilmStrip.ImageWidth` sparsely (default 96, 32 to 512) and the settings window edits it; a change resizes every open strip. The retired `ThumbnailSize` still loads as its whole number of `ImageWidth`, as NeeView 46.3 reads it, loses to `ImageWidth` when both are present and is never written. Each cell fits its thumbnail in an `ImageWidth` square; the thumbnails themselves are made at 256 px, JPEG quality 80. UserSetting.json import (#6) and a script `Config` map (#9) remain."
+tests = ["test:lt-settings::native_film_strip_size_is_sparse_and_reads_the_retired_thumbnail_size", "test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order", "test:lt-ui::slider_and_filmstrip_share_the_thumbnail_for_an_occurrence", "test:lt-app::book_thumbnails_are_private_cached_and_keyed_by_occurrence", "test:lt-sched::thumbnail_demand_is_coalesced_bounded_and_cannot_delay_a_foreground_turn", "test:lt-raster::thumbnail_default_keeps_aspect_at_the_configured_size"]
 
 [rows.defaults]
 default = 96.0
@@ -10282,7 +10280,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.FilmStrip.IsVisiblePlaylistMark"
@@ -10426,8 +10423,8 @@ source = "NeeView/Config/FilmStripConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.FilmStrip.ThumbnailSize` is an obsolete key that import still accepts and maps to `ImageWidth`. The thumbnail service keeps NeeView's 256 px JPEG quality 80 default and 100 resident pages, with a 32 MiB memory pool and a profile-private disk cache. Settings round trip, UI and import remain."
-tests = ["test:lt-sched::thumbnail_demand_is_coalesced_bounded_and_cannot_delay_a_foreground_turn", "test:lt-raster::thumbnail_default_keeps_aspect_at_the_configured_size", "test:lt-catalog::the_disk_cap_evicts_the_least_recently_used_down_to_85_percent", "test:lt-catalog::the_cache_refuses_every_os_thumbnail_store_before_creating_anything"]
+expected = "`Config.FilmStrip.ThumbnailSize` is an obsolete key that import still accepts and maps to `ImageWidth`. Native `settings.toml` keeps `FilmStrip.ImageWidth` sparsely (default 96, 32 to 512) and the settings window edits it; a change resizes every open strip. The retired `ThumbnailSize` still loads as its whole number of `ImageWidth`, as NeeView 46.3 reads it, loses to `ImageWidth` when both are present and is never written. Each cell fits its thumbnail in an `ImageWidth` square; the thumbnails themselves are made at 256 px, JPEG quality 80. UserSetting.json import (#6) and a script `Config` map (#9) remain."
+tests = ["test:lt-settings::native_film_strip_size_is_sparse_and_reads_the_retired_thumbnail_size", "test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order", "test:lt-ui::slider_and_filmstrip_share_the_thumbnail_for_an_occurrence", "test:lt-app::book_thumbnails_are_private_cached_and_keyed_by_occurrence", "test:lt-sched::thumbnail_demand_is_coalesced_bounded_and_cannot_delay_a_foreground_turn", "test:lt-raster::thumbnail_default_keeps_aspect_at_the_configured_size"]
 
 [rows.defaults]
 alternative = "ImageWidth"
@@ -25837,8 +25834,8 @@ source = "NeeView/Config/FilmStripConfig.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "A strip of neighbouring page thumbnails along the main view that follows the current page and opens the page that is clicked."
-tests = []
+expected = "A strip of neighbouring page thumbnails along the main view that follows the current page and opens the page that is clicked. Hidden by default, as `FilmStrip.IsEnabled` is, so the reader's screenshots are unchanged. When shown, the strip docks above the page slider and builds only the cells its viewport meets plus one either side, so it asks for those thumbnails alone; cells scrolled away withdraw their requests and a late reply is dropped. Cells are keyed by occurrence, so repeated names stay apart, and a right-to-left book mirrors the strip as the default `SyncBookReadDirection` does. The strip keeps the first page of the frame in view, marks the pages on screen and labels each cell with its name and page. Left and Right follow the screen, Home and End the book, Enter and Space jump through `page.jump`, Escape returns to the page, and a click jumps and leaves the keyboard on the page. A thumbnail that cannot be made shows the page number in a frame. The page slider previews the thumbnail under the pointer or the thumb from the same entry without moving the reader. The wheel scrolls the strip rather than following `MouseWheelAction`, and `IsVisibleNumber`, `IsSelectedCenter`, `IsDetailPopupEnabled`, `IsVisiblePlaylistMark` and the slider link (`Slider.IsSliderLinkedFilmStrip`) are pending, as is the Windows reference replay."
+tests = ["test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order", "test:lt-ui::slider_and_filmstrip_share_the_thumbnail_for_an_occurrence", "test:lt-ui::filmstrip_colours_come_from_theme_tokens_and_meet_wcag", "test:lt-app::book_thumbnails_are_private_cached_and_keyed_by_occurrence", "test:lt-format-host::a_page_reader_reads_its_own_generation_in_any_order"]
 
 [rows.defaults]
 side_panel = false
@@ -25847,7 +25844,6 @@ side_panel = false
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "panel.AddressBar"

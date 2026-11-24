@@ -327,6 +327,7 @@ impl ReaderView {
             });
             page.atlas.borrow_mut().release(window);
         }
+        self.thumbnails.follow(None, window);
         (self.transforms.book.clone(), self.transforms.manual)
     }
 

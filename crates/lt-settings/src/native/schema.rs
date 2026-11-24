@@ -10,7 +10,7 @@ use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
-use super::{HistorySettings, NativeSettings};
+use super::{FilmStripSettings, HistorySettings, NativeSettings};
 use crate::neeview::schema::Schema;
 
 const VERSION: i64 = 1;
@@ -33,8 +33,13 @@ const NOTICE: &str = "Notice";
 const NOTICE_SOURCE: &str = "neeview-46.3-notice-config";
 const HISTORY: &str = "History";
 const HISTORY_SOURCE: &str = "neeview-46.3-history-config";
+const FILM_STRIP: &str = "FilmStrip";
+const FILM_STRIP_SOURCE: &str = "neeview-46.3-film-strip-config";
+/// `FilmStrip.ThumbnailSize`, retired in NeeView 39 for `ImageWidth`.
+const THUMBNAIL_SIZE: &str = "ThumbnailSize";
+const IMAGE_WIDTH: &str = "ImageWidth";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 10] = [
+pub(super) const TABLES: [&str; 11] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -45,6 +50,7 @@ pub(super) const TABLES: [&str; 10] = [
     PERFORMANCE,
     NOTICE,
     HISTORY,
+    FILM_STRIP,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
@@ -139,6 +145,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         HISTORY_SOURCE,
         &mut issues,
     );
+    let film_strip: FilmStripValues = read_table(
+        image_width_alias(document.remove(FILM_STRIP)),
+        FILM_STRIP,
+        FILM_STRIP_SOURCE,
+        &mut issues,
+    );
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -151,6 +163,9 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         issues.push(issue);
     }
     if let Err(issue) = validate_background(&background) {
+        issues.push(issue);
+    }
+    if let Err(issue) = validate_film_strip(&film_strip) {
         issues.push(issue);
     }
     if !issues.is_empty() {
@@ -170,6 +185,9 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         history: HistorySettings {
             is_save_history: history.is_save_history,
         },
+        film_strip: FilmStripSettings {
+            image_width: film_strip.image_width,
+        },
     })
 }
 
@@ -179,6 +197,10 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_view(settings.view_transforms)?;
     let background = BackgroundValues::of(settings);
     validate_background(&background)?;
+    let film_strip = FilmStripValues {
+        image_width: settings.film_strip.image_width,
+    };
+    validate_film_strip(&film_strip)?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
         (
@@ -258,6 +280,10 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
                 HISTORY_SOURCE,
             )?),
         ),
+        (
+            FILM_STRIP.into(),
+            Value::Table(write_table(film_strip, FILM_STRIP_SOURCE)?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -285,6 +311,9 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         }),
         HISTORY => Table::try_from(HistoryValues {
             is_save_history: settings.history.is_save_history,
+        }),
+        FILM_STRIP => Table::try_from(FilmStripValues {
+            image_width: settings.film_strip.image_width,
         }),
         _ => return None,
     };
@@ -351,6 +380,11 @@ pub(super) fn assign(
             let notice: NoticeValues = full.try_into().map_err(invalid)?;
             settings.loading_style = notice.now_loading_show_message_style;
         }
+        FILM_STRIP => {
+            let film_strip: FilmStripValues = full.try_into().map_err(invalid)?;
+            validate_film_strip(&film_strip)?;
+            settings.film_strip.image_width = film_strip.image_width;
+        }
         _ => {
             let history: HistoryValues = full.try_into().map_err(invalid)?;
             settings.history.is_save_history = history.is_save_history;
@@ -396,6 +430,37 @@ fn validate_background(values: &BackgroundValues) -> Result<(), SettingIssue> {
         table: BACKGROUND,
         reason: "AutoIntensity must be between 0 and 1".into(),
     })
+}
+
+fn validate_film_strip(values: &FilmStripValues) -> Result<(), SettingIssue> {
+    if (32.0..=512.0).contains(&values.image_width) {
+        return Ok(());
+    }
+    Err(SettingIssue::InvalidValue {
+        table: FILM_STRIP,
+        reason: "ImageWidth must be between 32 and 512".into(),
+    })
+}
+
+/// Reads NeeView's retired `ThumbnailSize` as the `ImageWidth` it became:
+/// NeeView 46.3 still accepts the key and sets `ImageWidth` to its whole
+/// part. A table that names `ImageWidth` too keeps that value, since it is
+/// the current key. The alias is never written.
+fn image_width_alias(table: Option<Value>) -> Option<Value> {
+    let Some(Value::Table(mut table)) = table else {
+        return table;
+    };
+    if let Some(size) = table.remove(THUMBNAIL_SIZE)
+        && !table.contains_key(IMAGE_WIDTH)
+    {
+        let width = match size {
+            Value::Float(size) => Value::Float(size.trunc()),
+            Value::Integer(size) => Value::Integer(size),
+            other => other,
+        };
+        table.insert(IMAGE_WIDTH.into(), width);
+    }
+    Some(Value::Table(table))
 }
 
 fn report_unknown(path: String, value: Value, issues: &mut Vec<SettingIssue>) {
@@ -833,6 +898,21 @@ mod hex {
         }
         let channel = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
         Some([channel(0)?, channel(2)?, channel(4)?, 255])
+    }
+}
+
+/// The `FilmStripConfig` values the reader acts on.
+#[derive(Serialize, Deserialize)]
+struct FilmStripValues {
+    #[serde(rename = "ImageWidth")]
+    image_width: f64,
+}
+
+impl Default for FilmStripValues {
+    fn default() -> Self {
+        Self {
+            image_width: FilmStripSettings::default().image_width,
+        }
     }
 }
 

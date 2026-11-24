@@ -39,6 +39,7 @@ pub(super) enum Owner {
     PageList,
     History,
     PageSlider,
+    Filmstrip,
     Jump,
     Background,
     Settings,
@@ -55,9 +56,9 @@ impl Owner {
             NextOnePage, NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView,
             PreviousOnePage, PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft,
             RotateRight, SetBackground, SetFacingPages, SetReadOrder, SetSinglePage,
-            SortPagesByEntry, SortPagesByName, ToggleDividePages, ToggleHistory, TogglePageList,
-            TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages,
-            ZoomIn, ZoomOut,
+            SortPagesByEntry, SortPagesByName, ToggleDividePages, ToggleFilmstrip,
+            ToggleHideFilmstrip, ToggleHistory, TogglePageList, TogglePageMode, TogglePageSlider,
+            TogglePageSort, ToggleReadOrder, ToggleWidePages, ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -73,6 +74,7 @@ impl Owner {
             TogglePageList => Self::PageList,
             ToggleHistory => Self::History,
             TogglePageSlider => Self::PageSlider,
+            ToggleFilmstrip | ToggleHideFilmstrip => Self::Filmstrip,
             JumpPage => Self::Jump,
             SetBackground => Self::Background,
             OpenSettings => Self::Settings,
@@ -251,6 +253,7 @@ impl ReaderView {
             Owner::PageList => self.dispatch_page_list(command, window, cx),
             Owner::History => self.dispatch_history(command, window, cx),
             Owner::PageSlider => self.dispatch_page_slider(command, window, cx),
+            Owner::Filmstrip => self.dispatch_filmstrip(command, window, cx),
             Owner::Jump => self.dispatch_jump(command, window, cx),
             Owner::Background => self.dispatch_background(command, cx),
             Owner::Settings => self.dispatch_settings(command, window, cx),

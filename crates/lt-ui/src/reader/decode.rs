@@ -134,6 +134,32 @@ pub struct DecodeOutput {
 
 type DecodeFn = Arc<dyn Fn(Arc<AtomicBool>) -> Result<DecodeOutput, DecodeFailure> + Send + Sync>;
 
+/// A thumbnail's identity in the shared scheduler: the page, named as its
+/// preview decode is (source revision, member, provider and name), and the
+/// scale and encoding that make it (`ThumbnailPolicy::generation`). Windows
+/// and controls that ask for the same key share one job and one resident
+/// result.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ThumbnailKey {
+    /// The page, with [`Quality::Preview`].
+    pub page: DecodeKey,
+    /// The thumbnail policy's generation.
+    pub generation: u32,
+}
+
+/// Makes a thumbnail's opaque pixels, checking the cancel flag between steps.
+pub type ThumbnailWork =
+    Arc<dyn Fn(Arc<AtomicBool>) -> Result<Bgra8Image, DecodeFailure> + Send + Sync>;
+
+/// A thumbnail prepared from an immutable book snapshot: its identity and
+/// its scheduler work, which reserves what its way of making it needs.
+pub struct ThumbnailJob {
+    /// Content identity.
+    pub key: ThumbnailKey,
+    /// Worker, device, service bucket and byte lease.
+    pub work: Work<ThumbnailWork>,
+}
+
 /// Decode prepared from an immutable book snapshot.
 pub struct DecodeJob {
     /// Content identity.
@@ -177,6 +203,12 @@ pub trait ScheduledBook: Send + 'static {
 
     /// Shares the current metadata and order when the book supports page lists.
     fn listing(&self) -> Option<Arc<dyn lt_core::page_order::PageListing>> {
+        None
+    }
+
+    /// Thumbnails for the occurrences of the current listing, when the book
+    /// makes them. Asked for with each listing.
+    fn thumbnails(&self) -> Option<Arc<dyn super::ThumbnailSource>> {
         None
     }
 
@@ -252,10 +284,12 @@ impl Decoded {
 enum ResourceKey {
     Page(Arc<DecodeKey>),
     Tile(Arc<DecodeKey>, TileKey),
+    Thumbnail(Arc<ThumbnailKey>),
 }
 
 enum Pixels {
     Page(Box<Decoded>),
+    /// A tile or a thumbnail: one image ready to draw.
     Tile(Arc<RenderImage>),
 }
 
@@ -290,6 +324,13 @@ pub(crate) struct TilePixels {
     lease: Option<Lease<Pixels>>,
     inbox: WeakSender<Message>,
 }
+
+/// A resident thumbnail, held as a resident tile is: while a window holds
+/// it, the background pool keeps it.
+pub(crate) type ThumbnailPixels = TilePixels;
+
+/// What a thumbnail request is answered with.
+pub(crate) type ThumbnailReply = Result<ThumbnailPixels, DecodeFailure>;
 
 impl TilePixels {
     pub(crate) fn image(&self) -> &Arc<RenderImage> {
@@ -347,6 +388,70 @@ impl TileClient {
 }
 
 impl Drop for TileClient {
+    fn drop(&mut self) {
+        let _ = self.service.inbox.try_send(Message::Close(self.owner));
+    }
+}
+
+/// One window's thumbnail demand. Each request is a [`Group::Background`]
+/// subscription of its own, so dropping one cell's request leaves the others.
+pub(crate) struct ThumbnailClient {
+    service: DecodeService,
+    owner: u64,
+}
+
+impl ThumbnailClient {
+    /// Asks for a thumbnail. `distance` counts cells from the visible ones,
+    /// so nearer thumbnails win when room runs out.
+    pub(crate) fn request(&self, job: ThumbnailJob, distance: u8) -> Receiver<ThumbnailReply> {
+        let (reply, output) = async_channel::bounded(1);
+        let ThumbnailJob {
+            key,
+            work:
+                Work {
+                    data,
+                    device,
+                    service,
+                    cpu,
+                    bytes,
+                },
+        } = job;
+        let work = Work {
+            data: Arc::new(move |cancelled| {
+                let image = data(cancelled)?;
+                let bytes = u64::try_from(image.as_bytes().len()).expect("fits u64");
+                Ok((Pixels::Tile(Arc::new(render_image(image))), bytes))
+            }) as Worker,
+            device,
+            service,
+            cpu,
+            bytes,
+        };
+        let _ = self.service.inbox.try_send(Message::Thumbnail {
+            owner: self.owner,
+            resource: ResourceKey::Thumbnail(Arc::new(key)),
+            distance,
+            work,
+            reply,
+        });
+        output
+    }
+
+    /// The limits the shared scheduler runs under.
+    pub(crate) const fn limits(&self) -> Limits {
+        self.service.limits
+    }
+
+    /// Withdraws this window's request. A job no one else wants stops.
+    pub(crate) fn cancel(&self, key: &ThumbnailKey) {
+        let _ = self.service.inbox.try_send(Message::CancelThumbnail {
+            owner: self.owner,
+            resource: ResourceKey::Thumbnail(Arc::new(key.clone())),
+        });
+    }
+}
+
+impl Drop for ThumbnailClient {
     fn drop(&mut self) {
         let _ = self.service.inbox.try_send(Message::Close(self.owner));
     }
@@ -412,6 +517,17 @@ enum Message {
         reply: Sender<TilePixels>,
     },
     CancelTile {
+        owner: u64,
+        resource: ResourceKey,
+    },
+    Thumbnail {
+        owner: u64,
+        resource: ResourceKey,
+        distance: u8,
+        work: Work<Worker>,
+        reply: Sender<ThumbnailReply>,
+    },
+    CancelThumbnail {
         owner: u64,
         resource: ResourceKey,
     },
@@ -524,6 +640,7 @@ impl DecodeService {
                     windows: HashMap::new(),
                     hints: CreditHints::default(),
                     tiles: HashMap::new(),
+                    thumbnails: HashMap::new(),
                     inbox: replies.clone(),
                 };
                 let mut dispatched_at = Duration::ZERO;
@@ -543,6 +660,7 @@ impl DecodeService {
                             notices.windows.remove(&owner);
                             notices.hints.close(owner);
                             notices.tiles.retain(|(id, _), _| *id != owner);
+                            notices.thumbnails.retain(|(id, _), _| *id != owner);
                             scheduler.close(owner);
                         }
                         Message::Replace(subscriber, jobs) => {
@@ -610,6 +728,27 @@ impl DecodeService {
                             scheduler.cancel(Subscriber { owner, epoch: 0 }, &resource);
                             notices.tiles.remove(&(owner, resource));
                         }
+                        Message::Thumbnail {
+                            owner,
+                            resource,
+                            distance,
+                            work,
+                            reply,
+                        } => {
+                            let id = Subscriber { owner, epoch: 0 };
+                            scheduler.advance(id);
+                            notices.thumbnails.insert((owner, resource.clone()), reply);
+                            let demand =
+                                lt_sched::thumbnail::demand(lt_sched::thumbnail::Visible {
+                                    distance,
+                                    deadline: start.elapsed(),
+                                });
+                            admit(&mut scheduler, &mut notices, id, resource, demand, work);
+                        }
+                        Message::CancelThumbnail { owner, resource } => {
+                            scheduler.cancel(Subscriber { owner, epoch: 0 }, &resource);
+                            notices.thumbnails.remove(&(owner, resource));
+                        }
                         Message::Complete(completion) => {
                             complete(&mut scheduler, &mut notices, *completion, start.elapsed());
                         }
@@ -670,6 +809,13 @@ impl DecodeService {
             owner: self.owner(),
             service: self.clone(),
             page: Arc::new(page),
+        }
+    }
+
+    pub(crate) fn thumbnails(&self) -> ThumbnailClient {
+        ThumbnailClient {
+            owner: self.owner(),
+            service: self.clone(),
         }
     }
 
@@ -918,6 +1064,7 @@ struct Notices {
     hints: CreditHints,
     windows: HashMap<u64, Sender<Ready>>,
     tiles: HashMap<(u64, ResourceKey), Sender<TilePixels>>,
+    thumbnails: HashMap<(u64, ResourceKey), Sender<ThumbnailReply>>,
     inbox: WeakSender<Message>,
 }
 
@@ -955,6 +1102,14 @@ impl Notices {
                     });
                 }
             }
+            key @ ResourceKey::Thumbnail(_) => {
+                if let Some(reply) = self.thumbnails.remove(&(id.owner, key)) {
+                    let _ = reply.try_send(value.map(|lease| TilePixels {
+                        lease: Some(lease),
+                        inbox: self.inbox.clone(),
+                    }));
+                }
+            }
         }
     }
 }
@@ -975,6 +1130,7 @@ mod tests {
             hints: CreditHints::default(),
             windows: HashMap::from([(a.owner, send_a), (b.owner, send_b)]),
             tiles: HashMap::new(),
+            thumbnails: HashMap::new(),
             inbox: inbox.downgrade(),
         };
         scheduler.advance(a);
@@ -1130,6 +1286,7 @@ mod tests {
             hints: CreditHints::default(),
             windows: HashMap::from([(b.owner, send)]),
             tiles: HashMap::new(),
+            thumbnails: HashMap::new(),
             inbox: inbox.downgrade(),
         };
         scheduler.advance(a);

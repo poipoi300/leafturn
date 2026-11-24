@@ -33,6 +33,7 @@ use crate::page::{AtlasState, PageElement, PageModel, PageSettings, SharedAtlas}
 mod canvas;
 mod compositor;
 pub(crate) mod decode;
+mod filmstrip;
 mod history;
 mod input;
 mod page_list;
@@ -43,14 +44,16 @@ pub mod probe;
 mod scheduled;
 pub mod settings;
 mod theme;
+mod thumbnails;
 mod transforms;
 mod transition;
 mod viewport;
 
 pub use decode::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    Quality, ScheduledBook, Shown, StartPage,
+    Quality, ScheduledBook, Shown, StartPage, ThumbnailJob, ThumbnailKey, ThumbnailWork,
 };
+pub use thumbnails::ThumbnailSource;
 
 pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
@@ -99,6 +102,8 @@ pub struct ReaderOptions {
     /// What keys, clicks and the wheel do: the `Command` settings and the
     /// user's keymap changes.
     pub input: InputRouter,
+    /// The filmstrip's thumbnail size.
+    pub film_strip: lt_settings::native::FilmStripSettings,
 }
 
 impl Default for ReaderOptions {
@@ -117,6 +122,7 @@ impl Default for ReaderOptions {
             atlas: AtlasLimits::DEFAULT,
             input: InputRouter::new(InputSettings::default(), &Overrides::default())
                 .expect("NeeView's default shortcuts are triggers"),
+            film_strip: lt_settings::native::FilmStripSettings::default(),
         }
     }
 }
@@ -464,6 +470,8 @@ struct LoadedFrame {
     pages: Vec<(PagePlacement, PageResult)>,
     sort_mode: Option<PageSortMode>,
     listing: Option<Arc<dyn PageListing>>,
+    /// Thumbnails for that listing's occurrences, from a book that makes them.
+    thumbnails: Option<Arc<dyn ThumbnailSource>>,
     intent: Option<u64>,
     /// The intent a loader without intents says it has answered.
     answers: Option<u64>,
@@ -546,6 +554,7 @@ impl<F: PageLoader> FrameLoader<F> {
             pages,
             sort_mode: sortable.then_some(options.book.sort_mode),
             listing: listing.clone(),
+            thumbnails: None,
             intent: None,
             answers: None,
             refinement: false,
@@ -728,6 +737,11 @@ pub struct ReaderView {
     /// The recent-books panel, closed until `panel.history.toggle` opens it.
     history: history::HistoryPanel,
     page_slider: page_slider::PageSlider,
+    filmstrip: filmstrip::Filmstrip,
+    /// The filmstrip's cells for the frame being drawn.
+    filmstrip_layout: Option<filmstrip::Layout>,
+    /// Thumbnails the filmstrip and the slider's preview share.
+    thumbnails: thumbnails::Thumbnails,
     sort_mode: Option<PageSortMode>,
     commands: async_channel::Sender<Navigation>,
     intent: u64,
@@ -1020,6 +1034,9 @@ impl ReaderView {
             page_list: page_list::PageList::new(cx),
             history: history::HistoryPanel::new(cx),
             page_slider: page_slider::PageSlider::new(cx),
+            filmstrip: filmstrip::Filmstrip::new(options.film_strip.image_width, cx),
+            filmstrip_layout: None,
+            thumbnails: thumbnails::Thumbnails::new(),
             commands,
             sort_mode: None,
             intent: 0,
@@ -1114,6 +1131,11 @@ impl ReaderView {
                             cx,
                         );
                     }
+                    "FilmStrip" => {
+                        view.filmstrip
+                            .set_image_width(settings.film_strip.image_width);
+                        cx.notify();
+                    }
                     _ => {}
                 }
             },
@@ -1193,6 +1215,8 @@ impl ReaderView {
             page_list_visible: self.page_list.open,
             history_visible: self.history.open,
             slider_visible: self.page_slider.visible,
+            filmstrip_visible: self.filmstrip.visible,
+            filmstrip_hidden: self.filmstrip.auto_hide,
             ..lt_command::WindowState::default()
         }
     }
@@ -1434,7 +1458,13 @@ impl ReaderView {
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
             self.transforms.book.clone_from(&loaded.book);
+            let reordered = match (&self.page_list.listing, &loaded.listing) {
+                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                (old, new) => old.is_some() != new.is_some(),
+            };
             self.page_list.follow(loaded.listing.clone(), loaded.anchor);
+            self.filmstrip.follow(loaded.frame.first(), reordered);
+            self.thumbnails.follow(loaded.thumbnails.clone(), window);
         }
         if loaded.intent.is_some()
             && self.visible.iter().any(Option::is_some)
@@ -1892,9 +1922,6 @@ impl Render for ReaderView {
         if !self.page_moving() {
             self.appearance.auto.settle();
         }
-        let appearance = &self.appearance;
-        let theme = &appearance.theme;
-        let ink = appearance.foreground();
         let page_list_width = if self.page_list.open {
             page_list::WIDTH
         } else {
@@ -1903,7 +1930,18 @@ impl Render for ReaderView {
         // The history panel docks beside the page list, and the canvas
         // gives way to both.
         let panel_width = page_list_width + self.history.width();
+        // The slider's preview and the filmstrip ask for thumbnails before
+        // anything is drawn, and only for what they draw.
+        let wanted = self.thumbnail_demand(
+            f32::from(window.viewport_size().width) - panel_width,
+            window,
+        );
+        self.thumbnails.sync(&wanted, window, cx);
+        let appearance = &self.appearance;
+        let theme = &appearance.theme;
+        let ink = appearance.foreground();
         let slider_height = self.page_slider.height();
+        let chrome_bottom = slider_height + self.filmstrip.docked_height();
         let root = div()
             .id("reader")
             .relative()
@@ -1953,7 +1991,7 @@ impl Render for ReaderView {
             0.0,
             f64::from(TOOLBAR_HEIGHT) * scale,
             f64::from(f32::from(size.width) - panel_width) * scale,
-            f64::from(f32::from(size.height) - slider_height) * scale,
+            f64::from(f32::from(size.height) - chrome_bottom) * scale,
         );
         let mode = self.sizing.selection.mode();
         let native_pixels = mode == StretchMode::ActualSize;
@@ -2113,7 +2151,7 @@ impl Render for ReaderView {
             .absolute()
             .inset_0()
             .right(px(panel_width))
-            .bottom(px(slider_height))
+            .bottom(px(chrome_bottom))
             .child(viewport_element);
         if let Some(error) = &appearance.diagnostic {
             reader = reader.child(theme_diagnostic(error, ink, appearance.surface()));
@@ -2158,6 +2196,15 @@ impl Render for ReaderView {
                 panel_width,
                 cx,
             ))
+            .children(self.filmstrip_bar(
+                ink,
+                appearance.surface(),
+                filmstrip::FilmstripColors::new(&appearance.theme),
+                (panel_width, slider_height),
+                window,
+                cx,
+            ))
+            .children(self.slider_preview_popover(ink, appearance.surface(), panel_width, window))
             .children(self.page_list.render(
                 ink,
                 appearance.surface(),

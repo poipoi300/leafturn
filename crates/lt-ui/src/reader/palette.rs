@@ -103,6 +103,7 @@ impl Unavailable {
                 DisabledReason::NoParent => "No parent folder",
                 DisabledReason::CannotBookmark => "Bookmarks need a library",
                 DisabledReason::AlreadyInFullscreenState => "Already that way",
+                DisabledReason::NoFilmstrip => "The filmstrip is hidden",
             },
             Self::NotHere => "Not available here",
             Self::NotYet => "Not available yet",

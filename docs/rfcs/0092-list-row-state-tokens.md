@@ -68,6 +68,27 @@ decorative divider opacity and is not measured. The resolver's 3:1 checks on
 built-in themes to 3:1 for both on every track fill, and to 4.5:1 for the
 page number.
 
+## Filmstrip and slider preview
+
+Issue #46 paints the filmstrip from the same tokens, so the page kept in view
+and the pages on screen look as they do in the page list. No token is added
+and none changes its value.
+
+| Token | Also paints |
+| --- | --- |
+| `list.current.background` | fill of the cell of the page the strip keeps in view |
+| `list.current.indicator` | the bar under each page the canvas shows |
+| `list.focus.border` | 2 px outline of the cell under the keyboard cursor |
+| `list.hover.background` | fill of a cell under the pointer |
+| `list.pressed.background` | fill of a cell while the pointer presses it |
+
+A cell without a thumbnail shows its page number in the muted ink inside a
+frame at the decorative divider opacity, which is not measured. The slider's
+preview sits on the OSD surface with the same muted ink for its label. The
+`filmstrip_colours_come_from_theme_tokens_and_meet_wcag` test holds the
+built-in themes to 3:1 for the bar and the focus outline and to 4.5:1 for the
+page number, on every fill a cell can have.
+
 ## History panel
 
 Issue #41 paints the recent-books panel from the same tokens. No token is
