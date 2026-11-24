@@ -1,0 +1,1021 @@
+//! Opening books from every source, and the commands that act on them.
+//!
+//! A launch, a hand-off from a second launch, a platform open event, the
+//! picker and a drop each build one [`OpenRequest`]; [`ReaderLaunch::open_request`]
+//! plans its windows with `routing` and shows each book there. A book that
+//! cannot be opened is shown as an error in the window that was to hold it, so
+//! the window keeps working: the reader can open another book, or reload once
+//! the cause is fixed. `book.open` (`LoadAs`), `book.reload` (`ReLoad`) and
+//! `book.close` (`Unload`) ask the command registry before they act.
+
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use gpui_kit::{App, AsyncApp, Global, PathPromptOptions, WindowHandle, WindowId};
+use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
+use lt_format_host::book::is_still;
+use lt_platform::{
+    OpenRequest,
+    grant::{Begin, BoxFuture, FileSystem, Grants, PortalError, Sandbox, Siblings},
+    profile::Profile,
+};
+use lt_ui::reader::{ReaderView, StartPage};
+
+use super::ReaderLaunch;
+use crate::{
+    adjacent::{ActiveBooks, Status},
+    routing::{Step, Target, plan},
+    stills,
+};
+
+/// What an empty window says.
+pub(in crate::book_open) const EMPTY: &str =
+    "No book is open. Press Ctrl+O to open one, or drop a file or folder here.";
+
+/// Why a window shows no book.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The window was opened with no book, or its book was closed.
+    Empty,
+    /// The book cannot be opened, for this reason.
+    Failed(String),
+}
+
+/// What one window is asked to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Opening {
+    /// The book. Empty for a window with none.
+    pub path: PathBuf,
+    /// The page to open on, from a reload. Reading memory is the default.
+    pub start: Option<StartPage>,
+    /// The picture of a folder to open on, from a folder grant.
+    pub focus: Option<OsString>,
+    /// A reason to show an error in place of the book.
+    pub refusal: Option<Refusal>,
+}
+
+impl Opening {
+    /// The book at `path`, on the page it is remembered at.
+    pub fn book(path: PathBuf) -> Self {
+        Self {
+            path,
+            start: None,
+            focus: None,
+            refusal: None,
+        }
+    }
+
+    /// A window with no book.
+    pub fn empty() -> Self {
+        Self {
+            refusal: Some(Refusal::Empty),
+            ..Self::book(PathBuf::new())
+        }
+    }
+
+    /// An error where the book at `path`, if there was one, would have been.
+    pub fn failed(path: PathBuf, message: String) -> Self {
+        Self {
+            refusal: Some(Refusal::Failed(message)),
+            ..Self::book(path)
+        }
+    }
+}
+
+/// The sandbox, the folders the user granted in it, and how to ask for more.
+#[derive(Clone)]
+pub(in crate::book_open) struct Platform {
+    /// The profile whose files this launch reads and writes.
+    pub profile: Option<Profile>,
+    /// What the program runs inside.
+    pub sandbox: Sandbox,
+    /// The folders granted during this run.
+    pub grants: Arc<Mutex<Grants>>,
+    /// How the user is asked to grant one.
+    pub chooser: Arc<dyn Chooser + Send + Sync>,
+}
+
+impl Default for Platform {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            sandbox: Sandbox::current(),
+            grants: Arc::default(),
+            chooser: Arc::new(PortalChooser),
+        }
+    }
+}
+
+/// The portal boundary on the window side: asks the user to choose a folder.
+pub(in crate::book_open) trait Chooser {
+    /// Starts asking for a folder near `near`. The answer is `None` when the
+    /// user declines.
+    fn choose(&self, near: &Path, cx: &mut App) -> Answer;
+}
+
+/// A pending answer from the portal.
+pub(in crate::book_open) type Answer = BoxFuture<'static, Result<Option<PathBuf>, PortalError>>;
+
+/// The system's folder picker, which is the portal's own under Flatpak.
+struct PortalChooser;
+
+impl Chooser for PortalChooser {
+    fn choose(&self, _near: &Path, cx: &mut App) -> Answer {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Grant access".into()),
+        });
+        Box::pin(async move {
+            match picked.await {
+                Ok(Ok(chosen)) => Ok(chosen.and_then(|paths| paths.into_iter().next())),
+                Ok(Err(error)) => Err(PortalError(error.to_string())),
+                Err(_) => Err(PortalError(
+                    "the folder picker closed without an answer".to_owned(),
+                )),
+            }
+        })
+    }
+}
+
+/// The window the reader last used, for requests that name none.
+#[derive(Default)]
+struct Selected(Option<WindowId>);
+
+impl Global for Selected {}
+
+/// Notes that `window` is the one the reader is using.
+pub(in crate::book_open) fn select(window: WindowId, cx: &mut App) {
+    cx.default_global::<Selected>().0 = Some(window);
+}
+
+fn reader_window(handle: gpui_kit::AnyWindowHandle) -> Option<WindowHandle<ReaderView>> {
+    handle.downcast::<ReaderView>()
+}
+
+/// The window requests go to when they name none: the active one, else the
+/// last one the reader used, else any that is open.
+pub(in crate::book_open) fn selected_window(cx: &App) -> Option<WindowHandle<ReaderView>> {
+    let windows = cx.windows();
+    cx.active_window()
+        .and_then(reader_window)
+        .or_else(|| {
+            let last = cx.try_global::<Selected>()?.0?;
+            windows
+                .iter()
+                .find(|handle| handle.window_id() == last)
+                .copied()
+                .and_then(reader_window)
+        })
+        .or_else(|| windows.iter().rev().copied().find_map(reader_window))
+}
+
+fn window_by_id(id: WindowId, cx: &App) -> Option<WindowHandle<ReaderView>> {
+    cx.windows()
+        .into_iter()
+        .find(|handle| handle.window_id() == id)
+        .and_then(reader_window)
+}
+
+/// The registry's answer for `id` against a window whose book is in `status`.
+/// `address` says whether the window knows a book to open again.
+pub(in crate::book_open) fn gate(
+    id: CommandId,
+    status: Option<&Status>,
+    address: bool,
+) -> Result<(), DisabledReason> {
+    let state = ReaderState {
+        window: Some(WindowState::default()),
+        book: matches!(status, Some(Status::Loading | Status::Open(_))).then(BookState::default),
+        loading: status == Some(&Status::Loading),
+        retryable: status == Some(&Status::Failed) && address,
+    };
+    id.spec().enabled(&state)
+}
+
+impl ReaderLaunch {
+    /// Opens what `request` asks for. The first book goes where `first`
+    /// says, unless the request wants new windows, and every other book opens
+    /// in a window of its own. The first window that cannot be made ends the
+    /// request.
+    pub fn open_request(
+        &self,
+        request: &OpenRequest,
+        first: Target<WindowId>,
+        cx: &mut App,
+    ) -> gpui_kit::Result<()> {
+        for step in plan(request, first) {
+            match step {
+                Step::Open { path, target } => self.show(Opening::book(path), target, cx)?,
+                Step::Fail { message, target } => {
+                    self.show(Opening::failed(PathBuf::new(), message), target, cx)?;
+                }
+                Step::Blank => self.show(Opening::empty(), Target::New, cx)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Shows `opening` in the window `target` names. A window that has since
+    /// closed, or no window at all, falls back to the selected one, and then
+    /// to a new window.
+    fn show(
+        &self,
+        opening: Opening,
+        target: Target<WindowId>,
+        cx: &mut App,
+    ) -> gpui_kit::Result<()> {
+        let window = match target {
+            Target::Window(id) => window_by_id(id, cx).or_else(|| selected_window(cx)),
+            Target::Selected => selected_window(cx),
+            Target::New => None,
+        };
+        match window {
+            Some(window) => {
+                self.clone().replace_with(opening, window, cx)?;
+                window.update(cx, |_, window, _| window.activate_window())
+            }
+            None => crate::open_window_for(opening, self.clone(), false, cx).map(drop),
+        }
+    }
+
+    /// `book.reload`: opens the active window's book again on the page it was
+    /// left at. A window whose open failed tries again, which is how a book
+    /// is retried once its folder is granted or its file has come back.
+    pub fn reload_active(&self, cx: &mut App) {
+        let Some(window) = cx.active_window().and_then(reader_window) else {
+            return;
+        };
+        let id = window.window_id();
+        let status = ActiveBooks::status(id, cx);
+        let address = ActiveBooks::address(id, cx);
+        if let Err(reason) = gate(CommandId::ReloadBook, status.as_ref(), address.is_some()) {
+            if reason != DisabledReason::Loading {
+                eprintln!("Cannot reload — {reason:?}");
+            }
+            return;
+        }
+        let Some(path) = address else {
+            return;
+        };
+        let opening = Opening {
+            start: ActiveBooks::position(id, cx),
+            ..Opening::book(path)
+        };
+        // An action runs while its window is borrowed, so the window is
+        // replaced once the action has returned.
+        let launch = self.clone();
+        cx.defer(move |cx| Self::report(launch.replace_with(opening, window, cx)));
+    }
+
+    /// `book.close`: closes the active window's book, or stops it opening,
+    /// and leaves the window empty.
+    pub fn close_active(&self, cx: &mut App) {
+        let Some(window) = cx.active_window().and_then(reader_window) else {
+            return;
+        };
+        let status = ActiveBooks::status(window.window_id(), cx);
+        if let Err(reason) = gate(CommandId::CloseBook, status.as_ref(), false) {
+            eprintln!("Cannot close — {reason:?}");
+            return;
+        }
+        let launch = self.clone();
+        cx.defer(move |cx| Self::report(launch.replace_with(Opening::empty(), window, cx)));
+    }
+
+    /// Says why a window could not be made.
+    fn report(result: gpui_kit::Result<()>) {
+        if let Err(error) = result {
+            eprintln!("Could not open the reader window — {error}");
+        }
+    }
+
+    /// After a move found the folder around `active` closed to it: asks the
+    /// user to grant the folder, as the sandbox requires, then goes on with
+    /// `id`. A grant the user withdrew, a refusal and a failed portal are
+    /// shown in the window; a user who declines changes nothing.
+    pub(super) async fn grant_then_move(
+        self,
+        active: PathBuf,
+        id: CommandId,
+        (window, ticket): (WindowHandle<ReaderView>, u64),
+        cx: &mut AsyncApp,
+    ) {
+        let begin = self
+            .platform
+            .grants
+            .lock()
+            .expect("the grants are never held across a panic")
+            .begin(self.platform.sandbox, &FileSystem, &active);
+        let outcome = match begin {
+            Ok(Begin::Folder(folder)) => Ok(Siblings::Folder(folder)),
+            Ok(Begin::Ask { directory }) => {
+                let answer = cx.update(|cx| self.platform.chooser.choose(&directory, cx));
+                let answer = answer.await;
+                self.platform
+                    .grants
+                    .lock()
+                    .expect("the grants are never held across a panic")
+                    .finish(&FileSystem, &active, answer)
+            }
+            Err(error) => Err(error),
+        };
+        // The user may have opened another book while the portal was asking.
+        if !cx.update(|cx| ActiveBooks::is_current(window.window_id(), ticket, cx)) {
+            return;
+        }
+        cx.update(|cx| match outcome {
+            Ok(Siblings::Folder(folder)) => {
+                let picture = !active.is_dir() && is_still(&stills(self.still.clone()), &active);
+                if id == CommandId::ParentBook && picture {
+                    let opening = Opening {
+                        focus: active.file_name().map(OsString::from),
+                        ..Opening::book(folder)
+                    };
+                    Self::report(self.clone().replace_with(opening, window, cx));
+                } else {
+                    self.open_adjacent(id, window, cx);
+                }
+            }
+            Ok(Siblings::Declined) => {}
+            Err(error) => Self::report(self.clone().replace_with(
+                Opening::failed(active, error.to_string()),
+                window,
+                cx,
+            )),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext, VisualTestContext};
+    use lt_platform::{
+        ActivationQueue, OpenSource,
+        instance::{Claim, Handoff, claim},
+        profile::{Environment, Os, ProfileMode},
+    };
+    use lt_ui::reader::PathsDropped;
+
+    use super::*;
+    use crate::{
+        adjacent::Status,
+        book_open::{CloseBook, OpenBookFile, OpenParentBook, ReloadBook},
+    };
+
+    fn sample() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz")
+    }
+
+    fn picture(path: &Path) {
+        image::RgbaImage::from_pixel(3, 3, image::Rgba([40, 80, 120, 255]))
+            .save(path)
+            .unwrap();
+    }
+
+    fn request(source: OpenSource, strings: &[&Path], new_window: bool) -> OpenRequest {
+        let strings: Vec<_> = strings.iter().map(|path| path.as_os_str()).collect();
+        let queue = ActivationQueue::from_os_strings(strings, Path::new("/"));
+        OpenRequest::new(source, queue, new_window)
+    }
+
+    /// A launch whose profile is portable, beside `program`.
+    fn portable(program: &Path) -> ReaderLaunch {
+        let environment = Environment {
+            os: Os::current(),
+            home: None,
+            xdg_config_home: None,
+            xdg_data_home: None,
+            app_data: None,
+            executable_directory: Some(program.to_path_buf()),
+        };
+        let profile = Profile::resolve(ProfileMode::Portable, &environment).unwrap();
+        let args = crate::arguments()
+            .try_get_matches_from(["lt-app", "--portable", "--blank"])
+            .unwrap();
+        ReaderLaunch::from_args_with(&args, Some(&profile))
+            .unwrap()
+            .with_library()
+    }
+
+    fn windows(app: &TestAppContext) -> Vec<WindowHandle<ReaderView>> {
+        app.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<ReaderView>())
+                .collect()
+        })
+    }
+
+    fn settle(app: &mut TestAppContext, window: WindowHandle<ReaderView>) {
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    fn title(app: &TestAppContext, window: WindowHandle<ReaderView>) -> String {
+        VisualTestContext::from_window(AnyWindowHandle::from(window), app)
+            .window_title()
+            .unwrap()
+    }
+
+    fn root(app: &TestAppContext, window: WindowHandle<ReaderView>) -> gpui_kit::EntityId {
+        app.update(|cx| window.root(cx).unwrap().entity_id())
+    }
+
+    fn status(app: &TestAppContext, window: WindowHandle<ReaderView>) -> Option<Status> {
+        app.update(|cx| ActiveBooks::status(window.window_id(), cx))
+    }
+
+    /// Makes `window` the one the reader is using.
+    fn activate(app: &mut TestAppContext, window: WindowHandle<ReaderView>) {
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+    }
+
+    fn open(
+        app: &mut TestAppContext,
+        launch: &ReaderLaunch,
+        request: &OpenRequest,
+        first: Target<WindowId>,
+    ) {
+        app.update(|cx| launch.open_request(request, first, cx))
+            .unwrap();
+        app.run_until_parked();
+    }
+
+    /// The command line and the shell hand books to the right window, cold
+    /// and warm.
+    fn cold_and_warm_command_line_opens(
+        app: &mut TestAppContext,
+        launch: &ReaderLaunch,
+        books: &Path,
+    ) {
+        let [a, b, c, d] = ["a.cbz", "b.cbz", "c.cbz", "d.cbz"].map(|name| books.join(name));
+
+        // Cold: no window yet, so two books make two windows.
+        assert!(windows(app).is_empty());
+        open(
+            app,
+            launch,
+            &request(OpenSource::CommandLine, &[&a, &b], false),
+            Target::Selected,
+        );
+        let opened = windows(app);
+        assert_eq!(opened.len(), 2);
+        let [first, second] = [opened[0], opened[1]];
+        assert!(title(app, first).contains("a.cbz"));
+        assert!(title(app, second).contains("b.cbz"));
+
+        // Warm: a book goes to the selected window and no other changes.
+        activate(app, second);
+        let (kept, replaced) = (root(app, first), root(app, second));
+        open(
+            app,
+            launch,
+            &request(OpenSource::CommandLine, &[&c], false),
+            Target::Selected,
+        );
+        assert_eq!(windows(app).len(), 2);
+        assert!(title(app, second).contains("c.cbz"));
+        assert_ne!(root(app, second), replaced);
+        assert_eq!(root(app, first), kept);
+
+        // The selection follows the reader.
+        activate(app, first);
+        open(
+            app,
+            launch,
+            &request(OpenSource::CommandLine, &[&d], false),
+            Target::Selected,
+        );
+        assert!(title(app, first).contains("d.cbz"));
+        assert!(title(app, second).contains("c.cbz"));
+
+        // A shell open event is the same request from another source.
+        let uri = format!("file://{}", c.display());
+        let queue = ActivationQueue::from_strings([uri.as_str()], Path::new(""));
+        let shell = OpenRequest::new(OpenSource::Shell, queue, false);
+        if cfg!(unix) {
+            open(app, launch, &shell, Target::Selected);
+            assert!(title(app, first).contains("c.cbz"));
+        }
+
+        // `--new-window` leaves every open window as it is.
+        let (one, two) = (root(app, first), root(app, second));
+        open(
+            app,
+            launch,
+            &request(OpenSource::CommandLine, &[&a, &b], true),
+            Target::Selected,
+        );
+        assert_eq!(windows(app).len(), 4);
+        assert_eq!((root(app, first), root(app, second)), (one, two));
+        let all = windows(app);
+        assert!(title(app, all[2]).contains("a.cbz") && title(app, all[3]).contains("b.cbz"));
+    }
+
+    /// The picker and a drop open in the window that asked, and the extra books
+    /// of a request open in windows of their own.
+    fn picker_and_drop_dispatch(app: &mut TestAppContext, books: &Path) {
+        let all = windows(app);
+        let count = all.len();
+        let (asking, other) = (all[0], all[1]);
+
+        activate(app, asking);
+        app.dispatch_action(asking.into(), OpenBookFile);
+        assert!(app.did_prompt_for_paths());
+        let (a, b) = (books.join("a.cbz"), books.join("b.cbz"));
+        let picked = vec![a.clone(), b.clone()];
+        app.simulate_path_prompt_response(|options| {
+            assert!(options.files && options.multiple);
+            Some(picked)
+        });
+        app.run_until_parked();
+        assert_eq!(windows(app).len(), count + 1);
+        assert!(title(app, asking).contains("a.cbz"));
+        let made = windows(app).pop().unwrap();
+        assert!(title(app, made).contains("b.cbz"));
+
+        // A drop lands on its own window even when another is selected.
+        activate(app, other);
+        let before = root(app, other);
+        let folder = books.join("pics");
+        let dropped = vec![folder.clone()];
+        app.update(|cx| {
+            asking
+                .update(cx, |_, _, cx| cx.emit(PathsDropped(dropped)))
+                .unwrap();
+        });
+        app.run_until_parked();
+        assert!(
+            title(app, asking).contains("pics"),
+            "{}",
+            title(app, asking)
+        );
+        assert_eq!(root(app, other), before);
+        assert_eq!(windows(app).len(), count + 1);
+        // Files that are not books are an error in the window, not a crash.
+        let bad = books.join("notes.txt");
+        let dropped = vec![bad];
+        app.update(|cx| {
+            asking
+                .update(cx, |_, _, cx| cx.emit(PathsDropped(dropped)))
+                .unwrap();
+        });
+        app.run_until_parked();
+        assert_eq!(status(app, asking), Some(Status::Failed));
+    }
+
+    /// Reload returns to the page, close empties the window, and a book that
+    /// failed to open is retried by reload once the cause is gone.
+    fn unload_reload_and_recovery(app: &mut TestAppContext, launch: &ReaderLaunch, books: &Path) {
+        let a = books.join("a.cbz");
+        open(
+            app,
+            launch,
+            &request(OpenSource::CommandLine, &[&a], true),
+            Target::Selected,
+        );
+        let window = windows(app).pop().unwrap();
+        activate(app, window);
+        app.simulate_keystrokes(window.into(), "pagedown");
+        settle(app, window);
+        let page_two = title(app, window);
+        assert!(page_two.ends_with(" — chapter/page 2.PNG"), "{page_two}");
+
+        // Reload opens the book again on the page it was left on.
+        let before = root(app, window);
+        app.dispatch_action(window.into(), ReloadBook);
+        settle(app, window);
+        assert_ne!(root(app, window), before);
+        assert_eq!(title(app, window), page_two);
+
+        // Close leaves an empty window with nothing to reload or close again.
+        app.dispatch_action(window.into(), CloseBook);
+        settle(app, window);
+        assert_eq!(status(app, window), Some(Status::Empty));
+        let empty = root(app, window);
+        assert_eq!(title(app, window), "Leafturn");
+        assert_eq!(
+            app.update(|cx| window.read(cx).unwrap().status_message().map(str::to_owned)),
+            Some(EMPTY.to_owned())
+        );
+        for action in [0, 1] {
+            if action == 0 {
+                app.dispatch_action(window.into(), ReloadBook);
+            } else {
+                app.dispatch_action(window.into(), CloseBook);
+            }
+            settle(app, window);
+            assert_eq!(root(app, window), empty);
+        }
+
+        // A book that is not there is an error in the window, and reload
+        // opens it once it has come back.
+        let late = books.join("late.cbz");
+        open(
+            app,
+            launch,
+            &request(OpenSource::CommandLine, &[&late], false),
+            Target::Window(window.window_id()),
+        );
+        assert_eq!(status(app, window), Some(Status::Failed));
+        let message = app.update(|cx| window.read(cx).unwrap().status_message().map(str::to_owned));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|text| text.contains("does not exist")),
+            "{message:?}"
+        );
+        std::fs::copy(sample(), &late).unwrap();
+        app.dispatch_action(window.into(), ReloadBook);
+        settle(app, window);
+        assert!(matches!(status(app, window), Some(Status::Open(_))));
+        assert!(title(app, window).contains("late.cbz"));
+
+        // A file that is no book says what is accepted, and the window opens
+        // the next book as usual.
+        let notes = books.join("notes.txt");
+        open(
+            app,
+            launch,
+            &request(OpenSource::CommandLine, &[&notes], false),
+            Target::Window(window.window_id()),
+        );
+        assert_eq!(status(app, window), Some(Status::Failed));
+        let message = app.update(|cx| window.read(cx).unwrap().status_message().map(str::to_owned));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|text| text.contains("not a folder")),
+            "{message:?}"
+        );
+        open(
+            app,
+            launch,
+            &request(OpenSource::CommandLine, &[&a], false),
+            Target::Window(window.window_id()),
+        );
+        assert!(matches!(status(app, window), Some(Status::Open(_))));
+        // A string that is not a path takes a window's place with its reason.
+        let queue = ActivationQueue::from_strings(["https://example.com/a.cbz"], Path::new(""));
+        let refused = OpenRequest::new(OpenSource::Shell, queue, false);
+        open(app, launch, &refused, Target::Window(window.window_id()));
+        assert_eq!(status(app, window), Some(Status::Failed));
+        let message = app.update(|cx| window.read(cx).unwrap().status_message().map(str::to_owned));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|text| text.contains("only file: URIs")),
+            "{message:?}"
+        );
+    }
+
+    /// A second launch of the same profile hands its arguments to the running
+    /// one, and they open as a cold launch's would.
+    fn warm_handoff_reaches_the_selected_window(
+        app: &mut TestAppContext,
+        launch: &ReaderLaunch,
+        books: &Path,
+    ) {
+        let directory = launch.profile().unwrap().instance_directory().to_path_buf();
+        let nothing = |new_window| Handoff {
+            directory: books.to_path_buf(),
+            arguments: Vec::new(),
+            new_window,
+        };
+        let Claim::Primary(running) = claim(&directory, &nothing(false)).unwrap() else {
+            panic!("nothing was running");
+        };
+        let lock = running.lock;
+        let server = running.server;
+        let listener = std::thread::spawn(move || server.wait().unwrap());
+        // A relative name resolves against the second launch's own directory.
+        let sent = Handoff {
+            arguments: vec!["-x.cbz".into(), "c.cbz".into()],
+            ..nothing(false)
+        };
+        assert!(matches!(
+            claim(&directory, &sent).unwrap(),
+            Claim::Delivered
+        ));
+        let received = listener.join().unwrap();
+        assert_eq!(received, sent);
+        let request = received.into_request();
+        assert_eq!(request.paths()[1], books.join("c.cbz"));
+        let before = windows(app).len();
+        let selected = app.update(|cx| selected_window(cx).unwrap());
+        open(app, launch, &request, Target::Selected);
+        assert_eq!(windows(app).len(), before + 1);
+        // `-x.cbz` is a book name, not an option: the first book is the
+        // selected window's, and the second has a window of its own.
+        assert!(title(app, selected).contains("-x.cbz"));
+        let made = windows(app).pop().unwrap();
+        assert!(title(app, made).contains("c.cbz"));
+        drop(lock);
+        assert!(!directory.join("instance.lock").exists());
+    }
+
+    /// Native and portable profiles keep their files apart, and a path on the
+    /// command line wins over the profile's.
+    fn profiles_choose_where_files_live(directory: &Path) {
+        let base = directory.join("profiles");
+        let environment = Environment {
+            os: Os::Linux,
+            home: None,
+            xdg_config_home: Some(base.join("config")),
+            xdg_data_home: Some(base.join("data")),
+            app_data: None,
+            executable_directory: Some(base.join("program")),
+        };
+        let args = |extra: &[&str]| {
+            crate::arguments()
+                .try_get_matches_from(
+                    ["lt-app", "--blank"]
+                        .into_iter()
+                        .chain(extra.iter().copied()),
+                )
+                .unwrap()
+        };
+        let native = Profile::resolve(ProfileMode::Native, &environment).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args(&[]), Some(&native)).unwrap();
+        assert_eq!(launch.profile(), Some(&native));
+        // The library waits until the launch is the program that runs.
+        assert!(!native.library_path().exists());
+        let launch = launch.with_library();
+        assert!(launch.library().is_some());
+        assert!(native.library_path().exists());
+        assert!(!directory.join("explicit.sqlite").exists());
+        let explicit = directory.join("explicit.sqlite");
+        let chosen = explicit.to_str().unwrap();
+        let launch = ReaderLaunch::from_args_with(&args(&["--library", chosen]), Some(&native))
+            .unwrap()
+            .with_library();
+        assert!(explicit.exists());
+        assert_eq!(
+            launch.profile().map(Profile::mode),
+            Some(ProfileMode::Native)
+        );
+        // No profile: nothing is kept unless the command line says so.
+        assert!(
+            ReaderLaunch::from_args_with(&args(&[]), None)
+                .unwrap()
+                .library()
+                .is_none()
+        );
+        // The profiles do not share a running program.
+        std::fs::create_dir_all(base.join("program")).unwrap();
+        let portable = Profile::resolve(ProfileMode::Portable, &environment).unwrap();
+        assert_ne!(portable.instance_directory(), native.instance_directory());
+        let handoff = Handoff {
+            directory: base.clone(),
+            arguments: Vec::new(),
+            new_window: false,
+        };
+        let first = claim(native.instance_directory(), &handoff).unwrap();
+        let second = claim(portable.instance_directory(), &handoff).unwrap();
+        assert!(matches!(
+            (first, second),
+            (Claim::Primary(_), Claim::Primary(_))
+        ));
+    }
+
+    /// What each platform's shell sends reaches the selected window: a macOS
+    /// open event and Linux `%U` are `file://` URIs, and a Windows share is a
+    /// UNC path.
+    fn native_activation_smoke(app: &mut TestAppContext, launch: &ReaderLaunch, books: &Path) {
+        fn uri(path: &Path) -> String {
+            let text = path.to_string_lossy().replace('\\', "/");
+            let mut out = String::from(if text.starts_with('/') {
+                "file://"
+            } else {
+                "file:///"
+            });
+            for byte in text.bytes() {
+                if byte.is_ascii_alphanumeric() || b"/:._-~".contains(&byte) {
+                    out.push(char::from(byte));
+                } else {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            out
+        }
+        let spaced = books.join("vol 1 ü.cbz");
+        std::fs::copy(sample(), &spaced).unwrap();
+        let queue = ActivationQueue::from_strings([uri(&spaced)], Path::new(""));
+        let event = OpenRequest::new(OpenSource::Shell, queue, false);
+        assert_eq!(event.paths(), std::slice::from_ref(&spaced));
+        let window = windows(app)[0];
+        activate(app, window);
+        open(app, launch, &event, Target::Selected);
+        assert!(title(app, window).contains("vol 1 ü.cbz"));
+        assert!(matches!(status(app, window), Some(Status::Open(_))));
+        if cfg!(windows) {
+            // The share does not exist here, which is an error in the window.
+            let queue = ActivationQueue::from_strings(
+                ["file://server/share/a%20b.cbz", r"\\server\share\a b.cbz"],
+                Path::new(""),
+            );
+            let share = OpenRequest::new(OpenSource::CommandLine, queue, false);
+            assert_eq!(share.paths(), [PathBuf::from(r"\\server\share\a b.cbz")]);
+            open(app, launch, &share, Target::Selected);
+            assert_eq!(status(app, window), Some(Status::Failed));
+        }
+    }
+
+    /// Answers the portal question from a script, and grants the folder the
+    /// way a portal does when the answer is yes.
+    struct Scripted {
+        answers: Mutex<VecDeque<Result<Option<PathBuf>, PortalError>>>,
+        asked: Arc<AtomicUsize>,
+        grant: Box<dyn Fn(&Path) + Send + Sync>,
+    }
+
+    impl Chooser for Scripted {
+        fn choose(&self, near: &Path, _: &mut App) -> Answer {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let answer = self.answers.lock().unwrap().pop_front().unwrap();
+            if matches!(answer, Ok(Some(_))) {
+                (self.grant)(near);
+            }
+            Box::pin(async move { answer })
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A folder the program can enter but not list is what a Flatpak portal
+    /// leaves around a picture it was given.
+    #[cfg(unix)]
+    fn flatpak_grant_and_revocation(directory: &Path) {
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_mode(&self.0, 0o700);
+            }
+        }
+
+        let shots = directory.join("shots");
+        std::fs::create_dir(&shots).unwrap();
+        for name in ["a.png", "b.png"] {
+            picture(&shots.join(name));
+        }
+        let _restore = Restore(shots.clone());
+        set_mode(&shots, 0o300);
+        assert!(
+            std::fs::read_dir(&shots).is_err(),
+            "the permission check needs a user that is not root"
+        );
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let granted = shots.clone();
+        let chooser = Scripted {
+            answers: Mutex::new(VecDeque::from([
+                Ok(Some(shots.clone())),
+                Ok(Some(shots.clone())),
+                Ok(None),
+                Err(PortalError("no portal on the bus".to_owned())),
+            ])),
+            asked: Arc::clone(&asked),
+            grant: Box::new(move |near| {
+                assert_eq!(near, granted);
+                set_mode(&granted, 0o700);
+            }),
+        };
+        let mut launch = ReaderLaunch::default();
+        launch.platform.sandbox = Sandbox::Flatpak;
+        launch.platform.chooser = Arc::new(chooser);
+        let mut app = TestAppContext::single();
+        app.update(|cx| launch.bind_open(cx));
+        let image = shots.join("b.png");
+        let open_alone = |app: &mut TestAppContext, window: Option<WindowHandle<ReaderView>>| {
+            let target = window.map_or(Target::New, |window| Target::Window(window.window_id()));
+            open(
+                app,
+                &launch,
+                &request(OpenSource::Picker, &[&image], false),
+                target,
+            );
+            let window = window.unwrap_or_else(|| windows(app).pop().unwrap());
+            activate(app, window);
+            window
+        };
+        let ask_for_siblings = |app: &mut TestAppContext, window: WindowHandle<ReaderView>| {
+            app.dispatch_action(window.into(), OpenParentBook);
+            settle(app, window);
+        };
+
+        // The picture opens alone; asking for its folder asks the portal, near
+        // that folder, and opens the folder on the same picture.
+        let window = open_alone(&mut app, None);
+        let alone = status(&app, window);
+        assert!(matches!(alone, Some(Status::Open(_))));
+        ask_for_siblings(&mut app, window);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            status(&app, window),
+            Some(Status::Open(shots.canonicalize().unwrap()))
+        );
+        assert!(
+            title(&app, window).ends_with(" — b.png"),
+            "{}",
+            title(&app, window)
+        );
+
+        // The user withdraws the grant: the next try is a recoverable error in
+        // the window, with no second question.
+        set_mode(&shots, 0o300);
+        let window = open_alone(&mut app, Some(window));
+        ask_for_siblings(&mut app, window);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(status(&app, window), Some(Status::Failed));
+        let message = app.update(|cx| window.read(cx).unwrap().status_message().map(str::to_owned));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|text| text.contains("was revoked")),
+            "{message:?}"
+        );
+
+        // Opening the picture again asks again, and a fresh grant works.
+        let window = open_alone(&mut app, Some(window));
+        ask_for_siblings(&mut app, window);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            status(&app, window),
+            Some(Status::Open(shots.canonicalize().unwrap()))
+        );
+
+        // A user who declines leaves the picture as it was, and a portal that
+        // fails is an error in the window.
+        set_mode(&shots, 0o300);
+        let window = open_alone(&mut app, Some(window));
+        ask_for_siblings(&mut app, window);
+        let window = open_alone(&mut app, Some(window));
+        ask_for_siblings(&mut app, window);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(status(&app, window), Some(alone.clone().unwrap()));
+        ask_for_siblings(&mut app, window);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        assert_eq!(status(&app, window), Some(Status::Failed));
+        let message = app.update(|cx| window.read(cx).unwrap().status_message().map(str::to_owned));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|text| text.contains("no portal on the bus")),
+            "{message:?}"
+        );
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
+    fn cold_and_warm_book_opens_route_to_the_selected_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let books = directory.path().join("books");
+        std::fs::create_dir(&books).unwrap();
+        for name in ["a.cbz", "b.cbz", "c.cbz", "d.cbz"] {
+            std::fs::copy(sample(), books.join(name)).unwrap();
+        }
+        std::fs::create_dir(books.join("pics")).unwrap();
+        picture(&books.join("pics/one.png"));
+        std::fs::write(books.join("notes.txt"), "not a book").unwrap();
+
+        let program = directory.path().join("program");
+        std::fs::create_dir(&program).unwrap();
+        let launch = portable(&program);
+        let mut app = TestAppContext::single();
+        app.update(|cx| launch.bind_open(cx));
+
+        cold_and_warm_command_line_opens(&mut app, &launch, &books);
+        picker_and_drop_dispatch(&mut app, &books);
+        unload_reload_and_recovery(&mut app, &launch, &books);
+        warm_handoff_reaches_the_selected_window(&mut app, &launch, &books);
+        native_activation_smoke(&mut app, &launch, &books);
+        profiles_choose_where_files_live(directory.path());
+        // The portable profile put its library beside the program.
+        assert!(program.join("library.sqlite").exists());
+        app.update(|cx| cx.shutdown());
+        #[cfg(unix)]
+        flatpak_grant_and_revocation(directory.path());
+    }
+}

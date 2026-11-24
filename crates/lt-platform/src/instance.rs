@@ -1,0 +1,729 @@
+//! One running program per profile, and the hand-off to it.
+//!
+//! The first launch binds a loopback socket and publishes its port and a
+//! random token in the profile's instance directory. A later launch of the
+//! same profile reads that file, sends its arguments over the socket and
+//! exits. The token keeps another local user, or a stray program, from
+//! driving the reader. A file left by a program that died is detected when
+//! the socket refuses the connection, and replaced.
+//!
+//! The socket carries the launch's raw arguments and working directory, never
+//! parsed paths, so the running program builds the queue exactly as a cold
+//! start would: a name that starts with `-`, a `file://` URI, a UNC path and
+//! a non-Unicode name arrive as they were typed.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use crate::activation::{ActivationQueue, OpenRequest, OpenSource};
+
+/// The file in the instance directory that publishes the running program.
+const LOCK_NAME: &str = "instance.lock";
+const LOCK_MAGIC: &str = "leafturn-instance 1";
+const MAGIC: &[u8; 4] = b"LTH1";
+const TOKEN_BYTES: usize = 16;
+/// The most a hand-off may carry, so a stray connection cannot ask for
+/// memory.
+const MAX_BODY: usize = 4 << 20;
+const MAX_ARGUMENTS: usize = 100_000;
+/// How long the sender waits for the running program to answer.
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// The most time the running program gives one connection to send a whole
+/// hand-off, so a peer that trickles bytes cannot hold the socket.
+const RECEIVE: Duration = Duration::from_secs(2);
+/// The file launches take turns on while one of them decides who the running
+/// program is.
+const GUARD_NAME: &str = "instance.guard";
+const ACCEPTED: u8 = 1;
+
+/// A second launch's request: its arguments, where it ran, and `--new-window`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    /// The launch's working directory, which relative paths resolve against.
+    pub directory: PathBuf,
+    /// The paths and URIs the launch was given, as typed.
+    pub arguments: Vec<OsString>,
+    /// Whether each path opens in a window of its own.
+    pub new_window: bool,
+}
+
+/// Why a hand-off could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HandoffError {
+    /// The bytes end before the message does.
+    #[error("hand-off ended early")]
+    Truncated,
+    /// A length field promises more than a hand-off may carry.
+    #[error("hand-off is larger than the limit")]
+    TooLarge,
+    /// The message is not one this version wrote.
+    #[error("not a Leafturn hand-off")]
+    Foreign,
+}
+
+impl Handoff {
+    /// The request this hand-off asks for. The sender's own working directory
+    /// resolves a relative path.
+    pub fn into_request(self) -> OpenRequest {
+        let queue = ActivationQueue::from_os_strings(&self.arguments, &self.directory);
+        OpenRequest::new(OpenSource::CommandLine, queue, self.new_window)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut body = vec![u8::from(self.new_window)];
+        push_text(&mut body, self.directory.as_os_str());
+        body.extend_from_slice(&length(self.arguments.len()));
+        for argument in &self.arguments {
+            push_text(&mut body, argument);
+        }
+        body
+    }
+
+    fn decode(body: &[u8]) -> Result<Self, HandoffError> {
+        let mut reader = Reader(body);
+        let new_window = match reader.take(1)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(HandoffError::Foreign),
+        };
+        let directory = PathBuf::from(reader.text()?);
+        let count = reader.length()?;
+        if count > MAX_ARGUMENTS {
+            return Err(HandoffError::TooLarge);
+        }
+        let mut arguments = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            arguments.push(reader.text()?);
+        }
+        if !reader.0.is_empty() {
+            return Err(HandoffError::Foreign);
+        }
+        Ok(Self {
+            directory,
+            arguments,
+            new_window,
+        })
+    }
+}
+
+fn length(value: usize) -> [u8; 4] {
+    u32::try_from(value)
+        .expect("a hand-off field is bounded by MAX_BODY")
+        .to_le_bytes()
+}
+
+fn push_text(body: &mut Vec<u8>, text: &OsStr) {
+    let bytes = os_bytes(text);
+    body.extend_from_slice(&length(bytes.len()));
+    body.extend_from_slice(&bytes);
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], HandoffError> {
+        if self.0.len() < count {
+            return Err(HandoffError::Truncated);
+        }
+        let (taken, rest) = self.0.split_at(count);
+        self.0 = rest;
+        Ok(taken)
+    }
+
+    fn length(&mut self) -> Result<usize, HandoffError> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().expect("four bytes taken");
+        let value = usize::try_from(u32::from_le_bytes(bytes)).unwrap_or(usize::MAX);
+        if value > MAX_BODY {
+            return Err(HandoffError::TooLarge);
+        }
+        Ok(value)
+    }
+
+    fn text(&mut self) -> Result<OsString, HandoffError> {
+        let count = self.length()?;
+        os_from_bytes(self.take(count)?)
+    }
+}
+
+/// The bytes the operating system stores `text` as.
+#[cfg(unix)]
+fn os_bytes(text: &OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    text.as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn os_from_bytes(bytes: &[u8]) -> Result<OsString, HandoffError> {
+    use std::os::unix::ffi::OsStringExt as _;
+    Ok(OsString::from_vec(bytes.to_vec()))
+}
+
+/// Windows names are UTF-16 code units, which need not be valid UTF-16.
+#[cfg(windows)]
+fn os_bytes(text: &OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt as _;
+    text.encode_wide()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
+}
+
+#[cfg(windows)]
+fn os_from_bytes(bytes: &[u8]) -> Result<OsString, HandoffError> {
+    use std::os::windows::ffi::OsStringExt as _;
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err(HandoffError::Foreign);
+    }
+    let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+    Ok(OsString::from_wide(&units))
+}
+
+/// Why a launch could neither become the program nor reach it.
+#[derive(Debug, thiserror::Error)]
+pub enum InstanceError {
+    /// The instance directory or socket could not be used.
+    #[error("{what}: {source}")]
+    Io {
+        /// What was being done.
+        what: &'static str,
+        /// The system's answer.
+        #[source]
+        source: io::Error,
+    },
+    /// The system has no random numbers to make a token from.
+    #[error("cannot make an instance token: {0}")]
+    Random(getrandom::Error),
+    /// A program holds the lock and does not answer.
+    #[error("the running Leafturn did not accept the request: {0}")]
+    Unresponsive(io::Error),
+    /// Several launches raced for the lock and none settled it.
+    #[error("could not settle which launch is the running program")]
+    Contended,
+}
+
+fn io_error(what: &'static str) -> impl FnOnce(io::Error) -> InstanceError {
+    move |source| InstanceError::Io { what, source }
+}
+
+/// What a launch became.
+#[derive(Debug)]
+pub enum Claim {
+    /// This launch is the running program and receives later hand-offs.
+    Primary(Primary),
+    /// The running program took the request, and this launch can end.
+    Delivered,
+}
+
+/// The running program: its published address, and the socket to read.
+#[derive(Debug)]
+pub struct Primary {
+    /// Receives the hand-offs. Share it with the thread that waits on it.
+    pub server: Server,
+    /// Withdraws the published address when dropped.
+    pub lock: InstanceLock,
+}
+
+/// Removes the published address when the program ends.
+#[derive(Debug)]
+pub struct InstanceLock {
+    path: PathBuf,
+    contents: String,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Another launch may have replaced a lock it judged stale; remove
+        // only the one this program wrote, while no launch is deciding.
+        let _guard = self.path.parent().map(guard);
+        if fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents)
+            && let Err(error) = remove_lock(&self.path)
+        {
+            eprintln!("Could not withdraw {}: {error}", self.path.display());
+        }
+    }
+}
+
+/// The socket a running program listens on.
+#[derive(Debug)]
+pub struct Server {
+    listener: TcpListener,
+    token: [u8; TOKEN_BYTES],
+}
+
+impl Server {
+    /// Waits for the next valid hand-off. A connection that is not one, or
+    /// that carries the wrong token, is dropped and the wait goes on.
+    pub fn wait(&self) -> io::Result<Handoff> {
+        loop {
+            let (stream, _) = self.listener.accept()?;
+            if let Some(handoff) = self.receive(stream) {
+                return Ok(handoff);
+            }
+        }
+    }
+
+    fn receive(&self, mut stream: TcpStream) -> Option<Handoff> {
+        let deadline = Instant::now() + RECEIVE;
+        stream.set_write_timeout(Some(TIMEOUT)).ok()?;
+        let mut header = [0; 4 + TOKEN_BYTES + 4];
+        read_by(&mut stream, &mut header, deadline).ok()?;
+        if &header[..4] != MAGIC || header[4..4 + TOKEN_BYTES] != self.token {
+            return None;
+        }
+        let size = u32::from_le_bytes(header[4 + TOKEN_BYTES..].try_into().ok()?);
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|size| *size <= MAX_BODY)?;
+        let mut body = vec![0; size];
+        read_by(&mut stream, &mut body, deadline).ok()?;
+        let handoff = Handoff::decode(&body).ok()?;
+        // The sender waits for this byte, so a request that was not read
+        // is never reported as delivered.
+        stream.write_all(&[ACCEPTED]).ok()?;
+        Some(handoff)
+    }
+
+    /// The loopback address the program listens on.
+    pub fn address(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+}
+
+/// Fills `buffer` from `stream` before `deadline`, however the bytes arrive.
+fn read_by(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => filled += read,
+            // A signal is not the peer's silence: read again before the deadline.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Held while a launch reads, probes and publishes the lock, so two launches
+/// never decide at once which of them is the running program. The system
+/// releases it if the holder dies.
+fn guard(directory: &Path) -> Result<File, InstanceError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    // Only this user may hold the guard, as only this user may read the lock.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(directory.join(GUARD_NAME))
+        .map_err(io_error("cannot open the instance guard"))?;
+    file.lock()
+        .map_err(io_error("cannot take the instance guard"))?;
+    Ok(file)
+}
+
+/// Becomes the running program for the profile whose instance directory is
+/// `directory`, or delivers `handoff` to the program that already is.
+pub fn claim(directory: &Path, handoff: &Handoff) -> Result<Claim, InstanceError> {
+    fs::create_dir_all(directory).map_err(io_error("cannot create the instance directory"))?;
+    let _guard = guard(directory)?;
+    let lock_path = directory.join(LOCK_NAME);
+    for _ in 0..4 {
+        if let Some(published) = read_lock(&lock_path) {
+            match deliver(&published, handoff) {
+                Ok(()) => return Ok(Claim::Delivered),
+                Err(error) if is_gone(&error) => {
+                    // Only the lock that was tried is stale.
+                    if fs::read_to_string(&lock_path).is_ok_and(|now| now == published.text) {
+                        remove_lock(&lock_path).map_err(io_error("cannot remove a stale lock"))?;
+                    }
+                    continue;
+                }
+                Err(error) => return Err(InstanceError::Unresponsive(error)),
+            }
+        } else if lock_path.exists() {
+            // Not a lock this program wrote: nothing is listening for it.
+            remove_lock(&lock_path).map_err(io_error("cannot remove an unreadable lock"))?;
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(io_error("cannot listen on the loopback address"))?;
+        let mut token = [0; TOKEN_BYTES];
+        getrandom::fill(&mut token).map_err(InstanceError::Random)?;
+        let port = listener
+            .local_addr()
+            .map_err(io_error("cannot read the listening port"))?
+            .port();
+        let contents = format!("{LOCK_MAGIC}\n{port}\n{}\n", hex(&token));
+        match create_lock(&lock_path, &contents) {
+            Ok(()) => {
+                return Ok(Claim::Primary(Primary {
+                    server: Server { listener, token },
+                    lock: InstanceLock {
+                        path: lock_path,
+                        contents,
+                    },
+                }));
+            }
+            // Another launch published first: deliver to it on the next turn.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error("cannot publish the instance")(error)),
+        }
+    }
+    Err(InstanceError::Contended)
+}
+
+/// Removes a lock; one that is already gone is what was wanted.
+fn remove_lock(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn create_lock(path: &Path, contents: &str) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file: File = options.open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()
+}
+
+struct Published {
+    port: u16,
+    token: [u8; TOKEN_BYTES],
+    text: String,
+}
+
+fn read_lock(path: &Path) -> Option<Published> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != LOCK_MAGIC {
+        return None;
+    }
+    let port = lines.next()?.parse().ok()?;
+    let token = unhex(lines.next()?)?;
+    Some(Published { port, token, text })
+}
+
+/// Whether the socket's refusal means no program is behind it.
+fn is_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::ConnectionRefused
+}
+
+fn deliver(published: &Published, handoff: &Handoff) -> io::Result<()> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, published.port));
+    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    let body = handoff.encode();
+    let mut message = Vec::with_capacity(4 + TOKEN_BYTES + 4 + body.len());
+    message.extend_from_slice(MAGIC);
+    message.extend_from_slice(&published.token);
+    message.extend_from_slice(&length(body.len()));
+    message.extend_from_slice(&body);
+    stream.write_all(&message)?;
+    let mut reply = [0];
+    stream.read_exact(&mut reply)?;
+    if reply[0] == ACCEPTED {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the running program refused the request",
+        ))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+fn unhex(text: &str) -> Option<[u8; TOKEN_BYTES]> {
+    if text.len() != TOKEN_BYTES * 2 || !text.is_ascii() {
+        return None;
+    }
+    let mut bytes = [0; TOKEN_BYTES];
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (byte, pair) in bytes.iter_mut().zip(pairs) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    fn handoff(arguments: &[&str]) -> Handoff {
+        Handoff {
+            directory: std::env::temp_dir(),
+            arguments: arguments.iter().map(OsString::from).collect(),
+            new_window: false,
+        }
+    }
+
+    fn primary(directory: &Path) -> Primary {
+        match claim(directory, &handoff(&[])).unwrap() {
+            Claim::Primary(primary) => primary,
+            Claim::Delivered => panic!("nothing was running"),
+        }
+    }
+
+    #[test]
+    fn a_handoff_round_trips_every_argument_as_typed() {
+        let sent = Handoff {
+            directory: PathBuf::from("/work dir/ü"),
+            arguments: [
+                "-x.cbz",
+                "--",
+                "a b.cbz",
+                "file:///a%20b/c.cbz",
+                "",
+                "漫画/ペ.cbz",
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect(),
+            new_window: true,
+        };
+        assert_eq!(Handoff::decode(&sent.encode()), Ok(sent));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_unicode_survives_the_handoff() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let sent = Handoff {
+            directory: PathBuf::from("/work"),
+            arguments: vec![OsString::from_vec(b"caf\xe9.cbz".to_vec())],
+            new_window: false,
+        };
+        let request = Handoff::decode(&sent.encode()).unwrap().into_request();
+        assert_eq!(
+            request.paths(),
+            [PathBuf::from(OsString::from_vec(
+                b"/work/caf\xe9.cbz".to_vec()
+            ))]
+        );
+    }
+
+    #[test]
+    fn a_malformed_handoff_is_refused_with_a_reason() {
+        let good = handoff(&["a.cbz"]).encode();
+        assert_eq!(Handoff::decode(&good[..3]), Err(HandoffError::Truncated));
+        let mut extra = good.clone();
+        extra.push(0);
+        assert_eq!(Handoff::decode(&extra), Err(HandoffError::Foreign));
+        let mut flag = good.clone();
+        flag[0] = 7;
+        assert_eq!(Handoff::decode(&flag), Err(HandoffError::Foreign));
+        let mut huge = vec![0];
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(Handoff::decode(&huge), Err(HandoffError::TooLarge));
+        let mut many = vec![0, 0, 0, 0, 0];
+        many.extend_from_slice(&u32::try_from(MAX_ARGUMENTS + 1).unwrap().to_le_bytes());
+        assert_eq!(Handoff::decode(&many), Err(HandoffError::TooLarge));
+    }
+
+    #[test]
+    fn the_first_launch_is_the_program_and_the_second_delivers_to_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let running = primary(directory.path());
+        let sent = Handoff {
+            new_window: true,
+            ..handoff(&["-x.cbz", "b c.cbz"])
+        };
+        let waiting = thread::scope(|scope| {
+            let receiver = scope.spawn(|| running.server.wait().unwrap());
+            assert!(matches!(
+                claim(directory.path(), &sent).unwrap(),
+                Claim::Delivered
+            ));
+            receiver.join().unwrap()
+        });
+        assert_eq!(waiting, sent);
+    }
+
+    #[test]
+    fn dropping_the_program_withdraws_the_address_and_the_next_launch_takes_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join(LOCK_NAME);
+        drop(primary(directory.path()));
+        assert!(!lock.exists());
+        let again = primary(directory.path());
+        assert!(lock.exists());
+        drop(again);
+    }
+
+    #[test]
+    fn a_lock_left_by_a_dead_program_is_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        // A port nothing listens on: bind one, note it, and close it.
+        let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let lock = directory.path().join(LOCK_NAME);
+        fs::write(
+            &lock,
+            format!("{LOCK_MAGIC}\n{port}\n{}\n", hex(&[7; TOKEN_BYTES])),
+        )
+        .unwrap();
+        let running = primary(directory.path());
+        assert_ne!(
+            fs::read_to_string(&lock).unwrap(),
+            format!("{LOCK_MAGIC}\n{port}\n{}\n", hex(&[7; TOKEN_BYTES]))
+        );
+        drop(running);
+    }
+
+    #[test]
+    fn a_lock_that_is_not_ours_is_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join(LOCK_NAME), "garbage").unwrap();
+        drop(primary(directory.path()));
+    }
+
+    #[test]
+    fn a_connection_without_the_token_is_ignored() {
+        let directory = tempfile::tempdir().unwrap();
+        let running = primary(directory.path());
+        let address = running.server.address().unwrap();
+        let real = handoff(&["real.cbz"]);
+        let received = thread::scope(|scope| {
+            let receiver = scope.spawn(|| running.server.wait().unwrap());
+            // Wrong token, foreign bytes, and a body larger than allowed.
+            let mut wrong = TcpStream::connect(address).unwrap();
+            wrong.write_all(MAGIC).unwrap();
+            wrong.write_all(&[0; TOKEN_BYTES]).unwrap();
+            wrong.write_all(&length(0)).unwrap();
+            let mut foreign = TcpStream::connect(address).unwrap();
+            foreign.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+            let mut large = TcpStream::connect(address).unwrap();
+            large.write_all(MAGIC).unwrap();
+            large.write_all(&running.server.token).unwrap();
+            large.write_all(&u32::MAX.to_le_bytes()).unwrap();
+            drop((wrong, foreign, large));
+            assert!(matches!(
+                claim(directory.path(), &real).unwrap(),
+                Claim::Delivered
+            ));
+            receiver.join().unwrap()
+        });
+        assert_eq!(received, real);
+    }
+
+    #[test]
+    fn a_running_program_that_does_not_answer_is_reported_not_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        // A listener that accepts and never speaks stands for a busy program.
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let lock = directory.path().join(LOCK_NAME);
+        let text = format!("{LOCK_MAGIC}\n{port}\n{}\n", hex(&[1; TOKEN_BYTES]));
+        fs::write(&lock, &text).unwrap();
+        let holder = thread::spawn(move || {
+            let (stream, _) = silent.accept().unwrap();
+            // Close without a reply byte once the sender has written.
+            let mut stream = stream;
+            let mut sink = vec![0; 4096];
+            let _ = stream.read(&mut sink);
+        });
+        let error = claim(directory.path(), &handoff(&["a.cbz"])).unwrap_err();
+        assert!(matches!(error, InstanceError::Unresponsive(_)), "{error}");
+        assert_eq!(fs::read_to_string(&lock).unwrap(), text);
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn launches_that_start_together_agree_on_one_running_program() {
+        let directory = tempfile::tempdir().unwrap();
+        let launches = 8;
+        let primaries: usize = thread::scope(|scope| {
+            let workers: Vec<_> = (0..launches)
+                .map(|number| {
+                    let path = directory.path();
+                    scope.spawn(move || {
+                        let sent = handoff(&[&format!("{number}.cbz")]);
+                        match claim(path, &sent).unwrap() {
+                            Claim::Delivered => 0,
+                            Claim::Primary(running) => {
+                                // Every other launch delivers to this one.
+                                for _ in 1..launches {
+                                    running.server.wait().unwrap();
+                                }
+                                1
+                            }
+                        }
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .sum()
+        });
+        assert_eq!(primaries, 1);
+    }
+
+    #[test]
+    fn a_peer_that_trickles_bytes_cannot_hold_the_socket_past_its_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let running = primary(directory.path());
+        let address = running.server.address().unwrap();
+        let real = handoff(&["real.cbz"]);
+        let started = Instant::now();
+        let received = thread::scope(|scope| {
+            let receiver = scope.spawn(|| running.server.wait().unwrap());
+            // A peer that sends one byte of a header every quarter second,
+            // which a per-read timeout would never end.
+            let mut slow = TcpStream::connect(address).unwrap();
+            let trickle = scope.spawn(move || {
+                while slow.write_all(&MAGIC[..1]).is_ok() {
+                    thread::sleep(Duration::from_millis(250));
+                }
+            });
+            assert!(matches!(
+                claim(directory.path(), &real).unwrap(),
+                Claim::Delivered
+            ));
+            let received = receiver.join().unwrap();
+            trickle.join().unwrap();
+            received
+        });
+        assert_eq!(received, real);
+        assert!(started.elapsed() < TIMEOUT, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_token_text_round_trips_and_rejects_damage() {
+        let token = [0xab; TOKEN_BYTES];
+        assert_eq!(unhex(&hex(&token)), Some(token));
+        assert_eq!(unhex("ab"), None);
+        assert_eq!(unhex(&"zz".repeat(TOKEN_BYTES)), None);
+        assert_eq!(unhex(&"é".repeat(TOKEN_BYTES)), None);
+    }
+}

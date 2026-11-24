@@ -155,16 +155,7 @@ pub(super) fn start(
     let Some(memory) = memory.filter(|_| policy.page != PageSelectMode::Default) else {
         return Ok(None);
     };
-    let ordering = if opened.sort_mode.reader_mode() == PageSortMode::FileName {
-        PageOrdering::FileName
-    } else {
-        PageOrdering::Entry
-    };
-    // A preview listing holds only the first rows. The remembered page, the
-    // last frame and an ambiguity may all be past them.
-    book.finish_listing()
-        .map_err(|error| format!("Could not list the book — {error}"))?;
-    book.sort(ordering);
+    settle(book, opened)?;
     let decision = resume::resume(Some(memory), policy, opened, &Pages(book));
     Ok(match decision {
         Resume::Open { index, half, .. } => Some(StartPage { index, half }),
@@ -175,6 +166,37 @@ pub(super) fn start(
             None
         }
     })
+}
+
+/// Completes the listing and sorts as the opened settings ask, so ordinals
+/// count in the order the reader will show.
+pub(super) fn settle(book: &mut Book, opened: &BookSetting) -> Result<(), String> {
+    let ordering = if opened.sort_mode.reader_mode() == PageSortMode::FileName {
+        PageOrdering::FileName
+    } else {
+        PageOrdering::Entry
+    };
+    // A preview listing holds only the first rows. The remembered page, the
+    // last frame and an ambiguity may all be past them.
+    book.finish_listing()
+        .map_err(|error| format!("Could not list the book — {error}"))?;
+    book.sort(ordering);
+    Ok(())
+}
+
+/// Where a folder opens when it was opened for one of its own pictures: on
+/// that picture, in the order the reader will show. A name the folder does not
+/// list leaves the book on its first page.
+pub(super) fn focus(
+    book: &mut Book,
+    name: &std::ffi::OsStr,
+    opened: &BookSetting,
+) -> Result<Option<StartPage>, String> {
+    settle(book, opened)?;
+    let name = name.to_string_lossy();
+    Ok((0..book.count())
+        .find(|&index| book.name(index).is_some_and(|page| page == name))
+        .map(|index| StartPage { index, half: None }))
 }
 
 /// The path the library keys `book` by: the root its page locators carry.

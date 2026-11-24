@@ -1066,6 +1066,68 @@ expected = "Toggle bookmark: Toggle bookmark for currently open book. The bookma
 input_accepted = true
 note = "Not behaviour_matches yet. The Folder parameter is not read, because the Reading MVP keeps one flat set of bookmarks; Phase 2 adds bookmark folders, hierarchy, the library panel and the import of NeeView's Bookmark.json. The command's message ('Bookmark added' or removed) waits for the app's on-screen messages, and a book is bookmarked by its canonical path, so one that has moved is a new book until relink. Leafturn binds Ctrl+D (Cmd+D on macOS), NeeView's shortcut, to the book the active reader window shows."
 
+# --- opening books from the picker, a drop and the shell (#38) ------------------
+# One open request carries every source (PLAN §10): the command line, a second
+# launch's hand-off, a platform open event, the picker and a drop. The first
+# test shows the request's strings reach the queue unchanged; the second opens
+# books through a headless app, which covers the window each request goes to,
+# the commands, the recoverable errors, the profile and the folder grant.
+
+[[rules]]
+ids = ["archive.FolderArchive"]
+tests = [
+    "test:lt-format-host::folder_book_excludes_junk_and_keeps_occurrence_identity",
+    "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window",
+]
+
+[[rules]]
+ids = ["cmd.LoadAs"]
+tests = [
+    "test:lt-platform::book_activation_preserves_spaces_unicode_dash_and_unc_paths",
+    "test:lt-command::open_reload_and_close_follow_the_window_the_address_and_the_book",
+    "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window",
+]
+input_accepted = true
+note = "Not behaviour_matches yet. Ctrl+O (Cmd+O on macOS) and Ctrl+Shift+O open the system's file and folder pickers, which take several choices: the first book replaces the window that asked and each other opens in a window of its own, where NeeView loads them together. A book is also opened by path from the command line, the shell and a drop, as one request. NeeView's `Args[0]` path parameter is not a typed command argument yet; the palette passes it when it lands, and a path reaches the same request today. A file that is not a book is an error in the window that asked, which keeps working, as a failed load does in NeeView."
+
+[[rules]]
+ids = ["cmd.ReLoad"]
+tests = [
+    "test:lt-command::open_reload_and_close_follow_the_window_the_address_and_the_book",
+    "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Leafturn binds F5. The book opens again on the page it was left on, read from the window and not from the library, so it works without one. As in NeeView, the command needs only an address, so it retries a book whose open failed once the file is back or the folder is granted, and a load in progress ignores it."
+
+[[rules]]
+ids = ["cmd.Unload"]
+tests = [
+    "test:lt-command::open_reload_and_close_follow_the_window_the_address_and_the_book",
+    "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Leafturn binds Ctrl+Shift+W (Cmd+Shift+W on macOS), which is not the shortcut for closing the window. The window stays open and empty, the reading position is saved, and nothing is left to reload, as `CanUnload` is true for an open or a loading book only."
+
+[[rules]]
+ids = ["cli.paths"]
+tests = [
+    "test:lt-platform::book_activation_preserves_spaces_unicode_dash_and_unc_paths",
+    "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window",
+]
+input_accepted = true
+note = "Not behaviour_matches yet. Every path, `file://` URI and `%U` expansion is one queue in order, without repeats and with a refused string reported beside its text. A name that starts with `-` is a book after `--`, spaces, Unicode, long and UNC paths are kept (a `file://host/share` URI is a UNC path on Windows and refused elsewhere), and a relative name resolves against the launch's own directory, which a second launch hands to the running program with its arguments. The first book opens in the selected window and each other in a window of its own, where NeeView loads several as one temporary list; Phase 2's playlists give them one book. A launch with no book is a usage error, or an empty window with `--blank`, which a macOS bundle's launcher passes so that the shell's open events fill the window."
+
+[[rules]]
+ids = ["cli.new-window"]
+tests = [
+    "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window",
+]
+input_accepted = true
+behaviour_matches = true
+note = "`--new-window`, `-n` and `=on` open every book in a window of its own; `=off`, and no option, use the selected window, which is NeeView's default with multiple launches turned off. Leafturn is one process with many windows, so a second launch of the same profile (native, or beside the program with `--portable`) hands its books to the running one and exits, where NeeView starts or reuses a process. Holding Shift at launch does not ask for a new window. Only the books and `--new-window` pass to the running program; other options apply to the launch that started it."
+
 [[rules]]
 ids = ["mode.PageSortMode.Entry", "mode.PageSortMode.FileName"]
 tests = [
@@ -1587,6 +1649,7 @@ tests = [
     "test:lt-sched::blocked_zip_mount_keeps_foreground_work_available_elsewhere",
     "test:lt-format-host::a_directory_longer_than_the_first_window_is_still_read_once",
     "test:lt-spike-c-remote-zip::the_specified_fixture_holds_the_distant_seek_bounds",
+    "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window",
 ]
 
 [[rules]]
