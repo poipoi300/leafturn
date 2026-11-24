@@ -229,6 +229,12 @@ fn number_ranges_step_on_their_grid_and_format_their_unit() {
         ..range
     };
     assert_eq!(ratio.format(1.5), "1.50");
+    // 0.29 × 100 is 28.999999999999996 in binary, still two places.
+    let odd = Range {
+        step: 0.29,
+        ..range
+    };
+    assert_eq!(odd.step(0.0, 3), 0.87);
 }
 
 #[test]

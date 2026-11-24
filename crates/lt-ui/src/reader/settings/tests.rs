@@ -62,7 +62,7 @@ fn open(
 }
 
 fn search(window: &mut TestAppWindow<SettingsWindow>, query: &str) {
-    window.simulate_keystroke("ctrl-f");
+    window.simulate_keystroke("secondary-f");
     window.update(|view, window, cx| view.clear_search(window, cx));
     window.simulate_input(query);
     window.draw();
@@ -291,6 +291,8 @@ fn settings_edits_apply_live_and_persist_sparsely() {
     });
     activate_focused(&mut window);
     reader.read(|view, _| assert_eq!(view.appearance.background, BackgroundMode::Themed));
+    // Focus moves from the departing button to the setting's control.
+    assert!(editing(&mut window, "Background.BackgroundType"));
     app.run_until_parked();
     let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
     assert!(document["Background"].get("BackgroundType").is_none());
@@ -362,7 +364,7 @@ fn settings_window_is_keyboard_navigable_with_accessible_names() {
     // The other pages are not tab stops: Shift-Tab returns to the selected one.
     window.simulate_keystroke("shift-tab");
     window.update(|view, window, _| assert!(view.tabs[3].is_focused(window)));
-    window.simulate_keystroke("ctrl-f");
+    window.simulate_keystroke("secondary-f");
     assert!(search_focused(&mut window));
 
     // Numbers step with the arrows and jump with Home and End.
@@ -469,8 +471,17 @@ fn settings_window_is_keyboard_navigable_with_accessible_names() {
         );
     });
 
-    // Escape with an empty search closes the window.
+    // Escape clears a blank-looking search rather than closing.
+    window.simulate_keystroke("secondary-f");
+    window.update(|view, window, cx| {
+        view.search
+            .update(cx, |search, cx| search.set_value("  ", window, cx));
+        view.set_query("  ", cx);
+    });
     window.simulate_keystroke("escape");
+    window.read(|view, cx| assert!(view.search.read(cx).value().is_empty()));
+    assert!(app.windows().contains(&window.handle().into()));
+    // Escape with an empty search closes the window.
     window.read(|view, _| assert_eq!(view.found(), None));
     let handle = window.handle();
     window.simulate_keystroke("escape");
@@ -492,7 +503,7 @@ fn the_shortcut_toolbar_and_command_open_one_settings_window() {
     // Without a host model the window still opens, for this session only.
     let mut reader = reader(&mut app, ReaderOptions::default());
     assert!(settings_handle(&app).is_none());
-    reader.simulate_keystroke("ctrl-,");
+    reader.simulate_keystroke("secondary-,");
     app.run_until_parked();
     let first = settings_handle(&app).expect("Ctrl+, opens the settings window");
     let windows = app.windows().len();
@@ -502,7 +513,7 @@ fn the_shortcut_toolbar_and_command_open_one_settings_window() {
     });
 
     // Again, from the shortcut, the toolbar or the command: the same window.
-    reader.simulate_keystroke("ctrl-,");
+    reader.simulate_keystroke("secondary-,");
     app.run_until_parked();
     assert_eq!(app.windows().len(), windows);
     reader.update(|view, window, cx| {
@@ -618,10 +629,18 @@ fn toolbar_choices_reach_every_reader_and_persist() {
     first.update(|view, window, cx| view.select_theme(ThemeSource::Safe, window, cx));
     second.simulate_keystroke("t");
     first.read(|view, _| assert_eq!(view.appearance.choice, Choice::Light));
+    window.read(|view, _| assert_eq!(view.theme, theme(Choice::Light)));
+
+    // With its reader gone, the window still restyles for a theme edit.
+    first.update(|_, window, _| window.remove_window());
+    app.run_until_parked();
+    second.simulate_keystroke("t");
+    window.read(|view, _| assert_eq!(view.theme, theme(Choice::Dark)));
+    second.simulate_keystroke("t");
 
     app.run_until_parked();
     let saved = file.load().unwrap().settings().clone();
-    assert_eq!(saved.theme, ThemeType::Light);
+    assert_eq!(saved.theme, ThemeType::System);
     assert_eq!(saved.background, BackgroundMode::White);
 }
 

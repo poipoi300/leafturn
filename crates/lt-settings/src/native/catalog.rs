@@ -131,7 +131,10 @@ impl Range {
         // Round to the step's decimal places, so 7 × 0.05 is 0.35 and saves
         // as 0.35 rather than 0.35000000000000003.
         let places = (0..6)
-            .find(|places| (self.step * 10f64.powi(*places)).fract().abs() < 1e-9)
+            .find(|places| {
+                let scaled = self.step * 10f64.powi(*places);
+                (scaled - scaled.round()).abs() < 1e-9
+            })
             .unwrap_or(6);
         let scale = 10f64.powi(places);
         ((stepped * scale).round() / scale).clamp(self.min, self.max)

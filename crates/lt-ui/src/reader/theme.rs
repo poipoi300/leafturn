@@ -125,7 +125,17 @@ fn built_in(choice: Choice, os_dark: bool) -> Option<ReaderTheme> {
     Some(BUILT_INS.variants()[index].clone())
 }
 
-fn is_dark(appearance: WindowAppearance) -> bool {
+/// The built-in theme a `Theme.ThemeType` paints under the OS appearance.
+pub(super) fn built_in_theme(theme: ThemeType, os_dark: bool) -> ReaderTheme {
+    let choice = match theme {
+        ThemeType::System => Choice::System,
+        ThemeType::Light => Choice::Light,
+        ThemeType::Dark => Choice::Dark,
+    };
+    built_in(choice, os_dark).expect("theme types are bundled")
+}
+
+pub(super) fn is_dark(appearance: WindowAppearance) -> bool {
     matches!(
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark

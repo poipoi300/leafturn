@@ -5,20 +5,20 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Div, Entity,
     FocusHandle, Focusable as _, FontWeight, Global, Hsla, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, Render, Role, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Toggled, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Toggled,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
     component::Theme as KitTheme,
     component::input::{Input, InputEvent, InputState},
     div, px, size, transparent_black,
 };
 use lt_settings::native::catalog::{self, Choice, Control, Page, Range, Setting, SettingValue};
-use lt_theme::{BackgroundMode, ColorToken, ReaderTheme};
+use lt_theme::{BackgroundMode, ColorToken, ReaderTheme, ThemeType};
 
-use super::SettingsModel;
+use super::{SettingEdited, SettingsModel};
 use crate::reader::{
     ReaderView,
     page_list::RowColors,
-    theme::{alpha, paint},
+    theme::{alpha, built_in_theme, is_dark, paint},
 };
 
 const NAV_WIDTH: f32 = 184.0;
@@ -48,8 +48,10 @@ pub struct SettingsWindow {
     /// One focus handle per catalogued setting, for its reset button.
     resets: Vec<FocusHandle>,
     scroll: ScrollHandle,
+    /// The reader whose theme the window takes, while it is open.
+    opener: WeakEntity<ReaderView>,
     reader: Option<Subscription>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// The colours of the window, all from the reader theme's tokens.
@@ -154,8 +156,25 @@ impl SettingsWindow {
                     view.set_query(&query, cx);
                 }
             }),
-            // Edits from readers, such as the toolbar theme, show here.
-            cx.observe(&model, |_, _, cx| cx.notify()),
+            // Edits from readers, such as the toolbar theme, show here. A
+            // theme edit restyles the window even after its reader is gone.
+            cx.subscribe_in(
+                &model,
+                window,
+                |view, model, SettingEdited(setting), window, cx| {
+                    if setting.table() == "Theme" {
+                        let theme = model.read(cx).settings().theme;
+                        view.restyle(built_in_theme(theme, is_dark(window.appearance())), cx);
+                    }
+                    cx.notify();
+                },
+            ),
+            cx.observe_window_appearance(window, |view, window, cx| {
+                let theme = view.model.read(cx).settings().theme;
+                if view.opener.upgrade().is_none() && theme == ThemeType::System {
+                    view.restyle(built_in_theme(theme, is_dark(window.appearance())), cx);
+                }
+            }),
         ];
         let theme = reader.read(cx).appearance.theme.clone();
         style_search(&theme, cx);
@@ -172,6 +191,7 @@ impl SettingsWindow {
             controls: (0..count).map(|_| focus(cx)).collect(),
             resets: (0..count).map(|_| focus(cx)).collect(),
             scroll: ScrollHandle::new(),
+            opener: reader.downgrade(),
             reader: None,
             _subscriptions: subscriptions,
         };
@@ -181,17 +201,18 @@ impl SettingsWindow {
 
     /// Takes the theme of `reader` from now on.
     fn follow(&mut self, reader: &Entity<ReaderView>, cx: &mut Context<Self>) {
+        self.opener = reader.downgrade();
         self.reader = Some(cx.observe(reader, |view, reader, cx| {
-            let theme = &reader.read(cx).appearance.theme;
-            if *theme != view.theme {
-                view.theme = theme.clone();
-                style_search(&view.theme, cx);
-                cx.notify();
-            }
+            let theme = reader.read(cx).appearance.theme.clone();
+            view.restyle(theme, cx);
         }));
-        let theme = &reader.read(cx).appearance.theme;
-        if *theme != self.theme {
-            self.theme = theme.clone();
+        let theme = reader.read(cx).appearance.theme.clone();
+        self.restyle(theme, cx);
+    }
+
+    fn restyle(&mut self, theme: ReaderTheme, cx: &mut Context<Self>) {
+        if theme != self.theme {
+            self.theme = theme;
             style_search(&self.theme, cx);
             cx.notify();
         }
@@ -229,6 +250,7 @@ impl SettingsWindow {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.set_query("", cx);
+        self.reveal_focus(window);
     }
 
     /// The settings a page shows: all of them, or those matching the search.
@@ -291,13 +313,15 @@ impl SettingsWindow {
         let plain = !modifiers.modified();
         match event.keystroke.key.as_str() {
             "escape" if plain => {
-                if self.query.is_empty() {
+                if event.is_held {
+                    // A held Escape that cleared the search does not also close.
+                } else if self.search.read(cx).value().is_empty() {
                     window.remove_window();
                 } else {
                     self.clear_search(window, cx);
                 }
             }
-            "f" if modifiers.secondary(cx) && !modifiers.shift && !modifiers.alt => {
+            "f" if modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 => {
                 self.search
                     .update(cx, |search, cx| search.focus(window, cx));
             }
@@ -719,7 +743,9 @@ impl SettingsWindow {
             .border_color(transparent_black())
             .hover(move |style| style.border_color(ink.opacity(alpha::HOVER_BORDER)))
             .focus_visible(move |style| style.border_color(ink))
-            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                // The button leaves with the custom value; its control stays.
+                view.controls[index(setting)].focus(window, cx);
                 view.edit(setting, value.clone(), cx);
             }))
             .child("Reset")
@@ -801,6 +827,7 @@ impl SettingsWindow {
             .aria_label(setting.label)
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
             .cursor(CursorStyle::PointingHand)
+            .self_start()
             .flex()
             .items_center()
             .gap_2()
@@ -964,7 +991,7 @@ fn chip(
     let Palette { ink, surface, .. } = palette;
     let label = label.into();
     let (group, offset) = id;
-    div()
+    let chip = div()
         .id(("choice", group * 64 + offset))
         .role(Role::RadioButton)
         .aria_label(label.clone())
@@ -1002,7 +1029,13 @@ fn chip(
                     FontWeight::NORMAL
                 })
                 .child(label),
-        )
+        );
+    if ring {
+        // The focused group's checked choice is what assistive technology reads.
+        chip.aria_active_descendant()
+    } else {
+        chip
+    }
 }
 
 /// The bar beside the current page tab or the found setting, inside its
