@@ -34,6 +34,10 @@ CANVAS = {"system": LIGHT, "light": LIGHT, "dark": DARK}
 # second row below the toolbar and heading.
 LIST_WIDTH = 296
 SECOND_ROW = 140
+# The page slider's bar along the bottom, beside the open page list. Probes
+# for the list sit above it.
+SLIDER_HEIGHT = 36
+LIST_PROBE = SLIDER_HEIGHT + 20
 
 
 def until(check: Callable[[], bool], description: str) -> None:
@@ -108,9 +112,9 @@ def show_row_states(driver: Driver, env: dict[str, str], width: int, height: int
     key(driver, "p")
     if surface == SAFE:
         # The safe surface matches its canvas, so wait for the list's divider.
-        until(lambda: read_pixel(env, width - LIST_WIDTH, height - 20) != SAFE, "page list did not open")
+        until(lambda: read_pixel(env, width - LIST_WIDTH, height - LIST_PROBE) != SAFE, "page list did not open")
     else:
-        until(lambda: read_pixel(env, width - 20, height - 20) == surface, "page list did not open")
+        until(lambda: read_pixel(env, width - 20, height - LIST_PROBE) == surface, "page list did not open")
     for _ in range(2):
         key(driver, "down")
     driver.move(width - LIST_WIDTH // 2, SECOND_ROW)
@@ -253,7 +257,7 @@ def main() -> None:
                     while CANVAS[state] == current:
                         cycle()
                     until(
-                        lambda: read_pixel(env, width - 20, height - 20) == SURFACE[other],
+                        lambda: read_pixel(env, width - 20, height - LIST_PROBE) == SURFACE[other],
                         "page list did not change theme",
                     )
                     # T is keyboard input, after which GPUI paints no hover until the pointer moves.

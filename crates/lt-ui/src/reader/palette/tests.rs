@@ -636,6 +636,16 @@ fn palette_restores_focus_without_dispatching_viewer_bindings_while_typing() {
     assert!(!window.read(|view, _| view.palette_open()));
     assert!(window.update(|_, window, _| sort.is_focused(window)));
 
+    // From the page slider.
+    let slider = window.update(|view, window, cx| {
+        view.page_slider.focus.focus(window, cx);
+        view.page_slider.focus.clone()
+    });
+    window.simulate_keystroke("ctrl-shift-p");
+    assert!(window.read(|view, _| view.palette_open()));
+    window.simulate_keystroke("escape");
+    assert!(window.update(|_, window, _| slider.is_focused(window)));
+
     // From the page list, through a prompt and back.
     window.update(|view, window, cx| {
         assert!(view.dispatch_page_list(page_list::toggle(ToggleMode::On), window, cx));

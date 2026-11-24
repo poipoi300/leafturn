@@ -318,9 +318,8 @@ impl ReaderView {
             window: Some(WindowState {
                 fullscreen: window.is_fullscreen(),
                 maximized: window.is_maximized(),
-                page_list_visible: self.page_list.open,
                 background: Some(background(self.appearance.background)),
-                ..WindowState::default()
+                ..self.window_state()
             }),
             loading: self.loading,
             retryable: false,
