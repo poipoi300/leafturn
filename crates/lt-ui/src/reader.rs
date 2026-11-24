@@ -1712,10 +1712,12 @@ impl ReaderView {
             })
             .collect();
         self.viewport_name = accessibility::describe(count, &shown);
-        if let Some(description) = &self.viewport_name {
-            let scrubbing = self.page_slider.dragging();
-            self.announcer.show(count, &shown, description, scrubbing);
-        }
+        let description = self
+            .viewport_name
+            .as_deref()
+            .unwrap_or(accessibility::NO_PAGE);
+        let scrubbing = self.page_slider.dragging();
+        self.announcer.show(count, &shown, description, scrubbing);
     }
 
     /// Gives back what `page` holds: its tile work, atlas images and share of

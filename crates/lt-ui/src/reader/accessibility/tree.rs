@@ -23,8 +23,8 @@ use futures_channel::oneshot;
 use gpui_kit::{
     A11yCallbacks, AnyWindowHandle, App, Application, ApplicationHandle, BackgroundExecutor,
     Bounds, Capslock, ClipboardItem, CursorStyle, DispatchEventResult, DummyKeyboardMapper,
-    ForegroundExecutor, GpuSpecs, HeadlessAtlas, Keymap, Keystroke, Menu, MenuItem, Modifiers,
-    NoopTextSystem, OperatingSystem, PathPromptOptions, Pixels, Platform, PlatformAtlas,
+    ForegroundExecutor, GpuSpecs, HeadlessAtlas, IntoElement, Keymap, Keystroke, Menu, MenuItem,
+    Modifiers, NoopTextSystem, OperatingSystem, PathPromptOptions, Pixels, Platform, PlatformAtlas,
     PlatformDisplay, PlatformInfo, PlatformInput, PlatformInputHandler, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, Point,
     PromptButton, PromptLevel, Render, RequestFrameOptions, Result, Role, Scene, Size, Task,
@@ -120,11 +120,18 @@ impl AccessKitApp {
         }
     }
 
-    /// Delivers a pointer event to `window`, then a frame.
-    pub fn input<V: 'static>(&mut self, window: WindowHandle<V>, event: PlatformInput) {
+    /// Delivers pointer events to `window` together, before any task they
+    /// start can run, then a frame.
+    pub fn input<V: 'static>(
+        &mut self,
+        window: WindowHandle<V>,
+        events: impl IntoIterator<Item = PlatformInput>,
+    ) {
         self.update(|cx| {
             gpui_kit::AppContext::update_window(cx, window.into(), |_, window, cx| {
-                window.dispatch_event(event, cx);
+                for event in events {
+                    window.dispatch_event(event, cx);
+                }
             })
             .expect("the window is open while the test uses it");
         });
@@ -178,7 +185,7 @@ pub(crate) struct Accessible {
 }
 
 /// The nodes reachable from a window's root, in tree order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Tree(pub Vec<Accessible>);
 
 impl Tree {
@@ -226,23 +233,25 @@ impl WindowState {
     fn request_frame(&self) {
         // GPUI keeps the callback for the window's life; taking it for the
         // call lets the frame borrow the state again.
-        let callback = self.request_frame.borrow_mut().take();
-        if let Some(mut callback) = callback {
-            callback(RequestFrameOptions {
-                require_presentation: true,
-                ..RequestFrameOptions::default()
-            });
-            *self.request_frame.borrow_mut() = Some(callback);
-        }
+        let mut callback = self
+            .request_frame
+            .borrow_mut()
+            .take()
+            .expect("GPUI asks for frames as it opens a window");
+        callback(RequestFrameOptions {
+            require_presentation: true,
+            ..RequestFrameOptions::default()
+        });
+        *self.request_frame.borrow_mut() = Some(callback);
     }
 
     /// The last tree, walked from the root as the adapter does. GPUI sends
     /// every node each frame, so a node no parent lists is gone.
     fn tree(&self) -> Tree {
         let updates = self.updates.borrow();
-        let Some(update) = updates.last() else {
-            return Tree::default();
-        };
+        let update = updates
+            .last()
+            .expect("a window sends its tree when the adapter starts");
         let nodes: HashMap<NodeId, &gpui_kit::accesskit::Node> =
             update.nodes.iter().map(|(id, node)| (*id, node)).collect();
         let mut out = Vec::new();
@@ -359,6 +368,7 @@ impl PlatformWindow for RecordingWindow {
         self.0.input_handler.borrow_mut().take()
     }
 
+    /// The app draws its prompts in the window.
     fn prompt(
         &self,
         _: PromptLevel,
@@ -453,9 +463,8 @@ impl PlatformWindow for RecordingWindow {
     /// Connects an assistive technology at once, as Orca does on a desktop
     /// where it is running.
     fn a11y_init(&self, callbacks: A11yCallbacks) {
-        if let Some(initial) = (callbacks.activation)() {
-            self.0.updates.borrow_mut().push(initial);
-        }
+        let initial = (callbacks.activation)().expect("GPUI answers activation with its tree");
+        self.0.updates.borrow_mut().push(initial);
     }
 
     fn a11y_tree_update(&self, update: TreeUpdate) {
@@ -698,4 +707,75 @@ impl Platform for RecordingPlatform {
     }
 
     fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
+}
+
+/// An empty root view, for the platform's own test.
+struct Blank;
+
+impl Render for Blank {
+    fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+        gpui_kit::div()
+    }
+}
+
+/// The platform keeps the tests inside the process: what the app hands the
+/// desktop goes nowhere, and a window's geometry lives in the window.
+#[test]
+fn the_recording_platform_keeps_the_desktop_out_of_reach() {
+    use raw_window_handle::{HandleError, HasDisplayHandle as _, HasWindowHandle as _};
+
+    let mut app = AccessKitApp::new();
+    let window = app.open(|_, _| Blank);
+    app.update(|cx| {
+        assert_eq!(cx.active_window(), Some(window.into()));
+        assert_eq!(cx.window_appearance(), WindowAppearance::Dark);
+        assert!(cx.primary_display().is_none());
+        assert!(cx.is_cursor_visible());
+        assert!(!cx.can_select_mixed_files_and_dirs());
+        let layout = cx.keyboard_layout();
+        assert_eq!((layout.id(), layout.name()), ("us", "English (US)"));
+        cx.write_to_clipboard(ClipboardItem::new_string("copied".into()));
+        cx.write_to_primary(ClipboardItem::new_string("selected".into()));
+        assert!(cx.read_from_clipboard().is_none());
+        assert!(cx.read_from_primary().is_none());
+        cx.set_menus(Vec::new());
+        cx.set_dock_menu(Vec::new());
+        cx.activate(true);
+        cx.hide();
+        cx.hide_other_apps();
+        cx.unhide_other_apps();
+        cx.restart();
+        cx.quit();
+        assert_eq!(cx.active_window(), Some(window.into()), "the window stays");
+    });
+    app.update_window(window, |_, window, cx| {
+        assert!(matches!(
+            window.window_handle(),
+            Err(HandleError::NotSupported)
+        ));
+        assert!(matches!(
+            window.display_handle(),
+            Err(HandleError::NotSupported)
+        ));
+        assert!(window.gpu_specs().is_none());
+        window.on_window_should_close(cx, |_, _| true);
+        // A prompt is the app's to draw, inside the window.
+        let mut answer = window.prompt(PromptLevel::Info, "Saved", None, &["OK"], cx);
+        assert!(matches!(answer.try_recv(), Ok(None)));
+        window.resize(size(px(640.0), px(480.0)));
+        window.toggle_fullscreen();
+        assert!(window.is_fullscreen());
+        window.toggle_fullscreen();
+        window.minimize_window();
+        window.zoom_window();
+        window.activate_window();
+        assert!(!window.is_fullscreen());
+        assert_eq!(
+            window.window_bounds(),
+            WindowBounds::Windowed(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(640.0), px(480.0))
+            ))
+        );
+    });
 }

@@ -11,6 +11,7 @@ use lt_core::{
     page_order::{PageGeneration, PageHandle, PageListing, PageOrder},
     spread::PagePortion,
 };
+use lt_input::Direction;
 
 use super::{
     Announcer, Region, Shown, describe,
@@ -432,41 +433,31 @@ fn reader_controls_keep_accessible_names_after_partial_redraw() {
     }
 }
 
-fn press(app: &mut AccessKitApp, window: WindowHandle<ReaderView>, x: f32, y: f32) {
-    let position = point(px(x), px(y));
-    app.input(
-        window,
-        PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position,
-            modifiers: Modifiers::default(),
-            click_count: 1,
-            first_mouse: false,
-        }),
-    );
+fn pressed(x: f32, y: f32) -> PlatformInput {
+    PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(px(x), px(y)),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    })
 }
 
-fn drag(app: &mut AccessKitApp, window: WindowHandle<ReaderView>, x: f32, y: f32) {
-    app.input(
-        window,
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(px(x), px(y)),
-            pressed_button: Some(MouseButton::Left),
-            modifiers: Modifiers::default(),
-        }),
-    );
+fn dragged(x: f32, y: f32) -> PlatformInput {
+    PlatformInput::MouseMove(MouseMoveEvent {
+        position: point(px(x), px(y)),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    })
 }
 
-fn release(app: &mut AccessKitApp, window: WindowHandle<ReaderView>, x: f32, y: f32) {
-    app.input(
-        window,
-        PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
-            position: point(px(x), px(y)),
-            modifiers: Modifiers::default(),
-            click_count: 1,
-        }),
-    );
+fn released(x: f32, y: f32) -> PlatformInput {
+    PlatformInput::MouseUp(MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(px(x), px(y)),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    })
 }
 
 #[test]
@@ -537,12 +528,12 @@ fn reader_announces_each_completed_page_change_once() {
         .expect("the slider is laid out");
     let y = f32::from(track.center().y);
     let at = |fraction: f32| f32::from(track.left()) + f32::from(track.size.width) * fraction;
-    press(&mut app, window, at(0.5), y);
-    drag(&mut app, window, at(0.25), y);
-    drag(&mut app, window, at(0.0), y);
+    app.input(window, [pressed(at(0.5), y)]);
+    app.input(window, [dragged(at(0.25), y)]);
+    app.input(window, [dragged(at(0.0), y)]);
     assert_eq!(app.announcements(window).len(), 2, "nothing while dragging");
     assert_eq!(app.update(|cx| indices(window.read(cx).unwrap())), [4]);
-    release(&mut app, window, at(0.0), y);
+    app.input(window, [released(at(0.0), y)]);
     assert_eq!(
         app.announcements(window),
         [
@@ -552,10 +543,21 @@ fn reader_announces_each_completed_page_change_once() {
         ]
     );
     // A drag that comes back to where it began changed nothing.
-    press(&mut app, window, at(0.5), y);
-    drag(&mut app, window, at(0.0), y);
-    release(&mut app, window, at(0.0), y);
+    app.input(window, [pressed(at(0.5), y)]);
+    app.input(window, [dragged(at(0.0), y)]);
+    app.input(window, [released(at(0.0), y)]);
     assert_eq!(app.announcements(window).len(), 3);
+    // A drag let go before its page arrives: the page announces itself when
+    // it does, once.
+    app.input(window, [pressed(at(0.0), y)]);
+    app.update_window(window, |view, _, _| assert!(view.settled()));
+    app.input(window, [dragged(at(1.0), y), released(at(1.0), y)]);
+    assert_eq!(app.update(|cx| indices(window.read(cx).unwrap())), [0]);
+    assert_eq!(
+        app.announcements(window)[3..],
+        ["Page 1 of 5, page 0"],
+        "the page that arrived after the drag"
+    );
 
     // The live region stayed one polite node throughout.
     let tree = app.tree(window);
@@ -566,7 +568,7 @@ fn reader_announces_each_completed_page_change_once() {
         .collect();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].live, Live::Polite);
-    assert_eq!(live[0].name.as_deref(), Some("Page 5 of 5, page 4"));
+    assert_eq!(live[0].name.as_deref(), Some("Page 1 of 5, page 0"));
 }
 
 #[test]
@@ -640,6 +642,24 @@ fn f6_visits_the_regions_on_screen_and_escape_returns_to_the_page() {
         app.keys(window, "f6");
         assert_eq!(region(&mut app), Some(expected));
     }
+    // Outside every region, as in a menu the toolbar opened, the keyboard
+    // counts as on the toolbar: F6 goes to the page, Shift+F6 to the last
+    // region.
+    for (direction, expected) in [
+        (Direction::Forward, Region::Page),
+        (Direction::Backward, Region::History),
+    ] {
+        app.update_window(window, |_, window, cx| window.blur(cx));
+        assert_eq!(region(&mut app), None);
+        app.update_window(window, |view, window, cx| {
+            view.cycle_region(direction, window, cx);
+        });
+        assert_eq!(region(&mut app), Some(expected), "{direction:?}");
+    }
+    app.keys(window, "f6");
+    assert_eq!(region(&mut app), Some(Region::Toolbar));
+    app.keys(window, "f6");
+    assert_eq!(region(&mut app), Some(Region::Page));
 
     // Escape gives the keyboard back to the page from the toolbar and the
     // panels, and the reading cursor stays put.
