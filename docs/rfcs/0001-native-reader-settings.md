@@ -15,6 +15,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `BookSetting` | Values from the current or most recently opened book | `neeview-46.3-book-setting-config` |
 | `BookSettingDefault` | Configured template for opening books | `neeview-46.3-book-setting-config` |
 | `BookSettingPolicy` | Per-field source for a book being opened | `neeview-46.3-book-setting-policy-config` |
+| `Book` | What a turn past either end of a book does | `neeview-46.3-book-config` |
 | `View` | Rotation and flip preferences | `neeview-46.3-view-config` |
 | `Theme` | Reader theme choice | `neeview-46.3-theme-config` |
 | `Background` | Canvas behind the pages | `leafturn-1-background-config` |
@@ -80,6 +81,17 @@ NeeView's `Auto`, `Check`, `CheckDark` and `Custom` have no Leafturn canvas
 yet and fail validation. The toolbar's canvas buttons, `view.background.set`
 and the settings window write the table. Safe mode paints the themed canvas
 for its session without writing it.
+
+[#89](https://github.com/poipoi300/leafturn/issues/89) adds the optional `Book`
+table, which also keeps version 1 files readable. `PageEndAction` takes NeeView
+46.3's `None`, `NextBook`, `Loop`, `SeamlessLoop` and `Dialog`, and defaults to
+`None` as `BookConfig.PageEndAction` does, so the table writes nothing but its
+source until the value changes. Only `None` has a behaviour so far: the reader
+stays on the page and shows NeeView's "First page" or "Last page" notice for a
+second. The other four are stored, and the reader treats them as `None` until
+the bookshelf, loop and dialog work lands. The settings window does not list
+the key until then, and the catalogue test names it as hidden with that
+reason. Every other `Book` key is unknown to the native schema.
 
 At the settings boundary for opening a book, pass the resolved template, current
 values, optional remembered book values and the recursion hint to

@@ -6,6 +6,7 @@ mod store;
 
 use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy},
+    reading::PageEndAction,
     view_transform::TransformPreferences,
 };
 use lt_theme::{BackgroundMode, ThemeType};
@@ -23,6 +24,8 @@ pub struct NativeSettings {
     pub default_book: BookSetting,
     /// Per-field selection policy applied when a book opens.
     pub book_policy: BookSettingPolicy,
+    /// What a turn past either end of the book does.
+    pub page_end_action: PageEndAction,
     /// Rotation, flip and retention preferences shared by books.
     pub view_transforms: TransformPreferences,
     /// The reader theme, or the OS appearance it follows.

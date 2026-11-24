@@ -7,6 +7,7 @@ use lt_core::book_setting::{
     SelectMode,
 };
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
+use lt_core::reading::PageEndAction;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use lt_settings::native::{
     DecodeError, LoadError, LoadOutcome, NativeSettings, SaveError, SettingIssue, SettingsFile,
@@ -64,6 +65,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
 
     let expected = NativeSettings {
         view_transforms: TransformPreferences::default(),
+        page_end_action: PageEndAction::None,
         theme: ThemeType::Dark,
         background: lt_theme::BackgroundMode::Themed,
         current_book: BookSetting {
@@ -520,4 +522,72 @@ fn native_theme_type_keeps_the_neeview_default_and_spellings() {
             "retired setting Theme.PanelColor"
         ]
     );
+}
+
+#[test]
+fn native_page_end_action_keeps_the_neeview_default_and_spellings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    fs::write(&path, VERSION).unwrap();
+    assert_eq!(
+        file.load().unwrap().settings().page_end_action,
+        PageEndAction::None
+    );
+
+    for (action, spelling) in [
+        (PageEndAction::None, None),
+        (PageEndAction::NextBook, Some("NextBook")),
+        (PageEndAction::Loop, Some("Loop")),
+        (PageEndAction::SeamlessLoop, Some("SeamlessLoop")),
+        (PageEndAction::Dialog, Some("Dialog")),
+    ] {
+        let settings = NativeSettings {
+            page_end_action: action,
+            ..NativeSettings::default()
+        };
+        file.save(&settings).unwrap();
+        let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        let table = document["Book"].as_table().unwrap();
+        assert_eq!(
+            table["default_source"].as_str(),
+            Some("neeview-46.3-book-config")
+        );
+        // Only a value that differs from NeeView's default is written.
+        assert_eq!(table.get("PageEndAction").and_then(Value::as_str), spelling);
+        assert_eq!(file.load().unwrap().settings(), &settings);
+    }
+
+    fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{VERSION}[Book]\ndefault_source = 'neeview-46.3-book-config'\nPageEndAction = 'loop'\n"
+        ),
+    )
+    .unwrap();
+    let Err(LoadError::Primary(UnreadableSettings::Decode {
+        source: DecodeError::Validation(issues),
+        ..
+    })) = file.load()
+    else {
+        panic!("a misspelled action loaded");
+    };
+    assert!(
+        matches!(&issues[..], [SettingIssue::InvalidValue { table: "Book", reason }] if reason.contains("unknown variant `loop`")),
+        "{issues:?}"
+    );
+    // Upstream's other Book keys are not native yet.
+    fs::write(
+        &path,
+        format!("{VERSION}[Book]\ndefault_source = 'neeview-46.3-book-config'\nWideRatio = 1.5\n"),
+    )
+    .unwrap();
+    assert!(matches!(
+        file.load(),
+        Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) if matches!(&issues[..], [SettingIssue::UnknownKey(key)] if key == "Book.WideRatio")
+    ));
 }

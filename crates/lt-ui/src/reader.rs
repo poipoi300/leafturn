@@ -1,12 +1,14 @@
 //! The reader window. Frame preparation runs on GPUI's background executor.
 
-use std::{cell::RefCell, collections::VecDeque, num::NonZeroUsize, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell, collections::VecDeque, num::NonZeroUsize, rc::Rc, sync::Arc, time::Duration,
+};
 
 use gpui_kit::{
     Animation, AnimationExt as _, AppContext as _, ClickEvent, Context, CursorStyle, ElementId,
     FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px, rgba,
+    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Task, Window,
+    div, px, rgba,
 };
 use lt_command::{Argument, CommandId, Invocation};
 use lt_core::{
@@ -16,7 +18,7 @@ use lt_core::{
     geom::{Affine, Rect},
     page_order::{PageListing, PageRequest},
     pan_zoom::PageMoveType,
-    reading::Turn,
+    reading::{PageEndAction, Turn},
     spread::{FrameAnchor, FrameConfig, PageFrame, PagePlacement, PagePortion, TurnUnit},
     stretch::{
         FittedPage, StretchCycle, StretchFrame, StretchMode, StretchPolicy, StretchSelection,
@@ -74,6 +76,8 @@ pub struct ReaderOptions {
     pub background: BackgroundMode,
     /// Show a loading overlay while preserving the previous drawable pages.
     pub show_loading: bool,
+    /// What a turn past either end of the book does.
+    pub page_end_action: PageEndAction,
     /// Sprites every window may hold in its atlas, and the pace of new
     /// uploads. The first reader of the process sets them.
     pub atlas: AtlasLimits,
@@ -89,6 +93,7 @@ impl Default for ReaderOptions {
             transforms: TransformPreferences::default(),
             background: BackgroundMode::Themed,
             show_loading: true,
+            page_end_action: PageEndAction::default(),
             atlas: AtlasLimits::DEFAULT,
         }
     }
@@ -351,6 +356,16 @@ impl<F: FnMut(usize) -> PageResult + Send + 'static> PageLoader for F {
 // whose decoder supplies no dimensions.
 const FAILED_PAGE_SIZE: (u32, u32) = (480, 640);
 const TOOLBAR_HEIGHT: f32 = 48.0;
+/// How long a notice stays up, as NeeView's `InfoMessage` shows one by default.
+const NOTICE_TIME: Duration = Duration::from_secs(1);
+/// The gap between a notice and the bottom of the view, in logical pixels.
+const NOTICE_MARGIN: f32 = 40.0;
+
+/// A short message over the page that clears itself.
+struct Notice {
+    text: &'static str,
+    serial: u64,
+}
 
 #[derive(Clone)]
 struct LoadedFrame {
@@ -362,7 +377,20 @@ struct LoadedFrame {
     sort_mode: Option<PageSortMode>,
     listing: Option<Arc<dyn PageListing>>,
     intent: Option<u64>,
+    /// The intent a loader without intents says it has answered.
+    answers: Option<u64>,
     refinement: bool,
+    /// The direction of a turn the loader could not make, which the reader
+    /// answers as it answers one it refuses itself.
+    edge: Option<Turn>,
+    /// The loader publishes the frame it is already on again, as the answer to
+    /// a command that changed nothing, and whether its pixels hold detail.
+    restated: bool,
+    refined: bool,
+    /// The loader's count of frames begun, so equal values are one frame
+    /// whatever its ordinals have since come to mean. Zero from a loader that
+    /// does not count.
+    epoch: u64,
     seeds: Vec<PageSeed>,
     detail_error: Option<String>,
 }
@@ -431,7 +459,12 @@ impl<F: PageLoader> FrameLoader<F> {
             sort_mode: sortable.then_some(options.book.sort_mode),
             listing: listing.clone(),
             intent: None,
+            answers: None,
             refinement: false,
+            edge: None,
+            restated: false,
+            refined: false,
+            epoch: 0,
             seeds: Vec::new(),
             detail_error: None,
         }
@@ -601,6 +634,11 @@ pub struct ReaderView {
     completed_intent: u64,
     loading: bool,
     show_loading: bool,
+    page_end_action: PageEndAction,
+    notice: Option<Notice>,
+    notice_serial: u64,
+    /// Clears the notice when its time is up. Dropping it cancels the clear.
+    notice_timer: Option<Task<()>>,
     scheduled: bool,
     fallback: Option<LoadedFrame>,
     detailed: bool,
@@ -700,6 +738,7 @@ impl ReaderView {
                 let mut anchor = FrameAnchor::at(0);
                 let preview = loader.load(anchor);
                 let mut frame = preview.frame;
+                let mut last = preview.clone();
                 if completed.send(Ok(preview)).await.is_err() {
                     return;
                 }
@@ -711,6 +750,7 @@ impl ReaderView {
                         anchor = FrameAnchor::at(index);
                         let loaded = loader.load(anchor);
                         frame = loaded.frame;
+                        last = loaded.clone();
                         if completed.send(Ok(loaded)).await.is_err() {
                             return;
                         }
@@ -729,12 +769,23 @@ impl ReaderView {
                     let Ok(command) = input.recv().await else {
                         return;
                     };
-                    let Some(next) = loader.command(frame, anchor, command.command) else {
-                        continue;
-                    };
-                    anchor = next;
-                    let loaded = loader.load(anchor);
+                    let mut loaded =
+                        if let Some(next) = loader.command(frame, anchor, command.command) {
+                            anchor = next;
+                            loader.load(anchor)
+                        } else {
+                            // Nothing moved. The frame it is on answers the command,
+                            // with the pages it already decoded.
+                            let mut loaded = last.clone();
+                            loaded.edge = match command.command {
+                                Command::Turn(turn, _) => Some(turn),
+                                _ => None,
+                            };
+                            loaded
+                        };
+                    loaded.answers = Some(command.intent);
                     frame = loaded.frame;
+                    last = loaded.clone();
                     if completed.send(Ok(loaded)).await.is_err() {
                         return;
                     }
@@ -822,6 +873,10 @@ impl ReaderView {
             completed_intent: 0,
             loading: false,
             show_loading: options.show_loading,
+            page_end_action: options.page_end_action,
+            notice: None,
+            notice_serial: 0,
+            notice_timer: None,
             scheduled: false,
             fallback: None,
             detailed: false,
@@ -1081,7 +1136,7 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let loaded = match update {
+        let mut loaded = match update {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.loading = false;
@@ -1091,6 +1146,9 @@ impl ReaderView {
                 return;
             }
         };
+        if let Some(answered) = loaded.answers {
+            self.completed_intent = self.completed_intent.max(answered);
+        }
         if let Some(intent) = loaded.intent {
             if intent != self.intent {
                 return;
@@ -1101,6 +1159,10 @@ impl ReaderView {
         }
         if !loaded.refinement {
             self.transforms.awaiting_turn = false;
+        }
+        // The notice is shown once, and not again when the frame is a fallback.
+        if let Some(turn) = loaded.edge.take() {
+            self.end_of_book(turn, cx);
         }
         self.frame = Some((loaded.frame, loaded.count));
         self.frame_drawable = loaded.pages.iter().any(|(_, page)| page.is_ok());
@@ -1123,8 +1185,24 @@ impl ReaderView {
             return;
         }
         if loaded.intent.is_some() {
-            self.detailed = loaded.refinement;
-            if !loaded.refinement {
+            if !loaded.restated {
+                self.detailed = loaded.refinement;
+                if !loaded.refinement {
+                    self.fallback = Some(loaded.clone());
+                }
+            } else if loaded.refined {
+                // Detail pixels are not a fallback. The one kept is this
+                // frame's preview, if the reader ever had it.
+                let kept = self
+                    .fallback
+                    .as_ref()
+                    .is_some_and(|fallback| fallback.epoch == loaded.epoch);
+                self.detailed = kept;
+                if !kept {
+                    self.fallback = None;
+                }
+            } else {
+                self.detailed = false;
                 self.fallback = Some(loaded.clone());
             }
         }
@@ -1385,6 +1463,17 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // A turn past either end moves nowhere. The frame stays up untouched,
+        // with its pixels and atlas, and nothing is queued or marked loading.
+        // While commands are in flight the published frame is not where they
+        // end, so then the loader decides.
+        if let Command::Turn(turn, unit) = command
+            && self.completed_intent == self.intent
+            && !self.can_turn(turn, unit)
+        {
+            self.end_of_book(turn, cx);
+            return false;
+        }
         if self.detailed
             && let Some(mut fallback) = self.fallback.clone()
         {
@@ -1399,13 +1488,10 @@ impl ReaderView {
                 page.atlas.borrow_mut().release(window);
             }
         }
-        // A turn at the end of the book moves nowhere, so it leaves the
-        // direction the visible frame was approached from.
-        match command {
-            Command::Turn(turn, unit) if self.can_turn(turn, unit) => self.transforms.turn = turn,
-            Command::Turn(..) => {}
-            _ => self.transforms.turn = Turn::Next,
-        }
+        self.transforms.turn = match command {
+            Command::Turn(turn, _) => turn,
+            _ => Turn::Next,
+        };
         self.intent += 1;
         let queued = self
             .commands
@@ -1419,6 +1505,54 @@ impl ReaderView {
             cx.notify();
         }
         queued
+    }
+
+    /// Acts on a turn that has no page to go to, as `BookConfig.PageEndAction`
+    /// says.
+    fn end_of_book(&mut self, turn: Turn, cx: &mut Context<Self>) {
+        match self.page_end_action {
+            // NeeView's `PageEndAction_None` tells the reader which end this
+            // is. The other actions are stored, and act like None until the
+            // bookshelf, loop and dialog work gives them a behaviour.
+            PageEndAction::None
+            | PageEndAction::NextBook
+            | PageEndAction::Loop
+            | PageEndAction::SeamlessLoop
+            | PageEndAction::Dialog => self.post_notice(
+                match turn {
+                    Turn::Previous => "First page",
+                    Turn::Next => "Last page",
+                },
+                cx,
+            ),
+        }
+    }
+
+    /// Shows `text` for [`NOTICE_TIME`], or from now if one is already up.
+    fn post_notice(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        self.notice_serial += 1;
+        let serial = self.notice_serial;
+        self.notice = Some(Notice { text, serial });
+        let timer = cx.background_executor().timer(NOTICE_TIME);
+        self.notice_timer = Some(cx.spawn(async move |reader, cx| {
+            timer.await;
+            let _ = reader.update(cx, |reader, cx| {
+                if reader.notice.as_ref().is_some_and(|n| n.serial == serial) {
+                    reader.notice = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The message that stands in for the page, if one does.
+    fn overlay_status(&self) -> Option<&str> {
+        if self.loading && self.show_loading {
+            Some("Loading page…")
+        } else {
+            self.status.as_deref()
+        }
     }
 
     fn transition(&self, cx: &Context<Self>) -> std::time::Duration {
@@ -1626,12 +1760,7 @@ impl Render for ReaderView {
         if let Some(error) = &appearance.diagnostic {
             reader = reader.child(theme_diagnostic(error, ink, appearance.surface()));
         }
-        let status = if self.loading && self.show_loading {
-            Some("Loading page…")
-        } else {
-            self.status.as_deref()
-        };
-        if let Some(status) = status {
+        if let Some(status) = self.overlay_status() {
             reader = reader.child(
                 div()
                     .absolute()
@@ -1649,6 +1778,9 @@ impl Render for ReaderView {
                             .child(status.to_owned()),
                     ),
             );
+        }
+        if let Some(notice) = &self.notice {
+            reader = reader.child(notice_toast(notice.text, ink, appearance.surface()));
         }
         let compact = theme::compact(size.width);
         root.child(reader)
@@ -1680,6 +1812,31 @@ fn sort_invocation(id: CommandId) -> Invocation {
     id.spec()
         .invocation(None)
         .expect("page sort takes no argument")
+}
+
+/// The notice's pill: the OSD colours every theme checks for contrast, low in
+/// the view and beneath the pointer's reach, so the page stays visible.
+fn notice_toast(text: &'static str, ink: Hsla, surface: Hsla) -> impl IntoElement {
+    div()
+        .id("reader-notice")
+        .role(Role::Status)
+        .aria_label(text)
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(px(NOTICE_MARGIN))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .rounded_lg()
+                .bg(surface)
+                .text_color(ink)
+                .px_5()
+                .py_2()
+                .text_size(px(18.0))
+                .child(text),
+        )
 }
 
 fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {

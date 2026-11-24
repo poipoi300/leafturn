@@ -3,6 +3,7 @@ use lt_core::book_setting::{
     SelectMode,
 };
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
+use lt_core::reading::PageEndAction;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use lt_theme::{BackgroundMode, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -17,6 +18,8 @@ const SOURCE_KEY: &str = "default_source";
 const CURRENT: &str = "BookSetting";
 const DEFAULT: &str = "BookSettingDefault";
 const POLICY: &str = "BookSettingPolicy";
+const BOOK: &str = "Book";
+const BOOK_CONFIG_SOURCE: &str = "neeview-46.3-book-config";
 const VIEW: &str = "View";
 const VIEW_SOURCE: &str = "neeview-46.3-view-config";
 const THEME: &str = "Theme";
@@ -24,7 +27,7 @@ const THEME_SOURCE: &str = "neeview-46.3-theme-config";
 const BACKGROUND: &str = "Background";
 const BACKGROUND_SOURCE: &str = "leafturn-1-background-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 6] = [CURRENT, DEFAULT, POLICY, VIEW, THEME, BACKGROUND];
+pub(super) const TABLES: [&str; 7] = [CURRENT, DEFAULT, POLICY, BOOK, VIEW, THEME, BACKGROUND];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
 
@@ -94,6 +97,8 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         read_table(document.remove(DEFAULT), DEFAULT, BOOK_SOURCE, &mut issues);
     let policy: PolicyValues =
         read_table(document.remove(POLICY), POLICY, POLICY_SOURCE, &mut issues);
+    let book: BookConfigValues =
+        read_table(document.remove(BOOK), BOOK, BOOK_CONFIG_SOURCE, &mut issues);
     let view: ViewValues = read_table(document.remove(VIEW), VIEW, VIEW_SOURCE, &mut issues);
     let theme: ThemeValues = read_table(document.remove(THEME), THEME, THEME_SOURCE, &mut issues);
     let background: BackgroundValues = read_table(
@@ -120,6 +125,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         current_book: current.0,
         default_book: default.0,
         book_policy: policy.0,
+        page_end_action: book.page_end_action,
         view_transforms: view.0,
         theme: theme.theme_type,
         background: background.background_type,
@@ -151,6 +157,15 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             Value::Table(write_table(
                 PolicyValues(settings.book_policy.clone()),
                 POLICY_SOURCE,
+            )?),
+        ),
+        (
+            BOOK.into(),
+            Value::Table(write_table(
+                BookConfigValues {
+                    page_end_action: settings.page_end_action,
+                },
+                BOOK_CONFIG_SOURCE,
             )?),
         ),
         (
@@ -189,6 +204,9 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         CURRENT => Table::try_from(BookValues(settings.current_book.clone())),
         DEFAULT => Table::try_from(BookValues(settings.default_book.clone())),
         POLICY => Table::try_from(PolicyValues(settings.book_policy.clone())),
+        BOOK => Table::try_from(BookConfigValues {
+            page_end_action: settings.page_end_action,
+        }),
         VIEW => Table::try_from(ViewValues(settings.view_transforms)),
         THEME => Table::try_from(ThemeValues {
             theme_type: settings.theme,
@@ -233,6 +251,10 @@ pub(super) fn assign(
         POLICY => {
             let PolicyValues(policy) = full.try_into().map_err(invalid)?;
             settings.book_policy = policy;
+        }
+        BOOK => {
+            let book: BookConfigValues = full.try_into().map_err(invalid)?;
+            settings.page_end_action = book.page_end_action;
         }
         VIEW => {
             let ViewValues(view) = full.try_into().map_err(invalid)?;
@@ -595,6 +617,23 @@ enum AutoRotatePolicyDef {
     FitToViewArea,
     ToLandscape,
     ToPortrait,
+}
+
+/// The `BookConfig` values the reader acts on.
+#[derive(Default, Serialize, Deserialize)]
+struct BookConfigValues {
+    #[serde(rename = "PageEndAction", with = "PageEndActionDef")]
+    page_end_action: PageEndAction,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageEndAction")]
+enum PageEndActionDef {
+    None,
+    NextBook,
+    Loop,
+    SeamlessLoop,
+    Dialog,
 }
 
 #[derive(Default, Serialize, Deserialize)]

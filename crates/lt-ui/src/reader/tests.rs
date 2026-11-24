@@ -1625,6 +1625,7 @@ struct ScheduledTestBook {
     large: bool,
     asymmetric: bool,
     wide_neighbor: bool,
+    wide_first: bool,
     refuse_detail: bool,
     listing_error: bool,
     listing_update: Option<(NonZeroUsize, usize)>,
@@ -1667,7 +1668,7 @@ impl ScheduledBook for ScheduledTestBook {
             [(320, 600), (1536, 600)][index]
         } else if self.large {
             (1024, 1024)
-        } else if self.wide_neighbor && index == 1 {
+        } else if (self.wide_neighbor && index == 1) || (self.wide_first && index == 0) {
             (40, 32)
         } else {
             (24, 32)
@@ -1905,9 +1906,14 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
                     Ok(page(2)),
                 )],
                 intent: Some(0),
+                answers: None,
                 sort_mode: None,
                 listing: None,
                 refinement: false,
+                edge: None,
+                restated: false,
+                refined: false,
+                epoch: 0,
                 seeds: vec![],
                 detail_error: None,
             };
@@ -4023,5 +4029,447 @@ fn tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale() {
                     .all(|frame| frame.atlas_bytes <= limits.tracked_bytes)
             );
         }
+    }
+}
+
+mod book_edge {
+    use super::*;
+    use gpui_kit::Entity;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Loader {
+        Plain,
+        Scheduled,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Action {
+        /// `NextPage` or `PrevPage`, from the arrow keys.
+        Key,
+        /// `NextScrollPage` or `PrevScrollPage`.
+        ScrollPage,
+        /// The wheel's turn when the scroll reaches the end.
+        Wheel,
+    }
+
+    /// What the reader shows, as far as a turn that moves nowhere may change it.
+    struct Shown {
+        indices: Vec<usize>,
+        models: Vec<Entity<PageModel>>,
+        revision: u64,
+        frame: Option<(PageFrame, NonZeroUsize)>,
+        resident: usize,
+    }
+
+    fn shown(view: &ReaderView) -> Shown {
+        Shown {
+            indices: indices(view),
+            models: view
+                .visible
+                .iter()
+                .flatten()
+                .map(|page| page.model.clone())
+                .collect(),
+            revision: view.frame_revision,
+            frame: view.frame,
+            resident: resident(view),
+        }
+    }
+
+    fn resident(view: &ReaderView) -> usize {
+        view.visible
+            .iter()
+            .flatten()
+            .map(|page| page.atlas.borrow().resident_images())
+            .sum()
+    }
+
+    /// The frame, its pages and their atlas are the ones that were up, and
+    /// nothing says a page is loading.
+    fn assert_kept(view: &ReaderView, before: &Shown, case: &str) {
+        assert!(!view.loading, "{case}: marked loading");
+        assert_eq!(view.overlay_status(), None, "{case}: a placeholder shows");
+        assert_eq!(indices(view), before.indices, "{case}: another frame");
+        assert!(
+            view.visible
+                .iter()
+                .flatten()
+                .map(|page| page.model.clone())
+                .eq(before.models.iter().cloned()),
+            "{case}: the pages were rebuilt"
+        );
+        assert_eq!(view.frame_revision, before.revision, "{case}: refitted");
+        assert!(view.frame == before.frame, "{case}: another frame");
+        assert_eq!(resident(view), before.resident, "{case}: atlas reset");
+    }
+
+    /// Which page of a test book is wide.
+    #[derive(Clone, Copy, Debug)]
+    enum Wide {
+        Nowhere,
+        First,
+        Second,
+    }
+
+    /// Opens a book, with a count of its decodes.
+    fn open(
+        app: &mut TestApp,
+        loader: Loader,
+        count: usize,
+        wide: Wide,
+        book: BookSetting,
+    ) -> (TestAppWindow<ReaderView>, Box<dyn Fn() -> usize>) {
+        let options = ReaderOptions {
+            book,
+            ..ReaderOptions::default()
+        };
+        let count = count.try_into().unwrap();
+        match loader {
+            Loader::Plain => {
+                let decodes = Arc::new(AtomicUsize::new(0));
+                let counted = Arc::clone(&decodes);
+                let window = app.open_window(|window, cx| {
+                    ReaderView::with_options(
+                        "Edge".into(),
+                        options,
+                        move || {
+                            Ok((count, move |index| {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                                Ok(
+                                    if matches!((wide, index), (Wide::First, 0) | (Wide::Second, 1))
+                                    {
+                                        picture(index, 560, 400)
+                                    } else {
+                                        page(index)
+                                    },
+                                )
+                            }))
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                (window, Box::new(move || decodes.load(Ordering::SeqCst)))
+            }
+            Loader::Scheduled => {
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let log = Arc::clone(&requests);
+                let window = app.open_window(|window, cx| {
+                    ReaderView::with_scheduled_loader(
+                        "Edge".into(),
+                        options,
+                        lt_sched::still::Limits::default(),
+                        move || {
+                            Ok((
+                                count,
+                                ScheduledTestBook {
+                                    requests,
+                                    wide_neighbor: matches!(wide, Wide::Second),
+                                    wide_first: matches!(wide, Wide::First),
+                                    ..ScheduledTestBook::default()
+                                },
+                            ))
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                (window, Box::new(move || log.lock().unwrap().len()))
+            }
+        }
+    }
+
+    fn key(name: &'static str) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke::parse(name).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    fn scroll_page(turn: Turn) -> Invocation {
+        match turn {
+            Turn::Next => CommandId::NextScrollPage,
+            Turn::Previous => CommandId::PreviousScrollPage,
+        }
+        .spec()
+        .invocation(None)
+        .expect("scroll pages have default arguments")
+    }
+
+    /// Turns until the book has no frame beyond this one in `turn`'s direction.
+    fn go_to_the_edge(window: &mut TestAppWindow<ReaderView>, turn: Turn, case: &str) {
+        let name = match turn {
+            Turn::Next => "right",
+            Turn::Previous => "left",
+        };
+        for _ in 0..8 {
+            if !window.read(|view, _| view.can_turn(turn, view.turn_unit)) {
+                break;
+            }
+            window.simulate_keystroke(name);
+        }
+        window.draw();
+        assert!(
+            !window.read(|view, _| view.can_turn(turn, TurnUnit::Frame)),
+            "{case}: not at the edge"
+        );
+    }
+
+    #[test]
+    fn turning_past_a_book_edge_keeps_the_current_frame() {
+        for loader in [Loader::Plain, Loader::Scheduled] {
+            for (count, wide) in [
+                (1, Wide::Nowhere),
+                (1, Wide::First),
+                (2, Wide::Nowhere),
+                (2, Wide::First),
+                (2, Wide::Second),
+                (3, Wide::Nowhere),
+                (3, Wide::Second),
+            ] {
+                for (layout, page_mode, divide_page) in [
+                    ("single", PageMode::SinglePage, false),
+                    ("divided", PageMode::SinglePage, true),
+                    ("facing", PageMode::WidePage, false),
+                ] {
+                    for read_order in [ReadOrder::RightToLeft, ReadOrder::LeftToRight] {
+                        let mut app = TestApp::new();
+                        let book = BookSetting {
+                            page_mode,
+                            read_order,
+                            divide_page,
+                            ..BookSetting::default()
+                        };
+                        let (mut window, decodes) = open(&mut app, loader, count, wide, book);
+                        for turn in [Turn::Next, Turn::Previous] {
+                            let case = format!(
+                                "{loader:?} {count} pages, wide {wide:?}, {layout} {read_order:?} {turn:?}"
+                            );
+                            go_to_the_edge(&mut window, turn, &case);
+                            let before = window.read(|view, _| shown(view));
+                            assert!(!before.indices.is_empty(), "{case}");
+                            assert!(before.resident > 0, "{case}: nothing is in the atlas");
+                            if layout == "facing"
+                                && matches!(wide, Wide::Nowhere)
+                                && count >= 2
+                                && (count == 2 || turn == Turn::Previous)
+                            {
+                                assert_eq!(before.indices.len(), 2, "{case}: not a spread");
+                            }
+                            let decoded = decodes();
+                            let notice = match turn {
+                                Turn::Next => "Last page",
+                                Turn::Previous => "First page",
+                            };
+                            for action in [Action::Key, Action::ScrollPage, Action::Wheel] {
+                                let case = format!("{case} {action:?}");
+                                window.update(|view, _, _| view.notice = None);
+                                // A scroll turns only once it reaches the page's end.
+                                let mut tries = 0;
+                                while window.read(|view, _| view.notice.is_none()) {
+                                    tries += 1;
+                                    assert!(tries < 300, "{case}: never reached the edge");
+                                    window.update(|view, window, cx| {
+                                        match (action, turn) {
+                                            (Action::Key, Turn::Next) => {
+                                                view.key_down(&key("right"), window, cx);
+                                            }
+                                            (Action::Key, Turn::Previous) => {
+                                                view.key_down(&key("left"), window, cx);
+                                            }
+                                            (Action::ScrollPage, turn) => {
+                                                view.dispatch_view(scroll_page(turn), window, cx);
+                                            }
+                                            (Action::Wheel, Turn::Next) => {
+                                                view.wheel_notches(-1, window, cx);
+                                            }
+                                            (Action::Wheel, Turn::Previous) => {
+                                                view.wheel_notches(1, window, cx);
+                                            }
+                                        }
+                                        // At once, before the loader can answer.
+                                        assert_kept(view, &before, &case);
+                                    });
+                                    window.draw();
+                                }
+                                window.read(|view, _| {
+                                    assert_eq!(
+                                        view.notice.as_ref().map(|notice| notice.text),
+                                        Some(notice),
+                                        "{case}"
+                                    );
+                                    assert_kept(view, &before, &case);
+                                });
+                                assert_eq!(decodes(), decoded, "{case}: decoded again");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_the_loader_cannot_make_publishes_its_frame_for_the_latest_intent() {
+        let mut app = TestApp::new();
+        let (mut window, decodes) = open(
+            &mut app,
+            Loader::Scheduled,
+            2,
+            Wide::Second,
+            BookSetting::default(),
+        );
+        window.simulate_keystroke("right");
+        let (shown, decoded) = window.read(|view, _| (shown(view), decodes()));
+        assert_eq!(shown.indices, [1]);
+        // A second turn queued while the reader's published frame was still the
+        // first page reaches the loader at the last one. The reader dropped
+        // the frame its first turn produced, so the loader publishes the page
+        // again under the new intent rather than leaving the reader loading.
+        window.update(|view, _, _| {
+            view.intent += 1;
+            view.loading = true;
+            let queued = view.commands.try_send(Navigation {
+                intent: view.intent,
+                command: Command::Turn(Turn::Next, TurnUnit::Frame),
+            });
+            assert!(queued.is_ok());
+        });
+        window.read(|view, _| {
+            assert_eq!(indices(view), [1]);
+            assert!(!view.loading);
+            assert_eq!(view.overlay_status(), None);
+            assert_eq!(view.completed_intent, view.intent);
+            assert_eq!(view.notice.as_ref().map(|n| n.text), Some("Last page"));
+        });
+        assert_eq!(decodes(), decoded, "the same page decoded again");
+    }
+
+    #[test]
+    fn a_second_turn_queued_at_the_last_page_still_shows_the_notice_once() {
+        for loader in [Loader::Plain, Loader::Scheduled] {
+            let mut app = TestApp::new();
+            let (mut window, _) = open(&mut app, loader, 2, Wide::Nowhere, BookSetting::default());
+            // Both turns queue against the published first page, so the reader
+            // cannot tell that the second has nowhere to go.
+            window.update(|view, window, cx| {
+                view.key_down(&key("right"), window, cx);
+                view.key_down(&key("right"), window, cx);
+                assert!(view.notice.is_none());
+            });
+            window.read(|view, _| {
+                assert_eq!(indices(view), [1], "{loader:?}");
+                assert!(!view.loading);
+                assert_eq!(view.completed_intent, view.intent);
+                assert_eq!(view.notice.as_ref().map(|n| n.text), Some("Last page"));
+            });
+            // Moving away, even from the detailed frame the scheduled reader
+            // falls back from, does not say it again.
+            window.update(|view, _, _| view.notice = None);
+            window.simulate_keystroke("left");
+            window.read(|view, _| {
+                assert_eq!(indices(view), [0], "{loader:?}");
+                assert!(view.notice.is_none(), "{loader:?}: a phantom notice");
+            });
+        }
+    }
+
+    #[test]
+    fn turns_queued_behind_each_other_are_not_refused_against_a_stale_frame() {
+        for loader in [Loader::Plain, Loader::Scheduled] {
+            let mut app = TestApp::new();
+            let (mut window, _) = open(&mut app, loader, 3, Wide::Nowhere, BookSetting::default());
+            // At the first page, a turn back that follows a turn forward is
+            // not past the edge: the forward turn has not been answered yet.
+            window.update(|view, window, cx| {
+                view.key_down(&key("right"), window, cx);
+                view.key_down(&key("left"), window, cx);
+            });
+            window.read(|view, _| {
+                assert_eq!(indices(view), [0], "{loader:?}");
+                assert!(view.notice.is_none(), "{loader:?}: refused");
+                assert_eq!(view.completed_intent, view.intent);
+            });
+        }
+    }
+
+    #[test]
+    fn a_restated_frame_keeps_the_fallback_in_step_with_its_pixels() {
+        let mut app = TestApp::new();
+        let (mut window, _) = open(
+            &mut app,
+            Loader::Scheduled,
+            2,
+            Wide::Nowhere,
+            BookSetting::default(),
+        );
+        // A jump past the end of the book changes nothing, so the loader
+        // restates the frame it is on.
+        let nowhere = |window: &mut TestAppWindow<ReaderView>| {
+            window.update(|view, window, cx| {
+                assert!(view.queue_navigation(Command::Jump(7, None), window, cx));
+            });
+        };
+        let state = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| {
+                (
+                    view.detailed,
+                    view.fallback.as_ref().map(|fallback| fallback.anchor),
+                    indices(view),
+                    view.loading,
+                )
+            })
+        };
+        // The first page has no detail, so its preview is the fallback.
+        nowhere(&mut window);
+        assert_eq!(state(&window), (false, Some(0), vec![0], false));
+        // The second has, and the restated frame shows it while the preview
+        // it replaced stays the fallback.
+        window.simulate_keystroke("right");
+        assert_eq!(state(&window), (true, Some(1), vec![1], false));
+        nowhere(&mut window);
+        assert_eq!(state(&window), (true, Some(1), vec![1], false));
+        // A fallback from another frame, even one with the same ordinals as
+        // this one, is dropped rather than kept for the next turn to replay.
+        window.update(|view, _, _| view.fallback.as_mut().unwrap().epoch += 1);
+        nowhere(&mut window);
+        assert_eq!(state(&window), (false, None, vec![1], false));
+    }
+
+    #[test]
+    fn an_edge_notice_is_a_status_that_clears_itself_when_its_time_is_up() {
+        use gpui_kit::Element as _;
+
+        let mut app = TestApp::new();
+        let (mut window, _) = open(
+            &mut app,
+            Loader::Plain,
+            1,
+            Wide::Nowhere,
+            BookSetting::default(),
+        );
+        let text = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| view.notice.as_ref().map(|notice| notice.text))
+        };
+        assert_eq!(text(&window), None);
+        window.simulate_keystroke("right");
+        window.draw();
+        assert_eq!(text(&window), Some("Last page"));
+        let toast = notice_toast("Last page", gpui_kit::white(), gpui_kit::black()).into_element();
+        assert_eq!(toast.a11y_role(), Some(Role::Status));
+        let mut node = Default::default();
+        toast.write_a11y_info(&mut node);
+        assert_eq!(node.label(), Some("Last page"));
+
+        // Another notice restarts the time rather than ending with the first.
+        app.advance_clock(NOTICE_TIME / 2);
+        window.simulate_keystroke("left");
+        assert_eq!(text(&window), Some("First page"));
+        app.advance_clock(NOTICE_TIME * 3 / 4);
+        assert_eq!(text(&window), Some("First page"));
+        app.advance_clock(NOTICE_TIME / 2);
+        assert_eq!(text(&window), None);
     }
 }

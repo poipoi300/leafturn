@@ -175,12 +175,11 @@ impl ReaderView {
                     ScrollOutcome::Scrolled => {
                         transforms.glided(before, preferences.scroll_time(reduced));
                     }
-                    // At the end of the book the turn goes nowhere, and the
-                    // frame stays as it is.
-                    ScrollOutcome::Turn if !self.can_turn(turn, TurnUnit::Frame) => {}
                     ScrollOutcome::Turn => {
-                        // Until the next frame is published the visible one is
-                        // the frame that ended, so nothing may scroll it.
+                        // At the end of the book the queue refuses the turn and
+                        // the frame stays as it is. Otherwise, until the next
+                        // frame is published the visible one is the frame that
+                        // ended, so nothing may scroll it.
                         if self.queue_navigation(Command::Turn(turn, TurnUnit::Frame), window, cx) {
                             self.transforms.awaiting_turn = true;
                             self.transforms.geometry = None;
@@ -222,7 +221,6 @@ impl ReaderView {
             .pan_zoom
             .scroll_failed(&scroll_params(page, window), now);
         if outcome == ScrollOutcome::Turn
-            && self.can_turn(turn, TurnUnit::Frame)
             && self.queue_navigation(Command::Turn(turn, TurnUnit::Frame), window, cx)
         {
             self.transforms.awaiting_turn = true;
