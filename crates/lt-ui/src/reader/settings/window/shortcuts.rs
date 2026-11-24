@@ -328,10 +328,11 @@ impl SettingsWindow {
             }
             Proposal::Free => {
                 self.shortcuts.recording = None;
-                self.change(slot, window, cx, |editor| {
+                if self.change(slot, cx, |editor| {
                     editor.bind(slot, trigger, Resolution::Refuse)
-                });
-                self.shortcuts.notice = Some(format!("{trigger} now runs {title}."));
+                }) {
+                    self.shortcuts.notice = Some(format!("{trigger} now runs {title}."));
+                }
                 self.finish(slot, window, cx);
             }
         }
@@ -356,14 +357,15 @@ impl SettingsWindow {
             .iter()
             .map(|holder| self.title(*holder, cx))
             .collect();
-        self.change(slot, window, cx, |editor| {
+        if self.change(slot, cx, |editor| {
             editor.bind(slot, trigger, Resolution::Reassign)
-        });
-        self.shortcuts.notice = Some(format!(
-            "{trigger} now runs {} and no longer runs {}.",
-            self.title(slot, cx),
-            others.join(", ")
-        ));
+        }) {
+            self.shortcuts.notice = Some(format!(
+                "{trigger} now runs {} and no longer runs {}.",
+                self.title(slot, cx),
+                others.join(", ")
+            ));
+        }
         self.finish(slot, window, cx);
     }
 
@@ -375,21 +377,25 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.change(slot, window, cx, |editor| {
+        if self.change(slot, cx, |editor| {
             editor.unbind(slot, trigger).map_err(EditError::from)
-        });
-        self.shortcuts.notice = Some(format!(
-            "{trigger} no longer runs {}.",
-            self.title(slot, cx)
-        ));
+        }) {
+            self.shortcuts.notice = Some(format!(
+                "{trigger} no longer runs {}.",
+                self.title(slot, cx)
+            ));
+        }
         self.finish(slot, window, cx);
     }
 
     /// Returns a slot to the preset's triggers.
     pub fn reset_shortcut(&mut self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
-        self.change(slot, window, cx, |editor| {
+        if !self.change(slot, cx, |editor| {
             editor.reset(slot).map_err(EditError::from)
-        });
+        }) {
+            self.finish(slot, window, cx);
+            return;
+        }
         let row = self.model.read(cx).shortcuts().shortcut(slot);
         let mut notice = format!("{} has the preset's shortcuts again.", row.title());
         for (trigger, runner) in &row.shadowed {
@@ -409,23 +415,32 @@ impl SettingsWindow {
             model.edit_shortcuts(|editor| editor.reset_all(), cx)
         });
         self.error = result.err().map(|error| error.to_string());
-        self.shortcuts.notice = Some("Every shortcut follows the preset again.".into());
+        self.shortcuts.notice = self
+            .error
+            .is_none()
+            .then(|| "Every shortcut follows the preset again.".into());
         self.go_to_found_shortcut(window, cx);
     }
 
+    /// Applies `change` through the settings model. Returns whether it was
+    /// accepted; a refusal is shown and clears the last notice.
     fn change(
         &mut self,
         slot: Slot,
-        _: &mut Window,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut lt_input::ShortcutEditor) -> Result<bool, EditError>,
-    ) {
+    ) -> bool {
         let result = self
             .model
             .update(cx, |model, cx| model.edit_shortcuts(change, cx));
         self.error = result
+            .as_ref()
             .err()
             .map(|error| format!("{}: {error}", self.title(slot, cx)));
+        if self.error.is_some() {
+            self.shortcuts.notice = None;
+        }
+        result.is_ok()
     }
 
     /// Returns the keyboard to the row's add button.
@@ -614,18 +629,25 @@ impl SettingsWindow {
                 })),
             );
         }
-        bindings = bindings.child(
-            button(
-                ("shortcut-add", position),
-                &self.shortcuts.add[position],
-                "Add shortcut",
-                &format!("Add a shortcut to {title}"),
-                palette,
-            )
-            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                view.record(slot, window, cx);
-            })),
-        );
+        if !row.bindable {
+            let reason = "A shortcut cannot give the parameter this command needs yet.";
+            description.push(' ');
+            description.push_str(reason);
+            bindings = bindings.child(div().px_1().text_color(palette.muted()).child(reason));
+        } else {
+            bindings = bindings.child(
+                button(
+                    ("shortcut-add", position),
+                    &self.shortcuts.add[position],
+                    "Add shortcut",
+                    &format!("Add a shortcut to {title}"),
+                    palette,
+                )
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.record(slot, window, cx);
+                })),
+            );
+        }
         let mut element = div()
             .id(("shortcut", position))
             .role(Role::Group)

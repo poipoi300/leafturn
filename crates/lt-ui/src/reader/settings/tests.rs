@@ -1275,4 +1275,23 @@ fn shortcuts_page_names_its_controls_and_cancels_cleanly() {
         );
         assert!(view.model.read(cx).shortcuts().overrides().is_empty());
     });
+
+    // A command that needs a page number offers no Add button, and a key
+    // recorded for it anyway is refused with the command named.
+    let jump = first_slot(CommandId::JumpPage);
+    search(&mut window, "page.jump");
+    window.update(|view, window, cx| {
+        let row = view.model.read(cx).shortcuts().shortcut(jump);
+        assert!(!row.bindable);
+        view.record(jump, window, cx);
+    });
+    window.draw();
+    window.simulate_keystroke("j");
+    window.read(|view, cx| {
+        let error = view.error.as_deref().unwrap();
+        assert!(error.starts_with("Jump to page:"), "{error}");
+        assert_eq!(view.shortcut_notice(), None);
+        assert_eq!(view.shortcuts.recording(), None);
+        assert!(view.model.read(cx).shortcuts().overrides().is_empty());
+    });
 }

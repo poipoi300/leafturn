@@ -31,6 +31,10 @@ pub struct Shortcut {
     /// Triggers the slot lists that another slot runs instead, with that
     /// slot.
     pub shadowed: Vec<(Trigger, Slot)>,
+    /// Whether a new trigger can run the slot. A command whose parameter
+    /// has no default, such as the page number of `page.jump`, cannot be
+    /// bound until a binding can carry a parameter.
+    pub bindable: bool,
 }
 
 impl Shortcut {
@@ -165,6 +169,15 @@ impl ShortcutEditor {
                 .collect(),
             modified: self.overrides.get(slot).is_some(),
             shadowed,
+            bindable: slot
+                .command
+                .spec()
+                .invocation(
+                    legacy
+                        .get(usize::from(slot.variant))
+                        .and_then(|name| name.argument),
+                )
+                .is_ok(),
         }
     }
 
@@ -438,5 +451,18 @@ mod tests {
         let found: Vec<Slot> = editor.find("r").iter().map(|row| row.slot).collect();
         assert_eq!(found[..2], [pan_up, first_slot(CommandId::RefitView)]);
         assert_eq!(editor.find("  ").len(), editor.shortcuts().len());
+        assert!(refit.bindable);
+    }
+
+    #[test]
+    fn a_command_that_needs_a_parameter_cannot_take_a_new_trigger() {
+        let mut editor = editor();
+        let jump = first_slot(CommandId::JumpPage);
+        assert!(!editor.shortcut(jump).bindable);
+        assert!(matches!(
+            editor.bind(jump, trigger("J"), Resolution::Refuse),
+            Err(EditError::Keymap(KeymapError::Argument { .. }))
+        ));
+        assert!(editor.overrides().is_empty());
     }
 }
