@@ -115,7 +115,13 @@ impl Drop for InFlightRead<'_> {
 }
 
 impl lt_core::read_guard::ReadGuard for ReadWatch {
+    /// An abandoned watch reports nothing: its source refuses every later read
+    /// without reading, so only the read already stuck is in flight, and that
+    /// one has been dealt with.
     fn stalled_for(&self, now: Instant) -> Option<Duration> {
+        if self.is_abandoned() {
+            return None;
+        }
         self.blocked_for(now)
     }
 
@@ -281,6 +287,9 @@ mod tests {
         assert!(guard.stalled_for(Instant::now()).is_some());
         guard.abandon();
         assert!(watch.is_abandoned());
+        // The read stuck before the abandonment is not a stall of later work.
+        assert!(guard.stalled_for(Instant::now()).is_none());
+        assert!(watch.blocked_for(Instant::now()).is_some());
     }
 
     #[test]
