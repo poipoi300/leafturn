@@ -6,7 +6,7 @@ use gpui_kit::{
     Modifiers, MouseButton, ScrollDelta, ScrollEvent, TestApp, TestAppWindow, point, px,
 };
 use lt_command::{Argument, CommandId, InputScheme, InputSettings, PageReadOrder, Preset};
-use lt_core::book_setting::{BookSetting, ReadOrder};
+use lt_core::book_setting::{BookSetting, PageMode, ReadOrder};
 use lt_input::{Assignment, InputRouter, Overrides, Slot};
 
 const PAGES: usize = 5;
@@ -546,4 +546,46 @@ fn user_bindings_reach_extra_buttons_the_settings_key_and_the_canvas_command() {
         window.read(|view, _| view.appearance.background),
         lt_theme::BackgroundMode::Black
     );
+}
+
+#[test]
+fn the_page_mode_toggle_answers_to_the_key_the_user_binds_and_not_to_s() {
+    let page_mode =
+        |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.transforms.book.page_mode);
+    let slot = Slot {
+        command: CommandId::TogglePageMode,
+        variant: 0,
+    };
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        options(
+            ReadOrder::RightToLeft,
+            InputSettings::default(),
+            &Overrides::default(),
+        ),
+    );
+    assert_eq!(page_mode(&window), PageMode::SinglePage);
+    window.simulate_keystroke("s");
+    settle(&mut app, &mut window);
+    assert_eq!(page_mode(&window), PageMode::WidePage, "S is the default");
+
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(
+        slot,
+        vec![Assignment {
+            trigger: "Q".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    let mut window = open(
+        &mut app,
+        options(ReadOrder::RightToLeft, InputSettings::default(), &overrides),
+    );
+    window.simulate_keystroke("s");
+    settle(&mut app, &mut window);
+    assert_eq!(page_mode(&window), PageMode::SinglePage, "S is retired");
+    window.simulate_keystroke("q");
+    settle(&mut app, &mut window);
+    assert_eq!(page_mode(&window), PageMode::WidePage);
 }

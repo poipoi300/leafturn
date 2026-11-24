@@ -172,6 +172,13 @@ impl ReaderView {
         self.text_inputs.push(handle);
     }
 
+    /// Whether the reader runs `id` itself. The others reach the application's
+    /// [`CommandHost`](super::CommandHost), which runs what it says it does.
+    #[must_use]
+    pub const fn runs(id: CommandId) -> bool {
+        Owner::of(id).is_some()
+    }
+
     /// The router that decides what input means, for reading its keymap.
     pub fn input(&self) -> &InputRouter {
         &self.input
@@ -231,11 +238,9 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(owner) = Owner::of(command.id()) else {
-            // The application's other commands have shortcuts of their own
-            // outside the keymap (poipoi300/leafturn#125). Closing the
-            // application has none, so a trigger a user binds runs it here.
-            return command.id() == CommandId::CloseApplication
-                && self.dispatch_hosted(command, window, cx);
+            // The application runs the book and bookmark commands, and
+            // closing itself, for the reader.
+            return self.dispatch_hosted(command, window, cx);
         };
         match owner {
             Owner::Turn => self.dispatch_turn(command, window, cx),

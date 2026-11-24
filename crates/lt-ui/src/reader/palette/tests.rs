@@ -1006,3 +1006,59 @@ fn an_open_palette_follows_the_keymap_and_the_book() {
     window.simulate_keystroke("delete");
     assert!(window.read(|view, _| view.palette_open()));
 }
+
+/// A host that runs every command the reader does not.
+struct Hosts(Rc<RefCell<Vec<Invocation>>>);
+
+impl CommandHost for Hosts {
+    fn runs(&self, id: CommandId) -> bool {
+        !reader_runs(id)
+    }
+
+    fn describe(&self, _: WindowId, _: &mut ReaderState, _: &App) {}
+
+    fn run(&self, invocation: Invocation, _: AnyWindowHandle, _: &mut App) {
+        self.0.borrow_mut().push(invocation);
+    }
+}
+
+#[test]
+fn a_shortcut_the_reader_does_not_own_reaches_the_application_host() {
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    let mut app = TestApp::new();
+    app.update(|cx| install_command_host(Hosts(ran.clone()), cx));
+    let mut window = open(&mut app, ReaderOptions::default(), false);
+    let keymap = lt_input::Keymap::preset(Preset::default()).unwrap();
+    let mut expected = Vec::new();
+    for slot in keymap.slots() {
+        for assignment in keymap.assignments(slot) {
+            let binding = keymap.lookup(&assignment.trigger).unwrap();
+            if binding.slot == slot && !reader_runs(slot.command) {
+                expected.push(binding.invocation);
+                assert!(
+                    window.update(|view, window, cx| {
+                        view.dispatch_registered(binding.invocation, window, cx)
+                    }),
+                    "{} has a shortcut nothing runs",
+                    slot.command
+                );
+            }
+        }
+    }
+    settle(&mut app, &mut window);
+    // Closing the application is the one hosted command with no shortcut.
+    let ids: Vec<_> = expected.iter().map(|invocation| invocation.id()).collect();
+    assert_eq!(
+        ids,
+        [
+            CommandId::OpenBook,
+            CommandId::ReloadBook,
+            CommandId::CloseBook,
+            CommandId::PreviousBook,
+            CommandId::NextBook,
+            CommandId::ParentBook,
+            CommandId::BookmarkToggle,
+        ]
+    );
+    assert_eq!(*ran.borrow(), expected);
+}

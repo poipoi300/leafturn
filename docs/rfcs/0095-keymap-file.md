@@ -106,10 +106,11 @@ on a changed row returns it to the preset's triggers; when another command
 has taken one of them, the status says which. Reset all returns every
 command to the preset and leaves the file with only the preset.
 
-The page lists commands that the reader does not yet run from the keymap,
-such as the book and page-mode commands, with their preset shortcuts; some of
-them answer to fixed keys outside it. Routing them is
-[#125](https://github.com/poipoi300/leafturn/issues/125).
+Every command the page lists runs from the keymap: the reader runs the
+page, page-mode and panel commands, and hands the book, bookmark and
+application commands to the application, which acts on that reader's window.
+Opening a folder has no command, so Ctrl+Shift+O (Cmd+Shift+O on macOS) is the
+one fixed key left.
 
 Every accepted change applies to every open reader at once and is written to
 `keymap.toml` off the UI thread, the latest of a burst once. The page is
