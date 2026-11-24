@@ -6,7 +6,7 @@ use lt_core::{
     book_setting::BookSetting,
     geom::{Affine, Point, Rect},
     page_order::{PageHandle, PageRequest},
-    pan_zoom::{Geometry, Glide, PanZoom, ViewContext, WheelNotches},
+    pan_zoom::{Geometry, Glide, PanZoom, ViewContext},
     reading::Turn,
     spread::{PagePlacement, PagePortion},
     stretch::FittedPage,
@@ -35,14 +35,6 @@ struct Placed {
     canvas: Rect,
 }
 
-/// Which mouse buttons are held, for wheel chords.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Buttons {
-    pub left: bool,
-    pub right: bool,
-    pub middle: bool,
-}
-
 pub(super) struct Transforms {
     pub preferences: TransformPreferences,
     pub manual: ViewTransform,
@@ -64,8 +56,6 @@ pub(super) struct Transforms {
     pub glide: Glide,
     /// How far an incoming frame still has to slide.
     pub slide: Glide,
-    pub wheel: WheelNotches,
-    pub buttons: Buttons,
     /// A scroll asked for a turn that has not been published yet. Until it
     /// is, the visible frame is the one that ended, so nothing scrolls it.
     pub awaiting_turn: bool,
@@ -93,8 +83,6 @@ impl Transforms {
             canvas: None,
             glide: Glide::default(),
             slide: Glide::default(),
-            wheel: WheelNotches::default(),
-            buttons: Buttons::default(),
             awaiting_turn: false,
             snap_pending: false,
             placed: None,

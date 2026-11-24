@@ -20,4 +20,4 @@ pub mod wheel;
 
 pub use activation::{ActivationError, ActivationQueue, OpenRequest, OpenSource, parse_activation};
 pub use open::OpenError;
-pub use wheel::wheel_scroll_lines;
+pub use wheel::{wheel_scroll_chars, wheel_scroll_lines};

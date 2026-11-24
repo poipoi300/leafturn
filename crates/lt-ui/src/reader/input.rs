@@ -1,0 +1,382 @@
+//! Keys, mouse buttons and the wheel, as registered reader commands.
+//!
+//! The window system's events are reduced to chords, buttons and rotation and
+//! given to [`lt_input::InputRouter`], which applies the keymap, the presets
+//! and the reversal and wheel settings. What comes back is a registered
+//! command, and the reader runs it through the same dispatchers a palette or
+//! script would use.
+
+use gpui_kit::{
+    Context, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, ScrollDelta, ScrollEvent, Window,
+};
+use lt_command::{Argument, CommandId, Invocation, TurnDirection};
+use lt_core::{reading::Turn, spread::TurnUnit, stretch::StretchCycle};
+use lt_input::{Button, Chord, InputRouter, Outcome, Scene, mouse::Point};
+
+use super::{Command, ReaderView};
+
+/// A wheel notch is 120 rotation units. Wayland and X11 report a notch as
+/// three lines, Windows as the user's scroll-lines setting, and a pixel delta
+/// counts as one unit per pixel.
+const UNITS_PER_LINE: f64 = 40.0;
+
+/// One notch's rotation, which the wheel counter completes a notch at.
+#[cfg(test)]
+const NOTCH_UNITS: f64 = 120.0;
+
+/// Which of a scroll event's two axes to read.
+#[derive(Clone, Copy)]
+enum Axis {
+    Vertical,
+    Horizontal,
+}
+
+/// Wheel rotation in 120-unit notches' worth of units, positive for a wheel
+/// turned away from the user (WheelUp).
+///
+/// `setting` is the lines a notch scrolls under the user's setting where the
+/// platform multiplies by it before GPUI reports the event, which this
+/// undoes: a fractional notch from a high-resolution wheel then accumulates
+/// like NeeView's raw rotation. Elsewhere a notch is three lines.
+pub(super) fn wheel_units(delta: ScrollDelta, setting: Option<u32>) -> f64 {
+    axis_units(delta, setting, Axis::Vertical)
+}
+
+/// The tilt wheel's rotation, positive for a tilt to the right as Windows
+/// reports it. GPUI reports content moving right, which is a tilt left, as
+/// positive, so the sign flips.
+pub(super) fn tilt_units(delta: ScrollDelta, setting: Option<u32>) -> f64 {
+    -axis_units(delta, setting, Axis::Horizontal)
+}
+
+fn axis_units(delta: ScrollDelta, setting: Option<u32>, axis: Axis) -> f64 {
+    let pick = |x: f32, y: f32| match axis {
+        Axis::Vertical => y,
+        Axis::Horizontal => x,
+    };
+    match (delta, setting) {
+        (ScrollDelta::Lines(lines), Some(setting)) => {
+            // A zero setting turns wheel scrolling off.
+            if setting == 0 {
+                0.0
+            } else {
+                f64::from(pick(lines.x, lines.y))
+                    * f64::from(lt_core::pan_zoom::WheelNotches::NOTCH)
+                    / f64::from(setting)
+            }
+        }
+        (ScrollDelta::Lines(lines), None) => f64::from(pick(lines.x, lines.y)) * UNITS_PER_LINE,
+        (ScrollDelta::Pixels(pixels), _) => {
+            f64::from(pick(f32::from(pixels.x), f32::from(pixels.y)))
+        }
+    }
+}
+
+/// The key modifiers as the input crate spells them.
+pub(super) fn modifiers(modifiers: Modifiers) -> lt_input::Modifiers {
+    lt_input::Modifiers {
+        ctrl: modifiers.control,
+        alt: modifiers.alt,
+        shift: modifiers.shift,
+        meta: modifiers.platform,
+    }
+}
+
+fn button(button: MouseButton) -> Option<Button> {
+    Some(match button {
+        MouseButton::Left => Button::Left,
+        MouseButton::Right => Button::Right,
+        MouseButton::Middle => Button::Middle,
+        MouseButton::Navigate(NavigationDirection::Back) => Button::Back,
+        MouseButton::Navigate(NavigationDirection::Forward) => Button::Forward,
+    })
+}
+
+fn point(position: gpui_kit::Point<gpui_kit::Pixels>) -> Point {
+    Point {
+        x: f64::from(f32::from(position.x)),
+        y: f64::from(f32::from(position.y)),
+    }
+}
+
+impl ReaderView {
+    /// Tells the reader that `handle` belongs to a text field in its window.
+    /// While one has focus it owns typing, navigation and the mouse, and no
+    /// viewer binding runs.
+    pub fn track_text_input(&mut self, handle: gpui_kit::FocusHandle) {
+        self.text_inputs.push(handle);
+    }
+
+    /// The router that decides what input means, for reading its keymap.
+    pub fn input(&self) -> &InputRouter {
+        &self.input
+    }
+
+    /// Whether a text field in the window has focus.
+    pub(super) fn typing(&self, window: &Window) -> bool {
+        self.scene(window).context == lt_input::Context::TextInput
+    }
+
+    fn scene(&self, window: &Window) -> Scene {
+        Scene {
+            context: if self
+                .text_inputs
+                .iter()
+                .any(|handle| handle.is_focused(window))
+            {
+                lt_input::Context::TextInput
+            } else {
+                lt_input::Context::Viewer
+            },
+            book: self.transforms.book.read_order,
+            at: self.transforms.now(),
+        }
+    }
+
+    /// Runs what the router decided. Returns whether the event is used up.
+    fn apply_input(
+        &mut self,
+        outcome: Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match outcome {
+            Outcome::Run { invocation, times } => {
+                // A wheel that completed no notch still ran a binding.
+                let mut handled = times == 0;
+                for _ in 0..times {
+                    handled |= self.dispatch_registered(invocation, window, cx);
+                }
+                handled
+            }
+            Outcome::Held | Outcome::AccessKey => true,
+            Outcome::Captured | Outcome::Unbound => false,
+        }
+    }
+
+    /// Hands a registered command to the dispatcher that owns it. Returns
+    /// whether the reader ran it.
+    pub fn dispatch_registered(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use CommandId::{
+            ActualSize, CycleStretch, FillWindow, FirstPage, FitToArea, FitToHeight, FitToWidth,
+            FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage, NextOnePage, NextPage,
+            NextScrollPage, OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage,
+            PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight,
+            SetBackground, SortPagesByEntry, SortPagesByName, TogglePageList, TogglePageSort,
+            ZoomIn, ZoomOut,
+        };
+        match command.id() {
+            PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
+            | FirstPage | LastPage => self.dispatch_turn(command, window, cx),
+            PanView | ZoomIn | ZoomOut | ResetView | NextScrollPage | PreviousScrollPage => {
+                self.dispatch_view(command, window, cx)
+            }
+            RotateLeft | RotateRight | FlipHorizontal | FlipVertical => {
+                self.dispatch_transform(command, window, cx)
+            }
+            CycleStretch => {
+                // The reader's configured cycle stands in for the registry's
+                // default one.
+                let command =
+                    if command.argument() == Some(Argument::StretchCycle(StretchCycle::ALL)) {
+                        CycleStretch
+                            .spec()
+                            .invocation(Some(Argument::StretchCycle(self.sizing.preferences.cycle)))
+                            .expect("the cycle takes a cycle")
+                    } else {
+                        command
+                    };
+                self.dispatch_stretch(command, cx)
+            }
+            ActualSize | FitToWindow | FillWindow | FitToArea | FitToHeight | FitToWidth
+            | RefitView => self.dispatch_stretch(command, cx),
+            TogglePageSort | SortPagesByEntry | SortPagesByName => {
+                self.dispatch_sort(command, window, cx)
+            }
+            TogglePageList => self.dispatch_page_list(command, window, cx),
+            JumpPage => self.dispatch_jump(command, window, cx),
+            SetBackground => self.dispatch_background(command, cx),
+            OpenSettings => self.dispatch_settings(command, window, cx),
+            _ => false,
+        }
+    }
+
+    /// Queues a registered page turn or jump to an end of the book.
+    pub fn dispatch_turn(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let order = self.transforms.book.read_order;
+        let (turn, unit) = match command.id() {
+            CommandId::PreviousPage => (Turn::Previous, self.turn_unit),
+            CommandId::NextPage => (Turn::Next, self.turn_unit),
+            CommandId::PreviousOnePage => (Turn::Previous, TurnUnit::Page),
+            CommandId::NextOnePage => (Turn::Next, TurnUnit::Page),
+            // The screen edge decides which way these go in this book.
+            CommandId::PageLeft | CommandId::PageRight => {
+                let direction = if command.id() == CommandId::PageLeft {
+                    TurnDirection::Left
+                } else {
+                    TurnDirection::Right
+                };
+                let turn = if direction.is_forward(order) {
+                    Turn::Next
+                } else {
+                    Turn::Previous
+                };
+                (turn, self.turn_unit)
+            }
+            CommandId::FirstPage | CommandId::LastPage => {
+                let Some((_, count)) = self.frame else {
+                    return false;
+                };
+                let index = if command.id() == CommandId::FirstPage {
+                    0
+                } else {
+                    count.get() - 1
+                };
+                self.queue_navigation(Command::Jump(index, None), window, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        self.queue_navigation(Command::Turn(turn, unit), window, cx);
+        true
+    }
+
+    /// A key went down: the keymap decides, and keys it does not bind fall
+    /// through to the reader's other handlers. Returns whether it was used up.
+    pub(super) fn keymap_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Ok(chord) =
+            Chord::from_event(modifiers(event.keystroke.modifiers), &event.keystroke.key)
+        else {
+            return false;
+        };
+        let scene = self.scene(window);
+        let outcome = self.input.key(scene, chord, event.is_held);
+        self.apply_input(outcome, window, cx)
+    }
+
+    pub(super) fn button_pressed(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(button) = button(event.button) else {
+            return;
+        };
+        let scene = self.scene(window);
+        if scene.context == lt_input::Context::Viewer {
+            // A click on the page puts the keyboard there, as NeeView does.
+            self.focus.focus(window, cx);
+        }
+        let outcome = self.input.press(
+            scene,
+            button,
+            point(event.position),
+            modifiers(event.modifiers),
+            event.click_count,
+        );
+        if self.apply_input(outcome, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn button_released(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(button) = button(event.button) else {
+            return;
+        };
+        let scene = self.scene(window);
+        let outcome = self
+            .input
+            .release(scene, button, modifiers(event.modifiers));
+        if self.apply_input(outcome, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// A button came up with the pointer off the page.
+    pub(super) fn button_released_away(
+        &mut self,
+        event: &MouseUpEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if let Some(button) = button(event.button) {
+            self.input.release_elsewhere(button);
+        }
+    }
+
+    pub(super) fn pointer_moved(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.input.moved(point(event.position));
+    }
+
+    /// The wheel: each axis is a trigger of its own, and what is bound to it
+    /// runs once per notch. A turn nothing is bound to belongs to someone else.
+    pub(super) fn scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scene = self.scene(window);
+        let setting = lt_platform::wheel_scroll_lines();
+        let tilt_setting = lt_platform::wheel_scroll_chars();
+        let modifiers = modifiers(event.modifiers);
+        let mut handled = false;
+        for (horizontal, units) in [
+            (false, wheel_units(event.delta, setting)),
+            (true, tilt_units(event.delta, tilt_setting)),
+        ] {
+            if units != 0.0 {
+                let outcome = self.input.wheel(scene, modifiers, horizontal, units);
+                handled |= self.apply_input(outcome, window, cx);
+            }
+        }
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Runs the default wheel binding for `notches`, positive for WheelUp.
+    #[cfg(test)]
+    pub(super) fn wheel_notches(
+        &mut self,
+        notches: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scene = self.scene(window);
+        let outcome = self.input.wheel(
+            scene,
+            lt_input::Modifiers::default(),
+            false,
+            f64::from(notches) * NOTCH_UNITS,
+        );
+        self.apply_input(outcome, window, cx);
+    }
+}

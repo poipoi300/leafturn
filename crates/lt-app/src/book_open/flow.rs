@@ -594,7 +594,7 @@ mod tests {
         );
         let window = windows(app).pop().unwrap();
         activate(app, window);
-        app.simulate_keystrokes(window.into(), "right");
+        app.simulate_keystrokes(window.into(), "pagedown");
         settle(app, window);
         let page_two = title(app, window);
         assert!(page_two.ends_with(" — chapter/page 2.PNG"), "{page_two}");

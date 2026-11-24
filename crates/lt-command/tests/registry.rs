@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lt_command::{
     Argument, ArgumentError, ArgumentKind, Availability, Background, BookState, Checked, CommandId,
     DeferredPhase, Direction, DisabledReason, Disposition, InputScheme, LegacyName,
-    LegacyResolution, LineBreakStop, NameError, OsdPolicy, ParameterSchema, ReaderState,
+    LegacyResolution, LineBreakStop, NameError, OsdPolicy, ParameterSchema, Preset, ReaderState,
     RetiredAlias, ScriptEvent, ScrollPattern, Stretch, ToggleMode, TurnDirection, WindowState,
     resolve_neeview,
 };
@@ -396,10 +396,13 @@ fn reading_command_roster_uses_unique_typed_ids() {
             "{dotted}"
         );
 
-        for shortcut in spec.default_shortcuts() {
-            for trigger in shortcut.shortcut.split(',') {
-                assert_eq!(shortcuts.insert(trigger, spec.id), None, "{trigger}");
-            }
+        for shortcut in spec.preset_shortcuts(Preset::default()) {
+            assert_eq!(
+                shortcuts.insert(shortcut.trigger.clone(), spec.id),
+                None,
+                "{}",
+                shortcut.trigger
+            );
             assert!(spec.invocation(shortcut.argument).is_ok(), "{dotted}");
         }
 
@@ -824,9 +827,9 @@ fn bookmark_command_is_disabled_without_a_book() {
 
     // The normal binding and the upstream name reach the same command, so a
     // shortcut and the palette both act on whichever book is open.
-    let shortcuts: Vec<_> = spec.default_shortcuts().collect();
+    let shortcuts = spec.preset_shortcuts(Preset::default());
     assert_eq!(shortcuts.len(), 1);
-    assert_eq!(shortcuts[0].shortcut, "Ctrl+D");
+    assert_eq!(shortcuts[0].trigger, "Ctrl+D");
     assert_eq!(spec.aliases().collect::<Vec<_>>(), ["ToggleBookmark"]);
     let LegacyResolution::Command {
         base: LegacyName::Registered { id, .. },
