@@ -193,7 +193,7 @@ mod tests {
             hole_len: 3 << 30,
             holes: 2,
         };
-        if !sparse::supports_sparse_files(dir.path()).unwrap() {
+        if !sparse::sparse_supported_for_test(dir.path()) {
             return;
         }
         write_sparse_zip64(&path, &params).unwrap();
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn tiny_scale_zip_4gib_offsets_allocates_bounded_bytes_on_sparse_volumes() {
         let dir = ScratchDir::new("sparse-tiny");
-        if !sparse::supports_sparse_files(dir.path()).unwrap() {
+        if !sparse::sparse_supported_for_test(dir.path()) {
             return;
         }
         let path = dir.path().join("zip-4gib-offsets.zip");

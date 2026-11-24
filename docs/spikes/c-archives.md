@@ -101,8 +101,10 @@ what returned `EINVAL`. With the default parallel test runner four of the tests 
 `zip-4gib-offsets` sparse (`st_blocks` equal to the apparent size), so each tiny-scale generation
 writes 4.1 GiB, and five tests did so at once on a volume that was 98% full with 21 GiB free. That
 the error was a full volume reported as `EINVAL` is the likeliest cause and was not confirmed
-(proving it would have meant filling the volume). The 4 GiB cost on volumes without sparse files is
-a separate defect, tracked in issue #113.
+(proving it would have meant filling the volume). Issue #113 resolved that cost: `write_sparse_zip64`
+now marks the file sparse on Windows (`FSCTL_SET_SPARSE`) and probes the target directory first,
+refusing with `Unsupported` on volumes that cannot keep holes sparse, while tiny-scale scenario tests
+only generate the fixtures they read.
 
 **Tools present on this machine:** `7z`/`7za`/`7zr` 7-Zip 26.06 (reads and writes 7z, ZIP, TAR and
 reads RAR/RAR5/LZH), `bsdtar` 3.8.11, `unzip`, `xz`, `zstd`, `dotnet` 10.0.114. **Missing:** `rar`,

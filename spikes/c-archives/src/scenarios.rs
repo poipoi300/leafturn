@@ -1042,7 +1042,7 @@ mod tests {
         }
         let deflated = go(&store, &["nested", "sevenz-rust2", "3", "spool", "500"]);
         assert!(deflated["far_out_bytes"].as_u64().unwrap() > 0);
-        if crate::fixtures::sparse::supports_sparse_files(&store.root).unwrap() {
+        if crate::fixtures::sparse::sparse_supported_for_test(&store.root) {
             generate("zip-4gib-offsets", &store, Scale::Tiny, None).unwrap();
             let tail = go(
                 &store,

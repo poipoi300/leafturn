@@ -10,11 +10,15 @@
 use super::hostname;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Length of the hole written by [`supports_sparse_files`] to test a volume.
-pub const PROBE_HOLE_LEN: u64 = 1 << 20;
+///
+/// 4 MiB is small enough to write quickly even on a non-sparse volume while
+/// keeping `PROBE_HOLE_LEN / 2` (2 MiB) well above large allocation units such
+/// as NTFS 64 KiB sparse units or ZFS 1 MiB records.
+pub const PROBE_HOLE_LEN: u64 = 4 << 20;
 
 /// Upper bound on disk bytes a sparse multi-GiB fixture may allocate on a
 /// sparse-capable volume. Real member data plus ZIP headers are ~65 KiB; 4 MiB
@@ -26,7 +30,7 @@ pub const MAX_SPARSE_ALLOCATED_BYTES: u64 = 4 << 20;
 /// Whether a file with a `hole_len`-byte hole kept it sparse on disk.
 ///
 /// A sparse-capable filesystem allocates at most a few blocks for a single
-/// trailing byte after a 1 MiB hole, whereas a non-sparse volume materialises
+/// trailing byte after a 4 MiB hole, whereas a non-sparse volume materialises
 /// at least `hole_len` bytes.
 pub fn is_sparse_allocation(allocated: u64, hole_len: u64) -> bool {
     hole_len > 0 && allocated < hole_len / 2
@@ -36,10 +40,13 @@ pub fn is_sparse_allocation(allocated: u64, hole_len: u64) -> bool {
 ///
 /// # Errors
 ///
-/// The Win32 error when the underlying volume refuses `FSCTL_SET_SPARSE`.
+/// [`io::ErrorKind::Unsupported`] when the underlying volume refuses
+/// `FSCTL_SET_SPARSE` (`ERROR_INVALID_FUNCTION` or `ERROR_NOT_SUPPORTED`), or
+/// any other Win32 error from `DeviceIoControl`.
 #[cfg(windows)]
 pub fn mark_sparse(file: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 
@@ -60,7 +67,14 @@ pub fn mark_sparse(file: &File) -> io::Result<()> {
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        let raw = error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok());
+        if matches!(raw, Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, error));
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -133,27 +147,23 @@ impl Drop for RemoveOnDrop<'_> {
     }
 }
 
-/// Probes whether a file created in `dir` keeps a [`PROBE_HOLE_LEN`] hole sparse.
-///
-/// Creates and removes a temporary probe file inside `dir`.
-///
-/// # Errors
-///
-/// Any IO error from creating, seeking, writing or statting the probe file.
-pub fn supports_sparse_files(dir: &Path) -> io::Result<bool> {
+fn unique_probe_path(dir: &Path, label: &str) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
-    let probe = hostname::join(
+    hostname::join(
         dir,
-        &format!(
-            "lt-spike-c-sparse-probe-{}-{unique}.tmp",
-            std::process::id()
-        ),
-    )?;
+        &format!("lt-spike-c-{label}-{}-{unique}.tmp", std::process::id()),
+    )
+}
+
+fn probe_sparse_in(dir: &Path, mark: impl FnOnce(&File) -> io::Result<()>) -> io::Result<bool> {
+    let probe = unique_probe_path(dir, "sparse-probe")?;
     let _cleanup = RemoveOnDrop(&probe);
     let mut file = File::create(&probe)?;
-    if mark_sparse(&file).is_err() {
-        return Ok(false);
+    match mark(&file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => return Ok(false),
+        Err(error) => return Err(error),
     }
     file.seek(SeekFrom::Start(PROBE_HOLE_LEN))?;
     file.write_all(&[1])?;
@@ -161,6 +171,88 @@ pub fn supports_sparse_files(dir: &Path) -> io::Result<bool> {
     drop(file);
     let allocated = allocated_bytes(&probe)?;
     Ok(is_sparse_allocation(allocated, PROBE_HOLE_LEN))
+}
+
+/// Probes whether a file created in `dir` keeps a [`PROBE_HOLE_LEN`] hole sparse.
+///
+/// Creates and removes a temporary probe file inside `dir`.
+///
+/// # Errors
+///
+/// Any IO error from creating, marking, seeking, writing or statting the probe
+/// file (except `Unsupported` from [`mark_sparse`], which reports `Ok(false)`).
+pub fn supports_sparse_files(dir: &Path) -> io::Result<bool> {
+    probe_sparse_in(dir, mark_sparse)
+}
+
+#[cfg(test)]
+fn is_known_sparse_linux_fs(fs: &str) -> bool {
+    matches!(
+        fs,
+        "ext4" | "ext3" | "ext2" | "tmpfs" | "xfs" | "btrfs" | "f2fs" | "zfs"
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn volume_expects_sparse(dir: &Path) -> bool {
+    let resolved = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    std::fs::read_to_string("/proc/mounts")
+        .ok()
+        .and_then(|mounts| crate::environment::mount_of(&mounts, &resolved))
+        .is_some_and(|(_, fs, _)| is_known_sparse_linux_fs(&fs))
+}
+
+#[cfg(all(test, windows))]
+fn volume_expects_sparse(dir: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+
+    const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x0000_0040;
+    let Ok(probe) = unique_probe_path(dir, "vol-flags") else {
+        return false;
+    };
+    let _cleanup = RemoveOnDrop(&probe);
+    let Ok(file) = File::create(&probe) else {
+        return false;
+    };
+    let mut flags = 0_u32;
+    // SAFETY: `file` owns the handle; NULL buffers with zero lengths ask Win32
+    // to fill only `flags`.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    ok != 0 && (flags & FILE_SUPPORTS_SPARSE_FILES) != 0
+}
+
+#[cfg(all(test, not(any(target_os = "linux", windows))))]
+fn volume_expects_sparse(_dir: &Path) -> bool {
+    std::env::var_os("CI").is_some()
+}
+
+/// Probes `dir` for sparse-file support in tests, failing loudly when a volume
+/// known to support sparse files (ext4/tmpfs/xfs/btrfs/f2fs/zfs on Linux,
+/// NTFS/ReFS with `FILE_SUPPORTS_SPARSE_FILES` on Windows, macOS CI, or
+/// `LT_REQUIRE_SPARSE`) reports false so a broken probe or `FSCTL_SET_SPARSE`
+/// cannot silently skip the regression tests.
+#[cfg(test)]
+pub(crate) fn sparse_supported_for_test(dir: &Path) -> bool {
+    let supported = supports_sparse_files(dir).unwrap();
+    let required = std::env::var_os("LT_REQUIRE_SPARSE").is_some() || volume_expects_sparse(dir);
+    assert!(
+        supported || !required,
+        "sparse probe returned false on a sparse-capable volume: {}",
+        dir.display()
+    );
+    supported
 }
 
 #[cfg(test)]
@@ -174,9 +266,20 @@ mod tests {
         assert!(is_sparse_allocation(0, PROBE_HOLE_LEN));
         assert!(is_sparse_allocation(4096, PROBE_HOLE_LEN));
         assert!(is_sparse_allocation(65_536, PROBE_HOLE_LEN));
+        assert!(is_sparse_allocation(1 << 20, PROBE_HOLE_LEN));
         assert!(!is_sparse_allocation(PROBE_HOLE_LEN / 2, PROBE_HOLE_LEN));
         assert!(!is_sparse_allocation(PROBE_HOLE_LEN, PROBE_HOLE_LEN));
         assert!(!is_sparse_allocation(0, 0));
+    }
+
+    #[test]
+    fn known_sparse_linux_filesystems_exclude_non_sparse_mounts() {
+        for fs in ["ext4", "tmpfs", "xfs", "btrfs", "zfs"] {
+            assert!(is_known_sparse_linux_fs(fs), "{fs}");
+        }
+        for fs in ["ntfs3", "vfat", "exfat", "msdos"] {
+            assert!(!is_known_sparse_linux_fs(fs), "{fs}");
+        }
     }
 
     #[test]
@@ -186,6 +289,22 @@ mod tests {
             parent_dir(Path::new("fixtures/sparse.zip")),
             Path::new("fixtures")
         );
+    }
+
+    #[test]
+    fn probe_distinguishes_unsupported_from_other_marker_errors_and_cleans_up() {
+        let dir = ScratchDir::new("sparse-marker");
+        let unsupported = probe_sparse_in(dir.path(), |_| {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no sparse"))
+        })
+        .unwrap();
+        assert!(!unsupported);
+        let denied = probe_sparse_in(dir.path(), |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -207,7 +326,7 @@ mod tests {
             io::ErrorKind::NotFound
         );
 
-        let _supported = supports_sparse_files(dir.path()).unwrap();
+        let _supported = sparse_supported_for_test(dir.path());
         let remaining: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

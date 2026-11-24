@@ -508,7 +508,7 @@ mod tests {
         let store = Store {
             root: dir.path().to_path_buf(),
         };
-        let sparse_ok = super::super::sparse::supports_sparse_files(&store.root).unwrap();
+        let sparse_ok = super::super::sparse::sparse_supported_for_test(&store.root);
         let active: Vec<&str> = IDS
             .iter()
             .copied()
