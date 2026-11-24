@@ -19797,7 +19797,7 @@ tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`PageListPanel` can be shown, hidden, docked on either side and floated, and keeps its place in the saved layout under that key. The reader MVP uses a pinned, virtualized list. The Windows selection and reveal replay remains pending."
-tests = ["test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns", "test:lt-ui::a_large_page_list_only_requests_viewport_rows_and_leaves_decoding_idle"]
+tests = ["test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns", "test:lt-ui::a_large_page_list_only_requests_viewport_rows_and_leaves_decoding_idle", "test:lt-ui::page_list_row_states_resolve_from_theme_tokens"]
 
 [rows.defaults]
 

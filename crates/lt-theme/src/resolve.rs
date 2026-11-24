@@ -121,6 +121,11 @@ pub(crate) fn variant(variant: &Object) -> Result<ReaderTheme, String> {
             kit_color("background", bg)?,
             json!("$viewer.background"),
             kit_color("foreground", fg)?,
+            json!("$osd.foreground / 0.12"),
+            json!("$osd.foreground"),
+            json!("$osd.foreground"),
+            json!("$osd.foreground / 0.08"),
+            json!("$osd.foreground / 0.14"),
         ],
         |v| color::parse(v.as_str()?),
         Some(color::opacity),
@@ -165,18 +170,29 @@ pub(crate) fn variant(variant: &Object) -> Result<ReaderTheme, String> {
         lengths,
         durations,
     };
+    // WCAG 1.4.3 for text, and 1.4.11 for the marks that identify the current
+    // and keyboard-focused list rows. The defaults reuse the text colour, so
+    // they pass whenever the text does.
+    let lints = [
+        (ColorToken::OsdForeground, 4.5),
+        (ColorToken::ListCurrentIndicator, 3.0),
+        (ColorToken::ListFocusBorder, 3.0),
+    ];
     for mode in [
         BackgroundMode::Themed,
         BackgroundMode::Black,
         BackgroundMode::White,
     ] {
         let background = theme.osd_background(mode);
-        let foreground = color::over(theme.color(ColorToken::OsdForeground), background);
-        let ratio = color::contrast(foreground, background);
-        if ratio < 4.5 {
-            return Err(format!(
-                "osd.foreground / osd.background contrast on {mode:?} is {ratio:.2}:1 (requires 4.5:1)"
-            ));
+        for (token, minimum) in lints {
+            let foreground = color::over(theme.color(token), background);
+            let ratio = color::contrast(foreground, background);
+            if ratio < minimum {
+                return Err(format!(
+                    "{} / osd.background contrast on {mode:?} is {ratio:.2}:1 (requires {minimum}:1)",
+                    ColorToken::KEYS[token as usize]
+                ));
+            }
         }
     }
     Ok(theme)

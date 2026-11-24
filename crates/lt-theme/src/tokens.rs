@@ -24,7 +24,17 @@ tokens! {
         /// Surface behind status text.
         OsdBackground => "osd.background",
         /// Status text.
-        OsdForeground => "osd.foreground"
+        OsdForeground => "osd.foreground",
+        /// Fill of the list row for the current page.
+        ListCurrentBackground => "list.current.background",
+        /// Solid mark beside the current page's row.
+        ListCurrentIndicator => "list.current.indicator",
+        /// Outline of the list row under the keyboard cursor.
+        ListFocusBorder => "list.focus.border",
+        /// Fill of a list row under the pointer.
+        ListHoverBackground => "list.hover.background",
+        /// Fill of a list row while the pointer presses it.
+        ListPressedBackground => "list.pressed.background"
     }
 }
 tokens! {
@@ -104,8 +114,18 @@ impl Default for ReaderTheme {
     /// Leafturn's built-in reader palette, available before a file is loaded.
     fn default() -> Self {
         let canvas = [0x12, 0x14, 0x17, 255];
+        let ink = |alpha| [0xe6, 0xe9, 0xec, alpha];
         Self {
-            colors: [canvas, canvas, [0xe6, 0xe9, 0xec, 255]],
+            colors: [
+                canvas,
+                canvas,
+                ink(255),
+                ink(31),
+                ink(255),
+                ink(255),
+                ink(20),
+                ink(36),
+            ],
             lengths: [8.0],
             durations: [Duration::from_millis(120), Duration::ZERO],
         }

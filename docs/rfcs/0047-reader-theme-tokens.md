@@ -22,6 +22,8 @@ Comments and whitespace are outside the data contract.
 | `motion.transition` | integer milliseconds | 120 |
 | `motion.reduced` | integer milliseconds | 0, the only accepted value |
 
+[RFC 92](0092-list-row-state-tokens.md) adds the `list.*` row state tokens.
+
 An omitted Kit field inherits its mode's built-in background or foreground.
 An absent mode means light, as in Kit. A reader explicitly set to NeeView
 `BackgroundType.Black` or `White` always paints opaque black or white.

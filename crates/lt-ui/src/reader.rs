@@ -1536,7 +1536,13 @@ impl Render for ReaderView {
                     .children(self.sort_button(ink, cx))
                     .children(self.page_list.button(ink, cx)),
             )
-            .children(self.page_list.render(ink, appearance.surface(), window, cx))
+            .children(self.page_list.render(
+                ink,
+                appearance.surface(),
+                page_list::RowColors::new(&appearance.theme),
+                window,
+                cx,
+            ))
     }
 }
 
