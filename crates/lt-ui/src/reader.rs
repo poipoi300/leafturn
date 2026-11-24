@@ -868,6 +868,17 @@ impl ReaderView {
         self.appearance.source()
     }
 
+    /// The watched theme file the toggle offers, whichever theme is active.
+    #[must_use]
+    pub fn theme_file(&self) -> Option<&std::path::Path> {
+        self.appearance.file()
+    }
+
+    /// Offers a theme file in the toggle without leaving the current theme.
+    pub fn attach_theme_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.appearance.attach_file(path, cx);
+    }
+
     /// Dispatch a registered black or white canvas command.
     pub fn dispatch_background(&mut self, command: Invocation, cx: &mut Context<Self>) -> bool {
         let handled = self.appearance.run_background_command(command);

@@ -110,9 +110,13 @@ impl ReaderLaunch {
             let (book, previous) = reader.release_book(window, cx);
             self.settings.current_book = book;
             self.theme = reader.theme_source();
+            let theme_file = reader.theme_file().map(Path::to_path_buf);
             window.replace_root(cx, |window, cx| {
                 let mut next = self.reader(path, window, cx);
                 next.inherit_book_transform(previous);
+                if let Some(file) = theme_file {
+                    next.attach_theme_file(file, cx);
+                }
                 next
             });
         })
@@ -296,6 +300,59 @@ IsKeepAngleBooks = true
 
         assert_eq!(launch_with(&["--theme", "light"]).theme, ThemeSource::Light);
         assert_eq!(launch_with(&["--safe-theme"]).theme, ThemeSource::Safe);
+    }
+
+    #[test]
+    fn a_replacement_book_keeps_the_theme_file_in_the_toggle() {
+        let directory = tempfile::tempdir().unwrap();
+        let theme = directory.path().join("reader.json");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../lt-ui/data/reader-themes.json"),
+            &theme,
+        )
+        .unwrap();
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--theme-file".as_ref(),
+                theme.as_os_str(),
+                "book.cbz".as_ref(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(source.clone(), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        let press = |app: &mut gpui_kit::TestAppContext, keys| {
+            app.update_window(window.into(), |_, window, cx| {
+                window.activate_window();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            app.simulate_keystrokes(window.into(), keys);
+            app.run_until_parked();
+        };
+        press(&mut app, "t");
+        app.update(|cx| launch.clone().replace(source.clone(), window, cx))
+            .unwrap();
+        app.run_until_parked();
+        app.update(|cx| {
+            let reader = window.read(cx).unwrap();
+            assert_eq!(reader.theme_source(), ThemeSource::System);
+            assert_eq!(reader.theme_file(), Some(theme.as_path()));
+        });
+        press(&mut app, "t t t");
+        app.update(|cx| {
+            assert_eq!(
+                window.read(cx).unwrap().theme_source(),
+                ThemeSource::File(theme.clone())
+            );
+        });
     }
 
     #[test]

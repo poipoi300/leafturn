@@ -60,3 +60,56 @@ fn remember(file: &SettingsFile, theme: ThemeType) -> Result<(), String> {
     settings.theme = theme;
     file.save(&settings).map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use lt_settings::native::NativeSettings;
+
+    use super::*;
+
+    #[test]
+    fn choices_are_written_in_order_and_a_failed_write_keeps_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let file = SettingsFile::new(&path);
+        let app = gpui_kit::TestAppContext::single();
+        // Without --settings, choices go nowhere.
+        app.update(|cx| save(ThemeType::Light, cx));
+        app.run_until_parked();
+        assert!(!path.exists());
+
+        app.update(|cx| install(path.clone(), cx));
+        std::fs::write(&path, "schema_version = 99\n").unwrap();
+        app.update(|cx| save(ThemeType::Light, cx));
+        app.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "schema_version = 99\n"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        app.update(|cx| {
+            for theme in [ThemeType::Light, ThemeType::System, ThemeType::Dark] {
+                save(theme, cx);
+            }
+            save(ThemeType::System, cx);
+        });
+        app.run_until_parked();
+        assert_eq!(file.load().unwrap().settings().theme, ThemeType::System);
+
+        // Quitting closes the queue once it is written; later choices are dropped.
+        app.update(|cx| {
+            save(ThemeType::Light, cx);
+            cx.shutdown();
+            save(ThemeType::Dark, cx);
+        });
+        app.run_until_parked();
+        assert_eq!(
+            file.load().unwrap().settings(),
+            &NativeSettings {
+                theme: ThemeType::Light,
+                ..NativeSettings::default()
+            }
+        );
+    }
+}

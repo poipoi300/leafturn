@@ -8,9 +8,9 @@ use std::{
 
 use async_channel::{Receiver, Sender};
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Task, Toggled, Window,
+    AnyView, App, AppContext as _, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Task, Toggled, Window,
     WindowAppearance, div, px, rgba, svg,
 };
 use lt_command::{Argument, Background, CommandId, Invocation};
@@ -205,14 +205,24 @@ impl Appearance {
 
     /// The source that reopens the current choice, as when a book is replaced.
     pub fn source(&self) -> ThemeSource {
-        match (self.choice, &self.file) {
-            (Choice::System, _) => ThemeSource::System,
-            (Choice::Light, _) => ThemeSource::Light,
-            (Choice::Dark, _) => ThemeSource::Dark,
-            (Choice::Safe, _) => ThemeSource::Safe,
-            (Choice::File, Some(path)) => ThemeSource::File(path.clone()),
-            (Choice::File, None) => unreachable!("the File choice needs a theme file"),
+        match self.choice {
+            Choice::System => ThemeSource::System,
+            Choice::Light => ThemeSource::Light,
+            Choice::Dark => ThemeSource::Dark,
+            Choice::Safe => ThemeSource::Safe,
+            Choice::File => ThemeSource::File(self.file.clone().expect("File has a theme file")),
         }
+    }
+
+    /// The watched theme file `T` can return to, whichever choice is active.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// Offers a theme file in the toggle without selecting it.
+    pub fn attach_file(&mut self, path: PathBuf, cx: &mut Context<ReaderView>) {
+        self.file = Some(path);
+        cx.notify();
     }
 
     /// Moves to the next toolbar choice, as `T` does. Safe mode starts over.
@@ -239,11 +249,15 @@ impl Appearance {
 
     /// Records the OS appearance and restyles a reader that follows it.
     pub fn follow_os(&mut self, appearance: WindowAppearance, cx: &mut Context<ReaderView>) {
-        self.os_dark = is_dark(appearance);
+        if is_dark(appearance) == self.os_dark {
+            return;
+        }
+        self.os_dark = !self.os_dark;
         if self.choice == Choice::System {
             self.theme = built_in(Choice::System, self.os_dark).expect("system is bundled");
-            cx.notify();
         }
+        // The System tooltip names the OS appearance under any choice.
+        cx.notify();
     }
 
     fn select(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<ReaderView>) {
@@ -381,7 +395,16 @@ impl Appearance {
         }
     }
 
-    /// The tooltip for a theme choice.
+    /// The themed tooltip view for a theme choice.
+    pub(super) fn tip(&self, choice: Choice) -> Tip {
+        Tip {
+            text: self.tooltip(choice).into(),
+            ink: self.foreground(),
+            surface: self.surface(),
+        }
+    }
+
+    /// The tooltip text for a theme choice.
     pub(super) fn tooltip(&self, choice: Choice) -> String {
         match (choice, &self.file) {
             (Choice::System, _) => {
@@ -403,11 +426,7 @@ impl Appearance {
         let checked = self.choice == choice;
         let ink = self.foreground();
         let surface = self.surface();
-        let tip = Tip {
-            text: self.tooltip(choice).into(),
-            ink,
-            surface,
-        };
+        let tip = self.tip(choice);
         let segment = div()
             .id(choice.name())
             .track_focus(&self.theme_focus[index])
@@ -418,7 +437,7 @@ impl Appearance {
             } else {
                 Toggled::False
             })
-            .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
+            .tooltip(tooltip(tip))
             .cursor(CursorStyle::PointingHand)
             .size(px(30.0))
             .p(px(1.0))
@@ -452,9 +471,14 @@ impl Appearance {
     }
 }
 
+/// Builds a tooltip view for GPUI to show on hover.
+pub(super) fn tooltip(tip: Tip) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| cx.new(|_| tip.clone()).into()
+}
+
 #[derive(Clone)]
-struct Tip {
-    text: SharedString,
+pub(super) struct Tip {
+    pub(super) text: SharedString,
     ink: Hsla,
     surface: Hsla,
 }

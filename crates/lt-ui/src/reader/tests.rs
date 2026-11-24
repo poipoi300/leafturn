@@ -496,6 +496,7 @@ fn theme_toggle_offers_system_light_and_dark_with_accessible_names() {
     window.simulate_keystroke("ctrl-alt-shift-t");
     assert!(checked(theme_toggle(&mut window)).is_empty());
     assert!(chosen.borrow().is_empty());
+    window.read(|view, _| assert_eq!(view.theme_source(), ThemeSource::Safe));
     window.simulate_keystrokes("t t");
     assert_eq!(*chosen.borrow(), [ThemeType::System, ThemeType::Light]);
 
@@ -568,7 +569,8 @@ fn system_theme_follows_os_appearance_changes() {
         "following the OS is not a choice"
     );
 
-    // An explicit theme ignores the OS, and System picks up its latest state.
+    // An explicit theme ignores the OS, but the System tooltip still follows
+    // it, and System picks up its latest state.
     window.simulate_keystroke("t");
     os(&mut window, WindowAppearance::Light);
     window.read(|view, _| {
@@ -576,7 +578,19 @@ fn system_theme_follows_os_appearance_changes() {
         assert_eq!(canvas(view), light);
     });
     os(&mut window, WindowAppearance::Dark);
-    window.read(|view, _| assert_eq!(canvas(view), light));
+    os(&mut window, WindowAppearance::VibrantDark);
+    let tip = window.read(|view, _| {
+        assert_eq!(canvas(view), light);
+        view.appearance.tip(Choice::System)
+    });
+    assert_eq!(&*tip.text, "System theme · Follows the OS, now dark");
+    // The hover tooltip renders the same text on the reader's surface.
+    window.update(|_, window, cx| {
+        let view = theme::tooltip(tip.clone())(window, cx);
+        assert!(view.downcast::<theme::Tip>().is_ok());
+    });
+    let mut shown = app.open_window(move |_, _| tip);
+    shown.draw();
     window.simulate_keystrokes("t t");
     window.read(|view, _| {
         assert_eq!(view.appearance.choice, Choice::System);
