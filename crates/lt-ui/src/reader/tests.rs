@@ -5478,6 +5478,25 @@ mod transition {
     }
 
     #[test]
+    fn a_scheduled_jump_keeps_the_frame_for_the_move_like_a_turn() {
+        for command in [Command::Jump(2, None), Command::TogglePageMode] {
+            let mut app = TestApp::new();
+            let mut window = scheduled(
+                &mut app,
+                options(ReadOrder::LeftToRight, PageMoveType::Scroll, SECONDS),
+            );
+            let atlas = window.read(|view, _| view.visible_page(0).unwrap().atlas.clone());
+            window.update(|view, window, cx| {
+                view.queue_navigation(command, window, cx);
+            });
+            assert!(
+                atlas.borrow().resident_images() > 0,
+                "released at the command"
+            );
+        }
+    }
+
+    #[test]
     fn a_page_redrawn_from_its_preview_still_leaves_with_the_move() {
         let mut app = TestApp::new();
         let mut window = scheduled_book(

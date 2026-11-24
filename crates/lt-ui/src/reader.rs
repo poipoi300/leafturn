@@ -1371,6 +1371,8 @@ impl ReaderView {
                                 .then(drawn.view.source_to_device),
                                 ..drawn.view
                             },
+                            // Scaled preview pixels are not on the device grid.
+                            pixel_exact: false,
                             ..drawn
                         })
                     });
@@ -1595,15 +1597,14 @@ impl ReaderView {
             self.detailed = false;
         }
         if self.scheduled {
-            // A turn that will move the page keeps the frame's decoded tiles
-            // and atlas images for the frame it becomes while it leaves.
-            let keeps = matches!(command, Command::Turn(..))
-                && !self
-                    .transforms
-                    .preferences
-                    .page_move(self.transition(cx).is_zero())
-                    .1
-                    .is_zero();
+            // A command that will move the page keeps the frame's decoded
+            // tiles and atlas images for the frame it becomes while it leaves.
+            let keeps = !self
+                .transforms
+                .preferences
+                .page_move(self.transition(cx).is_zero())
+                .1
+                .is_zero();
             for page in self.visible.iter().flatten() {
                 if keeps {
                     page.model.update(cx, |model, _| model.hold_tiles());
