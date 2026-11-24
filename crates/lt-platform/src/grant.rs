@@ -92,6 +92,18 @@ pub enum Siblings {
     Declined,
 }
 
+/// What the first half of finding a picture's folder found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Begin {
+    /// The folder lists: open it.
+    Folder(PathBuf),
+    /// The sandbox hides the folder: ask the user to grant it.
+    Ask {
+        /// The folder to ask about.
+        directory: PathBuf,
+    },
+}
+
 /// The folders the user granted during this run.
 #[derive(Debug, Default)]
 pub struct Grants {
@@ -106,26 +118,25 @@ impl Grants {
             .any(|granted| directory.starts_with(granted))
     }
 
-    /// Finds the folder that holds the picture `image`, asking for a grant
-    /// when a sandbox hides it.
+    /// The first half of finding the folder that holds the picture `image`.
     ///
     /// A folder that lists is simply read. One that does not, and was granted
     /// before, has had its grant revoked: the grant is forgotten and the
     /// error says to open the picture again. One that does not and was never
-    /// granted is asked for through the portal under a sandbox, and reported
-    /// as refused anywhere else.
-    pub async fn siblings(
+    /// granted must be asked for under a sandbox, and is reported as refused
+    /// anywhere else. The caller asks the user and passes the answer to
+    /// [`Grants::finish`], so no state is held while the user decides.
+    pub fn begin(
         &mut self,
         sandbox: Sandbox,
-        portal: &mut impl DirectoryPortal,
         access: &impl Access,
         image: &Path,
-    ) -> Result<Siblings, OpenError> {
+    ) -> Result<Begin, OpenError> {
         let directory = image.parent().ok_or_else(|| OpenError::Unsupported {
             path: image.to_path_buf(),
         })?;
         let Err(refusal) = access.list(directory) else {
-            return Ok(Siblings::Folder(directory.to_path_buf()));
+            return Ok(Begin::Folder(directory.to_path_buf()));
         };
         if self.covers(directory) {
             self.granted
@@ -137,26 +148,57 @@ impl Grants {
         if sandbox == Sandbox::None || !is_refusal(&refusal) {
             return Err(OpenError::from_io(directory, &refusal));
         }
-        let chosen = portal
-            .choose_directory(directory)
-            .await
-            .map_err(|error| OpenError::Portal { message: error.0 })?;
+        Ok(Begin::Ask {
+            directory: directory.to_path_buf(),
+        })
+    }
+
+    /// The second half: the user's `answer` to the question [`Grants::begin`]
+    /// asked. A folder that does not hold the picture, or that still cannot be
+    /// listed although the portal agreed, is no grant.
+    pub fn finish(
+        &mut self,
+        access: &impl Access,
+        image: &Path,
+        answer: Result<Option<PathBuf>, PortalError>,
+    ) -> Result<Siblings, OpenError> {
+        let chosen = answer.map_err(|error| OpenError::Portal { message: error.0 })?;
         let Some(chosen) = chosen else {
             return Ok(Siblings::Declined);
         };
+        let directory = image.parent().ok_or_else(|| OpenError::Unsupported {
+            path: image.to_path_buf(),
+        })?;
         if !image.starts_with(&chosen) {
             return Err(OpenError::WrongFolder {
                 granted: chosen,
                 path: image.to_path_buf(),
             });
         }
-        // A grant the portal reports but the file system does not honour is
-        // no grant.
         access
             .list(directory)
             .map_err(|error| OpenError::from_io(directory, &error))?;
         self.granted.insert(chosen);
         Ok(Siblings::Folder(directory.to_path_buf()))
+    }
+
+    /// Finds the folder that holds the picture `image`, asking `portal` for a
+    /// grant when the sandbox hides it: [`Grants::begin`], the question, and
+    /// [`Grants::finish`].
+    pub async fn siblings(
+        &mut self,
+        sandbox: Sandbox,
+        portal: &mut impl DirectoryPortal,
+        access: &impl Access,
+        image: &Path,
+    ) -> Result<Siblings, OpenError> {
+        match self.begin(sandbox, access, image)? {
+            Begin::Folder(directory) => Ok(Siblings::Folder(directory)),
+            Begin::Ask { directory } => {
+                let answer = portal.choose_directory(&directory).await;
+                self.finish(access, image, answer)
+            }
+        }
     }
 }
 

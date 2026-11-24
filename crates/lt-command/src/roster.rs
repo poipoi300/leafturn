@@ -139,12 +139,14 @@ const fn pan(direction: Direction) -> Option<Argument> {
     })
 }
 
-use Availability::{Always, Book, Fullscreen, Jump, Pages, Parent, Sibling, Turn, Window};
+use Availability::{
+    Always, Book, Close, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Turn, Window,
+};
 
 roster! {
     OpenBook => "book.open", "Open book", Window, &[nv!("LoadAs", shortcut: "Ctrl+O")];
-    ReloadBook => "book.reload", "Reload book", Book, &[nv!("ReLoad", mouse_gesture: "UD")];
-    CloseBook => "book.close", "Close book", Book, &[nv!("Unload")];
+    ReloadBook => "book.reload", "Reload book", Reload, &[nv!("ReLoad", mouse_gesture: "UD")];
+    CloseBook => "book.close", "Close book", Close, &[nv!("Unload")];
     PreviousBook => "book.previous", "Previous book", Sibling(BookDirection::Previous), &[nv!("PrevBook", shortcut: "Up", mouse_gesture: "LU")];
     NextBook => "book.next", "Next book", Sibling(BookDirection::Next), &[nv!("NextBook", shortcut: "Down", mouse_gesture: "LD")];
     ParentBook => "book.parent", "Open parent folder", Parent, &[nv!("MoveToParentBook", shortcut: "Alt+Up")];

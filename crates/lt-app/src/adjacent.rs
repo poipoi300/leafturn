@@ -15,14 +15,19 @@ use std::{
 use gpui_kit::{App, Global, WindowId};
 use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
 use lt_format_host::adjacent::{AdjacentBooks, AdjacentError};
+use lt_ui::reader::StartPage;
 
 /// Whether the book a window was asked to open is ready to act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Status {
     /// The loader has not finished.
     Loading,
-    /// The book could not be opened, so the window shows no book.
+    /// The book could not be opened, so the window shows no book. The window
+    /// still knows what it tried to open, and reloading tries again.
     Failed,
+    /// The window was opened with no book, or its book was closed. It has no
+    /// address to reload.
+    Empty,
     /// The book is open. Its root path is the one the library keys it by.
     Open(PathBuf),
 }
@@ -30,10 +35,15 @@ pub(super) enum Status {
 /// Where the loader reports how opening the window's book ended.
 pub(super) type Progress = Arc<Mutex<Status>>;
 
+/// Where the window's reader last settled, reported while it is read, so a
+/// reload returns to it with or without a library.
+pub(super) type Position = Arc<Mutex<Option<StartPage>>>;
+
 /// What a reader window shows, and which book command may still act for it.
 struct Shown {
     path: PathBuf,
     progress: Progress,
+    position: Position,
     /// Changes whenever the book does or a move starts, so a listing that
     /// finishes after either is stale.
     generation: u64,
@@ -48,8 +58,9 @@ impl Global for ActiveBooks {}
 impl ActiveBooks {
     /// Notes that `window` now shows the book at `path`, and forgets windows
     /// that have closed. A move still listing for the old book is stale.
-    /// The loader reports how opening ended through the returned handle.
-    pub fn record(window: WindowId, path: &Path, cx: &mut App) -> Progress {
+    /// The loader reports how opening ended, and the reader where it settled,
+    /// through the returned handles.
+    pub fn record(window: WindowId, path: &Path, cx: &mut App) -> (Progress, Position) {
         let open: Vec<_> = cx
             .windows()
             .iter()
@@ -59,15 +70,33 @@ impl ActiveBooks {
         books.0.retain(|id, _| open.contains(id));
         let generation = books.0.get(&window).map_or(0, |shown| shown.generation + 1);
         let progress = Progress::new(Mutex::new(Status::Loading));
+        let position = Position::default();
         books.0.insert(
             window,
             Shown {
                 path: path.to_owned(),
                 progress: Arc::clone(&progress),
+                position: Arc::clone(&position),
                 generation,
             },
         );
-        progress
+        (progress, position)
+    }
+
+    /// What `window` was asked to open, which a reload opens again. A window
+    /// opened without a book has nothing to reopen.
+    pub fn address(window: WindowId, cx: &App) -> Option<PathBuf> {
+        let shown = cx.try_global::<Self>()?.0.get(&window)?;
+        (!shown.path.as_os_str().is_empty()).then(|| shown.path.clone())
+    }
+
+    /// Where the reader of `window` last settled.
+    pub fn position(window: WindowId, cx: &App) -> Option<StartPage> {
+        let shown = cx.try_global::<Self>()?.0.get(&window)?;
+        *shown
+            .position
+            .lock()
+            .expect("position lock is never held across a panic")
     }
 
     /// How opening the book `window` shows has gone, or `None` for a window
@@ -90,6 +119,9 @@ impl ActiveBooks {
             return None;
         }
         let shown = cx.global_mut::<Self>().0.get_mut(&window)?;
+        if shown.path.as_os_str().is_empty() {
+            return None;
+        }
         shown.generation += 1;
         Some((shown.path.clone(), shown.generation))
     }
@@ -144,6 +176,7 @@ impl Neighbours {
             book: Some(self.book.clone()),
             window: Some(WindowState::default()),
             loading: false,
+            ..ReaderState::default()
         }
     }
 

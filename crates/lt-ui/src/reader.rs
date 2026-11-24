@@ -1040,6 +1040,13 @@ impl ReaderView {
         report
     }
 
+    /// What the reader tells its user instead of a page: why the book did not
+    /// open, or what is wrong with a page it shows.
+    #[must_use]
+    pub fn status_message(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
     /// Select a built-in theme or watch and validate a theme file.
     pub fn select_theme(
         &mut self,
@@ -1691,6 +1698,14 @@ impl ReaderView {
 /// Reports toolbar and `T` theme choices for the host to persist.
 impl gpui_kit::EventEmitter<ThemeTypeChanged> for ReaderView {}
 
+/// Files or folders dropped on the reader, in the order the system listed
+/// them. The host decides which window opens them and whether they are
+/// books; the reader only reports the drop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathsDropped(pub Vec<std::path::PathBuf>);
+
+impl gpui_kit::EventEmitter<PathsDropped> for ReaderView {}
+
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Reduced motion, or a move set to take no time, ends a move at once.
@@ -1719,7 +1734,10 @@ impl Render for ReaderView {
             .overflow_hidden()
             .bg(rgba(u32::from_be_bytes(appearance.canvas())))
             .text_color(ink)
-            .on_key_down(cx.listener(Self::key_down));
+            .on_key_down(cx.listener(Self::key_down))
+            .on_drop(cx.listener(|_, dropped: &gpui_kit::ExternalPaths, _, cx| {
+                cx.emit(PathsDropped(dropped.paths().to_vec()));
+            }));
         let mut viewport_element = div()
             .id("reader-viewport")
             .relative()

@@ -20,7 +20,7 @@ use crate::{adjacent::Status, remember::Library};
 /// command is refused rather than appearing to work.
 fn availability_state(library: Option<&Library>, status: Option<&Status>) -> ReaderState {
     let book = match status {
-        None | Some(Status::Failed) => None,
+        None | Some(Status::Failed | Status::Empty) => None,
         Some(Status::Loading | Status::Open(_)) => Some(BookState {
             can_bookmark: library.is_some(),
             ..BookState::default()
@@ -30,6 +30,7 @@ fn availability_state(library: Option<&Library>, status: Option<&Status>) -> Rea
         book,
         window: Some(WindowState::default()),
         loading: status == Some(&Status::Loading),
+        ..ReaderState::default()
     }
 }
 

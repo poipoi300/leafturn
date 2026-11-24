@@ -1,5 +1,6 @@
 //! Leafturn's command line and application wiring.
 
+use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -26,6 +27,11 @@ use lt_format_host::{
     registry::{Executor, Registration, Registry},
     still::StillPolicy,
 };
+use lt_platform::{
+    ActivationQueue, OpenRequest, OpenSource,
+    instance::{Claim, Handoff, Primary, claim},
+    profile::{Environment, Profile, ProfileMode},
+};
 use lt_provider_zip::{Encoding, NamePolicy};
 use lt_raster::source::{LevelSprites, RegionSprites, TileRead, oriented_bgra};
 use lt_sched::still::{Bytes, Device, Limits, Work};
@@ -42,17 +48,50 @@ mod adjacent;
 mod book_open;
 mod bookmark;
 mod remember;
-use book_open::ReaderLaunch;
+mod routing;
+mod session;
+use book_open::{Opening, ReaderLaunch};
 
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]")
+        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.cbr>...")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, H and V flip, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
-                .required(true)
-                .value_parser(value_parser!(PathBuf)),
+                .num_args(1..)
+                .value_parser(value_parser!(OsString))
+                .help("Books to open. Put -- before one whose name starts with -")
+                .long_help(
+                    "Books to open: folders, images, ZIP, CBZ or CBR files, or file:// URIs. \
+                     The first opens in the running program's selected window, or in a new one \
+                     with --new-window, and each other opens in a window of its own. Put -- \
+                     before a name that starts with -.",
+                ),
+        )
+        .arg(
+            Arg::new("new-window")
+                .short('n')
+                .long("new-window")
+                .value_name("on|off")
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("on")
+                .value_parser(["on", "off"])
+                .help("Open every book in a new window, which is what a bare --new-window and =on do; =off uses the selected window"),
+        )
+        .arg(
+            Arg::new("portable")
+                .long("portable")
+                .action(ArgAction::SetTrue)
+                .help("Keep settings and the library beside the program, and share them only with other portable launches"),
+        )
+        .arg(
+            Arg::new("blank")
+                .short('b')
+                .long("blank")
+                .action(ArgAction::SetTrue)
+                .help("Start with an empty window when no book is given"),
         )
         .arg(
             Arg::new("settings")
@@ -335,23 +374,125 @@ impl OpenOptions {
     }
 }
 
+/// The books the command line names, as a request. Relative names resolve
+/// against `base`, the directory the launch ran in.
+fn command_line_request(args: &clap::ArgMatches, base: &Path) -> OpenRequest {
+    let queue = ActivationQueue::from_os_strings(
+        args.get_many::<OsString>("path").into_iter().flatten(),
+        base,
+    );
+    let new_window = args
+        .get_one::<String>("new-window")
+        .is_some_and(|value| value == "on");
+    OpenRequest::new(OpenSource::CommandLine, queue, new_window)
+}
+
+/// The profile `--portable` or the user's own directories select. A native
+/// profile that cannot be found is reported and the launch goes on with the
+/// files its command line names; `--portable` has no such fallback.
+fn selected_profile(args: &clap::ArgMatches) -> Result<Option<Profile>, ExitCode> {
+    let portable = args.get_flag("portable");
+    let mode = if portable {
+        ProfileMode::Portable
+    } else {
+        ProfileMode::Native
+    };
+    match Profile::resolve(mode, &Environment::from_process()) {
+        Ok(profile) => Ok(Some(profile)),
+        Err(error) if portable => {
+            eprintln!("{error}");
+            Err(ExitCode::from(2))
+        }
+        Err(error) => {
+            eprintln!(
+                "{error}. Settings and reading position come only from --settings and --library."
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Why a launch cannot start, printed with the usage, or `None` if it can.
+fn launch_refusal(
+    request: &OpenRequest,
+    launch: &ReaderLaunch,
+    blank: bool,
+    probing: bool,
+) -> Option<String> {
+    let mut reasons: Vec<String> = request
+        .rejected()
+        .iter()
+        .map(|(text, error)| routing::refusal(text, error))
+        .collect();
+    for path in request.paths() {
+        if !launch.supports(path) {
+            reasons.push(format!(
+                "Expected a folder, supported still image, ZIP, CBZ or CBR archive: {}",
+                path.display()
+            ));
+        }
+    }
+    if request.paths().is_empty() && request.rejected().is_empty() && !blank {
+        reasons.push("Expected a book to open, or --blank for an empty window.".to_owned());
+    }
+    if probing && request.paths().len() != 1 {
+        reasons.push("--probe needs exactly one book.".to_owned());
+    }
+    (!reasons.is_empty()).then(|| reasons.join("\n"))
+}
+
+/// Becomes the running program for the profile, or hands the request to the
+/// one that is. `Ok(None)` means there is nothing to start: the running
+/// program has the request. A hand-off that could not be set up is reported
+/// and the launch runs alone.
+fn single_instance(
+    launch: &ReaderLaunch,
+    args: &clap::ArgMatches,
+    request: &OpenRequest,
+    base: &Path,
+) -> Option<Option<Primary>> {
+    let directory = launch.profile()?.instance_directory();
+    let handoff = Handoff {
+        directory: base.to_path_buf(),
+        arguments: args
+            .get_many::<OsString>("path")
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect(),
+        new_window: request.new_window(),
+    };
+    match claim(directory, &handoff) {
+        Ok(Claim::Delivered) => None,
+        Ok(Claim::Primary(primary)) => Some(Some(primary)),
+        Err(error) => {
+            eprintln!("Starting without the single-instance hand-off — {error}");
+            Some(None)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args = arguments().get_matches();
-    let path = args.get_one::<PathBuf>("path").expect("required book path");
-    let launch = match ReaderLaunch::from_args(&args) {
+    let profile = match selected_profile(&args) {
+        Ok(profile) => profile,
+        Err(code) => return code,
+    };
+    let launch = match ReaderLaunch::from_args_with(&args, profile.as_ref()) {
         Ok(launch) => launch,
         Err(error) => {
             eprintln!("{error}");
             return ExitCode::from(2);
         }
     };
-    if !launch.supports(path) {
-        eprintln!(
-            "Expected a folder, supported still image, ZIP, CBZ or CBR archive.\n{}",
-            arguments().render_usage()
-        );
-        return ExitCode::from(2);
-    }
+    let base = match std::env::current_dir() {
+        Ok(base) => base,
+        Err(error) => {
+            eprintln!("Could not read the working directory — {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let request = command_line_request(&args, &base);
     let probe = args
         .get_one::<ReaderProbeConfig>("probe")
         .map(|config| Probing {
@@ -362,7 +503,21 @@ fn main() -> ExitCode {
                 .clone(),
             windows: usize::from(*args.get_one::<u8>("probe-windows").expect("defaulted")),
         });
-    run(path.clone(), launch, probe)
+    let blank = args.get_flag("blank") || cfg!(target_os = "macos");
+    if let Some(reasons) = launch_refusal(&request, &launch, blank, probe.is_some()) {
+        eprintln!("{reasons}\n{}", arguments().render_usage());
+        return ExitCode::from(2);
+    }
+    // A measurement run is its own program, never the one a book is sent to.
+    let primary = if probe.is_some() {
+        None
+    } else {
+        match single_instance(&launch, &args, &request, &base) {
+            Some(primary) => primary,
+            None => return ExitCode::SUCCESS,
+        }
+    };
+    run(request, launch, probe, primary)
 }
 
 /// A hidden measurement run: the reader windows, scripted and recorded.
@@ -378,48 +533,61 @@ fn extension_is(path: &Path, extension: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
-fn run(path: PathBuf, launch: ReaderLaunch, probe: Option<Probing>) -> ExitCode {
+fn run(
+    request: OpenRequest,
+    launch: ReaderLaunch,
+    probe: Option<Probing>,
+    primary: Option<Primary>,
+) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
     let library = launch.library();
-    gpui_kit::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            launch.bind_open(cx);
-            let count = probe.as_ref().map_or(1, |probe| probe.windows);
-            let opened: Result<Vec<_>, _> = (0..count)
-                .map(|_| open_window_with(path.clone(), launch.clone(), probe.is_some(), cx))
-                .collect();
-            let windows = match opened {
-                Ok(windows) => windows,
+    // Requests that arrive while the program runs: a second launch's
+    // hand-off, and the open events a macOS shell sends.
+    let (outgoing, incoming) = async_channel::unbounded::<OpenRequest>();
+    // The published address stays until the program ends.
+    let _instance = primary.map(|Primary { server, lock }| {
+        if let Err(error) = session::listen(server, outgoing.clone()) {
+            eprintln!("Could not listen for a second launch — {error}");
+        }
+        lock
+    });
+    let app = gpui_kit::application().with_quit_mode(QuitMode::LastWindowClosed);
+    app.on_open_urls(move |urls| session::open_urls(&urls, &outgoing));
+    app.run(move |cx| {
+        launch.bind_open(cx);
+        let opened = session::start(&launch, &request, probe.as_ref().map(|p| p.windows), cx);
+        let windows = match opened {
+            Ok(windows) => windows,
+            Err(error) => {
+                eprintln!("Could not open the reader window: {error}");
+                window_failed.store(true, Ordering::Relaxed);
+                cx.quit();
+                return;
+            }
+        };
+        session::serve(launch.clone(), incoming, cx);
+        if let Some(probe) = probe {
+            let sink = match std::fs::File::create(&probe.out) {
+                Ok(file) => Box::new(std::io::BufWriter::new(file)),
                 Err(error) => {
-                    eprintln!("Could not open the reader window: {error}");
+                    eprintln!("Could not create {}: {error}", probe.out.display());
                     window_failed.store(true, Ordering::Relaxed);
                     cx.quit();
                     return;
                 }
             };
-            if let Some(probe) = probe {
-                let sink = match std::fs::File::create(&probe.out) {
-                    Ok(file) => Box::new(std::io::BufWriter::new(file)),
-                    Err(error) => {
-                        eprintln!("Could not create {}: {error}", probe.out.display());
-                        window_failed.store(true, Ordering::Relaxed);
-                        cx.quit();
-                        return;
-                    }
-                };
-                let flag = Arc::clone(&window_failed);
-                let task = ReaderProbe::new(windows, probe.config, sink, cx).run(cx);
-                cx.spawn(async move |_| {
-                    if let Err(error) = task.await {
-                        eprintln!("Recording failed: {error}");
-                        flag.store(true, Ordering::Relaxed);
-                    }
-                })
-                .detach();
-            }
-        });
+            let flag = Arc::clone(&window_failed);
+            let task = ReaderProbe::new(windows, probe.config, sink, cx).run(cx);
+            cx.spawn(async move |_| {
+                if let Err(error) = task.await {
+                    eprintln!("Recording failed: {error}");
+                    flag.store(true, Ordering::Relaxed);
+                }
+            })
+            .detach();
+        }
+    });
     // The last window closing ends the run; the library writes what waits.
     if let Some(library) = library {
         library.flush();
@@ -440,11 +608,20 @@ fn open_window(
     open_window_with(path, launch, false, cx)
 }
 
+fn open_window_with(
+    path: PathBuf,
+    launch: ReaderLaunch,
+    probing: bool,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
+    open_window_for(Opening::book(path), launch, probing, cx)
+}
+
 /// Opens a reader window. A probe window keeps drawing at the display rate
 /// while it is not the active window, as the spike B probe did, because a
 /// headless compositor never focuses it and GPUI would cap it at 30 fps.
-fn open_window_with(
-    path: PathBuf,
+fn open_window_for(
+    opening: Opening,
     launch: ReaderLaunch,
     probing: bool,
     cx: &mut gpui_kit::App,
@@ -460,13 +637,17 @@ fn open_window_with(
             WindowOptions::default().inactive_frame_interval
         },
         titlebar: Some(TitlebarOptions {
-            title: Some(book_open::title(&path).into()),
+            title: Some(if opening.path.as_os_str().is_empty() {
+                "Leafturn".into()
+            } else {
+                book_open::title(&opening.path).into()
+            }),
             ..Default::default()
         }),
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        cx.new(|cx| launch.reader(path, window, cx))
+        cx.new(|cx| launch.reader_for(opening, window, cx))
     })
 }
 
@@ -502,6 +683,8 @@ struct ReaderBook {
     start: Option<StartPage>,
     /// Where reading is reported, if the library is open.
     journal: Option<lt_catalog::journal::JournalHandle>,
+    /// Where the window's reader last settled, for a reload.
+    position: adjacent::Position,
 }
 
 impl ScheduledBook for ReaderBook {
@@ -510,6 +693,13 @@ impl ScheduledBook for ReaderBook {
     }
 
     fn shown(&mut self, shown: Shown<'_>) {
+        *self
+            .position
+            .lock()
+            .expect("position lock is never held across a panic") = Some(StartPage {
+            index: shown.index,
+            half: shown.half,
+        });
         if let Some(journal) = &self.journal
             && let Some(reading) = remember::reading(&self.book, &shown)
         {
@@ -1056,6 +1246,7 @@ mod tests {
             provider,
             start: None,
             journal: None,
+            position: adjacent::Position::default(),
         }
     }
 

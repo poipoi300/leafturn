@@ -705,6 +705,74 @@ fn reader_queries_explain_blocked_turns_and_show_current_settings() {
 }
 
 #[test]
+fn open_reload_and_close_follow_the_window_the_address_and_the_book() {
+    use CommandId::{CloseBook, OpenBook, ReloadBook};
+
+    // NeeView's names resolve to the three book commands.
+    for (name, id) in [
+        ("LoadAs", OpenBook),
+        ("ReLoad", ReloadBook),
+        ("Unload", CloseBook),
+    ] {
+        let invocation = resolve_neeview(name).unwrap().invocation(None);
+        assert_eq!(
+            invocation.unwrap().map(|invocation| invocation.id()),
+            Some(id),
+            "{name}"
+        );
+    }
+
+    // Opening needs a window and nothing else, even while another book loads.
+    let mut state = ReaderState::default();
+    assert_eq!(
+        OpenBook.spec().enabled(&state),
+        Err(DisabledReason::NoWindow)
+    );
+    state.window = Some(WindowState::default());
+    state.loading = true;
+    assert_eq!(OpenBook.spec().enabled(&state), Ok(()));
+
+    // Closing stops a load or closes a book, and has nothing to do otherwise,
+    // as `CanUnload` is true for a book or a busy loader.
+    let mut state = ReaderState {
+        window: Some(WindowState::default()),
+        ..ReaderState::default()
+    };
+    assert_eq!(
+        CloseBook.spec().enabled(&state),
+        Err(DisabledReason::NoBook)
+    );
+    state.loading = true;
+    assert_eq!(CloseBook.spec().enabled(&state), Ok(()));
+    state.loading = false;
+    state.retryable = true;
+    assert_eq!(
+        CloseBook.spec().enabled(&state),
+        Err(DisabledReason::NoBook)
+    );
+    state.book = Some(BookState::default());
+    assert_eq!(CloseBook.spec().enabled(&state), Ok(()));
+
+    // Reloading needs an address: an open book, or one whose open failed. A
+    // load in progress ignores it, as `RequestReLoad` does.
+    let mut state = ReaderState::default();
+    assert_eq!(
+        ReloadBook.spec().enabled(&state),
+        Err(DisabledReason::NoBook)
+    );
+    state.retryable = true;
+    assert_eq!(ReloadBook.spec().enabled(&state), Ok(()));
+    state.retryable = false;
+    state.book = Some(BookState::default());
+    assert_eq!(ReloadBook.spec().enabled(&state), Ok(()));
+    state.loading = true;
+    assert_eq!(
+        ReloadBook.spec().enabled(&state),
+        Err(DisabledReason::Loading)
+    );
+}
+
+#[test]
 fn bookmark_command_is_disabled_without_a_book() {
     use CommandId::BookmarkToggle;
 

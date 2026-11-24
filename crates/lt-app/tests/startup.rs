@@ -2,9 +2,17 @@
 
 use std::process::{Command, Output};
 
+/// Runs the binary with its profile in an empty directory, so no launch
+/// reads or writes the user's own settings or library.
 fn run(args: &[&str]) -> Output {
+    let profile = tempfile::tempdir().unwrap();
     Command::new(env!("CARGO_BIN_EXE_lt-app"))
         .args(args)
+        .env("HOME", profile.path())
+        .env("USERPROFILE", profile.path())
+        .env("APPDATA", profile.path())
+        .env("XDG_CONFIG_HOME", profile.path().join("config"))
+        .env("XDG_DATA_HOME", profile.path().join("data"))
         .output()
         .expect("launch lt-app")
 }
@@ -14,8 +22,11 @@ fn help_prints_the_invocation_and_controls() {
     let output = run(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("lt-app <folder|image|file.zip|file.cbz|file.cbr> [OPTIONS]"));
+    assert!(help.contains("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.cbr>..."));
     for flag in [
+        "--new-window",
+        "--portable",
+        "--blank",
         "--settings",
         "--recursive",
         "--no-recursive",
@@ -43,7 +54,7 @@ fn help_prints_the_invocation_and_controls() {
 fn missing_extra_and_unsupported_arguments_exit_with_usage() {
     for args in [
         &[][..],
-        &["a.cbz", "b.cbr"],
+        &["a.cbz", "book.pdf"],
         &["book.pdf"],
         &["--no-zip", "book.cbz"],
         &["--zip-extension", "book", "book.zip"],
@@ -75,4 +86,56 @@ fn invalid_native_settings_fail_before_opening_a_window() {
     let output = run(&["--settings", settings.to_str().unwrap(), "book.cbr"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("expected settings schema_version 1"));
+}
+
+#[test]
+fn a_name_that_starts_with_a_dash_is_a_book_after_the_separator() {
+    // Without `--` it is an option, which clap refuses.
+    let output = run(&["-x.pdf"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
+    // After it, it is a path, and a path that is not a book is named.
+    let output = run(&["--", "-x.pdf"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("-x.pdf") && stderr.contains("Usage:"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_address_that_is_not_a_local_file_is_refused_with_its_reason() {
+    for (address, reason) in [
+        ("https://example.com/a.cbz", "only file: URIs"),
+        ("file://remote.example/share/a.cbz", "not a local file URI"),
+    ] {
+        let output = run(&[address]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if cfg!(windows) && address.starts_with("file://") {
+            // A host in a file URI is a UNC share on Windows, which is a path.
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(2), "{address}");
+        assert!(
+            stderr.contains(address) && stderr.contains(reason),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn new_window_takes_on_or_off_and_nothing_else() {
+    let output = run(&["--new-window=sometimes", "book.pdf"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("possible values"));
+    // Valid spellings reach the book check, which refuses this one.
+    for flag in ["--new-window", "-n", "--new-window=on", "--new-window=off"] {
+        let output = run(&[flag, "book.pdf"]);
+        assert_eq!(output.status.code(), Some(2), "{flag}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("book.pdf"),
+            "{flag}"
+        );
+    }
 }

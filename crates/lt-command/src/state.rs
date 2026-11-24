@@ -100,6 +100,9 @@ pub struct ReaderState {
     pub window: Option<WindowState>,
     /// Loading prevents changing the active book or page.
     pub loading: bool,
+    /// The window has no book because its last open failed, though it still
+    /// knows what it tried to open. NeeView's `ReLoad` retries that address.
+    pub retryable: bool,
 }
 
 /// Why a registered action cannot run in the current state.
@@ -152,6 +155,13 @@ pub enum Availability {
     Parent,
     /// A book that can be bookmarked is needed.
     Bookmark,
+    /// The window must know a book to open again: one is open, or the last
+    /// open failed and can be retried. NeeView's `CanReload` asks only for an
+    /// address, and a load in progress ignores the request.
+    Reload,
+    /// A book must be open or opening, so closing it has something to stop.
+    /// NeeView's `CanUnload` is true while the loader is busy.
+    Close,
 }
 
 impl Availability {
@@ -180,6 +190,19 @@ impl Availability {
             _ => {}
         }
 
+        match self {
+            Self::Close => {
+                return (state.loading || state.book.is_some())
+                    .then_some(())
+                    .ok_or(Reason::NoBook);
+            }
+            Self::Reload if !state.loading => {
+                return (state.book.is_some() || state.retryable)
+                    .then_some(())
+                    .ok_or(Reason::NoBook);
+            }
+            _ => {}
+        }
         if state.loading {
             return Err(Reason::Loading);
         }

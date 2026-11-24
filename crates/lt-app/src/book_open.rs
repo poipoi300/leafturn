@@ -8,6 +8,7 @@ use std::{
 use crate::{
     adjacent::{ActiveBooks, Neighbours, Status},
     bookmark,
+    routing::Target,
 };
 use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
 use lt_command::{CommandId, DisabledReason, ToggleMode};
@@ -16,11 +17,16 @@ use lt_format_host::{
     book::{FolderOptions, is_still},
     still::StillPolicy,
 };
+use lt_platform::{ActivationQueue, OpenError, OpenRequest, OpenSource, profile::Profile};
 use lt_settings::native::{LoadOutcome, NativeSettings, SettingsFile};
 use lt_ui::reader::{
-    ReaderOptions, ReaderView, ThemeSource,
+    PathsDropped, ReaderOptions, ReaderView, ThemeSource,
     settings::{SettingEdited, SettingsModel},
 };
+
+mod flow;
+pub(super) use flow::Opening;
+use flow::{Platform, Refusal};
 
 use super::{
     OpenOptions, ReaderBook, extension_is, open, reader_policy, remember, still_version, stills,
@@ -35,7 +41,9 @@ gpui_kit::actions!(
         OpenPreviousBook,
         OpenNextBook,
         OpenParentBook,
-        ToggleBookmark
+        ToggleBookmark,
+        ReloadBook,
+        CloseBook
     ]
 );
 
@@ -46,6 +54,16 @@ const BOOKMARK_KEY: &str = if cfg!(target_os = "macos") {
     "ctrl-d"
 };
 
+/// `book.reload` and `book.close` have no NeeView shortcut, so Leafturn binds
+/// the browsers' reload key and Ctrl+Shift+W (Cmd on macOS), which cannot be
+/// mistaken for closing the window.
+const RELOAD_KEY: &str = "f5";
+const CLOSE_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-w"
+} else {
+    "ctrl-shift-w"
+};
+
 #[derive(Clone, Default)]
 pub(super) struct ReaderLaunch {
     book: OpenOptions,
@@ -54,13 +72,30 @@ pub(super) struct ReaderLaunch {
     settings: NativeSettings,
     /// Where settings edits are saved, from `--settings`.
     settings_path: Option<PathBuf>,
-    /// Where reading position is remembered, from `--library`.
+    /// Where reading position is remembered, from `--library` or the profile.
     library: Option<remember::Library>,
+    /// The profile, the sandbox and the folders granted in it.
+    platform: Platform,
 }
 
 impl ReaderLaunch {
+    /// The launch `args` ask for, with no profile: only the files the
+    /// command line names are read and written.
+    #[cfg(test)]
     pub fn from_args(args: &clap::ArgMatches) -> Result<Self, lt_settings::native::LoadError> {
-        let settings_path = args.get_one::<PathBuf>("settings").cloned();
+        Self::from_args_with(args, None)
+    }
+
+    /// The launch `args` ask for. Settings and the library come from the
+    /// command line when it names them, and otherwise from `profile`.
+    pub fn from_args_with(
+        args: &clap::ArgMatches,
+        profile: Option<&Profile>,
+    ) -> Result<Self, lt_settings::native::LoadError> {
+        let settings_path = args
+            .get_one::<PathBuf>("settings")
+            .cloned()
+            .or_else(|| profile.map(|profile| profile.settings_path()));
         let settings = match &settings_path {
             Some(path) => load_settings(path)?,
             None => NativeSettings::default(),
@@ -72,9 +107,8 @@ impl ReaderLaunch {
         if !book.reader.show_loading {
             settings.loading_page_visible = false;
         }
-        let library = args
-            .get_one::<PathBuf>("library")
-            .and_then(|path| remember::Library::open(path, settings.history.is_save_history));
+        let library = library_path(args, profile)
+            .and_then(|path| remember::Library::open(&path, settings.history.is_save_history));
         Ok(Self {
             book,
             still: reader_policy(args),
@@ -82,7 +116,16 @@ impl ReaderLaunch {
             settings,
             settings_path,
             library,
+            platform: Platform {
+                profile: profile.cloned(),
+                ..Platform::default()
+            },
         })
+    }
+
+    /// The profile this launch reads and writes, if it has one.
+    pub fn profile(&self) -> Option<&Profile> {
+        self.platform.profile.as_ref()
     }
 
     /// The library that remembers reading, if one was given.
@@ -138,6 +181,8 @@ impl ReaderLaunch {
             KeyBinding::new(parent, OpenParentBook, None),
             // NeeView's `ToggleBookmark` binding.
             KeyBinding::new(BOOKMARK_KEY, ToggleBookmark, None),
+            KeyBinding::new(RELOAD_KEY, ReloadBook, None),
+            KeyBinding::new(CLOSE_KEY, CloseBook, None),
         ]);
         let files = self.clone();
         let folders = self.clone();
@@ -155,6 +200,10 @@ impl ReaderLaunch {
         cx.on_action(move |_: &ToggleBookmark, cx| {
             bookmark.bookmark_active(ToggleMode::Toggle, cx);
         });
+        let reload = self.clone();
+        let close = self.clone();
+        cx.on_action(move |_: &ReloadBook, cx| reload.reload_active(cx));
+        cx.on_action(move |_: &CloseBook, cx| close.close_active(cx));
     }
 
     /// Runs `bookmark.toggle` with `mode` for the book the active reader
@@ -185,6 +234,9 @@ impl ReaderLaunch {
         }
     }
 
+    /// `book.open` without a path: asks for books, and opens what is chosen
+    /// as a request of the picker's own. The first book replaces the window
+    /// that asked, and each other book opens in a window of its own.
     fn prompt(&self, directory: bool, cx: &mut App) {
         let Some(window) = cx
             .active_window()
@@ -192,17 +244,27 @@ impl ReaderLaunch {
         else {
             return;
         };
+        let status = ActiveBooks::status(window.window_id(), cx);
+        if let Err(reason) = flow::gate(CommandId::OpenBook, status.as_ref(), false) {
+            eprintln!("Cannot open a book — {reason:?}");
+            return;
+        }
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: !directory,
             directories: directory,
-            multiple: false,
+            multiple: true,
             prompt: None,
         });
         let launch = self.clone();
         cx.spawn(async move |cx| match picked.await {
             Ok(Ok(Some(paths))) => {
-                if let Some(path) = paths.into_iter().next() {
-                    let _ = launch.replace(path, window, cx);
+                let queue = ActivationQueue::from_paths(paths, Path::new(""));
+                let request = OpenRequest::new(OpenSource::Picker, queue, false);
+                let opened = cx.update(|cx| {
+                    launch.open_request(&request, Target::Window(window.window_id()), cx)
+                });
+                if let Err(error) = opened {
+                    eprintln!("Could not open the reader window — {error}");
                 }
             }
             Ok(Err(error)) => eprintln!("Could not choose a book — {error}"),
@@ -230,6 +292,7 @@ impl ReaderLaunch {
         let Some((active, ticket)) = ActiveBooks::begin_move(window.window_id(), cx) else {
             return;
         };
+        let active_path = active.clone();
         let listing = cx.background_executor().spawn(self.clone().listing(active));
         let launch = self.clone();
         cx.spawn(async move |cx| {
@@ -240,9 +303,15 @@ impl ReaderLaunch {
             }
             match neighbours.target(id) {
                 Ok(target) => {
-                    let _ = launch.replace(target.to_owned(), window, cx);
+                    if let Err(error) = launch.replace(target.to_owned(), window, cx) {
+                        eprintln!("Could not open the reader window — {error}");
+                    }
                 }
                 Err(DisabledReason::NoAdjacentBook | DisabledReason::NoParent) => {}
+                // The sandbox hides the folder: ask the user to grant it.
+                Err(DisabledReason::FolderGrantDenied) => {
+                    launch.grant_then_move(active_path, id, window, cx).await;
+                }
                 Err(reason) => eprintln!("Cannot open another book — {reason:?}"),
             }
         })
@@ -261,23 +330,32 @@ impl ReaderLaunch {
         )
     }
 
+    /// Replaces the book `handle` shows with the book at `path`.
     fn replace(
-        mut self,
+        self,
         path: PathBuf,
         handle: WindowHandle<ReaderView>,
         cx: &mut impl AppContext,
     ) -> gpui_kit::Result<()> {
-        if !self.supports(&path) {
-            eprintln!("Unsupported book {}", path.display());
-            return Ok(());
-        }
+        self.replace_with(Opening::book(path), handle, cx)
+    }
+
+    /// Replaces the book `handle` shows with `opening`, which may be an error
+    /// or an empty window. The outgoing book is saved and keeps its settings
+    /// and view, so a book that fails to open leaves a window that works.
+    fn replace_with(
+        mut self,
+        opening: Opening,
+        handle: WindowHandle<ReaderView>,
+        cx: &mut impl AppContext,
+    ) -> gpui_kit::Result<()> {
         handle.update(cx, |reader, window, cx| {
             let (book, previous) = reader.release_book(window, cx);
             self.settings.current_book = book;
             self.theme = reader.theme_source();
             let theme_file = reader.theme_file().map(Path::to_path_buf);
             window.replace_root(cx, |window, cx| {
-                let mut next = self.reader(path, window, cx);
+                let mut next = self.reader_for(opening, window, cx);
                 next.inherit_book_transform(previous);
                 if let Some(file) = theme_file {
                     next.attach_theme_file(file, cx);
@@ -320,13 +398,42 @@ impl ReaderLaunch {
         self
     }
 
-    pub fn reader(
+    /// The reader for `opening`: a book, or the reason there is none.
+    pub fn reader_for(
         self,
-        path: PathBuf,
+        opening: Opening,
         window: &mut Window,
         cx: &mut Context<ReaderView>,
     ) -> ReaderView {
-        let progress = ActiveBooks::record(window.window_handle().window_id(), &path, cx);
+        let Opening {
+            path,
+            start: reload,
+            focus,
+            refusal,
+        } = opening;
+        let id = window.window_handle().window_id();
+        flow::select(id, cx);
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if window.is_window_active() {
+                flow::select(window.window_handle().window_id(), cx);
+            }
+        })
+        .detach();
+        let dropped = self.clone();
+        // A drop opens in the window it landed on. The window is mid-update
+        // here, so the request waits for it to finish.
+        cx.subscribe_self(move |_, PathsDropped(paths), cx| {
+            let queue = ActivationQueue::from_paths(paths.iter().cloned(), Path::new(""));
+            let request = OpenRequest::new(OpenSource::Drop, queue, false);
+            let launch = dropped.clone();
+            cx.defer(move |cx| {
+                if let Err(error) = launch.open_request(&request, Target::Window(id), cx) {
+                    eprintln!("Could not open the reader window — {error}");
+                }
+            });
+        })
+        .detach();
+        let (progress, position) = ActiveBooks::record(id, &path, cx);
         let this = self.edited(cx);
         let theme = this.theme.clone();
         let remembered = this
@@ -337,30 +444,48 @@ impl ReaderLaunch {
         let policy = this.settings.book_policy.clone();
         let opened = options.book.clone();
         let journal = this.library.as_ref().map(remember::Library::handle);
+        let title = if path.as_os_str().is_empty() {
+            "Leafturn".to_owned()
+        } else {
+            title(&path)
+        };
         let mut reader = ReaderView::with_scheduled_loader(
-            title(&path),
+            title,
             options,
             this.book.decode,
             move || {
-                let opened = (|| {
-                    let provider = still_version(&this.still);
-                    let mut book = open(&path, &this.book, stills(this.still.clone()))?;
-                    let start = remember::start(&mut book, remembered.as_ref(), &policy, &opened)?;
-                    let count = NonZeroUsize::new(book.count())
-                        .ok_or("This folder has no supported image pages")?;
-                    let root = remember::root(&book).ok_or("The book has no first page")?;
-                    Ok((
-                        count,
-                        root,
-                        ReaderBook {
-                            book,
-                            policy: this.still,
-                            provider,
-                            start,
-                            journal,
-                        },
-                    ))
-                })();
+                let opened = match refusal {
+                    Some(Refusal::Empty) => Err((Status::Empty, flow::EMPTY.to_owned())),
+                    Some(Refusal::Failed(message)) => Err((Status::Failed, message)),
+                    None => (|| {
+                        this.openable(&path).map_err(|error| error.to_string())?;
+                        let provider = still_version(&this.still);
+                        let mut book = open(&path, &this.book, stills(this.still.clone()))?;
+                        let start = match (reload, focus) {
+                            (Some(reload), _) => Some(reload),
+                            (None, Some(name)) => remember::focus(&mut book, &name, &opened)?,
+                            (None, None) => {
+                                remember::start(&mut book, remembered.as_ref(), &policy, &opened)?
+                            }
+                        };
+                        let count = NonZeroUsize::new(book.count())
+                            .ok_or("This folder has no supported image pages")?;
+                        let root = remember::root(&book).ok_or("The book has no first page")?;
+                        Ok((
+                            count,
+                            root,
+                            ReaderBook {
+                                book,
+                                policy: this.still,
+                                provider,
+                                start,
+                                journal,
+                                position,
+                            },
+                        ))
+                    })()
+                    .map_err(|error: String| (Status::Failed, error)),
+                };
                 // The window's commands act on a book only once it is open.
                 let mut status = progress
                     .lock()
@@ -370,8 +495,8 @@ impl ReaderLaunch {
                         *status = Status::Open(root);
                         Ok((count, book))
                     }
-                    Err::<_, String>(error) => {
-                        *status = Status::Failed;
+                    Err((outcome, error)) => {
+                        *status = outcome;
                         Err(error)
                     }
                 }
@@ -382,6 +507,38 @@ impl ReaderLaunch {
         reader.select_theme(theme, window, cx);
         reader
     }
+
+    /// Whether `path` can be opened as a book, and if not, why. Reading its
+    /// metadata tells a missing file from one the system refuses.
+    fn openable(&self, path: &Path) -> Result<(), OpenError> {
+        std::fs::metadata(path).map_err(|error| OpenError::from_io(path, &error))?;
+        if self.supports(path) {
+            Ok(())
+        } else {
+            Err(OpenError::Unsupported {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+}
+
+/// The library the command line names, or else the profile's, whose
+/// directory is made first because opening a database does not make one.
+fn library_path(args: &clap::ArgMatches, profile: Option<&Profile>) -> Option<PathBuf> {
+    if let Some(path) = args.get_one::<PathBuf>("library") {
+        return Some(path.clone());
+    }
+    let path = profile?.library_path();
+    if let Some(directory) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(directory)
+    {
+        eprintln!(
+            "Could not create {} — {error}. Reading position will not be saved.",
+            directory.display()
+        );
+        return None;
+    }
+    Some(path)
 }
 
 fn load_settings(path: &Path) -> Result<NativeSettings, lt_settings::native::LoadError> {
@@ -719,23 +876,32 @@ PageEndAction = "Loop"
         app.dispatch_action(window.into(), OpenBookFolder);
         assert!(app.did_prompt_for_paths());
         app.simulate_path_prompt_response(|options| {
-            assert!(options.directories && !options.files && !options.multiple);
+            assert!(options.directories && !options.files && options.multiple);
             None
         });
         app.run_until_parked();
         app.update(|cx| assert_eq!(window.root(cx).unwrap().entity_id(), first));
 
         let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
-        for (path, replaced) in [("bad.txt", false), ("second.cbz", true)] {
+        // A file that is not a book is shown as an error in the window, which
+        // goes on working: the next pick opens a book in it.
+        for (path, status) in [
+            ("bad.txt", Status::Failed),
+            (
+                "second.cbz",
+                Status::Open(books.join("second.cbz").canonicalize().unwrap()),
+            ),
+        ] {
             app.dispatch_action(window.into(), OpenBookFile);
             assert!(app.did_prompt_for_paths());
             app.simulate_path_prompt_response(|options| {
-                assert!(!options.directories && options.files && !options.multiple);
+                assert!(!options.directories && options.files && options.multiple);
                 Some(vec![books.join(path)])
             });
             app.run_until_parked();
             app.update(|cx| {
-                assert_eq!(window.root(cx).unwrap().entity_id() != first, replaced);
+                assert_ne!(window.root(cx).unwrap().entity_id(), first);
+                assert_eq!(ActiveBooks::status(window.window_id(), cx), Some(status));
                 assert_eq!(
                     window.read(cx).unwrap().book_setting().page_mode,
                     PageMode::WidePage
@@ -748,7 +914,7 @@ PageEndAction = "Loop"
         let archive_root = app.update(|cx| window.root(cx).unwrap().entity_id());
         app.dispatch_action(window.into(), OpenBookFolder);
         app.simulate_path_prompt_response(|options| {
-            assert!(options.directories && !options.files && !options.multiple);
+            assert!(options.directories && !options.files && options.multiple);
             Some(vec![folder])
         });
         app.run_until_parked();
