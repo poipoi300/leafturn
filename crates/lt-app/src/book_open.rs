@@ -3,6 +3,7 @@
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{
@@ -86,6 +87,8 @@ pub(super) struct ReaderLaunch {
     /// Where reading position is remembered, once [`Self::with_library`] has
     /// opened the library.
     library: Option<remember::Library>,
+    /// The profile's private thumbnail cache, opened with the library.
+    thumbnails: Option<Arc<lt_catalog::thumbnails::ThumbnailCache>>,
     /// The profile, the sandbox and the folders granted in it.
     platform: Platform,
 }
@@ -152,6 +155,7 @@ impl ReaderLaunch {
             keymap_path: keymap_file.map(|file| file.path().to_path_buf()),
             library_path: args.get_one::<PathBuf>("library").cloned(),
             library: None,
+            thumbnails: None,
             platform: Platform {
                 profile: profile.cloned(),
                 ..Platform::default()
@@ -166,6 +170,9 @@ impl ReaderLaunch {
     pub fn with_library(mut self) -> Self {
         self.library = library_path(self.library_path.as_deref(), self.profile())
             .and_then(|path| remember::Library::open(&path, self.settings.history.is_save_history));
+        self.thumbnails = self.profile().and_then(|profile| {
+            crate::thumbnails::open_cache(&profile.thumbnail_directory(), self.book.decode)
+        });
         self
     }
 
@@ -437,6 +444,7 @@ impl ReaderLaunch {
             page_end_action: self.settings.page_end_action,
             show_loading: self.settings.loading_page_visible,
             loading_style: self.settings.loading_style,
+            film_strip: self.settings.film_strip,
             input: InputRouter::new(
                 InputSettings {
                     preset: self.keymap.base,
@@ -549,6 +557,7 @@ impl ReaderLaunch {
                                 start,
                                 journal,
                                 position,
+                                thumbnails: this.thumbnails.clone(),
                             },
                         ))
                     })()
