@@ -76,20 +76,23 @@ archive measured.
 
 **Host file names.** Every path the fixture generators write to the host file system (the fixture
 files, their `*.manifest.json`, the `damaged/` cases, the scratch members the 7-Zip command line
-packs, the nested-archive scratch directory, the spool file, and the names the two Python scripts
-write) is a name a Windows volume accepts: no reserved device names (`CON`, `NUL`, `COM1`…, with or
-without an extension), no trailing dot or space, no control character or `<>:"/\|?*`, at most 255
-UTF-16 units per component. `fixtures/hostname.rs` states those rules and the Rust generators build
-every host path through `hostname::join`, so a name that breaks them fails on any platform with an
-`InvalidInput` error that names the component, instead of passing on Linux and failing as `EINVAL`
-on the Windows lane. The Windows-hostile names the fixtures are about (`dir\page.png`,
+packs, the nested-archive scratch directory and the spool file) is a name a Windows volume accepts:
+no reserved device names (`CON`, `NUL`, `COM1`…, with or without an extension), no trailing dot or
+space, no control character below U+0020 and none of `<>:"/\|?*`, at most 255 UTF-16 units per
+component. `fixtures/hostname.rs` states those rules and the Rust generators build every host
+path through `hostname::join`, so a name that breaks them fails on any platform with an
+`InvalidInput` error that names the component, instead of passing on Linux and failing later on a
+Windows volume (as `EINVAL` on Linux's ntfs3 with `windows_names`; Win32 itself fails with its own
+errors or silently drops a trailing dot). The two Python scripts (`fetch_rar_samples.py`,
+`make_extra_fixtures.py`) write only constant names (`rar/*.rar`, `rar-samples.manifest.json`,
+`nested-rar.zip`, `encrypted/*`), which were checked by hand; no test enforces them. The Windows-hostile names the fixtures are about (`dir\page.png`,
 `./page.png`, `dir//page.png`) exist only as entry names inside archives and are never extracted
 to disk. No on-disk fixture needs a POSIX-only name, so nothing is gated by platform.
 `catalog::tests::every_tiny_fixture_generates_with_a_manifest_that_matches_its_file` generates
 every fixture and walks the result against the same rules. They were checked against a real
 ntfs3 mount with `windows_names`, which rejects the reserved names, trailing dots and spaces and
-the forbidden characters with `EINVAL`, but accepts `COM0`, `CON .txt` and DEL, which the
-validator refuses anyway.
+the forbidden characters with `EINVAL`. It accepts `COM0` and `CON .txt`, which Windows documents
+as reserved and the validator refuses, and DEL (U+007F), which Windows and the validator accept.
 
 **Fixture generation on that mount (issue #76).** The `fixtures <dir> tiny` binary and the crate's
 unit tests passed on ntfs3 with `windows_names`, run one test at a time, so no generated name was

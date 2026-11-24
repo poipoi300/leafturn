@@ -577,34 +577,13 @@ mod tests {
         );
     }
 
+    /// The tiny generation test cannot reach the names only the full-scale
+    /// 7-Zip command-line path writes: its loose scratch members.
     #[test]
-    fn the_names_in_the_catalogue_and_its_scratch_files_are_windows_valid() {
-        let healthy = vec![7_u8; 400];
-        let mut relative: Vec<String> = Vec::new();
-        for id in IDS {
-            relative.push(file_name(id).unwrap().to_owned());
-            relative.push(format!("{id}.manifest.json"));
-        }
-        for (extension, cases) in [
-            ("zip", zip_cases(&healthy, 100, 40)),
-            ("7z", seven_z_cases(&healthy, 300)),
-        ] {
-            relative.extend(
-                cases
-                    .iter()
-                    .map(|case| format!("damaged/{}.{extension}", case.id)),
-            );
-        }
-        relative.extend(["damaged/healthy.zip".into(), "damaged/healthy.7z".into()]);
-        relative.extend(["inner.7z".into(), "p".into()]);
-        relative.extend((0..500).map(sevenz::member_name));
-        relative.extend((0..8).map(|n| format!("lt-spike-c-spool-{}-{n}", std::process::id())));
-        for name in &relative {
-            hostname::check_relative(name).unwrap_or_else(|error| panic!("{error}"));
-        }
-        for label in ["nested", "solid"] {
-            let path = unique_temp_path(label).unwrap();
-            hostname::check_component(path.file_name().unwrap().to_str().unwrap()).unwrap();
+    fn the_full_scale_scratch_member_names_are_windows_valid() {
+        let params = solid_params("solid-1g", Scale::Full).unwrap();
+        for n in 0..params.members {
+            hostname::check_relative(&sevenz::member_name(n)).unwrap();
         }
     }
 

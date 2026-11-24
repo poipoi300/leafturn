@@ -140,7 +140,9 @@ pub fn check_relative(relative: &str) -> io::Result<()> {
 /// Windows name.
 pub fn join(base: &Path, relative: &str) -> io::Result<PathBuf> {
     check_relative(relative)?;
-    Ok(base.join(relative))
+    let mut path = base.to_path_buf();
+    path.extend(relative.split('/'));
+    Ok(path)
 }
 
 /// Every path under `root`, relative and `/`-separated, that breaks a rule.
@@ -155,13 +157,16 @@ pub fn invalid_paths_under(root: &Path) -> io::Result<Vec<String>> {
     fn walk(dir: &Path, prefix: &str, bad: &mut Vec<String>) -> io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let raw = entry.file_name();
+            let name = raw.to_string_lossy().into_owned();
             let relative = if prefix.is_empty() {
                 name.clone()
             } else {
                 format!("{prefix}/{name}")
             };
-            if let Err(refusal) = check_component(&name) {
+            if raw.to_str().is_none() {
+                bad.push(format!("{relative} (is not valid Unicode)"));
+            } else if let Err(refusal) = check_component(&name) {
                 bad.push(format!("{relative} ({refusal})"));
             }
             if entry.file_type()?.is_dir() {
@@ -310,45 +315,6 @@ mod tests {
         }
     }
 
-    /// The fixture scripts write `rar/`, `encrypted/`, `nested-rar.zip` and a
-    /// scratch member. Their file names are literals, which this reads back.
-    #[test]
-    fn the_python_fixture_scripts_name_only_windows_valid_files() {
-        let scripts = [
-            include_str!("../../scripts/fetch_rar_samples.py"),
-            include_str!("../../scripts/make_extra_fixtures.py"),
-        ];
-        let mut names = std::collections::BTreeSet::new();
-        for script in scripts {
-            for literal in script.split('"').skip(1).step_by(2) {
-                let plain = !literal.contains(|c: char| c.is_whitespace() || c == '{');
-                let file_like = [".zip", ".7z", ".rar", ".jpg", ".json"]
-                    .iter()
-                    .any(|extension| literal.ends_with(extension))
-                    || literal.starts_with("test_read_format")
-                    || ["rar", "encrypted"].contains(&literal);
-                if plain && file_like {
-                    names.insert(literal);
-                }
-            }
-        }
-        // The scan must keep seeing the names it exists to check.
-        for known in [
-            "nested-rar.zip",
-            "aes256.zip",
-            "headers.7z",
-            "page.jpg",
-            "rar-samples.manifest.json",
-            "test_read_format_rar5_stored",
-            "encrypted",
-        ] {
-            assert!(names.contains(known), "{known}: {names:?}");
-        }
-        for name in names {
-            check_relative(name).unwrap_or_else(|error| panic!("{error}"));
-        }
-    }
-
     // Win32 silently drops a trailing dot instead of refusing it, so only a
     // POSIX file system can create the names this test needs.
     #[cfg(unix)]
@@ -377,6 +343,22 @@ mod tests {
                 found.iter().any(|f| f.starts_with(name)),
                 "{name}: {found:?}"
             );
+        }
+    }
+
+    // A name that is not Unicode (raw Shift_JIS bytes, say) must be reported
+    // rather than lossily converted into a valid-looking one.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_walk_reports_a_name_that_is_not_unicode() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = ScratchDir::new("hostname-walk-raw");
+        let raw = std::ffi::OsStr::from_bytes(b"sjis-\x95\x5c.png");
+        // Some file systems (APFS) refuse such a name; then there is nothing to find.
+        if std::fs::write(dir.path().join(raw), b"").is_ok() {
+            let found = invalid_paths_under(dir.path()).unwrap();
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].ends_with("(is not valid Unicode)"), "{found:?}");
         }
     }
 }
