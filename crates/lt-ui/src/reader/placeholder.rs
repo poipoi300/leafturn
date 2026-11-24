@@ -29,9 +29,9 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    Animation, AnimationExt as _, Context, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, Transformation, div,
-    percentage, px, svg,
+    Animation, AnimationExt as _, Context, Div, ElementId, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Transformation, div, percentage, px, svg,
 };
 use lt_core::notice::ShowMessageStyle;
 
@@ -75,15 +75,19 @@ impl ReaderView {
         self.placeholder_shown
     }
 
+    /// What the placeholder says: the book is opening, or a page is loading.
+    fn placeholder_message(&self) -> &'static str {
+        if self.frame.is_none() {
+            OPENING
+        } else {
+            LOADING
+        }
+    }
+
     /// The words the placeholder shows, if its style has any.
     pub(super) fn placeholder_text(&self) -> Option<&'static str> {
-        (self.placeholder_visible() && self.loading_style.has_text()).then_some(
-            if self.frame.is_none() {
-                OPENING
-            } else {
-                LOADING
-            },
-        )
+        (self.placeholder_visible() && self.loading_style.has_text())
+            .then(|| self.placeholder_message())
     }
 
     /// Brings the placeholder in line with what the reader has to show. Call
@@ -116,6 +120,7 @@ impl ReaderView {
     fn grace_elapsed(&mut self, cx: &mut Context<Self>) {
         // The wait may have ended since the timer was set, though a dropped
         // timer never gets here. Nothing shows over pixels.
+        self.grace = None;
         if self.placeholder_enabled() && self.awaiting_pixels() && !self.placeholder_shown {
             self.placeholder_shown = true;
             self.placeholder_serial += 1;
@@ -123,8 +128,25 @@ impl ReaderView {
         }
     }
 
-    /// The placeholder over the viewport, if it is up.
+    /// The placeholder over the viewport, if it is up, fading in unless the
+    /// reader reduces motion.
     pub(super) fn placeholder_element(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let place = self.placeholder_status(cx)?;
+        Some(if self.transition(cx).is_zero() {
+            place.into_any_element()
+        } else {
+            place
+                .with_animation(
+                    ElementId::NamedInteger("loading-placeholder".into(), self.placeholder_serial),
+                    Animation::new(FADE_IN),
+                    |place, progress| place.opacity(progress),
+                )
+                .into_any_element()
+        })
+    }
+
+    /// The placeholder's status element, as it is when fully faded in.
+    pub(super) fn placeholder_status(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         if !self.placeholder_visible() {
             return None;
         }
@@ -176,7 +198,7 @@ impl ReaderView {
         let mut place = div()
             .id("reader-placeholder")
             .role(Role::Status)
-            .aria_label(label.unwrap_or(LOADING))
+            .aria_label(self.placeholder_message())
             .absolute()
             .top(px(TOOLBAR_HEIGHT))
             .left_0()
@@ -188,18 +210,7 @@ impl ReaderView {
         } else {
             place.justify_center().items_center()
         };
-        let place = place.child(body);
-        Some(if still {
-            place.into_any_element()
-        } else {
-            place
-                .with_animation(
-                    ElementId::NamedInteger("loading-placeholder".into(), self.placeholder_serial),
-                    Animation::new(FADE_IN),
-                    |place, progress| place.opacity(progress),
-                )
-                .into_any_element()
-        })
+        Some(place.child(body))
     }
 
     /// Applies an edit of either placeholder setting to this reader.

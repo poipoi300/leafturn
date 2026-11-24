@@ -4631,6 +4631,7 @@ mod loading_placeholder {
         assert!(!shown(&slow.window), "it showed a millisecond early");
         app.advance_clock(Duration::from_millis(1));
         assert!(shown(&slow.window), "it never showed");
+        assert!(!timer(&slow.window), "a shown placeholder holds a timer");
         assert_eq!(appearances(&slow.window), 1);
         slow.window
             .read(|view, _| assert_eq!(view.placeholder_text(), Some("Opening archive…")));
@@ -4816,5 +4817,53 @@ mod loading_placeholder {
         held.release(&app);
         assert_eq!(look(&held.window), (false, None));
         assert!(pixels(&held.window));
+    }
+
+    #[test]
+    fn the_placeholder_draws_in_every_style_with_an_accessible_status() {
+        use gpui_kit::Element as _;
+
+        for (style, words) in [
+            (ShowMessageStyle::Normal, true),
+            (ShowMessageStyle::NormalIconOnly, false),
+            (ShowMessageStyle::Tiny, true),
+            (ShowMessageStyle::TinyIconOnly, false),
+        ] {
+            for reduce_motion in [true, false] {
+                let mut app = TestApp::new();
+                let mut held = open(
+                    &mut app,
+                    ReaderOptions {
+                        loading_style: style,
+                        ..ReaderOptions::default()
+                    },
+                    ScheduledTestBook::default(),
+                    true,
+                );
+                app.update(|cx| cx.set_reduce_motion(reduce_motion));
+                app.advance_clock(GRACE);
+                let case = format!("{style:?}, reduce motion {reduce_motion}");
+                assert!(shown(&held.window), "{case}");
+                held.window.draw();
+                assert!(shown(&held.window), "{case}: hidden by a draw");
+                // The status names what the reader waits for, with or
+                // without the words on screen.
+                held.window.update(|view, _, cx| {
+                    assert_eq!(
+                        view.placeholder_text(),
+                        words.then_some("Opening archive…"),
+                        "{case}"
+                    );
+                    let status = view.placeholder_status(cx).unwrap().into_element();
+                    assert!(view.placeholder_element(cx).is_some(), "{case}");
+                    let mut node = Default::default();
+                    status.write_a11y_info(&mut node);
+                    assert_eq!(node.label(), Some("Opening archive…"), "{case}");
+                });
+                held.release(&app);
+                held.window.draw();
+                assert!(!shown(&held.window), "{case}");
+            }
+        }
     }
 }
