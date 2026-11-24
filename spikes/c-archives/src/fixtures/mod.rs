@@ -11,4 +11,5 @@ pub mod hostname;
 pub mod manifest;
 pub mod names;
 pub mod sevenz;
+pub mod sparse;
 pub mod zipfx;

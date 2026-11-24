@@ -897,15 +897,15 @@ pub fn run(args: &[String], store: &Store) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::catalog::{IDS, Scale, generate};
+    use crate::fixtures::catalog::{Scale, generate};
     use crate::fixtures::manifest::testing::ScratchDir;
 
-    fn tiny_store() -> (ScratchDir, Store) {
+    fn tiny_store(ids: &[&str]) -> (ScratchDir, Store) {
         let dir = ScratchDir::new("scenarios");
         let store = Store {
             root: dir.path().to_path_buf(),
         };
-        for id in IDS {
+        for &id in ids {
             generate(id, &store, Scale::Tiny, None).unwrap();
         }
         (dir, store)
@@ -920,7 +920,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_scenarios_run_end_to_end_at_tiny_scale() {
-        let (_dir, store) = tiny_store();
+        let (_dir, store) = tiny_store(&["zip-10k", "zip-1m", "solid-1g", "solid-1g-highratio"]);
 
         let index = go(&store, &["index", "own-zip", "zip-10k"]);
         assert_eq!(index["entries"], 200);
@@ -973,7 +973,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn names_order_and_damage_scenarios_report_per_backend_findings() {
-        let (_dir, store) = tiny_store();
+        let (_dir, store) = tiny_store(&[
+            "zip-cd-reordered",
+            "names-sjis",
+            "names-utf8",
+            "names-mixed",
+            "names-duplicates",
+            "names-7z",
+            "duplicates-7z",
+            "damaged",
+        ]);
         for fixture in [
             "names-sjis",
             "names-utf8",
@@ -1022,7 +1031,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn nested_and_sort_scenarios_measure_window_against_spool() {
-        let (_dir, store) = tiny_store();
+        let (_dir, store) = tiny_store(&["nested", "zip-1m"]);
         let window = go(&store, &["nested", "sevenz-rust2", "1", "window", "900"]);
         let spool = go(&store, &["nested", "sevenz-rust2", "1", "spool", "900"]);
         assert_eq!(window["far_out_bytes"], spool["far_out_bytes"]);
@@ -1033,12 +1042,15 @@ mod tests {
         }
         let deflated = go(&store, &["nested", "sevenz-rust2", "3", "spool", "500"]);
         assert!(deflated["far_out_bytes"].as_u64().unwrap() > 0);
-        let tail = go(
-            &store,
-            &["tail-members", "own-zip", "zip-4gib-offsets", "3"],
-        );
-        assert_eq!(tail["members"].as_array().unwrap().len(), 3);
-        assert!(tail["members"][0]["correct"].as_bool().unwrap());
+        if crate::fixtures::sparse::sparse_supported_for_test(&store.root) {
+            generate("zip-4gib-offsets", &store, Scale::Tiny, None).unwrap();
+            let tail = go(
+                &store,
+                &["tail-members", "own-zip", "zip-4gib-offsets", "3"],
+            );
+            assert_eq!(tail["members"].as_array().unwrap().len(), 3);
+            assert!(tail["members"][0]["correct"].as_bool().unwrap());
+        }
         let sorted = go(&store, &["sort", "zip-1m"]);
         assert_eq!(sorted["entries"], 5000);
         assert_eq!(sorted["sorted"], true);
@@ -1047,7 +1059,7 @@ mod tests {
 
     #[test]
     fn bad_arguments_are_reported_not_panicked() {
-        let (_dir, store) = tiny_store();
+        let (_dir, store) = tiny_store(&["solid-1g", "nested"]);
         for args in [
             vec!["nope"],
             vec!["index"],
