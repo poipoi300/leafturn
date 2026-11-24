@@ -322,7 +322,7 @@ impl ReaderView {
         let id = window.window_handle().window_id().as_u64();
         self.transforms.compositor.clear(window);
         self.fade = None;
-        self.end_outgoing(window, cx);
+        self.clear_outgoing(window, cx);
         for page in self.visible.drain(..).flatten() {
             page.model.update(cx, |model, _| {
                 model.release_window(id);

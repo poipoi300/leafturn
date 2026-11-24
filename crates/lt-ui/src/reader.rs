@@ -561,6 +561,13 @@ impl PageGeometry {
     }
 
     fn view(self, fitted: FittedPage, canvas: Rect, pixel_exact: bool) -> View {
+        let mut view = self.placed(fitted, pixel_exact);
+        view.viewport = view.viewport.intersect(&canvas.round_edges());
+        view
+    }
+
+    /// The page's view with its viewport not yet clipped to the canvas.
+    fn placed(self, fitted: FittedPage, pixel_exact: bool) -> View {
         let mut destination = fitted.destination;
         if pixel_exact {
             // Round the origin once with a translation-invariant tie break,
@@ -576,7 +583,7 @@ impl PageGeometry {
                     fitted.scale * self.sample_scale.1,
                 ))
                 .then(Affine::translate(destination.min.x, destination.min.y)),
-            viewport: destination.round_edges().intersect(&canvas.round_edges()),
+            viewport: destination.round_edges(),
         }
     }
 }
@@ -1323,7 +1330,10 @@ impl ReaderView {
             let retained = previous.iter().position(|p| {
                 p.as_ref().is_some_and(|p| {
                     let model = p.model.read(cx);
-                    p.placement.index == placement.index
+                    // A page the move keeps leaves as it was drawn, so the
+                    // frame it arrives in gets a page of its own.
+                    !(moving.is_some() && p.drawn.is_some())
+                        && p.placement.index == placement.index
                         && model.settings() == settings
                         && (Arc::ptr_eq(model.source(), &page.sprites)
                             || seed
@@ -1338,6 +1348,32 @@ impl ReaderView {
                 page.placement = placement;
                 page
             } else {
+                // A page redrawn from its preview keeps the place it was drawn
+                // at, with the preview's pixels scaled to the old ones'.
+                let drawn = loaded
+                    .refinement
+                    .then(|| {
+                        previous.iter().flatten().find(|old| {
+                            old.placement.index == placement.index
+                                && old.placement.portion == placement.portion
+                        })
+                    })
+                    .flatten()
+                    .and_then(|old| {
+                        let old_size = old.model.read(cx).source().pyramid();
+                        let new_size = page.sprites.pyramid();
+                        old.drawn.map(|drawn| transition::Drawn {
+                            view: View {
+                                source_to_device: Affine::scale(
+                                    f64::from(old_size.width()) / f64::from(new_size.width()),
+                                    f64::from(old_size.height()) / f64::from(new_size.height()),
+                                )
+                                .then(drawn.view.source_to_device),
+                                ..drawn.view
+                            },
+                            ..drawn
+                        })
+                    });
                 let model = cx.new(|_| {
                     let mut model = PageModel::new(page.sprites, settings);
                     if let Some(seed) = seed {
@@ -1362,7 +1398,7 @@ impl ReaderView {
                     lease: seed.map(|seed| seed.lease.clone()),
                     detail_size: seed.and_then(|seed| seed.detail_size),
                     display_size: seed.map(|seed| seed.display_size),
-                    drawn: None,
+                    drawn,
                 }
             };
             visible.model.update(cx, |model, _| model.resume_tiles());
@@ -1559,9 +1595,22 @@ impl ReaderView {
             self.detailed = false;
         }
         if self.scheduled {
+            // A turn that will move the page keeps the frame's decoded tiles
+            // and atlas images for the frame it becomes while it leaves.
+            let keeps = matches!(command, Command::Turn(..))
+                && !self
+                    .transforms
+                    .preferences
+                    .page_move(self.transition(cx).is_zero())
+                    .1
+                    .is_zero();
             for page in self.visible.iter().flatten() {
-                page.model.update(cx, |model, _| model.pause_tiles());
-                page.atlas.borrow_mut().release(window);
+                if keeps {
+                    page.model.update(cx, |model, _| model.hold_tiles());
+                } else {
+                    page.model.update(cx, |model, _| model.pause_tiles());
+                    page.atlas.borrow_mut().release(window);
+                }
             }
         }
         self.transforms.turn = match command {
@@ -1637,7 +1686,8 @@ impl Render for ReaderView {
         let reduced = self.transition(cx).is_zero();
         if self.transforms.preferences.page_move(reduced).1.is_zero() {
             self.fade = None;
-            self.end_outgoing(window, cx);
+            self.transforms.slide.cancel();
+            self.clear_outgoing(window, cx);
         }
         let appearance = &self.appearance;
         let theme = &appearance.theme;
@@ -1792,7 +1842,7 @@ impl Render for ReaderView {
                     } else if !view.viewport.is_empty() {
                         drawn[slot] = true;
                         shown[slot] = Some(transition::Drawn {
-                            view,
+                            view: geometry.placed(fitted, pixel_exact && !composited),
                             pixel_exact,
                             canvas: canvas.round_edges(),
                         });

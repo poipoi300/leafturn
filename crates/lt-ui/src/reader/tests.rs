@@ -1710,6 +1710,8 @@ struct ScheduledTestBook {
     wide_neighbor: bool,
     wide_first: bool,
     refuse_detail: bool,
+    /// Detail decodes come out at the preview's `detail` hint size.
+    sharp_detail: bool,
     listing_error: bool,
     listing_update: Option<(NonZeroUsize, usize)>,
     preview_credit: Option<(u64, PreviewAttempts)>,
@@ -1755,6 +1757,11 @@ impl ScheduledBook for ScheduledTestBook {
             (40, 32)
         } else {
             (24, 32)
+        };
+        let size = if self.sharp_detail && quality == Quality::Detail {
+            (48, 64)
+        } else {
+            size
         };
         let detail =
             (index > 0 || self.listing_error || self.refuse_detail) && quality == Quality::Preview;
@@ -5259,33 +5266,37 @@ mod transition {
 
     #[test]
     fn a_move_ends_when_reduced_motion_or_a_zero_duration_arrives() {
-        for reduce in [true, false] {
-            let mut app = TestApp::new();
-            let mut window = open(
-                &mut app,
-                options(ReadOrder::LeftToRight, PageMoveType::Fade, SECONDS),
-                3,
-            );
-            turn(&mut app, &mut window, "pagedown");
-            let old = window.read(|view, _| {
-                assert!(view.outgoing.is_some() && view.fade.is_some());
-                view.outgoing.as_ref().unwrap().pages[0].atlas.clone()
-            });
-            if reduce {
-                app.update(|cx| cx.set_reduce_motion(true));
-            } else {
-                window.update(|view, _, cx| {
-                    view.set_transform_preferences(TransformPreferences::default(), cx);
+        for kind in [PageMoveType::Scroll, PageMoveType::Fade] {
+            for reduce in [true, false] {
+                let case = format!("{kind:?}, reduced motion {reduce}");
+                let mut app = TestApp::new();
+                let mut window = open(&mut app, options(ReadOrder::LeftToRight, kind, SECONDS), 3);
+                turn(&mut app, &mut window, "pagedown");
+                let old = window.read(|view, _| {
+                    assert!(view.outgoing.is_some(), "{case}");
+                    assert!(
+                        view.transforms.is_gliding() || view.fade.is_some(),
+                        "{case}"
+                    );
+                    view.outgoing.as_ref().unwrap().pages[0].atlas.clone()
                 });
+                if reduce {
+                    app.update(|cx| cx.set_reduce_motion(true));
+                } else {
+                    window.update(|view, _, cx| {
+                        view.set_transform_preferences(TransformPreferences::default(), cx);
+                    });
+                }
+                window.draw();
+                window.read(|view, _| {
+                    assert!(view.outgoing.is_none(), "{case}");
+                    assert!(view.fade.is_none(), "{case}");
+                    assert!(!view.transforms.is_gliding(), "{case}: still sliding");
+                });
+                assert_eq!(old.borrow().resident_images(), 0, "{case}");
+                let frame = window.read(|view, _| resident(view).0);
+                assert_eq!(tracked(&mut app), frame, "{case}");
             }
-            window.draw();
-            window.read(|view, _| {
-                assert!(view.outgoing.is_none(), "reduce {reduce}");
-                assert!(view.fade.is_none(), "reduce {reduce}");
-            });
-            assert_eq!(old.borrow().resident_images(), 0, "reduce {reduce}");
-            let frame = window.read(|view, _| resident(view).0);
-            assert_eq!(tracked(&mut app), frame, "reduce {reduce}");
         }
     }
 
@@ -5345,55 +5356,219 @@ mod transition {
         });
     }
 
-    #[test]
-    fn a_scheduled_reader_keeps_the_outgoing_tiles_and_never_shows_loading() {
-        let mut app = TestApp::new();
-        let book = ReaderOptions {
-            show_loading: true,
-            ..options(ReadOrder::LeftToRight, PageMoveType::Scroll, SECONDS)
-        };
+    fn scheduled(app: &mut TestApp, options: ReaderOptions) -> TestAppWindow<ReaderView> {
+        scheduled_book(app, options, ScheduledTestBook::default())
+    }
+
+    fn scheduled_book(
+        app: &mut TestApp,
+        options: ReaderOptions,
+        book: ScheduledTestBook,
+    ) -> TestAppWindow<ReaderView> {
         let mut window = app.open_window(|window, cx| {
             ReaderView::with_scheduled_loader(
                 "Move".into(),
-                book,
+                options,
                 lt_sched::still::Limits::default(),
-                || Ok((3.try_into().unwrap(), ScheduledTestBook::default())),
+                || Ok((3.try_into().unwrap(), book)),
                 window,
                 cx,
             )
         });
         window.update(|view, _, _| view.record_atlas());
         for _ in 0..3 {
-            app.run_until_parked();
-            window.draw();
+            settle(app, &mut window);
+            app.advance_clock(Duration::from_millis(50));
         }
-        let cached =
-            window.read(|view, cx| view.visible_page(0).unwrap().model.read(cx).cached_bytes());
-        assert!(cached > 0);
-        window.simulate_keystroke("pagedown");
+        window
+    }
+
+    #[test]
+    fn a_scheduled_reader_keeps_the_outgoing_tiles_and_never_shows_loading() {
+        let mut app = TestApp::new();
+        let mut window = scheduled_book(
+            &mut app,
+            ReaderOptions {
+                show_loading: true,
+                ..options(ReadOrder::LeftToRight, PageMoveType::Scroll, SECONDS)
+            },
+            ScheduledTestBook {
+                large: true,
+                ..ScheduledTestBook::default()
+            },
+        );
+        // A tile besides the top one, so that dropping tiles shows.
+        window.update(|view, window, cx| {
+            let id = window.window_handle().window_id().as_u64();
+            let tile = lt_core::pyramid::TileKey {
+                level: 0,
+                col: 1,
+                row: 1,
+            };
+            let page = view.visible_page(0).unwrap();
+            page.model
+                .update(cx, |model, cx| model.set_demand(id, vec![tile], cx));
+        });
+        window.draw();
+        let (cached, atlas, model) = window.read(|view, cx| {
+            let page = view.visible_page(0).unwrap();
+            (
+                page.model.read(cx).cached_bytes(),
+                page.atlas.clone(),
+                page.model.clone(),
+            )
+        });
+        assert!(cached > 1 << 20 && atlas.borrow().resident_images() > 0);
+        // Queueing the turn keeps the frame's atlas images for the move.
+        window.update(|view, window, cx| {
+            let turn = Command::Turn(Turn::Next, TurnUnit::Frame);
+            assert!(view.queue_navigation(turn, window, cx));
+        });
+        assert!(atlas.borrow().resident_images() > 0, "released at the turn");
+        window.read(|_, cx| {
+            let kept = model.read(cx).cached_bytes();
+            assert_eq!(kept, cached, "tiles dropped at the turn");
+        });
         for _ in 0..3 {
-            app.run_until_parked();
-            window.draw();
+            settle(&mut app, &mut window);
             app.advance_clock(Duration::from_millis(50));
             window.read(|view, _| {
                 assert!(!view.placeholder_visible(), "loading flashed");
                 assert!(!view.awaiting_pixels());
             });
         }
+        advance(&mut app, &mut window, 0.3);
         let old = window.read(|view, cx| {
             assert_eq!(leaving(view), [0]);
             let page = &view.outgoing.as_ref().unwrap().pages[0];
-            assert_eq!(page.model.read(cx).cached_bytes(), cached, "sprites kept");
+            // The paint keeps the tiles it draws, so some may go, but not down
+            // to the top tile that every page keeps.
+            let kept = page.model.read(cx).cached_bytes();
+            assert!(kept > 1 << 20 && kept <= cached, "{kept} of {cached} kept");
+            assert!(Rc::ptr_eq(&page.atlas, &atlas));
             assert!(page.atlas.borrow().resident_images() > 0);
-            (page.model.clone(), page.atlas.clone())
+            page.model.clone()
         });
         app.advance_clock(Duration::from_secs_f64(SECONDS));
         app.run_until_parked();
         window.draw();
-        window.read(|view, cx| {
-            assert!(view.outgoing.is_none());
-            assert_eq!(old.1.borrow().resident_images(), 0);
-            assert!(old.0.read(cx).cached_bytes() <= cached);
+        window.read(|view, _| assert!(view.outgoing.is_none()));
+        assert_eq!(atlas.borrow().resident_images(), 0);
+        assert_eq!(atlas.borrow().atlas_bytes(), 0);
+        window.read(|_, cx| {
+            let top = old.read(cx).cached_bytes();
+            assert_eq!(top, 1 << 20, "only the top tile stays after the move");
+        });
+    }
+
+    #[test]
+    fn a_scheduled_turn_without_a_move_releases_the_frame_at_once() {
+        let mut app = TestApp::new();
+        let mut window = scheduled(
+            &mut app,
+            options(ReadOrder::LeftToRight, PageMoveType::Scroll, 0.0),
+        );
+        let atlas = window.read(|view, _| view.visible_page(0).unwrap().atlas.clone());
+        assert!(atlas.borrow().resident_images() > 0);
+        window.update(|view, window, cx| {
+            let turn = Command::Turn(Turn::Next, TurnUnit::Frame);
+            assert!(view.queue_navigation(turn, window, cx));
+        });
+        assert_eq!(atlas.borrow().resident_images(), 0);
+    }
+
+    #[test]
+    fn a_page_redrawn_from_its_preview_still_leaves_with_the_move() {
+        let mut app = TestApp::new();
+        let mut window = scheduled_book(
+            &mut app,
+            options(ReadOrder::LeftToRight, PageMoveType::Scroll, SECONDS),
+            ScheduledTestBook {
+                sharp_detail: true,
+                ..ScheduledTestBook::default()
+            },
+        );
+        // Page 1 refines to its detail; turning away first puts its preview
+        // back, a fresh page that no paint has drawn yet.
+        window.simulate_keystroke("pagedown");
+        for _ in 0..30 {
+            settle(&mut app, &mut window);
+            app.advance_clock(Duration::from_millis(50));
+        }
+        advance(&mut app, &mut window, 1.0);
+        finish(&mut window);
+        assert!(window.read(|view, _| view.detailed && indices(view) == [1]));
+        let (before, before_size) = window.read(|view, cx| {
+            let page = view.visible_page(0).unwrap();
+            let pyramid = page.model.read(cx).source().pyramid().clone();
+            let size = Point::new(f64::from(pyramid.width()), f64::from(pyramid.height()));
+            (page.drawn.unwrap(), size)
+        });
+        // Turning away puts the preview back first, as `queue_navigation`
+        // does: a fresh page that no paint has drawn, which still knows where
+        // the detail was drawn, in the preview's own pixels.
+        window.update(|view, window, cx| {
+            let mut fallback = view.fallback.clone().expect("the preview is kept");
+            fallback.intent = Some(view.intent);
+            fallback.refinement = true;
+            view.apply(Ok(fallback), window, cx);
+            let page = view.visible_page(0).unwrap();
+            let pyramid = page.model.read(cx).source().pyramid().clone();
+            let size = Point::new(f64::from(pyramid.width()), f64::from(pyramid.height()));
+            assert_eq!(size, Point::new(24.0, 32.0), "the preview is back");
+            assert_eq!(before_size, Point::new(48.0, 64.0), "the page had refined");
+            let inherited = page.drawn.expect("the preview kept the place");
+            let end = inherited.view.source_to_device.apply(size);
+            let start = before.view.source_to_device.apply(before_size);
+            assert!((end.x - start.x).abs() < 1e-6 && (end.y - start.y).abs() < 1e-6);
+            assert_eq!(inherited.view.viewport, before.view.viewport);
+        });
+        // And the turn that follows moves it out.
+        window.update(|view, window, cx| {
+            let turn = Command::Turn(Turn::Next, TurnUnit::Frame);
+            assert!(view.queue_navigation(turn, window, cx));
+        });
+        settle(&mut app, &mut window);
+        window.read(|view, _| {
+            assert_eq!(indices(view), [2]);
+            assert_eq!(leaving(view), [1], "the preview page was not kept");
+        });
+    }
+
+    #[test]
+    fn a_page_shared_by_two_frames_still_leaves_with_the_first() {
+        // A divided page's halves are one page and one model; the half that
+        // goes and the half that comes each get their own.
+        let mut app = TestApp::new();
+        let book = ReaderOptions {
+            book: BookSetting {
+                divide_page: true,
+                ..BookSetting::default()
+            },
+            ..options(ReadOrder::LeftToRight, PageMoveType::Scroll, SECONDS)
+        };
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::with_options(
+                "Divided".into(),
+                book,
+                || Ok((2.try_into().unwrap(), |index| Ok(picture(index, 560, 400)))),
+                window,
+                cx,
+            )
+        });
+        window.update(|view, _, _| view.record_atlas());
+        settle(&mut app, &mut window);
+        let first = window.read(|view, _| view.visible_page(0).unwrap().placement);
+        turn(&mut app, &mut window, "pagedown");
+        advance(&mut app, &mut window, 0.3);
+        window.read(|view, _| {
+            let leaving_page = &view.outgoing.as_ref().expect("the half leaves").pages[0];
+            let arriving = view.visible_page(0).unwrap();
+            assert_eq!(leaving_page.placement, first);
+            assert_eq!(arriving.placement.index, first.index);
+            assert_ne!(arriving.placement.portion, first.portion);
+            assert_ne!(leaving_page.model.entity_id(), arriving.model.entity_id());
+            assert!(leaving_page.atlas.borrow().resident_images() > 0);
         });
     }
 
@@ -5439,10 +5614,13 @@ mod transition {
             options(ReadOrder::LeftToRight, PageMoveType::Scroll, SECONDS),
             3,
         );
+        window.update(|view, _, _| view.take_atlas_report());
         turn(&mut app, &mut window, "pagedown");
+        // The incoming frame starts off screen and paints nothing, so what
+        // the three paints recorded is the leaving page's.
         let report = window.update(|view, _, _| view.take_atlas_report());
-        assert!(report.frames.iter().any(|frame| frame.draws > 0));
-        assert!(report.frames.len() >= 3);
+        assert!(report.frames.len() >= 3, "{} frames", report.frames.len());
+        assert!(report.frames.iter().all(|frame| frame.draws > 0));
     }
 
     fn drawn() -> Drawn {
@@ -5467,6 +5645,26 @@ mod transition {
         assert_eq!(view.viewport, Rect::new(160.0, 20.0, 200.0, 220.0));
         assert!(moved(&drawn, -150.0).viewport.is_empty());
         assert!(moved(&drawn, 400.0).viewport.is_empty());
+        // What lay past the canvas edge comes into view as the page moves.
+        let zoomed = Drawn {
+            view: View {
+                viewport: Rect::new(-100.0, 20.0, 300.0, 220.0),
+                ..drawn.view
+            },
+            ..drawn
+        };
+        assert_eq!(
+            moved(&zoomed, 50.0).viewport,
+            Rect::new(0.0, 20.0, 200.0, 220.0)
+        );
+        assert_eq!(
+            moved(&zoomed, -50.0).viewport,
+            Rect::new(0.0, 20.0, 200.0, 220.0)
+        );
+        assert_eq!(
+            moved(&zoomed, 150.0).viewport,
+            Rect::new(50.0, 20.0, 200.0, 220.0)
+        );
     }
 
     #[test]

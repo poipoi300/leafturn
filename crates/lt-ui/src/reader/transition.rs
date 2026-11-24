@@ -163,7 +163,7 @@ impl ReaderView {
     ) -> Option<(PageMoveType, Duration, f32)> {
         let carried = self.fade_opacity().unwrap_or(1.0);
         self.fade = None;
-        self.end_outgoing(window, cx);
+        self.clear_outgoing(window, cx);
         let (kind, time) = self
             .transforms
             .preferences
@@ -249,14 +249,19 @@ impl ReaderView {
     }
 
     /// Releases the outgoing frame: its tile work, its atlas images and its
-    /// place in the shared budget.
-    pub(super) fn end_outgoing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// place in the shared budget. Does not ask for a repaint.
+    pub(super) fn clear_outgoing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(outgoing) = self.outgoing.take() else {
             return;
         };
         for page in outgoing.pages {
             self.release_page(page, window, cx);
         }
+    }
+
+    /// Ends the move: releases the outgoing frame and repaints without it.
+    pub(super) fn end_outgoing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_outgoing(window, cx);
         cx.notify();
     }
 }
