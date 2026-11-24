@@ -216,14 +216,15 @@ def main() -> None:
                     lambda: read_pixel(env, width - 20, height - 20) == SURFACE[current],
                     "page list did not open",
                 )
-                for color in (current, DARK if current == LIGHT else LIGHT):
-                    if color != current:
-                        measure(lambda: key(driver, "t"), color, env)
-                        until(
-                            lambda: read_pixel(env, width - 20, height - 20) == SURFACE[color],
-                            "page list did not change theme",
-                        )
-                    capture("page-list", color)
+                capture("page-list", current)
+                other = DARK if current == LIGHT else LIGHT
+                key(driver, "t")
+                wait_canvas(env, other)
+                until(
+                    lambda: read_pixel(env, width - 20, height - 20) == SURFACE[other],
+                    "page list did not change theme",
+                )
+                capture("page-list", other)
             if not args.samples:
                 return
             theme = runtime / "reader.json5"
