@@ -36,6 +36,66 @@ under `NeeView/Command/Commands/`. Retired-name evidence also comes from
 `NeeView/SaveData/UserSettingValidator.cs`. Script names and event stems come
 from `NeeView/Script/ScriptCommandSource.cs`.
 
+## Input routing
+
+[#35](https://github.com/poipoi300/leafturn/issues/35) routes keys, clicks and
+the wheel through the registered commands. It adds no ID and changes no
+parameter. It does change which shortcuts the page commands have, so the
+rules are recorded here. The source is the same NeeView 46.3 commit:
+`CommandTable.CreateDefaultMemento`, `CommandTools.ResolveCommand`,
+`RoutedCommandTable`, `MouseInputNormal`, `MouseWheelDelta` and
+`CommandConfig`.
+
+**Presets.** A keymap is a function of `Command.PresetInputScheme`,
+`Command.PresetPageReadOrder` and the user's changes. Upstream's shortcut for
+the scheme applies first. For a left-to-right preset each command in a pair
+takes its partner's shortcuts, and `WheelUp` and `WheelDown` trade places
+inside them. Leafturn then removes the bare `Left` and `Right` keys from
+`page.next` and `page.previous`, because `page.left` and `page.right` own them,
+and adds shortcuts of its own that name a place and never swap or reverse:
+`Home` and `End` for `page.first` and `page.last`, `PageUp` and `PageDown` for
+`page.previous` and `page.next`. A test builds all six presets and fails if any
+trigger has two commands.
+
+**Reversal.** A command whose parameter is reversible runs as its partner when
+`IsReversePageMove` is on and the open book's reading order is not the
+preset's. Keys, clicks and touches always allow it. The vertical wheel allows
+it only with `IsReversePageMoveWheel`, and the tilt wheel with
+`IsReversePageMoveHorizontalWheel`. The arrows are `page.left` and
+`page.right`, so they never reverse: they follow the screen in any book.
+
+**Mouse.** A click fires when the button is released, with the buttons still
+held as modifiers, and only if nothing else took the gesture: moving past the
+drag distance (5 px), or a wheel turn that ran a command, ends it, so a right
+click with no wheel and no drag runs its binding while a held right button
+that zooms with the wheel does not also turn the page. The first release of a
+chord fires and the rest are spent. A second press within the double-click
+time fires its double click on the press, and if nothing is bound to it the
+release is a double click as well and not a second click, as upstream behaves.
+Triggers match key modifiers and held buttons exactly, and are spelled as
+NeeView spells them: `LeftClick`, `RightButton+WheelUp`,
+`Ctrl+LeftButton+WheelDown`, `Ctrl+OemComma`.
+
+**Wheel.** Rotation adds up in 120-unit notches, a remainder older than a
+second is dropped, and an event runs its binding once per notch, up to eight.
+The tilt wheel is a trigger of its own (`WheelLeft`, `WheelRight`). With
+`IsHorizontalWheelLimitedOnce` an event runs at most one command and a second
+event in the same millisecond none. A wheel that no binding uses is not
+consumed.
+
+**Contexts.** A focused text field owns typing and navigation, the mouse and
+the wheel. No viewer binding runs while one has focus. Only application
+commands, on a chord that neither types nor moves the caret, reach past it.
+With `IsAccessKeyEnabled` off, an unbound plain Alt chord is consumed and
+Alt+F4 never is.
+
+**User changes.** A change replaces everything one upstream name of a command
+is bound to (`ViewScrollUp` and `ViewScrollDown` are two) and an empty list
+unbinds it. The saved difference names the preset it is from. A trigger a user
+binds beats the same trigger on a default, and the shortcut editor
+([#95](https://github.com/poipoi300/leafturn/issues/95)) lists the pairs
+the keymap reports as conflicts.
+
 ## Phase 1 roster
 
 The roster covers opening and leaving a book, changing spreads or direction,

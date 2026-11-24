@@ -621,6 +621,80 @@ prefix = "cfg.Command."
 tier = "P0"
 owner = "lt-command"
 
+# --- input settings (#35) ---------------------------------------------------
+# `InputSettings` in lt-command holds these values, with upstream's defaults.
+# The native settings file, the settings window and the UserSetting.json import
+# do not carry them yet: the import is #6, a script `Config` map is #9 and the
+# shortcut editor and `keymap.toml` are #95.
+
+[[rules]]
+ids = ["cfg.Command.PresetInputScheme"]
+tests = [
+    "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions",
+    "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
+    "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
+]
+expected = "`Config.Command.PresetInputScheme` (InputScheme) selects the default keyboard, mouse and wheel bindings: Type A clicks and scrolls, Type B turns with the wheel and Type C turns with either click and pans with the wheel. Upstream default `TypeA`. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+input_accepted = true
+behaviour_matches = true
+
+[[rules]]
+ids = ["cfg.Command.PresetPageReadOrder"]
+tests = [
+    "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions",
+    "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
+]
+expected = "`Config.Command.PresetPageReadOrder` (PageReadOrder) is the reading direction the default shortcuts assume, and the direction a book must have for them to run as bound. Upstream default `RightToLeft`; `LeftToRight` swaps each command pair's shortcuts (`cmdpreset.PageReadOrder.LeftToRight`). Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+input_accepted = true
+behaviour_matches = true
+
+[[rules]]
+ids = ["cfg.Command.IsAccessKeyEnabled"]
+tests = ["test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text"]
+expected = "`Config.Command.IsAccessKeyEnabled` (bool) lets a plain Alt chord that no binding uses reach the interface's access keys; upstream default `true`. Off, the chord is consumed, a bound chord still runs and Alt+F4 stays with the window system. Leafturn has no menu bar, so the setting only decides whether the reader consumes the chord. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+input_accepted = true
+behaviour_matches = true
+
+[[rules]]
+ids = ["cfg.Command.IsReversePageMove"]
+tests = [
+    "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions",
+    "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
+]
+expected = "`Config.Command.IsReversePageMove` (bool) makes a reversible page command run as its partner when the book's reading order is not the preset's; upstream default `true`. Off, a click always runs as bound. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+input_accepted = true
+behaviour_matches = true
+
+[[rules]]
+ids = ["cfg.Command.IsReversePageMoveWheel"]
+tests = [
+    "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
+    "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
+]
+expected = "`Config.Command.IsReversePageMoveWheel` (bool) lets the vertical wheel's reversible commands swap with their partners under `IsReversePageMove`; upstream default `false`. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+input_accepted = true
+behaviour_matches = true
+
+[[rules]]
+ids = ["cfg.Command.IsReversePageMoveHorizontalWheel"]
+tests = [
+    "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
+    "test:lt-ui::the_tilt_wheel_turns_one_page_per_tilt_and_follows_its_own_reversal",
+]
+expected = "`Config.Command.IsReversePageMoveHorizontalWheel` (bool) is the same for the tilt wheel; upstream default `true`. No command is bound to the tilt wheel by default, so it matters once the user binds one. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+input_accepted = true
+behaviour_matches = true
+
+[[rules]]
+ids = ["cfg.Command.IsHorizontalWheelLimitedOnce"]
+tests = [
+    "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
+    "test:lt-ui::the_tilt_wheel_turns_one_page_per_tilt_and_follows_its_own_reversal",
+]
+expected = "`Config.Command.IsHorizontalWheelLimitedOnce` (bool) runs one command per tilt of the wheel, however many notches the event reports, and none for a second event in the same millisecond; upstream default `true`. Off, each notch runs. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+input_accepted = true
+behaviour_matches = true
+
 [[rules]]
 prefix = "cfg.Script."
 tier = "P2"
@@ -1173,14 +1247,29 @@ ids = ["file.Scripts/*.nvjs"]
 tests = ["test:lt-settings::script_headers_supply_default_bindings"]
 
 [[rules]]
-ids = [
-    "cmdpreset.InputScheme.TypeA",
-    "cmdpreset.InputScheme.TypeB",
-    "cmdpreset.InputScheme.TypeC",
-    "cmdpreset.PageReadOrder.LeftToRight",
+ids = ["cmdpreset.InputScheme.TypeA", "cmdpreset.InputScheme.TypeB", "cmdpreset.InputScheme.TypeC"]
+tests = [
+    "test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults",
+    "test:lt-input::every_preset_parses_and_binds_no_trigger_twice",
+    "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions",
+    "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
+    "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
 ]
-tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
 input_accepted = true
+behaviour_matches = true
+note = "The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features."
+
+[[rules]]
+ids = ["cmdpreset.PageReadOrder.LeftToRight"]
+tests = [
+    "test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults",
+    "test:lt-input::the_read_order_preset_swaps_pairs_and_leaves_native_keys_alone",
+    "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions",
+    "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
+]
+input_accepted = true
+behaviour_matches = true
+note = "Leafturn's own Home, End and Page Up and Down shortcuts are not part of the pair swap."
 
 # Registry evidence covers the command identities and metadata. Owning
 # features supply behavior and platform verification.
@@ -1428,8 +1517,14 @@ tests = [
     "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end",
     "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
     "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame",
+    "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions",
+    "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
+    "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
+    "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom",
 ]
-expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends. A turn that cannot move leaves the frame, its pixels and its atlas as they are, shows no loading placeholder and, under the default PageEndAction None, shows the First page or Last page notice."
+expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends. A turn that cannot move leaves the frame, its pixels and its atlas as they are, shows no loading placeholder and, under the default PageEndAction None, shows the First page or Last page notice. The shortcuts that run it come from the selected input scheme and read order (`cmdpreset.*`): in the default preset a left click goes on and a right click goes back, a click runs on release and not after a drag or a wheel turn, and a book read the other way runs the partner command (`Command.IsReversePageMove`). Leafturn binds the plain arrows to `page.left` and `page.right`, which follow the screen, and Page Up and Page Down to the same commands without reversal."
+input_accepted = true
+behaviour_matches = true
 
 [[rules]]
 ids = ["cmd.NextOnePage", "cmd.PrevOnePage"]
@@ -1511,6 +1606,8 @@ ids = ["cmd.ToggleStretchMode"]
 tests = [
     "test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits",
     "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection",
+    "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
+    "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom",
 ]
 
 [[rules]]
@@ -1549,6 +1646,27 @@ tests = [
 ]
 
 [[rules]]
+ids = ["cmd.FirstPage", "cmd.LastPage"]
+tests = [
+    "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions",
+    "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
+]
+expected = "First page and Last page move to the ends of the book. Ctrl+Right and Ctrl+Left are the preset's shortcuts and are named by screen edge, so in the default preset Ctrl+Right is the first page of a right-to-left book and a left-to-right book runs the partner command (`Command.IsReversePageMove`). Leafturn adds Home and End, which name the ends of the book and never reverse, and a held key runs once."
+input_accepted = true
+behaviour_matches = true
+
+[[rules]]
+ids = ["cmd.ViewScaleUp", "cmd.ViewScaleDown"]
+tests = [
+    "test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds",
+    "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages",
+    "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles",
+    "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
+    "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom",
+]
+note = "The right button with the wheel zooms, and releasing the button afterwards does not also run the right click's binding."
+
+[[rules]]
 ids = ["cmd.PrevScrollPage", "cmd.NextScrollPage"]
 tests = [
     "test:lt-core::smart_scroll_turns_only_after_reaching_the_page_edge",
@@ -1556,7 +1674,10 @@ tests = [
     "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages",
     "test:lt-ui::wheel_notches_scroll_pages_and_the_right_button_zooms",
     "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame",
+    "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
+    "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
 ]
+input_accepted = true
 
 [[rules]]
 ids = [
