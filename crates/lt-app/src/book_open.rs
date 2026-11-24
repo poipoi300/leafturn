@@ -30,6 +30,7 @@ use lt_ui::reader::{
 };
 
 mod flow;
+mod palette;
 pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
@@ -256,6 +257,8 @@ impl ReaderLaunch {
         let close = self.clone();
         cx.on_action(move |_: &ReloadBook, cx| reload.reload_active(cx));
         cx.on_action(move |_: &CloseBook, cx| close.close_active(cx));
+        // The command palette offers the same commands.
+        lt_ui::reader::install_command_host(palette::PaletteCommands(self.clone()), cx);
     }
 
     /// Runs `bookmark.toggle` with `mode` for the book the active reader
@@ -290,12 +293,16 @@ impl ReaderLaunch {
     /// as a request of the picker's own. The first book replaces the window
     /// that asked, and each other book opens in a window of its own.
     fn prompt(&self, directory: bool, cx: &mut App) {
-        let Some(window) = cx
+        if let Some(window) = cx
             .active_window()
             .and_then(|handle| handle.downcast::<ReaderView>())
-        else {
-            return;
-        };
+        {
+            self.prompt_for(directory, window, cx);
+        }
+    }
+
+    /// `book.open` without a path for `window`.
+    fn prompt_for(&self, directory: bool, window: WindowHandle<ReaderView>, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         if let Err(reason) = flow::gate(CommandId::OpenBook, status.as_ref(), false) {
             eprintln!("Cannot open a book — {reason:?}");
@@ -1416,6 +1423,99 @@ PresetPageReadOrder = "LeftToRight"
         let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
         assert!(visual.window_title().unwrap().contains("Vol 2.cbz"));
         assert!(!directory.path().join("library.sqlite").exists());
+        app.update(|cx| cx.shutdown());
+    }
+
+    /// The command palette offers the book commands with their state and
+    /// runs them for the active window, as their shortcuts do.
+    #[test]
+    fn the_command_palette_runs_book_commands_for_the_active_window() {
+        use lt_ui::reader::{PaletteRow, Unavailable};
+
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let series = series(directory.path());
+        let vol_2 = series.join("Vol 2.cbz");
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--library".as_ref(),
+                library.as_os_str(),
+                vol_2.as_os_str(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let books = launch.library().unwrap();
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(vol_2.clone(), launch.clone(), cx).unwrap()
+        });
+        let settle = |app: &mut gpui_kit::TestAppContext| {
+            app.run_until_parked();
+            app.update_window(window.into(), |_, window, cx| {
+                window.activate_window();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        settle(&mut app);
+        // The first command `query` finds, before Enter runs it.
+        let find = |app: &mut gpui_kit::TestAppContext, query: &str| -> PaletteRow {
+            app.simulate_keystrokes(window.into(), "ctrl-shift-p");
+            app.simulate_input(window.into(), query);
+            settle(app);
+            app.update(|cx| {
+                window
+                    .update(cx, |view, _, _| view.palette_rows().0[0].clone())
+                    .unwrap()
+            })
+        };
+        let run = |app: &mut gpui_kit::TestAppContext, query: &str| -> PaletteRow {
+            let row = find(app, query);
+            app.simulate_keystrokes(window.into(), "enter");
+            settle(app);
+            row
+        };
+        let bookmarked = |path: &Path| books.is_bookmarked(&path.canonicalize().unwrap());
+
+        let bookmark = run(&mut app, "ToggleBookmark");
+        assert_eq!(
+            (bookmark.id, bookmark.checked, bookmark.availability),
+            (CommandId::BookmarkToggle, Some(false), Ok(()))
+        );
+        assert!(bookmarked(&vol_2));
+        assert_eq!(find(&mut app, "ToggleBookmark").checked, Some(true));
+        app.simulate_keystrokes(window.into(), "escape");
+
+        let next = run(&mut app, "NextBook");
+        assert_eq!((next.id, next.availability), (CommandId::NextBook, Ok(())));
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
+        assert!(visual.window_title().unwrap().contains("Vol 10.cbz"));
+
+        // Reload opens the same book again, in the window it ran from.
+        let reload = run(&mut app, "ReLoad");
+        assert_eq!(
+            (reload.id, reload.availability),
+            (CommandId::ReloadBook, Ok(()))
+        );
+        assert!(visual.window_title().unwrap().contains("Vol 10.cbz"));
+
+        run(&mut app, "Unload");
+        let status = app.update(|cx| ActiveBooks::status(window.window_id(), cx));
+        assert_eq!(status, Some(Status::Empty));
+        let reload = find(&mut app, "ReLoad");
+        assert_eq!(
+            (reload.id, reload.availability),
+            (
+                CommandId::ReloadBook,
+                Err(Unavailable::Disabled(DisabledReason::NoBook))
+            )
+        );
+        app.simulate_keystrokes(window.into(), "escape");
+
+        run(&mut app, "LoadAs");
+        assert!(app.did_prompt_for_paths());
         app.update(|cx| cx.shutdown());
     }
 

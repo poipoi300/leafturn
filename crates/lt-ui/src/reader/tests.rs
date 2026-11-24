@@ -5495,7 +5495,10 @@ mod transition {
 
     #[test]
     fn a_scheduled_jump_keeps_the_frame_for_the_move_like_a_turn() {
-        for command in [Command::Jump(2, None), Command::TogglePageMode] {
+        for command in [
+            Command::Jump(2, None),
+            Command::Book(BookEdit::PageMode(None)),
+        ] {
             let mut app = TestApp::new();
             let mut window = scheduled(
                 &mut app,

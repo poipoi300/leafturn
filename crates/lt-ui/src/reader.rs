@@ -9,10 +9,10 @@ use gpui_kit::{
     IntoElement, KeyDownEvent, MouseButton, NavigationDirection, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
 };
-use lt_command::{Argument, CommandId, InputSettings, Invocation, TurnDirection};
+use lt_command::{Argument, CommandId, InputSettings, Invocation, ToggleMode, TurnDirection};
 use lt_core::{
     atlas_budget::AtlasLimits,
-    book_setting::{BookSetting, PageMode, PageSortMode},
+    book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder},
     frame::View,
     geom::{Affine, Rect},
     notice::ShowMessageStyle,
@@ -36,6 +36,7 @@ pub(crate) mod decode;
 mod input;
 mod page_list;
 mod page_slider;
+mod palette;
 mod placeholder;
 pub mod probe;
 mod scheduled;
@@ -51,6 +52,7 @@ pub use decode::{
 };
 
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
+pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
 pub use theme::{ThemeSource, ThemeTypeChanged};
 
 /// A page prepared by the background loader.
@@ -280,8 +282,81 @@ impl ReaderSizing {
 enum Command {
     Turn(Turn, TurnUnit),
     Jump(usize, Option<PageRequest>),
-    TogglePageMode,
+    Book(BookEdit),
     Sort(SortCommand),
+}
+
+/// A change to how the open book is laid out. The frame starts again at its
+/// first page, as NeeView's book settings do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BookEdit {
+    /// Show this many pages, or the other page mode.
+    PageMode(Option<PageMode>),
+    /// Read in this direction, or the other one.
+    ReadOrder(Option<ReadOrder>),
+    /// Count a wide page as two.
+    WidePage(ToggleMode),
+    /// Divide a wide page into halves.
+    DividePage(ToggleMode),
+}
+
+impl BookEdit {
+    /// The edit a registered book command asks for.
+    fn from_invocation(command: Invocation) -> Option<Self> {
+        Some(match (command.id(), command.argument()) {
+            // Two page modes make the loop and the toggle one.
+            (CommandId::TogglePageMode, _) => Self::PageMode(None),
+            (CommandId::SetSinglePage, _) => Self::PageMode(Some(PageMode::SinglePage)),
+            (CommandId::SetFacingPages, _) => Self::PageMode(Some(PageMode::WidePage)),
+            (CommandId::ToggleReadOrder, _) => Self::ReadOrder(None),
+            (CommandId::SetReadOrder, Some(Argument::ReadOrder(order))) => {
+                Self::ReadOrder(Some(order))
+            }
+            (CommandId::ToggleWidePages, Some(Argument::Toggle(mode))) => Self::WidePage(mode),
+            (CommandId::ToggleDividePages, Some(Argument::Toggle(mode))) => Self::DividePage(mode),
+            _ => return None,
+        })
+    }
+
+    /// Applies the edit and says whether it changed anything.
+    fn apply(self, book: &mut BookSetting) -> bool {
+        fn toggled(mode: ToggleMode, value: bool) -> bool {
+            match mode {
+                ToggleMode::Toggle => !value,
+                ToggleMode::On => true,
+                ToggleMode::Off => false,
+            }
+        }
+        let before = (
+            book.page_mode,
+            book.read_order,
+            book.wide_page,
+            book.divide_page,
+        );
+        match self {
+            Self::PageMode(mode) => {
+                book.page_mode = mode.unwrap_or(match book.page_mode {
+                    PageMode::SinglePage => PageMode::WidePage,
+                    PageMode::WidePage => PageMode::SinglePage,
+                });
+            }
+            Self::ReadOrder(order) => {
+                book.read_order = order.unwrap_or(match book.read_order {
+                    ReadOrder::RightToLeft => ReadOrder::LeftToRight,
+                    ReadOrder::LeftToRight => ReadOrder::RightToLeft,
+                });
+            }
+            Self::WidePage(mode) => book.wide_page = toggled(mode, book.wide_page),
+            Self::DividePage(mode) => book.divide_page = toggled(mode, book.divide_page),
+        }
+        before
+            != (
+                book.page_mode,
+                book.read_order,
+                book.wide_page,
+                book.divide_page,
+            )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -303,13 +378,6 @@ impl SortCommand {
 struct Navigation {
     intent: u64,
     command: Command,
-}
-
-fn toggle_page_mode(book: &mut BookSetting) {
-    book.page_mode = match book.page_mode {
-        PageMode::SinglePage => PageMode::WidePage,
-        PageMode::WidePage => PageMode::SinglePage,
-    };
 }
 
 fn jump_anchor(
@@ -499,10 +567,7 @@ impl<F: PageLoader> FrameLoader<F> {
             Command::Jump(index, occurrence) => {
                 jump_anchor(self.count, self.listing.as_deref(), index, occurrence)
             }
-            Command::TogglePageMode => {
-                toggle_page_mode(&mut self.options.book);
-                Some(frame.restart())
-            }
+            Command::Book(edit) => edit.apply(&mut self.options.book).then(|| frame.restart()),
             Command::Sort(command) => {
                 if !self.sortable {
                     return None;
@@ -716,6 +781,8 @@ pub struct ReaderView {
     input: InputRouter,
     /// Text fields in this window. While one has focus, no viewer binding runs.
     text_inputs: Vec<FocusHandle>,
+    /// The command palette, closed until `app.palette` opens it.
+    palette: palette::Palette,
 }
 
 impl ReaderView {
@@ -820,7 +887,7 @@ impl ReaderView {
                         batch.push(command);
                     }
                     // The reader shows only where the batch ends, so a frame
-                    // is loaded only when a turn or a page mode change needs
+                    // is loaded only when a turn or a layout change needs
                     // the one before it, and at the end. A burst of jumps
                     // decodes only where it lands.
                     let mut moved = false;
@@ -830,7 +897,7 @@ impl ReaderView {
                         answers = intent;
                         // Every step uses the result of the previous command. This
                         // matters when a shift or a direction change regroups a spread.
-                        if moved && matches!(command, Command::Turn(..) | Command::TogglePageMode) {
+                        if moved && matches!(command, Command::Turn(..) | Command::Book(_)) {
                             last = loader.load(anchor);
                             frame = last.frame;
                             moved = false;
@@ -986,6 +1053,7 @@ impl ReaderView {
             settings_focus: cx.focus_handle().tab_stop(true),
             input: options.input.clone(),
             text_inputs: Vec::new(),
+            palette: palette::Palette::new(),
         };
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);
@@ -1002,10 +1070,17 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let keymap = cx.subscribe(model, |view, model, settings::KeymapEdited, cx| {
-            let overrides = model.read(cx).shortcuts().overrides().clone();
-            view.use_shortcuts(&overrides);
-        });
+        let keymap = cx.subscribe_in(
+            model,
+            window,
+            |view, model, settings::KeymapEdited, window, cx| {
+                let overrides = model.read(cx).shortcuts().overrides().clone();
+                view.use_shortcuts(&overrides);
+                // The palette lists the shortcuts as they are now.
+                view.restate_palette(window, cx);
+                cx.notify();
+            },
+        );
         let edits = cx.subscribe_in(
             model,
             window,
@@ -1233,6 +1308,27 @@ impl ReaderView {
         self.queue_navigation(Command::Sort(command), window, cx)
     }
 
+    /// Queues a registered change of page mode, reading order, wide pages
+    /// or divided pages for the open book. A change to what the book already
+    /// shows is done without moving.
+    pub fn dispatch_book(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(edit) = BookEdit::from_invocation(command) else {
+            return false;
+        };
+        if self.frame.is_none() {
+            return false;
+        }
+        if self.completed_intent == self.intent && !edit.apply(&mut self.transforms.book.clone()) {
+            return true;
+        }
+        self.queue_navigation(Command::Book(edit), window, cx)
+    }
+
     fn sort_button(
         &self,
         ink: Hsla,
@@ -1278,6 +1374,8 @@ impl ReaderView {
         self.apply_update(update, window, cx);
         // Pixels, or an error, may have ended the wait.
         self.sync_placeholder(cx);
+        // An open palette states its commands for the frame that arrived.
+        self.restate_palette(window, cx);
     }
 
     fn apply_update(
@@ -1650,7 +1748,7 @@ impl ReaderView {
             }
             "pageup" if modifiers.shift => Command::Turn(Turn::Previous, TurnUnit::Page),
             "pagedown" if modifiers.shift => Command::Turn(Turn::Next, TurnUnit::Page),
-            "s" if !event.is_held && !modifiers.shift => Command::TogglePageMode,
+            "s" if !event.is_held && !modifiers.shift => Command::Book(BookEdit::PageMode(None)),
             _ => return,
         };
         self.queue_navigation(command, window, cx);
@@ -2058,6 +2156,7 @@ impl Render for ReaderView {
                 window,
                 cx,
             ))
+            .children(self.palette_overlay(window, cx))
     }
 }
 

@@ -167,6 +167,31 @@ flag in the reader state. `book.close` asks for an open or a loading book, as
 to either, so Leafturn binds **F5** to reload and **Ctrl+Shift+W** (**Cmd+Shift+W**
 on macOS) to close the book, which is not the shortcut for closing the window.
 
+[#49](https://github.com/poipoi300/leafturn/issues/49) adds `app.palette`,
+the command palette PLAN §8.4 asks for. NeeView has no palette, so the ID
+has no NeeView name. Leafturn binds **Ctrl+Shift+P**, the shortcut editors
+and browsers use for a command palette, which no NeeView preset uses. It is
+a window command: a focused text field keeps it from opening, and the
+palette's own field closes it on the same chord, as the keymap binds it now.
+The palette lists every other registered command and finds it by its title,
+its dotted ID or any NeeView name, current or retired, ignoring case, spaces
+and punctuation. An exact name ranks above a prefix, a prefix above a run of
+letters inside a word, and that above letters spread through the name. Ties
+keep roster order, so the order depends only on the query. Each row shows
+the registry's checked state and enabled result for the reader's current
+state, with its reason when it cannot run, and the triggers that run it in
+the window's keymap, user changes included. A trigger that another command
+has taken is left out. A command whose parameter has no default asks for it
+in the same field. `page.jump` takes a one-based number, starting at the
+page shown, as NeeView's page dialog does. `reading.order.set`,
+`view.background.set` and `view.pan` take a named value: a label, or a
+NeeView name that supplies it. A value the command cannot take is refused
+with a reason, and the prompt stays open. Commands the reader window does not
+dispatch itself (`book.*` and `bookmark.toggle`) are run by the application
+through the same entry points as their shortcuts. Commands that nothing runs
+yet are listed as unavailable. The prompts add no `ArgumentKind` and change
+no parameter.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -218,6 +243,7 @@ on macOS) to close the book, which is not the shortcut for closing the window.
 | `window.focus.reader` | `FocusMainView` |
 | `app.close` | `CloseApplication` |
 | `app.settings` | `OpenOptionsWindow` |
+| `app.palette` | Leafturn |
 | `panel.page-list.toggle` | `ToggleVisiblePageList` |
 | `panel.page-slider.toggle` | `ToggleVisiblePageSlider` |
 | `panel.history.toggle` | `ToggleVisibleHistoryList` |

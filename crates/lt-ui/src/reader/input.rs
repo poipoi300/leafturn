@@ -25,6 +25,62 @@ const UNITS_PER_LINE: f64 = 40.0;
 #[cfg(test)]
 const NOTCH_UNITS: f64 = 120.0;
 
+/// The reader's dispatcher for a registered command. One table decides both
+/// what [`ReaderView::dispatch_registered`] runs and what the palette says
+/// the reader runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Owner {
+    Turn,
+    View,
+    Transform,
+    Cycle,
+    Stretch,
+    Sort,
+    PageList,
+    PageSlider,
+    Jump,
+    Background,
+    Settings,
+    Book,
+    Palette,
+}
+
+impl Owner {
+    /// The dispatcher that runs `id`, if the reader runs it.
+    pub(super) const fn of(id: CommandId) -> Option<Self> {
+        use CommandId::{
+            ActualSize, CommandPalette, CycleStretch, FillWindow, FirstPage, FitToArea,
+            FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage,
+            NextOnePage, NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView,
+            PreviousOnePage, PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft,
+            RotateRight, SetBackground, SetFacingPages, SetReadOrder, SetSinglePage,
+            SortPagesByEntry, SortPagesByName, ToggleDividePages, TogglePageList, TogglePageMode,
+            TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages, ZoomIn, ZoomOut,
+        };
+        Some(match id {
+            PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
+            | FirstPage | LastPage => Self::Turn,
+            PanView | ZoomIn | ZoomOut | ResetView | NextScrollPage | PreviousScrollPage => {
+                Self::View
+            }
+            RotateLeft | RotateRight | FlipHorizontal | FlipVertical => Self::Transform,
+            CycleStretch => Self::Cycle,
+            ActualSize | FitToWindow | FillWindow | FitToArea | FitToHeight | FitToWidth
+            | RefitView => Self::Stretch,
+            TogglePageSort | SortPagesByEntry | SortPagesByName => Self::Sort,
+            TogglePageList => Self::PageList,
+            TogglePageSlider => Self::PageSlider,
+            JumpPage => Self::Jump,
+            SetBackground => Self::Background,
+            OpenSettings => Self::Settings,
+            TogglePageMode | SetSinglePage | SetFacingPages | ToggleReadOrder | SetReadOrder
+            | ToggleWidePages | ToggleDividePages => Self::Book,
+            CommandPalette => Self::Palette,
+            _ => return None,
+        })
+    }
+}
+
 /// Which of a scroll event's two axes to read.
 #[derive(Clone, Copy)]
 enum Axis {
@@ -120,10 +176,13 @@ impl ReaderView {
 
     fn scene(&self, window: &Window) -> Scene {
         Scene {
-            context: if self
-                .text_inputs
-                .iter()
-                .any(|handle| handle.is_focused(window))
+            // The open palette is a text field even while a click inside it
+            // has left its field without focus.
+            context: if self.palette_open()
+                || self
+                    .text_inputs
+                    .iter()
+                    .any(|handle| handle.is_focused(window))
             {
                 lt_input::Context::TextInput
             } else {
@@ -163,29 +222,19 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        use CommandId::{
-            ActualSize, CycleStretch, FillWindow, FirstPage, FitToArea, FitToHeight, FitToWidth,
-            FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage, NextOnePage, NextPage,
-            NextScrollPage, OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage,
-            PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight,
-            SetBackground, SortPagesByEntry, SortPagesByName, TogglePageList, TogglePageSlider,
-            TogglePageSort, ZoomIn, ZoomOut,
+        let Some(owner) = Owner::of(command.id()) else {
+            return false;
         };
-        match command.id() {
-            PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
-            | FirstPage | LastPage => self.dispatch_turn(command, window, cx),
-            PanView | ZoomIn | ZoomOut | ResetView | NextScrollPage | PreviousScrollPage => {
-                self.dispatch_view(command, window, cx)
-            }
-            RotateLeft | RotateRight | FlipHorizontal | FlipVertical => {
-                self.dispatch_transform(command, window, cx)
-            }
-            CycleStretch => {
+        match owner {
+            Owner::Turn => self.dispatch_turn(command, window, cx),
+            Owner::View => self.dispatch_view(command, window, cx),
+            Owner::Transform => self.dispatch_transform(command, window, cx),
+            Owner::Cycle => {
                 // The reader's configured cycle stands in for the registry's
                 // default one.
                 let command =
                     if command.argument() == Some(Argument::StretchCycle(StretchCycle::ALL)) {
-                        CycleStretch
+                        CommandId::CycleStretch
                             .spec()
                             .invocation(Some(Argument::StretchCycle(self.sizing.preferences.cycle)))
                             .expect("the cycle takes a cycle")
@@ -194,17 +243,15 @@ impl ReaderView {
                     };
                 self.dispatch_stretch(command, cx)
             }
-            ActualSize | FitToWindow | FillWindow | FitToArea | FitToHeight | FitToWidth
-            | RefitView => self.dispatch_stretch(command, cx),
-            TogglePageSort | SortPagesByEntry | SortPagesByName => {
-                self.dispatch_sort(command, window, cx)
-            }
-            TogglePageList => self.dispatch_page_list(command, window, cx),
-            TogglePageSlider => self.dispatch_page_slider(command, window, cx),
-            JumpPage => self.dispatch_jump(command, window, cx),
-            SetBackground => self.dispatch_background(command, cx),
-            OpenSettings => self.dispatch_settings(command, window, cx),
-            _ => false,
+            Owner::Stretch => self.dispatch_stretch(command, cx),
+            Owner::Sort => self.dispatch_sort(command, window, cx),
+            Owner::PageList => self.dispatch_page_list(command, window, cx),
+            Owner::PageSlider => self.dispatch_page_slider(command, window, cx),
+            Owner::Jump => self.dispatch_jump(command, window, cx),
+            Owner::Background => self.dispatch_background(command, cx),
+            Owner::Settings => self.dispatch_settings(command, window, cx),
+            Owner::Book => self.dispatch_book(command, window, cx),
+            Owner::Palette => self.dispatch_palette(command, window, cx),
         }
     }
 
