@@ -29,7 +29,8 @@
 //!   least one supported page directly in it. A parent of only subfolders or
 //!   archives would open as an empty book, or (with one subfolder and no pages)
 //!   as the book already open, and upstream's `SkipSamePlace` refuses the same
-//!   place, so it is not offered.
+//!   place, so it is not offered. Symbolic links are not pages, as in a folder
+//!   book.
 //! * **Bounds.** One pass over the directory looks at no more than
 //!   [`AdjacentLimits::entries`] entries and [`AdjacentLimits::name_bytes`] of
 //!   names. A larger directory is refused instead of cut short, because a
@@ -42,7 +43,7 @@ use std::{
     cmp::Ordering,
     ffi::{OsStr, OsString},
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use lt_core::natural::compare_natural;
@@ -149,6 +150,10 @@ impl AdjacentBooks {
         is_archive: impl Fn(&Path) -> bool,
         is_page: impl Fn(&Path) -> bool,
     ) -> Result<Self, AdjacentError> {
+        // Windows resolves a trailing `..` lexically, so refuse it first.
+        if active.components().next_back() == Some(Component::ParentDir) {
+            return Err(AdjacentError::NoParent);
+        }
         let active = std::path::absolute(active).map_err(AdjacentError::Unreadable)?;
         let (Some(directory), Some(name)) = (active.parent(), active.file_name()) else {
             return Err(AdjacentError::NoParent);
@@ -169,7 +174,7 @@ impl AdjacentBooks {
             }
             let path = entry.path();
             // An entry that vanished since it was listed is simply not there.
-            let Some(metadata) = resolved_metadata(&entry, &path) else {
+            let Some((metadata, linked)) = resolved_metadata(&entry, &path) else {
                 continue;
             };
             if hidden(&entry_name, &metadata) {
@@ -187,12 +192,16 @@ impl AdjacentBooks {
                         kind: BookKind::Archive,
                     });
                 } else {
-                    has_pages = has_pages || is_page(&path);
+                    // A folder book skips symbolic links, so they are no pages.
+                    has_pages = has_pages || (!linked && is_page(&path));
                 }
             }
         }
         books.sort_unstable_by(|a, b| compare(&a.name, a.kind, &b.name, b.kind));
-        let listed = books.iter().position(|book| book.name == name);
+        let listed = books
+            .iter()
+            .position(|book| book.name == name)
+            .or_else(|| spelled_on_disk(&active, directory, &books));
         let position = listed.unwrap_or_else(|| {
             // Where a missing book would stand. Its kind is guessed from its
             // name, because there is nothing left to ask.
@@ -264,13 +273,27 @@ fn compare(a: &OsStr, a_kind: BookKind, b: &OsStr, b_kind: BookKind) -> Ordering
         .then_with(|| a.as_encoded_bytes().cmp(b.as_encoded_bytes()))
 }
 
-/// The metadata of what the entry is, following a symbolic link once.
-fn resolved_metadata(entry: &fs::DirEntry, path: &Path) -> Option<fs::Metadata> {
-    if entry.file_type().ok()?.is_symlink() {
-        fs::metadata(path).ok()
+/// The metadata of what the entry is, following a symbolic link once, and
+/// whether it is a link.
+fn resolved_metadata(entry: &fs::DirEntry, path: &Path) -> Option<(fs::Metadata, bool)> {
+    let linked = entry.file_type().ok()?.is_symlink();
+    let metadata = if linked {
+        fs::metadata(path).ok()?
     } else {
-        entry.metadata().ok()
+        entry.metadata().ok()?
+    };
+    Some((metadata, linked))
+}
+
+/// The member that `active` is, when it was spelled differently from the
+/// directory entry (a filesystem that ignores case lets either open it).
+fn spelled_on_disk(active: &Path, directory: &Path, books: &[SiblingBook]) -> Option<usize> {
+    let real = fs::canonicalize(active).ok()?;
+    if real.parent()? != fs::canonicalize(directory).ok()? {
+        return None;
     }
+    let name = real.file_name()?;
+    books.iter().position(|book| book.name == name)
 }
 
 #[cfg(unix)]

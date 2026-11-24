@@ -15,15 +15,23 @@ use gpui_kit::{App, Global, WindowId};
 use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
 use lt_format_host::adjacent::{AdjacentBooks, AdjacentError};
 
+/// What a reader window shows, and which book command may still act for it.
+struct Shown {
+    path: PathBuf,
+    /// Changes whenever the book does or a move starts, so a listing that
+    /// finishes after either is stale.
+    generation: u64,
+}
+
 /// The book each reader window shows, as the path it was opened from.
 #[derive(Default)]
-pub(super) struct ActiveBooks(HashMap<WindowId, PathBuf>);
+pub(super) struct ActiveBooks(HashMap<WindowId, Shown>);
 
 impl Global for ActiveBooks {}
 
 impl ActiveBooks {
     /// Notes that `window` now shows the book at `path`, and forgets windows
-    /// that have closed.
+    /// that have closed. A move still listing for the old book is stale.
     pub fn record(window: WindowId, path: &Path, cx: &mut App) {
         let open: Vec<_> = cx
             .windows()
@@ -32,12 +40,32 @@ impl ActiveBooks {
             .collect();
         let books = cx.default_global::<Self>();
         books.0.retain(|id, _| open.contains(id));
-        books.0.insert(window, path.to_owned());
+        let generation = books.0.get(&window).map_or(0, |shown| shown.generation + 1);
+        books.0.insert(
+            window,
+            Shown {
+                path: path.to_owned(),
+                generation,
+            },
+        );
     }
 
-    /// The book `window` shows.
-    pub fn path(window: WindowId, cx: &App) -> Option<PathBuf> {
-        cx.try_global::<Self>()?.0.get(&window).cloned()
+    /// Starts a move from the book `window` shows, which supersedes any move
+    /// still listing, and returns that book with the move's ticket.
+    pub fn begin_move(window: WindowId, cx: &mut App) -> Option<(PathBuf, u64)> {
+        if !cx.has_global::<Self>() {
+            return None;
+        }
+        let shown = cx.global_mut::<Self>().0.get_mut(&window)?;
+        shown.generation += 1;
+        Some((shown.path.clone(), shown.generation))
+    }
+
+    /// Whether the move that took `ticket` is still the latest for `window`.
+    pub fn is_current(window: WindowId, ticket: u64, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|books| books.0.get(&window))
+            .is_some_and(|shown| shown.generation == ticket)
     }
 }
 

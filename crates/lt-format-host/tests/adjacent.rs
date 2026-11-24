@@ -76,13 +76,16 @@ fn adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books() {
         "Vol 11/",
         "Vol 3.zip",
         "__MACOSX/",
-        ".hidden/",
-        ".hidden.cbz",
         ".DS_Store",
         "notes.txt",
         "cover.png",
         "Vol 4.rar",
     ]);
+    // A leading dot hides an entry only where the platform says so.
+    #[cfg(unix)]
+    for name in [".hidden", ".hidden.cbz"] {
+        fs::create_dir(parent.path().join(name)).unwrap();
+    }
     let active = parent.path().join("Vol 2");
     let books = scan(&active).unwrap();
 
@@ -155,9 +158,31 @@ fn adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books() {
     assert!(!image.contains_active());
     assert_eq!(image.previous(), None);
     assert_eq!(file_name(image.next()), Some("Vol 01".into()));
+
+    a_lone_book_has_no_neighbours_and_a_parent_needs_pages();
+    natural_ties_and_invalid_names_keep_one_total_order();
+    the_root_a_missing_parent_and_an_unreadable_parent_are_errors();
+    a_huge_parent_is_refused_instead_of_cut_short();
+    #[cfg(unix)]
+    symbolic_links_count_as_what_they_point_to();
+    an_entry_spelled_with_other_case_is_still_the_open_book();
 }
 
-#[test]
+/// Where the filesystem ignores case, the open book may be spelled either way.
+fn an_entry_spelled_with_other_case_is_still_the_open_book() {
+    let parent = library(&["Vol 1.cbz", "Vol 2.cbz", "Vol 3.cbz"]);
+    let respelled = parent.path().join("vol 2.CBZ");
+    let books = scan(&respelled).unwrap();
+    if respelled.exists() {
+        assert!(books.contains_active());
+        assert_eq!(file_name(books.previous()), Some("Vol 1.cbz".into()));
+        assert_eq!(file_name(books.next()), Some("Vol 3.cbz".into()));
+    } else {
+        // Where case matters, that is simply another, missing, book.
+        assert!(!books.contains_active());
+    }
+}
+
 fn a_lone_book_has_no_neighbours_and_a_parent_needs_pages() {
     let lone = library(&["Only/"]);
     let books = scan(&lone.path().join("Only")).unwrap();
@@ -170,13 +195,14 @@ fn a_lone_book_has_no_neighbours_and_a_parent_needs_pages() {
     assert_eq!(books.parent(), Some(with_cover.path()));
 
     // Excluded and hidden names are neither books nor pages.
-    let junk = library(&["Only/", "__MACOSX/", ".DS_Store", ".hidden.png"]);
+    let junk = library(&["Only/", "__MACOSX/", ".DS_Store"]);
+    #[cfg(unix)]
+    fs::write(junk.path().join(".hidden.png"), b"x").unwrap();
     let books = scan(&junk.path().join("Only")).unwrap();
     assert_eq!(names(&books), ["Only"]);
     assert_eq!(books.parent(), None);
 }
 
-#[test]
 fn natural_ties_and_invalid_names_keep_one_total_order() {
     // Names that natural order ranks equal are still ordered, by their bytes.
     let parent = library(&["a 2/", "a 02/", "a 002/", "a 1.cbz", "a 01.cbz", "b/"]);
@@ -206,7 +232,6 @@ fn natural_ties_and_invalid_names_keep_one_total_order() {
     }
 }
 
-#[test]
 fn the_root_a_missing_parent_and_an_unreadable_parent_are_errors() {
     let anywhere = tempfile::tempdir().unwrap();
     let root = anywhere.path().ancestors().last().unwrap();
@@ -226,18 +251,19 @@ fn the_root_a_missing_parent_and_an_unreadable_parent_are_errors() {
         use std::os::unix::fs::PermissionsExt as _;
         let locked = library(&["Book/"]);
         fs::set_permissions(locked.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = fs::read_dir(locked.path()).is_err();
         let outcome = scan(&locked.path().join("Book"));
         // The directory has to be readable again to be removed.
         fs::set_permissions(locked.path(), fs::Permissions::from_mode(0o700)).unwrap();
         // A superuser reads it anyway, and nothing is denied.
-        if let Err(error) = outcome {
+        if refused {
+            let error = outcome.unwrap_err();
             assert!(error.is_access_denied(), "{error}");
             assert!(error.to_string().contains("could not read"));
         }
     }
 }
 
-#[test]
 fn a_huge_parent_is_refused_instead_of_cut_short() {
     let parent = library(&["a/", "b/", "c/", "d/", "e.txt"]);
     let active = parent.path().join("c");
@@ -267,7 +293,6 @@ fn a_huge_parent_is_refused_instead_of_cut_short() {
 }
 
 #[cfg(unix)]
-#[test]
 fn symbolic_links_count_as_what_they_point_to() {
     use std::os::unix::fs::symlink;
 
@@ -288,4 +313,15 @@ fn symbolic_links_count_as_what_they_point_to() {
     assert_eq!(names(&books), ["Book", "Linked", "Linked.cbz"]);
     assert_eq!(file_name(books.previous()), Some("Book".into()));
     assert_eq!(file_name(books.next()), Some("Linked.cbz".into()));
+
+    // A symbolic link to an image is no page of a folder book, so it does not
+    // make the parent a book.
+    fs::write(elsewhere.path().join("cover.png"), b"x").unwrap();
+    let linked = library(&["Book/"]);
+    symlink(
+        elsewhere.path().join("cover.png"),
+        linked.path().join("cover.png"),
+    )
+    .unwrap();
+    assert_eq!(scan(&linked.path().join("Book")).unwrap().parent(), None);
 }

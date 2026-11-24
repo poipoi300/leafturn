@@ -182,23 +182,20 @@ impl ReaderLaunch {
     /// replaces the window's book as the picker does, so the book opens with
     /// its remembered page and settings and the one it leaves is saved.
     fn open_adjacent(&self, id: CommandId, window: WindowHandle<ReaderView>, cx: &mut App) {
-        let Some(active) = ActiveBooks::path(window.window_id(), cx) else {
+        let Some((active, ticket)) = ActiveBooks::begin_move(window.window_id(), cx) else {
             return;
         };
-        let launch = self.clone();
-        let listing = cx
-            .background_executor()
-            .spawn(launch.listing(active.clone()));
+        let listing = cx.background_executor().spawn(self.clone().listing(active));
         let launch = self.clone();
         cx.spawn(async move |cx| {
             let neighbours = Neighbours::new(listing.await);
+            // The latest move wins, and a book opened meanwhile ends them all.
+            if !cx.update(|cx| ActiveBooks::is_current(window.window_id(), ticket, cx)) {
+                return;
+            }
             match neighbours.target(id) {
                 Ok(target) => {
-                    // A second command may have moved the window on already.
-                    let current = cx.update(|cx| ActiveBooks::path(window.window_id(), cx));
-                    if current.as_deref() == Some(active.as_path()) {
-                        let _ = launch.replace(target.to_owned(), window, cx);
-                    }
+                    let _ = launch.replace(target.to_owned(), window, cx);
                 }
                 Err(DisabledReason::NoAdjacentBook | DisabledReason::NoParent) => {}
                 Err(reason) => eprintln!("Cannot open another book — {reason:?}"),
@@ -782,8 +779,16 @@ PageEndAction = "Loop"
         settle(&mut app);
         assert_eq!(root(&app), at_end);
         assert_eq!(visual.window_title().unwrap(), last);
+        // Two commands before either has listed: the later one is the move, and
+        // here it has nowhere to go, so the earlier does not open a book.
+        app.update(|cx| {
+            launch.open_adjacent(CommandId::PreviousBook, window, cx);
+            launch.open_adjacent(CommandId::NextBook, window, cx);
+        });
+        settle(&mut app);
+        assert_eq!(root(&app), at_end);
 
-        app.dispatch_action(window.into(), OpenPreviousBook);
+        app.simulate_keystrokes(window.into(), "alt-pageup");
         settle(&mut app);
         assert_eq!(visual.window_title().unwrap(), page_two);
         // Volume 1, then the folder that sorts before the archives.
