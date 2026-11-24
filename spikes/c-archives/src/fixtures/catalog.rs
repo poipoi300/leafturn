@@ -2,6 +2,7 @@
 
 use super::content::member_bytes;
 use super::damage::{self, seven_z_cases, zip_cases};
+use super::hostname;
 use super::manifest::Manifest;
 use super::names::{self, duplicate_cases, mixed_cases, shift_jis_cases, utf8_cases};
 use super::sevenz::{self, Blocks, SolidParams, Tool};
@@ -54,6 +55,16 @@ impl Store {
     pub fn path(&self, file: &str) -> PathBuf {
         self.root.join(file)
     }
+
+    /// The path a generator writes `file` to, which must be a valid Windows
+    /// name; see [`hostname`].
+    ///
+    /// # Errors
+    ///
+    /// An `InvalidInput` error naming the component Windows would refuse.
+    pub fn target(&self, file: &str) -> io::Result<PathBuf> {
+        hostname::join(&self.root, file)
+    }
 }
 
 /// The file a fixture id is stored in (a directory for `damaged`).
@@ -81,13 +92,17 @@ pub fn file_name(id: &str) -> Option<&'static str> {
 }
 
 /// A path in the system temp directory that no other call in this process shares.
-pub fn unique_temp_path(label: &str) -> PathBuf {
+///
+/// # Errors
+///
+/// An `InvalidInput` error when `label` makes the name invalid on Windows.
+pub fn unique_temp_path(label: &str) -> io::Result<PathBuf> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "lt-spike-c-{label}-{}-{unique}",
-        std::process::id()
-    ))
+    hostname::join(
+        &std::env::temp_dir(),
+        &format!("lt-spike-c-{label}-{}-{unique}", std::process::id()),
+    )
 }
 
 /// Parameters of the solid fixtures at `scale`.
@@ -149,7 +164,7 @@ pub fn generate(
             format!("unknown fixture {id}"),
         ));
     };
-    let path = dir.join(file);
+    let path = store.target(file)?;
     let manifest = |entries: Option<u64>, params: serde_json::Value, tool: Option<String>| {
         Manifest::describe(id, dir, file, entries, params, tool)
     };
@@ -269,8 +284,7 @@ pub fn generate(
             let params = solid_params(id, scale).expect("solid ids have parameters");
             let banner = match (scale, tool) {
                 (Scale::Full, Some(tool)) => {
-                    let work = std::env::temp_dir()
-                        .join(format!("lt-spike-c-solid-{}", std::process::id()));
+                    let work = unique_temp_path("solid")?;
                     std::fs::create_dir_all(&work)?;
                     let built = sevenz::build_with_tool(tool, &path, &work, &params);
                     let _ = std::fs::remove_dir_all(&work);
@@ -302,7 +316,7 @@ pub fn generate(
             )?]
         }
         "damaged" => {
-            let damaged = dir.join("damaged");
+            let damaged = store.target("damaged")?;
             std::fs::create_dir_all(&damaged)?;
             write_damaged(&damaged)?;
             Vec::new()
@@ -342,9 +356,9 @@ fn write_cd_reordered(path: &Path) -> io::Result<()> {
 /// An outer ZIP holding a cover, a stored 7z, a stored ZIP and a deflated 7z.
 fn write_nested(path: &Path, scale: Scale) -> io::Result<()> {
     let (members, member_len) = nested_shape(scale);
-    let scratch = unique_temp_path("nested");
+    let scratch = unique_temp_path("nested")?;
     std::fs::create_dir_all(&scratch)?;
-    let seven = scratch.join("inner.7z");
+    let seven = hostname::join(&scratch, "inner.7z")?;
     let params = SolidParams {
         members,
         member_len,
@@ -400,7 +414,7 @@ fn write_damaged(dir: &Path) -> io::Result<()> {
         zip.add(spec, &member_bytes(9, u64::from(n), 3_000, 128))?;
     }
     let healthy = zip.finish(b"", Zip64::Auto)?.into_inner();
-    std::fs::write(dir.join("healthy.zip"), &healthy)?;
+    std::fs::write(hostname::join(dir, "healthy.zip")?, &healthy)?;
     let eocd = healthy.len() - 22;
     let directory = usize::try_from(u32::from_le_bytes([
         healthy[eocd + 16],
@@ -412,7 +426,7 @@ fn write_damaged(dir: &Path) -> io::Result<()> {
     let first_data = 30 + zipfx::page_name(0).len();
     damage::write_cases(dir, "zip", &zip_cases(&healthy, directory, first_data))?;
 
-    let seven = dir.join("healthy.7z");
+    let seven = hostname::join(dir, "healthy.7z")?;
     let params = SolidParams {
         members: 6,
         member_len: 20_000,
@@ -437,6 +451,7 @@ mod tests {
     use super::*;
     use lt_provider_zip::{DEFAULT_INDEX_BUDGET, ZipIndex};
     use lt_source::FileSource;
+    use std::collections::BTreeSet;
 
     #[test]
     fn every_id_has_a_file_and_unknown_ids_are_refused() {
@@ -503,6 +518,108 @@ mod tests {
         }
         let damaged = std::fs::read_dir(store.path("damaged")).unwrap().count();
         assert!(damaged >= 18, "{damaged}");
+        only_catalogue_files_with_windows_valid_names(&store);
+    }
+
+    /// Everything the generator leaves on disk, as `/`-separated paths.
+    fn files_under(root: &Path) -> BTreeSet<String> {
+        fn walk(dir: &Path, prefix: &str, out: &mut BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                let relative = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), &relative, out);
+                } else {
+                    out.insert(relative);
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(root, "", &mut out);
+        out
+    }
+
+    /// The Windows-name regression check for the generator (issue #76), run on
+    /// a store that has just had every fixture generated into it: each path
+    /// component left on disk obeys the rules a Windows volume, or ntfs3 with
+    /// `windows_names`, enforces. Transient scratch paths are built with
+    /// `hostname::join`, so the same rules ran on them while the generator
+    /// worked. It runs inside the all-ids test so the 4 GiB `zip-4gib-offsets`
+    /// fixture, which a volume without sparse files stores in full, is written
+    /// once.
+    fn only_catalogue_files_with_windows_valid_names(store: &Store) {
+        assert_eq!(
+            hostname::invalid_paths_under(&store.root).unwrap(),
+            Vec::<String>::new()
+        );
+        // Names inside archives (`dir\page.png`, `./page.png`, `dir//page.png`,
+        // CP932 bytes) stay inside them: the only files are the catalogue's own.
+        let mut expected: BTreeSet<String> = BTreeSet::new();
+        for id in IDS.iter().filter(|id| **id != "damaged") {
+            expected.insert(file_name(id).unwrap().to_owned());
+            expected.insert(format!("{id}.manifest.json"));
+        }
+        let files = files_under(&store.root);
+        let (damaged, top): (BTreeSet<_>, BTreeSet<_>) = files
+            .into_iter()
+            .partition(|file| file.starts_with("damaged/"));
+        assert_eq!(top, expected);
+        assert!(
+            damaged
+                .iter()
+                .all(|file| file.ends_with(".zip") || file.ends_with(".7z")),
+            "{damaged:?}"
+        );
+    }
+
+    /// The tiny generation test cannot reach the names only the full-scale
+    /// 7-Zip command-line path writes: its loose scratch members.
+    #[test]
+    fn the_full_scale_scratch_member_names_are_windows_valid() {
+        let params = solid_params("solid-1g", Scale::Full).unwrap();
+        for n in 0..params.members {
+            hostname::check_relative(&sevenz::member_name(n)).unwrap();
+        }
+    }
+
+    #[test]
+    fn archive_only_names_would_be_refused_if_the_generator_tried_to_write_them() {
+        // The fixtures that carry hostile names do so inside the archive: these
+        // are legal there and illegal on a Windows volume.
+        let carried: Vec<String> = duplicate_cases()
+            .into_iter()
+            .map(|case| case.label)
+            .collect();
+        for name in ["dir\\page.png", "./page.png", "dir//page.png"] {
+            assert!(carried.iter().any(|label| label == name), "{name}");
+            assert!(hostname::check_relative(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_store_refuses_to_target_a_name_windows_would_reject() {
+        let dir = ScratchDir::new("cat-target");
+        let store = Store {
+            root: dir.path().to_path_buf(),
+        };
+        assert_eq!(
+            store.target("zip-10k.zip").unwrap(),
+            dir.path().join("zip-10k.zip")
+        );
+        for bad in ["nul.zip", "CON", "a?.zip", "dots.", "damaged/aux.7z"] {
+            let error = store.target(bad).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad}");
+        }
+        assert!(unique_temp_path("aux:").is_err());
+        assert!(
+            unique_temp_path("bad ").is_ok(),
+            "an interior label space is fine"
+        );
     }
 
     #[test]

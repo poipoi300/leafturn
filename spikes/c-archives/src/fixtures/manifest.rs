@@ -81,7 +81,8 @@ impl Manifest {
     /// Any IO or serialisation error.
     pub fn write(&self, dir: &Path) -> io::Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        std::fs::write(dir.join(format!("{}.manifest.json", self.id)), text + "\n")
+        let path = super::hostname::join(dir, &format!("{}.manifest.json", self.id))?;
+        std::fs::write(path, text + "\n")
     }
 }
 
@@ -98,10 +99,11 @@ pub(crate) mod testing {
     impl ScratchDir {
         pub fn new(label: &str) -> Self {
             let unique = NEXT.fetch_add(1, Ordering::SeqCst);
-            let path = std::env::temp_dir().join(format!(
-                "lt-spike-c-{label}-{}-{unique}",
-                std::process::id()
-            ));
+            let path = super::super::hostname::join(
+                &std::env::temp_dir(),
+                &format!("lt-spike-c-{label}-{}-{unique}", std::process::id()),
+            )
+            .unwrap();
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }

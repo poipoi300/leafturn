@@ -1,5 +1,6 @@
 //! Damaged and hostile variants of a healthy archive.
 
+use super::hostname;
 use std::io;
 use std::path::Path;
 
@@ -207,10 +208,15 @@ pub fn seven_z_cases(healthy: &[u8], header_at: usize) -> Vec<DamagedCase> {
 ///
 /// # Errors
 ///
-/// Any IO error from writing a file.
+/// Any IO error from writing a file, or an `InvalidInput` error when an id or
+/// the extension makes a name Windows would refuse; nothing is written then.
 pub fn write_cases(dir: &Path, extension: &str, cases: &[DamagedCase]) -> io::Result<()> {
-    for case in cases {
-        std::fs::write(dir.join(format!("{}.{extension}", case.id)), &case.bytes)?;
+    let paths = cases
+        .iter()
+        .map(|case| hostname::join(dir, &format!("{}.{extension}", case.id)))
+        .collect::<io::Result<Vec<_>>>()?;
+    for (case, path) in cases.iter().zip(paths) {
+        std::fs::write(path, &case.bytes)?;
     }
     Ok(())
 }
@@ -268,6 +274,25 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), cases.len());
         assert!(cases.iter().all(|case| case.bytes != healthy));
+    }
+
+    #[test]
+    fn a_case_id_that_windows_would_reject_stops_the_whole_write() {
+        let dir = ScratchDir::new("damage-windows");
+        let case = |id| DamagedCase {
+            id,
+            meaning: "test",
+            bytes: vec![1],
+        };
+        for bad in ["aux", "nul", "com1", "bad?", "a:b"] {
+            let cases = [case("fine"), case(bad)];
+            let error = write_cases(dir.path(), "zip", &cases).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad}");
+            assert!(error.to_string().contains(bad), "{error}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{bad}");
+        }
+        let error = write_cases(dir.path(), "", &[case("fine")]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "id then a dot");
     }
 
     #[test]

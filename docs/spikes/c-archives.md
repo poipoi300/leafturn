@@ -74,6 +74,36 @@ archive measured.
 | `nested-rar.zip` | a ZIP holding one stored RAR 5 sample (677 bytes), made by `scripts/make_extra_fixtures.py`; hash in `data/extra-fixtures.manifest.json` | 1.9 KiB |
 | `encrypted/` | one small member encrypted with ZipCrypto, WinZip AES-256, 7z AES-256 with plain headers and with encrypted headers, made by `scripts/make_extra_fixtures.py` with the 7-Zip command line (password `secret`) | 2.2 KiB |
 
+**Host file names.** Every path the fixture generators write to the host file system (the fixture
+files, their `*.manifest.json`, the `damaged/` cases, the scratch members the 7-Zip command line
+packs, the nested-archive scratch directory and the spool file) is a name a Windows volume accepts:
+no reserved device names (`CON`, `NUL`, `COM1`…, with or without an extension), no trailing dot or
+space, no control character below U+0020 and none of `<>:"/\|?*`, at most 255 UTF-16 units per
+component. `fixtures/hostname.rs` states those rules and the Rust generators build every host
+path through `hostname::join`, so a name that breaks them fails on any platform with an
+`InvalidInput` error that names the component, instead of passing on Linux and failing later on a
+Windows volume (as `EINVAL` on Linux's ntfs3 with `windows_names`; Win32 itself fails with its own
+errors or silently drops a trailing dot). The two Python scripts (`fetch_rar_samples.py`,
+`make_extra_fixtures.py`) write only constant names (`rar/*.rar`, `rar-samples.manifest.json`,
+`nested-rar.zip`, `encrypted/*`), which were checked by hand; no test enforces them. The Windows-hostile names the fixtures are about (`dir\page.png`,
+`./page.png`, `dir//page.png`) exist only as entry names inside archives and are never extracted
+to disk. No on-disk fixture needs a POSIX-only name, so nothing is gated by platform.
+`catalog::tests::every_tiny_fixture_generates_with_a_manifest_that_matches_its_file` generates
+every fixture and walks the result against the same rules. They were checked against a real
+ntfs3 mount with `windows_names`, which rejects the reserved names, trailing dots and spaces and
+the forbidden characters with `EINVAL`. It accepts `COM0` and `CON .txt`, which Windows documents
+as reserved and the validator refuses, and DEL (U+007F), which Windows and the validator accept.
+
+**Fixture generation on that mount (issue #76).** The `fixtures <dir> tiny` binary and the crate's
+unit tests passed on ntfs3 with `windows_names`, run one test at a time, so no generated name was
+what returned `EINVAL`. With the default parallel test runner four of the tests failed with
+`EINVAL` in `catalog::generate`. What differed: ntfs3 here does not keep the seeked-over span of
+`zip-4gib-offsets` sparse (`st_blocks` equal to the apparent size), so each tiny-scale generation
+writes 4.1 GiB, and five tests did so at once on a volume that was 98% full with 21 GiB free. That
+the error was a full volume reported as `EINVAL` is the likeliest cause and was not confirmed
+(proving it would have meant filling the volume). The 4 GiB cost on volumes without sparse files is
+a separate defect, tracked in issue #113.
+
 **Tools present on this machine:** `7z`/`7za`/`7zr` 7-Zip 26.06 (reads and writes 7z, ZIP, TAR and
 reads RAR/RAR5/LZH), `bsdtar` 3.8.11, `unzip`, `xz`, `zstd`, `dotnet` 10.0.114. **Missing:** `rar`,
 `unrar`, `zip`, `7zz`, `unar`. No RAR can be created here (the encoder is proprietary), so RAR is

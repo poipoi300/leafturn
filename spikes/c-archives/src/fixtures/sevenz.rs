@@ -2,6 +2,7 @@
 //! ones produced in process so tests need no external tool.
 
 use super::content::{jpeg_like_bytes, member_bytes};
+use super::hostname;
 use serde::{Deserialize, Serialize};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, SourceReader};
 use std::fs::File;
@@ -109,11 +110,11 @@ pub fn build_with_tool(
     // The tool runs inside `work`, so a relative output path would resolve there.
     let out = std::path::absolute(out)?;
     let out = out.as_path();
-    let members = work.join("p");
+    let members = hostname::join(work, "p")?;
     std::fs::create_dir_all(&members)?;
     for n in 0..params.members {
         let data = member_content(params, n);
-        std::fs::write(work.join(member_name(n)), data)?;
+        std::fs::write(hostname::join(work, &member_name(n))?, data)?;
     }
     if out.exists() {
         std::fs::remove_file(out)?;
