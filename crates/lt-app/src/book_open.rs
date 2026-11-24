@@ -30,6 +30,7 @@ use lt_ui::reader::{
     settings::{SettingEdited, SettingsModel},
 };
 
+mod close;
 mod flow;
 mod history;
 mod palette;

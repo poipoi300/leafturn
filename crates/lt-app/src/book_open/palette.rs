@@ -1,6 +1,7 @@
 //! The book commands a reader's command palette offers, run as their
 //! shortcuts run them: opening, reloading and closing the window's book,
-//! moving to a neighbouring book, and its bookmark.
+//! moving to a neighbouring book, and its bookmark, and closing the
+//! application.
 
 use gpui_kit::{AnyWindowHandle, App, WindowId};
 use lt_command::{Argument, CommandId, Invocation, ReaderState};
@@ -23,6 +24,7 @@ impl CommandHost for PaletteCommands {
                 | CommandId::NextBook
                 | CommandId::ParentBook
                 | CommandId::BookmarkToggle
+                | CommandId::CloseApplication
         )
     }
 
@@ -60,6 +62,7 @@ impl CommandHost for PaletteCommands {
             id @ (CommandId::PreviousBook | CommandId::NextBook | CommandId::ParentBook) => {
                 launch.open_adjacent(id, window, cx);
             }
+            CommandId::CloseApplication => launch.close_application(cx),
             CommandId::BookmarkToggle => {
                 // The registry gives the command its toggle by default.
                 if let Some(Argument::Toggle(mode)) = invocation.argument() {

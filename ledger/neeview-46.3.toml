@@ -1698,8 +1698,8 @@ source = "NeeView/Command/Commands/FocusMainViewCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Focus on main view: Move focus to the main view."
-tests = []
+expected = "Focus on main view: Move focus to the main view. Registered as `window.focus.reader`, with `IsToggle` and `NeedClosePanels` as NeeView's parameter. From a panel, the slider or the toolbar the page takes the keyboard without moving the reading cursor; with the toggle, a second run gives the keyboard back to where it came from, and `NeedClosePanels` closes the page list and the recent books first. NeeView binds no key to it. The Windows reference replay remains pending."
+tests = ["test:lt-ui::focus_main_view_returns_the_keyboard_to_the_page_without_moving_it", "test:lt-ui::reader_window_commands_preserve_page_and_focus_across_fullscreen", "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application"]
 
 [rows.defaults]
 group = "Panel"
@@ -1715,7 +1715,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleVisibleFilmStrip"
@@ -1794,8 +1793,8 @@ source = "NeeView/Command/Commands/ToggleFullScreenCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle full screen: Switch the full screen state."
-tests = []
+expected = "Toggle full screen: Switch the full screen state. Registered as `window.fullscreen` (the three fullscreen names, with a toggle argument) and `window.maximize`. F11 toggles fullscreen, and Escape leaves it when no keymap trigger, text field, palette or panel with the keyboard has taken the key; NeeView binds none. A request for the state the window is in is reported as disabled, where NeeView ignores it. Fullscreen and maximized are separate states, as in `WindowStateManager`, so `ToggleWindowMaximize` from fullscreen leaves it and then maximizes. GPUI's Windows `zoom` only maximizes, so there the command cannot restore a window. Entering and leaving keep the page and the place of the keyboard, and the checked state follows the platform window. Native traces on a headless Wayland compositor and the Windows reference replay remain pending."
+tests = ["test:lt-ui::reader_window_commands_preserve_page_and_focus_across_fullscreen", "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application", "test:lt-command::reader_queries_explain_blocked_turns_and_show_current_settings"]
 
 [rows.defaults]
 group = "Window"
@@ -1811,7 +1810,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.SetFullScreen"
@@ -1819,8 +1817,8 @@ source = "NeeView/Command/Commands/SetFullScreenCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Full screen: Make it full screen."
-tests = []
+expected = "Full screen: Make it full screen. Registered as `window.fullscreen` (the three fullscreen names, with a toggle argument) and `window.maximize`. F11 toggles fullscreen, and Escape leaves it when no keymap trigger, text field, palette or panel with the keyboard has taken the key; NeeView binds none. A request for the state the window is in is reported as disabled, where NeeView ignores it. Fullscreen and maximized are separate states, as in `WindowStateManager`, so `ToggleWindowMaximize` from fullscreen leaves it and then maximizes. GPUI's Windows `zoom` only maximizes, so there the command cannot restore a window. Entering and leaving keep the page and the place of the keyboard, and the checked state follows the platform window. Native traces on a headless Wayland compositor and the Windows reference replay remain pending."
+tests = ["test:lt-ui::reader_window_commands_preserve_page_and_focus_across_fullscreen", "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application", "test:lt-command::reader_queries_explain_blocked_turns_and_show_current_settings"]
 
 [rows.defaults]
 group = "Window"
@@ -1834,7 +1832,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.CancelFullScreen"
@@ -1842,8 +1839,8 @@ source = "NeeView/Command/Commands/CancelFullScreenCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Full screen OFF: Turn off full screen."
-tests = []
+expected = "Full screen OFF: Turn off full screen. Registered as `window.fullscreen` (the three fullscreen names, with a toggle argument) and `window.maximize`. F11 toggles fullscreen, and Escape leaves it when no keymap trigger, text field, palette or panel with the keyboard has taken the key; NeeView binds none. A request for the state the window is in is reported as disabled, where NeeView ignores it. Fullscreen and maximized are separate states, as in `WindowStateManager`, so `ToggleWindowMaximize` from fullscreen leaves it and then maximizes. GPUI's Windows `zoom` only maximizes, so there the command cannot restore a window. Entering and leaving keep the page and the place of the keyboard, and the checked state follows the platform window. Native traces on a headless Wayland compositor and the Windows reference replay remain pending."
+tests = ["test:lt-ui::reader_window_commands_preserve_page_and_focus_across_fullscreen", "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application", "test:lt-command::reader_queries_explain_blocked_turns_and_show_current_settings"]
 
 [rows.defaults]
 group = "Window"
@@ -1857,7 +1854,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleFullDesktop"
@@ -1911,8 +1907,8 @@ source = "NeeView/Command/Commands/ToggleWindowMaximizeCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Maximize window: Maximize the window. If it has already been maximized, restore it to its original size."
-tests = []
+expected = "Maximize window: Maximize the window. If it has already been maximized, restore it to its original size. Registered as `window.fullscreen` (the three fullscreen names, with a toggle argument) and `window.maximize`. F11 toggles fullscreen, and Escape leaves it when no keymap trigger, text field, palette or panel with the keyboard has taken the key; NeeView binds none. A request for the state the window is in is reported as disabled, where NeeView ignores it. Fullscreen and maximized are separate states, as in `WindowStateManager`, so `ToggleWindowMaximize` from fullscreen leaves it and then maximizes. GPUI's Windows `zoom` only maximizes, so there the command cannot restore a window. Entering and leaving keep the page and the place of the keyboard, and the checked state follows the platform window. Native traces on a headless Wayland compositor and the Windows reference replay remain pending."
+tests = ["test:lt-ui::reader_window_commands_preserve_page_and_focus_across_fullscreen", "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application", "test:lt-command::reader_queries_explain_blocked_turns_and_show_current_settings"]
 
 [rows.defaults]
 group = "Window"
@@ -1926,7 +1922,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ShowHiddenPanels"
@@ -4920,8 +4915,8 @@ source = "NeeView/Command/Commands/CloseApplicationCommand.cs"
 tier = "P1"
 owner = "lt-app"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Exit application: Quit this application."
-tests = []
+expected = "Exit application: Quit this application. Registered as `app.close`. The command palette and a trigger a user binds run it through the application, which waits up to three seconds for every reader window to answer the page commands it was given, writes the reading memory to the library and quits, so a turn still being prepared is not lost. A window closed by its title bar still flushes through the quit hook. NeeView binds no key to it and neither does Leafturn. The Windows reference replay remains pending."
+tests = ["test:lt-app::close_command_flushes_the_readers_current_position", "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application"]
 
 [rows.defaults]
 group = "Other"
@@ -4935,7 +4930,6 @@ touch = ""
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.TogglePermitFile"

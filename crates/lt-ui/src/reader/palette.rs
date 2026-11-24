@@ -217,6 +217,32 @@ pub(super) const fn reader_runs(id: CommandId) -> bool {
     super::input::Owner::of(id).is_some()
 }
 
+/// What a row found by a NeeView name stands for when that name fixes the
+/// argument of a command that has a default for it: `SetFullScreen` is
+/// fullscreen on, where the row found by its title toggles.
+fn fixed(spec: &CommandSpec, alias: Option<&str>) -> Option<Invocation> {
+    let ParameterSchema::Optional(_) = spec.parameters else {
+        return None;
+    };
+    let argument = spec
+        .legacy
+        .iter()
+        .find(|source| Some(source.name) == alias)?
+        .argument?;
+    Some(
+        spec.invocation(Some(argument))
+            .expect("a NeeView name supplies its command's kind of value"),
+    )
+}
+
+/// The row's checkmark, for the argument its name fixes.
+fn checked(spec: &CommandSpec, alias: Option<&str>, state: &ReaderState) -> Option<bool> {
+    fixed(spec, alias).map_or_else(
+        || spec.checked(state),
+        |invocation| invocation.checked(state),
+    )
+}
+
 /// The registry's canvas name for the reader's canvas.
 const fn background(mode: BackgroundMode) -> Background {
     match mode {
@@ -318,7 +344,7 @@ impl ReaderView {
             book,
             window: Some(WindowState {
                 fullscreen: window.is_fullscreen(),
-                maximized: window.is_maximized(),
+                maximized: self.maximized(window),
                 background: Some(background(self.appearance.background)),
                 ..self.window_state()
             }),
@@ -335,6 +361,7 @@ impl ReaderView {
     pub(super) fn availability(
         &self,
         spec: &CommandSpec,
+        alias: Option<&'static str>,
         state: &ReaderState,
         cx: &App,
     ) -> Result<(), Unavailable> {
@@ -344,7 +371,11 @@ impl ReaderView {
         if !owned && !host.is_some_and(|Host(host)| host.runs(id)) {
             return Err(Unavailable::NotYet);
         }
-        spec.enabled(state).map_err(Unavailable::Disabled)?;
+        match fixed(spec, alias) {
+            Some(invocation) => invocation.enabled(state),
+            None => spec.enabled(state),
+        }
+        .map_err(Unavailable::Disabled)?;
         let here = match id {
             CommandId::TogglePageSort
             | CommandId::SortPagesByEntry
@@ -417,8 +448,8 @@ impl ReaderView {
             .map(|row| {
                 let spec = row.id.spec();
                 (
-                    self.availability(spec, &state, cx),
-                    spec.checked(&state),
+                    self.availability(spec, row.alias, &state, cx),
+                    checked(spec, row.alias, &state),
                     std::mem::take(&mut bindings[row.id as usize]),
                 )
             })
@@ -495,14 +526,15 @@ impl ReaderView {
             .map(|Hit { id, field, .. }| {
                 let spec = id.spec();
                 let asks = matches!(spec.parameters, ParameterSchema::Required(_));
+                let alias = match field {
+                    Field::Alias(alias) => Some(alias),
+                    Field::Title | Field::Id => None,
+                };
                 PaletteRow {
                     id,
-                    alias: match field {
-                        Field::Alias(alias) => Some(alias),
-                        Field::Title | Field::Id => None,
-                    },
-                    availability: self.availability(spec, &session.state, cx),
-                    checked: spec.checked(&session.state),
+                    alias,
+                    availability: self.availability(spec, alias, &session.state, cx),
+                    checked: checked(spec, alias, &session.state),
                     bindings: std::mem::take(&mut bindings[id as usize]),
                     asks,
                 }
@@ -631,9 +663,10 @@ impl ReaderView {
             return;
         }
         let ParameterSchema::Required(kind) = spec.parameters else {
-            let invocation = spec
-                .invocation(None)
-                .expect("a command without a required value takes its default");
+            let invocation = fixed(spec, row.alias).unwrap_or_else(|| {
+                spec.invocation(None)
+                    .expect("a command without a required value takes its default")
+            });
             self.run_from_palette(invocation, window, cx);
             return;
         };
@@ -804,10 +837,28 @@ impl ReaderView {
         self.close_palette(window, cx);
         if reader_runs(invocation.id()) {
             self.dispatch_registered(invocation, window, cx);
-        } else if let Some(Host(host)) = cx.try_global::<Host>().cloned() {
-            let handle = window.window_handle();
-            cx.defer(move |cx| host.run(invocation, handle, cx));
+        } else {
+            self.dispatch_hosted(invocation, window, cx);
         }
+    }
+
+    /// Hands `invocation` to the application, once the window is free, if it
+    /// runs the command. Returns whether it will.
+    pub(super) fn dispatch_hosted(
+        &mut self,
+        invocation: Invocation,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(Host(host)) = cx.try_global::<Host>().cloned() else {
+            return false;
+        };
+        if !host.runs(invocation.id()) {
+            return false;
+        }
+        let handle = window.window_handle();
+        cx.defer(move |cx| host.run(invocation, handle, cx));
+        true
     }
 
     /// The palette over the reader while it is open.

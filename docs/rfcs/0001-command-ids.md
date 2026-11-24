@@ -207,6 +207,63 @@ reader dispatches it and reports the panel as its checked state. It runs only
 where the application has opened a library; elsewhere the palette lists it as
 not available here.
 
+[#39](https://github.com/poipoi300/leafturn/issues/39) gives
+`window.fullscreen`, `window.maximize`, `window.focus.reader` and `app.close`
+their behaviour and keeps their IDs, parameters and availability. The source
+is the same NeeView 46.3 commit: `ToggleFullScreenCommand`,
+`SetFullScreenCommand`, `CancelFullScreenCommand`,
+`ToggleWindowMaximizeCommand`, `FocusMainViewCommand`, `CloseApplicationCommand`,
+`WindowStateManager`, `MainViewManager.FocusMainView` and
+`FocusMainViewCommandParameter`. The window commands act on the reader window
+that runs them and read their state back from it, so the checked and enabled
+results the palette and a menu show are what the window is doing. The palette
+no longer lists them as unavailable. A row the palette finds by a NeeView name
+that fixes the argument (`SetFullScreen`, `CancelFullScreen`) is judged and
+run with that argument, so `CancelFullScreen` is disabled in a window that is
+not fullscreen, where the row found by the title toggles.
+
+**Fullscreen.** The three upstream names share `window.fullscreen` with a
+toggle argument: toggle, on or off. A request for the state the window is in
+changes nothing, and the registry reports it as disabled with
+`AlreadyInFullscreenState`, where NeeView only ignores it. The ID is checked
+while the window is fullscreen, and `CancelFullScreen` is checked while it is
+not. Fullscreen is a state of its own, as in NeeView's `WindowStateManager`,
+so a fullscreen window is not maximized. **F11** toggles it, as in the NeeView
+presets. **Escape** leaves fullscreen when nothing else has taken the key:
+NeeView binds none, so Leafturn's reader does this itself, after the keymap
+(a trigger a user binds to Escape runs first), and never while a text field,
+a panel that has the keyboard, or the palette is open. The slider, page list
+and filmstrip return the keyboard to the page on their first Escape, so the
+second leaves fullscreen. A held key does not repeat it. The page the reader
+shows and the place the keyboard is in are never touched by a transition: the
+reader fits that page to the new size as it does for any resize.
+
+**Maximize.** `ToggleWindowMaximize` maximizes a window that is not
+maximized and restores one that is. From fullscreen it leaves fullscreen and
+maximizes, as `ToggleMaximize` does when the state is not `Maximized`; the
+maximize waits until the platform has left fullscreen, because leaving it is
+asynchronous on Windows and macOS. GPUI's Windows `zoom` only maximizes, so
+there the command cannot restore a maximized window until GPUI offers a
+restore; the other platforms toggle.
+
+**Focus.** `FocusMainView` takes the `FocusMainView` parameter that
+`window.focus.reader` already carries: `IsToggle` (on by default) and
+`NeedClosePanels`. With the toggle and the page already holding the keyboard,
+it gives the keyboard back to what had it before, if that is still there;
+otherwise the page takes the keyboard and the command remembers where it came
+from. Without the toggle it only takes the keyboard. `NeedClosePanels` closes
+the page list and the recent books first. It runs from the keymap and the palette, moves no page and
+needs a window and nothing else, as NeeView's `CanExecute` is always true.
+
+**Close.** `CloseApplication` has no key in NeeView and none here, but a user
+can bind one, which the reader hands to the application as the palette does.
+The application waits, up to three seconds, for each reader window to answer
+the page commands it was given, so a turn still being prepared settles first.
+The reader tells the book which page settled before it reports the turn
+answered, so the library has the position when the wait ends. It then writes
+the reading memory to the library and quits. The quit hook
+that flushes the library stays, for a window closed by its title bar.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
