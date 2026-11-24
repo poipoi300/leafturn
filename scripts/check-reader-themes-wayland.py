@@ -21,10 +21,15 @@ from wl_input import KEYCODES, Client, Driver, check_private_runtime_dir, compil
 BOOK = ROOT / "fixtures/kill-test/sample.cbz"
 DARK = bytes.fromhex("121417")
 LIGHT = bytes.fromhex("e2e4e7")
+SAFE = bytes.fromhex("000000")
 PAPER = bytes.fromhex("ffedca")
 # Chrome surfaces, sampled inside the open page list.
 SURFACE = {DARK: bytes.fromhex("1d2023"), LIGHT: bytes.fromhex("f3f4f6")}
-NAME = {DARK: "dark", LIGHT: "light"}
+NAME = {DARK: "dark", LIGHT: "light", SAFE: "safe"}
+# Page list geometry in logical pixels: the panel width, and the middle of its
+# second row below the toolbar and heading.
+LIST_WIDTH = 296
+SECOND_ROW = 140
 
 
 def until(check: Callable[[], bool], description: str) -> None:
@@ -91,6 +96,20 @@ def measure(action: Callable[[], None], color: bytes, env: dict[str, str]) -> fl
 def key(driver: Driver, name: str) -> None:
     for down in (True, False):
         driver.key_event(KEYCODES[name], down)
+
+
+def show_row_states(driver: Driver, env: dict[str, str], width: int, height: int, surface: bytes) -> None:
+    """Open the page list with page 1 current, page 2 hovered and page 3 focused."""
+    # P opens the list with keyboard focus on the current page, page 1.
+    key(driver, "p")
+    if surface == SAFE:
+        # The safe surface matches its canvas, so wait for the list's divider.
+        until(lambda: read_pixel(env, width - LIST_WIDTH, height - 20) != SAFE, "page list did not open")
+    else:
+        until(lambda: read_pixel(env, width - 20, height - 20) == surface, "page list did not open")
+    for _ in range(2):
+        key(driver, "down")
+    driver.move(width - LIST_WIDTH // 2, SECOND_ROW)
 
 
 def verify_isolation(reader: subprocess.Popen, binary: str, env: dict[str, str]) -> None:
@@ -186,7 +205,8 @@ def main() -> None:
             keymap = compile_keymap()
             client = Client.connect(socket)
             driver = Driver(client, keymap)
-            with client.sock, process([binary, str(BOOK)], env, args.output / "reader.log") as reader:
+            driver.size = (width, height)
+            with process([binary, str(BOOK)], env, args.output / "reader.log") as reader:
                 verify_isolation(reader, binary, env)
                 wait_canvas(env, DARK)
                 until(lambda: read_pixel(env, width // 2, 155) == PAPER, "page did not appear")
@@ -209,13 +229,8 @@ def main() -> None:
                 for index in range(args.samples):
                     color = DARK if index % 2 == 0 else LIGHT
                     switch.append(measure(lambda: key(driver, "t"), color, env))
-                # P opens the page list and moves keyboard focus to its first row.
                 current = LIGHT if args.samples % 2 == 0 else DARK
-                key(driver, "p")
-                until(
-                    lambda: read_pixel(env, width - 20, height - 20) == SURFACE[current],
-                    "page list did not open",
-                )
+                show_row_states(driver, env, width, height, SURFACE[current])
                 capture("page-list", current)
                 other = DARK if current == LIGHT else LIGHT
                 key(driver, "t")
@@ -224,7 +239,16 @@ def main() -> None:
                     lambda: read_pixel(env, width - 20, height - 20) == SURFACE[other],
                     "page list did not change theme",
                 )
+                # GPUI recomputes hover from pointer motion, not from a theme change.
+                driver.move(width - LIST_WIDTH // 2 + 1, SECOND_ROW)
                 capture("page-list", other)
+                driver.move(0, height - 1)
+            with client.sock, process([binary, str(BOOK), "--safe-theme"], env, args.output / "safe.log") as reader:
+                verify_isolation(reader, binary, env)
+                until(lambda: read_pixel(env, width // 2, 155) == PAPER, "safe page did not appear")
+                wait_canvas(env, SAFE)
+                show_row_states(driver, env, width, height, SAFE)
+                capture("page-list", SAFE)
             if not args.samples:
                 return
             theme = runtime / "reader.json5"

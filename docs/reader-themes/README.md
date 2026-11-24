@@ -8,8 +8,17 @@ underline.
 
 ![Dark reader theme](dark.png)
 
-The [page list goldens](../page-list/) come from the same session. **P** opens
-the list, which takes keyboard focus on page 1.
+The [page list goldens](../page-list/) come from the same session, plus a
+second reader started with `--safe-theme`. **P** opens the list with keyboard
+focus on page 1, the current page. Two **Down** presses move the keyboard
+cursor to page 3, and the pointer rests on page 2. Each capture shows the
+three row states side by side.
+
+![Light page list](../page-list/light.png)
+
+![Dark page list](../page-list/dark.png)
+
+![Safe page list](../page-list/safe.png)
 
 ## Palette
 
@@ -23,15 +32,32 @@ surfaces and never pure white. Canvases and surfaces have an OKLCH chroma of
 | Surface (`osd.background`) | `#F3F4F6` | `#1D2023` |
 | Ink (`colors.foreground`) | `#22262B` | `#E6E9EC` |
 
-Borders, focus rings and fills use the ink at the fixed opacities in
+Toolbar borders, focus rings and fills use the ink at the fixed opacities in
 `crates/lt-ui/src/reader/theme.rs`. The `chrome_contrast` test checks the
 built-in themes in each canvas mode. It requires 4.5:1 for text and muted text
-and 3:1 for focus outlines, hover outlines and the solid ink that marks the
-selected row and the open Pages button. Each pair is measured on the surface,
-the selected-row fill and the hover fill. Dividers, the diagnostic outline and
-the fills themselves are not measured. The dividers and the outline are
-decorative. Every fill state also carries an ink mark, except mouse hover,
-which WCAG 1.4.11 does not cover.
+and 3:1 for focus outlines, hover outlines and the underline that marks the
+open Pages button. Each pair is measured on the surface and the open-button
+fill. Dividers, the diagnostic outline and the fills themselves are not
+measured. The dividers and the outline are decorative.
+
+Page list rows paint from the `list.*` tokens in
+[RFC 92](../rfcs/0092-list-row-state-tokens.md). Each built-in theme sets
+them as ink opacities:
+
+| Row state | Paint | Light | Dark | Safe |
+| --- | --- | ---: | ---: | ---: |
+| Current page | fill | 0.09 | 0.10 | 0.20 |
+| Current page | 3 px bar | 1 | 1 | 1 |
+| Keyboard focus | 2 px outline | 0.60 | 0.50 | 0.60 |
+| Hover | fill | 0.06 | 0.06 | 0.14 |
+| Pressed | fill | 0.12 | 0.12 | 0.26 |
+
+The current page's name is also medium weight. The resolver rejects a theme
+whose bar or focus outline falls below 3:1 on the surface. The
+`page_list_row_states_resolve_from_theme_tokens` test also requires 3:1 for
+both on every row fill, and 4.5:1 for text and page numbers on every fill. The
+fills need no 3:1 of their own. The bar marks the current page, and WCAG
+1.4.11 does not cover hover or press.
 
 ## Reproduce the captures
 
@@ -47,8 +73,8 @@ uv run --locked python scripts/check-reader-themes-wayland.py \
 ```
 
 The checker starts a private headless sway and verifies the reader's process
-environment and window ownership. It then captures four 1280×800 compositions,
-the reader and the page list in each theme. Before each capture it waits until
+environment and window ownership. It then captures five 1280×800 compositions:
+the reader in Light and Dark, and the page list in Light, Dark and Safe. Before each capture it waits until
 the frame stops changing for half a second, so the focus ring and the fine
 page level are on screen. The comparison allows a per-channel delta of 12,
 with at most 0.3% of pixels outside that tolerance for font rasterization and
@@ -72,7 +98,8 @@ approximation of the PLAN §12 reference profile.
 | Built-in switch | 30 | 33.27 ms | 33.41 ms | ≤50 ms |
 | Hot reload | 30 | 50.51 ms | 50.72 ms | <100 ms |
 
-All four 1280×800 goldens passed. The light ink and surface reach 13.83:1,
-dark reaches 13.43:1 and safe mode reaches 21:1. The resolver checks the same
+All four 1280×800 goldens of that run passed. The safe page list golden was
+added later, with #92. The light ink and surface reach 13.83:1, dark reaches
+13.43:1 and safe mode reaches 21:1. The resolver checks the same
 combinations with each canvas override. The sample CBZ SHA-256 is
 `28316de48c7ac03c1e6c927e7a2ab47d082d2dd34d3e5684b93cc3c70c47705b`.
