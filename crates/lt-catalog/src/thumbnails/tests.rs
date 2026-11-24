@@ -369,6 +369,28 @@ fn dots_relative_paths_and_a_linked_file_do_not_hide_an_os_store() {
         let linked = OsThumbnailLocations::new(Some(&home_link), None, None);
         assert!(linked.contains(&real_home.path().join(".cache").join("thumbnails")));
 
+        // A `..` after a link steps out of the link's target.
+        let inside = store.join("sub");
+        fs::create_dir_all(&inside).unwrap();
+        std::os::unix::fs::symlink(&inside, mine.join("to-sub")).unwrap();
+        let tricky = mine.join("to-sub").join("..").join("fresh").join("..");
+        assert!(os.contains(&tricky));
+        assert!(ThumbnailCache::open(&tricky, GIB, &os).is_err());
+        assert!(!store.join("fresh").exists());
+
+        // A linked directory holding a dangling relative link to the store.
+        let other = root.path().join(".cache").join("other");
+        fs::create_dir_all(&other).unwrap();
+        let alias = root.path().join("alias2");
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        std::os::unix::fs::symlink(
+            Path::new("..").join("thumbnails").join("cache.sqlite"),
+            other.join(FILE_NAME),
+        )
+        .unwrap();
+        assert!(ThumbnailCache::open(&alias, GIB, &os).is_err());
+        assert!(!store.join("cache.sqlite").exists());
+
         // The cache file may itself be a link into a store.
         fs::create_dir_all(&store).unwrap();
         let file = mine.join(FILE_NAME);

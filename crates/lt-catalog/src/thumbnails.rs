@@ -14,6 +14,8 @@
 //! [`ThumbnailCache::invalidate_source`] deletes what an older revision left.
 
 use std::{
+    collections::VecDeque,
+    ffi::OsString,
     fs, io,
     path::{Component, Path, PathBuf},
     sync::Mutex,
@@ -116,17 +118,14 @@ impl OsThumbnailLocations {
     pub fn contains(&self, path: &Path) -> bool {
         let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         let folded = fold_dots(&absolute);
-        let candidates = [
-            resolve_existing(&absolute),
-            resolve_existing(&folded),
-            folded,
-        ];
+        let candidates = [walk_links(&absolute), resolve_existing(&folded), folded];
         let roots: Vec<PathBuf> = self
             .roots
             .iter()
             .flat_map(|root| {
-                let folded = fold_dots(&std::path::absolute(root).unwrap_or_else(|_| root.clone()));
-                [resolve_existing(&folded), folded]
+                let absolute = std::path::absolute(root).unwrap_or_else(|_| root.clone());
+                let folded = fold_dots(&absolute);
+                [walk_links(&absolute), resolve_existing(&folded), folded]
             })
             .collect();
         candidates.iter().any(|path| {
@@ -147,11 +146,14 @@ fn fold_dots(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir
-                if matches!(folded.components().next_back(), Some(Component::Normal(_))) =>
-            {
-                folded.pop();
-            }
+            Component::ParentDir => match folded.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    folded.pop();
+                }
+                // Nothing is above a root, and a leading `..` stays.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => folded.push(component),
+            },
             other => folded.push(other),
         }
     }
@@ -173,31 +175,74 @@ fn starts_with(path: &Path, root: &Path) -> bool {
     })
 }
 
-/// Resolves links in the longest existing prefix, so a link that points into
-/// an OS store cannot disguise it. A link whose target does not exist yet is
-/// followed too, because creating the file would create it there. The rest of
-/// the path is kept as written.
-fn resolve_existing(path: &Path) -> PathBuf {
-    resolve_links(path, 0)
+/// One owned component of a path being resolved.
+enum Part {
+    Root(OsString),
+    Current,
+    Parent,
+    Name(OsString),
 }
 
-fn resolve_links(path: &Path, depth: u8) -> PathBuf {
-    const MAX_LINKS: u8 = 16;
+fn parts(path: &Path) -> impl DoubleEndedIterator<Item = Part> {
+    path.components()
+        .map(|component| match component {
+            Component::Prefix(_) | Component::RootDir => {
+                Part::Root(component.as_os_str().to_owned())
+            }
+            Component::CurDir => Part::Current,
+            Component::ParentDir => Part::Parent,
+            Component::Normal(name) => Part::Name(name.to_owned()),
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// Resolves `path` component by component, as the file system would: a
+/// symbolic link, whether its target exists yet or not, is replaced by its
+/// target before the next component, so a `..` after a link steps out of the
+/// link's target, not out of the link's own directory. What does not exist
+/// is kept as written.
+fn walk_links(path: &Path) -> PathBuf {
+    const MAX_LINKS: u8 = 40;
+    let mut pending: VecDeque<Part> = parts(path).collect();
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop_front() {
+        match part {
+            Part::Root(root) => resolved.push(root),
+            Part::Current => {}
+            Part::Parent => {
+                resolved.pop();
+            }
+            Part::Name(name) => {
+                let next = resolved.join(name);
+                match fs::read_link(&next) {
+                    Ok(target) if links < MAX_LINKS => {
+                        links += 1;
+                        if target.has_root() {
+                            resolved = PathBuf::new();
+                        }
+                        // The target's components go in front of the rest.
+                        for part in parts(&target).rev() {
+                            pending.push_front(part);
+                        }
+                    }
+                    _ => resolved = next,
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Resolves links in the longest existing prefix with the platform's own
+/// canonicalisation, which also sees what a plain link walk cannot, such as
+/// Windows junctions. The rest of the path is kept as written.
+fn resolve_existing(path: &Path) -> PathBuf {
     let mut tail = Vec::new();
     let mut head = path;
     loop {
-        let resolved = match fs::canonicalize(head) {
-            Ok(resolved) => Some(resolved),
-            // A dangling link: its target is where a created file would land.
-            Err(_) if depth < MAX_LINKS => fs::read_link(head).ok().map(|target| {
-                let target = head
-                    .parent()
-                    .map_or(target.clone(), |parent| parent.join(&target));
-                resolve_links(&fold_dots(&target), depth + 1)
-            }),
-            Err(_) => None,
-        };
-        if let Some(resolved) = resolved {
+        if let Ok(resolved) = fs::canonicalize(head) {
             return tail
                 .iter()
                 .rev()

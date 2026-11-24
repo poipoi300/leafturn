@@ -402,7 +402,21 @@ fn memory_is_bounded_and_the_decode_pool_is_untouched() {
     assert!(table.is_resident(&Id::Page(1)));
 
     // A result bigger than the whole pool is not kept.
-    assert!(make(&mut table, window, thumb(1, 50, 1), 3, 13 * MIB).is_none());
+    let whole_pool = Source::<u32>::Stored { jpeg: 1 };
+    let too_big = ScaleCost {
+        output: 13 * MIB,
+        ..SCALE
+    };
+    assert!(matches!(
+        request(
+            &mut table,
+            window,
+            thumb(1, 50, 1),
+            visible(3),
+            work(0, &whole_pool, (Device::Memory, Device::Memory), too_big)
+        ),
+        Subscription::TooLarge
+    ));
 
     // Pages: the capacity counts results, as NeeView's ThumbnailPageCapacity
     // does, and the farthest from the viewport go first.
@@ -434,8 +448,11 @@ fn memory_is_bounded_and_the_decode_pool_is_untouched() {
     table.set_background(0, 0);
     assert_eq!(table.background_resident(), (0, 0));
     assert!(
-        make(&mut table, window, thumb(1, 9, 1), 0, MIB).is_none(),
-        "a zero capacity keeps nothing"
+        matches!(
+            ask(&mut table, window, thumb(1, 9, 1), 0, Device::Memory),
+            Subscription::TooLarge
+        ),
+        "a zero capacity keeps, and so makes, nothing"
     );
 
     // A thumbnail the UI still holds cannot be evicted. When everything is
@@ -676,7 +693,8 @@ fn late_results_and_revision_changes_are_dropped() {
 fn pools_stay_isolated_and_credit_pressure_preempts() {
     let (reader, window) = (subscriber(1, 1), subscriber(2, 1));
 
-    // A thumbnail waits for room rather than evicting a decoded page.
+    // A full decode allocation neither starves a thumbnail nor is evicted for
+    // it: the thumbnail's output is charged to its own pool.
     let tight = Limits {
         decoded: 4 * MIB + MIB / 2,
         ..Limits::default()
@@ -695,8 +713,12 @@ fn pools_stay_isolated_and_credit_pressure_preempts() {
     let shown = table.dispatch(ms(1)).expect("page");
     finish(&mut table, &shown, 4 * MIB);
     ask(&mut table, window, thumb(1, 1, 1), 1, Device::Memory);
-    assert!(table.dispatch(ms(2)).is_none(), "no room without eviction");
-    assert!(table.is_resident(&Id::Page(1)));
+    let made = table
+        .dispatch(ms(2))
+        .expect("the thumbnail does not wait for the decode pool");
+    assert!(finish(&mut table, &made, MIB).unwrap().value.is_some());
+    assert!(table.is_resident(&Id::Page(1)), "and evicts nothing");
+    assert_eq!(table.background_resident(), (MIB, 1));
 
     // Scratch held by a thumbnail's decode is given back to a turn that needs it.
     let mut table = Table::new(Limits::default());
@@ -758,6 +780,88 @@ fn pools_stay_isolated_and_credit_pressure_preempts() {
         table.dispatch(ms(3)).expect("the turn runs").key,
         Id::Page(7)
     );
+
+    // Resources a turn took back from thumbnails are the turn's: nothing from
+    // the background starts in them while the turn still waits.
+    let mut table = Table::new(Limits::default());
+    table.advance(reader);
+    table.advance(window);
+    let heavy = Source::<u32>::Decode(DecodeCost {
+        input: MIB,
+        scratch: 50 * MIB,
+        output: 0,
+    });
+    for n in 0..3 {
+        request(
+            &mut table,
+            window,
+            thumb(1, n, 1),
+            visible(1),
+            work(0, &heavy, (Device::Memory, Device::Memory), SCALE),
+        );
+    }
+    let running = drain(&mut table);
+    assert_eq!(
+        running.len(),
+        2,
+        "the third does not fit beside two in the scratch pool"
+    );
+    let (number, turn, job) = big_page(8, Group::VisiblePreview);
+    let job = Work {
+        bytes: Bytes {
+            scratch: 80 * MIB,
+            ..job.bytes
+        },
+        ..job
+    };
+    table.subscribe(reader, Id::Page(number), turn, job);
+    assert!(running.iter().all(cancelled));
+    table.complete(running[0].attempt, ms(3), None);
+    assert!(
+        table.dispatch(ms(3)).is_none(),
+        "one thumbnail still holds the scratch"
+    );
+    table.complete(running[1].attempt, ms(4), None);
+    assert_eq!(
+        table.dispatch(ms(4)).expect("the turn runs").key,
+        Id::Page(8)
+    );
+
+    // A job that already runs does not take resources from thumbnails again.
+    let mut table = Table::new(Limits::default());
+    table.advance(reader);
+    table.advance(window);
+    page(
+        &mut table,
+        reader,
+        1,
+        Group::VisiblePreview,
+        Device::Memory,
+        1,
+    );
+    let turn = table.dispatch(ms(1)).expect("turn");
+    request(
+        &mut table,
+        window,
+        thumb(1, 1, 1),
+        visible(1),
+        stored(Device::Memory),
+    );
+    let background = table.dispatch(ms(2)).expect("thumbnail");
+    table.advance(subscriber(5, 1));
+    page(
+        &mut table,
+        subscriber(5, 1),
+        1,
+        Group::VisiblePreview,
+        Device::Memory,
+        1,
+    );
+    assert!(
+        !cancelled(&background),
+        "joining a running turn takes nothing"
+    );
+    finish(&mut table, &turn, MIB);
 
     // A page invalidated while leased is evicted first once released, ahead
     // of a valid page that was used longer ago.

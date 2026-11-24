@@ -308,6 +308,9 @@ struct Running<K> {
     service: u32,
     cpu: usize,
     speculative: bool,
+    /// Made for the background group: its output is charged to that pool's
+    /// in-flight total, not to the decode allocation.
+    background: bool,
     started: Duration,
     cancelled: Arc<AtomicBool>,
     /// Stuck in a read: it holds its byte credit but no CPU or read slot.
@@ -368,6 +371,8 @@ pub struct Scheduler<K, W, V> {
     output: u64,
     speculation: u64,
     speculative_resident: u64,
+    /// Output reserved by running background executions.
+    background_output: u64,
     background_resident: u64,
     background_count: usize,
     /// Keyed by volume, so a loose file and a ZIP on one mount share a verdict.
@@ -424,6 +429,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             output: 0,
             speculation: 0,
             speculative_resident: 0,
+            background_output: 0,
             background_resident: 0,
             background_count: 0,
             quarantine: HashMap::new(),
@@ -709,6 +715,9 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             demand,
             work,
         };
+        // A job that already runs has its resources. Only one that waits
+        // may take them back from background work.
+        let waiting;
         if let Some(&row) = self.job_index.get(&key) {
             let job = &mut self.jobs[row];
             if let Some(current) = job.subscribers.iter_mut().find(|old| old.id == subscriber) {
@@ -717,7 +726,9 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 job.subscribers.push(interest);
             }
             self.reconcile_running(row);
+            waiting = self.jobs[row].attempt.is_none();
         } else {
+            waiting = true;
             let sequence = self.next_serial();
             self.job_index.insert(key.clone(), self.jobs.len());
             self.jobs.push(Job {
@@ -727,7 +738,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 sequence,
             });
         }
-        if foreground {
+        if foreground && waiting {
             self.preempt_background(device, cpu, bytes);
         }
         Subscription::Waiting
@@ -748,11 +759,19 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         // Executions in flight hold input, scratch and total credit that
         // eviction cannot return, so a foreground job short of them waits
         // on the executions unless the background ones stop.
+        // Leased pages cannot be evicted either, so they count with the
+        // executions against the total.
+        let pinned: u64 = self
+            .cache
+            .iter()
+            .filter(|entry| !entry.background && Arc::strong_count(&entry.value.0) > 1)
+            .map(|entry| entry.bytes)
+            .sum();
         let credit_short = bytes.input > self.limits.input - self.input
             || bytes.scratch > self.limits.scratch - self.scratch
-            || bytes
-                .total()
-                .is_some_and(|total| total > self.limits.bytes - self.reserved);
+            || bytes.total().is_some_and(|total| {
+                total > self.limits.bytes.saturating_sub(self.reserved + pinned)
+            });
         if !cpu_short && !read_short && !credit_short {
             return;
         }
@@ -794,7 +813,10 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             && bytes.input <= self.limits.input
             && bytes.scratch <= self.limits.scratch
             && bytes.output <= self.limits.decoded
-            && (group.foreground() || (cpu < self.limits.workers && total <= self.limits.prefetch))
+            && (group.foreground()
+                || (cpu < self.limits.workers
+                    && total <= self.limits.prefetch
+                    && (group != Group::Background || bytes.output <= self.limits.background)))
     }
 
     /// Earliest time eligibility may change after a failed dispatch. Pass the
@@ -818,6 +840,19 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             .filter(|running| !running.blocked)
             .map(|running| running.cpu)
             .sum();
+        // While a foreground job that could start is waiting for resources,
+        // nothing from the background group starts: the resources background
+        // work gave back are the foreground job's.
+        let foreground_waiting = self.jobs.iter().any(|job| {
+            job.attempt.is_none()
+                && job.subscribers.iter().any(|interest| {
+                    let demand = &interest.demand;
+                    demand.group.foreground()
+                        && demand.earliest <= now
+                        && !self.is_quarantined(interest.work.device)
+                        && demand.after.iter().all(|key| self.is_resident(key))
+                })
+        });
         for (row, job) in self.jobs.iter().enumerate() {
             if job.attempt.is_some()
                 || self
@@ -842,6 +877,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     || work.bytes.scratch > self.limits.scratch - self.scratch
                     || demand.earliest > now
                     || !demand.after.iter().all(|key| self.is_resident(key))
+                    || (demand.group == Group::Background && foreground_waiting)
                     || (!demand.group.foreground()
                         && (occupied + work.cpu == self.limits.workers
                             || (matches!(work.device, Device::Local(_)) && reads != 0)))
@@ -863,10 +899,14 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             let bytes = interest.work.bytes;
             let keep = interest.demand.after.clone();
             let speculative = !group.foreground();
-            // A thumbnail waits for room. It never evicts a decoded page or
-            // imminent prefetch to start.
-            let admitted = if group == Group::Background {
-                self.shortage(bytes, true) == (0, 0, 0)
+            // A background job waits for room. It never evicts a decoded page
+            // or imminent prefetch to start, and its output is bounded by the
+            // background pool, so a full decode allocation cannot starve it.
+            let background = group == Group::Background;
+            let admitted = if background {
+                self.shortage(bytes, false).0 == 0
+                    && bytes.reserved() <= self.limits.prefetch - self.speculation
+                    && bytes.output <= self.limits.background - self.background_output
             } else {
                 self.make_room(bytes, speculative, &keep)
             };
@@ -881,7 +921,11 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             self.reserved += bytes.reserved();
             self.input += bytes.input;
             self.scratch += bytes.scratch;
-            self.output += bytes.output;
+            if background {
+                self.background_output += bytes.output;
+            } else {
+                self.output += bytes.output;
+            }
             if speculative {
                 self.speculation += bytes.reserved();
             }
@@ -894,6 +938,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     service: work.service,
                     cpu: work.cpu,
                     speculative,
+                    background,
                     started: now,
                     cancelled: Arc::clone(&cancelled),
                     blocked: false,
@@ -977,7 +1022,11 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         self.reserved -= running.bytes.reserved();
         self.input -= running.bytes.input;
         self.scratch -= running.bytes.scratch;
-        self.output -= running.bytes.output;
+        if running.background {
+            self.background_output -= running.bytes.output;
+        } else {
+            self.output -= running.bytes.output;
+        }
         if running.speculative {
             self.speculation -= running.bytes.reserved();
         }
