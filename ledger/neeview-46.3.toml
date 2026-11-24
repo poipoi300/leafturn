@@ -10444,8 +10444,8 @@ source = "NeeView/Config/FilmStripConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.FilmStrip.ThumbnailSize` is an obsolete key that import still accepts and maps to `ImageWidth`."
-tests = []
+expected = "`Config.FilmStrip.ThumbnailSize` is an obsolete key that import still accepts and maps to `ImageWidth`. The thumbnail service keeps NeeView's 256 px JPEG quality 80 default and 100 resident pages, with a 32 MiB memory pool and a profile-private disk cache. Settings round trip, UI and import remain."
+tests = ["test:lt-sched::thumbnail_demand_is_coalesced_bounded_and_cannot_delay_a_foreground_turn", "test:lt-raster::thumbnail_default_keeps_aspect_at_the_configured_size", "test:lt-catalog::the_disk_cap_evicts_the_least_recently_used_down_to_85_percent", "test:lt-catalog::the_cache_refuses_every_os_thumbnail_store_before_creating_anything"]
 
 [rows.defaults]
 alternative = "ImageWidth"
@@ -10458,7 +10458,6 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.FilmStrip.IsWheelMovePage"
@@ -13265,8 +13264,8 @@ source = "NeeView/Config/ThumbnailConfig.cs"
 tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Thumbnail.ThumbnailPageCapacity` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `100`."
-tests = []
+expected = "`Config.Thumbnail.ThumbnailPageCapacity` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `100`. The thumbnail service keeps NeeView's 256 px JPEG quality 80 default and 100 resident pages, with a 32 MiB memory pool and a profile-private disk cache. Settings round trip, UI and import remain."
+tests = ["test:lt-sched::thumbnail_demand_is_coalesced_bounded_and_cannot_delay_a_foreground_turn", "test:lt-raster::thumbnail_default_keeps_aspect_at_the_configured_size", "test:lt-catalog::the_disk_cap_evicts_the_least_recently_used_down_to_85_percent", "test:lt-catalog::the_cache_refuses_every_os_thumbnail_store_before_creating_anything"]
 
 [rows.defaults]
 default = 100
@@ -13276,7 +13275,6 @@ type = "int"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Thumbnail.Resolution"
