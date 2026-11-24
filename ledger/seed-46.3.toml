@@ -853,6 +853,7 @@ ids = ["panel.PageListPanel"]
 tests = [
     "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns",
     "test:lt-ui::a_large_page_list_only_requests_viewport_rows_and_leaves_decoding_idle",
+    "test:lt-ui::page_list_row_states_resolve_from_theme_tokens",
 ]
 note = "The reader MVP uses a pinned, virtualized list. The Windows selection and reveal replay remains pending."
 

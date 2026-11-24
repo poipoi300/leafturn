@@ -11,6 +11,11 @@
       },
       "leafturn": {
         "osd.background": "#F3F4F6",
+        "list.current.background": "$osd.foreground / 0.09",
+        "list.current.indicator": "$osd.foreground",
+        "list.focus.border": "$osd.foreground / 0.6",
+        "list.hover.background": "$osd.foreground / 0.06",
+        "list.pressed.background": "$osd.foreground / 0.12",
         "viewer.gutter": 24,
         "motion.transition": 100
       }
@@ -24,6 +29,11 @@
       },
       "leafturn": {
         "osd.background": "#1D2023",
+        "list.current.background": "$osd.foreground / 0.1",
+        "list.current.indicator": "$osd.foreground",
+        "list.focus.border": "$osd.foreground / 0.5",
+        "list.hover.background": "$osd.foreground / 0.06",
+        "list.pressed.background": "$osd.foreground / 0.12",
         "viewer.gutter": 24,
         "motion.transition": 100
       }
@@ -37,6 +47,11 @@
       },
       "leafturn": {
         "osd.background": "#000000",
+        "list.current.background": "$osd.foreground / 0.2",
+        "list.current.indicator": "$osd.foreground",
+        "list.focus.border": "$osd.foreground / 0.6",
+        "list.hover.background": "$osd.foreground / 0.14",
+        "list.pressed.background": "$osd.foreground / 0.26",
         "viewer.gutter": 24,
         "motion.transition": 0
       }

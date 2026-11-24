@@ -6,15 +6,49 @@ use gpui_kit::{
     AccessibleAction, App, ClickEvent, Context, CursorStyle, Div, ElementId, FocusHandle,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
     Pixels, Role, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    UniformListScrollHandle, Window, div, px, transparent_black, uniform_list,
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::page_order::{PageListing, PageRequest};
+use lt_theme::{ColorToken, ReaderTheme};
 
-use super::{ReaderView, TOOLBAR_HEIGHT, theme::alpha};
+use super::{
+    ReaderView, TOOLBAR_HEIGHT,
+    theme::{alpha, paint},
+};
 
 pub(super) const WIDTH: f32 = 296.0;
 const ROW_HEIGHT: f32 = 32.0;
+/// Width of the keyboard focus outline. Every row reserves it.
+const ROW_BORDER: f32 = 2.0;
+
+/// Row state colours, painted over the list surface from the theme's tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RowColors {
+    /// Fill of the current page's row.
+    pub current: Hsla,
+    /// Bar beside the current page's name.
+    pub indicator: Hsla,
+    /// Outline of the row under the keyboard cursor.
+    pub focus: Hsla,
+    /// Fill of a row under the pointer.
+    pub hover: Hsla,
+    /// Fill of a row while the pointer presses it.
+    pub pressed: Hsla,
+}
+
+impl RowColors {
+    pub fn new(theme: &ReaderTheme) -> Self {
+        let color = |token| paint(theme.color(token));
+        Self {
+            current: color(ColorToken::ListCurrentBackground),
+            indicator: color(ColorToken::ListCurrentIndicator),
+            focus: color(ColorToken::ListFocusBorder),
+            hover: color(ColorToken::ListHoverBackground),
+            pressed: color(ColorToken::ListPressedBackground),
+        }
+    }
+}
 
 pub(super) struct PageList {
     pub listing: Option<Arc<dyn PageListing>>,
@@ -74,6 +108,7 @@ impl PageList {
         &self,
         ink: Hsla,
         surface: Hsla,
+        colors: RowColors,
         window: &Window,
         cx: &Context<ReaderView>,
     ) -> Option<impl IntoElement> {
@@ -124,11 +159,19 @@ impl PageList {
                         .gap_3()
                         .flex()
                         .items_center()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(ink.opacity(if focused { alpha::ROW_FOCUS } else { 0.0 }))
-                        .bg(ink.opacity(if selected { alpha::SELECTED_FILL } else { 0.0 }))
-                        .hover(move |style| style.bg(ink.opacity(alpha::HOVER_FILL)))
+                        .rounded_md()
+                        .border(px(ROW_BORDER))
+                        .border_color(if focused {
+                            colors.focus
+                        } else {
+                            transparent_black()
+                        })
+                        .bg(if selected {
+                            colors.current
+                        } else {
+                            transparent_black()
+                        })
+                        .active(move |style| style.bg(colors.pressed))
                         .on_click({
                             let activate = activate.clone();
                             move |_: &ClickEvent, window, cx| activate(window, cx)
@@ -136,7 +179,18 @@ impl PageList {
                         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                             activate(window, cx);
                         })
-                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(name),
+                        )
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -148,16 +202,20 @@ impl PageList {
                     }
                     if selected {
                         // The fill alone is too faint to mark the current page.
+                        // Offsets start inside the reserved focus outline.
                         row = row.child(
                             div()
                                 .absolute()
-                                .left(px(3.0))
-                                .top(px(7.0))
-                                .bottom(px(7.0))
+                                .left(px(4.0 - ROW_BORDER))
+                                .top(px(8.0 - ROW_BORDER))
+                                .bottom(px(8.0 - ROW_BORDER))
                                 .w(px(3.0))
                                 .rounded_full()
-                                .bg(ink),
+                                .bg(colors.indicator),
                         );
+                    } else {
+                        // Hover would hide the current page's fill.
+                        row = row.hover(move |style| style.bg(colors.hover));
                     }
                     row
                 })

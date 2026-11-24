@@ -27,13 +27,9 @@ pub(super) mod alpha {
     pub const DIAGNOSTIC_BORDER: f32 = 0.48;
     /// Outline of a hovered button.
     pub const HOVER_BORDER: f32 = 0.65;
-    /// Outline of the page list row under the keyboard cursor.
-    pub const ROW_FOCUS: f32 = 0.9;
-    /// Fill of the selected page list row and the open Pages button. Too faint
-    /// to mark a state alone, so each also carries a solid ink mark.
+    /// Fill of the open Pages button. Too faint to mark a state alone, so the
+    /// button is also underlined. Page list rows use the theme's `list.*` tokens.
     pub const SELECTED_FILL: f32 = 0.16;
-    /// Fill of a hovered page list row.
-    pub const HOVER_FILL: f32 = 0.21;
     /// Secondary text, such as page numbers.
     pub const MUTED_TEXT: f32 = 0.76;
 }
@@ -203,17 +199,11 @@ impl Appearance {
     }
 
     pub fn foreground(&self) -> Hsla {
-        rgba(u32::from_be_bytes(
-            self.theme.color(ColorToken::OsdForeground),
-        ))
-        .into()
+        paint(self.theme.color(ColorToken::OsdForeground))
     }
 
     pub fn surface(&self) -> Hsla {
-        rgba(u32::from_be_bytes(
-            self.theme.osd_background(self.background),
-        ))
-        .into()
+        paint(self.theme.osd_background(self.background))
     }
 
     pub fn toolbar(
@@ -287,6 +277,11 @@ impl Appearance {
             toolbar
         }
     }
+}
+
+/// A resolved straight-alpha sRGB token as a GPUI colour.
+pub(super) fn paint(color: [u8; 4]) -> Hsla {
+    rgba(u32::from_be_bytes(color)).into()
 }
 
 fn canvas_mode(color: Background) -> BackgroundMode {
@@ -459,19 +454,34 @@ async fn send_updates(
 }
 
 #[cfg(test)]
-mod chrome_contrast {
-    use lt_theme::{BackgroundMode, ColorToken};
+pub(super) mod chrome_contrast {
+    use lt_theme::{BackgroundMode, ColorToken, ReaderTheme};
 
     use super::{Choice, alpha, built_in};
 
+    /// Every built-in theme, including safe mode.
+    pub(in crate::reader) const BUILT_INS: [(&str, Choice); 3] = [
+        ("Light", Choice::Light),
+        ("Dark", Choice::Dark),
+        ("Safe", Choice::Safe),
+    ];
+
+    pub(in crate::reader) fn theme(choice: Choice) -> ReaderTheme {
+        built_in(choice).expect("bundled theme")
+    }
+
     /// Source-over in gamma sRGB, as the GPU paints these layers.
-    fn over([r, g, b, a]: [u8; 4], fraction: f32, base: [f32; 3]) -> [f32; 3] {
+    pub(in crate::reader) fn over(
+        [r, g, b, a]: [u8; 4],
+        fraction: f32,
+        base: [f32; 3],
+    ) -> [f32; 3] {
         let a = f32::from(a) / 255.0 * fraction;
         let source = [r, g, b].map(|c| f32::from(c) / 255.0);
         std::array::from_fn(|i| source[i] * a + base[i] * (1.0 - a))
     }
 
-    fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+    pub(in crate::reader) fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
         let luminance = |rgb: [f32; 3]| {
             let [r, g, b] = rgb.map(|c| {
                 if c <= 0.040_45 {
@@ -488,8 +498,8 @@ mod chrome_contrast {
 
     #[test]
     fn built_in_chrome_meets_wcag_for_text_and_indicators() {
-        for choice in [Choice::Light, Choice::Dark, Choice::Safe] {
-            let theme = built_in(choice).expect("bundled theme");
+        for (_, choice) in BUILT_INS {
+            let theme = theme(choice);
             let ink = theme.color(ColorToken::OsdForeground);
             for mode in [
                 BackgroundMode::Themed,
@@ -500,7 +510,6 @@ mod chrome_contrast {
                 let fills = [
                     ("surface", surface),
                     ("selected fill", over(ink, alpha::SELECTED_FILL, surface)),
-                    ("hover fill", over(ink, alpha::HOVER_FILL, surface)),
                 ];
                 for (fill, base) in fills {
                     // WCAG 1.4.3 text and 1.4.11 focus and hover indicators.
@@ -508,7 +517,6 @@ mod chrome_contrast {
                         ("text", 1.0, 4.5),
                         ("muted text", alpha::MUTED_TEXT, 4.5),
                         ("focus ring and selection mark", 1.0, 3.0),
-                        ("row focus", alpha::ROW_FOCUS, 3.0),
                         ("hover border", alpha::HOVER_BORDER, 3.0),
                     ];
                     for (pair, fraction, minimum) in pairs {
