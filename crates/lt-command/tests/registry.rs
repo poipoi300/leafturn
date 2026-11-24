@@ -759,9 +759,9 @@ fn bookmark_command_is_disabled_without_a_book() {
 
     // The normal binding and the upstream name reach the same command, so a
     // shortcut and the palette both act on whichever book is open.
-    let shortcuts: Vec<_> = spec.default_shortcuts().collect();
+    let shortcuts = spec.preset_shortcuts(Preset::default());
     assert_eq!(shortcuts.len(), 1);
-    assert_eq!(shortcuts[0].shortcut, "Ctrl+D");
+    assert_eq!(shortcuts[0].trigger, "Ctrl+D");
     assert_eq!(spec.aliases().collect::<Vec<_>>(), ["ToggleBookmark"]);
     let LegacyResolution::Command {
         base: LegacyName::Registered { id, .. },

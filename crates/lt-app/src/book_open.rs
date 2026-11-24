@@ -938,7 +938,7 @@ PageEndAction = "Loop"
         };
 
         // Read to the second page, then bookmark the book on screen.
-        press(&mut app, "right");
+        press(&mut app, "pagedown");
         assert!(
             visual
                 .window_title()
