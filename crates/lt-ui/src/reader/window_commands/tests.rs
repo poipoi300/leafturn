@@ -421,6 +421,11 @@ fn focus_main_view_returns_the_keyboard_to_the_page_without_moving_it() {
     assert_eq!(keyboard(&mut window), "page");
     assert!(run(&mut window, slider(ToggleMode::On)));
     // Neither is the panel the command itself closed.
+    assert!(run(
+        &mut window,
+        invocation(CommandId::TogglePageList, None)
+    ));
+    assert!(window.read(|view, _| view.page_list.open));
     window.update(|view, window, cx| view.page_list.focus(window, cx));
     assert!(run(&mut window, keep(true, true)));
     assert_eq!(keyboard(&mut window), "page");
@@ -584,4 +589,35 @@ fn escape_yields_to_the_keymap_a_text_field_and_modifiers() {
     assert!(fullscreen(&mut other), "Shift+Escape is not Escape");
     other.simulate_keystroke("escape");
     assert!(!fullscreen(&mut other));
+}
+
+#[test]
+fn a_maximize_that_waits_for_fullscreen_is_forgotten_by_a_later_command() {
+    let mut app = TestApp::new();
+    let (mut window, maximized) = open(&mut app);
+    let maximize = invocation(CommandId::MaximizeWindow, None);
+    // Asked from fullscreen, then fullscreen is asked for again before the
+    // window has drawn: leaving it later does not maximize.
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_registered(toggle(ToggleMode::On), window, cx));
+        assert!(view.dispatch_registered(maximize, window, cx));
+        assert!(view.maximize_after_fullscreen);
+        assert!(view.dispatch_registered(toggle(ToggleMode::On), window, cx));
+        assert!(!view.maximize_after_fullscreen);
+        assert!(view.dispatch_registered(toggle(ToggleMode::Off), window, cx));
+    });
+    settle(&mut app, &mut window);
+    assert!(!fullscreen(&mut window));
+    assert!(!maximized.get());
+    // Asked again from the window, it restores and stays restored.
+    window.update(|view, window, cx| {
+        view.maximize_after_fullscreen = true;
+        assert!(view.dispatch_registered(maximize, window, cx));
+        assert!(!view.maximize_after_fullscreen);
+    });
+    settle(&mut app, &mut window);
+    assert!(maximized.get());
+    assert!(run(&mut window, maximize));
+    settle(&mut app, &mut window);
+    assert!(!maximized.get());
 }

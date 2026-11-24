@@ -48,6 +48,8 @@ impl ReaderView {
     ) -> bool {
         match (command.id(), command.argument()) {
             (CommandId::Fullscreen, Some(Argument::Toggle(mode))) => {
+                // The window's last word about fullscreen is this one.
+                self.maximize_after_fullscreen = false;
                 let target = match mode {
                     ToggleMode::Toggle => !window.is_fullscreen(),
                     ToggleMode::On => true,
@@ -92,6 +94,7 @@ impl ReaderView {
             window.toggle_fullscreen();
             self.maximize_after_fullscreen = true;
         } else {
+            self.maximize_after_fullscreen = false;
             self.chrome.toggle_maximized(window);
         }
     }
