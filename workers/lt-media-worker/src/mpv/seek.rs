@@ -1,9 +1,11 @@
 //! Carrying out seeks one at a time, and knowing which frames are new.
 //!
 //! mpv's events are not tagged with the request that caused them, so seeks
-//! are sent serially: the next one waits for the `PLAYBACK_RESTART` of the
-//! last. mpv can draw a pending picture from the old position after announcing
-//! `SEEK`. Publish pictures only after `PLAYBACK_RESTART` confirms the seek.
+//! are sent serially: the next one waits for the `SEEK` and `PLAYBACK_RESTART`
+//! of the last. mpv can draw a pending picture from the old position after
+//! announcing `SEEK`, and an earlier `PLAYBACK_RESTART` (for example from
+//! initial file load) can arrive before `SEEK`. Publish pictures only after a
+//! `PLAYBACK_RESTART` that follows `SEEK` confirms the seek.
 
 use lt_format_api::stream::SeekMode;
 
@@ -81,6 +83,12 @@ impl Seeks {
         Some(request)
     }
 
+    /// Whether a newer request is waiting to be sent.
+    #[must_use]
+    pub const fn has_pending(&self) -> bool {
+        self.desired.is_some()
+    }
+
     /// mpv announced that the seek in flight started.
     pub fn on_seek_started(&mut self) {
         if let Some((_, started)) = &mut self.in_flight
@@ -92,16 +100,20 @@ impl Seeks {
     }
 
     /// mpv finished the seek in flight. Returns whether to show its picture.
+    ///
+    /// A `PLAYBACK_RESTART` that arrives before mpv announces `SEEK` belongs to
+    /// an earlier operation (such as initial file load or a track change) and
+    /// must not complete the seek in flight.
     pub fn on_restart(&mut self) -> bool {
-        let Some((request, started)) = self.in_flight.take() else {
+        let Some((request, true)) = self.in_flight else {
             return false;
         };
+        self.in_flight = None;
         if self.desired.is_some() {
             return false;
         }
         self.accepted = Some(request.generation);
-        self.first_frame =
-            Some((started && request.mode == SeekMode::Exact).then_some(request.pts_us));
+        self.first_frame = Some((request.mode == SeekMode::Exact).then_some(request.pts_us));
         self.last_label = None;
         self.last_signature = None;
         self.watch_for_replays();
@@ -245,13 +257,24 @@ mod tests {
     }
 
     #[test]
-    fn a_seek_mpv_never_announced_is_accepted_when_it_restarts() {
+    fn a_restart_before_seek_started_does_not_complete_the_seek() {
         let mut seeks = Seeks::starting();
+        assert!(!seeks.has_pending());
         seeks.request(request(1, 5_000_000, SeekMode::Exact));
+        assert!(seeks.has_pending());
         seeks.next_to_send().unwrap();
+        assert!(!seeks.has_pending());
+        // A PLAYBACK_RESTART from initial load or an earlier track change can
+        // arrive after the seek command was sent and before mpv emits SEEK.
+        assert!(!seeks.on_restart());
+        assert!(!seeks.accepts(1));
+        assert_eq!(seeks.take_first_frame(), None);
+        // The seek stays in flight until SEEK and its own PLAYBACK_RESTART arrive.
+        seeks.on_seek_started();
+        assert!(!seeks.accepts(1));
         assert!(seeks.on_restart());
         assert!(seeks.accepts(1));
-        assert_eq!(seeks.take_first_frame(), Some(None));
+        assert_eq!(seeks.take_first_frame(), Some(Some(5_000_000)));
         // Events with nothing in flight change nothing.
         seeks.on_seek_started();
         assert!(!seeks.on_restart());

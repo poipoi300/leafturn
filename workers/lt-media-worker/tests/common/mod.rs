@@ -490,6 +490,36 @@ pub fn a_stored_archive_member_plays_in_place(under: Under) {
     }
 }
 
+/// Seeking an archive member immediately after open, before playback has
+/// started or initial preroll has finished, must land on the exact target
+/// picture rather than presenting a pre-seek frame under the new generation.
+pub fn an_exact_seek_before_playback_lands_on_the_target_frame(under: Under) {
+    use lt_provider_zip::builder::Storage;
+    let dir = tempfile::tempdir().unwrap();
+    let path = clip(dir.path(), Container::Mp4, |clip| clip.seconds = 4);
+    let bytes = std::fs::read(&path).unwrap();
+    let zip = media_fixtures::archive::write_zip(
+        dir.path(),
+        "immediate-seek.zip",
+        &[
+            ("001.txt", b"a page", Storage::Stored),
+            ("clips/intro.mp4", &bytes, Storage::Stored),
+        ],
+    )
+    .unwrap();
+    let source = media_fixtures::archive::member_source(&zip, "clips/intro.mp4").unwrap();
+    let (session, _) = under.start(&source, 640, 360, true).unwrap();
+    let generation = session.seek(2_000_000, SeekMode::Exact).unwrap();
+    let mut first = None;
+    present(&session, |lease| {
+        assert_eq!(lease.generation(), generation);
+        first = Some(counter(lease));
+        true
+    });
+    let log = session.close();
+    assert_eq!(first, Some(60), "{log}");
+}
+
 pub fn unreadable_sources_fail_with_typed_errors(under: Under) {
     let dir = tempfile::tempdir().unwrap();
     let garbage = dir.path().join("noise.mp4");
@@ -672,6 +702,7 @@ macro_rules! backend_suite {
         backend_suite!(@one $under, audio_tracks_switch);
         backend_suite!(@one $under, subtitle_cues_follow_the_clock);
         backend_suite!(@one $under, a_stored_archive_member_plays_in_place);
+        backend_suite!(@one $under, an_exact_seek_before_playback_lands_on_the_target_frame);
         backend_suite!(@one $under, unreadable_sources_fail_with_typed_errors);
         backend_suite!(@one $under, pictures_are_scaled_down_into_the_bound_box);
         backend_suite!(@one $under, a_short_clip_plays_to_its_end_and_a_muted_one_plays_too);
