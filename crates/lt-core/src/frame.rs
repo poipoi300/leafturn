@@ -142,6 +142,9 @@ impl TileDraw {
             return None;
         }
         let visible = self.interior.intersect(&self.clip);
+        if visible.is_empty() {
+            return None;
+        }
         let axis = |lo: f64, hi: f64, origin: f64, size: f64, bounds: (f64, f64)| {
             let step = size / f64::from(texels);
             if !step.is_finite() || step <= 0.0 {
@@ -156,11 +159,11 @@ impl TileDraw {
                 let mut line = if outward < 0.0 { first } else { first + 1.0 };
                 for _ in 0..RASTER_CANDIDATES {
                     let at = origin + line * step;
-                    if (at - limit) * outward >= 0.0 {
-                        return limit;
-                    }
                     if best.is_some() && (at - wanted) * outward > RASTER_REACH {
                         break;
+                    }
+                    if (at - limit) * outward >= 0.0 {
+                        return limit;
                     }
                     let error = (at - at.round()).abs();
                     if best.is_none_or(|(_, least)| error < least - 1e-9) {
@@ -928,8 +931,33 @@ mod tests {
         let plan =
             plan_frame(&pyramid, &view, 0, PlanOptions::default(), |_| true).expect("axis aligned");
         let mut draw = plan.draws[0];
-        draw.clip = Rect::new(5000.0, 5000.0, 5100.0, 5100.0);
-        assert_eq!(draw.raster_bounds(pyramid.grid().sprite_edge()), None);
+        let edge = pyramid.grid().sprite_edge();
+        let interior = draw.interior;
+        for clip in [
+            Rect::new(5000.0, 5000.0, 5100.0, 5100.0),
+            // Touching the interior's edge, or a fraction of a pixel past it.
+            Rect::new(
+                interior.max.x,
+                interior.min.y,
+                interior.max.x + 100.0,
+                interior.max.y,
+            ),
+            Rect::new(
+                interior.max.x + 0.5,
+                interior.min.y,
+                interior.max.x + 9.0,
+                interior.max.y,
+            ),
+            Rect::new(
+                interior.min.x,
+                interior.min.y,
+                interior.min.x,
+                interior.max.y,
+            ),
+        ] {
+            draw.clip = clip;
+            assert_eq!(draw.raster_bounds(edge), None, "{clip:?}");
+        }
     }
 
     #[test]

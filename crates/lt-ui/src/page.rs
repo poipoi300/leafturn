@@ -4,9 +4,11 @@
 //! GPUI uploads a whole `RenderImage` the first time a window paints its id,
 //! so the element keeps one immutable sprite per tile, admits new uploads
 //! under a per-frame byte cap, tracks what each window's atlas holds and
-//! drops evicted sprites itself. Paint bounds only ever exclude a sprite's
-//! gutter, which GPUI's rounded sub-rectangle maps to whole texels; viewport
-//! and image clipping use content masks, so no other rounding applies.
+//! drops evicted sprites itself. Detail tiles' paint bounds only ever exclude
+//! a sprite's gutter, which GPUI's rounded sub-rectangle maps to whole texels;
+//! viewport and image clipping use content masks. A fallback's bounds are cut
+//! to the gap it fills by [`lt_core::frame::TileDraw::raster_bounds`], on texel boundaries, so
+//! the GPU does not shade a whole stand-in sprite for each missing tile.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1796,8 +1798,18 @@ mod scheduled_tests {
             })
             .unwrap();
         let viewport = (1000.0 * scale).powi(2);
-        page.draw(60);
-        let report = page.report();
+        let mut reports = AtlasReport::default();
+        // One sprite a frame uploads in about 70 frames; allow for more.
+        for _ in 0..30 {
+            page.draw(10);
+            let missing = page.report();
+            let done = missing.frames.last().is_some_and(|f| f.missing_detail == 0);
+            reports.merge(missing);
+            if done {
+                break;
+            }
+        }
+        let report = reports;
         let waiting: Vec<_> = report
             .frames
             .iter()
