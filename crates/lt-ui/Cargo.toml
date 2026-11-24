@@ -31,6 +31,9 @@ lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-featur
 rustix = { version = "1.1.6", features = ["time"] }
 
 [dev-dependencies]
+# The accessibility tests' platform: its window type and prompt channel.
+futures-channel = "0.3.34"
+raw-window-handle = "0.6.2"
 # Headless windows and the wgpu readback renderer for pixel tests; the atlas
 # there records uploads and removals.
 gpui-kit = { workspace = true, features = ["test-support"] }
@@ -40,3 +43,7 @@ lt-catalog = { path = "../lt-catalog", version = "0.1.0" }
 tempfile = "3.27.0"
 # Reads the sparse settings file the settings window writes.
 toml = "1.1.2"
+
+# The Windows side of the accessibility tests' window.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation"] }

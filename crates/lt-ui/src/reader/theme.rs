@@ -344,7 +344,7 @@ impl Appearance {
         progress: &str,
         width: Pixels,
         cx: &Context<ReaderView>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let ink = self.foreground();
         let compact = compact(width);
         // Safe mode checks no theme, so the wide toolbar names it instead.
@@ -368,6 +368,9 @@ impl Appearance {
         }
         theme = theme.child(track);
         let toolbar = div()
+            .id("reader-toolbar")
+            .role(Role::Toolbar)
+            .aria_label("Toolbar")
             .absolute()
             .top_0()
             .left_0()
@@ -402,6 +405,12 @@ impl Appearance {
         } else {
             toolbar
         }
+    }
+
+    /// The theme toggle's focus handles, first to last. The toolbar's
+    /// keyboard region starts at the first.
+    pub(super) fn toolbar_focus(&self) -> &[FocusHandle] {
+        &self.theme_focus
     }
 
     /// The themed tooltip view for a theme choice.
@@ -692,6 +701,14 @@ pub(super) mod chrome_contrast {
                         );
                     }
                 }
+                // WCAG 1.4.11 for the page's two-band focus ring, by
+                // technique C40: bands 9:1 apart leave one of them 3:1 from
+                // any canvas or page beneath.
+                let ratio = contrast(over(ink, 1.0, surface), surface);
+                assert!(
+                    ratio >= 9.0,
+                    "{choice:?} {mode:?}: page focus ring bands are {ratio:.2}:1 apart, need 9:1"
+                );
                 // WCAG 1.4.11: the checked theme tile against the surface,
                 // and its surface-coloured icon against the tile.
                 let tile = over(ink, 1.0, surface);

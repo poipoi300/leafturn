@@ -30,6 +30,7 @@ use lt_theme::LengthToken;
 
 use crate::page::{AtlasState, PageElement, PageModel, PageSettings, SharedAtlas};
 
+mod accessibility;
 mod canvas;
 mod compositor;
 pub(crate) mod decode;
@@ -778,6 +779,11 @@ pub struct ReaderView {
     status: Option<String>,
     progress: String,
     viewport_name: Option<String>,
+    /// The polite announcements of completed page changes.
+    announcer: accessibility::Announcer,
+    /// The keyboard came to the page from elsewhere and has not read with it
+    /// since, so the page shows its focus ring.
+    page_ring: bool,
     frame_revision: u64,
     /// The frame the loader last published, even when its pixels failed to
     /// load or were replaced by a fallback, and the book's page count.
@@ -998,6 +1004,11 @@ impl ReaderView {
     ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
+        cx.on_focus(&focus, window, |view: &mut Self, _, cx| {
+            view.page_ring = true;
+            cx.notify();
+        })
+        .detach();
         window.set_window_title(&title);
         let frames = options.frames;
         let turn_unit = options.turn_unit;
@@ -1071,6 +1082,8 @@ impl ReaderView {
             status: None,
             progress: String::new(),
             viewport_name: None,
+            announcer: accessibility::Announcer::default(),
+            page_ring: false,
             frame_revision: 0,
             frame: None,
             frame_drawable: true,
@@ -1531,7 +1544,7 @@ impl ReaderView {
             moving = self.begin_page_move(window, cx);
         }
         self.status = loaded.detail_error;
-        self.viewport_name = None;
+        let mut names = Vec::with_capacity(loaded.pages.len());
         let id = window.window_handle().window_id().as_u64();
         let defaults = PageSettings::default();
         let settings =
@@ -1550,20 +1563,14 @@ impl ReaderView {
                 Err(error) => {
                     self.status = Some(format!("Page {} — {error}", placement.index + 1));
                     self.visible.push(None);
+                    names.push((placement, None));
                     continue;
                 }
             };
+            names.push((placement, Some(page.name.clone())));
             if placement.index == first {
                 title.push_str(" — ");
                 title.push_str(&page.name.replace(char::is_control, "�"));
-            }
-            if placement.index == loaded.anchor {
-                self.viewport_name = Some(format!(
-                    "Page {} of {}, {}",
-                    loaded.anchor + 1,
-                    loaded.count,
-                    page.name.replace(char::is_control, "�"),
-                ));
             }
             let settings = PageSettings {
                 pixel_aspect: page.pixel_aspect,
@@ -1670,6 +1677,20 @@ impl ReaderView {
         if let (Some((kind, time, carried)), false) = (moving, leaving.is_empty()) {
             self.start_outgoing(leaving, kind, time, carried, window, cx);
         }
+        let shown: Vec<_> = names
+            .iter()
+            .map(|(placement, name)| accessibility::Shown {
+                index: placement.index,
+                portion: placement.portion,
+                name: name.as_deref(),
+            })
+            .collect();
+        self.viewport_name = accessibility::describe(loaded.count, &shown);
+        if let Some(description) = &self.viewport_name {
+            let scrubbing = self.page_slider.dragging();
+            self.announcer
+                .show(loaded.count, &shown, description, scrubbing);
+        }
         window.set_window_title(&title);
         self.follow_canvas_page(cx);
         cx.notify();
@@ -1695,6 +1716,15 @@ impl ReaderView {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
+        // Reading with the keyboard puts the page's focus ring away; moving
+        // between regions keeps it.
+        if self.page_ring
+            && self.focus.is_focused(window)
+            && !matches!(key, "tab" | "f6" | "escape")
+        {
+            self.page_ring = false;
+            cx.notify();
+        }
         if key == "t"
             && modifiers.control
             && modifiers.alt
@@ -1750,13 +1780,15 @@ impl ReaderView {
             cx.stop_propagation();
             return;
         }
-        if !event.is_held && !modifiers.shift && key == "f6" && self.page_list.open {
-            if self.page_list.focus.is_focused(window) {
-                self.focus.focus(window, cx);
-            } else {
-                self.page_list.focus(window, cx);
+        if key == "f6" {
+            if !event.is_held {
+                let direction = if modifiers.shift {
+                    lt_input::Direction::Backward
+                } else {
+                    lt_input::Direction::Forward
+                };
+                self.cycle_region(direction, window, cx);
             }
-            cx.notify();
             cx.stop_propagation();
             return;
         }
@@ -1775,6 +1807,16 @@ impl ReaderView {
             }
         }
         cx.stop_propagation();
+    }
+
+    /// Escape in the toolbar gives the keyboard back to the page, as it does
+    /// in the panels.
+    fn toolbar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            self.focus.focus(window, cx);
+            cx.notify();
+            cx.stop_propagation();
+        }
     }
 
     /// The keys the keymap does not bind: Shift with a turning key steps one
@@ -1982,15 +2024,11 @@ impl Render for ReaderView {
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::scroll_wheel))
             .on_mouse_move(cx.listener(Self::pointer_moved))
-            .role(if self.viewport_name.is_some() {
-                Role::Image
-            } else {
-                Role::Group
-            })
+            .role(Role::Image)
             .aria_label(
                 self.viewport_name
                     .clone()
-                    .unwrap_or_else(|| "Reader".into()),
+                    .unwrap_or_else(|| accessibility::NO_PAGE.into()),
             );
         for button in [
             MouseButton::Left,
@@ -2153,6 +2191,23 @@ impl Render for ReaderView {
                 page.drawn = shown;
             }
         }
+        // The page's focus ring: ink outside, the chrome surface inside, so
+        // one of them stands out from any canvas or page beneath.
+        if self.page_ring && self.focus.is_focused(window) && window.last_input_was_keyboard() {
+            viewport_element = viewport_element.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border_2()
+                    .border_color(ink)
+                    .child(
+                        div()
+                            .size_full()
+                            .border_2()
+                            .border_color(appearance.surface()),
+                    ),
+            );
+        }
         if self.scheduled {
             for (page, drawn) in self.visible.iter().zip(drawn) {
                 let Some(page) = page else { continue };
@@ -2204,6 +2259,7 @@ impl Render for ReaderView {
             .child(
                 appearance
                     .toolbar(&self.title, &self.progress, size.width, cx)
+                    .on_key_down(cx.listener(Self::toolbar_key))
                     .children(self.sort_button(ink, compact, cx))
                     .children(self.page_list.button(ink, compact, cx))
                     .child(self.settings_button(cx)),
@@ -2240,6 +2296,7 @@ impl Render for ReaderView {
                 cx,
             ))
             .children(self.palette_overlay(window, cx))
+            .child(accessibility::LiveRegion::new(self.announcer.spoken()))
     }
 }
 

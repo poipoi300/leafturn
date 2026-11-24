@@ -1,0 +1,126 @@
+# Reader accessibility through partial redraws
+
+Spike A found the AccessKit tree losing the viewer and dock nodes after one
+partial redraw ([decision](../spikes/a-windows-input.md#decision), C6). This
+note records the cause, the reproduction and a trace of the reader's tree on a
+live AT-SPI bus.
+
+## Cause
+
+GPUI 0.3.12 (`gpui-pre`, under GPUI Kit 0.10.0) rebuilds the AccessKit tree in
+prepaint on every frame and sends the whole tree. A cached view
+(`Entity::cached`, `AnyView::cached`) that nothing invalidated reuses its last
+prepaint through `Window::reuse_prepaint`, which replays its hitboxes, tooltips
+and dispatch nodes but not its accessibility nodes. Its parent no longer lists
+them, so the adapter removes them. Kit's `TabPanel` caches every docked panel,
+so typing in one panel's field took the other panels and the viewer out of the
+tree. Focus and accessibility actions inside such a view are lost the same way.
+
+`reader::accessibility::tests::gpui_drops_a_cached_views_nodes_on_a_partial_redraw`
+is the minimal reproduction: two views side by side, one cached; a redraw of
+the other drops the cached view's button and keeps the uncached one. It runs on
+a test platform whose windows start the accessibility adapter, as Orca does,
+and record each `TreeUpdate`. GPUI's own test window never starts it, so Kit's
+test queries cannot see the loss. When the test fails, GPUI has fixed the
+defect.
+
+## The reader
+
+The reader caches no view, so every frame re-emits every node. Its tests read
+the tree GPUI sends:
+
+- `reader_controls_keep_accessible_names_after_partial_redraw`: every control
+  stays named and present through a tile refinement, typing in the palette, a
+  page turn and focus moves.
+- `reader_announces_each_completed_page_change_once`: a polite live region
+  speaks once per completed change; stale frames, refinements, an edge turn and
+  the pages a slider drag passes say nothing.
+- `f6_visits_the_regions_on_screen_and_escape_returns_to_the_page`: F6,
+  Shift+F6, Escape and `window.focus.reader`.
+
+## Live AT-SPI trace
+
+`scripts/check-accessibility-atspi.sh target/debug/lt-app <out>` runs the app on
+`fixtures/kill-test/sample.cbz` in a private headless sway, `dbus-run-session`
+and accessibility bus, with a home of its own, and reads the tree with
+libatspi. Orca was not installed on the machine that made this trace, so the
+events below are what libatspi heard, not speech.
+
+```text
+## lt-app environment (/proc/<pid>/environ)
+HOME=/dev/shm/lt-atspi.XXXXXXXX/home
+XDG_RUNTIME_DIR=/dev/shm/lt-atspi.XXXXXXXX
+WAYLAND_DISPLAY=wayland-1
+DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/shm/lt-atspi.XXXXXXXX/bus
+accessibility bus: unix:path=/dev/shm/lt-atspi.XXXXXXXX/at-spi/bus
+
+## opened
+application	lt-app
+frame	Leafturn — sample.cbz — 1/3 — page 10.png
+image	Page 1 of 3, page 10.png	focused
+tool bar	Toolbar
+panel	Theme
+toggle button	System theme
+toggle button	Light theme
+toggle button	Dark theme
+button	Entry order. Switch to Filename.
+button	Page list
+button	Settings
+slider	Page
+status bar
+
+## turned
+application	lt-app
+frame	Leafturn — sample.cbz — 2/3 — chapter/page 2.PNG
+image	Page 2 of 3, chapter/page 2.PNG	focused
+tool bar	Toolbar
+panel	Theme
+toggle button	System theme
+toggle button	Light theme
+toggle button	Dark theme
+button	Entry order. Switch to Filename.
+button	Page list
+button	Settings
+slider	Page
+status bar	Page 2 of 3, chapter/page 2.PNG
+
+## focus-moved
+application	lt-app
+frame	Leafturn — sample.cbz — 2/3 — chapter/page 2.PNG
+image	Page 2 of 3, chapter/page 2.PNG
+tool bar	Toolbar
+panel	Theme
+toggle button	System theme
+toggle button	Light theme
+toggle button	Dark theme
+button	Entry order. Switch to Filename.
+button	Page list
+button	Settings
+slider	Page	focused
+tool tip	Page 2 of 3, chapter/page 2.PNG
+status bar	Page 2 of 3, chapter/page 2.PNG
+
+## turned-again
+application	lt-app
+frame	Leafturn — sample.cbz — 3/3 — page 10.png
+image	Page 3 of 3, page 10.png	focused
+tool bar	Toolbar
+panel	Theme
+toggle button	System theme
+toggle button	Light theme
+toggle button	Dark theme
+button	Entry order. Switch to Filename.
+button	Page list
+button	Settings
+slider	Page
+status bar	Page 3 of 3, page 10.png
+
+## AT-SPI events heard
+object:property-change:accessible-name image 'Page 1 of 3, page 10.png'
+object:property-change:accessible-name image 'Page 2 of 3, chapter/page 2.PNG'
+object:property-change:accessible-name status bar 'Page 2 of 3, chapter/page 2.PNG'
+object:announcement status bar 'Page 2 of 3, chapter/page 2.PNG'
+object:property-change:accessible-name image 'Page 3 of 3, page 10.png'
+object:property-change:accessible-name status bar 'Page 3 of 3, page 10.png'
+object:announcement status bar 'Page 3 of 3, page 10.png'
+```

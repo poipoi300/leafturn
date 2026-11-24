@@ -152,7 +152,8 @@ fn page_list_selects_the_requested_occurrence_and_follows_reader_turns() {
     selected(&window, 1, handle(1));
     window.update(|view, window, _| assert!(view.focus.is_focused(window)));
 
-    window.simulate_keystrokes("f6 end");
+    // F6 passes the page slider on its way from the page to the list.
+    window.simulate_keystrokes("f6 f6 end");
     window.draw();
     window.read(|view, _| {
         assert_eq!(view.page_list.selected, 1);
@@ -184,9 +185,9 @@ fn page_list_selects_the_requested_occurrence_and_follows_reader_turns() {
     selected(&window, 99, handle(0));
     window.draw();
     window.read(|view, _| assert_eq!(view.page_list.scroll.is_scrolled_to_end(), Some(true)));
-    window.simulate_keystrokes("f6 home up enter");
+    window.simulate_keystrokes("f6 f6 home up enter");
     selected(&window, 0, handle(1));
-    window.simulate_keystrokes("f6 escape");
+    window.simulate_keystrokes("f6 f6 escape");
     window.update(|view, window, _| {
         assert!(!view.page_list.open);
         assert!(view.focus.is_focused(window));

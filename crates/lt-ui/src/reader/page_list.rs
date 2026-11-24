@@ -86,6 +86,11 @@ impl PageList {
         }
     }
 
+    /// The focus handle of the toolbar's page list button.
+    pub fn button_focus(&self) -> &FocusHandle {
+        &self.button_focus
+    }
+
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<ReaderView>) {
         self.reveal(self.selected);
         self.focus.focus(window, cx);
