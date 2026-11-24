@@ -3,8 +3,10 @@
 //!
 //! # How it works
 //!
-//! - **Source.** An `appsrc` in random-access mode serves the
-//!   [`ByteSource`]; GStreamer never sees a path.
+//! - **Source.** An `appsrc` serves the [`ByteSource`] so GStreamer never sees
+//!   a path: push-based seekable mode for probing (avoiding an upstream
+//!   `parsebin` pull-mode error-filter race) and random-access pull mode for
+//!   playback.
 //! - **Open.** A throwaway pipeline prerolls the container and reports its
 //!   track table (a track's id is its position in decodebin3's stream
 //!   collection), duration, seekability and picture size.
