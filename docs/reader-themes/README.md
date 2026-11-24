@@ -14,8 +14,8 @@ the list, which takes keyboard focus on page 1.
 ## Palette
 
 Dark is a neutral slate with a slight cool tint. Light uses soft neutral
-surfaces and never pure white. Every colour has an OKLCH chroma of 0.0075 or
-less.
+surfaces and never pure white. Canvases and surfaces have an OKLCH chroma of
+0.0075 or less, and no colour exceeds 0.011.
 
 | Token | Light | Dark |
 | --- | --- | --- |
@@ -26,9 +26,12 @@ less.
 Borders, focus rings and fills use the ink at the fixed opacities in
 `crates/lt-ui/src/reader/theme.rs`. The `chrome_contrast` test checks the
 built-in themes in each canvas mode. It requires 4.5:1 for text and muted text
-and 3:1 for focus and hover outlines. Each pair is measured on the surface,
-the selected-row fill and the hover fill. Dividers and the diagnostic outline
-are decorative and not measured.
+and 3:1 for focus outlines, hover outlines and the solid ink that marks the
+selected row and the open Pages button. Each pair is measured on the surface,
+the selected-row fill and the hover fill. Dividers, the diagnostic outline and
+the fills themselves are not measured. The dividers and the outline are
+decorative. Every fill state also carries an ink mark, except mouse hover,
+which WCAG 1.4.11 does not cover.
 
 ## Reproduce the captures
 

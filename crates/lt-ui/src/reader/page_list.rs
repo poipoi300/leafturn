@@ -117,6 +117,7 @@ impl PageList {
                         .aria_size_of_set(count)
                         .aria_selected(selected)
                         .cursor(CursorStyle::PointingHand)
+                        .relative()
                         .h(px(ROW_HEIGHT))
                         .w_full()
                         .px_3()
@@ -144,6 +145,19 @@ impl PageList {
                         );
                     if focused {
                         row = row.aria_active_descendant();
+                    }
+                    if selected {
+                        // The fill alone is too faint to mark the current page.
+                        row = row.child(
+                            div()
+                                .absolute()
+                                .left(px(3.0))
+                                .top(px(7.0))
+                                .bottom(px(7.0))
+                                .w(px(3.0))
+                                .rounded_full()
+                                .bg(ink),
+                        );
                     }
                     row
                 })
@@ -217,7 +231,13 @@ impl PageList {
                 .on_click(cx.listener(|reader, _: &ClickEvent, window, cx| {
                     reader.dispatch_page_list(toggle(ToggleMode::Toggle), window, cx);
                 }))
-                .child("Pages"),
+                .child(
+                    // Underlined like the selected theme and canvas buttons.
+                    div()
+                        .border_b_1()
+                        .border_color(ink.opacity(if open { 1.0 } else { 0.0 }))
+                        .child("Pages"),
+                ),
         )
     }
 }

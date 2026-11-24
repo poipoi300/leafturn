@@ -29,7 +29,8 @@ pub(super) mod alpha {
     pub const HOVER_BORDER: f32 = 0.65;
     /// Outline of the page list row under the keyboard cursor.
     pub const ROW_FOCUS: f32 = 0.9;
-    /// Fill of the selected page list row and the open Pages button.
+    /// Fill of the selected page list row and the open Pages button. Too faint
+    /// to mark a state alone, so each also carries a solid ink mark.
     pub const SELECTED_FILL: f32 = 0.16;
     /// Fill of a hovered page list row.
     pub const HOVER_FILL: f32 = 0.21;
@@ -506,7 +507,7 @@ mod chrome_contrast {
                     let pairs = [
                         ("text", 1.0, 4.5),
                         ("muted text", alpha::MUTED_TEXT, 4.5),
-                        ("focus ring", 1.0, 3.0),
+                        ("focus ring and selection mark", 1.0, 3.0),
                         ("row focus", alpha::ROW_FOCUS, 3.0),
                         ("hover border", alpha::HOVER_BORDER, 3.0),
                     ];
