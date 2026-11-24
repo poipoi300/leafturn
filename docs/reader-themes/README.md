@@ -1,12 +1,18 @@
 # Reader theme verification
 
 The goldens show the same original page from `fixtures/kill-test/sample.cbz`
-with keyboard focus on **Light**. The active theme and canvas source have an
-underline.
-
-![Light reader theme](light.png)
+with keyboard focus on the **System** icon of the theme toggle. The checked
+theme is a filled ink tile with its icon in the surface colour, and the canvas
+source has an underline. The reader starts in Dark, NeeView's default
+`Theme.ThemeType`. **T** then moves to System and Light. The private sway has
+no desktop portal, so GPUI reports a light OS appearance and System paints
+the light theme.
 
 ![Dark reader theme](dark.png)
+
+![System reader theme, following a light OS](system.png)
+
+![Light reader theme](light.png)
 
 The [page list goldens](../page-list/) come from the same session, plus a
 second reader started with `--safe-theme`. **P** opens the list with keyboard
@@ -35,8 +41,10 @@ surfaces and never pure white. Canvases and surfaces have an OKLCH chroma of
 Toolbar borders, focus rings and fills use the ink at the fixed opacities in
 `crates/lt-ui/src/reader/theme.rs`. The `chrome_contrast` test checks the
 built-in themes in each canvas mode. It requires 4.5:1 for text and muted text
-and 3:1 for focus outlines, hover outlines and the underline that marks the
-open Pages button. Each pair is measured on the surface and the open-button
+and 3:1 for focus outlines, hover outlines, the underline that marks the
+open Pages button and the checked theme tile. The tile's icon is the surface
+colour on the ink, the same pair as the text, so it reaches the text's ratio.
+A one-pixel surface gap separates the tile from the focus or hover ring. Each pair is measured on the surface and the open-button
 fill. Dividers, the diagnostic outline and the fills themselves are not
 measured. The dividers and the outline are decorative.
 
@@ -73,8 +81,8 @@ uv run --locked python scripts/check-reader-themes-wayland.py \
 ```
 
 The checker starts a private headless sway and verifies the reader's process
-environment and window ownership. It then captures five 1280×800 compositions:
-the reader in Light and Dark, and the page list in Light, Dark and Safe. Before each capture it waits until
+environment and window ownership. It then captures six 1280×800 compositions:
+the reader in Dark, System and Light, and the page list in Light, Dark and Safe. Before each capture it waits until
 the frame stops changing for half a second, so the focus ring and the fine
 page level are on screen. The comparison allows a per-channel delta of 12,
 with at most 0.3% of pixels outside that tolerance for font rasterization and
@@ -83,7 +91,9 @@ resampling.
 To measure warm interactions at the PLAN §12 viewport, replace the
 `--goldens` argument with `--size 2560x1440 --samples 30`. The checker
 times a virtual keyboard event or atomic file replacement through the first
-matching canvas pixel returned by grim. Each measurement includes compositor
+matching canvas pixel returned by grim. **T** steps from Light to Dark to
+System; it times each step that changes the canvas and skips System to Light,
+which repaints only the toggle. Each measurement includes compositor
 and capture time. Raw samples and summary statistics go to `timings.json`.
 
 ## Recorded results
@@ -98,8 +108,9 @@ approximation of the PLAN §12 reference profile.
 | Built-in switch | 30 | 33.27 ms | 33.41 ms | ≤50 ms |
 | Hot reload | 30 | 50.51 ms | 50.72 ms | <100 ms |
 
-All four 1280×800 goldens of that run passed. The safe page list golden was
-added later, with #92. The light ink and surface reach 13.83:1, dark reaches
+All four 1280×800 goldens of that run passed, with the earlier two-way **T**
+toggle. The safe page list golden was added later, with #92, and the System
+golden with #93. The light ink and surface reach 13.83:1, dark reaches
 13.43:1 and safe mode reaches 21:1. The resolver checks the same
 combinations with each canvas override. The sample CBZ SHA-256 is
 `28316de48c7ac03c1e6c927e7a2ab47d082d2dd34d3e5684b93cc3c70c47705b`.

@@ -33,4 +33,6 @@ rustix = { version = "1.1.6", features = ["time"] }
 # there records uploads and removals.
 gpui-kit = { workspace = true, features = ["test-support"] }
 lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["testing"] }
+# Round-trips the toolbar theme through the native settings file.
+lt-settings = { path = "../lt-settings", version = "0.1.0" }
 tempfile = "3.27.0"

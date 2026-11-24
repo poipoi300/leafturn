@@ -39,6 +39,7 @@ const MIB: u64 = 1 << 20;
 const STAGING_BYTES: u64 = 2 * MIB;
 
 mod book_open;
+mod theme_setting;
 use book_open::ReaderLaunch;
 
 fn arguments() -> clap::Command {
@@ -184,9 +185,9 @@ fn arguments() -> clap::Command {
         .arg(
             Arg::new("theme")
                 .long("theme")
-                .value_parser(["light", "dark"])
+                .value_parser(["system", "light", "dark"])
                 .conflicts_with("theme-file")
-                .help("Start with a built-in theme (default: dark)"),
+                .help("Start with a built-in theme or the OS appearance (default: the saved Theme.ThemeType, dark)"),
         )
         .arg(
             Arg::new("theme-file")
@@ -209,16 +210,18 @@ fn parse_code_page(label: &str) -> Result<&'static Encoding, String> {
         .ok_or_else(|| format!("unsupported ZIP code page: {label}"))
 }
 
-fn theme_source(args: &clap::ArgMatches) -> ThemeSource {
+/// The theme the command line asks for, which overrides the saved one.
+fn theme_source(args: &clap::ArgMatches) -> Option<ThemeSource> {
     if args.get_flag("safe-theme") {
-        return ThemeSource::Safe;
+        return Some(ThemeSource::Safe);
     }
     if let Some(path) = args.get_one::<PathBuf>("theme-file") {
-        return ThemeSource::File(path.clone());
+        return Some(ThemeSource::File(path.clone()));
     }
-    match args.get_one::<String>("theme").map(String::as_str) {
-        Some("light") => ThemeSource::Light,
-        _ => ThemeSource::Dark,
+    match args.get_one::<String>("theme").map(String::as_str)? {
+        "system" => Some(ThemeSource::System),
+        "light" => Some(ThemeSource::Light),
+        _ => Some(ThemeSource::Dark),
     }
 }
 
@@ -1473,16 +1476,17 @@ mod tests {
     #[test]
     fn theme_arguments_select_a_builtin_or_file_and_allow_safe_startup() {
         for (options, expected) in [
-            (&[][..], ThemeSource::Dark),
-            (&["--theme", "light"][..], ThemeSource::Light),
-            (&["--theme", "dark"][..], ThemeSource::Dark),
+            (&[][..], None),
+            (&["--theme", "system"][..], Some(ThemeSource::System)),
+            (&["--theme", "light"][..], Some(ThemeSource::Light)),
+            (&["--theme", "dark"][..], Some(ThemeSource::Dark)),
             (
                 &["--theme-file", "reader.json5"][..],
-                ThemeSource::File("reader.json5".into()),
+                Some(ThemeSource::File("reader.json5".into())),
             ),
             (
                 &["--safe-theme", "--theme-file", "reader.json5"][..],
-                ThemeSource::Safe,
+                Some(ThemeSource::Safe),
             ),
         ] {
             let args = arguments()

@@ -891,6 +891,15 @@ ids = [
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 note = "Native settings.toml defaults and round trip are tested at the schema boundary."
 
+[[rules]]
+ids = ["cfg.Theme.ThemeType"]
+tests = [
+    "test:lt-settings::native_theme_type_keeps_the_neeview_default_and_spellings",
+    "test:lt-ui::theme_toggle_offers_system_light_and_dark_with_accessible_names",
+    "test:lt-ui::system_theme_follows_os_appearance_changes",
+]
+note = "Native settings.toml and the toolbar toggle offer System, Light and Dark with NeeView's Dark default. The monochrome, high-contrast and custom themes, UserSetting.json import and nv.Config remain."
+
 # --- NeeView importer evidence --------------------------------------------
 # `input_accepted` here means the NeeView importer reads the file, setting or
 # binding and stages it. No row claims `behaviour_matches`: every test below

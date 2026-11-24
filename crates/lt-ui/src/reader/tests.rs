@@ -1,6 +1,8 @@
 use super::*;
 
-use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, TestApp, TestAppWindow};
+use gpui_kit::{
+    KeyDownEvent, KeyUpEvent, Keystroke, TestApp, TestAppWindow, Toggled, WindowAppearance,
+};
 use lt_command::{CommandId, resolve_neeview};
 use lt_core::{
     book_setting::ReadOrder,
@@ -240,9 +242,13 @@ fn theme_hot_reload_keeps_the_last_valid_theme_and_reader_position() {
             [18, 20, 23, 255]
         );
     });
-    window.simulate_keystroke("tab");
+    window.simulate_keystrokes("tab tab");
     window.update(|view, window, cx| {
-        assert!(view.appearance.light_focus().is_focused(window));
+        assert!(
+            view.appearance
+                .theme_focus(Choice::Light)
+                .is_focused(window)
+        );
         assert!(window.last_input_was_keyboard());
         assert_eq!(view.transition(cx), Duration::from_millis(100));
         cx.set_reduce_motion(true);
@@ -327,9 +333,255 @@ fn theme_hot_reload_keeps_the_last_valid_theme_and_reader_position() {
         );
         assert_eq!(canvas(view), [0, 0, 0, 255]);
     });
-    window.simulate_keystrokes("t t t");
+    window.simulate_keystrokes("t t t t");
     await_theme(&mut window, |view| {
         view.appearance.choice == Choice::File && canvas(view) == [17, 28, 37, 255]
+    });
+}
+
+/// Opens a sample reader and records the theme types it reports for saving.
+fn theme_reader(
+    app: &mut TestApp,
+    source: ThemeSource,
+) -> (TestAppWindow<ReaderView>, Rc<RefCell<Vec<ThemeType>>>) {
+    let chosen = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&chosen);
+    let window = app.open_window(move |window, cx| {
+        cx.subscribe_self(move |_, event: &ThemeTypeChanged, _| record.borrow_mut().push(event.0))
+            .detach();
+        let mut reader = ReaderView::new(
+            "Sample".into(),
+            || Ok((3.try_into().unwrap(), |index| Ok(page(index)))),
+            window,
+            cx,
+        );
+        reader.select_theme(source, window, cx);
+        reader
+    });
+    (window, chosen)
+}
+
+/// What assistive technology reads from one theme toggle choice.
+#[derive(Debug, PartialEq)]
+struct ToggleChoice {
+    role: Option<Role>,
+    name: String,
+    description: Option<String>,
+    toggled: Option<Toggled>,
+}
+
+/// The rendered System, Light and Dark choices of the theme toggle.
+fn theme_toggle(window: &mut TestAppWindow<ReaderView>) -> Vec<ToggleChoice> {
+    use gpui_kit::Element as _;
+
+    window.update(|view, _, cx| {
+        (0..3)
+            .map(|index| {
+                let segment = view.appearance.segment(index, cx).into_element();
+                let mut node = Default::default();
+                segment.write_a11y_info(&mut node);
+                ToggleChoice {
+                    role: segment.a11y_role(),
+                    name: node.label().unwrap_or_default().to_owned(),
+                    description: node.description().map(str::to_owned),
+                    toggled: node.toggled(),
+                }
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn theme_toggle_offers_system_light_and_dark_with_accessible_names() {
+    use lt_settings::native::{NativeSettings, SettingsFile};
+    use theme::Choice;
+
+    let light = [226, 228, 231, 255];
+    let dark = [18, 20, 23, 255];
+    let canvas = |view: &ReaderView| view.appearance.theme.background(BackgroundMode::Themed);
+    let mut app = TestApp::new();
+    let (mut window, chosen) = theme_reader(&mut app, ThemeSource::Dark);
+    let checked = |toggle: Vec<ToggleChoice>| {
+        toggle
+            .into_iter()
+            .filter(|choice| choice.toggled == Some(Toggled::True))
+            .map(|choice| choice.name)
+            .collect::<Vec<_>>()
+    };
+    let choice = |name: &str, description: Option<&str>, checked| ToggleChoice {
+        role: Some(Role::Button),
+        name: name.into(),
+        description: description.map(Into::into),
+        toggled: Some(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        }),
+    };
+    assert_eq!(
+        theme_toggle(&mut window),
+        [
+            choice(
+                "System theme",
+                Some("Follows the OS light or dark appearance"),
+                false
+            ),
+            choice("Light theme", None, false),
+            choice("Dark theme", None, true),
+        ]
+    );
+    window.read(|view, _| {
+        let tips = [Choice::System, Choice::Light, Choice::Dark]
+            .map(|choice| view.appearance.tooltip(choice));
+        assert_eq!(
+            tips,
+            [
+                "System theme · Follows the OS, now light",
+                "Light theme",
+                "Dark theme"
+            ]
+        );
+    });
+
+    // Each choice is a tab stop activated from the keyboard, in toggle order.
+    window.simulate_keystroke("tab");
+    window.update(|view, window, _| {
+        assert!(
+            view.appearance
+                .theme_focus(Choice::System)
+                .is_focused(window)
+        );
+    });
+    activate_focused(&mut window);
+    window.read(|view, _| {
+        assert_eq!(view.appearance.choice, Choice::System);
+        assert_eq!(canvas(view), light);
+    });
+    assert_eq!(checked(theme_toggle(&mut window)), ["System theme"]);
+    window.simulate_keystroke("tab");
+    activate_focused(&mut window);
+    assert_eq!(checked(theme_toggle(&mut window)), ["Light theme"]);
+    window.simulate_keystroke("tab");
+    window.update(|view, window, _| {
+        assert!(view.appearance.theme_focus(Choice::Dark).is_focused(window));
+    });
+    activate_focused(&mut window);
+    window.read(|view, _| assert_eq!(canvas(view), dark));
+    assert_eq!(checked(theme_toggle(&mut window)), ["Dark theme"]);
+    // Activating the checked choice again reports nothing new.
+    activate_focused(&mut window);
+    assert_eq!(
+        *chosen.borrow(),
+        [ThemeType::System, ThemeType::Light, ThemeType::Dark]
+    );
+
+    // T cycles System, Light and Dark, and skips the absent theme file.
+    chosen.borrow_mut().clear();
+    for expected in [Choice::System, Choice::Light, Choice::Dark, Choice::System] {
+        window.simulate_keystroke("t");
+        window.read(|view, _| assert_eq!(view.appearance.choice, expected));
+    }
+    assert_eq!(
+        *chosen.borrow(),
+        [
+            ThemeType::System,
+            ThemeType::Light,
+            ThemeType::Dark,
+            ThemeType::System
+        ]
+    );
+
+    // Safe mode checks no choice and is never saved; T leaves it for System.
+    chosen.borrow_mut().clear();
+    window.simulate_keystroke("ctrl-alt-shift-t");
+    assert!(checked(theme_toggle(&mut window)).is_empty());
+    assert!(chosen.borrow().is_empty());
+    window.simulate_keystrokes("t t");
+    assert_eq!(*chosen.borrow(), [ThemeType::System, ThemeType::Light]);
+
+    // The last choice survives a restart through the native settings file.
+    let directory = tempfile::tempdir().unwrap();
+    let file = SettingsFile::new(directory.path().join("settings.toml"));
+    let theme = *chosen.borrow().last().unwrap();
+    file.save(&NativeSettings {
+        theme,
+        ..NativeSettings::default()
+    })
+    .unwrap();
+    let restored = file.load().unwrap().settings().theme;
+    let (mut reopened, _) = theme_reader(&mut app, restored.into());
+    assert_eq!(checked(theme_toggle(&mut reopened)), ["Light theme"]);
+    reopened.read(|view, _| {
+        assert_eq!(view.theme_source(), ThemeSource::Light);
+        assert_eq!(canvas(view), light);
+    });
+}
+
+#[test]
+fn system_theme_follows_os_appearance_changes() {
+    use theme::Choice;
+
+    let light = [226, 228, 231, 255];
+    let dark = [18, 20, 23, 255];
+    let canvas = |view: &ReaderView| view.appearance.theme.background(BackgroundMode::Themed);
+    let mut app = TestApp::new();
+    let (mut window, chosen) = theme_reader(&mut app, ThemeSource::System);
+    window.simulate_keystroke("right");
+    let (position, models, reader) = window.read(|view, _| {
+        assert_eq!(view.appearance.choice, Choice::System);
+        assert_eq!(canvas(view), light);
+        let models = view
+            .visible
+            .iter()
+            .flatten()
+            .map(|page| page.model.clone())
+            .collect::<Vec<_>>();
+        (indices(view), models, view.focus.clone())
+    });
+    assert_eq!(position, [1]);
+    let os = |window: &mut TestAppWindow<ReaderView>, appearance| {
+        window.update(|view, _, cx| view.appearance.follow_os(appearance, cx));
+        window.draw();
+    };
+
+    for (appearance, expected, now) in [
+        (WindowAppearance::Dark, dark, "dark"),
+        (WindowAppearance::VibrantLight, light, "light"),
+        (WindowAppearance::VibrantDark, dark, "dark"),
+    ] {
+        os(&mut window, appearance);
+        window.update(|view, window, _| {
+            assert_eq!(canvas(view), expected);
+            assert_eq!(
+                view.appearance.tooltip(Choice::System),
+                format!("System theme · Follows the OS, now {now}")
+            );
+            // The same reader restyled: same page, page models and focus.
+            assert_eq!(indices(view), position);
+            assert!(reader.is_focused(window));
+            let current = view.visible.iter().flatten().map(|page| page.model.clone());
+            assert!(current.eq(models.iter().cloned()));
+        });
+    }
+    assert!(
+        chosen.borrow().is_empty(),
+        "following the OS is not a choice"
+    );
+
+    // An explicit theme ignores the OS, and System picks up its latest state.
+    window.simulate_keystroke("t");
+    os(&mut window, WindowAppearance::Light);
+    window.read(|view, _| {
+        assert_eq!(view.appearance.choice, Choice::Light);
+        assert_eq!(canvas(view), light);
+    });
+    os(&mut window, WindowAppearance::Dark);
+    window.read(|view, _| assert_eq!(canvas(view), light));
+    window.simulate_keystrokes("t t");
+    window.read(|view, _| {
+        assert_eq!(view.appearance.choice, Choice::System);
+        assert_eq!(canvas(view), dark);
+        assert_eq!(view.theme_source(), ThemeSource::System);
     });
 }
 

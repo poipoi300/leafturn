@@ -8,10 +8,11 @@ use std::{
 use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
 use lt_format_host::{book::is_still, still::StillPolicy};
 use lt_settings::native::{LoadOutcome, NativeSettings, SettingsFile};
-use lt_ui::reader::{ReaderOptions, ReaderView, ThemeSource};
+use lt_ui::reader::{ReaderOptions, ReaderView, ThemeSource, ThemeTypeChanged};
 
 use super::{
-    OpenOptions, ReaderBook, extension_is, open, reader_policy, still_version, stills, theme_source,
+    OpenOptions, ReaderBook, extension_is, open, reader_policy, still_version, stills,
+    theme_setting, theme_source,
 };
 
 gpui_kit::actions!(leafturn, [OpenBookFile, OpenBookFolder]);
@@ -22,19 +23,23 @@ pub(super) struct ReaderLaunch {
     still: StillPolicy,
     theme: ThemeSource,
     settings: NativeSettings,
+    /// Where theme choices are saved, from `--settings`.
+    settings_path: Option<PathBuf>,
 }
 
 impl ReaderLaunch {
     pub fn from_args(args: &clap::ArgMatches) -> Result<Self, lt_settings::native::LoadError> {
-        let settings = match args.get_one::<PathBuf>("settings") {
+        let settings_path = args.get_one::<PathBuf>("settings").cloned();
+        let settings = match &settings_path {
             Some(path) => load_settings(path)?,
             None => NativeSettings::default(),
         };
         Ok(Self {
             book: OpenOptions::from_args(args),
             still: reader_policy(args),
-            theme: theme_source(args),
+            theme: theme_source(args).unwrap_or_else(|| settings.theme.into()),
             settings,
+            settings_path,
         })
     }
 
@@ -45,7 +50,11 @@ impl ReaderLaunch {
             || is_still(&stills(self.still.clone()), path)
     }
 
+    /// Binds the open shortcuts and starts saving theme choices.
     pub fn bind_open(&self, cx: &mut App) {
+        if let Some(path) = &self.settings_path {
+            theme_setting::install(path.clone(), cx);
+        }
         let (open_file, open_folder) = if cfg!(target_os = "macos") {
             ("cmd-o", "cmd-shift-o")
         } else {
@@ -100,6 +109,7 @@ impl ReaderLaunch {
         handle.update(cx, |reader, window, cx| {
             let (book, previous) = reader.release_book(window, cx);
             self.settings.current_book = book;
+            self.theme = reader.theme_source();
             window.replace_root(cx, |window, cx| {
                 let mut next = self.reader(path, window, cx);
                 next.inherit_book_transform(previous);
@@ -144,6 +154,8 @@ impl ReaderLaunch {
             cx,
         );
         reader.select_theme(self.theme, window, cx);
+        cx.subscribe_self(|_, ThemeTypeChanged(theme), cx| theme_setting::save(*theme, cx))
+            .detach();
         reader
     }
 }
@@ -220,6 +232,70 @@ IsKeepAngleBooks = true
         let recovered = ReaderLaunch::from_args(&args).unwrap();
         assert_eq!(recovered.options().book.auto_rotate, AutoRotate::ForcedLeft);
         assert_eq!(recovered.options().transforms, view);
+    }
+
+    #[test]
+    fn theme_choices_are_saved_and_survive_a_restart_and_a_new_book() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.toml");
+        std::fs::write(
+            &settings,
+            "schema_version = 1\n[BookSetting]\ndefault_source = \"neeview-46.3-book-setting-config\"\nAutoRotate = \"ForcedLeft\"\n",
+        )
+        .unwrap();
+        let launch_with = |options: &[&str]| {
+            let args = super::super::arguments()
+                .try_get_matches_from(
+                    [
+                        "lt-app",
+                        "--settings",
+                        settings.to_str().unwrap(),
+                        "book.cbz",
+                    ]
+                    .into_iter()
+                    .chain(options.iter().copied()),
+                )
+                .unwrap();
+            ReaderLaunch::from_args(&args).unwrap()
+        };
+        let launch = launch_with(&[]);
+        assert_eq!(launch.theme, ThemeSource::Dark);
+
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(source.clone(), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        app.simulate_keystrokes(window.into(), "t");
+        app.run_until_parked();
+        let saved = SettingsFile::new(&settings).load().unwrap();
+        assert!(matches!(saved, LoadOutcome::Primary(_)));
+        assert_eq!(saved.settings().theme, lt_ui::reader::ThemeType::System);
+        assert_eq!(
+            saved.settings().current_book.auto_rotate,
+            AutoRotate::ForcedLeft
+        );
+
+        // A replacement book keeps the window's current theme.
+        app.update(|cx| launch.clone().replace(source.clone(), window, cx))
+            .unwrap();
+        app.run_until_parked();
+        app.update(|cx| {
+            assert_eq!(window.read(cx).unwrap().theme_source(), ThemeSource::System);
+        });
+
+        assert_eq!(launch_with(&[]).theme, ThemeSource::System);
+
+        assert_eq!(launch_with(&["--theme", "light"]).theme, ThemeSource::Light);
+        assert_eq!(launch_with(&["--safe-theme"]).theme, ThemeSource::Safe);
     }
 
     #[test]

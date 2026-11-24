@@ -42,7 +42,8 @@ pub use decode::{
     Quality, ScheduledBook,
 };
 
-pub use theme::ThemeSource;
+pub use lt_theme::ThemeType;
+pub use theme::{ThemeSource, ThemeTypeChanged};
 
 /// A page prepared by the background loader.
 #[derive(Clone)]
@@ -785,6 +786,10 @@ impl ReaderView {
         let (commands, input) = async_channel::unbounded();
         let (completed, updates) = async_channel::bounded(1);
         cx.background_spawn(run(input, completed)).detach();
+        cx.observe_window_appearance(window, |view: &mut Self, window, cx| {
+            view.appearance.follow_os(window.appearance(), cx);
+        })
+        .detach();
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(update) = updates.recv().await {
                 if view
@@ -798,7 +803,7 @@ impl ReaderView {
         .detach();
         Self {
             title,
-            appearance: theme::Appearance::new(cx),
+            appearance: theme::Appearance::new(window, cx),
             focus,
             sort_focus: cx.focus_handle().tab_stop(true),
             page_list: page_list::PageList::new(cx),
@@ -855,6 +860,12 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         self.appearance.set_source(source, window, cx);
+    }
+
+    /// The theme a replacement reader needs to look the same.
+    #[must_use]
+    pub fn theme_source(&self) -> ThemeSource {
+        self.appearance.source()
     }
 
     /// Dispatch a registered black or white canvas command.
@@ -1307,6 +1318,9 @@ impl ReaderView {
         self.appearance.theme.transition(cx.reduce_motion())
     }
 }
+
+/// Reports toolbar and `T` theme choices for the host to persist.
+impl gpui_kit::EventEmitter<ThemeTypeChanged> for ReaderView {}
 
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

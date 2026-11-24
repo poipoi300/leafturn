@@ -4879,6 +4879,7 @@ dependencies = [
 name = "lt-app"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "clap",
  "gpui-kit",
  "image",
@@ -5238,6 +5239,7 @@ dependencies = [
  "lt-platform",
  "lt-raster",
  "lt-sched",
+ "lt-settings",
  "lt-theme",
  "notify",
  "rustix",
