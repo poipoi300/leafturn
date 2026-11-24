@@ -7,6 +7,7 @@
 pub mod catalog;
 pub mod content;
 pub mod damage;
+pub mod hostname;
 pub mod manifest;
 pub mod names;
 pub mod sevenz;

@@ -732,8 +732,11 @@ fn nested(
             (Arc::new(window), None)
         }
         "spool" => {
-            let path = std::env::temp_dir()
-                .join(format!("lt-spike-c-spool-{}-{member}", std::process::id()));
+            let path = crate::fixtures::hostname::join(
+                &std::env::temp_dir(),
+                &format!("lt-spike-c-spool-{}-{member}", std::process::id()),
+            )
+            .map_err(|error| error.to_string())?;
             let mut reader = index
                 .open_member(&source, member)
                 .map_err(|error| error.to_string())?;
