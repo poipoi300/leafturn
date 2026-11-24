@@ -220,8 +220,9 @@ impl ReaderView {
             ToggleMode::Off => false,
         };
         if visible != slider.visible {
+            self.end_drag(cx);
+            let slider = &mut self.page_slider;
             slider.visible = visible;
-            slider.dragging = false;
             slider.hovered = false;
             slider.hover = None;
             if !visible && slider.focus.is_focused(window) {

@@ -39,7 +39,10 @@ if ((inner == 0)); then
   </policy>
 </busconfig>
 CONF
-    env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime" \
+    # Every process gets a home of its own, so the app's library and settings,
+    # and anything the session tools write, stay out of the user's.
+    mkdir -m 700 "$runtime/home"
+    env -i PATH="$PATH" HOME="$runtime/home" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime" \
         dbus-run-session --config-file="$runtime/session.conf" -- \
         bash "$0" --inner "$bin" "$out"
     exit
@@ -140,10 +143,8 @@ for ((attempt = 0; attempt < 100; ++attempt)); do
 done
 
 # The app sees only the private session: no inherited display, sound server
-# or bus can be reached from this environment, and its library and settings
-# start empty in a home of its own.
-mkdir -m 700 "$runtime/home"
-env -i PATH="$PATH" HOME="$runtime/home" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime" \
+# or bus can be reached from this environment.
+env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime" \
     WAYLAND_DISPLAY="$WAYLAND_DISPLAY" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
     "$bin" fixtures/kill-test/sample.cbz > "$out/app.log" 2>&1 &
 app_pid=$!
@@ -239,7 +240,7 @@ fi
 } >> "$trace"
 announced=$(grep -c "^object:announcement" "$out/events.txt" || true)
 expected=$(printf '%s\n' "Page 2 of 3, chapter/page 2.PNG" "Page 3 of 3, page 10.png")
-heard=$(grep "^object:announcement" "$out/events.txt" | sed "s/^[^']*'\(.*\)'$/\1/")
+heard=$( (grep "^object:announcement" "$out/events.txt" || true) | sed "s/^[^']*'\(.*\)'$/\1/")
 if [[ $heard != "$expected" ]]; then
     echo "announcements ($announced) were not one per page change:" >&2
     echo "$heard" >&2

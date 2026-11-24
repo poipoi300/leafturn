@@ -30,7 +30,7 @@ use gpui_kit::{
     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
     Pixels, Role, Style, Window, accesskit, px,
 };
-use lt_core::spread::PagePortion;
+use lt_core::{page_order::PageHandle, spread::PagePortion};
 use lt_input::{Direction, FocusRing, RegionId, RegionSpec};
 
 use super::ReaderView;
@@ -41,6 +41,8 @@ pub(super) struct Shown<'a> {
     pub portion: PagePortion,
     /// The page's file name, or `None` when it failed to load.
     pub name: Option<&'a str>,
+    /// The occurrence in the book's listing, which outlasts a sort.
+    pub page: Option<PageHandle>,
 }
 
 /// The viewport's accessible name: "Page 3 of 10, c.png", "Pages 3 and 4 of
@@ -81,22 +83,37 @@ pub(super) fn describe(count: NonZeroUsize, shown: &[Shown<'_>]) -> Option<Strin
 /// The viewport's name before a book has a page to show.
 pub(super) const NO_PAGE: &str = "Page view, no page";
 
+/// One page of a frame: its occurrence when the book lists them, so a sort
+/// that moves it is not a change and one that puts another page in its
+/// place is, else its ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Listed(PageHandle),
+    At(usize),
+}
+
 /// The pages a frame shows, in book order: what makes it a different frame
 /// from another, however sharp its pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Pages {
     count: NonZeroUsize,
-    placements: Vec<(usize, PagePortion)>,
+    pages: Vec<(Page, PagePortion)>,
 }
 
 impl Pages {
     fn new(count: NonZeroUsize, shown: &[Shown<'_>]) -> Self {
-        let mut placements: Vec<_> = shown
-            .iter()
-            .map(|page| (page.index, page.portion))
+        let mut shown: Vec<_> = shown.iter().collect();
+        shown.sort_unstable_by_key(|page| page.index);
+        let pages = shown
+            .into_iter()
+            .map(|page| {
+                (
+                    page.page.map_or(Page::At(page.index), Page::Listed),
+                    page.portion,
+                )
+            })
             .collect();
-        placements.sort_unstable_by_key(|(index, _)| *index);
-        Self { count, placements }
+        Self { count, pages }
     }
 }
 
@@ -278,7 +295,8 @@ impl ReaderView {
     fn region_open(&self, region: Region) -> bool {
         match region {
             Region::Toolbar | Region::Page => true,
-            Region::Slider => self.page_slider.visible,
+            // The slider draws its track once a frame gives it a position.
+            Region::Slider => self.page_slider.visible && self.slider_position().is_some(),
             Region::Filmstrip => self.filmstrip.visible && self.page_list.listing.is_some(),
             Region::PageList => self.page_list.open && self.page_list.listing.is_some(),
             Region::History => self.history.open,
@@ -324,7 +342,11 @@ impl ReaderView {
             })
             .collect();
         let mut ring = FocusRing::new(regions).expect("region names are distinct");
-        if let Some(current) = self.focused_region(window) {
+        // A region that closed around the keyboard is left behind.
+        if let Some(current) = self
+            .focused_region(window)
+            .filter(|region| self.region_open(*region))
+        {
             ring.focus(&current.id())
                 .expect("a region with the keyboard is on screen");
         }

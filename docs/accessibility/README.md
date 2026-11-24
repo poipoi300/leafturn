@@ -32,6 +32,8 @@ the tree GPUI sends:
 - `reader_controls_keep_accessible_names_after_partial_redraw`: every control
   stays named and present through a tile refinement, typing in the palette, a
   page turn and focus moves.
+- `a_turn_to_a_page_that_fails_is_named_and_announced`: a failed page keeps the
+  last pixels up and is named and announced as not loaded.
 - `reader_announces_each_completed_page_change_once`: a polite live region
   speaks once per completed change; stale frames, refinements, an edge turn and
   the pages a slider drag passes say nothing.
@@ -117,10 +119,10 @@ status bar	Page 3 of 3, page 10.png
 
 ## AT-SPI events heard
 object:property-change:accessible-name image 'Page 1 of 3, page 10.png'
-object:property-change:accessible-name image 'Page 2 of 3, chapter/page 2.PNG'
 object:property-change:accessible-name status bar 'Page 2 of 3, chapter/page 2.PNG'
 object:announcement status bar 'Page 2 of 3, chapter/page 2.PNG'
-object:property-change:accessible-name image 'Page 3 of 3, page 10.png'
+object:property-change:accessible-name image 'Page 2 of 3, chapter/page 2.PNG'
 object:property-change:accessible-name status bar 'Page 3 of 3, page 10.png'
 object:announcement status bar 'Page 3 of 3, page 10.png'
+object:property-change:accessible-name image 'Page 3 of 3, page 10.png'
 ```

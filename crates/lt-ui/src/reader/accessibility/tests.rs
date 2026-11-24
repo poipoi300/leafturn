@@ -109,6 +109,7 @@ fn the_announcer_speaks_once_for_each_settled_change_of_pages() {
         index,
         portion: PagePortion::Whole,
         name: Some("p.png"),
+        page: None,
     };
     let mut announcer = Announcer::default();
     announcer.settle();
@@ -137,6 +138,24 @@ fn the_announcer_speaks_once_for_each_settled_change_of_pages() {
     announcer.spoken = None;
     announcer.settle();
     assert_eq!(announcer.spoken(), None);
+    // In a listed book a page is its occurrence: a sort that moves the
+    // pages on screen is not a change, and one that puts another page in
+    // the same place is.
+    let generation = PageGeneration::fresh();
+    let listed = |index, slot| Shown {
+        page: Some(generation.handle(slot)),
+        ..page(index)
+    };
+    announcer.show(count, &[listed(0, 0), listed(1, 9)], "a and z", false);
+    announcer.show(
+        count,
+        &[listed(4, 0), listed(5, 9)],
+        "a and z, sorted",
+        false,
+    );
+    assert_eq!(announcer.spoken(), Some("a and z"));
+    announcer.show(count, &[listed(4, 0), listed(5, 1)], "a and b", false);
+    assert_eq!(announcer.spoken(), Some("a and b"));
 }
 
 #[test]
@@ -146,6 +165,7 @@ fn the_viewport_names_single_pages_spreads_halves_and_failed_pages() {
         index,
         portion,
         name,
+        page: None,
     };
     assert_eq!(describe(count, &[]), None);
     assert_eq!(
@@ -483,6 +503,8 @@ fn reader_announces_each_completed_page_change_once() {
         let mut stale = view.fallback.clone().expect("the turn kept its preview");
         stale.intent = Some(view.intent - 1);
         stale.anchor = 3;
+        stale.pages[0].0.index = 3;
+        stale.pages[0].1 = Ok(page(3));
         view.apply(Ok(stale), window, cx);
     });
     assert_eq!(app.announcements(window), ["Page 2 of 5, page 1"]);
@@ -545,6 +567,37 @@ fn reader_announces_each_completed_page_change_once() {
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].live, Live::Polite);
     assert_eq!(live[0].name.as_deref(), Some("Page 5 of 5, page 4"));
+}
+
+#[test]
+fn a_turn_to_a_page_that_fails_is_named_and_announced() {
+    let mut app = AccessKitApp::new();
+    let window = app.open(|window, cx| {
+        ReaderView::with_scheduled_loader(
+            "Damaged".into(),
+            ReaderOptions::default(),
+            lt_sched::still::Limits::default(),
+            || Ok((4.try_into().unwrap(), ScheduledTestBook::damaged(2))),
+            window,
+            cx,
+        )
+    });
+    // The page that fails keeps the last pixels up, and the reader says
+    // where it is.
+    app.keys(window, "pagedown pagedown");
+    assert_eq!(
+        app.tree(window).names(Role::Image),
+        ["Page 3 of 4, not loaded"]
+    );
+    app.keys(window, "pageup");
+    assert_eq!(
+        app.announcements(window),
+        [
+            "Page 2 of 4, page 1",
+            "Page 3 of 4, not loaded",
+            "Page 2 of 4, page 1"
+        ]
+    );
 }
 
 #[test]

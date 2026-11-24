@@ -1004,8 +1004,9 @@ impl ReaderView {
     ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
-        cx.on_focus(&focus, window, |view: &mut Self, _, cx| {
-            view.page_ring = true;
+        // A pointer that puts the keyboard on the page draws no ring.
+        cx.on_focus(&focus, window, |view: &mut Self, window, cx| {
+            view.page_ring = window.last_input_was_keyboard();
             cx.notify();
         })
         .detach();
@@ -1493,6 +1494,14 @@ impl ReaderView {
             && self.visible.iter().any(Option::is_some)
             && loaded.pages.iter().all(|(_, result)| result.is_err())
         {
+            // The previous pixels stay up, but the reader is on the failed
+            // pages, and says so.
+            let failed: Vec<_> = loaded
+                .pages
+                .iter()
+                .map(|(placement, _)| (*placement, None))
+                .collect();
+            self.name_frame(loaded.count, loaded.listing.as_deref(), &failed);
             self.status = loaded.pages.into_iter().find_map(|(placement, result)| {
                 result
                     .err()
@@ -1677,23 +1686,36 @@ impl ReaderView {
         if let (Some((kind, time, carried)), false) = (moving, leaving.is_empty()) {
             self.start_outgoing(leaving, kind, time, carried, window, cx);
         }
-        let shown: Vec<_> = names
+        self.name_frame(loaded.count, loaded.listing.as_deref(), &names);
+        window.set_window_title(&title);
+        self.follow_canvas_page(cx);
+        cx.notify();
+    }
+
+    /// Names the viewport for the frame the loader published, `pages` with
+    /// the names of those that loaded, and announces it if it is a change.
+    fn name_frame(
+        &mut self,
+        count: NonZeroUsize,
+        listing: Option<&dyn PageListing>,
+        pages: &[(PagePlacement, Option<String>)],
+    ) {
+        let shown: Vec<_> = pages
             .iter()
             .map(|(placement, name)| accessibility::Shown {
                 index: placement.index,
                 portion: placement.portion,
                 name: name.as_deref(),
+                page: listing
+                    .and_then(|listing| listing.order().request(placement.index))
+                    .map(PageRequest::handle),
             })
             .collect();
-        self.viewport_name = accessibility::describe(loaded.count, &shown);
+        self.viewport_name = accessibility::describe(count, &shown);
         if let Some(description) = &self.viewport_name {
             let scrubbing = self.page_slider.dragging();
-            self.announcer
-                .show(loaded.count, &shown, description, scrubbing);
+            self.announcer.show(count, &shown, description, scrubbing);
         }
-        window.set_window_title(&title);
-        self.follow_canvas_page(cx);
-        cx.notify();
     }
 
     /// Gives back what `page` holds: its tile work, atlas images and share of
@@ -2197,7 +2219,10 @@ impl Render for ReaderView {
             viewport_element = viewport_element.child(
                 div()
                     .absolute()
-                    .inset_0()
+                    .top(px(TOOLBAR_HEIGHT))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
                     .border_2()
                     .border_color(ink)
                     .child(

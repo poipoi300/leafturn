@@ -1679,6 +1679,7 @@ tests = [
     "test:lt-ui::palette_restores_focus_without_dispatching_viewer_bindings_while_typing",
     "test:lt-ui::reader_announces_each_completed_page_change_once",
     "test:lt-ui::reader_controls_keep_accessible_names_after_partial_redraw",
+    "test:lt-ui::a_turn_to_a_page_that_fails_is_named_and_announced",
 ]
 expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends. A turn that cannot move leaves the frame, its pixels and its atlas as they are, shows no loading placeholder and, under the default PageEndAction None, shows the First page or Last page notice. The shortcuts that run it come from the selected input scheme and read order (`cmdpreset.*`): in the default preset a left click goes on and a right click goes back, a click runs on release and not after a drag or a wheel turn, and a book read the other way runs the partner command (`Command.IsReversePageMove`). Leafturn binds the plain arrows to `page.left` and `page.right`, which follow the screen, and Page Up and Page Down to the same commands without reversal."
 note = "Leafturn also tells assistive technology: the page is an image named \"Page 2 of 5, b.png\", or \"Pages 2 and 3 of 5, b.png and c.png\" for a spread, and a polite live region announces each completed turn once. A frame for a command a later one replaced, a sharper copy of the pages on screen, a turn refused at an end and the pages a slider drag passes over are not announced."

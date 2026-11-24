@@ -1735,6 +1735,16 @@ pub(super) struct ScheduledTestBook {
     missing_page: Option<usize>,
 }
 
+impl ScheduledTestBook {
+    /// A book whose page `index` fails to decode at any quality.
+    pub(super) fn damaged(index: usize) -> Self {
+        Self {
+            bad_page: Some(index),
+            ..Self::default()
+        }
+    }
+}
+
 impl ScheduledBook for ScheduledTestBook {
     fn finish_listing(&mut self, _: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
         if self.listing_error {
