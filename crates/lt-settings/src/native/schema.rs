@@ -6,7 +6,7 @@ use lt_core::notice::ShowMessageStyle;
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::reading::PageEndAction;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
-use lt_theme::{BackgroundMode, ThemeType};
+use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
@@ -150,6 +150,9 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     if let Err(issue) = validate_view(view.0) {
         issues.push(issue);
     }
+    if let Err(issue) = validate_background(&background) {
+        issues.push(issue);
+    }
     if !issues.is_empty() {
         return Err(DecodeError::Validation(issues));
     }
@@ -161,6 +164,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         view_transforms: view.0,
         theme: theme.theme_type,
         background: background.background_type,
+        canvas: background.canvas(),
         loading_page_visible: performance.is_loading_page_visible,
         loading_style: notice.now_loading_show_message_style,
         history: HistorySettings {
@@ -173,6 +177,8 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_book(CURRENT, &settings.current_book)?;
     validate_book(DEFAULT, &settings.default_book)?;
     validate_view(settings.view_transforms)?;
+    let background = BackgroundValues::of(settings);
+    validate_background(&background)?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
         (
@@ -223,12 +229,7 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
         ),
         (
             BACKGROUND.into(),
-            Value::Table(write_table(
-                BackgroundValues {
-                    background_type: settings.background,
-                },
-                BACKGROUND_SOURCE,
-            )?),
+            Value::Table(write_table(background, BACKGROUND_SOURCE)?),
         ),
         (
             PERFORMANCE.into(),
@@ -275,9 +276,7 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         THEME => Table::try_from(ThemeValues {
             theme_type: settings.theme,
         }),
-        BACKGROUND => Table::try_from(BackgroundValues {
-            background_type: settings.background,
-        }),
+        BACKGROUND => Table::try_from(BackgroundValues::of(settings)),
         PERFORMANCE => Table::try_from(PerformanceValues {
             is_loading_page_visible: settings.loading_page_visible,
         }),
@@ -340,7 +339,9 @@ pub(super) fn assign(
         }
         BACKGROUND => {
             let background: BackgroundValues = full.try_into().map_err(invalid)?;
+            validate_background(&background)?;
             settings.background = background.background_type;
+            settings.canvas = background.canvas();
         }
         PERFORMANCE => {
             let performance: PerformanceValues = full.try_into().map_err(invalid)?;
@@ -384,6 +385,16 @@ fn validate_view(values: TransformPreferences) -> Result<(), SettingIssue> {
     Err(SettingIssue::InvalidValue {
         table: VIEW,
         reason: reason.into(),
+    })
+}
+
+fn validate_background(values: &BackgroundValues) -> Result<(), SettingIssue> {
+    if (0.0..=1.0).contains(&values.auto_intensity) {
+        return Ok(());
+    }
+    Err(SettingIssue::InvalidValue {
+        table: BACKGROUND,
+        reason: "AutoIntensity must be between 0 and 1".into(),
     })
 }
 
@@ -749,10 +760,42 @@ impl Default for HistoryValues {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// The canvas. `BackgroundType` is NeeView's; the other keys are Leafturn's.
+#[derive(Serialize, Deserialize)]
 struct BackgroundValues {
     #[serde(rename = "BackgroundType", with = "BackgroundModeDef")]
     background_type: BackgroundMode,
+    #[serde(rename = "AutoIntensity")]
+    auto_intensity: f64,
+    #[serde(rename = "BlackColor", with = "hex")]
+    black_color: [u8; 4],
+    #[serde(rename = "WhiteColor", with = "hex")]
+    white_color: [u8; 4],
+}
+
+impl BackgroundValues {
+    fn of(settings: &NativeSettings) -> Self {
+        Self {
+            background_type: settings.background,
+            auto_intensity: settings.canvas.auto_intensity,
+            black_color: settings.canvas.black,
+            white_color: settings.canvas.white,
+        }
+    }
+
+    fn canvas(&self) -> CanvasColors {
+        CanvasColors {
+            black: self.black_color,
+            white: self.white_color,
+            auto_intensity: self.auto_intensity,
+        }
+    }
+}
+
+impl Default for BackgroundValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
 }
 
 // `Themed` is Leafturn's: NeeView 46.3 has no canvas that follows the theme.
@@ -762,6 +805,35 @@ enum BackgroundModeDef {
     Themed,
     Black,
     White,
+    Auto,
+}
+
+/// An opaque colour as `#RRGGBB`. Either case loads; saving writes upper case.
+mod hex {
+    use serde::{Deserialize as _, Deserializer, Serializer, de::Error as _};
+
+    pub(super) fn serialize<S: Serializer>(
+        [r, g, b, _]: &[u8; 4],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!("#{r:02X}{g:02X}{b:02X}"))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[u8; 4], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        parse(&text).ok_or_else(|| D::Error::custom(format!("expected #RRGGBB, found {text:?}")))
+    }
+
+    pub(super) fn parse(text: &str) -> Option<[u8; 4]> {
+        let digits = text.strip_prefix('#')?;
+        if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let channel = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
+        Some([channel(0)?, channel(2)?, channel(4)?, 255])
+    }
 }
 
 /// The `PerformanceConfig` values the reader acts on.

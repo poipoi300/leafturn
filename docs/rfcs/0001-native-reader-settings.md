@@ -80,10 +80,48 @@ are session choices and are never written. A `--theme`, `--theme-file` or
 `BackgroundType` takes NeeView 46.3's `Black` and `White` and Leafturn's
 `Themed`, which paints the theme's viewer colour. `Themed` is the default
 where upstream's is `Black`, so the table names a Leafturn baseline.
-NeeView's `Auto`, `Check`, `CheckDark` and `Custom` have no Leafturn canvas
-yet and fail validation. The toolbar's canvas buttons, `view.background.set`
-and the settings window write the table. Safe mode paints the themed canvas
-for its session without writing it.
+NeeView's `Check`, `CheckDark` and `Custom` have no Leafturn canvas yet and
+fail validation. `view.background.set` and the settings window write the
+table. Safe mode paints the themed canvas for its session without writing it.
+
+[#94](https://github.com/poipoi300/leafturn/issues/94) accepts NeeView's
+`Auto` and adds three Leafturn keys to the same table, all optional, so
+version 1 files stay readable:
+
+| Key | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `AutoIntensity` | float, 0 to 1 | `1.0` | How far `Auto` moves from the theme's canvas towards the page's colour, in OKLab |
+| `BlackColor` | `#RRGGBB` | `#000000` | What `Black` paints |
+| `WhiteColor` | `#RRGGBB` | `#FFFFFF` | What `White` paints |
+
+A colour loads in either case and saves in upper case, so the default is left
+out whatever case wrote it. Any other text, a short or long hex string, or an
+alpha channel fails validation, and so does an intensity outside 0 to 1 or
+not a number.
+
+`Auto` follows NeeView 46.3: the colour is the top-left pixel of the first
+pixels decoded for the first page of the frame on screen
+(`MainViewViewModel.SelectedPage`, `PictureInfo.SetPixelInfo`,
+`BitmapSourceExtension.GetOneColor`), made opaque, and later decodes of that
+page never replace it. Leafturn then moves `AutoIntensity` of the way from the
+theme's canvas towards that colour. While the toolbar, the page list or the
+loading icon drawn on the canvas would fall below their WCAG minimums (4.5:1
+for text, 3:1 for indicators), it pulls the colour back along the same line to
+the furthest one that keeps them. The colour reaches the screen once the page
+has settled: at once when nothing moves, or when a slide or cross-fade ends,
+so a move never changes the canvas under it and refinement never changes it at
+all. Before the first page the theme's canvas shows, and a page without pixels
+keeps the colour on screen, where NeeView paints black.
+
+`Black` and `White` paint their colours exactly, with no clamp: the user chose
+them, and a theme's load-time lint measures its status colours over pure black
+and white only. The settings window edits all three keys, with dark presets
+for `BlackColor` and light ones for `WhiteColor`.
+
+`BlackColor` and `WhiteColor` are distinct from NeeView's
+`Background.CustomBackground.Color`, which colours its `Custom` canvas along
+with a brush type and an image file, and defaults to light grey. Leafturn has
+no `Custom` canvas yet, so `CustomBackground` remains an unknown key.
 
 [#89](https://github.com/poipoi300/leafturn/issues/89) adds the optional `Book`
 table, which also keeps version 1 files readable. `PageEndAction` takes NeeView
@@ -128,12 +166,14 @@ this contract in their respective issues.
 The settings window edits these tables through one declarative catalogue,
 `lt_settings::native::catalog`. Each entry names its `Table.Key` path,
 NeeView's config path, its page, Leafturn's label and description, and its
-control: a choice of exact spellings, a toggle, or a number stepped within a
-range. The window's pages, controls, defaults, validation and search all come
+control: a choice of exact spellings, a toggle, a number stepped within a
+range, or an opaque `#RRGGBB` colour with named presets. The window's pages, controls, defaults, validation and search all come
 from it, with no code for a single setting. A test holds the catalogue to the
 serde tables: a new key must be catalogued, or listed as hidden with a reason.
 Another holds it to the NeeView 46.3 schema, so every NeeView path and
-spelling exists upstream except `Themed`. The window leaves out the current
+spelling exists upstream except `Themed`. `AutoIntensity`, `BlackColor` and
+`WhiteColor` are Leafturn's and name no NeeView path; search finds them by
+label, description, path and key words. The window leaves out the current
 book values, which the reader's commands change, and `EffectProfileId`,
 because Leafturn has no effect profiles yet.
 
@@ -144,7 +184,8 @@ path (NeeView's config path), or NeeView's key split into words
 
 An edit is validated as a load would validate it, then applies to every open
 reader at once. Theme, canvas, `View`, `Performance` and `Notice` edits change
-the open readers. Book defaults and opening policies apply when the next book
+the open readers. A colour is applied from its presets at once, and from its
+typed `#RRGGBB` field on Enter or when the field loses focus. Book defaults and opening policies apply when the next book
 opens. A theme, canvas or placeholder edit replaces a session choice such as
 `--theme`, `--hide-page-loading` or safe mode. With
 `--settings`, a writer applies each burst of edits in order to the file's

@@ -3,7 +3,7 @@ use super::*;
 use gpui_kit::{
     KeyDownEvent, KeyUpEvent, Keystroke, TestApp, TestAppWindow, Toggled, WindowAppearance,
 };
-use lt_command::{CommandId, resolve_neeview};
+use lt_command::{Background, CommandId, resolve_neeview};
 use lt_core::{
     book_setting::ReadOrder,
     page_order::{PageGeneration, PageHandle, PageOrder},
@@ -164,6 +164,13 @@ fn facing_toggle_and_shift_arrows_build_the_requested_spread() {
     window.read(|view, _| assert_eq!(indices(view), [2]));
 }
 
+fn set_background(color: Background) -> Invocation {
+    CommandId::SetBackground
+        .spec()
+        .invocation(Some(Argument::Background(color)))
+        .unwrap()
+}
+
 fn background(name: &str) -> Invocation {
     resolve_neeview(name)
         .unwrap()
@@ -262,15 +269,18 @@ fn theme_hot_reload_keeps_the_last_valid_theme_and_reader_position() {
             [226, 228, 231, 255]
         );
     });
-    window.simulate_keystrokes("tab tab tab");
-    activate_focused(&mut window);
-    window.read(|view, _| assert_eq!(view.appearance.background, BackgroundMode::Black));
-    window.simulate_keystroke("tab");
-    activate_focused(&mut window);
-    window.read(|view, _| assert_eq!(view.appearance.background, BackgroundMode::White));
-    window.simulate_keystrokes("shift-tab shift-tab");
-    activate_focused(&mut window);
-    window.read(|view, _| assert_eq!(view.appearance.background, BackgroundMode::Themed));
+    // The toolbar holds no canvas buttons; the registered command picks one.
+    window.update(|view, _, cx| {
+        for (color, mode) in [
+            (Background::Black, BackgroundMode::Black),
+            (Background::White, BackgroundMode::White),
+            (Background::Auto, BackgroundMode::Auto),
+            (Background::Themed, BackgroundMode::Themed),
+        ] {
+            assert!(view.dispatch_background(set_background(color), cx));
+            assert_eq!(view.appearance.background, mode);
+        }
+    });
     window.update(|view, window, cx| {
         for (name, color) in [
             ("SetBackgroundBlack", [0, 0, 0, 255]),
@@ -5740,5 +5750,366 @@ mod transition {
             assert_eq!(outgoing.pose(started + time).opacity, 0.0);
             assert!(!outgoing.is_active(started + time));
         }
+    }
+}
+
+/// The Auto canvas (issue #94).
+mod auto_canvas {
+    use super::*;
+    use crate::reader::{
+        canvas::{auto_color, chrome_failure, contrast, over, sample},
+        theme::{Choice, chrome_contrast::theme},
+    };
+    use lt_core::{pan_zoom::PageMoveType, view_transform::TransformPreferences};
+    use lt_raster::{image::Bgra8Image, source::LevelSprites};
+    use lt_theme::CanvasColors;
+
+    const LIGHT: [u8; 4] = [0xF6, 0xF1, 0xE4, 255];
+    const DARK: [u8; 4] = [0x14, 0x10, 0x0C, 255];
+    const SATURATED: [u8; 4] = [0xD0, 0x10, 0x48, 255];
+    const PAGES: [(&str, [u8; 4]); 3] =
+        [("light", LIGHT), ("dark", DARK), ("saturated", SATURATED)];
+    /// Long enough that no test runs past a move on the real clock.
+    const SECONDS: f64 = 5.0;
+
+    /// A page whose top-left pixel is `corner` and whose every other pixel
+    /// is mid grey, so only that one pixel can give its colour.
+    fn cornered(width: u32, height: u32, corner: [u8; 4]) -> Arc<dyn SpriteSource> {
+        let [r, g, b, _] = corner;
+        let image = Bgra8Image::from_fn(width, height, |x, y| {
+            if (x, y) == (0, 0) {
+                [b, g, r, 255]
+            } else {
+                [0x80, 0x80, 0x80, 255]
+            }
+        });
+        Arc::new(LevelSprites::new(
+            image,
+            Pyramid::new(width, height, TileGrid::DEFAULT),
+        ))
+    }
+
+    fn cornered_page(index: usize, corner: [u8; 4]) -> LoadedPage {
+        LoadedPage {
+            pixel_aspect: 1.0,
+            name: format!("page {index}"),
+            sprites: cornered(40, 56, corner),
+        }
+    }
+
+    fn canvas(window: &TestAppWindow<ReaderView>) -> [u8; 4] {
+        window.read(|view, _| view.appearance.canvas())
+    }
+
+    fn settle(app: &mut TestApp, window: &mut TestAppWindow<ReaderView>) {
+        for _ in 0..3 {
+            app.run_until_parked();
+            window.draw();
+        }
+    }
+
+    fn advance(app: &mut TestApp, window: &mut TestAppWindow<ReaderView>, fraction: f64) {
+        window.update(|view, _, _| {
+            view.transforms
+                .advance(Duration::from_secs_f64(SECONDS * fraction));
+        });
+        settle(app, window);
+    }
+
+    /// Light, dark and saturated pages at three intensities, in every
+    /// built-in theme: intensity moves from the theme's canvas to the page's
+    /// colour, and the clamp stops it where chrome would lose contrast.
+    fn check_the_colour_and_its_clamp() {
+        for (name, choice) in [
+            ("Dark", Choice::Dark),
+            ("Light", Choice::Light),
+            ("Safe", Choice::Safe),
+        ] {
+            let theme = theme(choice);
+            let base = theme.background(BackgroundMode::Themed);
+            assert_eq!(chrome_failure(&theme, base), None, "{name} canvas");
+            assert_eq!(auto_color(&theme, None, 1.0), base, "{name} with no page");
+            for (page_name, page) in PAGES {
+                let mut reach = 1.0;
+                for intensity in [0.0, 0.5, 1.0] {
+                    let case = format!("{name} theme, {page_name} page at {intensity}");
+                    let painted = auto_color(&theme, Some(page), intensity);
+                    assert_eq!(chrome_failure(&theme, painted), None, "{case}");
+                    let wanted = lt_theme::mix(base, page, intensity);
+                    if chrome_failure(&theme, wanted).is_none() {
+                        assert_eq!(painted, wanted, "{case}: a colour that reads is kept");
+                    } else {
+                        // Clamped as little as the chrome needs: a tenth
+                        // further towards the page no longer reads.
+                        assert_ne!(painted, wanted, "{case}");
+                        let further = lt_theme::mix(painted, wanted, 0.1);
+                        assert!(
+                            further == painted || chrome_failure(&theme, further).is_some(),
+                            "{case}: {painted:?} stops short of the edge"
+                        );
+                    }
+                    if intensity == 0.0 {
+                        assert_eq!(painted, base, "{case}");
+                    } else {
+                        assert_ne!(painted, base, "{case}: follows the page");
+                    }
+                    // A stronger intensity never moves back towards the theme.
+                    let rgb = |color| over(color, 1.0, [0.0; 3]);
+                    let moved = contrast(rgb(painted), rgb(base));
+                    assert!(moved >= reach - 1e-4, "{case}: {moved} after {reach}");
+                    reach = moved;
+                }
+            }
+        }
+        // The clamp is what keeps these readable: at full strength a light
+        // page under dark chrome and a dark page under light chrome would
+        // drop the loading icon or the list below WCAG.
+        for (choice, page) in [
+            (Choice::Dark, LIGHT),
+            (Choice::Light, DARK),
+            (Choice::Safe, LIGHT),
+        ] {
+            let theme = theme(choice);
+            let wanted = lt_theme::mix(theme.background(BackgroundMode::Themed), page, 1.0);
+            assert_eq!(wanted, page);
+            assert!(chrome_failure(&theme, wanted).is_some(), "{choice:?}");
+            assert_ne!(auto_color(&theme, Some(page), 1.0), page, "{choice:?}");
+        }
+        // And pages that already read keep their exact colour.
+        assert_eq!(auto_color(&theme(Choice::Dark), Some(DARK), 1.0), DARK);
+        assert_eq!(auto_color(&theme(Choice::Light), Some(LIGHT), 1.0), LIGHT);
+    }
+
+    /// In a reader: the top-left pixel of the first page, at the configured
+    /// intensity, changed once each page settles and never during a move.
+    fn check_turns_and_moves() {
+        let colors = [LIGHT, DARK, SATURATED, LIGHT];
+        let mut app = TestApp::new();
+        let options = ReaderOptions {
+            background: BackgroundMode::Auto,
+            canvas: CanvasColors {
+                auto_intensity: 0.5,
+                ..CanvasColors::default()
+            },
+            transforms: TransformPreferences {
+                page_move_duration: SECONDS,
+                page_move_type: PageMoveType::Scroll,
+                ..TransformPreferences::default()
+            },
+            ..ReaderOptions::default()
+        };
+        let mut window = app.open_window(move |window, cx| {
+            ReaderView::with_options(
+                "Auto".into(),
+                options,
+                move || {
+                    Ok((colors.len().try_into().unwrap(), move |index| {
+                        Ok(cornered_page(index, colors[index]))
+                    }))
+                },
+                window,
+                cx,
+            )
+        });
+        settle(&mut app, &mut window);
+        let theme = window.read(|view, _| view.appearance.theme.clone());
+        let expected = |index: usize, intensity| auto_color(&theme, Some(colors[index]), intensity);
+        // The first page shows its colour at once: there is no move.
+        assert_eq!(canvas(&window), expected(0, 0.5));
+        window.read(|view, _| assert_eq!(view.appearance.auto.shown(), Some(LIGHT)));
+
+        // The intensity applies live, from the theme's canvas to the page.
+        for intensity in [0.0, 1.0, 0.5] {
+            window.update(|view, _, cx| {
+                view.appearance.colors.auto_intensity = intensity;
+                cx.notify();
+            });
+            window.draw();
+            assert_eq!(canvas(&window), expected(0, intensity), "{intensity}");
+        }
+        assert_eq!(canvas(&window,), expected(0, 0.5));
+        let mut seen = vec![canvas(&window)];
+        let mut record = |window: &TestAppWindow<ReaderView>| {
+            let now = canvas(window);
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+        };
+
+        // A turn keeps the old canvas through the whole slide, and a second
+        // turn during it replaces the colour waiting, so page 1's never shows.
+        window.simulate_keystroke("pagedown");
+        settle(&mut app, &mut window);
+        record(&window);
+        advance(&mut app, &mut window, 0.3);
+        record(&window);
+        window.read(|view, _| {
+            assert_eq!(indices(view), [1]);
+            assert!(view.outgoing.is_some() && view.page_moving());
+        });
+        assert_eq!(canvas(&window), expected(0, 0.5));
+        window.simulate_keystroke("pagedown");
+        settle(&mut app, &mut window);
+        record(&window);
+        advance(&mut app, &mut window, 0.6);
+        record(&window);
+        window.read(|view, _| assert_eq!(indices(view), [2]));
+        assert_eq!(canvas(&window), expected(0, 0.5));
+        // The move ends: the page has settled, and its colour shows.
+        advance(&mut app, &mut window, 1.0);
+        window.update(|view, window, cx| view.end_outgoing(window, cx));
+        settle(&mut app, &mut window);
+        record(&window);
+        assert_eq!(canvas(&window), expected(2, 0.5));
+        assert_eq!(seen, [expected(0, 0.5), expected(2, 0.5)]);
+
+        // A change of canvas and back samples the page on screen again.
+        window.update(|view, _, cx| {
+            assert!(view.dispatch_background(set_background(Background::Black), cx));
+            assert_eq!(view.appearance.canvas(), [0, 0, 0, 255]);
+            // NeeView's SetBackgroundAuto selects it.
+            assert!(view.dispatch_background(background("SetBackgroundAuto"), cx));
+            assert_eq!(view.appearance.background, BackgroundMode::Auto);
+        });
+        window.draw();
+        assert_eq!(canvas(&window), expected(2, 0.5));
+    }
+
+    /// A scheduled book whose detail decode has another top-left colour than
+    /// its preview.
+    struct RefinedBook {
+        requests: Arc<Mutex<Vec<(usize, Quality)>>>,
+    }
+
+    impl ScheduledBook for RefinedBook {
+        fn finish_listing(&mut self, _: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
+            Ok(None)
+        }
+
+        fn job(
+            &self,
+            index: usize,
+            quality: Quality,
+            _: Option<DetailHint>,
+            _: DecodeUrgency,
+            _: lt_sched::still::Limits,
+        ) -> Result<DecodeJob, String> {
+            use lt_sched::still::{Bytes, Device, Work};
+
+            let requests = Arc::clone(&self.requests);
+            let (size, corner) = match quality {
+                Quality::Preview => ((24, 32), SATURATED),
+                Quality::Detail => ((48, 64), LIGHT),
+            };
+            Ok(DecodeJob {
+                key: DecodeKey {
+                    source: lt_core::locator::RootLocator {
+                        path: "refined book".into(),
+                        stamp: lt_core::locator::FileStamp {
+                            id: None,
+                            links: None,
+                            size: 1,
+                            modified: None,
+                            changed: None,
+                        },
+                    },
+                    member: Some(lt_core::locator::DecodeMember::ZipSlot(index as u64)),
+                    provider: "test@1".into(),
+                    name: format!("page {index}").into(),
+                    quality,
+                },
+                work: Work {
+                    data: Arc::new(move |_| {
+                        requests.lock().unwrap().push((index, quality));
+                        Ok(DecodeOutput {
+                            page: LoadedPage {
+                                pixel_aspect: 1.0,
+                                name: format!("page {index}"),
+                                sprites: cornered(size.0, size.1, corner),
+                            },
+                            bytes: 0,
+                            display_size: (f64::from(size.0), f64::from(size.1)),
+                            detail: (quality == Quality::Preview).then_some(DetailHint {
+                                input: 1,
+                                oriented_size: (48, 64),
+                                frame_bytes: 4,
+                                peak_output: 4,
+                                scratch: 0,
+                            }),
+                        })
+                    }),
+                    device: Device::Local(0),
+                    service: 0,
+                    cpu: 1,
+                    bytes: Bytes {
+                        input: 1,
+                        scratch: 1,
+                        output: TileGrid::DEFAULT.sprite_bytes(),
+                    },
+                },
+            })
+        }
+    }
+
+    /// Detail that arrives after the preview never changes the colour: the
+    /// page keeps the colour of the first pixels it had, as NeeView does.
+    fn check_refinement() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::with_scheduled_loader(
+                "Refined".into(),
+                ReaderOptions {
+                    background: BackgroundMode::Auto,
+                    ..ReaderOptions::default()
+                },
+                lt_sched::still::Limits::default(),
+                move || Ok((2.try_into().unwrap(), RefinedBook { requests })),
+                window,
+                cx,
+            )
+        });
+        let theme = window.read(|view, _| view.appearance.theme.clone());
+        let preview = auto_color(&theme, Some(SATURATED), 1.0);
+        assert_ne!(preview, auto_color(&theme, Some(LIGHT), 1.0));
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            settle(&mut app, &mut window);
+            let now = canvas(&window);
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+            let refined = window.read(|view, cx| {
+                view.detailed
+                    && sample(
+                        view.visible_page(0)
+                            .unwrap()
+                            .model
+                            .read(cx)
+                            .source()
+                            .as_ref(),
+                    ) == LIGHT
+            });
+            if refined {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the detail never arrived");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(log.lock().unwrap().contains(&(0, Quality::Detail)));
+        // Before the first pixels the theme's canvas shows; then the
+        // preview's colour, which the detail does not replace.
+        let base = theme.background(BackgroundMode::Themed);
+        assert!(seen == [preview] || seen == [base, preview], "{seen:?}");
+        assert_eq!(canvas(&window), preview);
+    }
+
+    #[test]
+    fn auto_canvas_follows_the_page_at_the_configured_intensity() {
+        check_the_colour_and_its_clamp();
+        check_turns_and_moves();
+        check_refinement();
     }
 }

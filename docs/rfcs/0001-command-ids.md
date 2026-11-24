@@ -78,6 +78,15 @@ the platform convention for an application's settings. Its default shortcut
 is spelled `Ctrl+OemComma`, NeeView's name for the key, because shortcut lists
 are comma-separated.
 
+[#94](https://github.com/poipoi300/leafturn/issues/94) widens the argument of
+`view.background.set`, which keeps its ID. NeeView's `SetBackgroundAuto` now
+resolves to it with the `Auto` canvas, which takes its colour from the page on
+screen, where it was deferred before. A fourth value, `Themed`, selects the
+theme's canvas and has no NeeView name. The toolbar no longer holds canvas
+buttons, so the settings window and this command, through the palette, are
+how a reader changes the canvas. `ToggleBackground`, `SetBackgroundCheck`,
+`SetBackgroundCheckDark` and `SetBackgroundCustom` stay deferred.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -134,4 +143,4 @@ are comma-separated.
 | `panel.history.toggle` | `ToggleVisibleHistoryList` |
 | `panel.filmstrip.toggle` | `ToggleVisibleFilmStrip` |
 | `panel.filmstrip.hide-toggle` | `ToggleHideFilmStrip` |
-| `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite` |
+| `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite`, `SetBackgroundAuto` |

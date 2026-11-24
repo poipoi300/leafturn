@@ -14,10 +14,10 @@ use gpui_kit::{
     WindowAppearance, div, px, rgba, svg,
 };
 use lt_command::{Argument, Background, CommandId, Invocation};
-use lt_theme::{BackgroundMode, ColorToken, ReaderTheme, ThemeSet, ThemeType};
+use lt_theme::{BackgroundMode, CanvasColors, ColorToken, ReaderTheme, ThemeSet, ThemeType};
 use notify::{Event, EventKind, RecursiveMode, Watcher as _};
 
-use super::ReaderView;
+use super::{ReaderView, canvas::AutoCanvas};
 
 /// Ink opacities for chrome painted on the surface. The `chrome_contrast` test
 /// holds every built-in theme's text and indicator pairs to WCAG with these.
@@ -142,21 +142,13 @@ pub(super) fn is_dark(appearance: WindowAppearance) -> bool {
     )
 }
 
-#[derive(Clone, Copy)]
-enum Canvas {
-    Themed,
-    Background(Background),
-}
-
-struct Button {
-    canvas: Canvas,
-    label: &'static str,
-    focus: FocusHandle,
-}
-
 pub(super) struct Appearance {
     pub theme: ReaderTheme,
     pub background: BackgroundMode,
+    /// The colours of the Black and White canvases, and Auto's intensity.
+    pub colors: CanvasColors,
+    /// The page colour the Auto canvas follows.
+    pub auto: AutoCanvas,
     pub diagnostic: Option<String>,
     pub choice: Choice,
     /// Whether the OS currently prefers a dark appearance.
@@ -164,33 +156,23 @@ pub(super) struct Appearance {
     file: Option<PathBuf>,
     watch: Option<Task<()>>,
     theme_focus: [FocusHandle; 4],
-    canvas_buttons: [Button; 3],
 }
 
 impl Appearance {
     pub fn new(window: &Window, cx: &mut Context<ReaderView>) -> Self {
         let focus = || cx.focus_handle().tab_stop(true);
         let theme_focus = [focus(), focus(), focus(), focus()];
-        let button = |label, canvas| Button {
-            canvas,
-            label,
-            focus: focus(),
-        };
-        let canvas_buttons = [
-            button("Match theme", Canvas::Themed),
-            button("Black", Canvas::Background(Background::Black)),
-            button("White", Canvas::Background(Background::White)),
-        ];
         Self {
             theme: built_in(Choice::Dark, false).expect("dark is bundled"),
             background: BackgroundMode::Themed,
+            colors: CanvasColors::default(),
+            auto: AutoCanvas::default(),
             diagnostic: None,
             choice: Choice::Dark,
             os_dark: is_dark(window.appearance()),
             file: None,
             watch: None,
             theme_focus,
-            canvas_buttons,
         }
     }
 
@@ -342,8 +324,18 @@ impl Appearance {
         paint(self.theme.color(ColorToken::OsdForeground))
     }
 
+    /// The opaque canvas behind the pages.
+    pub fn canvas(&self) -> [u8; 4] {
+        match self.background {
+            BackgroundMode::Themed => self.theme.background(BackgroundMode::Themed),
+            BackgroundMode::Black => self.colors.black,
+            BackgroundMode::White => self.colors.white,
+            BackgroundMode::Auto => self.auto.paint(&self.theme, self.colors.auto_intensity),
+        }
+    }
+
     pub fn surface(&self) -> Hsla {
-        paint(self.theme.osd_background(self.background))
+        paint(self.theme.osd_over(self.canvas()))
     }
 
     pub fn toolbar(
@@ -375,16 +367,6 @@ impl Appearance {
             }
         }
         theme = theme.child(track);
-        let mut canvas = group("canvas-controls", "Canvas", !compact)
-            .border_l_1()
-            .border_color(ink.opacity(alpha::RULE))
-            .pl_4();
-        if compact {
-            canvas = canvas.pl_2();
-        }
-        for button in &self.canvas_buttons {
-            canvas = canvas.child(button.render(self, ink, compact, cx));
-        }
         let toolbar = div()
             .absolute()
             .top_0()
@@ -414,8 +396,7 @@ impl Appearance {
                     )
                     .child(div().flex_shrink_0().child(progress.to_owned())),
             )
-            .child(theme)
-            .child(canvas);
+            .child(theme);
         if compact {
             toolbar.gap_1p5().px_2()
         } else {
@@ -546,8 +527,10 @@ pub(super) fn paint(color: [u8; 4]) -> Hsla {
 
 fn canvas_mode(color: Background) -> BackgroundMode {
     match color {
+        Background::Themed => BackgroundMode::Themed,
         Background::Black => BackgroundMode::Black,
         Background::White => BackgroundMode::White,
+        Background::Auto => BackgroundMode::Auto,
     }
 }
 
@@ -576,79 +559,6 @@ fn group(id: &'static str, label: &'static str, show_heading: bool) -> Stateful<
         group.child(div().mr_1().font_weight(FontWeight::MEDIUM).child(label))
     } else {
         group
-    }
-}
-
-impl Button {
-    fn render(
-        &self,
-        appearance: &Appearance,
-        ink: Hsla,
-        compact: bool,
-        cx: &Context<ReaderView>,
-    ) -> impl IntoElement {
-        let canvas = self.canvas;
-        let (selected, label) = match canvas {
-            Canvas::Themed => (
-                appearance.background == BackgroundMode::Themed,
-                "Match the canvas to the theme".to_owned(),
-            ),
-            Canvas::Background(color) => (
-                appearance.background == canvas_mode(color),
-                format!("{} canvas", self.label),
-            ),
-        };
-        div()
-            .id(self.label)
-            .track_focus(&self.focus)
-            .role(Role::Button)
-            .aria_label(label)
-            .aria_toggled(if selected {
-                Toggled::True
-            } else {
-                Toggled::False
-            })
-            .cursor(CursorStyle::PointingHand)
-            .px(button_padding(compact))
-            .h_8()
-            .flex()
-            .items_center()
-            .rounded_md()
-            .border_2()
-            .border_color(ink.opacity(0.0))
-            .hover(move |style| style.border_color(ink.opacity(alpha::HOVER_BORDER)))
-            .focus_visible(move |style| style.border_color(ink))
-            .on_click(
-                cx.listener(move |reader, _: &ClickEvent, _, cx| match canvas {
-                    Canvas::Themed => {
-                        reader.appearance.background = BackgroundMode::Themed;
-                        super::settings::remember(
-                            "Background.BackgroundType",
-                            |settings| settings.background = BackgroundMode::Themed,
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                    Canvas::Background(color) => {
-                        let command = CommandId::SetBackground
-                            .spec()
-                            .invocation(Some(Argument::Background(color)))
-                            .expect("registered canvas argument");
-                        reader.dispatch_background(command, cx);
-                    }
-                }),
-            )
-            .child(
-                div()
-                    .border_b_1()
-                    .border_color(ink.opacity(if selected { 1.0 } else { 0.0 }))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .child(self.label),
-            )
     }
 }
 
@@ -749,31 +659,7 @@ pub(super) mod chrome_contrast {
         built_in(choice, false).expect("bundled theme")
     }
 
-    /// Source-over in gamma sRGB, as the GPU paints these layers.
-    pub(in crate::reader) fn over(
-        [r, g, b, a]: [u8; 4],
-        fraction: f32,
-        base: [f32; 3],
-    ) -> [f32; 3] {
-        let a = f32::from(a) / 255.0 * fraction;
-        let source = [r, g, b].map(|c| f32::from(c) / 255.0);
-        std::array::from_fn(|i| source[i] * a + base[i] * (1.0 - a))
-    }
-
-    pub(in crate::reader) fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
-        let luminance = |rgb: [f32; 3]| {
-            let [r, g, b] = rgb.map(|c| {
-                if c <= 0.040_45 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            });
-            0.2126 * r + 0.7152 * g + 0.0722 * b
-        };
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
+    pub(in crate::reader) use crate::reader::canvas::{contrast, over};
 
     #[test]
     fn built_in_chrome_meets_wcag_for_text_and_indicators() {

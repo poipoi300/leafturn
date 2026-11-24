@@ -45,6 +45,7 @@ fn open(
     let options = ReaderOptions {
         transforms: settings.view_transforms,
         background: settings.background,
+        canvas: settings.canvas,
         ..ReaderOptions::default()
     };
     let theme = settings.theme;
@@ -193,7 +194,7 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
     window.simulate_keystroke("escape");
     window.read(|view, _| {
         assert_eq!(view.found(), None);
-        assert_eq!(view.visible(Page::Appearance).len(), 2);
+        assert_eq!(view.visible(Page::Appearance).len(), 5);
         assert_eq!(view.page(), Page::Appearance);
     });
 
@@ -738,4 +739,148 @@ fn settings_window_colours_meet_wcag_on_every_surface() {
         let tile = over(ink, 1.0, surface);
         assert!(contrast(surface, tile) >= 4.5, "{name}: checked label");
     }
+}
+
+fn set_canvas(color: Background) -> lt_command::Invocation {
+    CommandId::SetBackground
+        .spec()
+        .invocation(Some(Argument::Background(color)))
+        .unwrap()
+}
+
+/// Types `text` into the `#RRGGBB` field of the colour setting at `path`,
+/// shown with every other setting of its page.
+fn type_colour(window: &mut TestAppWindow<SettingsWindow>, path: &str, text: &str) {
+    window.update(|view, window, cx| view.clear_search(window, cx));
+    window.draw();
+    window.update(|view, window, cx| {
+        let field = view.hex[index(setting(path))].clone().unwrap();
+        field.update(cx, |field, cx| {
+            field.set_value("", window, cx);
+            field.focus(window, cx);
+        });
+    });
+    window.simulate_input(text);
+    window.draw();
+}
+
+fn field(window: &TestAppWindow<SettingsWindow>, path: &str) -> String {
+    window.read(|view, cx| {
+        view.hex[index(setting(path))]
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .value()
+            .to_string()
+    })
+}
+
+#[test]
+fn canvas_black_and_white_use_the_configured_colours() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    let mut app = TestApp::new();
+    let (mut reader, mut window) = open(&mut app, NativeSettings::default(), Some(&path));
+    let canvas =
+        |reader: &TestAppWindow<ReaderView>| reader.read(|view, _| view.appearance.canvas());
+    // By default they paint NeeView's black and white.
+    reader.update(|view, _, cx| {
+        for (color, painted) in [
+            (Background::Black, [0, 0, 0, 255]),
+            (Background::White, [255; 4]),
+        ] {
+            assert!(view.dispatch_background(set_canvas(color), cx));
+            assert_eq!(view.appearance.canvas(), painted);
+        }
+    });
+    assert_eq!(field(&window, "Background.WhiteColor"), "#FFFFFF");
+
+    // A swatch applies at once, chosen by name with the keyboard.
+    search(&mut window, "white canvas colour");
+    window.simulate_keystroke("enter");
+    assert!(editing(&mut window, "Background.WhiteColor"));
+    window.simulate_keystroke("right");
+    assert_eq!(canvas(&reader), [0xF4, 0xF1, 0xEA, 255]);
+    assert_eq!(field(&window, "Background.WhiteColor"), "#F4F1EA");
+    // The toolbar's surface is laid over the configured canvas.
+    reader.read(|view, _| {
+        let theme = &view.appearance.theme;
+        assert_eq!(
+            view.appearance.surface(),
+            crate::reader::theme::paint(theme.osd_over([0xF4, 0xF1, 0xEA, 255]))
+        );
+    });
+
+    // Any colour can be typed, with or without `#`, and applies on Enter.
+    reader
+        .update(|view, _, cx| assert!(view.dispatch_background(set_canvas(Background::Black), cx)));
+    type_colour(&mut window, "Background.BlackColor", "1c1814");
+    window.simulate_keystroke("enter");
+    window.draw();
+    assert_eq!(canvas(&reader), [0x1C, 0x18, 0x14, 255]);
+    assert_eq!(field(&window, "Background.BlackColor"), "#1C1814");
+    // A value that is not a colour is refused and changes nothing.
+    type_colour(&mut window, "Background.BlackColor", "#12");
+    window.simulate_keystroke("enter");
+    window.draw();
+    window.read(|view, _| {
+        let error = view.error.as_deref().unwrap();
+        assert!(
+            error.contains("Black canvas colour") && error.contains("#RRGGBB"),
+            "{error}"
+        );
+    });
+    assert_eq!(canvas(&reader), [0x1C, 0x18, 0x14, 255]);
+    // Leaving the field applies what it holds.
+    type_colour(&mut window, "Background.BlackColor", "#101820");
+    window.update(|_, window, _| window.activate_window());
+    window.draw();
+    window.simulate_keystroke("tab");
+    window.draw();
+    app.run_until_parked();
+    assert_eq!(canvas(&reader), [0x10, 0x18, 0x20, 255]);
+    window.read(|view, _| assert_eq!(view.error, None));
+
+    // Both are saved sparsely under Leafturn's keys and reach a new reader.
+    app.run_until_parked();
+    let text = fs::read_to_string(&path).unwrap();
+    let document: Table = text.parse().unwrap();
+    let table = document["Background"].as_table().unwrap();
+    assert_eq!(table["BlackColor"].as_str(), Some("#101820"), "{text}");
+    assert_eq!(table["WhiteColor"].as_str(), Some("#F4F1EA"), "{text}");
+    assert_eq!(table["BackgroundType"].as_str(), Some("Black"), "{text}");
+    assert!(!table.contains_key("AutoIntensity"), "{text}");
+    let saved = file.load().unwrap().settings().clone();
+    assert_eq!(saved.canvas.black, [0x10, 0x18, 0x20, 255]);
+    assert_eq!(saved.canvas.white, [0xF4, 0xF1, 0xEA, 255]);
+    let reopened = reader_with(
+        &mut app,
+        ReaderOptions {
+            background: BackgroundMode::White,
+            canvas: saved.canvas,
+            ..ReaderOptions::default()
+        },
+    );
+    assert_eq!(canvas(&reopened), [0xF4, 0xF1, 0xEA, 255]);
+
+    // A reset returns to black, and the file drops the key.
+    window.update(|view, _, cx| {
+        let black = setting("Background.BlackColor");
+        view.edit(black, black.default_value(), cx);
+    });
+    assert_eq!(canvas(&reader), [0, 0, 0, 255]);
+    assert_eq!(field(&window, "Background.BlackColor"), "#000000");
+    app.run_until_parked();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert!(
+        !document["Background"]
+            .as_table()
+            .unwrap()
+            .contains_key("BlackColor")
+    );
+}
+
+fn reader_with(app: &mut TestApp, options: ReaderOptions) -> TestAppWindow<ReaderView> {
+    reader(app, options)
 }

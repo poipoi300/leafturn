@@ -295,7 +295,7 @@ impl PageList {
                     reader.dispatch_page_list(toggle(ToggleMode::Toggle), window, cx);
                 }))
                 .child(
-                    // Underlined like the selected theme and canvas buttons.
+                    // Underlined, since the faint fill alone cannot mark the state.
                     div()
                         .border_b_1()
                         .border_color(ink.opacity(if open { 1.0 } else { 0.0 }))

@@ -9,9 +9,12 @@ mod tokens;
 
 use serde_json::{Map, Value};
 
+pub use color::mix;
 pub use schema::theme_schema;
 pub use theme_type::ThemeType;
-pub use tokens::{BackgroundMode, ColorToken, DurationToken, LengthToken, ReaderTheme};
+pub use tokens::{
+    BackgroundMode, CanvasColors, ColorToken, DurationToken, LengthToken, ReaderTheme,
+};
 
 /// A complete Kit theme set and its resolved variants in file order.
 #[derive(Clone, Debug)]

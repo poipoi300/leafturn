@@ -10,7 +10,7 @@ use lt_core::{
     reading::PageEndAction,
     view_transform::TransformPreferences,
 };
-use lt_theme::{BackgroundMode, ThemeType};
+use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 
 pub use schema::{DecodeError, EncodeError, SettingIssue};
 pub use store::{LoadError, LoadOutcome, SaveError, SettingsFile, UnreadableSettings};
@@ -33,6 +33,9 @@ pub struct NativeSettings {
     pub theme: ThemeType,
     /// The canvas behind the pages.
     pub background: BackgroundMode,
+    /// The colours of the Black and White canvases, and how strongly Auto
+    /// follows the page.
+    pub canvas: CanvasColors,
     /// `Performance.IsLoadingPageVisible`: whether a page with nothing to
     /// show gets a placeholder. Upstream's default is on.
     pub loading_page_visible: bool,
@@ -69,6 +72,7 @@ impl Default for NativeSettings {
             view_transforms: TransformPreferences::default(),
             theme: ThemeType::default(),
             background: BackgroundMode::default(),
+            canvas: CanvasColors::default(),
             loading_page_visible: true,
             loading_style: ShowMessageStyle::default(),
             history: HistorySettings::default(),

@@ -29,6 +29,7 @@ use lt_theme::LengthToken;
 
 use crate::page::{AtlasState, PageElement, PageModel, PageSettings, SharedAtlas};
 
+mod canvas;
 mod compositor;
 pub(crate) mod decode;
 mod page_list;
@@ -46,7 +47,7 @@ pub use decode::{
     Quality, ScheduledBook, Shown, StartPage,
 };
 
-pub use lt_theme::{BackgroundMode, ThemeType};
+pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use theme::{ThemeSource, ThemeTypeChanged};
 
 /// A page prepared by the background loader.
@@ -75,6 +76,9 @@ pub struct ReaderOptions {
     pub transforms: TransformPreferences,
     /// The canvas behind the pages.
     pub background: BackgroundMode,
+    /// The colours of the Black and White canvases, and how strongly Auto
+    /// follows the page.
+    pub canvas: CanvasColors,
     /// Show the loading placeholder for a page that has nothing to draw yet,
     /// after a short grace period. `Performance.IsLoadingPageVisible`.
     pub show_loading: bool,
@@ -96,6 +100,7 @@ impl Default for ReaderOptions {
             stretch: ReaderStretch::default(),
             transforms: TransformPreferences::default(),
             background: BackgroundMode::Themed,
+            canvas: CanvasColors::default(),
             show_loading: true,
             loading_style: ShowMessageStyle::default(),
             page_end_action: PageEndAction::default(),
@@ -880,6 +885,7 @@ impl ReaderView {
         .detach();
         let mut appearance = theme::Appearance::new(window, cx);
         appearance.background = options.background;
+        appearance.colors = options.canvas;
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(update) = updates.recv().await {
                 if view
@@ -962,6 +968,8 @@ impl ReaderView {
                     }
                     "Background" => {
                         view.appearance.background = settings.background;
+                        view.appearance.colors = settings.canvas;
+                        view.follow_canvas_page(cx);
                         cx.notify();
                     }
                     "View" => {
@@ -1063,6 +1071,7 @@ impl ReaderView {
     pub fn dispatch_background(&mut self, command: Invocation, cx: &mut Context<Self>) -> bool {
         let handled = self.appearance.run_background_command(command);
         if handled {
+            self.follow_canvas_page(cx);
             let background = self.appearance.background;
             settings::remember(
                 "Background.BackgroundType",
@@ -1425,6 +1434,7 @@ impl ReaderView {
             self.start_outgoing(leaving, kind, time, carried, window, cx);
         }
         window.set_window_title(&title);
+        self.follow_canvas_page(cx);
         cx.notify();
     }
 
@@ -1690,6 +1700,10 @@ impl Render for ReaderView {
             self.transforms.slide.cancel();
             self.clear_outgoing(window, cx);
         }
+        // The Auto canvas changes once a page has settled, never mid-move.
+        if !self.page_moving() {
+            self.appearance.auto.settle();
+        }
         let appearance = &self.appearance;
         let theme = &appearance.theme;
         let ink = appearance.foreground();
@@ -1703,9 +1717,7 @@ impl Render for ReaderView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgba(u32::from_be_bytes(
-                theme.background(appearance.background),
-            )))
+            .bg(rgba(u32::from_be_bytes(appearance.canvas())))
             .text_color(ink)
             .on_key_down(cx.listener(Self::key_down));
         let mut viewport_element = div()

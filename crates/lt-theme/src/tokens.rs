@@ -60,10 +60,36 @@ pub enum BackgroundMode {
     /// Use the resolved viewer colour.
     #[default]
     Themed,
-    /// NeeView BackgroundType.Black.
+    /// NeeView BackgroundType.Black, in [`CanvasColors::black`].
     Black,
-    /// NeeView BackgroundType.White.
+    /// NeeView BackgroundType.White, in [`CanvasColors::white`].
     White,
+    /// NeeView BackgroundType.Auto: a colour taken from the page on screen.
+    /// The reader samples and clamps it; with no page the viewer colour shows.
+    Auto,
+}
+
+/// The colours the configurable canvases paint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasColors {
+    /// What the Black canvas paints. Opaque sRGB.
+    pub black: [u8; 4],
+    /// What the White canvas paints. Opaque sRGB.
+    pub white: [u8; 4],
+    /// How far the Auto canvas moves from the viewer colour towards the
+    /// page's colour, from 0 to 1, in OKLab.
+    pub auto_intensity: f64,
+}
+
+impl Default for CanvasColors {
+    /// Black and white as NeeView paints them, and Auto at the full page colour.
+    fn default() -> Self {
+        Self {
+            black: BLACK,
+            white: WHITE,
+            auto_intensity: 1.0,
+        }
+    }
 }
 
 /// Complete, validated paint data for one theme variant.
@@ -97,13 +123,21 @@ impl ReaderTheme {
 
     /// Opaque status surface, including when text overlays a page image.
     pub fn osd_background(&self, mode: BackgroundMode) -> [u8; 4] {
-        crate::color::over(self.color(ColorToken::OsdBackground), self.background(mode))
+        self.osd_over(self.background(mode))
     }
 
-    /// Opaque canvas for the selected background policy.
+    /// The opaque status surface over an opaque `canvas`.
+    pub fn osd_over(&self, canvas: [u8; 4]) -> [u8; 4] {
+        crate::color::over(self.color(ColorToken::OsdBackground), canvas)
+    }
+
+    /// Opaque canvas for the selected background policy with the default
+    /// [`CanvasColors`]. Auto, before it has a page, paints the viewer colour.
     pub fn background(&self, mode: BackgroundMode) -> [u8; 4] {
         match mode {
-            BackgroundMode::Themed => self.color(ColorToken::ViewerBackground),
+            BackgroundMode::Themed | BackgroundMode::Auto => {
+                self.color(ColorToken::ViewerBackground)
+            }
             BackgroundMode::Black => BLACK,
             BackgroundMode::White => WHITE,
         }

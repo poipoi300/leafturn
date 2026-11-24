@@ -368,6 +368,7 @@ roster! {
     SetBackground => "view.background.set", "Set canvas background", Window, &[
         nv!("SetBackgroundBlack", show_message: true, argument: Some(Argument::Background(Background::Black))),
         nv!("SetBackgroundWhite", show_message: true, argument: Some(Argument::Background(Background::White))),
+        nv!("SetBackgroundAuto", show_message: true, argument: Some(Argument::Background(Background::Auto))),
     ],
         parameters: ParameterSchema::Required(ArgumentKind::Background),
         checked_state: Checked::Background,
