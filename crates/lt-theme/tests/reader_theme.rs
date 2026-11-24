@@ -108,6 +108,18 @@ fn invalid_theme_reports_cycles_and_contrast_failures() {
             "alpha modifier",
         ),
         (json!({"osd.foreground":null}), "osd.foreground"),
+        (
+            json!({"list.focus.border":"$osd.background"}),
+            "list.focus.border / osd.background contrast on Themed is 1.00:1 (requires 3:1)",
+        ),
+        (
+            json!({"osd.background":"white/0","osd.foreground":"#767676","list.current.indicator":"#444"}),
+            "list.current.indicator / osd.background contrast on Black",
+        ),
+        (
+            json!({"list.hover.background":"$viewer.gutter"}),
+            "same type",
+        ),
     ] {
         let error = ThemeSet::load(&document(tokens)).unwrap_err();
         assert!(error.contains(message), "{message}: {error}");
@@ -190,6 +202,50 @@ fn kit_gradients_and_palette_scaling_supply_the_reader_solid_color() {
         [0x12, 0x14, 0x17, 255]
     );
     assert_eq!(builtin.length(LengthToken::ViewerGutter), 8.0);
+}
+
+#[test]
+fn list_row_tokens_default_to_the_status_text_and_accept_overrides() {
+    let set = ThemeSet::load(KIT).unwrap();
+    let dark = &set.variants()[1];
+    let ink = |alpha| [250, 250, 250, alpha];
+    for (token, expected) in [
+        (ColorToken::ListCurrentBackground, ink(31)),
+        (ColorToken::ListCurrentIndicator, ink(255)),
+        (ColorToken::ListFocusBorder, ink(255)),
+        (ColorToken::ListHoverBackground, ink(20)),
+        (ColorToken::ListPressedBackground, ink(36)),
+    ] {
+        assert_eq!(dark.color(token), expected, "{token:?}");
+    }
+    let builtin = ReaderTheme::default();
+    let defaults = ThemeSet::load(&document(json!({
+        "viewer.background": "#121417", "osd.foreground": "#E6E9EC"
+    })))
+    .unwrap();
+    assert_eq!(defaults.variants()[0], builtin);
+
+    let custom = ThemeSet::load(&document(json!({
+        "list.current.background": "#11223344",
+        "list.current.indicator": "#203040",
+        "list.focus.border": "$list.current.indicator / 0.9",
+        "list.hover.background": "#55667788",
+        "list.pressed.background": "#99aabbcc",
+    })))
+    .unwrap();
+    let theme = &custom.variants()[0];
+    assert_eq!(
+        theme.color(ColorToken::ListCurrentBackground),
+        [0x11, 0x22, 0x33, 0x44]
+    );
+    assert_eq!(
+        theme.color(ColorToken::ListFocusBorder),
+        [0x20, 0x30, 0x40, 230]
+    );
+    assert_eq!(
+        theme.color(ColorToken::ListPressedBackground),
+        [0x99, 0xaa, 0xbb, 0xcc]
+    );
 }
 
 #[test]

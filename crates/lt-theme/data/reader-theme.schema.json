@@ -65,6 +65,21 @@
               "osd.foreground": {
                 "type": "string"
               },
+              "list.current.background": {
+                "type": "string"
+              },
+              "list.current.indicator": {
+                "type": "string"
+              },
+              "list.focus.border": {
+                "type": "string"
+              },
+              "list.hover.background": {
+                "type": "string"
+              },
+              "list.pressed.background": {
+                "type": "string"
+              },
               "viewer.gutter": {
                 "anyOf": [
                   {
