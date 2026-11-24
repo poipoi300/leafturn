@@ -10,4 +10,4 @@ pub mod activation;
 pub mod wheel;
 
 pub use activation::{ActivationError, ActivationQueue, parse_activation};
-pub use wheel::wheel_scroll_lines;
+pub use wheel::{wheel_scroll_chars, wheel_scroll_lines};

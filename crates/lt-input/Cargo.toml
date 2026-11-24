@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+lt-command = { path = "../lt-command", version = "0.1.0" }
+lt-core.workspace = true
 thiserror = "2"
 
 [lints]

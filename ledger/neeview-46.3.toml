@@ -701,7 +701,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Switch stretch: Switch the stretch in sequence."
-tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits", "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection"]
+tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits", "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom"]
 
 [rows.defaults]
 group = "ImageScale"
@@ -2165,8 +2165,8 @@ source = "NeeView/Command/Commands/ViewScaleUpCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Zoom in: Enlarge the image."
-tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
+expected = "Zoom in: Enlarge the image. The right button with the wheel zooms, and releasing the button afterwards does not also run the right click's binding."
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2189,8 +2189,8 @@ source = "NeeView/Command/Commands/ViewScaleDownCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Zoom out: Reduce the image."
-tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
+expected = "Zoom out: Reduce the image. The right button with the wheel zooms, and releasing the button afterwards does not also run the right click's binding."
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2590,8 +2590,8 @@ source = "NeeView/Command/Commands/PrevPageCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends. A turn that cannot move leaves the frame, its pixels and its atlas as they are, shows no loading placeholder and, under the default PageEndAction None, shows the First page or Last page notice."
-tests = ["test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse", "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame"]
+expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends. A turn that cannot move leaves the frame, its pixels and its atlas as they are, shows no loading placeholder and, under the default PageEndAction None, shows the First page or Last page notice. The shortcuts that run it come from the selected input scheme and read order (`cmdpreset.*`): in the default preset a left click goes on and a right click goes back, a click runs on release and not after a drag or a wheel turn, and a book read the other way runs the partner command (`Command.IsReversePageMove`). Leafturn binds the plain arrows to `page.left` and `page.right`, which follow the screen, and Page Up and Page Down to the same commands without reversal."
+tests = ["test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse", "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands", "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom"]
 
 [rows.defaults]
 group = "Move"
@@ -2607,8 +2607,8 @@ show_message = false
 touch = "TouchR1,TouchR2"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -2617,8 +2617,8 @@ source = "NeeView/Command/Commands/NextPageCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends. A turn that cannot move leaves the frame, its pixels and its atlas as they are, shows no loading placeholder and, under the default PageEndAction None, shows the First page or Last page notice."
-tests = ["test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse", "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame"]
+expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends. A turn that cannot move leaves the frame, its pixels and its atlas as they are, shows no loading placeholder and, under the default PageEndAction None, shows the First page or Last page notice. The shortcuts that run it come from the selected input scheme and read order (`cmdpreset.*`): in the default preset a left click goes on and a right click goes back, a click runs on release and not after a drag or a wheel turn, and a book read the other way runs the partner command (`Command.IsReversePageMove`). Leafturn binds the plain arrows to `page.left` and `page.right`, which follow the screen, and Page Up and Page Down to the same commands without reversal."
+tests = ["test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::odd_spreads_leave_the_unpaired_page_at_the_departure_direction_end", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse", "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands", "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom"]
 
 [rows.defaults]
 group = "Move"
@@ -2635,8 +2635,8 @@ show_message = false
 touch = "TouchL1,TouchL2"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -2697,7 +2697,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Scroll + Prev: Scroll the image backward in the page. If it is not possible to scroll, it will move to the previous page. When using a loupe, only move pages."
-tests = ["test:lt-core::smart_scroll_turns_only_after_reaching_the_page_edge", "test:lt-core::held_scrolls_wait_at_line_and_page_breaks", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::wheel_notches_scroll_pages_and_the_right_button_zooms", "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame"]
+tests = ["test:lt-core::smart_scroll_turns_only_after_reaching_the_page_edge", "test:lt-core::held_scrolls_wait_at_line_and_page_breaks", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::wheel_notches_scroll_pages_and_the_right_button_zooms", "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 group = "Move"
@@ -2713,7 +2713,7 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -2724,7 +2724,7 @@ tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Scroll + Next: Page Scrolls the image in the next direction. If it is not possible to scroll, it will move to the next page. When using a loupe, only move pages."
-tests = ["test:lt-core::smart_scroll_turns_only_after_reaching_the_page_edge", "test:lt-core::held_scrolls_wait_at_line_and_page_breaks", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::wheel_notches_scroll_pages_and_the_right_button_zooms", "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame"]
+tests = ["test:lt-core::smart_scroll_turns_only_after_reaching_the_page_edge", "test:lt-core::held_scrolls_wait_at_line_and_page_breaks", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::wheel_notches_scroll_pages_and_the_right_button_zooms", "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 group = "Move"
@@ -2741,7 +2741,7 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
 
@@ -2902,8 +2902,8 @@ source = "NeeView/Command/Commands/FirstPageCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "First page: Move to the first page."
-tests = []
+expected = "First page and Last page move to the ends of the book. Ctrl+Right and Ctrl+Left are the preset's shortcuts and are named by screen edge, so in the default preset Ctrl+Right is the first page of a right-to-left book and a left-to-right book runs the partner command (`Command.IsReversePageMove`). Leafturn adds Home and End, which name the ends of the book and never reverse, and a held key runs once."
+tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 group = "Move"
@@ -2917,10 +2917,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.LastPage"
@@ -2928,8 +2927,8 @@ source = "NeeView/Command/Commands/LastPageCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Last page: Move to the last page."
-tests = []
+expected = "First page and Last page move to the ends of the book. Ctrl+Right and Ctrl+Left are the preset's shortcuts and are named by screen edge, so in the default preset Ctrl+Right is the first page of a right-to-left book and a left-to-right book runs the partner command (`Command.IsReversePageMove`). Leafturn adds Home and End, which name the ends of the book and never reverse, and a held key runs once."
+tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 group = "Move"
@@ -2944,10 +2943,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cmd.PrevHistoryPage"
@@ -5697,15 +5695,15 @@ source = "NeeView/Command/CommandTable.cs"
 tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Resetting bindings with input scheme `TypeA` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`."
-tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
+expected = "Resetting bindings with input scheme `TypeA` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`. The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features."
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::every_preset_parses_and_binds_no_trigger_twice", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 shortcuts = {}
 
 [rows.status]
 input_accepted = true
-behaviour_matches = false
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -5714,15 +5712,15 @@ source = "NeeView/Command/CommandTable.cs"
 tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Resetting bindings with input scheme `TypeB` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`."
-tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
+expected = "Resetting bindings with input scheme `TypeB` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`. The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features."
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::every_preset_parses_and_binds_no_trigger_twice", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 shortcuts = { NextPage = "Left,WheelDown", NextScrollPage = "", OpenContextMenu = "RightClick", PrevPage = "Right,WheelUp", PrevScrollPage = "" }
 
 [rows.status]
 input_accepted = true
-behaviour_matches = false
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -5731,15 +5729,15 @@ source = "NeeView/Command/CommandTable.cs"
 tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Resetting bindings with input scheme `TypeC` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`."
-tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
+expected = "Resetting bindings with input scheme `TypeC` gives the default bindings with these shortcut replacements; a saved command diff is relative to the preset stored in `Command.PresetInputScheme`. The reader applies the scheme to the commands in Phase 1's roster. `OpenContextMenu` and the other commands that are not in it wait for their features."
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::every_preset_parses_and_binds_no_trigger_twice", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 shortcuts = { NextPage = "Left,LeftClick", NextScrollPage = "", PrevPage = "Right,RightClick", PrevScrollPage = "", ViewScrollDown = "WheelDown", ViewScrollUp = "WheelUp" }
 
 [rows.status]
 input_accepted = true
-behaviour_matches = false
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -5748,8 +5746,8 @@ source = "NeeView/Command/CommandTable.cs"
 tier = "P1"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "With `Command.PresetPageReadOrder` other than RightToLeft, each command pair swaps its default shortcuts and mouse gestures, and `WheelUp` and `WheelDown` trade places inside the swapped shortcuts."
-tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults"]
+expected = "With `Command.PresetPageReadOrder` other than RightToLeft, each command pair swaps its default shortcuts and mouse gestures, and `WheelUp` and `WheelDown` trade places inside the swapped shortcuts. Leafturn's own Home, End and Page Up and Down shortcuts are not part of the pair swap."
+tests = ["test:lt-settings::input_scheme_and_read_order_presets_change_the_defaults", "test:lt-input::the_read_order_preset_swaps_pairs_and_leaves_native_keys_alone", "test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 pairs = [["PrevPage", "NextPage"], ["PrevOnePage", "NextOnePage"], ["PrevScrollPage", "NextScrollPage"], ["PrevSizePage", "NextSizePage"], ["PrevFolderPage", "NextFolderPage"], ["FirstPage", "LastPage"]]
@@ -5757,7 +5755,7 @@ swapped_gestures = ["WheelUp", "WheelDown"]
 
 [rows.status]
 input_accepted = true
-behaviour_matches = false
+behaviour_matches = true
 verified_on_platform = []
 
 [[rows]]
@@ -17743,18 +17741,17 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.PresetInputScheme` (InputScheme) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `TypeA`."
-tests = []
+expected = "`Config.Command.PresetInputScheme` (InputScheme) selects the default keyboard, mouse and wheel bindings: Type A clicks and scrolls, Type B turns with the wheel and Type C turns with either click and pans with the wheel. Upstream default `TypeA`. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 default = "TypeA"
 type = "InputScheme"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Command.PresetPageReadOrder"
@@ -17762,18 +17759,17 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.PresetPageReadOrder` (PageReadOrder) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `RightToLeft`."
-tests = []
+expected = "`Config.Command.PresetPageReadOrder` (PageReadOrder) is the reading direction the default shortcuts assume, and the direction a book must have for them to run as bound. Upstream default `RightToLeft`; `LeftToRight` swaps each command pair's shortcuts (`cmdpreset.PageReadOrder.LeftToRight`). Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 default = "RightToLeft"
 type = "PageReadOrder"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Command.IsAccessKeyEnabled"
@@ -17781,18 +17777,17 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsAccessKeyEnabled` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
-tests = []
+expected = "`Config.Command.IsAccessKeyEnabled` (bool) lets a plain Alt chord that no binding uses reach the interface's access keys; upstream default `true`. Off, the chord is consumed, a bound chord still runs and Alt+F4 stays with the window system. Leafturn has no menu bar, so the setting only decides whether the reader consumes the chord. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+tests = ["test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Command.IsReversePageMove"
@@ -17800,18 +17795,17 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsReversePageMove` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
-tests = []
+expected = "`Config.Command.IsReversePageMove` (bool) makes a reversible page command run as its partner when the book's reading order is not the preset's; upstream default `true`. Off, a click always runs as bound. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+tests = ["test:lt-input::reader_bindings_distinguish_physical_and_logical_turns_in_both_directions", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Command.IsReversePageMoveWheel"
@@ -17819,18 +17813,17 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsReversePageMoveWheel` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
-tests = []
+expected = "`Config.Command.IsReversePageMoveWheel` (bool) lets the vertical wheel's reversible commands swap with their partners under `IsReversePageMove`; upstream default `false`. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+tests = ["test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands"]
 
 [rows.defaults]
 default = false
 type = "bool"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Command.IsReversePageMoveHorizontalWheel"
@@ -17838,18 +17831,17 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsReversePageMoveHorizontalWheel` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
-tests = []
+expected = "`Config.Command.IsReversePageMoveHorizontalWheel` (bool) is the same for the tilt wheel; upstream default `true`. No command is bound to the tilt wheel by default, so it matters once the user binds one. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+tests = ["test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::the_tilt_wheel_turns_one_page_per_tilt_and_follows_its_own_reversal"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Command.IsHorizontalWheelLimitedOnce"
@@ -17857,18 +17849,17 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsHorizontalWheelLimitedOnce` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
-tests = []
+expected = "`Config.Command.IsHorizontalWheelLimitedOnce` (bool) runs one command per tilt of the wheel, however many notches the event reports, and none for a second event in the same millisecond; upstream default `true`. Off, each notch runs. Phase 1 reads it from `InputSettings`; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)."
+tests = ["test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::the_tilt_wheel_turns_one_page_per_tilt_and_follows_its_own_reversal"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Script.IsScriptFolderEnabled"

@@ -169,7 +169,7 @@ fn page_list_selects_the_requested_occurrence_and_follows_reader_turns() {
     window.read(|view, _| {
         assert!(view.page_list.scroll.0.borrow().base_handle.offset().y > px(-ROW_HEIGHT * 2.0));
     });
-    window.simulate_keystroke("left");
+    window.simulate_keystroke("pageup");
     selected(&window, 0, handle(1));
     window.draw();
     window.read(|view, _| {
@@ -180,7 +180,7 @@ fn page_list_selects_the_requested_occurrence_and_follows_reader_turns() {
     });
 
     window.update(|view, window, cx| jump(view, 99, window, cx));
-    window.simulate_keystroke("right");
+    window.simulate_keystroke("pagedown");
     selected(&window, 99, handle(0));
     window.draw();
     window.read(|view, _| assert_eq!(view.page_list.scroll.is_scrolled_to_end(), Some(true)));

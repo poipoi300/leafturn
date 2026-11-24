@@ -5055,6 +5055,8 @@ dependencies = [
 name = "lt-input"
 version = "0.1.0"
 dependencies = [
+ "lt-command",
+ "lt-core",
  "thiserror 2.0.21",
 ]
 
@@ -5239,6 +5241,7 @@ dependencies = [
  "lt-core",
  "lt-format-api",
  "lt-format-host",
+ "lt-input",
  "lt-platform",
  "lt-raster",
  "lt-sched",

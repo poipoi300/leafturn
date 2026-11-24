@@ -106,7 +106,7 @@ const EMPTY_BINDING: LegacyBinding = LegacyBinding {
     show_message: false,
     type_b: None,
     type_c: None,
-    reader_shortcut: None,
+    reader_drop: "",
     argument: None,
 };
 
@@ -155,15 +155,17 @@ roster! {
         checked_state: Checked::Bookmark,
         osd: OsdPolicy::Always;
     PreviousPage => "page.previous", "Previous page", Turn(TurnDirection::Previous), &[
-        nv!("PrevPage", shortcut: "Right,RightClick", mouse_gesture: "R", touch: "TouchR1,TouchR2", parameter_type: Some("Reversible"), type_b: Some("Right,WheelUp"), type_c: Some("Right,RightClick"), reader_shortcut: Some("RightClick")),
+        nv!("PrevPage", shortcut: "Right,RightClick", mouse_gesture: "R", touch: "TouchR1,TouchR2", parameter_type: Some("Reversible"), type_b: Some("Right,WheelUp"), type_c: Some("Right,RightClick"), reader_drop: "Left,Right"),
     ],
         parameters: REVERSIBLE,
-        pair: Some(CommandId::NextPage);
+        pair: Some(CommandId::NextPage),
+        native_shortcut: Some("PageUp");
     NextPage => "page.next", "Next page", Turn(TurnDirection::Next), &[
-        nv!("NextPage", shortcut: "Left,LeftClick", mouse_gesture: "L", touch: "TouchL1,TouchL2", parameter_type: Some("Reversible"), parameter_owner: Some("PrevPage"), type_b: Some("Left,WheelDown"), type_c: Some("Left,LeftClick"), reader_shortcut: Some("LeftClick")),
+        nv!("NextPage", shortcut: "Left,LeftClick", mouse_gesture: "L", touch: "TouchL1,TouchL2", parameter_type: Some("Reversible"), parameter_owner: Some("PrevPage"), type_b: Some("Left,WheelDown"), type_c: Some("Left,LeftClick"), reader_drop: "Left,Right"),
     ],
         parameters: REVERSIBLE,
-        pair: Some(CommandId::PreviousPage);
+        pair: Some(CommandId::PreviousPage),
+        native_shortcut: Some("PageDown");
     PageLeft => "page.left", "Turn left", Turn(TurnDirection::Left), &[],
         native_shortcut: Some("Left");
     PageRight => "page.right", "Turn right", Turn(TurnDirection::Right), &[],
@@ -189,15 +191,17 @@ roster! {
         parameters: SCROLL_PAGE,
         pair: Some(CommandId::PreviousScrollPage);
     FirstPage => "page.first", "First page", Pages, &[
-        nv!("FirstPage", shortcut: "Ctrl+Right", mouse_gesture: "UR", parameter_type: Some("Reversible"), reader_shortcut: Some("Home,Ctrl+Right")),
+        nv!("FirstPage", shortcut: "Ctrl+Right", mouse_gesture: "UR", parameter_type: Some("Reversible")),
     ],
         parameters: REVERSIBLE,
-        pair: Some(CommandId::LastPage);
+        pair: Some(CommandId::LastPage),
+        native_shortcut: Some("Home");
     LastPage => "page.last", "Last page", Pages, &[
-        nv!("LastPage", shortcut: "Ctrl+Left", mouse_gesture: "UL", parameter_type: Some("Reversible"), parameter_owner: Some("FirstPage"), reader_shortcut: Some("End,Ctrl+Left")),
+        nv!("LastPage", shortcut: "Ctrl+Left", mouse_gesture: "UL", parameter_type: Some("Reversible"), parameter_owner: Some("FirstPage")),
     ],
         parameters: REVERSIBLE,
-        pair: Some(CommandId::FirstPage);
+        pair: Some(CommandId::FirstPage),
+        native_shortcut: Some("End");
     JumpPage => "page.jump", "Jump to page", Jump, &[nv!("JumpPage")],
         parameters: ParameterSchema::Required(ArgumentKind::PageNumber);
     TogglePageMode => "page.mode.toggle", "Toggle page mode", Book, &[

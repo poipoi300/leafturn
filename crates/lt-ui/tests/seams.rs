@@ -426,7 +426,11 @@ fn divided_reader_page_renders_only_the_selected_half() {
             })
         })
         .expect("headless window opens");
-    for (key, color) in [(None, BLUE), (Some("right"), RED), (Some("left"), BLUE)] {
+    for (key, color) in [
+        (None, BLUE),
+        (Some("pagedown"), RED),
+        (Some("pageup"), BLUE),
+    ] {
         if let Some(key) = key {
             cx.update_window(window.into(), |_, window, cx| {
                 window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
