@@ -18,12 +18,31 @@ use notify::{Event, EventKind, RecursiveMode, Watcher as _};
 
 use super::ReaderView;
 
+/// Ink opacities for chrome painted on the surface. The `chrome_contrast` test
+/// holds every built-in theme's text and indicator pairs to WCAG with these.
+pub(super) mod alpha {
+    /// Decorative dividers and resting button outlines.
+    pub const RULE: f32 = 0.22;
+    /// Decorative outline of the theme diagnostic.
+    pub const DIAGNOSTIC_BORDER: f32 = 0.48;
+    /// Outline of a hovered button.
+    pub const HOVER_BORDER: f32 = 0.65;
+    /// Outline of the page list row under the keyboard cursor.
+    pub const ROW_FOCUS: f32 = 0.9;
+    /// Fill of the selected page list row and the open Pages button.
+    pub const SELECTED_FILL: f32 = 0.16;
+    /// Fill of a hovered page list row.
+    pub const HOVER_FILL: f32 = 0.21;
+    /// Secondary text, such as page numbers.
+    pub const MUTED_TEXT: f32 = 0.76;
+}
+
 /// Initial theme for a reader window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ThemeSource {
-    /// Warm light built-in.
+    /// Soft neutral light built-in.
     Light,
-    /// Cool dark built-in.
+    /// Neutral slate dark built-in.
     #[default]
     Dark,
     /// The first variant in a watched Kit theme set.
@@ -222,7 +241,7 @@ impl Appearance {
         }
         let mut canvas = group("canvas-controls", "Canvas", !compact)
             .border_l_1()
-            .border_color(ink.opacity(0.22))
+            .border_color(ink.opacity(alpha::RULE))
             .pl_4();
         if compact {
             canvas = canvas.pl_2();
@@ -238,7 +257,7 @@ impl Appearance {
             .h(px(super::TOOLBAR_HEIGHT))
             .bg(self.surface())
             .border_b_1()
-            .border_color(ink.opacity(0.22))
+            .border_color(ink.opacity(alpha::RULE))
             .flex()
             .items_center()
             .gap_4()
@@ -331,7 +350,7 @@ impl Button {
             .rounded_md()
             .border_2()
             .border_color(ink.opacity(0.0))
-            .hover(move |style| style.border_color(ink.opacity(0.65)))
+            .hover(move |style| style.border_color(ink.opacity(alpha::HOVER_BORDER)))
             .focus_visible(move |style| style.border_color(ink))
             .on_click(
                 cx.listener(move |reader, _: &ClickEvent, window, cx| match control {
@@ -435,5 +454,71 @@ async fn send_updates(
             return;
         };
         change = next;
+    }
+}
+
+#[cfg(test)]
+mod chrome_contrast {
+    use lt_theme::{BackgroundMode, ColorToken};
+
+    use super::{Choice, alpha, built_in};
+
+    /// Source-over in gamma sRGB, as the GPU paints these layers.
+    fn over([r, g, b, a]: [u8; 4], fraction: f32, base: [f32; 3]) -> [f32; 3] {
+        let a = f32::from(a) / 255.0 * fraction;
+        let source = [r, g, b].map(|c| f32::from(c) / 255.0);
+        std::array::from_fn(|i| source[i] * a + base[i] * (1.0 - a))
+    }
+
+    fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let luminance = |rgb: [f32; 3]| {
+            let [r, g, b] = rgb.map(|c| {
+                if c <= 0.040_45 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn built_in_chrome_meets_wcag_for_text_and_indicators() {
+        for choice in [Choice::Light, Choice::Dark, Choice::Safe] {
+            let theme = built_in(choice).expect("bundled theme");
+            let ink = theme.color(ColorToken::OsdForeground);
+            for mode in [
+                BackgroundMode::Themed,
+                BackgroundMode::Black,
+                BackgroundMode::White,
+            ] {
+                let surface = over(theme.osd_background(mode), 1.0, [0.0; 3]);
+                let fills = [
+                    ("surface", surface),
+                    ("selected fill", over(ink, alpha::SELECTED_FILL, surface)),
+                    ("hover fill", over(ink, alpha::HOVER_FILL, surface)),
+                ];
+                for (fill, base) in fills {
+                    // WCAG 1.4.3 text and 1.4.11 focus and hover indicators.
+                    let pairs = [
+                        ("text", 1.0, 4.5),
+                        ("muted text", alpha::MUTED_TEXT, 4.5),
+                        ("focus ring", 1.0, 3.0),
+                        ("row focus", alpha::ROW_FOCUS, 3.0),
+                        ("hover border", alpha::HOVER_BORDER, 3.0),
+                    ];
+                    for (pair, fraction, minimum) in pairs {
+                        let ratio = contrast(over(ink, fraction, base), base);
+                        assert!(
+                            ratio >= minimum,
+                            "{choice:?} {mode:?}: {pair} on {fill} is {ratio:.2}:1, needs {minimum}:1"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

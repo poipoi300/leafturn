@@ -11,7 +11,7 @@ use gpui_kit::{
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::page_order::{PageListing, PageRequest};
 
-use super::{ReaderView, TOOLBAR_HEIGHT};
+use super::{ReaderView, TOOLBAR_HEIGHT, theme::alpha};
 
 pub(super) const WIDTH: f32 = 296.0;
 const ROW_HEIGHT: f32 = 32.0;
@@ -125,9 +125,9 @@ impl PageList {
                         .items_center()
                         .rounded_sm()
                         .border_1()
-                        .border_color(ink.opacity(if focused { 0.9 } else { 0.0 }))
-                        .bg(ink.opacity(if selected { 0.16 } else { 0.0 }))
-                        .hover(move |style| style.bg(ink.opacity(0.21)))
+                        .border_color(ink.opacity(if focused { alpha::ROW_FOCUS } else { 0.0 }))
+                        .bg(ink.opacity(if selected { alpha::SELECTED_FILL } else { 0.0 }))
+                        .hover(move |style| style.bg(ink.opacity(alpha::HOVER_FILL)))
                         .on_click({
                             let activate = activate.clone();
                             move |_: &ClickEvent, window, cx| activate(window, cx)
@@ -139,7 +139,7 @@ impl PageList {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_color(ink.opacity(0.76))
+                                .text_color(ink.opacity(alpha::MUTED_TEXT))
                                 .child((index + 1).to_string()),
                         );
                     if focused {
@@ -170,7 +170,7 @@ impl PageList {
                 .text_size(px(13.0))
                 .bg(surface)
                 .border_l_1()
-                .border_color(ink.opacity(0.22))
+                .border_color(ink.opacity(alpha::RULE))
                 .child(
                     div()
                         .px_4()
@@ -210,9 +210,9 @@ impl PageList {
                 .items_center()
                 .rounded_md()
                 .border_2()
-                .border_color(ink.opacity(0.22))
-                .bg(ink.opacity(if open { 0.16 } else { 0.0 }))
-                .hover(move |style| style.border_color(ink.opacity(0.65)))
+                .border_color(ink.opacity(alpha::RULE))
+                .bg(ink.opacity(if open { alpha::SELECTED_FILL } else { 0.0 }))
+                .hover(move |style| style.border_color(ink.opacity(alpha::HOVER_BORDER)))
                 .focus_visible(move |style| style.border_color(ink))
                 .on_click(cx.listener(|reader, _: &ClickEvent, window, cx| {
                     reader.dispatch_page_list(toggle(ToggleMode::Toggle), window, cx);

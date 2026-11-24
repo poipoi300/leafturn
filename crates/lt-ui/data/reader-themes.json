@@ -6,11 +6,11 @@
       "name": "Leafturn Light",
       "mode": "light",
       "colors": {
-        "background": "#E9E1D1",
-        "foreground": "#243D37"
+        "background": "#E2E4E7",
+        "foreground": "#22262B"
       },
       "leafturn": {
-        "osd.background": "#FAF3E5",
+        "osd.background": "#F3F4F6",
         "viewer.gutter": 24,
         "motion.transition": 100
       }
@@ -19,11 +19,11 @@
       "name": "Leafturn Dark",
       "mode": "dark",
       "colors": {
-        "background": "#17191C",
-        "foreground": "#E4EEF6"
+        "background": "#121417",
+        "foreground": "#E6E9EC"
       },
       "leafturn": {
-        "osd.background": "#222B38",
+        "osd.background": "#1D2023",
         "viewer.gutter": 24,
         "motion.transition": 100
       }

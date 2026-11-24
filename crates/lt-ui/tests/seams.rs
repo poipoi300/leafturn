@@ -390,7 +390,7 @@ fn divided_reader_page_renders_only_the_selected_half() {
 
     const RED: [u8; 4] = [231, 47, 66, 255];
     const BLUE: [u8; 4] = [46, 91, 210, 255];
-    const BG: [u8; 4] = [23, 25, 28, 255];
+    const BG: [u8; 4] = [18, 20, 23, 255];
 
     let mut cx = context();
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -455,7 +455,7 @@ fn a_failed_page_leaves_its_side_empty_in_a_facing_frame() {
     use lt_ui::reader::{LoadedPage, ReaderView};
 
     const PAPER: [u8; 4] = [231, 47, 66, 255];
-    const BG: [u8; 4] = [23, 25, 28, 255];
+    const BG: [u8; 4] = [18, 20, 23, 255];
 
     let mut cx = context();
     cx.update(|cx| cx.set_reduce_motion(true));
