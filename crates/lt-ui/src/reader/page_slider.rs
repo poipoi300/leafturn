@@ -364,6 +364,7 @@ impl ReaderView {
         &self,
         ink: Hsla,
         surface: Hsla,
+        panel: f32,
         window: &Window,
     ) -> Option<Stateful<Div>> {
         let index = self.slider_preview(window)?;
@@ -377,18 +378,23 @@ impl ReaderView {
             .map(|name| name.replace(char::is_control, "�"));
         let number = index + 1;
         let count = scale.count();
-        let label = match &name {
+        let thumbnail = request.and_then(|request| self.thumbnails.get(request.handle()));
+        let mut label = match &name {
             Some(name) => format!("Page {number} of {count}, {name}"),
             None => format!("Page {number} of {count}"),
         };
-        let thumbnail = request.and_then(|request| self.thumbnails.get(request.handle()));
+        if matches!(thumbnail, Some(super::thumbnails::Thumbnail::Failed { .. })) {
+            label.push_str(", no thumbnail");
+        }
         let picture = super::thumbnails::picture(thumbnail, PREVIEW, number, ink);
         let width = PREVIEW + 2.0 * PREVIEW_PAD;
         let height = PREVIEW + PREVIEW_LABEL + 2.0 * PREVIEW_PAD;
         let along = f32::from(track.left()) + scale.position(index) * f32::from(track.size.width);
-        let right = f32::from(window.viewport_size().width) - width - PREVIEW_PAD;
+        // Clear of the page list on the right and the toolbar above.
+        let right = f32::from(window.viewport_size().width) - panel - width - PREVIEW_PAD;
         let left = (along - width / 2.0).min(right).max(PREVIEW_PAD);
-        let top = f32::from(track.top()) - height - PREVIEW_PAD;
+        let top = (f32::from(track.top()) - height - PREVIEW_PAD)
+            .max(super::TOOLBAR_HEIGHT + PREVIEW_PAD);
         Some(
             div()
                 .id("page-slider-preview")

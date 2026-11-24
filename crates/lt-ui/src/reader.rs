@@ -2097,7 +2097,7 @@ impl Render for ReaderView {
                 window,
                 cx,
             ))
-            .children(self.slider_preview_popover(ink, appearance.surface(), window))
+            .children(self.slider_preview_popover(ink, appearance.surface(), panel_width, window))
             .children(self.page_list.render(
                 ink,
                 appearance.surface(),

@@ -311,6 +311,7 @@ impl ReaderView {
                 let visible = toggle(mode, strip.visible);
                 if visible != strip.visible {
                     strip.visible = visible;
+                    strip.hovered = false;
                     strip.reveal = Some(strip.selected);
                     if !visible && strip.focus.is_focused(window) {
                         self.focus.focus(window, cx);
@@ -329,8 +330,9 @@ impl ReaderView {
 
     /// Whether the strip is on screen now.
     pub(super) fn filmstrip_shown(&self, window: &Window) -> bool {
-        let in_use =
-            self.filmstrip.focus.is_focused(window) || self.page_slider.focus.is_focused(window);
+        let in_use = self.page_slider.hovered
+            || self.filmstrip.focus.is_focused(window)
+            || self.page_slider.focus.is_focused(window);
         self.page_list.listing.is_some() && self.filmstrip.shown(in_use)
     }
 

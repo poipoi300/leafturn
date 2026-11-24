@@ -437,6 +437,11 @@ impl ThumbnailClient {
         output
     }
 
+    /// The limits the shared scheduler runs under.
+    pub(crate) const fn limits(&self) -> Limits {
+        self.service.limits
+    }
+
     /// Withdraws this window's request. A job no one else wants stops.
     pub(crate) fn cancel(&self, key: &ThumbnailKey) {
         let _ = self.service.inbox.try_send(Message::CancelThumbnail {

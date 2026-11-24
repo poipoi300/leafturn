@@ -72,6 +72,7 @@ impl ThumbnailSource for BookThumbnails {
         page: PageHandle,
         policy: ThumbnailPolicy,
         credit: Option<DecodeCredit>,
+        limits: Limits,
     ) -> Result<ThumbnailJob, String> {
         let decode = Arc::new(
             self.reader
@@ -90,10 +91,27 @@ impl ThumbnailSource for BookThumbnails {
         }
         let initial = input_credit(encoded, member);
         let input = credit.map_or(initial, |credit| credit.input.max(initial));
-        let scratch = credit
-            .and_then(|credit| credit.scratch)
-            .unwrap_or(PREVIEW_SCRATCH)
-            .max(STAGING_BYTES);
+        let scale = ScaleCost {
+            scratch: policy.max_scratch_bytes(),
+            output: policy.max_output_bytes(),
+        };
+        // The scheduler charges the decoded preview and the scaler to scratch
+        // beside the decoder's workspace, and a credit names that total.
+        let beyond = PREVIEW_OUTPUT + scale.scratch;
+        let scratch = match credit.and_then(|credit| credit.scratch) {
+            Some(total) => total.saturating_sub(beyond),
+            // A first attempt fits background work's share, as a prefetch
+            // does, and asks for more only when the page needs it.
+            None => limits
+                .prefetch
+                .saturating_sub(input + beyond + scale.output)
+                .min(PREVIEW_SCRATCH.min(limits.scratch)),
+        }
+        .max(STAGING_BYTES);
+        let reserved = DecodeCredit {
+            input,
+            scratch: Some(scratch + beyond),
+        };
         let root = decode.root();
         let volume = root.stamp.id.map_or(0, |id| id.volume);
         let device = if decode.serial() {
@@ -127,10 +145,6 @@ impl ThumbnailSource for BookThumbnails {
             scratch,
             output: PREVIEW_OUTPUT,
         });
-        let scale = ScaleCost {
-            scratch: policy.max_scratch_bytes(),
-            output: policy.max_output_bytes(),
-        };
         let stored = self.cache.clone().map(|cache| (cache, self.reader.clone()));
         let still = self.policy.clone();
         let data: ThumbnailWork = Arc::new(move |cancelled: Arc<AtomicBool>| {
@@ -143,7 +157,7 @@ impl ThumbnailSource for BookThumbnails {
             {
                 return Ok(image);
             }
-            let thumbnail = make(&decode, &still, budget, input, policy, cancelled)?;
+            let thumbnail = make(&decode, &still, budget, reserved, policy, cancelled)?;
             if let Some((cache, id)) = &stored
                 && let Err(error) = cache.put(id, &thumbnail.jpeg)
             {
@@ -177,15 +191,19 @@ fn recall(cache: &ThumbnailCache, id: &ThumbnailId) -> Option<lt_raster::image::
     }
 }
 
-/// Decodes the page's preview and scales it into a thumbnail.
+/// Decodes the page's preview and scales it into a thumbnail. A shortfall
+/// asks for credit in the scheduler's terms: the input, and the scratch total
+/// of `reserved`, which holds the decoder's workspace with the rest.
 fn make(
     decode: &lt_format_host::book::PageDecode,
     still: &StillPolicy,
     budget: DecodeBudget,
-    input: u64,
+    reserved: DecodeCredit,
     policy: ThumbnailPolicy,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Thumbnail, DecodeFailure> {
+    let total = reserved.scratch.unwrap_or_default();
+    let workspace = budget.scratch;
     let page = decode
         .decode(
             &mut stills(still.clone()),
@@ -194,17 +212,18 @@ fn make(
             cancelled,
         )
         .map_err(|error| match error {
+            // The scratch learned so far is kept for the next attempt.
             BookError::InputRequired(required) => DecodeFailure::Credit {
                 bytes: DecodeCredit {
                     input: required,
-                    scratch: None,
+                    ..reserved
                 },
                 error: error.to_string(),
             },
             BookError::ScratchRequired(required) => DecodeFailure::Credit {
                 bytes: DecodeCredit {
-                    input,
-                    scratch: Some(required.saturating_add(STAGING_BYTES)),
+                    scratch: Some(total - workspace + required),
+                    ..reserved
                 },
                 error: error.to_string(),
             },

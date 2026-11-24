@@ -9,10 +9,10 @@ use lt_core::page_order::PageHandle;
 use lt_format_host::still::StillPolicy;
 use lt_raster::{image::Bgra8Image, thumbnail::ThumbnailPolicy};
 use lt_sched::{still::Limits, thumbnail::ThumbnailBudget};
-use lt_ui::reader::{DecodeFailure, Quality, ThumbnailSource as _};
+use lt_ui::reader::{DecodeCredit, DecodeFailure, Quality, ThumbnailSource as _};
 
 use super::{BookThumbnails, open_cache};
-use crate::{OpenOptions, open, still_version, stills};
+use crate::{MIB, OpenOptions, open, still_version, stills};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -22,7 +22,7 @@ fn fixture(name: &str) -> PathBuf {
 
 fn run(source: &BookThumbnails, page: PageHandle) -> Result<Bgra8Image, DecodeFailure> {
     let job = source
-        .job(page, ThumbnailPolicy::default(), None)
+        .job(page, ThumbnailPolicy::default(), None, Limits::default())
         .expect("the page is in the listing");
     (job.work.data)(Arc::new(AtomicBool::new(false)))
 }
@@ -55,7 +55,9 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
     let keys: HashSet<_> = pages
         .iter()
         .map(|&page| {
-            let job = source.job(page, ThumbnailPolicy::default(), None).unwrap();
+            let job = source
+                .job(page, ThumbnailPolicy::default(), None, Limits::default())
+                .unwrap();
             assert_eq!(job.key.page.quality, Quality::Preview);
             assert_eq!(job.key.generation, ThumbnailPolicy::default().generation());
             assert!(job.work.bytes.output >= ThumbnailPolicy::default().max_output_bytes());
@@ -63,6 +65,29 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
         })
         .collect();
     assert_eq!(keys.len(), pages.len());
+
+    // A first attempt fits background work under either memory profile, and
+    // a retry reserves the scratch total its credit names, so a shortfall it
+    // reports is always more than it held.
+    for limits in [Limits::default(), Limits::low_memory()] {
+        let job = source
+            .job(pages[0], ThumbnailPolicy::default(), None, limits)
+            .unwrap();
+        assert!(
+            job.work.bytes.total().unwrap() <= limits.prefetch,
+            "{limits:?}"
+        );
+        let more = DecodeCredit {
+            input: job.work.bytes.input * 2,
+            scratch: Some(job.work.bytes.scratch + MIB),
+        };
+        let retry = source
+            .job(pages[0], ThumbnailPolicy::default(), Some(more), limits)
+            .unwrap();
+        assert_eq!(retry.work.bytes.input, more.input);
+        assert_eq!(Some(retry.work.bytes.scratch), more.scratch);
+        assert_eq!(retry.key, job.key);
+    }
 
     for &page in &pages {
         let image = run(&source, page).unwrap();
@@ -82,6 +107,11 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
     assert!(cache.put(&id, &kept.jpeg).unwrap());
     let served = run(&source, pages[0]).unwrap();
     assert_eq!((served.width(), served.height()), (3, 2));
+    // A kept thumbnail that no longer decodes is made again and replaced.
+    assert!(cache.put(&id, b"not a jpeg").unwrap());
+    let remade = run(&source, pages[0]).unwrap();
+    assert!(remade.width() > 3);
+    assert!(lt_raster::thumbnail::Thumbnail::from_jpeg(cache.get(&id).unwrap().unwrap()).is_ok());
 
     // A handle from another listing generation is refused.
     let other = open(
@@ -93,7 +123,7 @@ fn book_thumbnails_are_private_cached_and_keyed_by_occurrence() {
     let foreign = other.order().request(0).unwrap().handle();
     assert!(
         source
-            .job(foreign, ThumbnailPolicy::default(), None)
+            .job(foreign, ThumbnailPolicy::default(), None, Limits::default())
             .is_err()
     );
 

@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use lt_core::page_order::PageHandle;
 use lt_raster::thumbnail::ThumbnailPolicy;
+use lt_sched::still::Limits;
 
 use super::{
     ReaderView,
@@ -25,6 +26,10 @@ use super::{
     theme::alpha,
 };
 
+/// Retries with more credit a thumbnail gets: one for its input, as a JPEG's
+/// first open reports, and one for its decoder's workspace.
+const CREDIT_RETRIES: u8 = 2;
+
 /// Thumbnail jobs for the occurrences of one listing generation.
 ///
 /// A book hands the reader a source with each listing it publishes. Building
@@ -33,7 +38,8 @@ use super::{
 pub trait ThumbnailSource: Send + Sync {
     /// Prepares the thumbnail of `page` under `policy`. `credit` is what an
     /// earlier attempt reported it needs, which the job reserves instead of
-    /// its first estimate.
+    /// its first estimate. A first attempt fits background work under
+    /// `limits`.
     ///
     /// # Errors
     ///
@@ -43,6 +49,7 @@ pub trait ThumbnailSource: Send + Sync {
         page: PageHandle,
         policy: ThumbnailPolicy,
         credit: Option<DecodeCredit>,
+        limits: Limits,
     ) -> Result<ThumbnailJob, String>;
 }
 
@@ -51,7 +58,8 @@ pub(super) enum Thumbnail {
     /// Asked for. Dropping the task discards a reply that comes later.
     Pending {
         key: ThumbnailKey,
-        retried: bool,
+        /// Credit retries spent.
+        retries: u8,
         _reply: Task<()>,
     },
     Ready {
@@ -159,12 +167,12 @@ impl Thumbnails {
         if same {
             return;
         }
-        let policy = self.policy;
+        let (policy, limits) = (self.policy, self.limits());
         let entries = std::mem::take(&mut self.entries);
         for (page, entry) in entries {
             let kept = source.as_ref().is_some_and(|source| {
                 source
-                    .job(page, policy, None)
+                    .job(page, policy, None, limits)
                     .is_ok_and(|job| Some(&job.key) == entry.key())
             });
             if kept {
@@ -191,16 +199,32 @@ impl Thumbnails {
         }
         for want in wanted {
             if !self.entries.contains_key(&want.page) {
-                self.ask(*want, None, cx);
+                self.ask(*want, None, 0, cx);
             }
         }
     }
 
-    fn ask(&mut self, want: Want, credit: Option<DecodeCredit>, cx: &mut Context<ReaderView>) {
-        let Some(source) = &self.source else {
+    /// The decode limits the shared scheduler runs under.
+    fn limits(&self) -> Limits {
+        self.client
+            .as_ref()
+            .map_or_else(Limits::default, ThumbnailClient::limits)
+    }
+
+    fn ask(
+        &mut self,
+        want: Want,
+        credit: Option<DecodeCredit>,
+        retries: u8,
+        cx: &mut Context<ReaderView>,
+    ) {
+        let Some(source) = self.source.clone() else {
             return;
         };
-        let job = match source.job(want.page, self.policy, credit) {
+        let client = self
+            .client
+            .get_or_insert_with(|| DecodeService::shared(cx, Default::default()).thumbnails());
+        let job = match source.job(want.page, self.policy, credit, client.limits()) {
             Ok(job) => job,
             Err(_) => {
                 self.entries
@@ -209,9 +233,6 @@ impl Thumbnails {
             }
         };
         let key = job.key.clone();
-        let client = self
-            .client
-            .get_or_insert_with(|| DecodeService::shared(cx, Default::default()).thumbnails());
         let reply = client.request(job, want.distance);
         let asked = key.clone();
         let task = cx.spawn(async move |view, cx| {
@@ -224,14 +245,15 @@ impl Thumbnails {
             want.page,
             Thumbnail::Pending {
                 key,
-                retried: credit.is_some(),
+                retries,
                 _reply: task,
             },
         );
     }
 
     /// Stores a reply, unless the request it answers was withdrawn since. A
-    /// page that asked for more credit is asked for once more with it.
+    /// page that asked for more credit is asked for again with it, at most
+    /// [`CREDIT_RETRIES`] times.
     pub(super) fn arrive(
         &mut self,
         want: Want,
@@ -239,18 +261,18 @@ impl Thumbnails {
         reply: Option<ThumbnailReply>,
         cx: &mut Context<ReaderView>,
     ) {
-        let Some(Thumbnail::Pending { key, retried, .. }) = self.entries.get(&want.page) else {
+        let Some(Thumbnail::Pending { key, retries, .. }) = self.entries.get(&want.page) else {
             return;
         };
         if key != asked {
             return;
         }
-        let (key, retried) = (key.clone(), *retried);
+        let (key, retries) = (key.clone(), *retries);
         let entry = match reply {
             Some(Ok(pixels)) => Thumbnail::Ready { key, pixels },
-            Some(Err(DecodeFailure::Credit { bytes, .. })) if !retried => {
+            Some(Err(DecodeFailure::Credit { bytes, .. })) if retries < CREDIT_RETRIES => {
                 self.entries.remove(&want.page);
-                self.ask(want, Some(bytes), cx);
+                self.ask(want, Some(bytes), retries + 1, cx);
                 return;
             }
             // A dropped request ends as a failure too, so it is not left

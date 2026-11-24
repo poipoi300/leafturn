@@ -265,7 +265,7 @@ impl PageReader {
     pub fn page_decode(&self, handle: PageHandle) -> Result<PageDecode, BookError> {
         let slot = self.generation.slot(handle).ok_or(BookError::Changed)?;
         match &self.pages {
-            ReaderPages::Zip(zip) => Ok(zip.page_decode(&self.root, slot)),
+            ReaderPages::Zip(zip) => zip.page_decode(&self.root, slot).ok_or(BookError::Changed),
             ReaderPages::Table { contents, pages } => Ok(PageDecode::from_page(
                 &self.root,
                 contents,

@@ -60,6 +60,11 @@ struct Log {
     made: Vec<usize>,
 }
 
+/// Page 6's first attempt reports that it needs more input credit, and page
+/// 8 always does, so it fails once its retries are spent.
+const NEEDS_CREDIT: usize = 5;
+const ALWAYS_SHORT: usize = 7;
+
 /// Thumbnails for the test book: each one's width names its entry slot, and
 /// the listed slots fail.
 struct TestThumbnails {
@@ -73,7 +78,8 @@ impl ThumbnailSource for TestThumbnails {
         &self,
         page: PageHandle,
         policy: ThumbnailPolicy,
-        _: Option<DecodeCredit>,
+        credit: Option<DecodeCredit>,
+        _: lt_sched::still::Limits,
     ) -> Result<ThumbnailJob, String> {
         let slot = self
             .generation
@@ -82,6 +88,8 @@ impl ThumbnailSource for TestThumbnails {
         self.log.lock().unwrap().asked.push(slot);
         let log = Arc::clone(&self.log);
         let fails = self.failing.contains(&slot);
+        let input = credit.map_or(1, |credit| credit.input);
+        let short = slot == ALWAYS_SHORT || (slot == NEEDS_CREDIT && input < 64);
         let width = u32::try_from(slot % 200).unwrap() + 1;
         Ok(ThumbnailJob {
             key: ThumbnailKey {
@@ -109,6 +117,15 @@ impl ThumbnailSource for TestThumbnails {
                     if fails {
                         return Err(DecodeFailure::Page("damaged member".into()));
                     }
+                    if short {
+                        return Err(DecodeFailure::Credit {
+                            bytes: DecodeCredit {
+                                input: input * 64,
+                                scratch: None,
+                            },
+                            error: "more input credit required".into(),
+                        });
+                    }
                     Ok(Bgra8Image::from_raw(
                         width,
                         2,
@@ -119,7 +136,7 @@ impl ThumbnailSource for TestThumbnails {
                 service: 0,
                 cpu: 1,
                 bytes: Bytes {
-                    input: 1,
+                    input,
                     scratch: 1,
                     output: policy.max_output_bytes(),
                 },
@@ -410,7 +427,8 @@ fn filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order() 
         assert_eq!(view.filmstrip.selected, 0);
         for index in &first {
             let entry = view.thumbnails.get(handle(view, *index)).unwrap();
-            if *index == 2 {
+            // A damaged page, and one still short of credit after its retry.
+            if *index == 2 || *index == ALWAYS_SHORT {
                 assert!(matches!(entry, Thumbnail::Failed { .. }));
             } else {
                 // Each occurrence has its own pixels, even where names repeat.
@@ -420,6 +438,16 @@ fn filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order() 
         }
         assert_eq!(entry_slot(generation, view), first.to_vec());
     });
+    {
+        // A page that asks for more credit is asked for once more with it.
+        let log = log.lock().unwrap();
+        let count = |list: &[usize], slot| list.iter().filter(|made| **made == slot).count();
+        for (slot, attempts) in [(NEEDS_CREDIT, 2), (ALWAYS_SHORT, 3)] {
+            assert_eq!(count(&log.asked, slot), attempts, "{slot}");
+            assert_eq!(count(&log.made, slot), attempts, "{slot}");
+        }
+        assert_eq!(count(&log.asked, 1), 1);
+    }
     // Cells are labelled with the name, the page and the count; the failed one
     // says so, and repeated names stay apart by page number.
     assert_eq!(
@@ -502,7 +530,7 @@ fn filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order() 
             page,
             Thumbnail::Pending {
                 key: stale.clone(),
-                retried: false,
+                retries: 0,
                 _reply: gpui_kit::Task::ready(()),
             },
         );
@@ -557,14 +585,29 @@ fn filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order() 
         assert!(Arc::ptr_eq(image, &kept.1));
     });
 
-    // Another book's thumbnails replace every entry of this one.
+    // Another book's thumbnails replace every entry of this one, and a
+    // window switching books releases them all.
     window.update(|view, window, _| {
         let other = Arc::new(TestThumbnails {
             generation: PageGeneration::fresh(),
             failing: HashSet::new(),
             log: Arc::default(),
         });
+        assert!(!view.thumbnails.entries.is_empty());
         view.thumbnails.follow(Some(other), window);
+        assert!(view.thumbnails.entries.is_empty());
+    });
+    settle(&mut window);
+    window.update(|view, window, cx| {
+        // The other book's source refuses this listing's pages.
+        assert!(
+            view.thumbnails
+                .entries
+                .values()
+                .all(|entry| matches!(entry, Thumbnail::Failed { key: None }))
+        );
+        assert!(!view.thumbnails.entries.is_empty());
+        view.release_book(window, cx);
         assert!(view.thumbnails.entries.is_empty());
     });
 
@@ -619,22 +662,21 @@ fn filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order() 
     rtl.update(|view, window, _| assert!(view.focus.is_focused(window)));
 
     // A click on a cell jumps there and leaves the keyboard on the page.
-    rtl.update(|view, window, cx| {
-        let request = view
-            .page_list
-            .listing
-            .as_ref()
-            .unwrap()
-            .order()
-            .request(5)
-            .unwrap();
+    let row = over_strip(&mut rtl);
+    let cell = rtl.update(|view, window, cx| {
         view.filmstrip.focus.focus(window, cx);
-        view.activate_filmstrip_cell(5, request, window, cx);
+        let pitch = view.filmstrip.cells.pitch();
+        point(px(BAR_PAD + left(view, 5) + pitch / 2.0), row.y)
     });
+    rtl.simulate_click(cell, gpui_kit::MouseButton::Left);
     settle(&mut rtl);
-    rtl.read(|view, _| assert_eq!(indices(view), [5]));
+    rtl.update(|view, window, _| {
+        assert_eq!(indices(view), [5]);
+        assert!(view.focus.is_focused(window));
+    });
 
     // Auto-hide waits for the strip, then docks it only while it is in use.
+    rtl.simulate_mouse_move(point(px(450.0), px(200.0)));
     rtl.update(|view, window, cx| {
         view.focus.focus(window, cx);
         assert!(view.dispatch_registered(
@@ -647,6 +689,16 @@ fn filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order() 
     });
     settle(&mut rtl);
     rtl.read(|view, _| assert!(view.filmstrip_layout.is_none()));
+    // The pointer over the slider brings it up, and it goes when the pointer
+    // leaves.
+    let track = rtl.read(|view, _| view.page_slider.track.get().unwrap());
+    rtl.simulate_mouse_move(track.center());
+    settle(&mut rtl);
+    rtl.read(|view, _| assert!(view.filmstrip_layout.is_some()));
+    rtl.simulate_mouse_move(point(px(450.0), px(200.0)));
+    settle(&mut rtl);
+    rtl.read(|view, _| assert!(view.filmstrip_layout.is_none()));
+    // So does the keyboard on the slider.
     rtl.update(|view, window, cx| view.page_slider.focus.focus(window, cx));
     settle(&mut rtl);
     rtl.read(|view, _| assert!(view.filmstrip_layout.is_some()));
@@ -696,7 +748,7 @@ fn slider_and_filmstrip_share_the_thumbnail_for_an_occurrence() {
         let ink = view.appearance.foreground();
         let surface = view.appearance.surface();
         let popover = view
-            .slider_preview_popover(ink, surface, window)
+            .slider_preview_popover(ink, surface, 0.0, window)
             .expect("the preview is shown");
         (index, accessible(popover))
     });
@@ -755,7 +807,7 @@ fn slider_and_filmstrip_share_the_thumbnail_for_an_occurrence() {
         let surface = view.appearance.surface();
         (
             view.slider_preview(window),
-            view.slider_preview_popover(ink, surface, window)
+            view.slider_preview_popover(ink, surface, 0.0, window)
                 .map(accessible),
         )
     });

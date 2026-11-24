@@ -234,7 +234,9 @@ impl ZipBook {
     }
 
     pub(super) fn page_decode(&self, root: &RootLocator, slot: usize) -> PageDecode {
-        self.pages().page_decode(root, slot)
+        self.pages()
+            .page_decode(root, slot)
+            .expect("slot is within the index")
     }
 
     pub(super) fn policy(&self) -> NamePolicy {
@@ -298,16 +300,18 @@ impl ZipPages {
         ))
     }
 
-    pub(super) fn page_decode(&self, root: &RootLocator, slot: usize) -> PageDecode {
-        let entry = self.index.get(slot).expect("slot is within the index");
-        PageDecode::zip(
+    /// None for a slot past this index, which a completed listing of the same
+    /// generation can name while this index is still its first rows.
+    pub(super) fn page_decode(&self, root: &RootLocator, slot: usize) -> Option<PageDecode> {
+        let entry = self.index.get(slot)?;
+        Some(PageDecode::zip(
             root.clone(),
             label(entry, self.encoding).into_owned(),
             Arc::clone(&self.source),
             Arc::clone(&self.index),
             slot,
             entry.entry.uncompressed_size,
-        )
+        ))
     }
 }
 
