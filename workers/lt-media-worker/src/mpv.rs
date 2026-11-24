@@ -376,7 +376,7 @@ impl Shared {
                         // through the renderer before announcing restart.
                         // That picture can now be redrawn from its cache.
                         self.deliver(true);
-                        if self.hold_for_seek(false).is_err() {
+                        if !lock(&self.seeks).has_pending() && self.hold_for_seek(false).is_err() {
                             self.output.fail(ProviderError::Unsupported);
                         }
                     }
@@ -825,6 +825,68 @@ mod tests {
         assert!(before.is_some());
         assert_eq!(target, Some(30));
         assert!(after.is_some(), "playback did not resume");
+    }
+
+    #[test]
+    fn an_exact_seek_before_initial_restart_sends_the_target_picture_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut clip = Clip::new(Container::Mp4);
+        clip.width = 160;
+        clip.height = 96;
+        clip.fps = 30;
+        clip.seconds = 4;
+        let path = clip.generate(dir.path()).unwrap();
+        let layout = FrameLayout::new(clip.width, clip.height, SLOTS).unwrap();
+        let (fd, arena) = FrameArena::create(layout).unwrap();
+        let host_arena = FrameArena::map(&fd, layout).unwrap();
+        let (worker, host) = UnixStream::pair().unwrap();
+        let host = Channel::new(host);
+        let output = Output::new(Channel::new(worker), arena, None, 0);
+        output.open_stream();
+
+        let mut mpv = Mpv::default();
+        let source = Arc::new(FileSource::open(&path).unwrap());
+        mpv.open(source, Some("seek.mp4")).unwrap();
+        let caps = StreamCaps {
+            max_width: clip.width,
+            max_height: clip.height,
+            max_fps: 0,
+            audio: None,
+            audio_lead_ms: 0,
+            clock: ClockMaster::Worker,
+        };
+        mpv.bind(&caps, output.clone()).unwrap();
+
+        // Seek immediately after bind, before initial playback restart.
+        output.begin_generation(1);
+        mpv.seek(1, 2_000_000, SeekMode::Exact).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut first_gen1 = None;
+        while let Ok((message, _)) = host.recv::<StreamWorker>(Some(deadline)) {
+            match message {
+                StreamWorker::FrameReady(meta) => {
+                    // SAFETY: the slot belongs to the host until release below.
+                    let bytes =
+                        unsafe { host_arena.frame(meta.slot, meta.width, meta.height) }.unwrap();
+                    let number = pattern::frame_index(
+                        bytes,
+                        layout.row_stride() as usize,
+                        meta.width,
+                        meta.height,
+                    );
+                    output.release(meta.slot).unwrap();
+                    if meta.generation == 1 {
+                        first_gen1 = Some((number, meta.pts_us));
+                        break;
+                    }
+                }
+                StreamWorker::Failed(_) => break,
+                _ => {}
+            }
+        }
+        output.shutdown();
+        assert_eq!(first_gen1, Some((Some(60), 2_000_000)));
     }
 
     #[test]
