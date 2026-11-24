@@ -50,6 +50,13 @@ impl ActiveBooks {
         );
     }
 
+    /// The book `window` shows, as the path it was opened from.
+    pub fn path(window: WindowId, cx: &App) -> Option<PathBuf> {
+        cx.try_global::<Self>()
+            .and_then(|books| books.0.get(&window))
+            .map(|shown| shown.path.clone())
+    }
+
     /// Starts a move from the book `window` shows, which supersedes any move
     /// still listing, and returns that book with the move's ticket.
     pub fn begin_move(window: WindowId, cx: &mut App) -> Option<(PathBuf, u64)> {

@@ -4,7 +4,7 @@
 use std::{path::Path, sync::Arc};
 
 use lt_catalog::{
-    journal::{Journal, JournalConfig, JournalHandle, Reading},
+    journal::{BookmarkChange, Journal, JournalConfig, JournalHandle, Reading},
     resume::{self, NameMatches, OpenedPages, Resume},
     store::{Catalog, ReadingMemory},
 };
@@ -56,6 +56,34 @@ impl Library {
                 None
             }
         }
+    }
+
+    /// Whether the book at `path` is bookmarked. A book that cannot be
+    /// found, or a library that cannot answer, is not.
+    pub fn is_bookmarked(&self, path: &Path) -> bool {
+        let Ok(path) = path.canonicalize() else {
+            return false;
+        };
+        match self.journal.handle().is_bookmarked(path) {
+            Ok(bookmarked) => bookmarked,
+            Err(error) => {
+                eprintln!("Could not read the bookmark — {error}");
+                false
+            }
+        }
+    }
+
+    /// Changes the bookmark of the book at `path` and returns whether it is
+    /// bookmarked afterwards. The bookmark shares the book's record with
+    /// history, so the saved page survives both turning it on and off.
+    pub fn bookmark(&self, path: &Path, change: BookmarkChange) -> Result<bool, String> {
+        let path = path
+            .canonicalize()
+            .map_err(|error| format!("Could not find the book {} — {error}", path.display()))?;
+        self.journal
+            .handle()
+            .bookmark(path, change)
+            .map_err(|error| format!("Could not save the bookmark — {error}"))
     }
 
     /// Reports readings to the library.

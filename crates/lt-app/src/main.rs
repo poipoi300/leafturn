@@ -40,6 +40,7 @@ const STAGING_BYTES: u64 = 2 * MIB;
 
 mod adjacent;
 mod book_open;
+mod bookmark;
 mod remember;
 use book_open::ReaderLaunch;
 
