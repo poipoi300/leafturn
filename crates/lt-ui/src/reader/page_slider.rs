@@ -7,6 +7,11 @@
 //! the registered `page.jump`, `page.first` and `page.last` commands. The
 //! thumb shows the page last asked for until the reader publishes it, while
 //! the canvas keeps the last frame it drew.
+//!
+//! Over the track, or while the track has the keyboard, a popover shows the
+//! thumbnail of the page under the pointer or the thumb, from the same entry
+//! the filmstrip draws. Looking never moves the reader: only a press, a drag
+//! or a key does.
 
 use std::{cell::Cell, num::NonZeroUsize, rc::Rc};
 
@@ -34,6 +39,12 @@ const THUMB: f32 = 14.0;
 const RAIL: f32 = 4.0;
 /// Width of the keyboard focus outline. The track always reserves it.
 const BORDER: f32 = 2.0;
+/// The side of the square the preview fits its thumbnail in.
+const PREVIEW: f32 = 160.0;
+/// The preview's padding, and its gap above the track.
+const PREVIEW_PAD: f32 = 8.0;
+/// The preview's label line.
+const PREVIEW_LABEL: f32 = 24.0;
 
 /// How a book's ordinals sit along the track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,9 +154,13 @@ pub(super) struct PageSlider {
     pub visible: bool,
     pub focus: FocusHandle,
     /// Where the track was last laid out, for pointer positions.
-    track: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) track: Rc<Cell<Option<Bounds<Pixels>>>>,
     dragging: bool,
     pending: Option<Pending>,
+    /// The pointer is over the bar.
+    pub hovered: bool,
+    /// The page under the pointer over the track.
+    hover: Option<usize>,
 }
 
 impl PageSlider {
@@ -156,6 +171,8 @@ impl PageSlider {
             track: Rc::default(),
             dragging: false,
             pending: None,
+            hovered: false,
+            hover: None,
         }
     }
 
@@ -200,6 +217,8 @@ impl ReaderView {
         if visible != slider.visible {
             slider.visible = visible;
             slider.dragging = false;
+            slider.hovered = false;
+            slider.hover = None;
             if !visible && slider.focus.is_focused(window) {
                 self.focus.focus(window, cx);
             }
@@ -296,21 +315,111 @@ impl ReaderView {
         }
     }
 
-    /// Scrubs to the page under a pointer at `x`.
-    fn scrub_at(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((scale, _)) = self.slider_position() else {
-            return;
-        };
-        let Some(track) = self.page_slider.track.get() else {
-            return;
-        };
+    /// The page under a pointer at `x` over the track.
+    fn index_at(&self, x: Pixels) -> Option<usize> {
+        let (scale, _) = self.slider_position()?;
+        let track = self.page_slider.track.get()?;
         let width = f32::from(track.size.width);
         let fraction = if width > 0.0 {
             f32::from(x - track.left()) / width
         } else {
             0.0
         };
-        self.scrub_to(scale.index_at(fraction), window, cx);
+        Some(scale.index_at(fraction))
+    }
+
+    /// Scrubs to the page under a pointer at `x`.
+    fn scrub_at(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.index_at(x) {
+            self.scrub_to(index, window, cx);
+        }
+    }
+
+    /// Follows the pointer over the track for the preview. Nothing is asked
+    /// of the reader.
+    fn slider_hovered(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let hover = self.index_at(event.position.x);
+        if hover != self.page_slider.hover {
+            self.page_slider.hover = hover;
+            cx.notify();
+        }
+    }
+
+    /// The page the preview shows: the one under the pointer over the track,
+    /// else, while the track has the keyboard, the one under the thumb.
+    pub(super) fn slider_preview(&self, window: &Window) -> Option<usize> {
+        if !self.page_slider.visible {
+            return None;
+        }
+        let (scale, current) = self.slider_position()?;
+        self.page_slider
+            .hover
+            .or_else(|| self.page_slider.focus.is_focused(window).then_some(current))
+            .map(|index| index.min(scale.last))
+    }
+
+    /// The preview above the track: the page's thumbnail and number, labelled
+    /// for assistive technology.
+    pub(super) fn slider_preview_popover(
+        &self,
+        ink: Hsla,
+        surface: Hsla,
+        window: &Window,
+    ) -> Option<Stateful<Div>> {
+        let index = self.slider_preview(window)?;
+        let (scale, _) = self.slider_position()?;
+        let track = self.page_slider.track.get()?;
+        let listing = self.page_list.listing.as_ref();
+        let request = listing.and_then(|listing| listing.order().request(index));
+        let name = listing
+            .zip(request)
+            .and_then(|(listing, request)| listing.label(request.handle()))
+            .map(|name| name.replace(char::is_control, "�"));
+        let number = index + 1;
+        let count = scale.count();
+        let label = match &name {
+            Some(name) => format!("Page {number} of {count}, {name}"),
+            None => format!("Page {number} of {count}"),
+        };
+        let thumbnail = request.and_then(|request| self.thumbnails.get(request.handle()));
+        let picture = super::thumbnails::picture(thumbnail, PREVIEW, number, ink);
+        let width = PREVIEW + 2.0 * PREVIEW_PAD;
+        let height = PREVIEW + PREVIEW_LABEL + 2.0 * PREVIEW_PAD;
+        let along = f32::from(track.left()) + scale.position(index) * f32::from(track.size.width);
+        let right = f32::from(window.viewport_size().width) - width - PREVIEW_PAD;
+        let left = (along - width / 2.0).min(right).max(PREVIEW_PAD);
+        let top = f32::from(track.top()) - height - PREVIEW_PAD;
+        Some(
+            div()
+                .id("page-slider-preview")
+                .role(Role::Tooltip)
+                .aria_label(label)
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .h(px(height))
+                .p(px(PREVIEW_PAD))
+                .flex()
+                .flex_col()
+                .rounded_md()
+                .bg(surface)
+                .border_1()
+                .border_color(ink.opacity(alpha::RULE))
+                .text_size(px(12.0))
+                .child(picture)
+                .child(
+                    div()
+                        .h(px(PREVIEW_LABEL))
+                        .pt_1()
+                        .truncate()
+                        .text_color(ink.opacity(alpha::MUTED_TEXT))
+                        .child(match name {
+                            Some(name) => format!("{number} / {count} · {name}"),
+                            None => format!("{number} / {count}"),
+                        }),
+                ),
+        )
     }
 
     fn slider_pressed(
@@ -425,6 +534,12 @@ impl ReaderView {
         }
         let bar = div()
             .id("page-slider-bar")
+            .on_hover(cx.listener(|reader, hovered: &bool, _, cx| {
+                if reader.page_slider.hovered != *hovered {
+                    reader.page_slider.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             .absolute()
             .left_0()
             .bottom_0()
@@ -559,6 +674,12 @@ impl ReaderView {
             })
             .focus_visible(move |style| style.border_color(colors.focus))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::slider_pressed))
+            .on_mouse_move(cx.listener(Self::slider_hovered))
+            .on_hover(cx.listener(|reader, hovered: &bool, _, cx| {
+                if !*hovered && reader.page_slider.hover.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::page_slider_key))
             .child(inner)
     }

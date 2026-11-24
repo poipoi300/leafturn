@@ -739,6 +739,7 @@ fn a_closure_loader_decodes_only_the_last_scrub_of_a_burst() {
             )],
             sort_mode: None,
             listing: None,
+            thumbnails: None,
             intent: None,
             answers: Some(view.intent - 1),
             refinement: false,
