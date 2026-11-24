@@ -5245,6 +5245,7 @@ dependencies = [
  "futures-lite",
  "gpui-kit",
  "image",
+ "lt-catalog",
  "lt-command",
  "lt-core",
  "lt-format-api",

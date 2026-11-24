@@ -200,6 +200,13 @@ NeeView's `ToggleHideFilmStrip.CanExecute` returns `IsEnabled`. Both report
 their checked state from the reader's `filmstrip_visible` and
 `filmstrip_hidden`, and the palette now runs both.
 
+[#41](https://github.com/poipoi300/leafturn/issues/41) gives
+`panel.history.toggle` its behaviour and keeps its ID, its NeeView name
+`ToggleVisibleHistoryList`, its **H** shortcut and its toggle parameter. The
+reader dispatches it and reports the panel as its checked state. It runs only
+where the application has opened a library; elsewhere the palette lists it as
+not available here.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |

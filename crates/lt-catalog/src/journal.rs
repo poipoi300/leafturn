@@ -26,7 +26,7 @@ use lt_core::{book_setting::BookSetting, locator::PageLocator, spread::Half};
 
 use crate::{
     library::Timestamp,
-    store::{Catalog, ReadingMemory, SavedOccurrence, StoreError},
+    store::{Catalog, ReadingMemory, RecentBook, SavedOccurrence, StoreError},
 };
 
 /// When the journal writes, and whether it writes at all.
@@ -82,6 +82,9 @@ impl Window {
 struct Pending {
     reading: Reading,
     window: Window,
+    /// When the latest report was made: the book's history access and the
+    /// observation time of its memory.
+    at: Timestamp,
 }
 
 enum Message {
@@ -96,6 +99,7 @@ enum Message {
         mpsc::Sender<Result<bool, StoreError>>,
     ),
     IsBookmarked(PathBuf, mpsc::Sender<Result<bool, StoreError>>),
+    Recent(mpsc::Sender<Result<Vec<RecentBook>, StoreError>>),
     Flush(mpsc::Sender<Result<(), StoreError>>),
     SaveHistory(bool, mpsc::Sender<()>),
     Shutdown,
@@ -272,6 +276,23 @@ impl JournalHandle {
         Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
     }
 
+    /// The books in history, newest first, as [`Catalog::recent_books`]
+    /// lists them. Reports still waiting are written first, so a book read a
+    /// moment ago is listed in its place. When the journal does not save
+    /// history, nothing is written and the history already saved is listed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog failure, including a failed write of the waiting
+    /// reports, or that the journal stopped.
+    pub fn recent_books(&self) -> Result<Vec<RecentBook>, JournalError> {
+        let (reply, answer) = mpsc::channel();
+        self.sender
+            .send(Message::Recent(reply))
+            .map_err(|_| JournalError::Stopped)?;
+        Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
+    }
+
     /// Writes everything waiting and returns once it is durable.
     ///
     /// # Errors
@@ -316,6 +337,11 @@ fn run(
     shared: &Shared,
 ) -> Result<(), StoreError> {
     let mut pending: HashMap<PathBuf, Pending> = HashMap::new();
+    // Reports are stamped here, in the order they arrive, and every stamp is
+    // past the last one and past every access the library already holds. So
+    // books read one after another keep that order in history when one
+    // transaction writes them together, the clock is coarse or it stepped back.
+    let mut clock = catalog.latest_access()?.map_or(i64::MIN, |latest| latest.0);
     loop {
         // Reports past their deadline are written before more messages are
         // read, so a steady stream of reports cannot starve the ceiling.
@@ -345,6 +371,7 @@ fn run(
             }
             Ok(Message::Record(..)) if !shared.save_history.load(Ordering::Acquire) => {}
             Ok(Message::Record(reading, at)) => {
+                clock = self::now().0.max(clock.saturating_add(1));
                 let key = reading.page.root.path.clone();
                 let window = match pending.get(&key) {
                     Some(waiting) => Window {
@@ -361,6 +388,7 @@ fn run(
                     Pending {
                         reading: *reading,
                         window,
+                        at: Timestamp(clock),
                     },
                 );
             }
@@ -383,6 +411,11 @@ fn run(
                     Some(id) => catalog.is_bookmarked(id),
                     None => Ok(false),
                 });
+                let _ = reply.send(answer);
+            }
+            Ok(Message::Recent(reply)) => {
+                let answer = write_all(&mut catalog, &mut pending, shared, |_| true)
+                    .and_then(|()| catalog.recent_books());
                 let _ = reply.send(answer);
             }
             Ok(Message::Flush(reply)) => {
@@ -420,16 +453,15 @@ fn write_all(
         return Ok(());
     }
     let result = catalog.write(|writer| {
-        let now = now();
         for path in &selected {
-            let reading = &pending[path].reading;
+            let Pending { reading, at, .. } = &pending[path];
             let id = writer.native_book(path)?;
             let shuffle = writer
                 .book(id)?
                 .and_then(|book| book.memory)
                 .and_then(|memory| memory.shuffle);
-            writer.set_memory(id, &memory_of(reading, shuffle), Some(now))?;
-            writer.set_history(id, Some(now))?;
+            writer.set_memory(id, &memory_of(reading, shuffle), Some(*at))?;
+            writer.set_history(id, Some(*at))?;
         }
         Ok(())
     });

@@ -1330,9 +1330,11 @@ tests = [
     "test:lt-catalog::history_can_be_turned_off_and_on_while_the_journal_runs",
     "test:lt-catalog::a_failing_write_is_reported_kept_and_not_retried_in_a_loop",
     "test:lt-app::a_reopened_book_returns_to_the_remembered_duplicate_member",
+    "test:lt-catalog::turning_history_off_keeps_the_list_and_adds_nothing",
+    "test:lt-ui::history_lists_recent_books_and_reopens_the_saved_occurrence",
 ]
 input_accepted = true
-note = "Native settings.toml carries `[History] IsSaveHistory` (default true) and the settings window offers it. Off, including when switched off in the settings window mid-session, the journal writes neither memory nor history, and memory already saved still resumes books. 46.3 also deletes History.json at exit; clearing the library is the history panel's. The UserSetting.json import (#6) and a script `Config` map (#9) remain."
+note = "Native settings.toml carries `[History] IsSaveHistory` (default true) and the settings window offers it. Off, including when switched off in the settings window mid-session, the journal writes neither memory nor history, and memory already saved still resumes books. The history panel still lists the saved books and reopens them at their saved pages, and a book read meanwhile neither moves nor changes its page. 46.3 keeps its in-memory history while the setting is off and only skips saving it; Leafturn's history is the library, so off means nothing new is kept. 46.3 also deletes History.json at exit; clearing the library is the history panel's. The UserSetting.json import (#6) and a script `Config` map (#9) remain."
 
 [[rules]]
 ids = ["file.History.json"]
@@ -1340,9 +1342,11 @@ tests = [
     "test:lt-settings::history_records_carry_per_book_settings_and_instants",
     "test:lt-settings::legacy_library_files_are_converted_through_their_retired_members",
     "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder",
+    "test:lt-catalog::source_case_history_order_on_disk",
+    "test:lt-catalog::recent_books_are_newest_first_and_keyed_by_record_identity",
 ]
 input_accepted = true
-note = "Leafturn keeps what History.json holds in library.sqlite, written through a debounced journal and flushed on close, never in the thumbnail cache. Where 46.3 loses state on its round trip, Leafturn keeps it: the displayed half of a divided page and `IsSupportedWidePage = false` (replay IDs divide-resume-right-half and history-wide-flag-roundtrip). A Windows capture (#19, replayed under #80) decides whether the loss is observable upstream."
+note = "Leafturn keeps what History.json holds in library.sqlite, written through a debounced journal and flushed on close, never in the thumbnail cache. History is newest first, by the instant each book was last read and then by ascending record ID; 46.3 writes `Items` newest first. Where 46.3 loses state on its round trip, Leafturn keeps it: the displayed half of a divided page and `IsSupportedWidePage = false` (replay IDs divide-resume-right-half and history-wide-flag-roundtrip). Windows captures (#19, replayed under #80) decide whether the loss is observable upstream and give the reference order (replay ID history-order-on-disk), which `source_case_history_order_on_disk` reads from the native catalog."
 
 [[rules]]
 ids = [
@@ -1869,7 +1873,21 @@ ids = ["panel.HistoryPanel"]
 tests = [
     "test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity",
     "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants",
+    "test:lt-catalog::recent_books_are_newest_first_and_keyed_by_record_identity",
+    "test:lt-ui::history_lists_recent_books_and_reopens_the_saved_occurrence",
+    "test:lt-ui::history_rows_paint_from_list_tokens_and_meet_wcag",
+    "test:lt-app::the_history_panel_reopens_a_recent_book_at_its_saved_page",
 ]
+note = "The reader MVP shows the panel docked at the right, beside the page list, where 46.3 docks it at the left by default and can move or float it. It lists the library newest first, keyed by record identity, with each book's saved page; a book that is missing, not linked or virtual stays listed with a badge and says why it does not open. Up, Down, Home, End, Page Up and Page Down move the selection, Enter, Space or a click reopen the book through the same opening as any other, at its saved page, and Escape returns the keyboard to the page. Search, grouping, removal and the layout are pending, as is the Windows reference replay."
+
+[[rules]]
+ids = ["cmd.ToggleVisibleHistoryList"]
+tests = [
+    "test:lt-ui::history_lists_recent_books_and_reopens_the_saved_occurrence",
+    "test:lt-ui::history_needs_a_library_and_reports_one_that_cannot_list",
+]
+input_accepted = true
+note = "The source-derived H shortcut and the command palette show, hide or toggle the panel, report its checked state and return the keyboard to the page when it hides. Without a library the command does not run. The Windows reference replay remains pending."
 
 # Evidence for resuming is source-derived: the replay IDs below name the
 # Windows traces of docs/oracle that #80 will replay against these cases.

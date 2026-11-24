@@ -1434,8 +1434,8 @@ source = "NeeView/Command/Commands/ToggleVisibleHistoryListCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle history panel: Toggle visible / hide of the history panel."
-tests = []
+expected = "Toggle history panel: Toggle visible / hide of the history panel. The source-derived H shortcut and the command palette show, hide or toggle the panel, report its checked state and return the keyboard to the page when it hides. Without a library the command does not run. The Windows reference replay remains pending."
+tests = ["test:lt-ui::history_lists_recent_books_and_reopens_the_saved_occurrence", "test:lt-ui::history_needs_a_library_and_reports_one_that_cannot_list"]
 
 [rows.defaults]
 group = "Panel"
@@ -1448,10 +1448,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.ToggleVisibleFileInfo"
@@ -7937,8 +7936,8 @@ source = "NeeView/Config/HistoryConfig.cs"
 tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.History.IsSaveHistory` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native settings.toml carries `[History] IsSaveHistory` (default true) and the settings window offers it. Off, including when switched off in the settings window mid-session, the journal writes neither memory nor history, and memory already saved still resumes books. 46.3 also deletes History.json at exit; clearing the library is the history panel's. The UserSetting.json import (#6) and a script `Config` map (#9) remain."
-tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder", "test:lt-catalog::history_can_be_turned_off_and_on_while_the_journal_runs", "test:lt-catalog::a_failing_write_is_reported_kept_and_not_retried_in_a_loop", "test:lt-app::a_reopened_book_returns_to_the_remembered_duplicate_member"]
+expected = "`Config.History.IsSaveHistory` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native settings.toml carries `[History] IsSaveHistory` (default true) and the settings window offers it. Off, including when switched off in the settings window mid-session, the journal writes neither memory nor history, and memory already saved still resumes books. The history panel still lists the saved books and reopens them at their saved pages, and a book read meanwhile neither moves nor changes its page. 46.3 keeps its in-memory history while the setting is off and only skips saving it; Leafturn's history is the library, so off means nothing new is kept. 46.3 also deletes History.json at exit; clearing the library is the history panel's. The UserSetting.json import (#6) and a script `Config` map (#9) remain."
+tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder", "test:lt-catalog::history_can_be_turned_off_and_on_while_the_journal_runs", "test:lt-catalog::a_failing_write_is_reported_kept_and_not_retried_in_a_loop", "test:lt-app::a_reopened_book_returns_to_the_remembered_duplicate_member", "test:lt-catalog::turning_history_off_keeps_the_list_and_adds_nothing", "test:lt-ui::history_lists_recent_books_and_reopens_the_saved_occurrence"]
 
 [rows.defaults]
 default = true
@@ -19715,8 +19714,8 @@ source = "NeeView/SidePanels/History/HistoryPanel.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`HistoryPanel` can be shown, hidden, docked on either side and floated, and keeps its place in the saved layout under that key."
-tests = ["test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity", "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants"]
+expected = "`HistoryPanel` can be shown, hidden, docked on either side and floated, and keeps its place in the saved layout under that key. The reader MVP shows the panel docked at the right, beside the page list, where 46.3 docks it at the left by default and can move or float it. It lists the library newest first, keyed by record identity, with each book's saved page; a book that is missing, not linked or virtual stays listed with a badge and says why it does not open. Up, Down, Home, End, Page Up and Page Down move the selection, Enter, Space or a click reopen the book through the same opening as any other, at its saved page, and Escape returns the keyboard to the page. Search, grouping, removal and the layout are pending, as is the Windows reference replay."
+tests = ["test:lt-catalog::history_transactions_share_book_memory_and_preserve_unresolved_identity", "test:lt-catalog::reading_memory_retains_duplicate_occurrence_and_orders_access_instants", "test:lt-catalog::recent_books_are_newest_first_and_keyed_by_record_identity", "test:lt-ui::history_lists_recent_books_and_reopens_the_saved_occurrence", "test:lt-ui::history_rows_paint_from_list_tokens_and_meet_wcag", "test:lt-app::the_history_panel_reopens_a_recent_book_at_its_saved_page"]
 
 [rows.defaults]
 
@@ -25311,8 +25310,8 @@ source = "NeeView/SaveData/SaveDataProfile.cs"
 tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Import reads `History.json` from a profile directory or backup ZIP without modifying the source. Leafturn keeps what History.json holds in library.sqlite, written through a debounced journal and flushed on close, never in the thumbnail cache. Where 46.3 loses state on its round trip, Leafturn keeps it: the displayed half of a divided page and `IsSupportedWidePage = false` (replay IDs divide-resume-right-half and history-wide-flag-roundtrip). A Windows capture (#19, replayed under #80) decides whether the loss is observable upstream."
-tests = ["test:lt-settings::history_records_carry_per_book_settings_and_instants", "test:lt-settings::legacy_library_files_are_converted_through_their_retired_members", "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder"]
+expected = "Import reads `History.json` from a profile directory or backup ZIP without modifying the source. Leafturn keeps what History.json holds in library.sqlite, written through a debounced journal and flushed on close, never in the thumbnail cache. History is newest first, by the instant each book was last read and then by ascending record ID; 46.3 writes `Items` newest first. Where 46.3 loses state on its round trip, Leafturn keeps it: the displayed half of a divided page and `IsSupportedWidePage = false` (replay IDs divide-resume-right-half and history-wide-flag-roundtrip). Windows captures (#19, replayed under #80) decide whether the loss is observable upstream and give the reference order (replay ID history-order-on-disk), which `source_case_history_order_on_disk` reads from the native catalog."
+tests = ["test:lt-settings::history_records_carry_per_book_settings_and_instants", "test:lt-settings::legacy_library_files_are_converted_through_their_retired_members", "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder", "test:lt-catalog::source_case_history_order_on_disk", "test:lt-catalog::recent_books_are_newest_first_and_keyed_by_record_identity"]
 
 [rows.defaults]
 format = "NeeView.History"

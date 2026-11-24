@@ -91,6 +91,34 @@ delete.
 The thread writes any report past its deadline before it reads another
 message, and a failed write waits out another pause.
 
+The writer thread stamps each report as it arrives, and that instant is both
+the history access and the memory's observation time. One transaction can
+write several books, so the commit time cannot order them. Stamps strictly
+increase: a report that arrives before the clock has passed the last stamp,
+or the newest access the library held when the journal started, takes one
+tick more. Books read one after another therefore keep that order however
+coarse the clock is, or if it stepped back.
+
+## Recent books
+
+[#41](https://github.com/poipoi300/leafturn/issues/41) lists history for the
+reader's recent-books panel. The catalog's query joins each membership to its
+book and to the book's first origin in canonical key order. It orders the rows
+as `history` does: last access descending, then book ID ascending. A row is
+keyed by its book ID, never by a path. A relink keeps the surviving ID, so a
+moved book keeps its row and a merged alias leaves one row at the later
+access. A book that is unresolved, virtual, an unconfirmed mapping hint or
+absent from disk stays listed; the reader says it cannot be opened. Listing
+through the journal writes the reports still waiting first, so a book read a
+moment ago is in its place. With `History.IsSaveHistory` off nothing is
+written and the saved history is listed.
+
+The order is observable in the native catalog. Oracle trace
+`history-order-on-disk` (#19, replayed under #80) records the order of `Items`
+in 46.3's `History.json`, which the source writes newest first and reverses on
+load when it finds it oldest first. `source_case_history_order_on_disk` reads
+the same three opens back from the catalog.
+
 On open the page policy decides first. The book is completed and sorted as
 the opened settings ask before a page is looked up, because the last-frame
 test and the ordinal are counted in the order the reader shows, as in 46.3. `Default` always starts at the first

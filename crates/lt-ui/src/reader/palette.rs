@@ -332,13 +332,14 @@ impl ReaderView {
     }
 
     /// Whether `id` can run now, from `state`.
-    fn availability(
+    pub(super) fn availability(
         &self,
         spec: &CommandSpec,
         state: &ReaderState,
-        host: Option<&Host>,
+        cx: &App,
     ) -> Result<(), Unavailable> {
         let id = spec.id;
+        let host = cx.try_global::<Host>();
         let owned = reader_runs(id);
         if !owned && !host.is_some_and(|Host(host)| host.runs(id)) {
             return Err(Unavailable::NotYet);
@@ -349,6 +350,7 @@ impl ReaderView {
             | CommandId::SortPagesByEntry
             | CommandId::SortPagesByName => self.sort_mode.is_some(),
             CommandId::TogglePageList => self.page_list.listing.is_some(),
+            CommandId::ToggleHistory => super::history::HistoryPanel::available(cx),
             _ => true,
         };
         here.then_some(()).ok_or(Unavailable::NotHere)
@@ -407,7 +409,6 @@ impl ReaderView {
             return;
         }
         let state = self.command_state(window, cx);
-        let host = cx.try_global::<Host>();
         let mut bindings = bindings(self.input.keymap());
         let session = self.palette.session.as_ref().expect("checked above");
         let updated: Vec<_> = session
@@ -416,7 +417,7 @@ impl ReaderView {
             .map(|row| {
                 let spec = row.id.spec();
                 (
-                    self.availability(spec, &state, host),
+                    self.availability(spec, &state, cx),
                     spec.checked(&state),
                     std::mem::take(&mut bindings[row.id as usize]),
                 )
@@ -481,7 +482,6 @@ impl ReaderView {
 
     /// Ranks the commands for the session's query and states each one.
     fn refresh_rows(&mut self, cx: &App) {
-        let host = cx.try_global::<Host>();
         let keymap = self.input.keymap();
         let mut bindings = bindings(keymap);
         let Some(session) = self.palette.session.as_ref() else {
@@ -501,7 +501,7 @@ impl ReaderView {
                         Field::Alias(alias) => Some(alias),
                         Field::Title | Field::Id => None,
                     },
-                    availability: self.availability(spec, &session.state, host),
+                    availability: self.availability(spec, &session.state, cx),
                     checked: spec.checked(&session.state),
                     bindings: std::mem::take(&mut bindings[id as usize]),
                     asks,
