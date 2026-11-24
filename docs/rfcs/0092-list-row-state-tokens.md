@@ -60,5 +60,6 @@ and the fills differ from the defaults.
 | `list.hover.background` | 0.06 | 0.06 | 0.14 |
 | `list.pressed.background` | 0.12 | 0.12 | 0.26 |
 
-The focus outline on the surface is 4.01:1 in Light, 4.38:1 in Dark and
+Tokens store 8-bit alpha, so 0.5 resolves to 128/255. Composited that way,
+the focus outline on the surface is 4.01:1 in Light, 4.40:1 in Dark and
 7.37:1 in Safe.

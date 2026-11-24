@@ -204,51 +204,52 @@ def main() -> None:
             socket = check_private_runtime_dir(env, os.getuid())
             keymap = compile_keymap()
             client = Client.connect(socket)
-            driver = Driver(client, keymap)
-            driver.size = (width, height)
-            with process([binary, str(BOOK)], env, args.output / "reader.log") as reader:
-                verify_isolation(reader, binary, env)
-                wait_canvas(env, DARK)
-                until(lambda: read_pixel(env, width // 2, 155) == PAPER, "page did not appear")
-                # Tab gives the same real keyboard focus ring in both goldens.
-                driver.press_chord("tab")
+            with client.sock:
+                driver = Driver(client, keymap)
+                driver.size = (width, height)
+                with process([binary, str(BOOK)], env, args.output / "reader.log") as reader:
+                    verify_isolation(reader, binary, env)
+                    wait_canvas(env, DARK)
+                    until(lambda: read_pixel(env, width // 2, 155) == PAPER, "page did not appear")
+                    # Tab gives the same real keyboard focus ring in both goldens.
+                    driver.press_chord("tab")
 
-                def capture(view: str, color: bytes) -> None:
-                    screenshot = args.output / view / f"{NAME[color]}.png"
-                    screenshot.parent.mkdir(exist_ok=True)
-                    settle(env)
-                    subprocess.run(["grim", "-o", "HEADLESS-1", str(screenshot)], env=env, check=True)
-                    if args.goldens:
-                        verify_golden(args.goldens / view / screenshot.name, screenshot)
+                    def capture(view: str, color: bytes) -> None:
+                        screenshot = args.output / view / f"{NAME[color]}.png"
+                        screenshot.parent.mkdir(exist_ok=True)
+                        settle(env)
+                        subprocess.run(["grim", "-o", "HEADLESS-1", str(screenshot)], env=env, check=True)
+                        if args.goldens:
+                            verify_golden(args.goldens / view / screenshot.name, screenshot)
 
-                switch = []
-                for color in (DARK, LIGHT):
-                    if color == LIGHT:
-                        measure(lambda: key(driver, "t"), color, env)
-                    capture("reader-themes", color)
-                for index in range(args.samples):
-                    color = DARK if index % 2 == 0 else LIGHT
-                    switch.append(measure(lambda: key(driver, "t"), color, env))
-                current = LIGHT if args.samples % 2 == 0 else DARK
-                show_row_states(driver, env, width, height, SURFACE[current])
-                capture("page-list", current)
-                other = DARK if current == LIGHT else LIGHT
-                key(driver, "t")
-                wait_canvas(env, other)
-                until(
-                    lambda: read_pixel(env, width - 20, height - 20) == SURFACE[other],
-                    "page list did not change theme",
-                )
-                # GPUI recomputes hover from pointer motion, not from a theme change.
-                driver.move(width - LIST_WIDTH // 2 + 1, SECOND_ROW)
-                capture("page-list", other)
-                driver.move(0, height - 1)
-            with client.sock, process([binary, str(BOOK), "--safe-theme"], env, args.output / "safe.log") as reader:
-                verify_isolation(reader, binary, env)
-                until(lambda: read_pixel(env, width // 2, 155) == PAPER, "safe page did not appear")
-                wait_canvas(env, SAFE)
-                show_row_states(driver, env, width, height, SAFE)
-                capture("page-list", SAFE)
+                    switch = []
+                    for color in (DARK, LIGHT):
+                        if color == LIGHT:
+                            measure(lambda: key(driver, "t"), color, env)
+                        capture("reader-themes", color)
+                    for index in range(args.samples):
+                        color = DARK if index % 2 == 0 else LIGHT
+                        switch.append(measure(lambda: key(driver, "t"), color, env))
+                    current = LIGHT if args.samples % 2 == 0 else DARK
+                    show_row_states(driver, env, width, height, SURFACE[current])
+                    capture("page-list", current)
+                    other = DARK if current == LIGHT else LIGHT
+                    key(driver, "t")
+                    wait_canvas(env, other)
+                    until(
+                        lambda: read_pixel(env, width - 20, height - 20) == SURFACE[other],
+                        "page list did not change theme",
+                    )
+                    # T is keyboard input, after which GPUI paints no hover until the pointer moves.
+                    driver.move(width - LIST_WIDTH // 2 + 1, SECOND_ROW)
+                    capture("page-list", other)
+                    driver.move(0, height - 1)
+                with process([binary, str(BOOK), "--safe-theme"], env, args.output / "safe.log") as reader:
+                    verify_isolation(reader, binary, env)
+                    until(lambda: read_pixel(env, width // 2, 155) == PAPER, "safe page did not appear")
+                    wait_canvas(env, SAFE)
+                    show_row_states(driver, env, width, height, SAFE)
+                    capture("page-list", SAFE)
             if not args.samples:
                 return
             theme = runtime / "reader.json5"

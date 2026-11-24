@@ -243,6 +243,10 @@ fn list_row_tokens_default_to_the_status_text_and_accept_overrides() {
         [0x20, 0x30, 0x40, 230]
     );
     assert_eq!(
+        theme.color(ColorToken::ListHoverBackground),
+        [0x55, 0x66, 0x77, 0x88]
+    );
+    assert_eq!(
         theme.color(ColorToken::ListPressedBackground),
         [0x99, 0xaa, 0xbb, 0xcc]
     );

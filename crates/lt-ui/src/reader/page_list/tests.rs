@@ -304,10 +304,7 @@ fn page_list_row_states_resolve_from_theme_tokens() {
     use gpui_kit::{Bounds, Quad, ScaledPixels};
     use lt_theme::BackgroundMode;
 
-    use crate::reader::theme::{
-        Choice,
-        chrome_contrast::{BUILT_INS, contrast, over, theme},
-    };
+    use crate::reader::theme::chrome_contrast::{BUILT_INS, contrast, over, theme};
 
     /// GPUI may split a rounded, outlined quad into clipped pieces. They all
     /// carry the row's colours.
@@ -389,16 +386,28 @@ fn page_list_row_states_resolve_from_theme_tokens() {
                 );
             }
         }
+    }
 
-        let source = match choice {
-            Choice::Light => ThemeSource::Light,
-            Choice::Dark => ThemeSource::Dark,
-            Choice::Safe => ThemeSource::Safe,
-            Choice::File => unreachable!("built-in themes only"),
-        };
+    // Each token differs from the ink here, so ink painted in place of a token fails.
+    let custom = lt_theme::ThemeSet::load(
+        br##"{"themes":[{"mode":"dark","colors":{"background":"#121417","foreground":"#E6E9EC"},
+        "leafturn":{"osd.background":"#1D2023","list.current.background":"#7FB0FF33",
+        "list.current.indicator":"#7FB0FF","list.focus.border":"#D0A860",
+        "list.hover.background":"#60D0A022","list.pressed.background":"#D060A044"}}]}"##,
+    )
+    .expect("custom row colours pass the lint")
+    .variants()[0]
+        .clone();
+    let mut cases = vec![("Custom", custom)];
+    cases.extend(BUILT_INS.map(|(name, choice)| (name, theme(choice))));
+    for (name, theme) in cases {
+        let colors = RowColors::new(&theme);
         let mut app = TestApp::new();
         let (mut window, _, _) = open(&mut app, 20, 900.0);
-        window.update(|view, window, cx| view.select_theme(source, window, cx));
+        window.update(|view, _, cx| {
+            view.appearance.theme = theme;
+            cx.notify();
+        });
         window.simulate_keystrokes("p down down");
         window.draw();
         let (list_top, center, scale) = window.update(|view, window, _| {
@@ -419,15 +428,12 @@ fn page_list_row_states_resolve_from_theme_tokens() {
             let quad = quad.unwrap_or_else(|| panic!("row {index} paints no state"));
             (quad, quads)
         };
+        let fill = |quad: Quad| quad.background.as_solid();
         let border = px(ROW_BORDER).scale(scale);
 
         window.simulate_mouse_move(row_center(3));
         let (current, quads) = painted(&mut window, 0);
-        assert_eq!(
-            current.background.as_solid(),
-            Some(colors.current),
-            "{name}"
-        );
+        assert_eq!(fill(current), Some(colors.current), "{name}");
         assert_eq!(
             current.border_color.a, 0.0,
             "{name}: only focus outlines a row"
@@ -435,7 +441,7 @@ fn page_list_row_states_resolve_from_theme_tokens() {
         let bar = quads
             .iter()
             .find(|quad| {
-                quad.background.as_solid() == Some(colors.indicator)
+                fill(**quad) == Some(colors.indicator)
                     && current.bounds.contains(&quad.bounds.origin)
             })
             .expect("the current row paints its indicator");
@@ -444,30 +450,32 @@ fn page_list_row_states_resolve_from_theme_tokens() {
         let (focused, _) = painted(&mut window, 2);
         assert_eq!(focused.border_color, colors.focus, "{name}");
         assert_eq!(focused.border_widths.left, border, "{name}");
-        assert_eq!(
-            focused.background.as_solid().map(|fill| fill.a),
-            Some(0.0),
-            "{name}"
-        );
+        assert_eq!(fill(focused).map(|fill| fill.a), Some(0.0), "{name}");
 
         let (hovered, _) = painted(&mut window, 3);
-        assert_eq!(hovered.background.as_solid(), Some(colors.hover), "{name}");
+        assert_eq!(fill(hovered), Some(colors.hover), "{name}");
         assert_eq!(hovered.border_color.a, 0.0, "{name}");
 
         window.simulate_mouse_move(row_center(4));
         window.simulate_mouse_down(row_center(4), MouseButton::Left);
         let (pressed, _) = painted(&mut window, 4);
-        assert_eq!(
-            pressed.background.as_solid(),
-            Some(colors.pressed),
-            "{name}"
-        );
+        assert_eq!(fill(pressed), Some(colors.pressed), "{name}");
         window.draw();
         let quads = window.update(|_, window, _| window.painted_quads());
         let resting = row(&quads, row_top(3).scale(scale), px(ROW_HEIGHT).scale(scale));
         assert!(
-            resting.is_none_or(|quad| quad.background.as_solid().is_some_and(|fill| fill.a == 0.0)),
+            resting.is_none_or(|quad| fill(quad).is_some_and(|fill| fill.a == 0.0)),
             "{name}: a row left by the pointer keeps no fill"
         );
+        // Release away from the rows, so no row is activated.
+        window.simulate_mouse_up(point(px(20.0), px(150.0)), MouseButton::Left);
+
+        // The current page keeps its fill under the pointer and shows a press.
+        window.simulate_mouse_move(row_center(0));
+        let (hovered_current, _) = painted(&mut window, 0);
+        assert_eq!(fill(hovered_current), Some(colors.current), "{name}");
+        window.simulate_mouse_down(row_center(0), MouseButton::Left);
+        let (pressed_current, _) = painted(&mut window, 0);
+        assert_eq!(fill(pressed_current), Some(colors.pressed), "{name}");
     }
 }
