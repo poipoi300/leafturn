@@ -68,6 +68,28 @@ decorative divider opacity and is not measured. The resolver's 3:1 checks on
 built-in themes to 3:1 for both on every track fill, and to 4.5:1 for the
 page number.
 
+## History panel
+
+Issue #41 paints the recent-books panel from the same tokens. No token is
+added and none changes its value. Selection follows the keyboard cursor, as
+in a single-choice list box, so the row Enter would open takes the current
+page's fill and bar.
+
+| Token | Also paints |
+| --- | --- |
+| `list.current.background` | fill of the selected book's row |
+| `list.current.indicator` | 3 px bar beside the selected book's name |
+| `list.focus.border` | 2 px outline of the selected row while the list has the keyboard |
+| `list.hover.background` | fill of a row under the pointer |
+| `list.pressed.background` | fill of a row while the pointer presses it |
+
+The saved page and the badge of a book that cannot be opened (`Missing`,
+`Not linked`, `Virtual`) use the muted text, and the badge's 1 px outline uses
+the same colour. The `history_rows_paint_from_list_tokens_and_meet_wcag` test
+holds the built-in themes to 4.5:1 for the name, the saved page and the badge,
+and to 3:1 for the badge outline, the focus outline and the bar, on every row
+fill.
+
 ## Built-in values
 
 The built-in themes use the ink at these opacities. Only the focus outline
