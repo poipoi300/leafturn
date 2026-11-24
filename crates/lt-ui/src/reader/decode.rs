@@ -16,6 +16,7 @@ use lt_core::{
     book_setting::BookSetting,
     locator::{DecodeMember, RootLocator},
     pyramid::{Pyramid, TileKey},
+    read_guard::ReadGuard,
     spread::Half,
 };
 use lt_raster::{
@@ -23,7 +24,8 @@ use lt_raster::{
     source::{SpriteSource, TileRead},
 };
 use lt_sched::still::{
-    Attempt, Bytes, Demand, Device, Group, Lease, Limits, Scheduler, Subscriber, Subscription, Work,
+    Attempt, Bytes, Demand, Device, Dispatch, Group, Lease, Limits, Scheduler, Subscriber,
+    Subscription, Work,
 };
 
 use super::{LoadedPage, PageResult};
@@ -88,6 +90,48 @@ pub enum DecodeFailure {
     },
     /// Read, revision or codec failure to display.
     Page(String),
+    /// The page's mount stopped answering reads and is quarantined. The failure
+    /// is recoverable: the user can retry, which asks the mount again, or open
+    /// the book from elsewhere.
+    Blocked,
+}
+
+/// What the reader says when a page's mount stopped answering.
+pub const MOUNT_BLOCKED_NOTICE: &str =
+    "This book's mount is not answering. Reload the book to retry, or open it from elsewhere.";
+
+impl DecodeFailure {
+    /// The message to show for a page that did not decode.
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::Credit { error, .. } | Self::Page(error) => error,
+            Self::Blocked => MOUNT_BLOCKED_NOTICE.into(),
+        }
+    }
+}
+
+/// How long the service lets a read wait on a mount before it calls the mount
+/// blocked and quarantines it. Reads are watched only where a mount can stop
+/// answering them: a ZIP or image on a network mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountPolicy {
+    /// How long after its demand was cancelled a read may stay in flight.
+    pub cancel_grace: Duration,
+    /// How long a read may wait while its page is still wanted. A slow link
+    /// must not read as a dead one, so this is far above one chunk's time.
+    pub stall_limit: Duration,
+    /// How often the service looks at the reads in flight.
+    pub poll: Duration,
+}
+
+impl Default for MountPolicy {
+    fn default() -> Self {
+        Self {
+            cancel_grace: Duration::from_millis(250),
+            stall_limit: Duration::from_secs(5),
+            poll: Duration::from_millis(50),
+        }
+    }
 }
 
 /// Identity of the pixels shared between reader windows.
@@ -158,6 +202,9 @@ pub struct ThumbnailJob {
     pub key: ThumbnailKey,
     /// Worker, device, service bucket and byte lease.
     pub work: Work<ThumbnailWork>,
+    /// What a watchdog sees of the reads it makes, if its mount can stop
+    /// answering them.
+    pub guard: Option<Arc<dyn ReadGuard>>,
 }
 
 /// Decode prepared from an immutable book snapshot.
@@ -166,6 +213,9 @@ pub struct DecodeJob {
     pub key: DecodeKey,
     /// Immutable worker descriptor and lease.
     pub work: Work<DecodeFn>,
+    /// What a watchdog sees of the reads it makes, if its mount can stop
+    /// answering them.
+    pub guard: Option<Arc<dyn ReadGuard>>,
 }
 
 /// Where a reopened book starts, in the order the book is in when the reader
@@ -415,13 +465,17 @@ impl ThumbnailClient {
                     cpu,
                     bytes,
                 },
+            guard,
         } = job;
         let work = Work {
-            data: Arc::new(move |cancelled| {
-                let image = data(cancelled)?;
-                let bytes = u64::try_from(image.as_bytes().len()).expect("fits u64");
-                Ok((Pixels::Tile(Arc::new(render_image(image))), bytes))
-            }) as Worker,
+            data: Worker::new(
+                guard,
+                Arc::new(move |cancelled| {
+                    let image = data(cancelled)?;
+                    let bytes = u64::try_from(image.as_bytes().len()).expect("fits u64");
+                    Ok((Pixels::Tile(Arc::new(render_image(image))), bytes))
+                }),
+            ),
             device,
             service,
             cpu,
@@ -532,6 +586,8 @@ enum Message {
         resource: ResourceKey,
     },
     Complete(Box<WorkerCompletion>),
+    /// The user asked to retry: reopen the mounts `owner` reads from.
+    Retry(u64),
     Close(u64),
     Wake,
 }
@@ -565,7 +621,30 @@ impl Drop for Client {
     }
 }
 
+/// A window's way to ask the shared service to reopen the mounts it reads
+/// from, once the user retries.
+#[derive(Clone)]
+pub(super) struct MountRetry {
+    service: DecodeService,
+    owner: u64,
+}
+
+impl MountRetry {
+    /// Lets the quarantined mounts this window reads from take work again,
+    /// as far as their stuck workers allow.
+    pub(super) fn request(&self) {
+        let _ = self.service.inbox.try_send(Message::Retry(self.owner));
+    }
+}
+
 impl Client {
+    pub fn retry(&self) -> MountRetry {
+        MountRetry {
+            service: self.service.clone(),
+            owner: self.owner,
+        }
+    }
+
     pub fn now(&self) -> Duration {
         self.service.start.elapsed()
     }
@@ -620,6 +699,12 @@ impl Decoded {
 
 impl DecodeService {
     pub fn shared(cx: &mut App, limits: Limits) -> Self {
+        Self::start(cx, limits, MountPolicy::default())
+    }
+
+    /// The process-wide service, started under `limits` and `policy` if no
+    /// window has started it yet.
+    pub fn start(cx: &mut App, limits: Limits, policy: MountPolicy) -> Self {
         if let Some(service) = cx.try_global::<Self>() {
             return service.clone();
         }
@@ -642,22 +727,28 @@ impl DecodeService {
                     tiles: HashMap::new(),
                     thumbnails: HashMap::new(),
                     inbox: replies.clone(),
+                    reads: HashMap::new(),
                 };
+                let mut watched = HashMap::<Attempt, Watched>::new();
                 let mut dispatched_at = Duration::ZERO;
-                while let Ok(message) = next_message(
-                    &messages,
-                    &executor,
-                    scheduler.wake_after(dispatched_at),
-                    start,
-                )
-                .await
-                {
+                loop {
+                    // Reads in flight are looked at every `poll` while any
+                    // could be stuck, besides when a job becomes eligible.
+                    let watchdog = (!watched.is_empty()).then(|| start.elapsed() + policy.poll);
+                    let wake = [scheduler.wake_after(dispatched_at), watchdog]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                    let Ok(message) = next_message(&messages, &executor, wake, start).await else {
+                        break;
+                    };
                     match message {
                         Message::Open(owner, reply) => {
                             notices.windows.insert(owner, reply);
                         }
                         Message::Close(owner) => {
                             notices.windows.remove(&owner);
+                            notices.reads.remove(&owner);
                             notices.hints.close(owner);
                             notices.tiles.retain(|(id, _), _| *id != owner);
                             notices.thumbnails.retain(|(id, _), _| *id != owner);
@@ -687,20 +778,25 @@ impl DecodeService {
                             let bytes = source.pyramid().grid().sprite_bytes();
                             notices.tiles.insert((owner, resource.clone()), reply);
                             let read = source.tile_read(key);
+                            let device = read.map_or(Device::Memory, |read| {
+                                if read.serial {
+                                    Device::Serial(read.volume)
+                                } else {
+                                    Device::Local(read.volume)
+                                }
+                            });
+                            let guard = source.read_guard();
                             let work = Work {
-                                data: Arc::new(move |cancelled: Arc<AtomicBool>| {
-                                    let sprite = source
-                                        .decode_sprite(key, &cancelled)
-                                        .map_err(DecodeFailure::Page)?;
-                                    Ok((Pixels::Tile(Arc::new(render_image(sprite))), bytes))
-                                }) as Worker,
-                                device: read.map_or(Device::Memory, |read| {
-                                    if read.serial {
-                                        Device::Serial(read.volume)
-                                    } else {
-                                        Device::Local(read.volume)
-                                    }
-                                }),
+                                data: Worker::new(
+                                    guard,
+                                    Arc::new(move |cancelled: Arc<AtomicBool>| {
+                                        let sprite = source
+                                            .decode_sprite(key, &cancelled)
+                                            .map_err(DecodeFailure::Page)?;
+                                        Ok((Pixels::Tile(Arc::new(render_image(sprite))), bytes))
+                                    }),
+                                ),
+                                device,
                                 service: u32::from(read.is_some()),
                                 cpu: 1,
                                 bytes: Bytes {
@@ -750,35 +846,91 @@ impl DecodeService {
                             notices.thumbnails.remove(&(owner, resource));
                         }
                         Message::Complete(completion) => {
+                            watched.remove(&completion.attempt);
                             complete(&mut scheduler, &mut notices, *completion, start.elapsed());
+                        }
+                        Message::Retry(owner) => {
+                            // A mount that is still stuck stays closed: its demand is
+                            // refused with the notice again, so the result needs no report.
+                            for device in notices.reads.get(&owner).into_iter().flatten() {
+                                let _reopened = scheduler.retry_device(*device);
+                            }
                         }
                         Message::Wake => {}
                     }
+                    quarantine_stuck_reads(
+                        &mut scheduler,
+                        &mut notices,
+                        &mut watched,
+                        policy,
+                        Instant::now(),
+                    );
                     loop {
                         dispatched_at = start.elapsed();
                         let Some(work) = scheduler.dispatch(dispatched_at) else {
                             break;
                         };
+                        let Dispatch {
+                            key,
+                            attempt,
+                            data,
+                            bytes,
+                            cancelled,
+                            ..
+                        } = work;
+                        let guard = data.guard.clone();
+                        if let Some(guard) = &guard {
+                            watched.insert(
+                                attempt,
+                                Watched {
+                                    guard: Arc::clone(guard),
+                                    cancelled: Arc::clone(&cancelled),
+                                    cancelled_at: None,
+                                },
+                            );
+                        }
                         let inbox = replies.clone();
-                        executor
-                            .spawn(async move {
-                                let result = if work.cancelled.load(Ordering::Acquire) {
-                                    Err(DecodeFailure::Page("Decode cancelled".into()))
-                                } else {
-                                    (work.data)(work.cancelled)
-                                };
+                        let finish: Arc<dyn Fn(WorkerResult) + Send + Sync> =
+                            Arc::new(move |result| {
                                 if let Some(inbox) = inbox.upgrade() {
                                     let _ = inbox.try_send(Message::Complete(Box::new(
                                         WorkerCompletion {
-                                            attempt: work.attempt,
-                                            key: work.key,
-                                            bytes: work.bytes,
+                                            attempt,
+                                            key: key.clone(),
+                                            bytes,
                                             result,
                                         },
                                     )));
                                 }
-                            })
-                            .detach();
+                            });
+                        let refused = Arc::clone(&finish);
+                        let run = move || {
+                            let result = if cancelled.load(Ordering::Acquire) {
+                                Err(DecodeFailure::Page("Decode cancelled".into()))
+                            } else {
+                                (data.run)(cancelled)
+                            };
+                            finish(result);
+                        };
+                        if guard.is_some() {
+                            // A read that never returns keeps its thread for good, so
+                            // it must not be one the executor's pool, or this actor, needs.
+                            if let Err(error) = std::thread::Builder::new()
+                                .name("lt-mount-read".into())
+                                .spawn(run)
+                            {
+                                refused(Err(DecodeFailure::Page(format!(
+                                    "Could not start a read — {error}"
+                                ))));
+                            }
+                        } else {
+                            executor.spawn(async move { run() }).detach();
+                        }
+                    }
+                    while let Some((key, subscribers)) = scheduler.reject_quarantined() {
+                        for id in subscribers {
+                            notices.notify(id, key.clone(), Err(DecodeFailure::Blocked));
+                        }
                     }
                     while let Some((key, subscribers)) = scheduler
                         .reject_pinned(dispatched_at, |key| matches!(key, ResourceKey::Page(_)))
@@ -831,8 +983,76 @@ impl DecodeService {
     }
 }
 
-type Worker = Arc<dyn Fn(Arc<AtomicBool>) -> Result<(Pixels, u64), DecodeFailure> + Send + Sync>;
+type WorkerResult = Result<(Pixels, u64), DecodeFailure>;
+
+/// What a worker thread runs, and what a watchdog may ask of its reads.
+#[derive(Clone)]
+struct Worker {
+    /// Reports the reads the work makes, if its mount can stop answering them.
+    guard: Option<Arc<dyn ReadGuard>>,
+    run: Arc<dyn Fn(Arc<AtomicBool>) -> WorkerResult + Send + Sync>,
+}
+
+impl Worker {
+    fn new(
+        guard: Option<Arc<dyn ReadGuard>>,
+        run: Arc<dyn Fn(Arc<AtomicBool>) -> WorkerResult + Send + Sync>,
+    ) -> Self {
+        Self { guard, run }
+    }
+}
+
 type Table = Scheduler<ResourceKey, Worker, Pixels>;
+
+/// An execution whose reads a watchdog follows until it returns or its
+/// mount is quarantined.
+struct Watched {
+    guard: Arc<dyn ReadGuard>,
+    cancelled: Arc<AtomicBool>,
+    /// When the service first saw the demand cancelled.
+    cancelled_at: Option<Instant>,
+}
+
+/// Quarantines the mount of every execution stuck in a read: one still
+/// reading `cancel_grace` after its demand was cancelled, or `stall_limit`
+/// into a read the reader still waits on. The scheduler frees the stuck
+/// worker's slots and fails its subscribers, who are told so at once, along
+/// with the demand that waits on the mount.
+fn quarantine_stuck_reads(
+    scheduler: &mut Table,
+    notices: &mut Notices,
+    watched: &mut HashMap<Attempt, Watched>,
+    policy: MountPolicy,
+    now: Instant,
+) {
+    let stuck: Vec<Attempt> = watched
+        .iter_mut()
+        .filter_map(|(attempt, watch)| {
+            if watch.cancelled_at.is_none() && watch.cancelled.load(Ordering::Acquire) {
+                watch.cancelled_at = Some(now);
+            }
+            let reading = watch.guard.stalled_for(now)?;
+            let stuck = match watch.cancelled_at {
+                Some(at) => now.saturating_duration_since(at) >= policy.cancel_grace,
+                None => reading >= policy.stall_limit,
+            };
+            stuck.then_some(*attempt)
+        })
+        .collect();
+    for attempt in stuck {
+        let Some(watch) = watched.remove(&attempt) else {
+            continue;
+        };
+        // Later reads of the book fail at once, and the stuck read's bytes
+        // are discarded when it returns.
+        watch.guard.abandon();
+        if let Some(blocked) = scheduler.quarantine(attempt) {
+            for id in blocked.subscribers {
+                notices.notify(id, blocked.key.clone(), Err(DecodeFailure::Blocked));
+            }
+        }
+    }
+}
 
 async fn next_message(
     messages: &Receiver<Message>,
@@ -853,7 +1073,7 @@ async fn next_message(
 
 fn subscribe(scheduler: &mut Table, notices: &mut Notices, id: Subscriber, jobs: Vec<Fetch>) {
     for Fetch {
-        job: DecodeJob { key, work },
+        job: DecodeJob { key, work, guard },
         demand,
     } in jobs
     {
@@ -865,12 +1085,15 @@ fn subscribe(scheduler: &mut Table, notices: &mut Notices, id: Subscriber, jobs:
             bytes,
         } = work;
         let work = Work {
-            data: Arc::new(move |cancelled| {
-                data(cancelled).map(|output| {
-                    let (decoded, bytes) = Decoded::new(output);
-                    (Pixels::Page(Box::new(decoded)), bytes)
-                })
-            }) as Worker,
+            data: Worker::new(
+                guard,
+                Arc::new(move |cancelled| {
+                    data(cancelled).map(|output| {
+                        let (decoded, bytes) = Decoded::new(output);
+                        (Pixels::Page(Box::new(decoded)), bytes)
+                    })
+                }),
+            ),
             device,
             service,
             cpu,
@@ -937,6 +1160,7 @@ fn complete(
         Some(DecodeFailure::Credit { error, .. } | DecodeFailure::Page(error)) => {
             DecodeFailure::Page(error)
         }
+        Some(DecodeFailure::Blocked) => DecodeFailure::Blocked,
         None => DecodeFailure::Page("Decode exceeded its byte lease".into()),
     });
     for id in completed.subscribers {
@@ -954,6 +1178,13 @@ fn admit(
 ) {
     if !scheduler.is_current(id) {
         return;
+    }
+    if work.device != Device::Memory {
+        notices
+            .reads
+            .entry(id.owner)
+            .or_default()
+            .insert(work.device);
     }
     if let ResourceKey::Page(page) = &key
         && let Some(hint) = notices.hints.pages.get_mut(page)
@@ -1066,6 +1297,8 @@ struct Notices {
     tiles: HashMap<(u64, ResourceKey), Sender<TilePixels>>,
     thumbnails: HashMap<(u64, ResourceKey), Sender<ThumbnailReply>>,
     inbox: WeakSender<Message>,
+    /// The read buckets each window has asked for, which a retry reopens.
+    reads: HashMap<u64, HashSet<Device>>,
 }
 
 impl Notices {
@@ -1115,6 +1348,9 @@ impl Notices {
 }
 
 #[cfg(test)]
+mod quarantine_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1132,6 +1368,7 @@ mod tests {
             tiles: HashMap::new(),
             thumbnails: HashMap::new(),
             inbox: inbox.downgrade(),
+            reads: HashMap::new(),
         };
         scheduler.advance(a);
         scheduler.advance(b);
@@ -1165,7 +1402,10 @@ mod tests {
                     distance: 0,
                 },
                 Work {
-                    data: Arc::new(|_| unreachable!("the test controls completion")),
+                    data: Worker::new(
+                        None,
+                        Arc::new(|_| unreachable!("the test controls completion")),
+                    ),
                     device: Device::Local(0),
                     service: 0,
                     cpu: 1,
@@ -1288,6 +1528,7 @@ mod tests {
             tiles: HashMap::new(),
             thumbnails: HashMap::new(),
             inbox: inbox.downgrade(),
+            reads: HashMap::new(),
         };
         scheduler.advance(a);
         scheduler.advance(b);
@@ -1334,9 +1575,12 @@ mod tests {
                     distance: 0,
                 },
                 Work {
-                    data: Arc::new(|_| -> Result<(Pixels, u64), DecodeFailure> {
-                        unreachable!("the test controls completion")
-                    }) as Worker,
+                    data: Worker::new(
+                        None,
+                        Arc::new(|_| -> Result<(Pixels, u64), DecodeFailure> {
+                            unreachable!("the test controls completion")
+                        }),
+                    ),
                     device: Device::Serial(0),
                     service: 0,
                     cpu: 1,

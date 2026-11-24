@@ -224,17 +224,19 @@ the Windows captures of #19 (replayed under #80).
   identity are treated as one.
 - **Verified cold NVMe.** `drop_caches` was not available and residency was not checked.
 - **NeeView on a share:** needs the Windows captures of #19 (and the replay of #80).
-- **Wiring the quarantine into the reader.** `lt-ui`'s decode loop does not yet watch for a stuck read, call
-  `quarantine`, or fail the returned subscribers; that file is being changed by #33. The pieces it needs are
-  here: `ReadWatch`/`WatchedSource` in `lt-source`, `Scheduler::quarantine` in `lt-sched`, and
-  `BookError::is_mount_blocked`: #98. Until then the reader's behaviour on a stuck mount is unchanged.
+- **What the reader's quarantine does not watch.** Opening a book and finishing its listing read the mount before
+  any decode runs, outside the decode service; a mount that is dead at that moment holds the open until it
+  answers, and the window can still be closed or replaced. Folder pages and archives read through their own
+  workers and have no read guard. The stall limit is a choice, not a measurement: a wanted page's read may wait
+  5 s before the mount is called blocked (a slow link must not read as a dead one), against the 250 ms grace after
+  a cancel; both are `MountPolicy` fields, with the 50 ms poll.
 - **Repeats.** 12 distinct pages per fixture, not 50 cold repeats.
 
 ## Follow-ups
 
 | Owner | Item | Closes when |
 | --- | --- | --- |
-| `lt-ui` after #33 | #98: watch each serial worker's `ReadWatch`, quarantine a stuck mount, fail its subscribers with a "retry / open elsewhere" notice, reopen the source for a retry | the scenario in `blocked.rs` passes through the reader's own loop |
+| ~~`lt-ui` after #33~~ | #98, done: every watched worker (a ZIP or image on a network mount) runs on a thread of its own; the decode service polls its `ReadGuard` and quarantines a stuck mount, fails its subscribers and queued demand with a "retry / open elsewhere" notice, and `book.reload` retries it and reopens the book through a fresh watch | the scenario in `blocked.rs` passes through the reader's own loop: `lt-app`'s `a_mount_that_stops_answering_is_quarantined_and_a_retry_recovers` |
 | Windows | #99: run this report against an SMB share and a UNC path; verify `seek_class` and the Windows quarantine behaviour | the shaped and real SMB rows agree or the model is corrected |
 | Reader | Keep directory prefetch ahead of a jump for million-entry archives | the cold 1M row meets 1.5 s whenever the book has been open for 3 s |
 | Maintainer | Decide the remote ZIP cancel row (≤ 65 ms at 512 KiB reads, or ≤ 50 ms at 128 KiB reads with a matching decoder buffer) | PLAN §12 states it |

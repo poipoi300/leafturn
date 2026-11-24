@@ -153,6 +153,7 @@ impl ThumbnailSource for BookThumbnails {
         });
         let stored = self.cache.clone().map(|cache| (cache, self.reader.clone()));
         let still = self.policy.clone();
+        let guard = decode.read_guard();
         let data: ThumbnailWork = Arc::new(move |cancelled: Arc<AtomicBool>| {
             let stored = stored.as_ref().and_then(|(cache, reader)| {
                 let locator = reader.locator(page)?;
@@ -174,6 +175,7 @@ impl ThumbnailSource for BookThumbnails {
         Ok(ThumbnailJob {
             key,
             work: work(data, &source, (device, device), scale),
+            guard,
         })
     }
 }

@@ -51,7 +51,8 @@ mod viewport;
 
 pub use decode::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    Quality, ScheduledBook, Shown, StartPage, ThumbnailJob, ThumbnailKey, ThumbnailWork,
+    MOUNT_BLOCKED_NOTICE, MountPolicy, Quality, ScheduledBook, Shown, StartPage, ThumbnailJob,
+    ThumbnailKey, ThumbnailWork,
 };
 pub use thumbnails::ThumbnailSource;
 
@@ -762,6 +763,8 @@ pub struct ReaderView {
     /// Clears the notice when its time is up. Dropping it cancels the clear.
     notice_timer: Option<Task<()>>,
     scheduled: bool,
+    /// Reopens the mounts the book reads from, when the user retries.
+    mount_retry: Option<decode::MountRetry>,
     fallback: Option<LoadedFrame>,
     detailed: bool,
     frames: FrameConfig,
@@ -959,6 +962,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> Self {
         let client = decode::DecodeService::shared(cx, limits).client();
+        let retry = client.retry();
         let mut view = Self::with_runner(
             title,
             options.clone(),
@@ -976,7 +980,27 @@ impl ReaderView {
             },
         );
         view.scheduled = true;
+        view.mount_retry = Some(retry);
         view
+    }
+
+    /// Starts the shared still-image decode service under `limits` and
+    /// `policy`, unless a window already has. Windows that open later share it.
+    pub fn start_decode_service(
+        cx: &mut gpui_kit::App,
+        limits: lt_sched::still::Limits,
+        policy: MountPolicy,
+    ) {
+        decode::DecodeService::start(cx, limits, policy);
+    }
+
+    /// Retries the mounts this reader's book reads from: one that stopped
+    /// answering and was quarantined takes work again, so a book opened anew
+    /// reads through it. A mount that is still stuck keeps refusing its demand.
+    pub fn retry_blocked_mounts(&self) {
+        if let Some(retry) = &self.mount_retry {
+            retry.request();
+        }
     }
 
     fn with_runner<F: std::future::Future<Output = ()> + Send + 'static>(
@@ -1052,6 +1076,7 @@ impl ReaderView {
             notice_serial: 0,
             notice_timer: None,
             scheduled: false,
+            mount_retry: None,
             fallback: None,
             detailed: false,
             frames,
