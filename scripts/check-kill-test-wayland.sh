@@ -28,7 +28,9 @@ default_border normal 1
 swaybg_command -
 output HEADLESS-1 mode 960x720 scale 1
 CONF
-allow=(PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime")
+# A home of its own keeps the app's library and settings out of the user's.
+mkdir -m 700 "$runtime/home"
+allow=(PATH="$PATH" HOME="$runtime/home" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime")
 env -i "${allow[@]}" WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_LIBINPUT_NO_DEVICES=1 \
     sway -c "$runtime/sway.conf" > "$out/sway.log" 2>&1 &
 sway_pid=$!
@@ -104,6 +106,7 @@ for archive in cbz cbr; do
         sleep 0.02
     done
     process_env=$(tr '\0' '\n' < "/proc/$app_pid/environ")
+    grep -Fx "HOME=$runtime/home" <<< "$process_env"
     grep -Fx "XDG_RUNTIME_DIR=$runtime" <<< "$process_env"
     grep -Fx "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" <<< "$process_env"
     if grep -Eq '^(DISPLAY|NIRI_SOCKET|DBUS_SESSION_BUS_ADDRESS|XAUTHORITY)=' <<< "$process_env"; then
