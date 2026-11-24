@@ -92,6 +92,7 @@ impl ThumbnailSource for TestThumbnails {
         let short = slot == ALWAYS_SHORT || (slot == NEEDS_CREDIT && input < 64);
         let width = u32::try_from(slot % 200).unwrap() + 1;
         Ok(ThumbnailJob {
+            guard: None,
             key: ThumbnailKey {
                 page: DecodeKey {
                     source: RootLocator {

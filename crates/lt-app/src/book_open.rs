@@ -34,6 +34,8 @@ mod close;
 mod flow;
 mod history;
 mod palette;
+#[cfg(test)]
+mod quarantine_tests;
 pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 

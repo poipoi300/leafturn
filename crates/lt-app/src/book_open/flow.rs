@@ -273,7 +273,14 @@ impl ReaderLaunch {
         // An action runs while its window is borrowed, so the window is
         // replaced once the action has returned.
         let launch = self.clone();
-        cx.defer(move |cx| Self::report(launch.replace_with(opening, window, cx)));
+        cx.defer(move |cx| {
+            // A mount that stopped answering takes work again for the book
+            // opened anew, which reads through a source of its own.
+            if let Err(error) = window.update(cx, |reader, _, _| reader.retry_blocked_mounts()) {
+                eprintln!("Could not retry the book's mount — {error}");
+            }
+            Self::report(launch.replace_with(opening, window, cx));
+        });
     }
 
     /// `book.close`: closes the active window's book, or stops it opening,

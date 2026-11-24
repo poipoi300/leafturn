@@ -234,6 +234,17 @@ impl PageDecode {
         }
     }
 
+    /// What a watchdog sees of this page's reads, when they cost round trips
+    /// and so can stop answering: a ZIP on a network mount, whose reads share
+    /// one serial bucket. Other pages have none. A book opened again has a
+    /// fresh guard.
+    pub fn read_guard(&self) -> Option<Arc<dyn lt_core::read_guard::ReadGuard>> {
+        match &self.input {
+            Input::Zip { source, .. } => source.read_guard(),
+            Input::Archive { .. } | Input::Folder { .. } | Input::Loose(_) => None,
+        }
+    }
+
     /// Validates this capability against the filesystem before a cache hit
     /// or a decode can be used.
     ///

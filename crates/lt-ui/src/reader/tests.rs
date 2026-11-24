@@ -1793,6 +1793,7 @@ impl ScheduledBook for ScheduledTestBook {
         let detail =
             (index > 0 || self.listing_error || self.refuse_detail) && quality == Quality::Preview;
         Ok(DecodeJob {
+            guard: None,
             key: DecodeKey {
                 source: lt_core::locator::RootLocator {
                     path: "virtual book".into(),
@@ -3825,6 +3826,7 @@ impl ScheduledBook for TiledBook {
         use lt_sched::still::{Bytes, Device, Work};
 
         Ok(DecodeJob {
+            guard: None,
             key: DecodeKey {
                 source: lt_core::locator::RootLocator {
                     path: "tiled book".into(),
@@ -6022,6 +6024,7 @@ mod auto_canvas {
                 Quality::Detail => ((48, 64), LIGHT),
             };
             Ok(DecodeJob {
+                guard: None,
                 key: DecodeKey {
                     source: lt_core::locator::RootLocator {
                         path: "refined book".into(),

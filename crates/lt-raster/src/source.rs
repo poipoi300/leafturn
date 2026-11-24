@@ -5,7 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use lt_core::pyramid::{Pyramid, TileGrid, TileKey};
+use lt_core::{
+    pyramid::{Pyramid, TileGrid, TileKey},
+    read_guard::ReadGuard,
+};
 use lt_format_api::RegionChunks;
 
 use crate::image::Bgra8Image;
@@ -23,6 +26,12 @@ pub trait SpriteSource: Send + Sync {
 
     /// Read and scratch reservations for a source-backed tile.
     fn tile_read(&self, _key: TileKey) -> Option<TileRead> {
+        None
+    }
+
+    /// What a watchdog sees of the reads behind source-backed tiles, if a
+    /// mount can stop answering them.
+    fn read_guard(&self) -> Option<Arc<dyn ReadGuard>> {
         None
     }
 
@@ -95,6 +104,7 @@ pub struct RegionSprites {
     read: TileRead,
     chunks: Option<RegionChunks>,
     decode: Box<DecodeRegion>,
+    guard: Option<Arc<dyn ReadGuard>>,
 }
 
 type DecodeRegion =
@@ -121,7 +131,16 @@ impl RegionSprites {
             read,
             chunks,
             decode,
+            guard: None,
         }
+    }
+
+    /// Reports the reads behind the tiles to `guard`, so a watchdog can tell
+    /// a tile stuck in a mount from one busy decoding.
+    #[must_use]
+    pub fn with_guard(mut self, guard: Option<Arc<dyn ReadGuard>>) -> Self {
+        self.guard = guard;
+        self
     }
 
     fn preview_covers(&self, key: TileKey) -> bool {
@@ -176,6 +195,10 @@ impl SpriteSource for RegionSprites {
 
     fn tile_read(&self, key: TileKey) -> Option<TileRead> {
         (!self.preview_covers(key)).then_some(self.read)
+    }
+
+    fn read_guard(&self) -> Option<Arc<dyn ReadGuard>> {
+        self.guard.clone()
     }
 
     fn decode_sprite(
@@ -652,5 +675,46 @@ mod decoded_tests {
         let unchanged = LevelSprites::from_rgba(2, 1, vec![100, 50, 0, 255, 10, 20, 30, 128], 0);
         assert_eq!(unchanged.pyramid().width(), 2);
         assert_eq!(unchanged.level(0).pixel(1, 0), [30, 20, 10, 128]);
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Never;
+
+    impl ReadGuard for Never {
+        fn stalled_for(&self, _: Instant) -> Option<Duration> {
+            None
+        }
+
+        fn abandon(&self) {}
+    }
+
+    fn lazy() -> RegionSprites {
+        RegionSprites::new(
+            (64, 64),
+            (64, 64),
+            Bgra8Image::from_raw(1, 1, vec![0; 4]),
+            0,
+            TileRead {
+                input: 1,
+                scratch: 1,
+                volume: 0,
+                serial: true,
+            },
+            None,
+            Box::new(|_, _, _| Ok(Vec::new())),
+        )
+    }
+
+    #[test]
+    fn source_backed_tiles_name_the_guard_of_their_reads() {
+        assert!(lazy().read_guard().is_none());
+        let guard: Arc<dyn ReadGuard> = Arc::new(Never);
+        let guarded = lazy().with_guard(Some(Arc::clone(&guard)));
+        assert!(Arc::ptr_eq(&guarded.read_guard().unwrap(), &guard));
     }
 }
