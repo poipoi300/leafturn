@@ -6,7 +6,7 @@ use super::StoreError;
 
 // "LTLB", in SQLite's big-endian application ID field.
 const APPLICATION_ID: u32 = 0x4c54_4c42;
-const MIGRATIONS: &[&str] = &[include_str!("v1.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("v1.sql"), include_str!("v2.sql")];
 
 pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
     let mut connection = Connection::open_with_flags(

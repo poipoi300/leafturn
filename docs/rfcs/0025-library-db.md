@@ -5,7 +5,7 @@ Issue [#25](https://github.com/poipoi300/leafturn/issues/25) establishes the
 A folder or archive book can leave history, appear in several bookmark
 folders, or be temporarily unreachable and still have one reading memory.
 
-## Version 1
+## Version 1 and version 2
 
 The catalog owns the SQLite connection and serializes writes in immediate
 transactions. Setting memory and changing history membership can commit
@@ -17,6 +17,19 @@ from independent rows. Library state lives outside the decode cache.
 | `book` | Allocated, non-reused integer ID. The resolution and native path are independent of optional reading memory and its observation time. |
 | `book_origin` | Canonical imported key, its first exact spelling, and the book it resolves to. Multiple imported keys can reference the same book. |
 | `history` | At most one membership per book, ordered by its last access descending and then book ID ascending. Removing membership leaves the book and memory available. |
+| `bookmark` | Version 2. At most one membership per book with the time it was made, ordered newest first and then by book ID ascending. Removing membership leaves the book, its memory and its history available, and a bookmark needs neither. |
+
+Version 2 adds `bookmark` for the Reading MVP's `cmd.ToggleBookmark`
+([#42](https://github.com/poipoi300/leafturn/issues/42)). A bookmark is a
+membership of the same book record that history and reading memory use, so a
+book that is recent and bookmarked has one memory, and the saved page survives
+turning either membership off. Setting a bookmark that exists keeps the time it
+was first made. A relink that merges two books keeps one bookmark with the
+older time and drops the merged-away book's row, as it does for history. The
+table holds no folder, parent or order: Phase 2's bookmark library adds those
+in a later migration, and may then allow a book in several folders as this
+RFC's opening describes. The version 1 to version 2 upgrade only creates the
+table, after the snapshot of an upgrade described below.
 
 Access and memory times are signed integer counts of 100 ns intervals since
 the Unix epoch. Observation time governs a memory merge independently of
