@@ -4,6 +4,7 @@ use lt_core::book_setting::{
 };
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
+use lt_theme::ThemeType;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
@@ -18,6 +19,8 @@ const DEFAULT: &str = "BookSettingDefault";
 const POLICY: &str = "BookSettingPolicy";
 const VIEW: &str = "View";
 const VIEW_SOURCE: &str = "neeview-46.3-view-config";
+const THEME: &str = "Theme";
+const THEME_SOURCE: &str = "neeview-46.3-theme-config";
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
 
@@ -88,6 +91,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     let policy: PolicyValues =
         read_table(document.remove(POLICY), POLICY, POLICY_SOURCE, &mut issues);
     let view: ViewValues = read_table(document.remove(VIEW), VIEW, VIEW_SOURCE, &mut issues);
+    let theme: ThemeValues = read_table(document.remove(THEME), THEME, THEME_SOURCE, &mut issues);
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -107,6 +111,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         default_book: default.0,
         book_policy: policy.0,
         view_transforms: view.0,
+        theme: theme.theme_type,
     })
 }
 
@@ -142,6 +147,15 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             Value::Table(write_table(
                 ViewValues(settings.view_transforms),
                 VIEW_SOURCE,
+            )?),
+        ),
+        (
+            THEME.into(),
+            Value::Table(write_table(
+                ThemeValues {
+                    theme_type: settings.theme,
+                },
+                THEME_SOURCE,
             )?),
         ),
     ]);
@@ -492,4 +506,18 @@ enum AutoRotatePolicyDef {
     FitToViewArea,
     ToLandscape,
     ToPortrait,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ThemeValues {
+    #[serde(rename = "ThemeType", with = "ThemeTypeDef")]
+    theme_type: ThemeType,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ThemeType")]
+enum ThemeTypeDef {
+    System,
+    Light,
+    Dark,
 }

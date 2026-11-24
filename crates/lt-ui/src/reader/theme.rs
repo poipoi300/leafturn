@@ -8,12 +8,13 @@ use std::{
 
 use async_channel::{Receiver, Sender};
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, ParentElement as _, Pixels, Role, StatefulInteractiveElement as _,
-    Styled as _, Task, Toggled, Window, div, px, rgba,
+    AnyView, App, AppContext as _, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Task, Toggled, Window,
+    WindowAppearance, div, px, rgba, svg,
 };
 use lt_command::{Argument, Background, CommandId, Invocation};
-use lt_theme::{BackgroundMode, ColorToken, ReaderTheme, ThemeSet};
+use lt_theme::{BackgroundMode, ColorToken, ReaderTheme, ThemeSet, ThemeType};
 use notify::{Event, EventKind, RecursiveMode, Watcher as _};
 
 use super::ReaderView;
@@ -37,6 +38,9 @@ pub(super) mod alpha {
 /// Initial theme for a reader window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ThemeSource {
+    /// The light or dark built-in that matches the OS appearance, following
+    /// its changes.
+    System,
     /// Soft neutral light built-in.
     Light,
     /// Neutral slate dark built-in.
@@ -48,38 +52,94 @@ pub enum ThemeSource {
     Safe,
 }
 
+impl From<ThemeType> for ThemeSource {
+    fn from(theme: ThemeType) -> Self {
+        match theme {
+            ThemeType::System => Self::System,
+            ThemeType::Light => Self::Light,
+            ThemeType::Dark => Self::Dark,
+        }
+    }
+}
+
+/// The reader's user chose a persistable theme from the toolbar or with `T`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeTypeChanged(pub ThemeType);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
+    System,
     Light,
     Dark,
     File,
     Safe,
 }
 
+impl Choice {
+    /// The `Theme.ThemeType` this choice persists as, if any.
+    fn theme_type(self) -> Option<ThemeType> {
+        match self {
+            Self::System => Some(ThemeType::System),
+            Self::Light => Some(ThemeType::Light),
+            Self::Dark => Some(ThemeType::Dark),
+            Self::File | Self::Safe => None,
+        }
+    }
+
+    /// The accessible name, which is also the start of the tooltip.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::System => "System theme",
+            Self::Light => "Light theme",
+            Self::Dark => "Dark theme",
+            Self::File => "Theme file",
+            Self::Safe => "Safe theme",
+        }
+    }
+}
+
+/// The toolbar's theme choices in `T` order. File appears with a theme file.
+const SEGMENTS: [(Choice, &[u8]); 4] = [
+    (
+        Choice::System,
+        include_bytes!("../../data/icons/system.svg"),
+    ),
+    (Choice::Light, include_bytes!("../../data/icons/light.svg")),
+    (Choice::Dark, include_bytes!("../../data/icons/dark.svg")),
+    (Choice::File, include_bytes!("../../data/icons/file.svg")),
+];
+
 static BUILT_INS: LazyLock<ThemeSet> = LazyLock::new(|| {
     ThemeSet::load(include_bytes!("../../data/reader-themes.json"))
         .expect("bundled reader themes are validated")
 });
 
-fn built_in(choice: Choice) -> Option<ReaderTheme> {
+fn built_in(choice: Choice, os_dark: bool) -> Option<ReaderTheme> {
     let index = match choice {
         Choice::Light => 0,
         Choice::Dark => 1,
+        Choice::System => usize::from(os_dark),
         Choice::Safe => 2,
         Choice::File => return None,
     };
     Some(BUILT_INS.variants()[index].clone())
 }
 
+fn is_dark(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
 #[derive(Clone, Copy)]
-enum Control {
-    Theme(Choice),
-    ThemedCanvas,
+enum Canvas {
+    Themed,
     Background(Background),
 }
 
 struct Button {
-    control: Control,
+    canvas: Canvas,
     label: &'static str,
     focus: FocusHandle,
 }
@@ -89,36 +149,38 @@ pub(super) struct Appearance {
     pub background: BackgroundMode,
     pub diagnostic: Option<String>,
     pub choice: Choice,
+    /// Whether the OS currently prefers a dark appearance.
+    os_dark: bool,
     file: Option<PathBuf>,
     watch: Option<Task<()>>,
-    theme_buttons: [Button; 3],
+    theme_focus: [FocusHandle; 4],
     canvas_buttons: [Button; 3],
 }
 
 impl Appearance {
-    pub fn new(cx: &mut Context<ReaderView>) -> Self {
-        let button = |label, control| Button {
-            control,
+    pub fn new(window: &Window, cx: &mut Context<ReaderView>) -> Self {
+        let focus = || cx.focus_handle().tab_stop(true);
+        let theme_focus = [focus(), focus(), focus(), focus()];
+        let button = |label, canvas| Button {
+            canvas,
             label,
-            focus: cx.focus_handle().tab_stop(true),
+            focus: focus(),
         };
+        let canvas_buttons = [
+            button("Match theme", Canvas::Themed),
+            button("Black", Canvas::Background(Background::Black)),
+            button("White", Canvas::Background(Background::White)),
+        ];
         Self {
-            theme: built_in(Choice::Dark).expect("dark is bundled"),
+            theme: built_in(Choice::Dark, false).expect("dark is bundled"),
             background: BackgroundMode::Themed,
             diagnostic: None,
             choice: Choice::Dark,
+            os_dark: is_dark(window.appearance()),
             file: None,
             watch: None,
-            theme_buttons: [
-                button("Light", Control::Theme(Choice::Light)),
-                button("Dark", Control::Theme(Choice::Dark)),
-                button("File", Control::Theme(Choice::File)),
-            ],
-            canvas_buttons: [
-                button("Match theme", Control::ThemedCanvas),
-                button("Black", Control::Background(Background::Black)),
-                button("White", Control::Background(Background::White)),
-            ],
+            theme_focus,
+            canvas_buttons,
         }
     }
 
@@ -129,6 +191,7 @@ impl Appearance {
         cx: &mut Context<ReaderView>,
     ) {
         let choice = match source {
+            ThemeSource::System => Choice::System,
             ThemeSource::Light => Choice::Light,
             ThemeSource::Dark => Choice::Dark,
             ThemeSource::Safe => Choice::Safe,
@@ -140,20 +203,68 @@ impl Appearance {
         self.select(choice, window, cx);
     }
 
+    /// The source that reopens the current choice, as when a book is replaced.
+    pub fn source(&self) -> ThemeSource {
+        match self.choice {
+            Choice::System => ThemeSource::System,
+            Choice::Light => ThemeSource::Light,
+            Choice::Dark => ThemeSource::Dark,
+            Choice::Safe => ThemeSource::Safe,
+            Choice::File => ThemeSource::File(self.file.clone().expect("File has a theme file")),
+        }
+    }
+
+    /// The watched theme file `T` can return to, whichever choice is active.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// Offers a theme file in the toggle without selecting it.
+    pub fn attach_file(&mut self, path: PathBuf, cx: &mut Context<ReaderView>) {
+        self.file = Some(path);
+        cx.notify();
+    }
+
+    /// Moves to the next toolbar choice, as `T` does. Safe mode starts over.
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<ReaderView>) {
         let next = match self.choice {
+            Choice::System => Choice::Light,
             Choice::Light => Choice::Dark,
             Choice::Dark if self.file.is_some() => Choice::File,
-            Choice::Dark | Choice::File | Choice::Safe => Choice::Light,
+            Choice::Dark | Choice::File | Choice::Safe => Choice::System,
         };
-        self.select(next, window, cx);
+        self.choose(next, window, cx);
+    }
+
+    /// Applies a user's choice and reports a new persistable one.
+    fn choose(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<ReaderView>) {
+        if choice == self.choice {
+            return;
+        }
+        self.select(choice, window, cx);
+        if let Some(theme) = choice.theme_type() {
+            cx.emit(ThemeTypeChanged(theme));
+        }
+    }
+
+    /// Records the OS appearance and restyles a reader that follows it.
+    pub fn follow_os(&mut self, appearance: WindowAppearance, cx: &mut Context<ReaderView>) {
+        if is_dark(appearance) == self.os_dark {
+            return;
+        }
+        self.os_dark = !self.os_dark;
+        if self.choice == Choice::System {
+            self.theme = built_in(Choice::System, self.os_dark).expect("system is bundled");
+        }
+        // The System tooltip names the OS appearance under any choice.
+        cx.notify();
     }
 
     fn select(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<ReaderView>) {
         self.watch = None;
         self.choice = choice;
         self.diagnostic = None;
-        if let Some(theme) = built_in(choice) {
+        if let Some(theme) = built_in(choice, self.os_dark) {
             self.theme = theme;
             if choice == Choice::Safe {
                 self.background = BackgroundMode::Themed;
@@ -214,22 +325,28 @@ impl Appearance {
         cx: &Context<ReaderView>,
     ) -> Div {
         let ink = self.foreground();
-        // The full toolbar must fit the File button, Safe theme heading and Filename order.
+        // The full toolbar must fit the File icon, Safe theme heading and Filename order.
         let compact = width < px(800.0);
-        let mut theme = group(
-            "theme-controls",
-            if self.choice == Choice::Safe {
-                "Safe theme"
-            } else {
-                "Theme"
-            },
-            !compact,
-        );
-        for button in &self.theme_buttons {
-            if !matches!(button.control, Control::Theme(Choice::File)) || self.file.is_some() {
-                theme = theme.child(button.render(self, ink, cx));
+        // Safe mode checks no theme, so the wide toolbar names it instead.
+        let safe = self.choice == Choice::Safe;
+        let mut theme = if safe {
+            group("theme-controls", Choice::Safe.name(), !compact)
+        } else {
+            group("theme-controls", "Theme", false)
+        };
+        let mut track = div()
+            .flex()
+            .items_center()
+            .p(px(1.0))
+            .rounded_lg()
+            .border_1()
+            .border_color(ink.opacity(alpha::RULE));
+        for (index, (choice, _)) in SEGMENTS.iter().enumerate() {
+            if *choice != Choice::File || self.file.is_some() {
+                track = track.child(self.segment(index, cx));
             }
         }
+        theme = theme.child(track);
         let mut canvas = group("canvas-controls", "Canvas", !compact)
             .border_l_1()
             .border_color(ink.opacity(alpha::RULE))
@@ -277,6 +394,110 @@ impl Appearance {
             toolbar
         }
     }
+
+    /// The themed tooltip view for a theme choice.
+    pub(super) fn tip(&self, choice: Choice) -> Tip {
+        Tip {
+            text: self.tooltip(choice).into(),
+            ink: self.foreground(),
+            surface: self.surface(),
+        }
+    }
+
+    /// The tooltip text for a theme choice.
+    pub(super) fn tooltip(&self, choice: Choice) -> String {
+        match (choice, &self.file) {
+            (Choice::System, _) => {
+                let now = if self.os_dark { "dark" } else { "light" };
+                format!("System theme · Follows the OS, now {now}")
+            }
+            (Choice::File, Some(path)) => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                format!("Theme file · {}", name.to_string_lossy())
+            }
+            _ => choice.name().to_owned(),
+        }
+    }
+
+    /// One icon of the theme toggle. A checked choice is an ink tile with a
+    /// surface icon; focus and hover draw a ring one pixel outside the tile.
+    pub(super) fn segment(&self, index: usize, cx: &Context<ReaderView>) -> Stateful<Div> {
+        let (choice, icon) = SEGMENTS[index];
+        let checked = self.choice == choice;
+        let ink = self.foreground();
+        let surface = self.surface();
+        let tip = self.tip(choice);
+        let segment = div()
+            .id(choice.name())
+            .track_focus(&self.theme_focus[index])
+            .role(Role::Button)
+            .aria_label(choice.name())
+            .aria_toggled(if checked {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .tooltip(tooltip(tip))
+            .cursor(CursorStyle::PointingHand)
+            .size(px(30.0))
+            .p(px(1.0))
+            .rounded(px(7.0))
+            .border_2()
+            .border_color(ink.opacity(0.0))
+            .hover(move |style| style.border_color(ink.opacity(alpha::HOVER_BORDER)))
+            .focus_visible(move |style| style.border_color(ink))
+            .on_click(cx.listener(move |reader, _: &ClickEvent, window, cx| {
+                reader.appearance.choose(choice, window, cx);
+            }))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .bg(ink.opacity(if checked { 1.0 } else { 0.0 }))
+                    .child(svg().data(icon).size(px(16.0)).text_color(if checked {
+                        surface
+                    } else {
+                        ink
+                    })),
+            );
+        if choice == Choice::System {
+            segment.aria_description("Follows the OS light or dark appearance")
+        } else {
+            segment
+        }
+    }
+}
+
+/// Builds a tooltip view for GPUI to show on hover.
+pub(super) fn tooltip(tip: Tip) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| cx.new(|_| tip.clone()).into()
+}
+
+#[derive(Clone)]
+pub(super) struct Tip {
+    pub(super) text: SharedString,
+    ink: Hsla,
+    surface: Hsla,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .mt_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(self.ink.opacity(alpha::RULE))
+            .bg(self.surface)
+            .shadow_md()
+            .text_color(self.ink)
+            .text_size(px(12.0))
+            .child(self.text.clone())
+    }
 }
 
 /// A resolved straight-alpha sRGB token as a GPUI colour.
@@ -291,7 +512,7 @@ fn canvas_mode(color: Background) -> BackgroundMode {
     }
 }
 
-fn group(id: &'static str, label: &'static str, show_heading: bool) -> gpui_kit::Stateful<Div> {
+fn group(id: &'static str, label: &'static str, show_heading: bool) -> Stateful<Div> {
     let group = div()
         .id(id)
         .role(Role::Group)
@@ -313,17 +534,14 @@ impl Button {
         appearance: &Appearance,
         ink: Hsla,
         cx: &Context<ReaderView>,
-    ) -> impl gpui_kit::IntoElement {
-        let control = self.control;
-        let (selected, label) = match control {
-            Control::Theme(choice) => {
-                (appearance.choice == choice, format!("{} theme", self.label))
-            }
-            Control::ThemedCanvas => (
+    ) -> impl IntoElement {
+        let canvas = self.canvas;
+        let (selected, label) = match canvas {
+            Canvas::Themed => (
                 appearance.background == BackgroundMode::Themed,
                 "Match the canvas to the theme".to_owned(),
             ),
-            Control::Background(color) => (
+            Canvas::Background(color) => (
                 appearance.background == canvas_mode(color),
                 format!("{} canvas", self.label),
             ),
@@ -349,13 +567,12 @@ impl Button {
             .hover(move |style| style.border_color(ink.opacity(alpha::HOVER_BORDER)))
             .focus_visible(move |style| style.border_color(ink))
             .on_click(
-                cx.listener(move |reader, _: &ClickEvent, window, cx| match control {
-                    Control::Theme(choice) => reader.appearance.select(choice, window, cx),
-                    Control::ThemedCanvas => {
+                cx.listener(move |reader, _: &ClickEvent, _, cx| match canvas {
+                    Canvas::Themed => {
                         reader.appearance.background = BackgroundMode::Themed;
                         cx.notify();
                     }
-                    Control::Background(color) => {
+                    Canvas::Background(color) => {
                         let command = CommandId::SetBackground
                             .spec()
                             .invocation(Some(Argument::Background(color)))
@@ -380,8 +597,13 @@ impl Button {
 
 #[cfg(test)]
 impl Appearance {
-    pub(super) fn light_focus(&self) -> &FocusHandle {
-        &self.theme_buttons[0].focus
+    /// The focus handle of a theme toggle choice.
+    pub(super) fn theme_focus(&self, choice: Choice) -> &FocusHandle {
+        let index = SEGMENTS
+            .iter()
+            .position(|(segment, _)| *segment == choice)
+            .expect("a toolbar choice");
+        &self.theme_focus[index]
     }
 }
 
@@ -467,7 +689,7 @@ pub(super) mod chrome_contrast {
     ];
 
     pub(in crate::reader) fn theme(choice: Choice) -> ReaderTheme {
-        built_in(choice).expect("bundled theme")
+        built_in(choice, false).expect("bundled theme")
     }
 
     /// Source-over in gamma sRGB, as the GPU paints these layers.
@@ -527,6 +749,14 @@ pub(super) mod chrome_contrast {
                         );
                     }
                 }
+                // WCAG 1.4.11: the checked theme tile against the surface,
+                // and its surface-coloured icon against the tile.
+                let tile = over(ink, 1.0, surface);
+                let ratio = contrast(tile, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{choice:?} {mode:?}: checked theme tile is {ratio:.2}:1, needs 3:1"
+                );
             }
         }
     }

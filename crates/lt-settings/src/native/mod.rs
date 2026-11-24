@@ -7,6 +7,7 @@ use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy},
     view_transform::TransformPreferences,
 };
+use lt_theme::ThemeType;
 
 pub use schema::{DecodeError, EncodeError, SettingIssue};
 pub use store::{LoadError, LoadOutcome, SaveError, SettingsFile, UnreadableSettings};
@@ -23,6 +24,8 @@ pub struct NativeSettings {
     pub book_policy: BookSettingPolicy,
     /// Rotation, flip and retention preferences shared by books.
     pub view_transforms: TransformPreferences,
+    /// The reader theme, or the OS appearance it follows.
+    pub theme: ThemeType,
 }
 
 impl NativeSettings {

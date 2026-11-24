@@ -12,6 +12,7 @@ use lt_settings::native::{
     DecodeError, LoadError, LoadOutcome, NativeSettings, SaveError, SettingIssue, SettingsFile,
     UnreadableSettings,
 };
+use lt_theme::ThemeType;
 use toml::{Table, Value};
 
 const VERSION: &str = "schema_version = 1\n";
@@ -63,6 +64,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
 
     let expected = NativeSettings {
         view_transforms: TransformPreferences::default(),
+        theme: ThemeType::Dark,
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -438,5 +440,83 @@ fn native_view_rejects_invalid_snap_on_load_and_save() {
         source: DecodeError::Validation(issues),
         ..
     })) if matches!(&issues[..], [SettingIssue::InvalidValue { table: "View", .. }]))
+    );
+}
+
+#[test]
+fn native_theme_type_keeps_the_neeview_default_and_spellings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    fs::write(&path, VERSION).unwrap();
+    assert_eq!(file.load().unwrap().settings().theme, ThemeType::Dark);
+
+    for (theme, spelling) in [
+        (ThemeType::System, Some("System")),
+        (ThemeType::Light, Some("Light")),
+        (ThemeType::Dark, None),
+    ] {
+        let settings = NativeSettings {
+            theme,
+            ..NativeSettings::default()
+        };
+        file.save(&settings).unwrap();
+        let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        let table = document["Theme"].as_table().unwrap();
+        assert_eq!(
+            table["default_source"].as_str(),
+            Some("neeview-46.3-theme-config")
+        );
+        assert_eq!(table.get("ThemeType").and_then(Value::as_str), spelling);
+        assert_eq!(file.load().unwrap().settings(), &settings);
+    }
+
+    // Without a previous copy, a rejected value fails the load.
+    fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    let theme = |body: &str| {
+        fs::write(
+            &path,
+            format!("{VERSION}[Theme]\ndefault_source = 'neeview-46.3-theme-config'\n{body}"),
+        )
+        .unwrap();
+        file.load()
+    };
+    for (body, issue) in [
+        (
+            "ThemeType = 'HighContrast'\n",
+            "unknown variant `HighContrast`",
+        ),
+        (
+            "ThemeType = 'Custom.mine.json'\n",
+            "unknown variant `Custom.mine.json`",
+        ),
+        ("ThemeType = 'dark'\n", "unknown variant `dark`"),
+    ] {
+        let Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) = theme(body)
+        else {
+            panic!("{body} loaded");
+        };
+        assert!(
+            matches!(&issues[..], [SettingIssue::InvalidValue { table: "Theme", reason }] if reason.contains(issue)),
+            "{issues:?}"
+        );
+    }
+    let Err(LoadError::Primary(UnreadableSettings::Decode {
+        source: DecodeError::Validation(issues),
+        ..
+    })) = theme("PanelColor = 'Light'\nCustomThemeFolder = 'themes'\n")
+    else {
+        panic!("retired and unsupported theme keys loaded");
+    };
+    let issues = issues.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(
+        issues,
+        [
+            "unknown setting Theme.CustomThemeFolder",
+            "retired setting Theme.PanelColor"
+        ]
     );
 }

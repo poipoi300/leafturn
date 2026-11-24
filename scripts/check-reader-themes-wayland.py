@@ -26,6 +26,10 @@ PAPER = bytes.fromhex("ffedca")
 # Chrome surfaces, sampled inside the open page list.
 SURFACE = {DARK: bytes.fromhex("1d2023"), LIGHT: bytes.fromhex("f3f4f6")}
 NAME = {DARK: "dark", LIGHT: "light", SAFE: "safe"}
+# T cycles the toolbar's theme choices. Without a desktop portal the private
+# sway reports a light OS appearance, so System paints the light canvas.
+NEXT = {"system": "light", "light": "dark", "dark": "system"}
+CANVAS = {"system": LIGHT, "light": LIGHT, "dark": DARK}
 # Page list geometry in logical pixels: the panel width, and the middle of its
 # second row below the toolbar and heading.
 LIST_WIDTH = 296
@@ -211,45 +215,57 @@ def main() -> None:
                     verify_isolation(reader, binary, env)
                     wait_canvas(env, DARK)
                     until(lambda: read_pixel(env, width // 2, 155) == PAPER, "page did not appear")
-                    # Tab gives the same real keyboard focus ring in both goldens.
+                    # Tab gives the same real keyboard focus ring, on System, in each golden.
                     driver.press_chord("tab")
 
-                    def capture(view: str, color: bytes) -> None:
-                        screenshot = args.output / view / f"{NAME[color]}.png"
+                    def capture(view: str, name: str) -> None:
+                        screenshot = args.output / view / f"{name}.png"
                         screenshot.parent.mkdir(exist_ok=True)
                         settle(env)
                         subprocess.run(["grim", "-o", "HEADLESS-1", str(screenshot)], env=env, check=True)
                         if args.goldens:
                             verify_golden(args.goldens / view / screenshot.name, screenshot)
 
+                    state = "dark"
+
+                    def cycle() -> float | None:
+                        """Press T and return its latency when the canvas changes."""
+                        nonlocal state
+                        previous, state = CANVAS[state], NEXT[state]
+                        if CANVAS[state] == previous:
+                            # System to Light repaints only the toggle.
+                            key(driver, "t")
+                            return None
+                        return measure(lambda: key(driver, "t"), CANVAS[state], env)
+
+                    capture("reader-themes", "dark")
+                    for _ in ("system", "light"):
+                        cycle()
+                        capture("reader-themes", state)
                     switch = []
-                    for color in (DARK, LIGHT):
-                        if color == LIGHT:
-                            measure(lambda: key(driver, "t"), color, env)
-                        capture("reader-themes", color)
-                    for index in range(args.samples):
-                        color = DARK if index % 2 == 0 else LIGHT
-                        switch.append(measure(lambda: key(driver, "t"), color, env))
-                    current = LIGHT if args.samples % 2 == 0 else DARK
+                    while len(switch) < args.samples:
+                        if (latency := cycle()) is not None:
+                            switch.append(latency)
+                    current = CANVAS[state]
                     show_row_states(driver, env, width, height, SURFACE[current])
-                    capture("page-list", current)
+                    capture("page-list", NAME[current])
                     other = DARK if current == LIGHT else LIGHT
-                    key(driver, "t")
-                    wait_canvas(env, other)
+                    while CANVAS[state] == current:
+                        cycle()
                     until(
                         lambda: read_pixel(env, width - 20, height - 20) == SURFACE[other],
                         "page list did not change theme",
                     )
                     # T is keyboard input, after which GPUI paints no hover until the pointer moves.
                     driver.move(width - LIST_WIDTH // 2 + 1, SECOND_ROW)
-                    capture("page-list", other)
+                    capture("page-list", NAME[other])
                     driver.move(0, height - 1)
                 with process([binary, str(BOOK), "--safe-theme"], env, args.output / "safe.log") as reader:
                     verify_isolation(reader, binary, env)
                     until(lambda: read_pixel(env, width // 2, 155) == PAPER, "safe page did not appear")
                     wait_canvas(env, SAFE)
                     show_row_states(driver, env, width, height, SAFE)
-                    capture("page-list", SAFE)
+                    capture("page-list", NAME[SAFE])
             if not args.samples:
                 return
             theme = runtime / "reader.json5"

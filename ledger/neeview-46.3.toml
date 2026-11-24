@@ -9012,8 +9012,8 @@ source = "NeeView/Config/ThemeConfig.cs"
 tier = "P1"
 owner = "lt-theme"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Theme.ThemeType` (ThemeSource) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new(NeeView.ThemeType.Dark)`."
-tests = []
+expected = "`Config.Theme.ThemeType` (ThemeSource) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new(NeeView.ThemeType.Dark)`. Native settings.toml and the toolbar toggle offer System, Light and Dark with NeeView's Dark default. The monochrome, high-contrast and custom themes, UserSetting.json import and nv.Config remain."
+tests = ["test:lt-settings::native_theme_type_keeps_the_neeview_default_and_spellings", "test:lt-ui::theme_toggle_offers_system_light_and_dark_with_accessible_names", "test:lt-ui::system_theme_follows_os_appearance_changes"]
 
 [rows.defaults]
 default_expr = "new(NeeView.ThemeType.Dark)"
@@ -9023,7 +9023,6 @@ type = "ThemeSource"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Theme.ThemeString"

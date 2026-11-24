@@ -16,6 +16,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `BookSettingDefault` | Configured template for opening books | `neeview-46.3-book-setting-config` |
 | `BookSettingPolicy` | Per-field source for a book being opened | `neeview-46.3-book-setting-policy-config` |
 | `View` | Rotation and flip preferences | `neeview-46.3-view-config` |
+| `Theme` | Reader theme choice | `neeview-46.3-theme-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -56,6 +57,18 @@ finite, non-negative seconds, and `PageMoveType` accepts `Scroll` and `Fade`.
 The baselines are NeeView 46.3's: the view centre, no retention,
 `CenterOrDirectionDependent` on both axes, ratio 1, `LockUntilResized`, 0.2 s
 scrolls and instant page changes.
+
+[#93](https://github.com/poipoi300/leafturn/issues/93) adds the optional
+`Theme` table, which also keeps version 1 files readable. `ThemeType` takes
+`System`, `Light` or `Dark`, NeeView 46.3's spellings, and defaults to `Dark`
+as upstream does. `System` follows the OS light or dark appearance while the
+reader runs. NeeView's `DarkMonochrome`, `LightMonochrome`, `HighContrast`
+and `Custom.<file>` values have no Leafturn theme yet, so they fail validation
+like any other unknown value. `CustomThemeFolder` is an unknown key and
+`PanelColor` a retired one. The reader writes the table when the toolbar
+toggle or `T` selects one of the three themes. Safe mode and `--theme-file`
+are session choices and are never written. A `--theme`, `--theme-file` or
+`--safe-theme` argument overrides the saved value for that session.
 
 At the settings boundary for opening a book, pass the resolved template, current
 values, optional remembered book values and the recursion hint to
