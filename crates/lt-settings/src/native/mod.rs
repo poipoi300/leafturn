@@ -2,7 +2,7 @@
 
 pub mod catalog;
 mod schema;
-mod store;
+pub(crate) mod store;
 
 use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy},

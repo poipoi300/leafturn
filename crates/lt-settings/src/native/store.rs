@@ -157,37 +157,97 @@ impl SettingsFile {
     /// recovery from the previous copy.
     pub fn save(&self, settings: &NativeSettings) -> Result<(), SaveError> {
         let text = schema::encode(settings)?;
-        let dir = parent(&self.path);
-        fs::create_dir_all(dir).map_err(|error| write_error(dir, error))?;
-        let lock_path = sibling(&self.path, ".lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|error| write_error(&lock_path, error))?;
-        lock.lock()
-            .map_err(|error| write_error(&lock_path, error))?;
-
-        let next = self.stage_save(dir, &text)?;
-        replace(next, &self.path)
+        save_text(&self.path, &self.previous, &text, |path| {
+            Ok(read(path)?.map(|(bytes, _)| bytes))
+        })
+        .map_err(SaveError::from)
     }
 
+    #[cfg(test)]
     fn stage_save(&self, dir: &Path, text: &str) -> Result<NamedTempFile, SaveError> {
-        let primary = read(&self.path)?;
-        if primary.is_none() {
-            // Refuse to write over an unreadable profile even when only its
-            // previous copy remains.
-            read(&self.previous)?;
-        }
-        let next = stage(dir, text.as_bytes()).map_err(|error| write_error(&self.path, error))?;
-        if let Some((bytes, _)) = primary {
-            let previous =
-                stage(dir, &bytes).map_err(|error| write_error(&self.previous, error))?;
-            replace(previous, &self.previous)?;
-        }
-        Ok(next)
+        stage_save(&self.path, &self.previous, dir, text, |path| {
+            Ok(read(path)?.map(|(bytes, _)| bytes))
+        })
+        .map_err(SaveError::from)
     }
+}
+
+/// A filesystem step of a save that failed.
+#[derive(Debug)]
+pub(crate) struct WriteFailure {
+    pub path: PathBuf,
+    pub source: io::Error,
+}
+
+/// Why [`save_text`] did not save.
+#[derive(Debug)]
+pub(crate) enum SaveFailure<E> {
+    /// The existing primary, or its previous copy, cannot be read back.
+    Unreadable(E),
+    /// The filesystem refused a step.
+    Write(WriteFailure),
+}
+
+impl From<SaveFailure<UnreadableSettings>> for SaveError {
+    fn from(failure: SaveFailure<UnreadableSettings>) -> Self {
+        match failure {
+            SaveFailure::Unreadable(error) => Self::Unreadable(error),
+            SaveFailure::Write(WriteFailure { path, source }) => Self::Write { path, source },
+        }
+    }
+}
+
+/// Saves `text` as `path` under an exclusive lock beside it, moving the
+/// readable primary to `previous` first. `read_back` returns a file's bytes
+/// if it exists and loads; a primary that does not load, or a missing one
+/// whose previous copy does not, is left for the user to correct.
+pub(crate) fn save_text<E>(
+    path: &Path,
+    previous: &Path,
+    text: &str,
+    read_back: impl Fn(&Path) -> Result<Option<Vec<u8>>, E>,
+) -> Result<(), SaveFailure<E>> {
+    let dir = parent(path);
+    fs::create_dir_all(dir).map_err(|error| write_failure(dir, error))?;
+    let lock_path = sibling(path, ".lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| write_failure(&lock_path, error))?;
+    lock.lock()
+        .map_err(|error| write_failure(&lock_path, error))?;
+    let next = stage_save(path, previous, dir, text, read_back)?;
+    replace(next, path).map_err(SaveFailure::Write)
+}
+
+fn stage_save<E>(
+    path: &Path,
+    previous: &Path,
+    dir: &Path,
+    text: &str,
+    read_back: impl Fn(&Path) -> Result<Option<Vec<u8>>, E>,
+) -> Result<NamedTempFile, SaveFailure<E>> {
+    let primary = read_back(path).map_err(SaveFailure::Unreadable)?;
+    if primary.is_none() {
+        // Refuse to write over an unreadable profile even when only its
+        // previous copy remains.
+        read_back(previous).map_err(SaveFailure::Unreadable)?;
+    }
+    let next = stage(dir, text.as_bytes()).map_err(|error| write_failure(path, error))?;
+    if let Some(bytes) = primary {
+        let staged = stage(dir, &bytes).map_err(|error| write_failure(previous, error))?;
+        replace(staged, previous).map_err(SaveFailure::Write)?;
+    }
+    Ok(next)
+}
+
+fn write_failure<E>(path: &Path, source: io::Error) -> SaveFailure<E> {
+    SaveFailure::Write(WriteFailure {
+        path: path.into(),
+        source,
+    })
 }
 
 fn parent(path: &Path) -> &Path {
@@ -196,7 +256,7 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(suffix);
     name.into()
@@ -224,13 +284,6 @@ fn read(path: &Path) -> Result<Option<(Vec<u8>, NativeSettings)>, UnreadableSett
     Ok(Some((bytes, settings)))
 }
 
-fn write_error(path: &Path, source: io::Error) -> SaveError {
-    SaveError::Write {
-        path: path.into(),
-        source,
-    }
-}
-
 fn stage(dir: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     let mut file = NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
@@ -238,15 +291,19 @@ fn stage(dir: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     Ok(file)
 }
 
-fn replace(file: NamedTempFile, destination: &Path) -> Result<(), SaveError> {
+fn replace(file: NamedTempFile, destination: &Path) -> Result<(), WriteFailure> {
+    let failure = |path: &Path, source| WriteFailure {
+        path: path.into(),
+        source,
+    };
     file.persist(destination)
-        .map_err(|error| write_error(destination, error.error))?;
+        .map_err(|error| failure(destination, error.error))?;
     // The previous file's directory entry must be durable before the
     // primary is replaced. Windows does not expose directory sync via File.
     #[cfg(unix)]
     fs::File::open(parent(destination))
         .and_then(|directory| directory.sync_all())
-        .map_err(|error| write_error(parent(destination), error))?;
+        .map_err(|error| failure(parent(destination), error))?;
     Ok(())
 }
 

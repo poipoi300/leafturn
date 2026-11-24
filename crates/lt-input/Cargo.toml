@@ -9,6 +9,7 @@ publish.workspace = true
 lt-command = { path = "../lt-command", version = "0.1.0" }
 lt-core.workspace = true
 thiserror = "2"
+toml = "1.1.2"
 
 [lints]
 workspace = true

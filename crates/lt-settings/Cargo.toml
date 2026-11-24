@@ -14,7 +14,9 @@ flate2 = "1.1"
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }
 lt-json = { version = "0.1.0", path = "../lt-json" }
 lt-catalog = { version = "0.1.0", path = "../lt-catalog" }
+lt-command = { version = "0.1.0", path = "../lt-command" }
 lt-core = { version = "0.1.0", path = "../lt-core" }
+lt-input = { version = "0.1.0", path = "../lt-input" }
 lt-theme = { version = "0.1.0", path = "../lt-theme" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
