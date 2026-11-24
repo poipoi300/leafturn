@@ -19,7 +19,8 @@ pub enum Page {
     Book,
     /// Where each book value comes from when a book opens.
     Opening,
-    /// Rotation, zoom, start position, motion and the loading placeholder.
+    /// Rotation, zoom, start position, motion, the loading placeholder and the
+    /// filmstrip.
     View,
 }
 
@@ -49,8 +50,8 @@ impl Page {
                  last used, and Continue keeps the previous book's value."
             }
             Self::View => {
-                "Rotation, zoom, start position, motion and the loading placeholder, shared by \
-                 every book."
+                "Rotation, zoom, start position, motion, the loading placeholder and the \
+                 filmstrip, shared by every book."
             }
         }
     }
@@ -124,6 +125,8 @@ pub enum Unit {
     Percent,
     /// A plain ratio, to two places.
     Ratio,
+    /// Whole logical pixels.
+    Pixels,
 }
 
 impl Range {
@@ -154,6 +157,7 @@ impl Range {
             Unit::Degrees => format!("{value:.0}°"),
             Unit::Percent => format!("{:.0}%", value * 100.0),
             Unit::Ratio => format!("{value:.2}"),
+            Unit::Pixels => format!("{value:.0} px"),
         }
     }
 }
@@ -857,6 +861,18 @@ static SETTINGS: &[Setting] = &[
         "Placeholder style",
         "How the loading placeholder looks. Never hides it, as turning it off does.",
         Control::Choice(LOADING_STYLE),
+    ),
+    setting(
+        Page::View,
+        "FilmStrip.ImageWidth",
+        "Filmstrip thumbnail size",
+        "The side of the square each filmstrip thumbnail fits in.",
+        Control::Number(Range {
+            min: 32.0,
+            max: 512.0,
+            step: 8.0,
+            unit: Unit::Pixels,
+        }),
     ),
 ];
 

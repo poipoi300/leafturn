@@ -339,3 +339,85 @@ fn detached_decode_is_bounded_and_rejects_a_changed_source() {
         Err(BookError::Changed)
     ));
 }
+
+/// Every page, read through the reader and through the book, as the reader
+/// sees it: the name, the member, the root and the durable locator.
+fn read_through(book: &Book) -> Vec<(String, String, String)> {
+    let reader = book.page_reader();
+    (0..book.count())
+        .map(|index| {
+            let handle = book.order().request(index).unwrap().handle();
+            let page = reader.page_decode(handle).unwrap();
+            let direct = book
+                .page_decode(book.order().request(index).unwrap())
+                .unwrap();
+            assert_eq!(page.name(), direct.name());
+            assert_eq!(page.member(), direct.member());
+            assert_eq!(page.root(), direct.root());
+            assert_eq!(reader.locator(handle), book.locator(handle));
+            (
+                page.name().to_owned(),
+                format!("{:?}", page.member()),
+                format!("{:?}", reader.locator(handle).unwrap().occurrence.selector),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_page_reader_reads_its_own_generation_in_any_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sample.cbz");
+    fs::copy(sample("cbz"), &path).unwrap();
+    let folder = tmp.path().join("folder");
+    fs::create_dir_all(folder.join("chapter")).unwrap();
+    for file in ["page 10.png", "chapter/page 10.png", "page 2.png"] {
+        fs::write(folder.join(file), PNG).unwrap();
+    }
+    let options = FolderOptions {
+        recursion: FolderRecursion::On,
+        ..FolderOptions::default()
+    };
+    let books = [
+        Book::open_zip(
+            &path,
+            stills(),
+            &lt_format_host::book::ZipOptions::default(),
+        )
+        .unwrap(),
+        Book::open(&sample("cbz"), &mut archives(), stills()).unwrap(),
+        Book::open_folder(&folder, stills(), &options).unwrap(),
+    ];
+    let other = Book::open_folder(&folder, stills(), &options).unwrap();
+    let foreign = other.order().request(0).unwrap().handle();
+    for mut book in books {
+        let reader = book.page_reader();
+        let pages = read_through(&book);
+        // Repeated names stay distinct occurrences.
+        let selectors: std::collections::HashSet<_> = pages.iter().map(|page| &page.2).collect();
+        assert_eq!(selectors.len(), pages.len());
+        assert!(
+            pages
+                .iter()
+                .any(|page| pages.iter().filter(|other| other.0 == page.0).count() > 1),
+            "{pages:?}"
+        );
+        // A sort keeps the generation, so the earlier reader still reads
+        // every handle the new order holds.
+        book.sort(PageOrdering::FileName);
+        for index in 0..book.count() {
+            let handle = book.order().request(index).unwrap().handle();
+            assert_eq!(
+                reader.page_decode(handle).unwrap().name(),
+                book.page_decode(book.order().request(index).unwrap())
+                    .unwrap()
+                    .name()
+            );
+        }
+        assert!(matches!(
+            reader.page_decode(foreign),
+            Err(BookError::Changed)
+        ));
+        assert_eq!(reader.locator(foreign), None);
+    }
+}

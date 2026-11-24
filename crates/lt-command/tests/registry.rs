@@ -349,7 +349,10 @@ fn reading_command_roster_uses_unique_typed_ids() {
             can_bookmark: true,
             ..BookState::default()
         }),
-        window: Some(WindowState::default()),
+        window: Some(WindowState {
+            filmstrip_visible: true,
+            ..WindowState::default()
+        }),
         ..ReaderState::default()
     };
     let empty = ReaderState::default();
@@ -381,7 +384,9 @@ fn reading_command_roster_uses_unique_typed_ids() {
             spec.enabled(&empty),
             match spec.availability {
                 Availability::Always => Ok(()),
-                Availability::Window | Availability::Fullscreen => Err(DisabledReason::NoWindow),
+                Availability::Window | Availability::Fullscreen | Availability::Filmstrip => {
+                    Err(DisabledReason::NoWindow)
+                }
                 _ => Err(DisabledReason::NoBook),
             },
             "{dotted}"
@@ -843,5 +848,36 @@ fn bookmark_command_is_disabled_without_a_book() {
     assert_eq!(
         CommandId::from_dotted("bookmark.toggle"),
         Some(BookmarkToggle)
+    );
+}
+
+#[test]
+fn filmstrip_commands_report_the_strip_and_need_it_for_auto_hide() {
+    let state = |visible, hidden| ReaderState {
+        window: Some(WindowState {
+            filmstrip_visible: visible,
+            filmstrip_hidden: hidden,
+            ..WindowState::default()
+        }),
+        ..ReaderState::default()
+    };
+    let show = CommandId::ToggleFilmstrip.spec();
+    let hide = CommandId::ToggleHideFilmstrip.spec();
+    assert_eq!(show.availability, Availability::Window);
+    assert_eq!(hide.availability, Availability::Filmstrip);
+    // NeeView 46.3 hides the strip by default, and auto-hide waits for it.
+    assert_eq!(show.enabled(&state(false, false)), Ok(()));
+    assert_eq!(show.checked(&state(false, false)), Some(false));
+    assert_eq!(
+        hide.enabled(&state(false, false)),
+        Err(DisabledReason::NoFilmstrip)
+    );
+    assert_eq!(show.checked(&state(true, false)), Some(true));
+    assert_eq!(hide.enabled(&state(true, false)), Ok(()));
+    assert_eq!(hide.checked(&state(true, false)), Some(false));
+    assert_eq!(hide.checked(&state(true, true)), Some(true));
+    assert_eq!(
+        hide.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoWindow)
     );
 }

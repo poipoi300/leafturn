@@ -51,6 +51,7 @@ struct ReadState {
     options: ReaderOptions,
     sortable: bool,
     listing: Option<Arc<dyn PageListing>>,
+    thumbnails: Option<Arc<dyn super::ThumbnailSource>>,
     count: NonZeroUsize,
     anchor: FrameAnchor,
     direction: Turn,
@@ -95,6 +96,7 @@ impl ReadState {
             options,
             sortable,
             listing: book.listing(),
+            thumbnails: book.thumbnails(),
             count,
             anchor,
             direction: Turn::Next,
@@ -202,6 +204,7 @@ impl ReadState {
                     self.options.book.sort_mode = mode;
                     self.anchor = self.anchor.with_index(index);
                     self.listing = book.listing();
+                    self.thumbnails = book.thumbnails();
                     // Geometry and forecasts refer to the previous ordinals.
                     self.dimensions.clear();
                     self.predicted.clear();
@@ -537,6 +540,7 @@ impl ReadState {
             pages,
             sort_mode: self.sortable.then_some(self.options.book.sort_mode),
             listing: self.listing.clone(),
+            thumbnails: self.thumbnails.clone(),
             intent: Some(self.intent),
             answers: None,
             refinement,
@@ -638,6 +642,7 @@ pub(super) async fn run(
                         state.count = count;
                         state.anchor = state.anchor.with_index(index);
                         state.listing = book.listing();
+                        state.thumbnails = book.thumbnails();
                         state.dimensions.clear();
                         state.begin(&client, &book);
                         continue;

@@ -43,6 +43,23 @@ pub struct NativeSettings {
     pub loading_style: ShowMessageStyle,
     /// Whether reading memory and history are written.
     pub history: HistorySettings,
+    /// The filmstrip's thumbnail size.
+    pub film_strip: FilmStripSettings,
+}
+
+/// NeeView's `Config.FilmStrip`, narrowed to what the reader honours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilmStripSettings {
+    /// `FilmStrip.ImageWidth`: the side of the square each filmstrip
+    /// thumbnail fits in, in logical pixels, from 32 to 512.
+    pub image_width: f64,
+}
+
+impl Default for FilmStripSettings {
+    /// NeeView 46.3's `FilmStripConfig` initialiser.
+    fn default() -> Self {
+        Self { image_width: 96.0 }
+    }
 }
 
 /// NeeView's `Config.History`, narrowed to what the reader honours.
@@ -76,6 +93,7 @@ impl Default for NativeSettings {
             loading_page_visible: true,
             loading_style: ShowMessageStyle::default(),
             history: HistorySettings::default(),
+            film_strip: FilmStripSettings::default(),
         }
     }
 }

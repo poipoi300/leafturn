@@ -50,6 +50,7 @@ mod bookmark;
 mod remember;
 mod routing;
 mod session;
+mod thumbnails;
 use book_open::{Opening, ReaderLaunch};
 
 fn arguments() -> clap::Command {
@@ -693,6 +694,8 @@ struct ReaderBook {
     journal: Option<lt_catalog::journal::JournalHandle>,
     /// Where the window's reader last settled, for a reload.
     position: adjacent::Position,
+    /// The profile's thumbnail cache, if it opened.
+    thumbnails: Option<Arc<lt_catalog::thumbnails::ThumbnailCache>>,
 }
 
 impl ScheduledBook for ReaderBook {
@@ -717,6 +720,15 @@ impl ScheduledBook for ReaderBook {
 
     fn listing(&self) -> Option<Arc<dyn PageListing>> {
         Some(Arc::new(self.book.listing()))
+    }
+
+    fn thumbnails(&self) -> Option<Arc<dyn lt_ui::reader::ThumbnailSource>> {
+        Some(Arc::new(thumbnails::BookThumbnails {
+            reader: self.book.page_reader(),
+            policy: self.policy.clone(),
+            provider: Arc::clone(&self.provider),
+            cache: self.thumbnails.clone(),
+        }))
     }
 
     fn job(
@@ -1255,6 +1267,7 @@ mod tests {
             start: None,
             journal: None,
             position: adjacent::Position::default(),
+            thumbnails: None,
         }
     }
 

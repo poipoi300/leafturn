@@ -2016,6 +2016,7 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
                 answers: None,
                 sort_mode: None,
                 listing: None,
+                thumbnails: None,
                 refinement: false,
                 edge: None,
                 restated: false,

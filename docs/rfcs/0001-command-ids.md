@@ -192,6 +192,14 @@ through the same entry points as their shortcuts. Commands that nothing runs
 yet are listed as unavailable. The prompts add no `ArgumentKind` and change
 no parameter.
 
+[#46](https://github.com/poipoi300/leafturn/issues/46) gives
+`panel.filmstrip.toggle` and `panel.filmstrip.hide-toggle` their behaviour and
+keeps their IDs. The second gains a new availability, `Filmstrip`, which asks
+for a window whose filmstrip is shown and otherwise reports `NoFilmstrip`, as
+NeeView's `ToggleHideFilmStrip.CanExecute` returns `IsEnabled`. Both report
+their checked state from the reader's `filmstrip_visible` and
+`filmstrip_hidden`, and the palette now runs both.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |

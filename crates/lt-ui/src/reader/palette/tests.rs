@@ -381,6 +381,32 @@ fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
     assert_eq!(find(&mut window, "SetPageModeTwo").checked, Some(true));
     window.simulate_keystroke("escape");
 
+    // The filmstrip runs from the palette, and its auto-hide needs it shown.
+    let strip = find(&mut window, "ToggleVisibleFilmStrip");
+    assert_eq!(
+        (strip.id, strip.availability, strip.checked),
+        (CommandId::ToggleFilmstrip, Ok(()), Some(false))
+    );
+    retype(&mut window, "ToggleHideFilmStrip");
+    assert_eq!(
+        rows(&window).0[0].availability,
+        Err(Unavailable::Disabled(DisabledReason::NoFilmstrip))
+    );
+    retype(&mut window, "ToggleVisibleFilmStrip");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert!(window.read(|view, _| view.filmstrip.visible));
+    let hide = find(&mut window, "ToggleHideFilmStrip");
+    assert_eq!(
+        (hide.id, hide.availability),
+        (CommandId::ToggleHideFilmstrip, Ok(()))
+    );
+    retype(&mut window, "ToggleVisibleFilmStrip");
+    assert_eq!(rows(&window).0[0].checked, Some(true));
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert!(!window.read(|view, _| view.filmstrip.visible));
+
     // An enum value: the NeeView name starts the field at its value, the
     // arrows choose another, and a bad name is refused.
     find(&mut window, "SetBackgroundBlack");
@@ -831,6 +857,7 @@ fn every_reason_reads_as_its_own_sentence() {
         NoParent,
         CannotBookmark,
         AlreadyInFullscreenState,
+        NoFilmstrip,
     ]
     .map(Unavailable::Disabled)
     .into_iter()

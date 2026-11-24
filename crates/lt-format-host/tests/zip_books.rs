@@ -192,6 +192,7 @@ fn zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity() {
     assert!(book.select(1));
     let prefix = book.order().request(1).unwrap();
     let provisional = book.listing();
+    let early = book.page_reader();
     let saved = book.locator(prefix.handle()).unwrap();
     assert!(book.accepts_completion(prefix));
     assert_eq!(book.decode_request(prefix).unwrap().frame.shape.width, 64);
@@ -209,6 +210,18 @@ fn zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity() {
 
     let later = book.order().request(2).unwrap().handle();
     let complete = book.listing();
+    // The generation outlives the first rows, so a reader made from them
+    // refuses a page past them instead of reading it.
+    assert!(matches!(early.page_decode(later), Err(BookError::Changed)));
+    assert_eq!(early.locator(later), None);
+    assert_eq!(
+        early.page_decode(prefix.handle()).unwrap().name(),
+        "page 2.png"
+    );
+    assert_eq!(
+        book.page_reader().page_decode(later).unwrap().name(),
+        "page 2.png"
+    );
     assert_eq!(provisional.order().len(), 2);
     assert_eq!(
         provisional.label(prefix.handle()).as_deref(),

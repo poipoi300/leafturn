@@ -130,6 +130,8 @@ pub enum DisabledReason {
     CannotBookmark,
     /// The window already has the requested fullscreen state.
     AlreadyInFullscreenState,
+    /// The window's filmstrip is not enabled.
+    NoFilmstrip,
 }
 
 /// Requirement for a registered command to run.
@@ -141,6 +143,9 @@ pub enum Availability {
     Window,
     /// The target window must be able to change fullscreen state.
     Fullscreen,
+    /// The window's filmstrip must be enabled, as NeeView's
+    /// `ToggleHideFilmStrip` asks before it runs.
+    Filmstrip,
     /// A book must be open and ready.
     Book,
     /// A book must be ready with pages.
@@ -175,6 +180,13 @@ impl Availability {
         match self {
             Self::Always => return Ok(()),
             Self::Window => return state.window.as_ref().map(|_| ()).ok_or(Reason::NoWindow),
+            Self::Filmstrip => {
+                let window = state.window.ok_or(Reason::NoWindow)?;
+                return window
+                    .filmstrip_visible
+                    .then_some(())
+                    .ok_or(Reason::NoFilmstrip);
+            }
             Self::Fullscreen => {
                 let window = state.window.ok_or(Reason::NoWindow)?;
                 return match argument {
