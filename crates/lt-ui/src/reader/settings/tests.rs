@@ -832,6 +832,13 @@ fn canvas_black_and_white_use_the_configured_colours() {
         );
     });
     assert_eq!(canvas(&reader), [0x1C, 0x18, 0x14, 255]);
+    // Typing the saved colour again clears the refusal and shows the field
+    // as the file spells it.
+    type_colour(&mut window, "Background.BlackColor", "#1c1814");
+    window.simulate_keystroke("enter");
+    window.draw();
+    window.read(|view, _| assert_eq!(view.error, None));
+    assert_eq!(field(&window, "Background.BlackColor"), "#1C1814");
     // Leaving the field applies what it holds.
     type_colour(&mut window, "Background.BlackColor", "#101820");
     window.update(|_, window, _| window.activate_window());

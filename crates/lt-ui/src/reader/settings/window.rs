@@ -198,23 +198,15 @@ impl SettingsWindow {
         ];
         for (setting, field) in catalog::all().iter().zip(&hex) {
             let Some(field) = field else { continue };
-            subscriptions.push(
-                cx.subscribe(field, move |view, field, event: &InputEvent, cx| {
+            subscriptions.push(cx.subscribe_in(
+                field,
+                window,
+                move |view, field, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        let typed = field.read(cx).value().trim().to_ascii_uppercase();
-                        let value = if typed.starts_with('#') {
-                            typed
-                        } else {
-                            format!("#{typed}")
-                        };
-                        if SettingValue::Text(value.clone())
-                            != setting.value(view.model.read(cx).settings())
-                        {
-                            view.edit(setting, SettingValue::Text(value), cx);
-                        }
+                        view.commit_colour(setting, field, window, cx);
                     }
-                }),
-            );
+                },
+            ));
         }
         let theme = reader.read(cx).appearance.theme.clone();
         style_search(&theme, cx);
@@ -291,7 +283,7 @@ impl SettingsWindow {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.set_query("", cx);
-        self.reveal_focus(window);
+        self.reveal_focus(window, cx);
     }
 
     /// The settings a page shows: all of them, or those matching the search.
@@ -312,11 +304,16 @@ impl SettingsWindow {
         }
     }
 
-    /// Scrolls the row whose control or reset button has focus into view.
-    fn reveal_focus(&self, window: &Window) {
+    /// Scrolls the row whose control, colour field or reset button has focus
+    /// into view.
+    fn reveal_focus(&self, window: &Window, cx: &App) {
         let focused = self.visible(self.page).into_iter().position(|setting| {
             let position = index(setting);
-            self.controls[position].is_focused(window) || self.resets[position].is_focused(window)
+            self.controls[position].is_focused(window)
+                || self.resets[position].is_focused(window)
+                || self.hex[position]
+                    .as_ref()
+                    .is_some_and(|field| field.read(cx).focus_handle(cx).is_focused(window))
         });
         if let Some(row) = focused {
             self.scroll.scroll_to_item(row + 1);
@@ -345,6 +342,36 @@ impl SettingsWindow {
             .update(cx, |model, cx| model.edit(setting, value, cx))
             .err()
             .map(|issue| format!("{}: {issue}", setting.label));
+        cx.notify();
+    }
+
+    /// Applies a colour field's text. A spelling of the colour already saved
+    /// changes nothing but the field, which shows it as the file does, and
+    /// clears a refusal it corrects.
+    fn commit_colour(
+        &mut self,
+        setting: &'static Setting,
+        field: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = field.read(cx).value().trim().to_ascii_uppercase();
+        let value = if typed.starts_with('#') {
+            typed
+        } else {
+            format!("#{typed}")
+        };
+        let value = SettingValue::Text(value);
+        if value != setting.value(self.model.read(cx).settings()) {
+            self.edit(setting, value, cx);
+            return;
+        }
+        self.error = None;
+        if let SettingValue::Text(saved) = value
+            && *field.read(cx).value() != *saved
+        {
+            field.update(cx, |field, cx| field.set_value(saved, window, cx));
+        }
         cx.notify();
     }
 
@@ -381,7 +408,7 @@ impl SettingsWindow {
                 } else {
                     window.focus_next(cx);
                 }
-                self.reveal_focus(window);
+                self.reveal_focus(window, cx);
             }
             "enter" | "down" if searching && plain => self.go_to_found(window, cx),
             _ => return,
@@ -999,6 +1026,7 @@ impl SettingsWindow {
         let position = index(setting);
         let focus = &self.controls[position];
         let focused = focus.is_focused(window);
+        let known = presets.iter().any(|preset| *value == text(preset.value));
         let mut swatches = div()
             .id(("swatches", position))
             .track_focus(focus)
@@ -1007,6 +1035,14 @@ impl SettingsWindow {
             .flex()
             .flex_wrap()
             .gap_1()
+            .rounded_lg()
+            // With no preset checked, no chip can show the group's focus.
+            .border(px(RING))
+            .border_color(if focused && !known {
+                palette.ink
+            } else {
+                transparent_black()
+            })
             .on_key_down(cx.listener(move |view, event, _, cx| {
                 view.choice_key(setting, presets, event, cx);
             }));

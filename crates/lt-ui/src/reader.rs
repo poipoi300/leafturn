@@ -1067,7 +1067,7 @@ impl ReaderView {
         self.appearance.attach_file(path, cx);
     }
 
-    /// Dispatch a registered black or white canvas command.
+    /// Dispatch a registered command that selects the canvas.
     pub fn dispatch_background(&mut self, command: Invocation, cx: &mut Context<Self>) -> bool {
         let handled = self.appearance.run_background_command(command);
         if handled {

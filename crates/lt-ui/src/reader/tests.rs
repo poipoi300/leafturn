@@ -5882,7 +5882,7 @@ mod auto_canvas {
 
     /// In a reader: the top-left pixel of the first page, at the configured
     /// intensity, changed once each page settles and never during a move.
-    fn check_turns_and_moves() {
+    fn check_turns_and_moves(kind: PageMoveType) {
         let colors = [LIGHT, DARK, SATURATED, LIGHT];
         let mut app = TestApp::new();
         let options = ReaderOptions {
@@ -5893,7 +5893,7 @@ mod auto_canvas {
             },
             transforms: TransformPreferences {
                 page_move_duration: SECONDS,
-                page_move_type: PageMoveType::Scroll,
+                page_move_type: kind,
                 ..TransformPreferences::default()
             },
             ..ReaderOptions::default()
@@ -6106,10 +6106,44 @@ mod auto_canvas {
         assert_eq!(canvas(&window), preview);
     }
 
+    /// A sort that keeps the page on screen at another ordinal keeps its
+    /// colour: the page is the same, so it is not sampled again.
+    fn check_a_sort_keeps_the_page() {
+        let mut app = TestApp::new();
+        let mut window = open_sortable_reader(&mut app, BookSetting::default(), Arc::default());
+        window.simulate_keystroke("right");
+        window.update(|view, _, cx| {
+            assert!(view.dispatch_background(set_background(Background::Auto), cx));
+        });
+        settle(&mut app, &mut window);
+        let (samples, shown) = window.read(|view, _| {
+            assert!(view.detailed);
+            assert_eq!(indices(view), [1]);
+            (view.appearance.auto.samples, view.appearance.auto.shown())
+        });
+        assert!(shown.is_some());
+        window.update(|view, window, cx| {
+            assert!(view.dispatch_sort(sort_invocation(CommandId::SortPagesByName), window, cx));
+        });
+        settle(&mut app, &mut window);
+        window.read(|view, _| {
+            assert_eq!(view.sort_mode, Some(PageSortMode::FileName));
+            assert_eq!(indices(view), [0], "the same page, at a new ordinal");
+            assert_eq!(view.appearance.auto.samples, samples);
+            assert_eq!(view.appearance.auto.shown(), shown);
+        });
+        // A different page is sampled.
+        window.simulate_keystroke("right");
+        settle(&mut app, &mut window);
+        window.read(|view, _| assert_eq!(view.appearance.auto.samples, samples + 1));
+    }
+
     #[test]
     fn auto_canvas_follows_the_page_at_the_configured_intensity() {
         check_the_colour_and_its_clamp();
-        check_turns_and_moves();
+        check_turns_and_moves(PageMoveType::Scroll);
+        check_turns_and_moves(PageMoveType::Fade);
         check_refinement();
+        check_a_sort_keeps_the_page();
     }
 }

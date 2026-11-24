@@ -174,10 +174,19 @@ pub(super) struct AutoCanvas {
     shown: Option<[u8; 4]>,
     /// The last clamped colour and what it was computed from.
     memo: Cell<Option<(Memo, [u8; 4])>>,
+    /// How many times a page was sampled.
+    #[cfg(test)]
+    pub samples: usize,
 }
 
-/// A page by its index and the order that gave the index.
-pub(super) type PageKey = (usize, Option<lt_core::book_setting::PageSortMode>);
+/// Which page the canvas follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PageKey {
+    /// The listing's handle, which a sort does not change.
+    Listed(lt_core::page_order::PageHandle),
+    /// Without a listing, the index and the order that gave it.
+    Ordinal(usize, Option<lt_core::book_setting::PageSortMode>),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Memo {
@@ -201,6 +210,10 @@ impl AutoCanvas {
         }
         if self.sampled.is_none() {
             self.sampled = sample();
+            #[cfg(test)]
+            {
+                self.samples += 1;
+            }
         }
     }
 
@@ -268,7 +281,11 @@ impl super::ReaderView {
             .iter()
             .flatten()
             .find(|page| page.placement.index == first);
-        self.appearance.auto.follow((first, self.sort_mode), || {
+        let key = self
+            .transforms
+            .first_handle()
+            .map_or(PageKey::Ordinal(first, self.sort_mode), PageKey::Listed);
+        self.appearance.auto.follow(key, || {
             page.map(|page| sample(page.model.read(cx).source().as_ref()))
         });
     }
