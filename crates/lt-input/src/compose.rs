@@ -69,16 +69,14 @@ impl Composition {
         }
     }
 
-    /// A key typed a character. While a composition is open the input method
-    /// owns the keyboard and reports through its own operations, so the
-    /// character would be a second copy of text it will commit or cancel.
-    /// Returns whether the field took it.
-    pub fn typed(&mut self, text: &str) -> bool {
-        if self.composing() {
-            return false;
-        }
-        self.accepted.push_str(text);
-        true
+    /// A keystroke carried text. The window system delivers some commits
+    /// that way: Wayland sends a one-character commit as a plain keystroke,
+    /// and a dead key or Compose sequence arrives as the finished character,
+    /// both while the preedit is still marked. The text is the commit, so it
+    /// replaces the preedit once. The chords an engine reads are not text:
+    /// the router never lets them reach the field.
+    pub fn typed(&mut self, text: &str) {
+        self.apply(Ime::Commit(text));
     }
 
     /// The field lost focus. An unfinished composition is cancelled: the
@@ -167,11 +165,12 @@ mod tests {
     }
 
     #[test]
-    fn typing_is_the_fields_only_when_no_composition_is_open() {
+    fn text_delivered_as_a_keystroke_is_the_commit_and_lands_once() {
         let mut field = Composition::new();
-        assert!(field.typed("a"));
-        field.apply(Ime::Preedit("に"));
-        assert!(!field.typed("n"));
-        assert_eq!(field.query(), "a");
+        field.typed("a");
+        field.apply(Ime::Preedit("^"));
+        field.typed("ê");
+        assert_eq!((field.query(), field.marked()), ("aê", None));
+        assert_eq!(field.display(), "aê");
     }
 }

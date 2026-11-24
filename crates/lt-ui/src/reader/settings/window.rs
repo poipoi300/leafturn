@@ -267,20 +267,13 @@ impl SettingsWindow {
             ));
         }
         // While an input method composes in the field that has the keyboard,
-        // it owns every key. A field the keyboard has left is not composing:
-        // its preedit is dropped when the blur arrives.
+        // it owns every key.
         let typing: Vec<_> = std::iter::once(search.clone())
             .chain(hex.iter().flatten().cloned())
             .collect();
         subscriptions.push(composition::intercept(
             window.window_handle(),
-            move |window, cx| {
-                typing
-                    .iter()
-                    .filter(|field| field.read(cx).focus_handle(cx).is_focused(window))
-                    .cloned()
-                    .collect()
-            },
+            move |_, _| typing.clone(),
             cx,
         ));
         let theme = reader.read(cx).appearance.theme.clone();

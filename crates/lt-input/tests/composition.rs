@@ -140,8 +140,6 @@ fn composition_commits_once_and_cancel_leaves_no_query_or_global_shortcut() {
         assert_eq!(field.display(), format!("ab{preedit}"));
         assert_eq!(field.context(), Context::Composing);
         assert_nothing_leaks(&mut router, &field);
-        // The keystrokes that built the preedit are not typed a second time.
-        assert!(!field.typed("n"));
     }
     field.apply(Ime::Commit("日本"));
     assert_eq!((field.query(), field.marked()), ("ab日本", None));
@@ -154,8 +152,16 @@ fn composition_commits_once_and_cancel_leaves_no_query_or_global_shortcut() {
         ),
         "the keyboard is the field's again"
     );
-    assert!(field.typed("!"));
+    field.typed("!");
     assert_eq!(field.query(), "ab日本!");
+
+    // A platform that commits through a keystroke, as Wayland does for one
+    // character, replaces the preedit once.
+    field.apply(Ime::Preedit("e"));
+    field.typed("e");
+    assert_eq!((field.query(), field.marked()), ("ab日本!e", None));
+    field.typed("!");
+    assert_eq!(field.query(), "ab日本!e!");
 
     // Cancel: an engine's empty preedit, its explicit cancel and Escape all
     // clear the mark without touching the query.
@@ -163,8 +169,8 @@ fn composition_commits_once_and_cancel_leaves_no_query_or_global_shortcut() {
         field.apply(Ime::Preedit("かな"));
         assert_nothing_leaks(&mut router, &field);
         field.apply(cancel);
-        assert_eq!(field.query(), "ab日本!", "{cancel:?} leaves the query");
-        assert_eq!(field.display(), "ab日本!");
+        assert_eq!(field.query(), "ab日本!e!", "{cancel:?} leaves the query");
+        assert_eq!(field.display(), "ab日本!e!");
         assert_eq!(field.context(), Context::TextInput);
     }
 
@@ -173,7 +179,7 @@ fn composition_commits_once_and_cancel_leaves_no_query_or_global_shortcut() {
     field.apply(Ime::Preedit("かな"));
     assert_nothing_leaks(&mut router, &field);
     field.lose_focus();
-    assert_eq!((field.query(), field.marked()), ("ab日本!", None));
+    assert_eq!((field.query(), field.marked()), ("ab日本!e!", None));
     assert_eq!(
         router.key(scene(Context::Viewer), chord("F6"), false),
         Outcome::Unbound,

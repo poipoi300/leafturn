@@ -1197,8 +1197,6 @@ fn native_preedit_marks_the_field_and_commits_once_without_running_a_command() {
         "f6",
         "f11",
         "space",
-        "n",
-        "i",
         "ctrl-o",
         "alt-x",
         // Kit's own editing keys act on the field beneath the preedit.
@@ -1207,11 +1205,11 @@ fn native_preedit_marks_the_field_and_commits_once_without_running_a_command() {
         "left",
         "right",
         "shift-left",
-        "ctrl-a",
-        "ctrl-x",
-        "ctrl-v",
-        "ctrl-z",
-        "ctrl-y",
+        "secondary-a",
+        "secondary-x",
+        "secondary-v",
+        "secondary-z",
+        "secondary-y",
         // The reader's theme key.
         "ctrl-alt-shift-t",
     ] {
@@ -1388,7 +1386,7 @@ fn a_composition_beside_a_palette_chord_does_not_close_it_but_the_chord_does_aft
 fn cancelling_over_a_selection_tells_the_palette_what_the_field_holds() {
     let (_app, mut window, _ran) = composing_in_the_palette();
     // The preedit replaces the selected query, as typing over it would.
-    window.simulate_keystroke("ctrl-a");
+    window.simulate_keystroke("secondary-a");
     preedit(&mut window, "に");
     assert_eq!(field(&mut window), "に");
     window.simulate_keystroke("escape");
@@ -1436,4 +1434,22 @@ fn a_click_on_a_row_ends_the_composition_and_a_closed_palette_keeps_none() {
         (marked(&mut window), field(&mut window)),
         (None, "ne".into())
     );
+}
+
+#[test]
+fn text_the_platform_delivers_as_a_keystroke_commits_the_preedit_once() {
+    // Wayland hands a one-character commit from the engine to the app as a
+    // plain keystroke, and an XKB dead key or Compose sequence arrives as the
+    // finished character, while the preedit is still marked.
+    for (preedit_text, delivered, shown) in
+        [("a", "a", "nea"), ("^", "ê", "neê"), ("1", "1", "ne1")]
+    {
+        let (_app, mut window, _ran) = composing_in_the_palette();
+        preedit(&mut window, preedit_text);
+        assert_eq!(marked(&mut window), Some(2..3));
+        window.simulate_keystroke(delivered);
+        window.draw();
+        assert_eq!(field(&mut window), shown);
+        assert_eq!((marked(&mut window), query(&window)), (None, shown.into()));
+    }
 }

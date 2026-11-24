@@ -15,11 +15,13 @@
 //! actions, which run ahead of every key listener: Backspace, the arrows,
 //! Undo and Select all would otherwise edit the field beneath the preedit.
 //! [`intercept`] does that from the keystroke interceptors, which run first.
+//! Text the platform delivers as a keystroke is the exception: it is how
+//! Wayland and XKB commit, and the field takes it as one.
 //! GPUI still offers the key to the first key listener on the way down, so
 //! the settings window's returns at once while a composition is open.
 
 use gpui_kit::{
-    AnyWindowHandle, App, Entity, EntityInputHandler as _, Subscription, Window,
+    AnyWindowHandle, App, Entity, EntityInputHandler as _, Focusable as _, Subscription, Window,
     component::input::InputState,
 };
 
@@ -58,16 +60,15 @@ pub(super) fn intercept(
     cx: &mut App,
 ) -> Subscription {
     cx.intercept_keystrokes(move |event, typed_in, cx| {
-        if typed_in.window_handle() != window {
+        let keystroke = &event.keystroke;
+        if typed_in.window_handle() != window || delivers_text(keystroke) {
             return;
         }
-        let Some(field) = fields(typed_in, cx)
-            .into_iter()
-            .find(|field| composing(field, typed_in, cx))
-        else {
+        let Some(field) = fields(typed_in, cx).into_iter().find(|field| {
+            field.read(cx).focus_handle(cx).is_focused(typed_in) && composing(field, typed_in, cx)
+        }) else {
             return;
         };
-        let keystroke = &event.keystroke;
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
             // After the key has been offered to the listeners, which return
             // at once while the preedit is open: an Escape that has ended it
@@ -80,4 +81,22 @@ pub(super) fn intercept(
         }
         cx.stop_propagation();
     })
+}
+
+/// Whether a keystroke is how the platform hands over text, which the field
+/// must still see. Wayland delivers a one-character commit from the input
+/// method as a plain keystroke, and a dead key or Compose sequence arrives as
+/// the finished character, each while the preedit is still marked; the
+/// field's text handler turns it into the commit. Enter, Tab, Escape,
+/// Backspace and Delete carry control characters, the space bar is named, and
+/// a chord is no text.
+fn delivers_text(keystroke: &gpui_kit::Keystroke) -> bool {
+    keystroke.key != "space"
+        && keystroke
+            .modifiers
+            .is_subset_of(&gpui_kit::Modifiers::shift())
+        && keystroke
+            .key_char
+            .as_deref()
+            .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
 }
