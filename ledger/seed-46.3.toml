@@ -292,6 +292,11 @@ owner = "lt-catalog"
 ids = ["cmd.CloseApplication"]
 tier = "P1"
 owner = "lt-app"
+tests = [
+    "test:lt-app::close_command_flushes_the_readers_current_position",
+    "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application",
+]
+note = "Registered as `app.close`. The command palette and a trigger a user binds run it through the application, which waits up to three seconds for every reader window to answer the page commands it was given, writes the reading memory to the library and quits, so a turn still being prepared is not lost. A window closed by its title bar still flushes through the quit hook. NeeView binds no key to it and neither does Leafturn. The Windows reference replay remains pending."
 
 [[rules]]
 ids = ["cmd.SaveSetting"]
@@ -1203,6 +1208,24 @@ tests = [
     "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action",
 ]
 note = "`panel.filmstrip.toggle` shows, hides or toggles the strip and returns the keyboard to the page when it hides a focused strip. `panel.filmstrip.hide-toggle` is available only while the strip is shown, as NeeView's `CanExecute` asks; with it on, the strip lies over the page and appears while the pointer is over the slider or the strip, or either holds the keyboard. Both report their checked state to the registry, and the command palette runs both. Neither state is saved yet, and the Windows reference replay remains pending."
+
+[[rules]]
+ids = ["cmd.ToggleFullScreen", "cmd.SetFullScreen", "cmd.CancelFullScreen", "cmd.ToggleWindowMaximize"]
+tests = [
+    "test:lt-ui::reader_window_commands_preserve_page_and_focus_across_fullscreen",
+    "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application",
+    "test:lt-command::reader_queries_explain_blocked_turns_and_show_current_settings",
+]
+note = "Registered as `window.fullscreen` (the three fullscreen names, with a toggle argument) and `window.maximize`. F11 toggles fullscreen, and Escape leaves it when no keymap trigger, text field, palette or panel with the keyboard has taken the key; NeeView binds none. A request for the state the window is in is reported as disabled, where NeeView ignores it. Fullscreen and maximized are separate states, as in `WindowStateManager`, so `ToggleWindowMaximize` from fullscreen leaves it and maximizes. Entering and leaving keep the page and the place of the keyboard, and the checked state follows the platform window. Native traces on a headless Wayland compositor and the Windows reference replay remain pending."
+
+[[rules]]
+ids = ["cmd.FocusMainView"]
+tests = [
+    "test:lt-ui::focus_main_view_returns_the_keyboard_to_the_page_without_moving_it",
+    "test:lt-ui::reader_window_commands_preserve_page_and_focus_across_fullscreen",
+    "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application",
+]
+note = "Registered as `window.focus.reader`, with `IsToggle` and `NeedClosePanels` as NeeView's parameter. From a panel, the slider or the toolbar the page takes the keyboard without moving the reading cursor; with the toggle, a second run gives the keyboard back to where it came from, and `NeedClosePanels` closes the page list first. NeeView binds no key to it. The Windows reference replay remains pending."
 
 [[rules]]
 ids = ["cmd.ToggleVisiblePageSlider"]
