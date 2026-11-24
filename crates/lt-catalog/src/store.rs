@@ -23,6 +23,14 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BookId(i64);
 
+impl BookId {
+    /// The allocated row ID, which is never reused, for keying views.
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
 /// Where the catalog can try to open a book.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BookResolution {
@@ -128,6 +136,18 @@ pub struct HistoryEntry {
     pub book: BookId,
     /// Last access, stored in 100 ns ticks since the Unix epoch.
     pub last_access: Timestamp,
+}
+
+/// A book in history with what a recent-books view shows of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentBook {
+    /// The history membership: the book's record identity and last access.
+    pub entry: HistoryEntry,
+    /// Where the book is and its shared reading memory.
+    pub book: Book,
+    /// The imported origin first in canonical key order, if the book came
+    /// from NeeView. It names a book that has no native path.
+    pub origin: Option<BookOrigin>,
 }
 
 /// A book kept as a bookmark.
@@ -247,6 +267,53 @@ impl Catalog {
             })?
             .collect::<Result<_, _>>()?;
         Ok(entries)
+    }
+
+    /// Lists history in the order of [`Self::history`], newest first with
+    /// equal instants by ascending book ID, with each book's location, memory
+    /// and first origin. Rows are keyed by record identity: a relinked book
+    /// keeps its ID, and an unresolved, virtual or vanished book stays listed.
+    pub fn recent_books(&self) -> Result<Vec<RecentBook>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT h.book_id, h.last_access,
+                    b.resolution, b.mapped_path, b.memory, b.remembered_at,
+                    o.key, o.spelling
+             FROM history h
+             JOIN book b ON b.id = h.book_id
+             LEFT JOIN book_origin o ON o.key = (
+                 SELECT key FROM book_origin WHERE book_id = h.book_id ORDER BY key LIMIT 1
+             )
+             ORDER BY h.last_access DESC, h.book_id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut books = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = BookId(row.get(0)?);
+            let origin = match (row.get::<_, Option<String>>(6)?, row.get(7)?) {
+                (Some(key), Some(spelling)) => Some(BookOrigin {
+                    key: LocatorKey(key),
+                    spelling,
+                }),
+                _ => None,
+            };
+            books.push(RecentBook {
+                entry: HistoryEntry {
+                    book: id,
+                    last_access: Timestamp(row.get(1)?),
+                },
+                book: book_from_fields(
+                    id,
+                    BookFields {
+                        state: row.get(2)?,
+                        path: row.get(3)?,
+                        memory: row.get(4)?,
+                        remembered_at: row.get(5)?,
+                    },
+                )?,
+                origin,
+            });
+        }
+        Ok(books)
     }
 
     /// Whether the book has a bookmark. A bookmark does not depend on history
@@ -500,24 +567,41 @@ fn insert_book(
     Ok(BookId(connection.last_insert_rowid()))
 }
 
+/// The columns of one `book` row, before decoding.
+struct BookFields {
+    state: String,
+    path: Option<String>,
+    memory: Option<String>,
+    remembered_at: Option<i64>,
+}
+
 fn read_book(connection: &Connection, id: BookId) -> Result<Option<Book>, StoreError> {
     let fields = connection
         .query_row(
             "SELECT resolution, mapped_path, memory, remembered_at FROM book WHERE id = ?1",
             [id.0],
             |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                ))
+                Ok(BookFields {
+                    state: row.get(0)?,
+                    path: row.get(1)?,
+                    memory: row.get(2)?,
+                    remembered_at: row.get(3)?,
+                })
             },
         )
         .optional()?;
-    let Some((state, path, memory, remembered_at)) = fields else {
-        return Ok(None);
-    };
+    fields
+        .map(|fields| book_from_fields(id, fields))
+        .transpose()
+}
+
+fn book_from_fields(id: BookId, fields: BookFields) -> Result<Book, StoreError> {
+    let BookFields {
+        state,
+        path,
+        memory,
+        remembered_at,
+    } = fields;
     let resolution = match (state.as_str(), path) {
         ("unresolved", None) => BookResolution::Unresolved,
         ("virtual", None) => BookResolution::Virtual,
@@ -527,12 +611,12 @@ fn read_book(connection: &Connection, id: BookId) -> Result<Option<Book>, StoreE
         },
         _ => return Err(rusqlite::Error::InvalidQuery.into()),
     };
-    Ok(Some(Book {
+    Ok(Book {
         id,
         resolution,
         memory: memory.as_deref().map(serde_json::from_str).transpose()?,
         remembered_at: remembered_at.map(Timestamp),
-    }))
+    })
 }
 
 fn put_memory(
