@@ -6,7 +6,7 @@ use std::{
 
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, CursorStyle, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, Role,
+    IntoElement, KeyDownEvent, MouseButton, NavigationDirection, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
 };
 use lt_command::{Argument, CommandId, InputSettings, Invocation, TurnDirection};
@@ -894,6 +894,14 @@ impl ReaderView {
             view.appearance.follow_os(window.appearance(), cx);
         })
         .detach();
+        // A button released while another window had focus never reaches this
+        // one, so losing focus forgets every button.
+        cx.observe_window_activation(window, |view: &mut Self, window, _| {
+            if !window.is_window_active() {
+                view.input.reset();
+            }
+        })
+        .detach();
         let mut appearance = theme::Appearance::new(window, cx);
         appearance.background = options.background;
         appearance.colors = options.canvas;
@@ -1483,16 +1491,22 @@ impl ReaderView {
             cx.stop_propagation();
             return;
         }
-        if key == "," && modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 {
-            if !event.is_held {
-                self.dispatch_settings(settings_invocation(), window, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
         // The keymap decides first: page turns, scrolling and zoom, stretch,
         // sort order, the page list and settings, in any preset.
         if self.keymap_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // Command+Comma is the platform's settings shortcut on macOS. Elsewhere
+        // Ctrl+Comma is in the keymap, where a user can rebind it.
+        if key == ","
+            && modifiers.secondary(cx)
+            && !modifiers.control
+            && modifiers.number_of_modifiers() == 1
+        {
+            if !event.is_held {
+                self.dispatch_settings(settings_invocation(), window, cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -1727,7 +1741,13 @@ impl Render for ReaderView {
                     .clone()
                     .unwrap_or_else(|| "Reader".into()),
             );
-        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+        for button in [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::Navigate(NavigationDirection::Back),
+            MouseButton::Navigate(NavigationDirection::Forward),
+        ] {
             viewport_element = viewport_element
                 .on_mouse_down(button, cx.listener(Self::button_pressed))
                 .on_mouse_up(button, cx.listener(Self::button_released))

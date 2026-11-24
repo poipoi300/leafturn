@@ -550,14 +550,16 @@ fn wheel_turns_respect_axis_reverse_limits_and_focused_text() {
     input.press(at, Button::Right, ORIGIN, none(), 1);
     input.reset();
     assert_eq!(input.release(at, Button::Right, none()), Outcome::Unbound);
-    // A double click has no default: the first click turns and the second
-    // press and release do nothing, as in NeeView.
+    // A double click has no default, so rapid clicks all turn pages.
     assert_eq!(id(click(&mut input, at, Button::Left)), CommandId::NextPage);
     assert_eq!(
         input.press(at, Button::Left, ORIGIN, none(), 2),
         Outcome::Unbound
     );
-    assert_eq!(input.release(at, Button::Left, none()), Outcome::Unbound);
+    assert_eq!(
+        id(input.release(at, Button::Left, none())),
+        CommandId::NextPage
+    );
     // A bound double click runs on the press, and its release is spent.
     let mut overrides = Overrides::new(Preset::default());
     overrides.set(
@@ -635,6 +637,11 @@ fn wheel_turns_respect_axis_reverse_limits_and_focused_text() {
     assert_eq!(
         input.key(typing(0), chord("Ctrl+o"), false),
         Outcome::Captured
+    );
+    assert_eq!(
+        input.key(typing(0), chord("Ctrl+OemComma"), true),
+        Outcome::Held,
+        "a held application chord runs once"
     );
     assert!(Outcome::Captured.consumed() && !Outcome::Unbound.consumed());
 

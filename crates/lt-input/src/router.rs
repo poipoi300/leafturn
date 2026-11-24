@@ -136,7 +136,11 @@ impl InputRouter {
                         == lt_command::Availability::Always
                         && !leaves_to_text(&chord) =>
                 {
-                    Outcome::once(binding.invocation)
+                    if repeat && !binding.invocation.id().repeats_when_held() {
+                        Outcome::Held
+                    } else {
+                        Outcome::once(binding.invocation)
+                    }
                 }
                 _ => Outcome::Captured,
             };

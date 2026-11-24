@@ -70,8 +70,9 @@ drag distance (5 px), or a wheel turn that ran a command, ends it, so a right
 click with no wheel and no drag runs its binding while a held right button
 that zooms with the wheel does not also turn the page. The first release of a
 chord fires and the rest are spent. A second press within the double-click
-time fires its double click on the press, and if nothing is bound to it the
-release is a double click as well and not a second click, as upstream behaves.
+time fires its double click on the press. If a binding takes it, the release is
+spent. If not, the release is an ordinary click, so rapid clicks keep turning
+pages.
 Triggers match key modifiers and held buttons exactly, and are spelled as
 NeeView spells them: `LeftClick`, `RightButton+WheelUp`,
 `Ctrl+LeftButton+WheelDown`, `Ctrl+OemComma`.

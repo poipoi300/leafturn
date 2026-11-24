@@ -168,7 +168,8 @@ impl ReaderView {
             FitToWindow, FlipHorizontal, FlipVertical, JumpPage, LastPage, NextOnePage, NextPage,
             NextScrollPage, OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage,
             PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight,
-            SortPagesByEntry, SortPagesByName, TogglePageList, TogglePageSort, ZoomIn, ZoomOut,
+            SetBackground, SortPagesByEntry, SortPagesByName, TogglePageList, TogglePageSort,
+            ZoomIn, ZoomOut,
         };
         match command.id() {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -200,6 +201,7 @@ impl ReaderView {
             }
             TogglePageList => self.dispatch_page_list(command, window, cx),
             JumpPage => self.dispatch_jump(command, window, cx),
+            SetBackground => self.dispatch_background(command, cx),
             OpenSettings => self.dispatch_settings(command, window, cx),
             _ => false,
         }
@@ -343,11 +345,12 @@ impl ReaderView {
     ) {
         let scene = self.scene(window);
         let setting = lt_platform::wheel_scroll_lines();
+        let tilt_setting = lt_platform::wheel_scroll_chars();
         let modifiers = modifiers(event.modifiers);
         let mut handled = false;
         for (horizontal, units) in [
             (false, wheel_units(event.delta, setting)),
-            (true, tilt_units(event.delta, setting)),
+            (true, tilt_units(event.delta, tilt_setting)),
         ] {
             if units != 0.0 {
                 let outcome = self.input.wheel(scene, modifiers, horizontal, units);

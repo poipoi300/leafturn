@@ -6,8 +6,8 @@
 //! release of a chord fires nothing. Anything that takes the gesture over
 //! disarms it too: moving past the drag distance, or a wheel turn that ran a
 //! command. A second press within the system's double-click time fires its
-//! double click on the press, as upstream does, and that press and its
-//! release are then spent.
+//! double click on the press, as upstream does. If a binding takes it, the
+//! press and its release are spent; if not, the release is a click.
 
 use crate::{
     chord::Modifiers,
@@ -33,7 +33,6 @@ pub struct MouseRecognizer {
     held: Buttons,
     armed: bool,
     start: Point,
-    clicks: [usize; 5],
 }
 
 impl Default for MouseRecognizer {
@@ -52,7 +51,6 @@ impl MouseRecognizer {
             held: Buttons::NONE,
             armed: false,
             start: Point { x: 0.0, y: 0.0 },
-            clicks: [0; 5],
         }
     }
 
@@ -80,7 +78,6 @@ impl MouseRecognizer {
         self.held.insert(button);
         self.armed = true;
         self.start = at;
-        self.clicks[button as usize] = click_count;
         (click_count >= 2).then_some(MouseTrigger {
             modifiers,
             held: self.held.without(button),
@@ -90,24 +87,31 @@ impl MouseRecognizer {
 
     /// A button came up over the page. Returns the click, if one is due.
     pub fn release(&mut self, button: Button, modifiers: Modifiers) -> Option<MouseTrigger> {
+        // A release of a button that did not go down on the page is no click,
+        // and does not spend the click of one that did.
+        if !self.held.contains(button) {
+            return None;
+        }
         self.held.remove(button);
         if !std::mem::take(&mut self.armed) {
             return None;
         }
+        // A release is always a click: WPF reports it with a click count of
+        // one, so a second press that no double click binding took still
+        // clicks, and rapid clicks keep turning pages.
         Some(MouseTrigger {
             modifiers,
             held: self.held,
-            action: if self.clicks[button as usize] >= 2 {
-                MouseAction::DoubleClick(button)
-            } else {
-                MouseAction::Click(button)
-            },
+            action: MouseAction::Click(button),
         })
     }
 
     /// A button came up somewhere else, such as outside the window. That is
     /// no click.
     pub fn release_elsewhere(&mut self, button: Button) {
+        if !self.held.contains(button) {
+            return;
+        }
         self.held.remove(button);
         self.armed = false;
     }
@@ -199,21 +203,34 @@ mod tests {
     }
 
     #[test]
-    fn a_second_press_reports_its_double_click_and_its_release_stays_one() {
+    fn a_second_press_reports_its_double_click_and_still_clicks_on_release() {
         let mut mouse = MouseRecognizer::default();
         mouse.press(Button::Left, AT, plain(), 1);
         mouse.release(Button::Left, plain());
         let double = mouse.press(Button::Left, AT, plain(), 2).unwrap();
         assert_eq!(double.action, MouseAction::DoubleClick(Button::Left));
-        // Unbound, the release is a double click as well: NeeView never turns
-        // the second press of a double click into a plain click.
+        // Nothing took the press, so its release is a click and rapid
+        // clicking keeps turning pages.
         assert_eq!(
             action(mouse.release(Button::Left, plain())),
-            Some(MouseAction::DoubleClick(Button::Left))
+            Some(MouseAction::Click(Button::Left))
         );
+        // A bound double click ends the gesture, and the release is spent.
         mouse.press(Button::Left, AT, plain(), 2);
         mouse.cancel();
         assert_eq!(mouse.release(Button::Left, plain()), None);
+    }
+
+    #[test]
+    fn a_release_of_a_button_that_was_not_pressed_here_spends_nothing() {
+        let mut mouse = MouseRecognizer::default();
+        mouse.press(Button::Right, AT, plain(), 1);
+        assert_eq!(mouse.release(Button::Left, plain()), None);
+        assert!(mouse.armed(), "the right click is still pending");
+        assert_eq!(
+            action(mouse.release(Button::Right, plain())),
+            Some(MouseAction::Click(Button::Right))
+        );
     }
 
     #[test]
@@ -222,6 +239,11 @@ mod tests {
         mouse.press(Button::Middle, AT, plain(), 1);
         mouse.release_elsewhere(Button::Middle);
         assert!(mouse.held().is_empty() && !mouse.armed());
+        // A button that was never pressed here leaves a pending click alone.
+        mouse.press(Button::Left, AT, plain(), 1);
+        mouse.release_elsewhere(Button::Right);
+        assert!(mouse.armed());
+        mouse.reset();
         mouse.press(Button::Left, AT, plain(), 1);
         mouse.reset();
         assert!(mouse.held().is_empty() && !mouse.armed());

@@ -80,11 +80,15 @@ fn notch_lines() -> f32 {
     lt_platform::wheel_scroll_lines().map_or(3.0, |lines| lines as f32)
 }
 
+fn notch_chars() -> f32 {
+    lt_platform::wheel_scroll_chars().map_or(3.0, |chars| chars as f32)
+}
+
 /// A turn of the wheel, in notches: positive is WheelUp, and `across` tilts it.
 fn wheel(window: &mut TestAppWindow<ReaderView>, notches: f32, across: f32) {
     window.simulate_event(ScrollEvent {
         position: at_canvas(),
-        delta: ScrollDelta::Lines(point(across * notch_lines(), notches * notch_lines())),
+        delta: ScrollDelta::Lines(point(across * notch_chars(), notches * notch_lines())),
         modifiers: Modifiers::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
         source: gpui_kit::ScrollSource::Pointer,
@@ -492,4 +496,54 @@ fn shift_with_an_arrow_steps_one_page_towards_that_edge() {
     window.simulate_keystroke("shift-right");
     settle(&mut app, &mut window);
     assert_eq!(shown(&window), [START]);
+}
+
+#[test]
+fn user_bindings_reach_extra_buttons_the_settings_key_and_the_canvas_command() {
+    let slot = |command| Slot {
+        command,
+        variant: 0,
+    };
+    let bind = |text: &str, argument| Assignment {
+        trigger: text.parse().unwrap(),
+        argument,
+    };
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(slot(CommandId::NextPage), vec![bind("XButton1Click", None)]);
+    overrides.set(
+        slot(CommandId::PreviousPage),
+        vec![bind("XButton2Click", None), bind("Ctrl+OemComma", None)],
+    );
+    overrides.unbind(slot(CommandId::OpenSettings));
+    overrides.set(
+        slot(CommandId::SetBackground),
+        vec![bind(
+            "b",
+            Some(Argument::Background(lt_command::Background::Black)),
+        )],
+    );
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        options(ReadOrder::RightToLeft, InputSettings::default(), &overrides),
+    );
+    let back = MouseButton::Navigate(gpui_kit::NavigationDirection::Back);
+    let forward = MouseButton::Navigate(gpui_kit::NavigationDirection::Forward);
+    click(&mut window, back);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START + 1], "the back button went on");
+    click(&mut window, forward);
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START]);
+    // Ctrl+Comma is in the keymap, so a user's binding for it wins and the
+    // settings window does not open.
+    window.simulate_keystroke("ctrl-,");
+    settle(&mut app, &mut window);
+    assert_eq!(shown(&window), [START - 1]);
+    assert!(window.read(|view, _| view.settings.is_none()));
+    window.simulate_keystroke("b");
+    assert_eq!(
+        window.read(|view, _| view.appearance.background),
+        lt_theme::BackgroundMode::Black
+    );
 }
