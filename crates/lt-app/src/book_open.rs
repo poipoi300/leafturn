@@ -33,8 +33,15 @@ impl ReaderLaunch {
             Some(path) => load_settings(path)?,
             None => NativeSettings::default(),
         };
+        let book = OpenOptions::from_args(args);
+        let mut settings = settings;
+        // `--hide-page-loading` is a session choice, like `--theme`: it is not
+        // saved, and the settings window replaces it.
+        if !book.reader.show_loading {
+            settings.loading_page_visible = false;
+        }
         Ok(Self {
-            book: OpenOptions::from_args(args),
+            book,
             still: reader_policy(args),
             theme: theme_source(args).unwrap_or_else(|| settings.theme.into()),
             settings,
@@ -126,6 +133,8 @@ impl ReaderLaunch {
             transforms: self.settings.view_transforms,
             background: self.settings.background,
             page_end_action: self.settings.page_end_action,
+            show_loading: self.settings.loading_page_visible,
+            loading_style: self.settings.loading_style,
             ..self.book.reader.clone()
         }
     }
@@ -252,6 +261,50 @@ PageEndAction = "Loop"
         let recovered = ReaderLaunch::from_args(&args).unwrap();
         assert_eq!(recovered.options().book.auto_rotate, AutoRotate::ForcedLeft);
         assert_eq!(recovered.options().transforms, view);
+    }
+
+    #[test]
+    fn the_loading_placeholder_comes_from_the_file_and_the_flag_hides_it_for_a_session() {
+        use lt_core::notice::ShowMessageStyle;
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.toml");
+        let launch_with = |file: &str, flags: &[&str]| {
+            std::fs::write(&settings, format!("schema_version = 1\n{file}")).unwrap();
+            let args = super::super::arguments()
+                .try_get_matches_from(
+                    [
+                        "lt-app",
+                        "--settings",
+                        settings.to_str().unwrap(),
+                        "book.cbz",
+                    ]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+                )
+                .unwrap();
+            ReaderLaunch::from_args(&args).unwrap()
+        };
+        let options = |launch: &ReaderLaunch| {
+            let options = launch.options();
+            (options.show_loading, options.loading_style)
+        };
+        // NeeView's defaults without a file entry.
+        let launch = launch_with("", &[]);
+        assert_eq!(options(&launch), (true, ShowMessageStyle::Normal));
+        // The file's values.
+        let launch = launch_with(
+            "[Performance]\ndefault_source = \"neeview-46.3-performance-config\"\n\
+             IsLoadingPageVisible = false\n\
+             [Notice]\ndefault_source = \"neeview-46.3-notice-config\"\n\
+             NowLoadingShowMessageStyle = \"TinyIconOnly\"\n",
+            &[],
+        );
+        assert_eq!(options(&launch), (false, ShowMessageStyle::TinyIconOnly));
+        // The flag hides it for the session, and leaves the style alone.
+        let launch = launch_with("", &["--hide-page-loading"]);
+        assert_eq!(options(&launch), (false, ShowMessageStyle::Normal));
+        assert!(!launch.settings.loading_page_visible);
     }
 
     #[test]

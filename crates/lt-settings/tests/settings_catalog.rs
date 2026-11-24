@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use lt_core::{book_setting::PageMode, view_transform::TransformCenter};
+use lt_core::{book_setting::PageMode, notice::ShowMessageStyle, view_transform::TransformCenter};
 use lt_settings::native::{
     NativeSettings, SettingIssue, SettingsFile,
     catalog::{self, Control, Page, Range, SettingValue, Unit},
@@ -282,4 +282,91 @@ fn native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings() {
         file.load().unwrap().settings().background,
         BackgroundMode::Themed
     );
+}
+
+#[test]
+fn native_loading_placeholder_defaults_to_neeview_and_saves_sparsely() {
+    const VERSION: &str = "schema_version = 1\n";
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    // A file from before the tables existed reads as upstream's defaults.
+    fs::write(&path, VERSION).unwrap();
+    let loaded = file.load().unwrap();
+    assert!(loaded.settings().loading_page_visible);
+    assert_eq!(loaded.settings().loading_style, ShowMessageStyle::Normal);
+    assert!(NativeSettings::default().loading_page_visible);
+
+    let table_of = |table: &str| {
+        let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        document[table].as_table().unwrap().clone()
+    };
+    for visible in [true, false] {
+        let settings = NativeSettings {
+            loading_page_visible: visible,
+            ..NativeSettings::default()
+        };
+        file.save(&settings).unwrap();
+        let table = table_of("Performance");
+        assert_eq!(
+            table["default_source"].as_str(),
+            Some("neeview-46.3-performance-config")
+        );
+        // Only the value that differs from upstream's `true` is written.
+        assert_eq!(
+            table.get("IsLoadingPageVisible").and_then(Value::as_bool),
+            (!visible).then_some(false)
+        );
+        assert_eq!(file.load().unwrap().settings(), &settings);
+    }
+    for (style, spelling) in [
+        (ShowMessageStyle::None, Some("None")),
+        (ShowMessageStyle::Normal, None),
+        (ShowMessageStyle::NormalIconOnly, Some("NormalIconOnly")),
+        (ShowMessageStyle::Tiny, Some("Tiny")),
+        (ShowMessageStyle::TinyIconOnly, Some("TinyIconOnly")),
+    ] {
+        let settings = NativeSettings {
+            loading_style: style,
+            ..NativeSettings::default()
+        };
+        file.save(&settings).unwrap();
+        let table = table_of("Notice");
+        assert_eq!(
+            table["default_source"].as_str(),
+            Some("neeview-46.3-notice-config")
+        );
+        assert_eq!(
+            table
+                .get("NowLoadingShowMessageStyle")
+                .and_then(Value::as_str),
+            spelling
+        );
+        assert_eq!(file.load().unwrap().settings(), &settings);
+    }
+    // The window's catalogue reaches both, by either name.
+    let mut settings = NativeSettings::default();
+    let toggle = catalog::find("Performance.IsLoadingPageVisible").unwrap();
+    assert_eq!(toggle.value(&settings), SettingValue::Bool(true));
+    toggle
+        .set(&mut settings, &SettingValue::Bool(false))
+        .unwrap();
+    assert!(!settings.loading_page_visible);
+    toggle.reset(&mut settings);
+    assert!(settings.loading_page_visible);
+    let style = catalog::find("Notice.NowLoadingShowMessageStyle").unwrap();
+    style.set(&mut settings, &text("TinyIconOnly")).unwrap();
+    assert_eq!(settings.loading_style, ShowMessageStyle::TinyIconOnly);
+    assert!(
+        style
+            .set(&mut settings, &text("Huge"))
+            .is_err_and(|issue| matches!(
+                issue,
+                SettingIssue::InvalidValue {
+                    table: "Notice",
+                    ..
+                }
+            ))
+    );
+    assert_eq!(settings.loading_style, ShowMessageStyle::TinyIconOnly);
 }

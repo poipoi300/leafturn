@@ -2,6 +2,7 @@ use lt_core::book_setting::{
     AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
     SelectMode,
 };
+use lt_core::notice::ShowMessageStyle;
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::reading::PageEndAction;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
@@ -26,8 +27,22 @@ const THEME: &str = "Theme";
 const THEME_SOURCE: &str = "neeview-46.3-theme-config";
 const BACKGROUND: &str = "Background";
 const BACKGROUND_SOURCE: &str = "leafturn-1-background-config";
+const PERFORMANCE: &str = "Performance";
+const PERFORMANCE_SOURCE: &str = "neeview-46.3-performance-config";
+const NOTICE: &str = "Notice";
+const NOTICE_SOURCE: &str = "neeview-46.3-notice-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 7] = [CURRENT, DEFAULT, POLICY, BOOK, VIEW, THEME, BACKGROUND];
+pub(super) const TABLES: [&str; 9] = [
+    CURRENT,
+    DEFAULT,
+    POLICY,
+    BOOK,
+    VIEW,
+    THEME,
+    BACKGROUND,
+    PERFORMANCE,
+    NOTICE,
+];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
 
@@ -107,6 +122,14 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         BACKGROUND_SOURCE,
         &mut issues,
     );
+    let performance: PerformanceValues = read_table(
+        document.remove(PERFORMANCE),
+        PERFORMANCE,
+        PERFORMANCE_SOURCE,
+        &mut issues,
+    );
+    let notice: NoticeValues =
+        read_table(document.remove(NOTICE), NOTICE, NOTICE_SOURCE, &mut issues);
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -129,6 +152,8 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         view_transforms: view.0,
         theme: theme.theme_type,
         background: background.background_type,
+        loading_page_visible: performance.is_loading_page_visible,
+        loading_style: notice.now_loading_show_message_style,
     })
 }
 
@@ -193,6 +218,24 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
                 BACKGROUND_SOURCE,
             )?),
         ),
+        (
+            PERFORMANCE.into(),
+            Value::Table(write_table(
+                PerformanceValues {
+                    is_loading_page_visible: settings.loading_page_visible,
+                },
+                PERFORMANCE_SOURCE,
+            )?),
+        ),
+        (
+            NOTICE.into(),
+            Value::Table(write_table(
+                NoticeValues {
+                    now_loading_show_message_style: settings.loading_style,
+                },
+                NOTICE_SOURCE,
+            )?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -213,6 +256,12 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         }),
         BACKGROUND => Table::try_from(BackgroundValues {
             background_type: settings.background,
+        }),
+        PERFORMANCE => Table::try_from(PerformanceValues {
+            is_loading_page_visible: settings.loading_page_visible,
+        }),
+        NOTICE => Table::try_from(NoticeValues {
+            now_loading_show_message_style: settings.loading_style,
         }),
         _ => return None,
     };
@@ -265,9 +314,17 @@ pub(super) fn assign(
             let theme: ThemeValues = full.try_into().map_err(invalid)?;
             settings.theme = theme.theme_type;
         }
-        _ => {
+        BACKGROUND => {
             let background: BackgroundValues = full.try_into().map_err(invalid)?;
             settings.background = background.background_type;
+        }
+        PERFORMANCE => {
+            let performance: PerformanceValues = full.try_into().map_err(invalid)?;
+            settings.loading_page_visible = performance.is_loading_page_visible;
+        }
+        _ => {
+            let notice: NoticeValues = full.try_into().map_err(invalid)?;
+            settings.loading_style = notice.now_loading_show_message_style;
         }
     }
     Ok(())
@@ -663,4 +720,37 @@ enum BackgroundModeDef {
     Themed,
     Black,
     White,
+}
+
+/// The `PerformanceConfig` values the reader acts on.
+#[derive(Serialize, Deserialize)]
+struct PerformanceValues {
+    #[serde(rename = "IsLoadingPageVisible")]
+    is_loading_page_visible: bool,
+}
+
+// Upstream's default is on, which `bool`'s is not.
+impl Default for PerformanceValues {
+    fn default() -> Self {
+        Self {
+            is_loading_page_visible: true,
+        }
+    }
+}
+
+/// The `NoticeConfig` values the reader acts on.
+#[derive(Default, Serialize, Deserialize)]
+struct NoticeValues {
+    #[serde(rename = "NowLoadingShowMessageStyle", with = "ShowMessageStyleDef")]
+    now_loading_show_message_style: ShowMessageStyle,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ShowMessageStyle")]
+enum ShowMessageStyleDef {
+    None,
+    Normal,
+    NormalIconOnly,
+    Tiny,
+    TinyIconOnly,
 }

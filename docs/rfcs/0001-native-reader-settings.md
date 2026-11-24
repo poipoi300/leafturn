@@ -19,6 +19,8 @@ matching NeeView config names and case-sensitive enum spellings.
 | `View` | Rotation and flip preferences | `neeview-46.3-view-config` |
 | `Theme` | Reader theme choice | `neeview-46.3-theme-config` |
 | `Background` | Canvas behind the pages | `leafturn-1-background-config` |
+| `Performance` | Whether a page with nothing to show gets a placeholder | `neeview-46.3-performance-config` |
+| `Notice` | How that placeholder looks | `neeview-46.3-notice-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -93,6 +95,26 @@ the bookshelf, loop and dialog work lands. The settings window does not list
 the key until then, and the catalogue test names it as hidden with that
 reason. Every other `Book` key is unknown to the native schema.
 
+[#91](https://github.com/poipoi300/leafturn/issues/91) adds the optional
+`Performance` and `Notice` tables, which also keep version 1 files readable.
+`Performance.IsLoadingPageVisible` is a boolean and defaults to `true` as
+`PerformanceConfig` does. `Notice.NowLoadingShowMessageStyle` takes NeeView
+46.3's `ShowMessageStyle` spellings `None`, `Normal`, `NormalIconOnly`, `Tiny`
+and `TinyIconOnly`, and defaults to `Normal`. Every other key of either table
+is unknown to the native schema. Together they govern the "Loading page"
+placeholder, which stands in for a page only while the reader has nothing to
+draw at any level (no retained frame from the previous page, no preview and no
+tile) and only once a 0.5 s grace period has passed. `IsLoadingPageVisible =
+false`, or the style `None`, means the placeholder never appears. `Normal` and
+`NormalIconOnly` centre it, with or without the words, and `Tiny` and
+`TinyIconOnly` put it in the corner. The grace period is NeeView's: its
+`NowLoadingView` starts the overlay's fade-in after 0.5 s, and the fade takes
+another 0.5 s unless the OS asks for reduced motion. NeeView 46.3 reads
+`IsLoadingPageVisible` nowhere, so Leafturn gives it this meaning: the
+placeholder's off switch. The settings window lists both keys on the View page,
+and an edit applies to every open reader at once. `--hide-page-loading` turns
+the first key off for a session without saving it, and an edit replaces it.
+
 At the settings boundary for opening a book, pass the resolved template, current
 values, optional remembered book values and the recursion hint to
 `BookSettingPolicy::mix`. Callers record current values after a successful
@@ -120,9 +142,10 @@ path (NeeView's config path), or NeeView's key split into words
 (`Rotate Center`). An exact label or path ranks first.
 
 An edit is validated as a load would validate it, then applies to every open
-reader at once. Theme, canvas and `View` edits change the open readers. Book
-defaults and opening policies apply when the next book opens. A theme or
-canvas edit replaces a session choice such as `--theme` or safe mode. With
+reader at once. Theme, canvas, `View`, `Performance` and `Notice` edits change
+the open readers. Book defaults and opening policies apply when the next book
+opens. A theme, canvas or placeholder edit replaces a session choice such as
+`--theme`, `--hide-page-loading` or safe mode. With
 `--settings`, a writer applies each burst of edits in order to the file's
 current contents and saves sparsely. Values edited elsewhere survive, and a
 value returned to its default leaves the file. Without `--settings`, edits

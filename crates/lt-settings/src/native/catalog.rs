@@ -19,7 +19,7 @@ pub enum Page {
     Book,
     /// Where each book value comes from when a book opens.
     Opening,
-    /// Rotation, zoom, start position and motion.
+    /// Rotation, zoom, start position, motion and the loading placeholder.
     View,
 }
 
@@ -48,7 +48,10 @@ impl Page {
                 "Where each value comes from when a book opens. Restore uses what that book \
                  last used, and Continue keeps the previous book's value."
             }
-            Self::View => "Rotation, zoom, start position and motion, shared by every book.",
+            Self::View => {
+                "Rotation, zoom, start position, motion and the loading placeholder, shared by \
+                 every book."
+            }
         }
     }
 
@@ -435,6 +438,13 @@ const MOVEMENT: &[Choice] = &[
     choice("Snap", "Snap back"),
 ];
 const PAGE_MOVE: &[Choice] = &[choice("Scroll", "Slide"), choice("Fade", "Fade")];
+const LOADING_STYLE: &[Choice] = &[
+    choice("None", "Never"),
+    choice("Normal", "Message"),
+    choice("NormalIconOnly", "Icon"),
+    choice("Tiny", "Small message"),
+    choice("TinyIconOnly", "Small icon"),
+];
 const SECONDS: Control = Control::Number(Range {
     min: 0.0,
     max: 1.0,
@@ -769,6 +779,20 @@ static SETTINGS: &[Setting] = &[
         "Page change time",
         "Zero changes pages at once.",
         SECONDS,
+    ),
+    setting(
+        Page::View,
+        "Performance.IsLoadingPageVisible",
+        "Loading placeholder",
+        "Show a placeholder when a page still has nothing to show after a short wait.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "Notice.NowLoadingShowMessageStyle",
+        "Placeholder style",
+        "How the loading placeholder looks. Never hides it, as turning it off does.",
+        Control::Choice(LOADING_STYLE),
     ),
 ];
 

@@ -4089,7 +4089,8 @@ mod book_edge {
     /// nothing says a page is loading.
     fn assert_kept(view: &ReaderView, before: &Shown, case: &str) {
         assert!(!view.loading, "{case}: marked loading");
-        assert_eq!(view.overlay_status(), None, "{case}: a placeholder shows");
+        assert!(!view.placeholder_visible(), "{case}: a placeholder shows");
+        assert_eq!(view.status, None, "{case}: a message shows");
         assert_eq!(indices(view), before.indices, "{case}: another frame");
         assert!(
             view.visible
@@ -4340,7 +4341,8 @@ mod book_edge {
         window.read(|view, _| {
             assert_eq!(indices(view), [1]);
             assert!(!view.loading);
-            assert_eq!(view.overlay_status(), None);
+            assert!(!view.placeholder_visible());
+            assert_eq!(view.status, None);
             assert_eq!(view.completed_intent, view.intent);
             assert_eq!(view.notice.as_ref().map(|n| n.text), Some("Last page"));
         });
@@ -4471,5 +4473,397 @@ mod book_edge {
         assert_eq!(text(&window), Some("First page"));
         app.advance_clock(NOTICE_TIME / 2);
         assert_eq!(text(&window), None);
+    }
+}
+
+mod loading_placeholder {
+    use super::*;
+    use crate::reader::placeholder::GRACE;
+    use lt_core::notice::ShowMessageStyle;
+    use lt_settings::native::{NativeSettings, catalog::SettingValue};
+    use settings::SettingsModel;
+
+    /// A reader whose loader does not start until the test says so, which is
+    /// as slow a decode as the test's own clock can describe. Until then the
+    /// reader has nothing to draw.
+    struct Held {
+        window: TestAppWindow<ReaderView>,
+        release: async_channel::Sender<()>,
+    }
+
+    impl Held {
+        /// Lets the loader open the book, and the reader receive its pages.
+        fn release(&self, app: &TestApp) {
+            self.release.try_send(()).unwrap();
+            app.run_until_parked();
+        }
+    }
+
+    fn open(
+        app: &mut TestApp,
+        options: ReaderOptions,
+        book: ScheduledTestBook,
+        hold: bool,
+    ) -> Held {
+        // The spinner and the fade are animations, which these tests do not
+        // time. Reduced motion shows the placeholder at once and still.
+        app.update(|cx| cx.set_reduce_motion(true));
+        let (release, held) = async_channel::bounded(1);
+        let window = app.open_window(|window, cx| {
+            let client =
+                decode::DecodeService::shared(cx, lt_sched::still::Limits::default()).client();
+            let mut view = ReaderView::with_runner(
+                "Loading".into(),
+                options.clone(),
+                window,
+                cx,
+                move |commands, completed| async move {
+                    if hold {
+                        let _ = held.recv().await;
+                    }
+                    scheduled::run(
+                        4.try_into().unwrap(),
+                        options,
+                        book,
+                        client,
+                        commands,
+                        completed,
+                    )
+                    .await;
+                },
+            );
+            view.scheduled = true;
+            view
+        });
+        app.run_until_parked();
+        Held { window, release }
+    }
+
+    fn shown(window: &TestAppWindow<ReaderView>) -> bool {
+        window.read(|view, _| view.placeholder_visible())
+    }
+
+    /// Whether the reader holds a grace timer. An idle reader holds none.
+    fn timer(window: &TestAppWindow<ReaderView>) -> bool {
+        window.read(|view, _| view.grace.is_some())
+    }
+
+    /// How many times the placeholder has come up.
+    fn appearances(window: &TestAppWindow<ReaderView>) -> u64 {
+        window.read(|view, _| view.placeholder_serial)
+    }
+
+    fn pixels(window: &TestAppWindow<ReaderView>) -> bool {
+        window.read(|view, _| !indices(view).is_empty())
+    }
+
+    #[test]
+    fn loading_placeholder_appears_only_for_pages_without_pixels() {
+        // 1. A cached page: the book is open and its first page decoded before
+        // anyone looked, and a turn finds the next one prefetched.
+        let mut app = TestApp::new();
+        let mut cached = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook::default(),
+            false,
+        );
+        assert!(pixels(&cached.window));
+        cached.window.simulate_keystroke("right");
+        assert_eq!(cached.window.read(|view, _| indices(view)), [1]);
+        app.advance_clock(GRACE * 2);
+        assert_eq!(appearances(&cached.window), 0, "a cached page showed it");
+        assert!(!timer(&cached.window), "an idle reader holds a timer");
+
+        // 2. A page with only a preview: its detail is refused, so the
+        // preview is all it will ever have. It is a page.
+        let mut app = TestApp::new();
+        let mut preview = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook {
+                refuse_detail: true,
+                ..ScheduledTestBook::default()
+            },
+            false,
+        );
+        preview.window.simulate_keystroke("right");
+        preview.window.read(|view, _| {
+            assert_eq!(indices(view), [1]);
+            assert!(view.status.is_some(), "the detail was not refused");
+        });
+        app.advance_clock(GRACE * 3);
+        assert_eq!(appearances(&preview.window), 0, "a preview showed it");
+        assert!(!timer(&preview.window));
+
+        // 3. A page that decodes within the grace period. The reader has
+        // nothing to draw until it does, and keeps time while it waits, but
+        // it never gets as far as showing.
+        let mut app = TestApp::new();
+        let prompt = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook::default(),
+            true,
+        );
+        assert!(!pixels(&prompt.window));
+        assert!(timer(&prompt.window), "the wait has no timer");
+        app.advance_clock(GRACE - Duration::from_millis(1));
+        assert!(!shown(&prompt.window), "it showed before the grace period");
+        prompt.release(&app);
+        assert!(pixels(&prompt.window));
+        assert!(!timer(&prompt.window), "pixels left the timer running");
+        app.advance_clock(GRACE * 2);
+        assert_eq!(appearances(&prompt.window), 0, "a prompt page showed it");
+
+        // 4. A slow decode with no pixels shows it, but only once the grace
+        // period is up, and hides it the moment pixels arrive.
+        let mut app = TestApp::new();
+        let slow = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook::default(),
+            true,
+        );
+        app.advance_clock(GRACE / 2);
+        assert!(!shown(&slow.window));
+        app.advance_clock(GRACE / 2 - Duration::from_millis(1));
+        assert!(!shown(&slow.window), "it showed a millisecond early");
+        app.advance_clock(Duration::from_millis(1));
+        assert!(shown(&slow.window), "it never showed");
+        assert!(!timer(&slow.window), "a shown placeholder holds a timer");
+        assert_eq!(appearances(&slow.window), 1);
+        slow.window
+            .read(|view, _| assert_eq!(view.placeholder_text(), Some("Opening archive…")));
+        slow.release(&app);
+        assert!(pixels(&slow.window));
+        assert!(!shown(&slow.window), "it stayed over pixels");
+        assert!(!timer(&slow.window));
+        app.advance_clock(GRACE * 2);
+        assert_eq!(appearances(&slow.window), 1, "it came back over pixels");
+
+        // 5. With IsLoadingPageVisible off it never shows, however slow, and
+        // the reader does not even keep time.
+        let mut app = TestApp::new();
+        let off = open(
+            &mut app,
+            ReaderOptions {
+                show_loading: false,
+                ..ReaderOptions::default()
+            },
+            ScheduledTestBook::default(),
+            true,
+        );
+        assert!(off.window.read(|view, _| view.awaiting_pixels()));
+        assert!(!timer(&off.window), "a disabled placeholder holds a timer");
+        app.advance_clock(GRACE * 10);
+        assert_eq!(appearances(&off.window), 0, "a disabled placeholder showed");
+        off.release(&app);
+        assert!(pixels(&off.window));
+        assert_eq!(appearances(&off.window), 0);
+    }
+
+    #[test]
+    fn a_turn_over_a_retained_page_never_shows_the_placeholder() {
+        // The page on screen is a fallback for the one being loaded, however
+        // slowly. The placeholder is for a page with nothing to draw.
+        let mut app = TestApp::new();
+        let mut held = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook::default(),
+            false,
+        );
+        held.window.update(|view, _, cx| {
+            // A turn the loader has not answered.
+            view.loading = true;
+            view.restart_grace(cx);
+        });
+        assert!(held.window.read(|view, _| indices(view) == [0]));
+        assert!(!timer(&held.window), "a retained page started a timer");
+        app.advance_clock(GRACE * 4);
+        assert_eq!(appearances(&held.window), 0);
+        assert!(!shown(&held.window));
+    }
+
+    #[test]
+    fn a_turn_gives_the_wait_for_its_page_a_grace_period_of_its_own() {
+        let mut app = TestApp::new();
+        let mut held = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook::default(),
+            true,
+        );
+        app.advance_clock(GRACE * 3 / 4);
+        // A turn queued mid-wait is for another page, which has had no time.
+        held.window.update(|view, window, cx| {
+            view.queue_navigation(Command::Turn(Turn::Next, TurnUnit::Frame), window, cx);
+        });
+        app.advance_clock(GRACE / 2);
+        assert!(!shown(&held.window), "the new page had no grace period");
+        app.advance_clock(GRACE / 2);
+        assert!(shown(&held.window));
+        // Once it is up, another turn does not take it away and bring it back.
+        held.window.update(|view, window, cx| {
+            view.queue_navigation(Command::Turn(Turn::Next, TurnUnit::Frame), window, cx);
+        });
+        assert!(shown(&held.window));
+        assert_eq!(appearances(&held.window), 1);
+        held.release(&app);
+        assert!(!shown(&held.window) && !timer(&held.window));
+    }
+
+    #[test]
+    fn a_failed_page_with_nothing_to_show_waits_to_say_it_is_loading() {
+        let mut app = TestApp::new();
+        let mut broken = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook {
+                bad_page: Some(0),
+                ..ScheduledTestBook::default()
+            },
+            false,
+        );
+        broken.window.read(|view, _| {
+            assert!(indices(view).is_empty());
+            assert!(view.status.is_some());
+            assert!(!view.awaiting_pixels());
+        });
+        // A turn that is not answered yet: the error is all that is up, and
+        // the placeholder takes the view's message after the grace period.
+        broken.window.update(|view, _, cx| {
+            view.loading = true;
+            view.restart_grace(cx);
+        });
+        assert!(!shown(&broken.window));
+        app.advance_clock(GRACE);
+        broken
+            .window
+            .read(|view, _| assert_eq!(view.placeholder_text(), Some("Loading page…")));
+        // The frame that ends the wait ends the placeholder, and the error
+        // the reader keeps is the view's message again.
+        broken.window.update(|view, _, cx| {
+            view.loading = false;
+            view.sync_placeholder(cx);
+        });
+        assert!(!shown(&broken.window) && !timer(&broken.window));
+    }
+
+    #[test]
+    fn the_placeholder_follows_edits_of_its_settings() {
+        let mut app = TestApp::new();
+        let model = app.update(|cx| SettingsModel::install(NativeSettings::default(), None, cx));
+        let held = open(
+            &mut app,
+            ReaderOptions::default(),
+            ScheduledTestBook::default(),
+            true,
+        );
+        let edit = |app: &mut TestApp, path: &str, value: SettingValue| {
+            let setting = lt_settings::native::catalog::find(path).unwrap();
+            app.update(|cx| {
+                model.update(cx, |model, cx| model.edit(setting, value, cx).unwrap());
+            });
+        };
+        let look = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| (view.placeholder_visible(), view.placeholder_text()))
+        };
+        app.advance_clock(GRACE);
+        assert_eq!(look(&held.window), (true, Some("Opening archive…")));
+
+        // Off takes it down and drops the timer, on starts the wait again.
+        edit(
+            &mut app,
+            "Performance.IsLoadingPageVisible",
+            SettingValue::Bool(false),
+        );
+        assert_eq!(look(&held.window), (false, None));
+        assert!(!timer(&held.window));
+        edit(
+            &mut app,
+            "Performance.IsLoadingPageVisible",
+            SettingValue::Bool(true),
+        );
+        assert!(timer(&held.window));
+        app.advance_clock(GRACE);
+        assert_eq!(look(&held.window), (true, Some("Opening archive…")));
+
+        // The style restyles it in place, and `None` is another way off.
+        edit(
+            &mut app,
+            "Notice.NowLoadingShowMessageStyle",
+            SettingValue::Text("TinyIconOnly".into()),
+        );
+        assert_eq!(look(&held.window), (true, None));
+        held.window.read(|view, _| {
+            assert_eq!(view.loading_style, ShowMessageStyle::TinyIconOnly);
+        });
+        edit(
+            &mut app,
+            "Notice.NowLoadingShowMessageStyle",
+            SettingValue::Text("None".into()),
+        );
+        assert_eq!(look(&held.window), (false, None));
+        assert!(!timer(&held.window));
+        edit(
+            &mut app,
+            "Notice.NowLoadingShowMessageStyle",
+            SettingValue::Text("Tiny".into()),
+        );
+        app.advance_clock(GRACE);
+        assert_eq!(look(&held.window), (true, Some("Opening archive…")));
+        held.release(&app);
+        assert_eq!(look(&held.window), (false, None));
+        assert!(pixels(&held.window));
+    }
+
+    #[test]
+    fn the_placeholder_draws_in_every_style_with_an_accessible_status() {
+        use gpui_kit::Element as _;
+
+        for (style, words) in [
+            (ShowMessageStyle::Normal, true),
+            (ShowMessageStyle::NormalIconOnly, false),
+            (ShowMessageStyle::Tiny, true),
+            (ShowMessageStyle::TinyIconOnly, false),
+        ] {
+            for reduce_motion in [true, false] {
+                let mut app = TestApp::new();
+                let mut held = open(
+                    &mut app,
+                    ReaderOptions {
+                        loading_style: style,
+                        ..ReaderOptions::default()
+                    },
+                    ScheduledTestBook::default(),
+                    true,
+                );
+                app.update(|cx| cx.set_reduce_motion(reduce_motion));
+                app.advance_clock(GRACE);
+                let case = format!("{style:?}, reduce motion {reduce_motion}");
+                assert!(shown(&held.window), "{case}");
+                held.window.draw();
+                assert!(shown(&held.window), "{case}: hidden by a draw");
+                // The status names what the reader waits for, with or
+                // without the words on screen.
+                held.window.update(|view, _, cx| {
+                    assert_eq!(
+                        view.placeholder_text(),
+                        words.then_some("Opening archive…"),
+                        "{case}"
+                    );
+                    let status = view.placeholder_status(cx).unwrap().into_element();
+                    assert!(view.placeholder_element(cx).is_some(), "{case}");
+                    let mut node = Default::default();
+                    status.write_a11y_info(&mut node);
+                    assert_eq!(node.label(), Some("Opening archive…"), "{case}");
+                });
+                held.release(&app);
+                held.window.draw();
+                assert!(!shown(&held.window), "{case}");
+            }
+        }
     }
 }

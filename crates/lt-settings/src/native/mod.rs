@@ -6,6 +6,7 @@ mod store;
 
 use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy},
+    notice::ShowMessageStyle,
     reading::PageEndAction,
     view_transform::TransformPreferences,
 };
@@ -15,7 +16,7 @@ pub use schema::{DecodeError, EncodeError, SettingIssue};
 pub use store::{LoadError, LoadOutcome, SaveError, SettingsFile, UnreadableSettings};
 
 /// The persisted reader configuration.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NativeSettings {
     /// Values from the current or most recently opened book. This is the
     /// source for Continue.
@@ -32,6 +33,27 @@ pub struct NativeSettings {
     pub theme: ThemeType,
     /// The canvas behind the pages.
     pub background: BackgroundMode,
+    /// `Performance.IsLoadingPageVisible`: whether a page with nothing to
+    /// show gets a placeholder. Upstream's default is on.
+    pub loading_page_visible: bool,
+    /// `Notice.NowLoadingShowMessageStyle`: how that placeholder looks.
+    pub loading_style: ShowMessageStyle,
+}
+
+impl Default for NativeSettings {
+    fn default() -> Self {
+        Self {
+            current_book: BookSetting::default(),
+            default_book: BookSetting::default(),
+            book_policy: BookSettingPolicy::default(),
+            page_end_action: PageEndAction::default(),
+            view_transforms: TransformPreferences::default(),
+            theme: ThemeType::default(),
+            background: BackgroundMode::default(),
+            loading_page_visible: true,
+            loading_style: ShowMessageStyle::default(),
+        }
+    }
 }
 
 impl NativeSettings {
