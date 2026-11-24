@@ -199,8 +199,11 @@ fn start(app: &mut TestAppContext, launch: &ReaderLaunch, policy: MountPolicy) {
     });
 }
 
-fn notice(app: &mut TestAppContext, window: WindowHandle<ReaderView>) -> bool {
-    status(app, window).is_some_and(|status| status.contains(MOUNT_BLOCKED_NOTICE))
+/// Whether the reader tells the user, about `page`, that the mount is blocked.
+fn notice(app: &mut TestAppContext, window: WindowHandle<ReaderView>, page: u32) -> bool {
+    status(app, window).is_some_and(|status| {
+        status.starts_with(&format!("Page {page} — ")) && status.contains(MOUNT_BLOCKED_NOTICE)
+    })
 }
 
 /// A mount that never answers while its page is still wanted ends the wait
@@ -220,7 +223,7 @@ fn a_mount_that_stops_answering_is_quarantined_and_a_retry_recovers() {
         &launch,
         MountPolicy {
             cancel_grace: Duration::ZERO,
-            stall_limit: Duration::from_millis(250),
+            stall_limit: Duration::from_secs(1),
             poll: Duration::from_millis(1),
         },
     );
@@ -229,14 +232,14 @@ fn a_mount_that_stops_answering_is_quarantined_and_a_retry_recovers() {
     // The mount stops answering as the reader turns to a page behind it.
     gate.hold_next(1);
     app.simulate_keystrokes(window.into(), "pagedown");
-    settle(&mut app, window, |app| notice(app, window));
+    settle(&mut app, window, |app| notice(app, window, 2));
     let (reads, held, _) = gate.counts();
     assert_eq!(held, 1, "the read is stuck in the mount");
     assert!(held <= MAX_BLOCKED_PER_DEVICE, "stuck workers are bounded");
 
     // Further demand for the mount is refused, not started behind the stuck read.
     app.simulate_keystrokes(window.into(), "pagedown");
-    settle(&mut app, window, |app| notice(app, window));
+    settle(&mut app, window, |app| notice(app, window, 3));
     assert_eq!(gate.counts().0, reads, "no worker started on the mount");
 
     // A book on a disk of its own opens meanwhile. The mount stays quarantined.
@@ -250,7 +253,10 @@ fn a_mount_that_stops_answering_is_quarantined_and_a_retry_recovers() {
         } else {
             let other = open_book(&mut app, &launch, &local);
             assert!(status(&mut app, other).is_none());
-            assert!(notice(&mut app, window), "the mount is still quarantined");
+            assert!(
+                notice(&mut app, window, 3),
+                "the mount is still quarantined"
+            );
         }
     }
 
@@ -307,7 +313,7 @@ fn a_cancelled_read_stuck_in_a_mount_is_quarantined_after_the_grace() {
 
     // The reader moves on while the read is stuck.
     app.simulate_keystrokes(window.into(), "pagedown");
-    settle(&mut app, window, |app| notice(app, window));
+    settle(&mut app, window, |app| notice(app, window, 3));
     let (reads, held, _) = gate.counts();
     assert!(held == 1 && held <= MAX_BLOCKED_PER_DEVICE);
 
@@ -320,7 +326,7 @@ fn a_cancelled_read_stuck_in_a_mount_is_quarantined_after_the_grace() {
         settle(&mut app, window, |_| true);
     }
     assert!(
-        notice(&mut app, window),
+        notice(&mut app, window, 3),
         "a late result replaced the notice"
     );
 }

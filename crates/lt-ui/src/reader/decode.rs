@@ -534,6 +534,16 @@ impl SpriteSource for PinnedSprites {
         self.lease.as_ref().unwrap().output.page.sprites.sprite(key)
     }
 
+    fn read_guard(&self) -> Option<Arc<dyn ReadGuard>> {
+        self.lease
+            .as_ref()
+            .unwrap()
+            .output
+            .page
+            .sprites
+            .read_guard()
+    }
+
     fn tile_read(&self, key: TileKey) -> Option<TileRead> {
         self.lease
             .as_ref()
@@ -886,6 +896,7 @@ impl DecodeService {
                                     guard: Arc::clone(guard),
                                     cancelled: Arc::clone(&cancelled),
                                     cancelled_at: None,
+                                    settled: false,
                                 },
                             );
                         }
@@ -1011,6 +1022,9 @@ struct Watched {
     cancelled: Arc<AtomicBool>,
     /// When the service first saw the demand cancelled.
     cancelled_at: Option<Instant>,
+    /// Another execution on the same source was quarantined, which abandoned
+    /// the source for all of them: the read in flight is that one's, not this.
+    settled: bool,
 }
 
 /// Quarantines the mount of every execution stuck in a read: one still
@@ -1028,12 +1042,20 @@ fn quarantine_stuck_reads(
     let stuck: Vec<Attempt> = watched
         .iter_mut()
         .filter_map(|(attempt, watch)| {
+            if watch.settled {
+                return None;
+            }
             if watch.cancelled_at.is_none() && watch.cancelled.load(Ordering::Acquire) {
                 watch.cancelled_at = Some(now);
             }
             let reading = watch.guard.stalled_for(now)?;
+            // A read that began after the cancel is another's, not a stuck one:
+            // the stuck read has been in flight since before it.
             let stuck = match watch.cancelled_at {
-                Some(at) => now.saturating_duration_since(at) >= policy.cancel_grace,
+                Some(at) => {
+                    now.saturating_duration_since(at) >= policy.cancel_grace
+                        && reading >= policy.cancel_grace
+                }
                 None => reading >= policy.stall_limit,
             };
             stuck.then_some(*attempt)
@@ -1043,9 +1065,17 @@ fn quarantine_stuck_reads(
         let Some(watch) = watched.remove(&attempt) else {
             continue;
         };
+        if watch.settled {
+            continue;
+        }
         // Later reads of the book fail at once, and the stuck read's bytes
         // are discarded when it returns.
         watch.guard.abandon();
+        for other in watched.values_mut() {
+            if std::ptr::addr_eq(Arc::as_ptr(&other.guard), Arc::as_ptr(&watch.guard)) {
+                other.settled = true;
+            }
+        }
         if let Some(blocked) = scheduler.quarantine(attempt) {
             for id in blocked.subscribers {
                 notices.notify(id, blocked.key.clone(), Err(DecodeFailure::Blocked));

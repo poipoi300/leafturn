@@ -225,6 +225,7 @@ impl Reserved {
                 scratch: Some(self.total - self.workspace + required),
                 ..self.learned
             },
+            _ if error.is_mount_blocked() => return DecodeFailure::Blocked,
             _ => return DecodeFailure::Page(error.to_string()),
         };
         DecodeFailure::Credit {

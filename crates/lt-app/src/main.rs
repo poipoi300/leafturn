@@ -852,6 +852,7 @@ impl ScheduledBook for ReaderBook {
                         },
                         error: error.to_string(),
                     },
+                    _ if error.is_mount_blocked() => DecodeFailure::Blocked,
                     _ => DecodeFailure::Page(error.to_string()),
                 })?;
             if let Some(regions) = decoded.regions.take() {

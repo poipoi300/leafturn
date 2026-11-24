@@ -224,12 +224,17 @@ the Windows captures of #19 (replayed under #80).
   identity are treated as one.
 - **Verified cold NVMe.** `drop_caches` was not available and residency was not checked.
 - **NeeView on a share:** needs the Windows captures of #19 (and the replay of #80).
-- **What the reader's quarantine does not watch.** Opening a book and finishing its listing read the mount before
-  any decode runs, outside the decode service; a mount that is dead at that moment holds the open until it
-  answers, and the window can still be closed or replaced. Folder pages and archives read through their own
-  workers and have no read guard. The stall limit is a choice, not a measurement: a wanted page's read may wait
-  5 s before the mount is called blocked (a slow link must not read as a dead one), against the 250 ms grace after
-  a cancel; both are `MountPolicy` fields, with the 50 ms poll.
+- **What the reader's quarantine does not watch.** Only reads through a source on a network mount are watched: a
+  ZIP's, and a loose image's. Opening a book, finishing its listing and `page.validate()`'s `stat` calls read the
+  mount outside the decode service; a mount that is dead then holds that call until it answers, and the window
+  can still be closed or replaced. Pages of a folder on a mount decode in this process and have no read guard;
+  archives read through their own workers and have none either. A loose image's blocked read reaches the reader as
+  a provider error, so only a ZIP page shows the retry notice. A reload that arrives before the stall limit
+  (or after an open that failed) finds nothing quarantined to retry, so its page is refused with the notice once
+  the stuck read is quarantined, and a second reload retries. The stall limit is a choice, not a measurement: a
+  wanted page's read may wait 5 s before the mount is called blocked (a slow link must not read as a dead one),
+  against the 250 ms grace after a cancel; both are `MountPolicy` fields, with the 50 ms poll. A region tile
+  stuck on a mount is quarantined with its page, and is not announced until the reader turns to a page.
 - **Repeats.** 12 distinct pages per fixture, not 50 cold repeats.
 
 ## Follow-ups

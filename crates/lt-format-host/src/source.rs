@@ -86,7 +86,8 @@ impl std::fmt::Debug for FileSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileSource")
             .field("inner", &self.inner)
-            .field("through_medium", &self.medium.is_some())
+            .field("routed", &self.medium.is_some())
+            .field("guarded", &self.watch.is_some())
             .finish()
     }
 }

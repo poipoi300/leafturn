@@ -340,55 +340,112 @@ fn retries_leave_at_most_the_capped_number_of_workers_stuck_on_a_mount() {
     // service learns of each return in its own time, so demand is refused
     // until then and never starts a worker.
     let fresh = Mount::answering();
-    for epoch in 10.. {
+    let mut recovered = false;
+    for epoch in 10..110 {
         client.submit(epoch, true, vec![fetch(page(&fresh, 0, MOUNT))]);
         let reply = next(&mut app, &client);
         if reply.value.is_ok() {
+            recovered = true;
             break;
         }
         assert!(blocked(&reply));
         assert_eq!(fresh.starts(), 0);
     }
+    assert!(recovered, "the mount never took work again");
+}
+
+use lt_core::pyramid::{Pyramid, TileKey};
+use lt_raster::{image::Bgra8Image, source::TileRead};
+
+struct Tile(Arc<Mount>);
+
+impl SpriteSource for Tile {
+    fn pyramid(&self) -> &Pyramid {
+        static PYRAMID: std::sync::OnceLock<Pyramid> = std::sync::OnceLock::new();
+        PYRAMID.get_or_init(|| Pyramid::new(512, 512, TileGrid::DEFAULT))
+    }
+
+    fn sprite(&self, key: TileKey) -> Bgra8Image {
+        let edge = self.pyramid().grid().sprite_edge();
+        let _ = key;
+        Bgra8Image::from_raw(edge, edge, vec![0; (edge * edge * 4) as usize])
+    }
+
+    fn tile_read(&self, _: TileKey) -> Option<TileRead> {
+        Some(TileRead {
+            input: 1,
+            scratch: 1,
+            volume: 7,
+            serial: true,
+        })
+    }
+
+    fn read_guard(&self) -> Option<Arc<dyn ReadGuard>> {
+        Some(Arc::clone(&self.0) as _)
+    }
+
+    fn decode_sprite(&self, key: TileKey, _: &Arc<AtomicBool>) -> Result<Bgra8Image, String> {
+        self.0.read();
+        Ok(self.sprite(key))
+    }
+}
+
+#[test]
+fn a_page_pinned_for_the_reader_still_names_the_guard_of_its_tiles() {
+    let mut app = TestApp::new();
+    let client = start(&mut app, policy(NEVER, NEVER));
+    let mount = Mount::answering();
+    let mut job = page(&mount, 0, MOUNT);
+    let read = Arc::clone(&mount);
+    job.work.data = Arc::new(move |_| {
+        Ok(DecodeOutput {
+            page: LoadedPage {
+                name: "tiled".into(),
+                pixel_aspect: 1.0,
+                sprites: Arc::new(Tile(Arc::clone(&read))),
+            },
+            bytes: 0,
+            display_size: (512.0, 512.0),
+            detail: None,
+        })
+    });
+    client.submit(1, true, vec![fetch(job)]);
+    let ready = next(&mut app, &client);
+    let pixels = ready.value.expect("the page decodes");
+    let (loaded, _) = client.page(&pixels);
+    let guard = loaded.unwrap().sprites.read_guard();
+    assert!(
+        guard.is_some(),
+        "tiles read through the reader's pin are watched"
+    );
+}
+
+#[test]
+fn one_stuck_read_quarantines_one_worker_even_when_another_shares_its_source() {
+    let mut app = TestApp::new();
+    let client = start(&mut app, policy(NEVER, Duration::ZERO));
+    // Two pages of one book read the same source, on a bucket with two slots.
+    let mount = Mount::shut();
+    client.submit(
+        1,
+        true,
+        vec![
+            fetch(page(&mount, 0, Device::Local(7))),
+            fetch(page(&mount, 1, Device::Local(7))),
+        ],
+    );
+    settle(&mut app, || mount.starts() == 2 && mount.abandoned());
+    // Only the first stuck read is the mount's verdict; the other's reads fail
+    // at once on the abandoned source, so it returns and is not stuck.
+    let first = next(&mut app, &client);
+    assert!(blocked(&first));
+    mount.open();
+    let second = next(&mut app, &client);
+    assert!(second.value.is_ok(), "the other worker was not quarantined");
 }
 
 #[test]
 fn a_tile_stuck_in_a_mount_is_quarantined_like_a_page() {
-    use lt_core::pyramid::{Pyramid, TileKey};
-    use lt_raster::{image::Bgra8Image, source::TileRead};
-
-    struct Tile(Arc<Mount>);
-
-    impl SpriteSource for Tile {
-        fn pyramid(&self) -> &Pyramid {
-            static PYRAMID: std::sync::OnceLock<Pyramid> = std::sync::OnceLock::new();
-            PYRAMID.get_or_init(|| Pyramid::new(512, 512, TileGrid::DEFAULT))
-        }
-
-        fn sprite(&self, key: TileKey) -> Bgra8Image {
-            let edge = self.pyramid().grid().sprite_edge();
-            let _ = key;
-            Bgra8Image::from_raw(edge, edge, vec![0; (edge * edge * 4) as usize])
-        }
-
-        fn tile_read(&self, _: TileKey) -> Option<TileRead> {
-            Some(TileRead {
-                input: 1,
-                scratch: 1,
-                volume: 7,
-                serial: true,
-            })
-        }
-
-        fn read_guard(&self) -> Option<Arc<dyn ReadGuard>> {
-            Some(Arc::clone(&self.0) as _)
-        }
-
-        fn decode_sprite(&self, key: TileKey, _: &Arc<AtomicBool>) -> Result<Bgra8Image, String> {
-            self.0.read();
-            Ok(self.sprite(key))
-        }
-    }
-
     let mut app = TestApp::new();
     let client = start(&mut app, policy(NEVER, Duration::ZERO));
     let mount = Mount::shut();
