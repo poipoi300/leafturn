@@ -116,6 +116,11 @@ impl Overrides {
         self.slots.is_empty()
     }
 
+    /// What the user bound the slot to, if they changed it.
+    pub fn get(&self, slot: Slot) -> Option<&[Assignment]> {
+        self.slots.get(&slot).map(Vec::as_slice)
+    }
+
     /// Moves the overrides onto another preset without changing what they
     /// bind: the entries stay, and the base is the new preset. A caller that
     /// wants the old preset's defaults to survive a preset change would first
@@ -128,7 +133,7 @@ impl Overrides {
 
     /// The same overrides without the slots whose bindings equal the defaults
     /// under `defaults`, so a file written from an editor holds only
-    /// differences.
+    /// differences. The order of a slot's bindings does not matter.
     #[must_use]
     pub fn pruned(&self, defaults: &Keymap) -> Self {
         Self {
@@ -136,7 +141,12 @@ impl Overrides {
             slots: self
                 .slots
                 .iter()
-                .filter(|(slot, assignments)| defaults.defaults.get(slot) != Some(*assignments))
+                .filter(|(slot, assignments)| {
+                    !defaults
+                        .defaults
+                        .get(slot)
+                        .is_some_and(|default| same_set(default, assignments))
+                })
                 .map(|(slot, assignments)| (*slot, assignments.clone()))
                 .collect(),
         }
@@ -200,10 +210,15 @@ impl Keymap {
                     command: spec.id,
                     variant: shortcut.variant,
                 };
-                defaults.entry(slot).or_default().push(Assignment {
-                    trigger,
-                    argument: shortcut.argument,
-                });
+                // A shortcut that supplies the upstream name's own parameter
+                // is stored as `None`, the spelling an editor uses for it.
+                let argument = shortcut
+                    .argument
+                    .filter(|argument| slot.argument(None) != Some(*argument));
+                defaults
+                    .entry(slot)
+                    .or_default()
+                    .push(Assignment { trigger, argument });
             }
         }
         let mut effective = defaults.clone();
@@ -288,6 +303,31 @@ impl Keymap {
     pub fn conflicts(&self) -> &[Conflict] {
         &self.conflicts
     }
+
+    /// Every slot, in roster order.
+    pub fn slots(&self) -> impl Iterator<Item = Slot> + '_ {
+        self.effective.keys().copied()
+    }
+
+    /// Every slot that lists `trigger`, in roster order. More than one means
+    /// a conflict, and [`Self::lookup`] says which runs.
+    pub fn holders(&self, trigger: Trigger) -> impl Iterator<Item = Slot> + '_ {
+        self.effective
+            .iter()
+            .filter(move |(_, assignments)| {
+                assignments
+                    .iter()
+                    .any(|assignment| assignment.trigger == trigger)
+            })
+            .map(|(slot, _)| *slot)
+    }
+}
+
+/// Whether two binding lists hold the same assignments in any order.
+fn same_set(left: &[Assignment], right: &[Assignment]) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|assignment| right.contains(assignment))
+        && right.iter().all(|assignment| left.contains(assignment))
 }
 
 impl Slot {

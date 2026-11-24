@@ -1,5 +1,8 @@
 //! The searchable settings window. Its pages, rows and controls come from the
 //! settings catalogue alone, and its colours from the reader that opened it.
+//! A last page, Shortcuts, lists and edits the keymap.
+
+mod shortcuts;
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Div, Entity,
@@ -11,10 +14,11 @@ use gpui_kit::{
     component::input::{Input, InputEvent, InputState},
     div, px, size, transparent_black,
 };
+use lt_input::{Key, Modifiers, Trigger};
 use lt_settings::native::catalog::{self, Choice, Control, Page, Range, Setting, SettingValue};
 use lt_theme::{BackgroundMode, ColorToken, ReaderTheme, ThemeType};
 
-use super::{SettingEdited, SettingsModel};
+use super::{KeymapEdited, SettingEdited, SettingsModel};
 use crate::reader::{
     ReaderView,
     page_list::RowColors,
@@ -24,6 +28,44 @@ use crate::reader::{
 const NAV_WIDTH: f32 = 184.0;
 /// Width of keyboard focus rings. Controls reserve it.
 const RING: f32 = 2.0;
+
+/// The pages of the window: the catalogue's, then Shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    /// A page of catalogued settings.
+    Settings(Page),
+    /// The keymap editor.
+    Shortcuts,
+}
+
+impl Section {
+    /// Every section, in tab order.
+    pub const ALL: [Self; Page::ALL.len() + 1] = {
+        let mut all = [Self::Shortcuts; Page::ALL.len() + 1];
+        let mut position = 0;
+        while position < Page::ALL.len() {
+            all[position] = Self::Settings(Page::ALL[position]);
+            position += 1;
+        }
+        all
+    };
+
+    /// The tab's name.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Settings(page) => page.title(),
+            Self::Shortcuts => "Shortcuts",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|candidate| *candidate == self)
+            .expect("every section is listed")
+    }
+}
 
 /// The one settings window, while it is open.
 #[derive(Clone, Copy)]
@@ -37,12 +79,12 @@ pub struct SettingsWindow {
     theme: ReaderTheme,
     search: Entity<InputState>,
     query: String,
-    page: Page,
+    section: Section,
     /// The best match of the current search.
     found: Option<&'static Setting>,
     /// Why the last edit was refused.
     error: Option<String>,
-    tabs: [FocusHandle; Page::ALL.len()],
+    tabs: [FocusHandle; Section::ALL.len()],
     /// One focus handle per catalogued setting, for its control.
     controls: Vec<FocusHandle>,
     /// One focus handle per catalogued setting, for its reset button.
@@ -53,6 +95,8 @@ pub struct SettingsWindow {
     /// The reader whose theme the window takes, while it is open.
     opener: WeakEntity<ReaderView>,
     reader: Option<Subscription>,
+    /// The Shortcuts page's controls and the binding being recorded.
+    shortcuts: shortcuts::State,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -189,6 +233,8 @@ impl SettingsWindow {
                     cx.notify();
                 },
             ),
+            // A shortcut changed elsewhere, or by this window, redraws it.
+            cx.subscribe(&model, |_, _, KeymapEdited, cx| cx.notify()),
             cx.observe_window_appearance(window, |view, window, cx| {
                 let theme = view.model.read(cx).settings().theme;
                 if view.opener.upgrade().is_none() && theme == ThemeType::System {
@@ -215,7 +261,7 @@ impl SettingsWindow {
             theme,
             search,
             query: String::new(),
-            page: Page::Appearance,
+            section: Section::Settings(Page::Appearance),
             found: None,
             error: None,
             // Arrows move between pages; Tab enters at the selected one.
@@ -226,6 +272,7 @@ impl SettingsWindow {
             scroll: ScrollHandle::new(),
             opener: reader.downgrade(),
             reader: None,
+            shortcuts: shortcuts::State::new(cx),
             _subscriptions: subscriptions,
         };
         view.follow(reader, cx);
@@ -253,8 +300,8 @@ impl SettingsWindow {
 
     /// The selected page.
     #[must_use]
-    pub fn page(&self) -> Page {
-        self.page
+    pub fn page(&self) -> Section {
+        self.section
     }
 
     /// The best match of the current search, if any.
@@ -269,12 +316,50 @@ impl SettingsWindow {
         self.controls[index(setting)].is_focused(window)
     }
 
+    /// Searches settings and shortcuts. A key that a shortcut uses opens
+    /// Shortcuts, which otherwise stays while it has a match; failing that
+    /// the best setting's page opens, or Shortcuts when only a shortcut
+    /// matches.
     fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
         query.trim().clone_into(&mut self.query);
         self.found = catalog::search(&self.query).first().copied();
-        if let Some(found) = self.found {
-            self.page = found.page;
+        let rows = self.visible_shortcuts(cx);
+        let shortcuts = !rows.is_empty();
+        // A key with a modifier, a named key or a mouse trigger asks what
+        // it does; a bare letter is more likely the start of a word.
+        let asks_for_key = match self.query.parse::<Trigger>() {
+            Ok(Trigger::Key(chord)) => {
+                chord.modifiers != Modifiers::default() || !matches!(chord.key, Key::Char(_))
+            }
+            Ok(Trigger::Mouse(_)) => true,
+            Err(_) => false,
+        };
+        let answers_key = asks_for_key
+            && rows.first().is_some_and(|row| {
+                self.query
+                    .parse::<Trigger>()
+                    .is_ok_and(|key| row.triggers.contains(&key))
+            });
+        if answers_key {
+            self.section = Section::Shortcuts;
+            self.scroll.scroll_to_item(0);
+        } else if self.query.is_empty() || (self.section == Section::Shortcuts && shortcuts) {
+            self.scroll.scroll_to_item(0);
+        } else if let Some(found) = self.found {
+            self.section = Section::Settings(found.page);
             self.reveal(found);
+        } else if shortcuts {
+            self.section = Section::Shortcuts;
+            self.scroll.scroll_to_item(0);
+        }
+        // A recording whose row is no longer shown ends.
+        if self.section != Section::Shortcuts
+            || self
+                .shortcuts
+                .recording()
+                .is_some_and(|slot| rows.iter().all(|row| row.slot != slot))
+        {
+            self.shortcuts.drop_recording();
         }
         cx.notify();
     }
@@ -294,6 +379,9 @@ impl SettingsWindow {
     }
 
     fn reveal(&self, setting: &'static Setting) {
+        if self.section != Section::Settings(setting.page) {
+            return;
+        }
         if let Some(row) = self
             .visible(setting.page)
             .iter()
@@ -307,7 +395,11 @@ impl SettingsWindow {
     /// Scrolls the row whose control, colour field or reset button has focus
     /// into view.
     fn reveal_focus(&self, window: &Window, cx: &App) {
-        let focused = self.visible(self.page).into_iter().position(|setting| {
+        let Section::Settings(page) = self.section else {
+            self.reveal_shortcut_focus(window, cx);
+            return;
+        };
+        let focused = self.visible(page).into_iter().position(|setting| {
             let position = index(setting);
             self.controls[position].is_focused(window)
                 || self.resets[position].is_focused(window)
@@ -322,17 +414,24 @@ impl SettingsWindow {
 
     /// Moves to the best match and focuses its control.
     fn go_to_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section == Section::Shortcuts {
+            self.go_to_found_shortcut(window, cx);
+            return;
+        }
         let Some(found) = self.found else { return };
-        self.page = found.page;
+        self.section = Section::Settings(found.page);
         self.reveal(found);
         self.controls[index(found)].focus(window, cx);
         cx.notify();
     }
 
-    fn select_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = page;
+    fn select_page(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        if section != Section::Shortcuts {
+            self.shortcuts.drop_recording();
+        }
+        self.section = section;
         self.scroll.scroll_to_item(0);
-        self.tabs[page_index(page)].focus(window, cx);
+        self.tabs[section.index()].focus(window, cx);
         cx.notify();
     }
 
@@ -376,6 +475,11 @@ impl SettingsWindow {
     }
 
     fn capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A binding being recorded takes every key, and Escape cancels it.
+        if self.record_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let modifiers = event.keystroke.modifiers;
         let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
         let plain = !modifiers.modified();
@@ -394,7 +498,7 @@ impl SettingsWindow {
                     .update(cx, |search, cx| search.focus(window, cx));
             }
             "tab" if !modifiers.control && !modifiers.alt && !modifiers.platform => {
-                let selected = &self.tabs[page_index(self.page)];
+                let selected = &self.tabs[self.section.index()];
                 let in_tabs = self.tabs.iter().any(|tab| tab.is_focused(window));
                 if modifiers.shift {
                     window.focus_prev(cx);
@@ -420,8 +524,8 @@ impl SettingsWindow {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        let current = page_index(self.page);
-        let last = Page::ALL.len() - 1;
+        let current = self.section.index();
+        let last = Section::ALL.len() - 1;
         let next = match event.keystroke.key.as_str() {
             "up" => current.saturating_sub(1),
             "down" => (current + 1).min(last),
@@ -429,7 +533,7 @@ impl SettingsWindow {
             "end" => last,
             _ => return,
         };
-        self.select_page(Page::ALL[next], window, cx);
+        self.select_page(Section::ALL[next], window, cx);
         cx.stop_propagation();
     }
 
@@ -508,7 +612,14 @@ impl Render for SettingsWindow {
                     .flex_1()
                     .min_h_0()
                     .child(self.navigation(palette, window, cx))
-                    .child(self.content(palette, window, cx)),
+                    .child(match self.section {
+                        Section::Settings(page) => {
+                            self.content(page, palette, window, cx).into_any_element()
+                        }
+                        Section::Shortcuts => {
+                            self.shortcuts_page(palette, window, cx).into_any_element()
+                        }
+                    }),
             )
             .child(self.footer(palette, cx))
     }
@@ -520,7 +631,7 @@ impl SettingsWindow {
         let status = if self.query.is_empty() {
             String::new()
         } else {
-            match catalog::search(&self.query).len() {
+            match catalog::search(&self.query).len() + self.visible_shortcuts(cx).len() {
                 0 => "No matches".into(),
                 1 => "1 match".into(),
                 count => format!("{count} matches"),
@@ -579,32 +690,35 @@ impl SettingsWindow {
             .p_2()
             .border_r_1()
             .border_color(palette.rule());
-        for (position, page) in Page::ALL.into_iter().enumerate() {
-            list = list.child(self.tab(page, position, palette, window, cx));
+        for (position, section) in Section::ALL.into_iter().enumerate() {
+            list = list.child(self.tab(section, position, palette, window, cx));
         }
         list
     }
 
     fn tab(
         &self,
-        page: Page,
+        section: Section,
         position: usize,
         palette: Palette,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let selected = page == self.page;
-        let count = (!self.query.is_empty()).then(|| self.visible(page).len());
+        let selected = section == self.section;
+        let count = (!self.query.is_empty()).then(|| match section {
+            Section::Settings(page) => self.visible(page).len(),
+            Section::Shortcuts => self.visible_shortcuts(cx).len(),
+        });
         let focus = &self.tabs[position];
         let rows = palette.rows;
         let tab = div()
             .id(("settings-page", position))
             .track_focus(focus)
             .role(Role::Tab)
-            .aria_label(page.title())
+            .aria_label(section.title())
             .aria_selected(selected)
             .aria_position_in_set(position + 1)
-            .aria_size_of_set(Page::ALL.len())
+            .aria_size_of_set(Section::ALL.len())
             .cursor(CursorStyle::PointingHand)
             .relative()
             .h(px(34.0))
@@ -627,7 +741,7 @@ impl SettingsWindow {
             })
             .active(move |style| style.bg(rows.pressed))
             .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                view.select_page(page, window, cx);
+                view.select_page(section, window, cx);
             }))
             .on_key_down(cx.listener(Self::page_key))
             .child(
@@ -638,7 +752,7 @@ impl SettingsWindow {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .child(page.title()),
+                    .child(section.title()),
             )
             .children(count.map(|count| {
                 div()
@@ -653,8 +767,13 @@ impl SettingsWindow {
         }
     }
 
-    fn content(&self, palette: Palette, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
-        let page = self.page;
+    fn content(
+        &self,
+        page: Page,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let visible = self.visible(page);
         let mut panel = div()
             .id("settings-panel")
@@ -1116,7 +1235,12 @@ impl SettingsWindow {
     }
 
     fn footer(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        let saved = match self.model.read(cx).file() {
+        let model = self.model.read(cx);
+        let file = match self.section {
+            Section::Settings(_) => model.file(),
+            Section::Shortcuts => model.keymap_file(),
+        };
+        let saved = match file {
             Some(path) => format!("Saved to {}", path.display()),
             None => {
                 "Changes last until Leafturn closes. Start it with --settings to keep them.".into()
@@ -1287,13 +1411,6 @@ fn index(setting: &Setting) -> usize {
         .iter()
         .position(|catalogued| std::ptr::eq(catalogued, setting))
         .expect("the window shows catalogued settings")
-}
-
-fn page_index(page: Page) -> usize {
-    Page::ALL
-        .iter()
-        .position(|candidate| *candidate == page)
-        .expect("every page is listed")
 }
 
 /// Gives the Kit search field the reader theme's ink, caret and selection.

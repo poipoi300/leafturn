@@ -127,7 +127,7 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
     let mut app = TestApp::new();
     let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
     window.read(|view, _| {
-        assert_eq!(view.page(), Page::Appearance);
+        assert_eq!(view.page(), Section::Settings(Page::Appearance));
         assert_eq!(view.found(), None);
     });
 
@@ -155,7 +155,7 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
         search(&mut window, query);
         assert_eq!(found(&window), Some(expected), "{query}");
         window.read(|view, _| {
-            assert_eq!(view.page(), page, "{query}");
+            assert_eq!(view.page(), Section::Settings(page), "{query}");
             let visible = view.visible(page);
             assert!(visible.iter().all(|setting| setting.matches(query)));
             assert!(visible.iter().any(|setting| setting.path == expected));
@@ -182,7 +182,7 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
         }
         assert!(view.visible(Page::Appearance).is_empty());
         // "Entry keeps the archive's order" comes first.
-        assert_eq!(view.page(), Page::Book);
+        assert_eq!(view.page(), Section::Settings(Page::Book));
     });
 
     // Enter goes to the best match's control.
@@ -195,14 +195,14 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
     window.read(|view, _| {
         assert_eq!(view.found(), None);
         assert_eq!(view.visible(Page::Appearance).len(), 5);
-        assert_eq!(view.page(), Page::Appearance);
+        assert_eq!(view.page(), Section::Settings(Page::Appearance));
     });
 
     // An unmatched search leaves the page and highlights nothing.
     search(&mut window, "zzzz");
     window.read(|view, _| {
         assert_eq!(view.found(), None);
-        assert!(view.visible(view.page()).is_empty());
+        assert!(matches!(view.page(), Section::Settings(page) if view.visible(page).is_empty()));
     });
     // Down also leaves the search field for the best match.
     search(&mut window, "page change time");
@@ -337,12 +337,15 @@ fn settings_window_is_keyboard_navigable_with_accessible_names() {
     window.simulate_keystroke("tab");
     window.simulate_keystrokes("down down");
     window.update(|view, window, _| {
-        assert_eq!(view.page(), Page::Opening);
+        assert_eq!(view.page(), Section::Settings(Page::Opening));
         assert!(view.tabs[2].is_focused(window));
     });
     window.simulate_keystrokes("end up home");
-    window.read(|view, _| assert_eq!(view.page(), Page::Appearance));
-    window.simulate_keystrokes("end tab");
+    window.read(|view, _| assert_eq!(view.page(), Section::Settings(Page::Appearance)));
+    // Shortcuts is the last page, after View.
+    window.simulate_keystroke("end");
+    window.read(|view, _| assert_eq!(view.page(), Section::Shortcuts));
+    window.simulate_keystrokes("up tab");
     assert!(editing(&mut window, "View.RotateCenter"));
     window.simulate_keystroke("tab");
     assert!(editing(&mut window, "View.ScaleCenter"));
@@ -385,7 +388,7 @@ fn settings_window_is_keyboard_navigable_with_accessible_names() {
     window.update(|view, window, cx| {
         let tab = |position| {
             node(view.tab(
-                Page::ALL[position],
+                Section::ALL[position],
                 position,
                 Palette::new(&view.theme),
                 window,
@@ -890,4 +893,482 @@ fn canvas_black_and_white_use_the_configured_colours() {
 
 fn reader_with(app: &mut TestApp, options: ReaderOptions) -> TestAppWindow<ReaderView> {
     reader(app, options)
+}
+
+fn trigger(text: &str) -> lt_input::Trigger {
+    text.parse().unwrap()
+}
+
+/// The triggers a slot answers to in the settings model.
+fn bound(window: &TestAppWindow<SettingsWindow>, slot: lt_input::Slot) -> Vec<String> {
+    window.read(|view, cx| {
+        view.model
+            .read(cx)
+            .shortcuts()
+            .shortcut(slot)
+            .triggers
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    })
+}
+
+fn shown_rows(window: &TestAppWindow<SettingsWindow>) -> Vec<lt_input::Slot> {
+    window.read(|view, cx| {
+        view.visible_shortcuts(cx)
+            .iter()
+            .map(|row| row.slot)
+            .collect()
+    })
+}
+
+/// Searches for `query` and starts recording on the best match from the
+/// keyboard: Enter goes to its Add button, which Enter activates.
+fn record_found(window: &mut TestAppWindow<SettingsWindow>, query: &str) {
+    window.update(|view, window, cx| view.select_page(Section::Shortcuts, window, cx));
+    search(window, query);
+    window.simulate_keystroke("enter");
+    activate_focused(window);
+    window.update(|view, window, _| assert!(view.shortcuts.pad.is_focused(window)));
+}
+
+fn angle(reader: &TestAppWindow<ReaderView>) -> f64 {
+    reader.read(|view, _| view.transforms.manual.angle())
+}
+
+fn written_keymap(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn shortcut_editor_rebinds_a_command_and_reports_conflicts() {
+    use lt_input::{Overrides, ShortcutEditor, editor::first_slot};
+    let directory = tempfile::tempdir().unwrap();
+    let keymap = directory.path().join("keymap.toml");
+    let mut app = TestApp::new();
+    let (mut reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    let model = app.read(|cx| SettingsModel::global(cx).unwrap());
+    app.update(|cx| {
+        model.update(cx, |model, cx| {
+            let editor = ShortcutEditor::new(&Overrides::new(lt_command::Preset::default()));
+            model.use_keymap(editor.unwrap(), Some(keymap.clone()), cx);
+        });
+    });
+    let rotate = first_slot(CommandId::RotateRight);
+    let refit = first_slot(CommandId::RefitView);
+    let next = first_slot(CommandId::NextPage);
+
+    // The last page lists every command's slots with their shortcuts.
+    window.simulate_keystrokes("tab end");
+    window.draw();
+    window.read(|view, cx| {
+        assert_eq!(view.page(), Section::Shortcuts);
+        let rows = view.visible_shortcuts(cx);
+        let every = view.model.read(cx).shortcuts().shortcuts();
+        assert_eq!(rows, every);
+        assert!(rows.len() > CommandId::all().len());
+        assert!(rows.iter().all(|row| !row.modified));
+    });
+    assert_eq!(bound(&window, refit), ["r"]);
+    assert_eq!(bound(&window, rotate), Vec::<String>::new());
+
+    // Typing in the search stays in the settings window: the reader does
+    // not rotate, and an unbound key finds nothing.
+    search(&mut window, "Shift+R");
+    assert!(shown_rows(&window).is_empty());
+    assert_eq!(angle(&reader), 0.0);
+
+    // Record Shift+R for Rotate right. Nothing holds it, so it binds, the
+    // file holds only that change and the reader runs it at once.
+    record_found(&mut window, "rotate right");
+    window.simulate_keystroke("shift-r");
+    window.read(|view, _| {
+        assert_eq!(view.shortcuts.recording(), None);
+        assert_eq!(
+            view.shortcut_notice(),
+            Some("Shift+r now runs Rotate right.")
+        );
+    });
+    assert_eq!(bound(&window, rotate), ["Shift+r"]);
+    app.run_until_parked();
+    let text = written_keymap(&keymap);
+    assert!(text.contains("\"view.rotate.right\""), "{text}");
+    assert!(!text.contains("view.refit"), "{text}");
+    reader.simulate_keystroke("shift-r");
+    let turned = angle(&reader);
+    assert_ne!(turned, 0.0);
+
+    // "What does Shift+R do?" The key finds the command, from any page.
+    window.simulate_keystroke("secondary-f");
+    window.update(|view, window, cx| {
+        view.select_page(Section::Settings(Page::View), window, cx);
+    });
+    search(&mut window, "Shift+R");
+    assert_eq!(shown_rows(&window), [rotate]);
+    window.read(|view, _| assert_eq!(view.page(), Section::Shortcuts));
+    search(&mut window, "view.rotate.right");
+    assert_eq!(shown_rows(&window), [rotate]);
+
+    // R belongs to Reapply stretch mode. Recording it reports the command
+    // and waits; Escape leaves both as they were.
+    record_found(&mut window, "rotate right");
+    window.simulate_keystroke("r");
+    window.read(|view, _| {
+        assert_eq!(view.conflict(), Some((trigger("R"), vec![refit])));
+    });
+    window.draw();
+    window.update(|view, window, _| assert!(view.shortcuts.reassign.is_focused(window)));
+    window.simulate_keystroke("escape");
+    window.read(|view, _| {
+        assert_eq!(view.conflict(), None);
+        assert_eq!(view.shortcuts.recording(), None);
+    });
+    assert_eq!(bound(&window, refit), ["r"]);
+    assert_eq!(bound(&window, rotate), ["Shift+r"]);
+    // The window stays open: Escape only cancelled.
+    assert!(app.windows().contains(&window.handle().into()));
+
+    // This time, take it explicitly.
+    record_found(&mut window, "rotate right");
+    window.simulate_keystroke("r");
+    activate_focused(&mut window);
+    window.read(|view, _| {
+        assert_eq!(view.conflict(), None);
+        assert_eq!(
+            view.shortcut_notice(),
+            Some("r now runs Rotate right and no longer runs Reapply stretch mode.")
+        );
+    });
+    assert_eq!(bound(&window, rotate), ["Shift+r", "r"]);
+    assert_eq!(bound(&window, refit), Vec::<String>::new());
+    reader.simulate_keystroke("r");
+    assert_ne!(angle(&reader), turned);
+    app.run_until_parked();
+    let text = written_keymap(&keymap);
+    assert!(text.contains("\"view.refit\" = []"), "{text}");
+    assert!(!text.contains("page.next"), "{text}");
+
+    // A click: LeftClick turns the page, so it is a conflict too; Cancel
+    // keeps it there.
+    record_found(&mut window, "rotate right");
+    let at = point(px(10.0), px(10.0));
+    window.update(|view, window, cx| {
+        view.pad_pressed(
+            &gpui_kit::MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: gpui_kit::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            },
+            window,
+            cx,
+        );
+        view.pad_released(
+            &gpui_kit::MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: gpui_kit::Modifiers::default(),
+                click_count: 1,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(view.conflict(), None);
+    });
+    app.advance_clock(std::time::Duration::from_secs(1));
+    app.run_until_parked();
+    window.read(|view, _| {
+        assert_eq!(view.conflict(), Some((trigger("LeftClick"), vec![next])));
+    });
+    window.update(|view, window, cx| view.resolve(false, window, cx));
+    assert!(bound(&window, next).contains(&"LeftClick".to_owned()));
+    assert!(!bound(&window, rotate).contains(&"LeftClick".to_owned()));
+
+    // A double click and a wheel turn with a button held record as such.
+    record_found(&mut window, "rotate right");
+    window.update(|view, window, cx| {
+        for click_count in [1, 2] {
+            view.pad_pressed(
+                &gpui_kit::MouseDownEvent {
+                    button: MouseButton::Middle,
+                    position: at,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count,
+                    first_mouse: false,
+                },
+                window,
+                cx,
+            );
+            view.pad_released(
+                &gpui_kit::MouseUpEvent {
+                    button: MouseButton::Middle,
+                    position: at,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count,
+                },
+                window,
+                cx,
+            );
+        }
+    });
+    assert!(bound(&window, rotate).contains(&"MiddleDoubleClick".to_owned()));
+    record_found(&mut window, "rotate right");
+    window.update(|view, window, cx| {
+        view.pad_pressed(
+            &gpui_kit::MouseDownEvent {
+                button: MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                position: at,
+                modifiers: gpui_kit::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            },
+            window,
+            cx,
+        );
+        view.pad_wheel(
+            &gpui_kit::ScrollEvent {
+                position: at,
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+                modifiers: gpui_kit::Modifiers {
+                    shift: true,
+                    ..gpui_kit::Modifiers::default()
+                },
+                touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
+            },
+            window,
+            cx,
+        );
+    });
+    assert!(bound(&window, rotate).contains(&"Shift+XButton1+WheelDown".to_owned()));
+
+    // Remove one binding with its chip.
+    search(&mut window, "rotate right");
+    window.update(|view, window, cx| {
+        view.shortcuts.remove[&(rotate, trigger("Shift+R"))].focus(window, cx);
+    });
+    activate_focused(&mut window);
+    assert!(!bound(&window, rotate).contains(&"Shift+r".to_owned()));
+    window.read(|view, _| {
+        assert_eq!(
+            view.shortcut_notice(),
+            Some("Shift+r no longer runs Rotate right.")
+        );
+    });
+
+    // Reset one command: Reapply stretch mode gets R back from the preset,
+    // and the row says Rotate right, which the user gave R, still runs it.
+    search(&mut window, "view.refit");
+    window.update(|view, window, cx| {
+        let position = view.shortcuts.position(refit);
+        view.shortcuts.reset[position].focus(window, cx);
+    });
+    activate_focused(&mut window);
+    assert_eq!(bound(&window, refit), ["r"]);
+    window.read(|view, cx| {
+        let row = view.model.read(cx).shortcuts().shortcut(refit);
+        assert!(!row.modified);
+        assert_eq!(row.shadowed, [(trigger("R"), rotate)]);
+        assert!(
+            view.shortcut_notice()
+                .unwrap()
+                .ends_with("r stays with Rotate right."),
+            "{:?}",
+            view.shortcut_notice()
+        );
+    });
+
+    // Reset all leaves the file with the preset alone and R refits again.
+    window.update(|view, window, cx| view.shortcuts.reset_all.focus(window, cx));
+    activate_focused(&mut window);
+    window.read(|view, cx| {
+        assert!(view.model.read(cx).shortcuts().overrides().is_empty());
+        assert_eq!(
+            view.shortcut_notice(),
+            Some("Every shortcut follows the preset again.")
+        );
+    });
+    app.run_until_parked();
+    let text = written_keymap(&keymap);
+    assert!(!text.contains("Shortcuts"), "{text}");
+    let before = angle(&reader);
+    reader.simulate_keystroke("r");
+    assert_eq!(angle(&reader), before);
+    reader.read(|view, _| assert!(view.input().keymap().conflicts().is_empty()));
+    window.read(|view, cx| {
+        assert_eq!(view.model.read(cx).keymap_file(), Some(keymap.as_path()));
+    });
+}
+
+#[test]
+fn shortcuts_page_names_its_controls_and_cancels_cleanly() {
+    use lt_input::editor::first_slot;
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    let refit = first_slot(CommandId::RefitView);
+    search(&mut window, "view.refit");
+    window.read(|view, _| assert_eq!(view.page(), Section::Shortcuts));
+    // Tab moves from the search to the page tab, then through the row.
+    window.simulate_keystroke("tab");
+    window.update(|view, window, _| assert!(view.tabs[Page::ALL.len()].is_focused(window)));
+    window.simulate_keystroke("tab");
+    window.update(|view, window, _| {
+        assert!(view.shortcuts.remove[&(refit, trigger("R"))].is_focused(window));
+    });
+    window.simulate_keystroke("tab");
+    window.update(|view, window, _| {
+        let position = view.shortcuts.position(refit);
+        assert!(view.shortcuts.add[position].is_focused(window));
+    });
+
+    window.update(|view, window, cx| {
+        let palette = Palette::new(&view.theme);
+        let row = view.model.read(cx).shortcuts().shortcut(refit);
+        assert_eq!(
+            node(view.shortcut_row(&row, true, palette, window, cx)),
+            named(Role::Group, "Reapply stretch mode")
+        );
+        assert_eq!(
+            node(view.tab(Section::Shortcuts, Page::ALL.len(), palette, window, cx)),
+            Node {
+                selected: Some(true),
+                ..named(Role::Tab, "Shortcuts")
+            }
+        );
+    });
+
+    // The Cancel button and focus leaving the recorder both stop it.
+    activate_focused(&mut window);
+    window.draw();
+    window.update(|view, window, cx| {
+        assert_eq!(view.shortcuts.recording(), Some(refit));
+        view.shortcuts.cancel.focus(window, cx);
+    });
+    activate_focused(&mut window);
+    window.read(|view, _| {
+        assert_eq!(view.shortcuts.recording(), None);
+        assert_eq!(
+            view.shortcut_notice(),
+            Some("Nothing changed for Reapply stretch mode.")
+        );
+    });
+    // A held key while recording does nothing; an unbindable one says so.
+    window.update(|view, window, cx| view.record(refit, window, cx));
+    window.simulate_event(gpui_kit::KeyDownEvent {
+        keystroke: Keystroke::parse("x").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    window.read(|view, _| assert_eq!(view.shortcuts.recording(), Some(refit)));
+    window.simulate_keystroke("capslock");
+    window.read(|view, _| {
+        assert_eq!(view.shortcuts.recording(), Some(refit));
+        assert!(view.error.as_deref().unwrap().starts_with("That key"));
+    });
+    // Recording the key it already has says so and changes nothing.
+    window.simulate_keystroke("r");
+    window.read(|view, cx| {
+        assert_eq!(
+            view.shortcut_notice(),
+            Some("r already runs Reapply stretch mode.")
+        );
+        assert!(view.model.read(cx).shortcuts().overrides().is_empty());
+        // The earlier refusal is gone with it.
+        assert_eq!(view.error, None);
+    });
+
+    // A click waiting for a second press is dropped once a key is
+    // recorded instead: it never binds behind the user's back.
+    let at = point(px(10.0), px(10.0));
+    let up = |button| gpui_kit::MouseUpEvent {
+        button,
+        position: at,
+        modifiers: gpui_kit::Modifiers::default(),
+        click_count: 1,
+    };
+    let down = |button| gpui_kit::MouseDownEvent {
+        button,
+        position: at,
+        modifiers: gpui_kit::Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    window.update(|view, window, cx| {
+        view.record(refit, window, cx);
+        view.pad_pressed(&down(MouseButton::Left), window, cx);
+        view.pad_released(&up(MouseButton::Left), window, cx);
+    });
+    window.draw();
+    window.simulate_keystroke("ctrl-f12");
+    app.advance_clock(std::time::Duration::from_secs(1));
+    app.run_until_parked();
+    window.read(|view, cx| {
+        let row = view.model.read(cx).shortcuts().shortcut(refit);
+        assert_eq!(row.triggers, [trigger("R"), trigger("Ctrl+F12")]);
+        assert_eq!(view.conflict(), None);
+    });
+    // A button released outside the recorder is no longer held, and input
+    // waits while a conflict is open.
+    window.update(|view, window, cx| {
+        view.record(refit, window, cx);
+        view.pad_pressed(&down(MouseButton::Right), window, cx);
+        view.pad_released_away(&up(MouseButton::Right), window, cx);
+        let wheel = gpui_kit::ScrollEvent {
+            position: at,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(120.0))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        };
+        view.pad_wheel(&wheel, window, cx);
+        let (held, _) = view.conflict().unwrap();
+        assert_eq!(held, trigger("WheelUp"));
+        view.pad_pressed(&down(MouseButton::Left), window, cx);
+        view.pad_released(&up(MouseButton::Left), window, cx);
+        view.pad_wheel(&wheel, window, cx);
+        assert_eq!(view.conflict().unwrap().0, held);
+        // Leaving the page ends the recording.
+        view.select_page(Section::Settings(Page::View), window, cx);
+        assert_eq!(view.shortcuts.recording(), None);
+    });
+    // Removing the key a search found hands the keyboard to the page tab.
+    window.update(|view, window, cx| view.select_page(Section::Shortcuts, window, cx));
+    search(&mut window, "Ctrl+F12");
+    window.update(|view, window, cx| {
+        view.shortcuts.remove[&(refit, trigger("Ctrl+F12"))].focus(window, cx);
+    });
+    activate_focused(&mut window);
+    window.update(|view, window, cx| {
+        assert!(view.visible_shortcuts(cx).is_empty());
+        assert!(view.tabs[Section::Shortcuts.index()].is_focused(window));
+    });
+
+    // A command that needs a page number offers no Add button, and a key
+    // recorded for it anyway is refused with the command named.
+    let jump = first_slot(CommandId::JumpPage);
+    search(&mut window, "page.jump");
+    window.update(|view, window, cx| {
+        let row = view.model.read(cx).shortcuts().shortcut(jump);
+        assert!(!row.bindable);
+        view.record(jump, window, cx);
+    });
+    window.draw();
+    window.simulate_keystroke("j");
+    window.read(|view, cx| {
+        let error = view.error.as_deref().unwrap();
+        assert!(error.starts_with("Jump to page:"), "{error}");
+        assert_eq!(view.shortcut_notice(), None);
+        assert_eq!(view.shortcuts.recording(), None);
+        assert!(view.model.read(cx).shortcuts().overrides().is_empty());
+    });
+    // With no row that can take a shortcut, the keyboard stays on the tab.
+    window.update(|view, window, _| {
+        assert!(view.tabs[Section::Shortcuts.index()].is_focused(window));
+    });
+    window.simulate_keystroke("secondary-f");
+    window.simulate_keystroke("enter");
+    window.update(|view, window, _| {
+        assert!(view.tabs[Section::Shortcuts.index()].is_focused(window));
+    });
 }

@@ -209,6 +209,10 @@ profile's directory, so a second launch of the same profile hands its books to
 the first, and the native and portable profiles never share a program. The
 file format does not change.
 
+The window's last page, Shortcuts, is not part of the catalogue. It edits the
+keymap, which [RFC 95](0095-keymap-file.md) saves to `keymap.toml` beside
+this file, and the window's search also filters it.
+
 ## Validation and recovery
 
 Report syntax errors, unsupported versions and default sources, unknown keys,

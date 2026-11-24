@@ -50,7 +50,11 @@ resolution when the view settles.
 
 Use `--settings PATH` to load [native book, view and appearance settings](docs/rfcs/0001-native-reader-settings.md).
 The settings window (the toolbar's gear, **Ctrl+,** or **Cmd+,**) edits them, finds
-them by Leafturn or NeeView name, and saves changes to that file.
+them by Leafturn or NeeView name, and saves changes to that file. Its
+Shortcuts page lists what every key, click and wheel turn does, finds a
+command by name or by key (`Shift+R`), and records, removes or resets
+bindings. Shortcut changes are saved to [`keymap.toml`](docs/rfcs/0095-keymap-file.md)
+beside the settings file and apply at once.
 Set `BookSetting.AutoRotate` to `Left`, `Right`, `ForcedLeft` or `ForcedRight`.
 Set the centres, angle snap and retention in `View`. **Ctrl+O** opens a file
 in the same reader, and **Ctrl+Shift+O** opens a folder. Use **Cmd** on macOS.
