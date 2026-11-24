@@ -113,6 +113,8 @@ impl ReaderView {
     fn on_screen(&self, handle: &FocusHandle) -> bool {
         if *handle == self.page_list.focus {
             self.page_list.open
+        } else if *handle == self.history.focus {
+            self.history.open
         } else if *handle == self.page_slider.focus {
             self.page_slider.visible
         } else if *handle == self.filmstrip.focus {
@@ -125,7 +127,7 @@ impl ReaderView {
     /// NeeView's `FocusMainView`: with `toggle`, the key sends the keyboard
     /// back to where it was when the page already has it, and otherwise the
     /// page takes it and remembers where it came from. With `close_panels`
-    /// the side panel closes first. The page and its position never change.
+    /// the side panels close first. The page and its position never change.
     fn focus_reader(
         &mut self,
         close_panels: bool,
@@ -143,6 +145,7 @@ impl ReaderView {
         let from = toggle.then(|| window.focused(cx)).flatten();
         if close_panels {
             self.page_list.open = false;
+            self.history.open = false;
         }
         self.focus_return = from
             .filter(|handle| self.on_screen(handle))

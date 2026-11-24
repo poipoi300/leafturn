@@ -9,7 +9,7 @@ use std::{
 use lt_catalog::{
     journal::{BookmarkChange, Journal, JournalConfig, JournalHandle, Reading},
     resume::{self, NameMatches, OpenedPages, Resume},
-    store::{Catalog, ReadingMemory},
+    store::{Catalog, ReadingMemory, RecentBook},
 };
 use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, PageSortMode},
@@ -87,6 +87,15 @@ impl Library {
             .handle()
             .bookmark(root.to_owned(), change)
             .map_err(|error| format!("Could not save the bookmark — {error}"))
+    }
+
+    /// The books in history, newest first. Readings still waiting are
+    /// written first, so the book just read is listed in its place.
+    pub fn recent(&self) -> Result<Vec<RecentBook>, String> {
+        self.journal
+            .handle()
+            .recent_books()
+            .map_err(|error| error.to_string())
     }
 
     /// Reports readings to the library.

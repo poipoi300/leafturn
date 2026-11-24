@@ -35,6 +35,8 @@ rustix = { version = "1.1.6", features = ["time"] }
 # there records uploads and removals.
 gpui-kit = { workspace = true, features = ["test-support"] }
 lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false, features = ["testing"] }
+# The history panel's tests list and reopen books through a real library.
+lt-catalog = { path = "../lt-catalog", version = "0.1.0" }
 tempfile = "3.27.0"
 # Reads the sparse settings file the settings window writes.
 toml = "1.1.2"

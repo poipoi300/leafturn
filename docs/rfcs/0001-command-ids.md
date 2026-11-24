@@ -200,6 +200,13 @@ NeeView's `ToggleHideFilmStrip.CanExecute` returns `IsEnabled`. Both report
 their checked state from the reader's `filmstrip_visible` and
 `filmstrip_hidden`, and the palette now runs both.
 
+[#41](https://github.com/poipoi300/leafturn/issues/41) gives
+`panel.history.toggle` its behaviour and keeps its ID, its NeeView name
+`ToggleVisibleHistoryList`, its **H** shortcut and its toggle parameter. The
+reader dispatches it and reports the panel as its checked state. It runs only
+where the application has opened a library; elsewhere the palette lists it as
+not available here.
+
 [#39](https://github.com/poipoi300/leafturn/issues/39) gives
 `window.fullscreen`, `window.maximize`, `window.focus.reader` and `app.close`
 their behaviour and keeps their IDs, parameters and availability. The source
@@ -245,7 +252,7 @@ restore; the other platforms toggle.
 it gives the keyboard back to what had it before, if that is still there;
 otherwise the page takes the keyboard and the command remembers where it came
 from. Without the toggle it only takes the keyboard. `NeedClosePanels` closes
-the page list first. It runs from the keymap and the palette, moves no page and
+the page list and the recent books first. It runs from the keymap and the palette, moves no page and
 needs a window and nothing else, as NeeView's `CanExecute` is always true.
 
 **Close.** `CloseApplication` has no key in NeeView and none here, but a user

@@ -32,6 +32,7 @@ use lt_ui::reader::{
 
 mod close;
 mod flow;
+mod history;
 mod palette;
 pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
@@ -267,6 +268,9 @@ impl ReaderLaunch {
         cx.on_action(move |_: &CloseBook, cx| close.close_active(cx));
         // The command palette offers the same commands.
         lt_ui::reader::install_command_host(palette::PaletteCommands(self.clone()), cx);
+        if self.library.is_some() {
+            lt_ui::reader::install_history_host(history::RecentBooks(self.clone()), cx);
+        }
     }
 
     /// Runs `bookmark.toggle` with `mode` for the book the active reader
