@@ -135,6 +135,20 @@ pub fn solid_params(id: &str, scale: Scale) -> Option<SolidParams> {
     })
 }
 
+/// Parameters of the `zip-4gib-offsets` fixture at `scale`.
+pub fn sparse_params(scale: Scale) -> SparseParams {
+    match scale {
+        Scale::Full => SparseParams {
+            hole_len: 5 << 29,
+            holes: 2,
+        },
+        Scale::Tiny => SparseParams {
+            hole_len: (4 << 30) + 1,
+            holes: 1,
+        },
+    }
+}
+
 /// The inner archives of the nested fixture: `(members, member_len)`.
 fn nested_shape(scale: Scale) -> (u32, usize) {
     match scale {
@@ -214,16 +228,7 @@ pub fn generate(
             )?]
         }
         "zip-4gib-offsets" => {
-            let params = match scale {
-                Scale::Full => SparseParams {
-                    hole_len: 5 << 29,
-                    holes: 2,
-                },
-                Scale::Tiny => SparseParams {
-                    hole_len: (4 << 30) + 1,
-                    holes: 1,
-                },
-            };
+            let params = sparse_params(scale);
             zipfx::write_sparse_zip64(&path, &params)?;
             vec![manifest(
                 Some(u64::from(params.holes) + 3),
@@ -503,7 +508,13 @@ mod tests {
         let store = Store {
             root: dir.path().to_path_buf(),
         };
-        for id in IDS {
+        let sparse_ok = super::super::sparse::supports_sparse_files(&store.root).unwrap();
+        let active: Vec<&str> = IDS
+            .iter()
+            .copied()
+            .filter(|&id| sparse_ok || id != "zip-4gib-offsets")
+            .collect();
+        for &id in &active {
             let manifests = generate(id, &store, Scale::Tiny, None).unwrap();
             for manifest in &manifests {
                 let path = store.path(&manifest.file);
@@ -516,9 +527,20 @@ mod tests {
                 assert!(store.path(&format!("{id}.manifest.json")).exists(), "{id}");
             }
         }
+        if sparse_ok {
+            let allocated =
+                super::super::sparse::allocated_bytes(&store.path("zip-4gib-offsets.zip")).unwrap();
+            assert!(
+                allocated <= super::super::sparse::MAX_SPARSE_ALLOCATED_BYTES,
+                "zip-4gib-offsets allocated {allocated} bytes"
+            );
+        } else {
+            let error = generate("zip-4gib-offsets", &store, Scale::Tiny, None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
         let damaged = std::fs::read_dir(store.path("damaged")).unwrap().count();
         assert!(damaged >= 18, "{damaged}");
-        only_catalogue_files_with_windows_valid_names(&store);
+        only_catalogue_files_with_windows_valid_names(&store, &active);
     }
 
     /// Everything the generator leaves on disk, as `/`-separated paths.
@@ -545,22 +567,23 @@ mod tests {
     }
 
     /// The Windows-name regression check for the generator (issue #76), run on
-    /// a store that has just had every fixture generated into it: each path
-    /// component left on disk obeys the rules a Windows volume, or ntfs3 with
-    /// `windows_names`, enforces. Transient scratch paths are built with
-    /// `hostname::join`, so the same rules ran on them while the generator
-    /// worked. It runs inside the all-ids test so the 4 GiB `zip-4gib-offsets`
-    /// fixture, which a volume without sparse files stores in full, is written
-    /// once.
-    fn only_catalogue_files_with_windows_valid_names(store: &Store) {
+    /// a store that has just had the active tiny catalogue generated into it:
+    /// each path component left on disk obeys the rules a Windows volume, or
+    /// ntfs3 with `windows_names`, enforces. Transient scratch paths are built
+    /// with `hostname::join`, so the same rules ran on them while the generator
+    /// worked. `zip-4gib-offsets` is only generated when the volume keeps holes
+    /// sparse (issue #113), and its host names are still checked here.
+    fn only_catalogue_files_with_windows_valid_names(store: &Store, active: &[&str]) {
         assert_eq!(
             hostname::invalid_paths_under(&store.root).unwrap(),
             Vec::<String>::new()
         );
+        hostname::check_relative(file_name("zip-4gib-offsets").unwrap()).unwrap();
+        hostname::check_relative("zip-4gib-offsets.manifest.json").unwrap();
         // Names inside archives (`dir\page.png`, `./page.png`, `dir//page.png`,
         // CP932 bytes) stay inside them: the only files are the catalogue's own.
         let mut expected: BTreeSet<String> = BTreeSet::new();
-        for id in IDS.iter().filter(|id| **id != "damaged") {
+        for id in active.iter().filter(|id| **id != "damaged") {
             expected.insert(file_name(id).unwrap().to_owned());
             expected.insert(format!("{id}.manifest.json"));
         }

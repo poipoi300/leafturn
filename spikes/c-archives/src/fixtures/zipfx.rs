@@ -1,6 +1,7 @@
 //! ZIP fixtures: many entries, entries beyond 4 GiB, and a ZIP64 end record.
 
 use super::content::member_bytes;
+use super::sparse;
 use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder, crc32_of_zeros};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -70,11 +71,38 @@ pub struct SparseParams {
 /// Writes a ZIP whose first members are stored holes of zeros (sparse on disk),
 /// followed by three small real members at offsets beyond 4 GiB.
 ///
+/// Marks the file sparse on Windows (`FSCTL_SET_SPARSE`) before seeking, and
+/// refuses with [`io::ErrorKind::Unsupported`] when the target volume cannot
+/// keep holes sparse instead of materialising gigabytes of zeros.
+///
 /// # Errors
 ///
-/// Any IO error from writing the file.
+/// [`io::ErrorKind::Unsupported`] when the target volume does not keep holes
+/// sparse, or any IO error from creating or writing the file.
 pub fn write_sparse_zip64(path: &Path, params: &SparseParams) -> io::Result<()> {
+    let dir = sparse::parent_dir(path);
+    write_sparse_zip64_checked(path, params, || sparse::supports_sparse_files(dir))
+}
+
+fn write_sparse_zip64_checked(
+    path: &Path,
+    params: &SparseParams,
+    probe: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<()> {
+    let has_hole = params.holes > 0 && params.hole_len > 0;
+    if has_hole && !probe()? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "cannot write sparse fixture {}: volume does not keep holes sparse",
+                path.display()
+            ),
+        ));
+    }
     let mut file = File::create(path)?;
+    if has_hole {
+        sparse::mark_sparse(&file)?;
+    }
     let crc = crc32_of_zeros(params.hole_len);
     let mut zip = ZipBuilder::new(&mut file);
     for n in 0..params.holes {
@@ -165,9 +193,17 @@ mod tests {
             hole_len: 3 << 30,
             holes: 2,
         };
+        if !sparse::supports_sparse_files(dir.path()).unwrap() {
+            return;
+        }
         write_sparse_zip64(&path, &params).unwrap();
         let on_disk = std::fs::metadata(&path).unwrap().len();
         assert!(on_disk > 6 << 30);
+        let allocated = sparse::allocated_bytes(&path).unwrap();
+        assert!(
+            allocated <= sparse::MAX_SPARSE_ALLOCATED_BYTES,
+            "sparse.zip allocated {allocated} bytes"
+        );
         let source = FileSource::open(&path).unwrap();
         let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).unwrap();
         assert_eq!(index.len(), 5);
@@ -180,5 +216,50 @@ mod tests {
             .read_to_end(&mut bytes)
             .unwrap();
         assert_eq!(bytes, member_bytes(0x5eed, 2, 20_000, 256));
+    }
+
+    #[test]
+    fn tiny_scale_zip_4gib_offsets_allocates_bounded_bytes_on_sparse_volumes() {
+        let dir = ScratchDir::new("sparse-tiny");
+        if !sparse::supports_sparse_files(dir.path()).unwrap() {
+            return;
+        }
+        let path = dir.path().join("zip-4gib-offsets.zip");
+        let params = crate::fixtures::catalog::sparse_params(crate::fixtures::catalog::Scale::Tiny);
+        write_sparse_zip64(&path, &params).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 4 << 30);
+        let allocated = sparse::allocated_bytes(&path).unwrap();
+        assert!(
+            allocated <= sparse::MAX_SPARSE_ALLOCATED_BYTES,
+            "zip-4gib-offsets allocated {allocated} bytes (limit {})",
+            sparse::MAX_SPARSE_ALLOCATED_BYTES
+        );
+        let source = FileSource::open(&path).unwrap();
+        let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).unwrap();
+        assert_eq!(index.len(), 4);
+        assert!(index.get(1).unwrap().entry.header_offset > u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn write_sparse_zip64_refuses_to_materialise_when_volume_is_not_sparse() {
+        let dir = ScratchDir::new("sparse-refuse");
+        let path = dir.path().join("zip-4gib-offsets.zip");
+        let params = crate::fixtures::catalog::sparse_params(crate::fixtures::catalog::Scale::Tiny);
+        let error = write_sparse_zip64_checked(&path, &params, || Ok(false)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!path.exists());
+
+        // Zero-hole archives do not depend on sparse support.
+        let no_hole = dir.path().join("no-hole.zip");
+        write_sparse_zip64_checked(
+            &no_hole,
+            &SparseParams {
+                hole_len: 0,
+                holes: 0,
+            },
+            || Ok(false),
+        )
+        .unwrap();
+        assert!(no_hole.exists());
     }
 }
