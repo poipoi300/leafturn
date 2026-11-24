@@ -29,15 +29,20 @@ impl Library {
     /// Opens `path`. A library that cannot be opened is reported and left
     /// out: reading never waits on it.
     pub fn open(path: &Path, save_history: bool) -> Option<Self> {
+        Self::open_with(
+            path,
+            JournalConfig {
+                save_history,
+                ..JournalConfig::default()
+            },
+        )
+    }
+
+    /// Opens `path` with the journal timed as `config` says.
+    pub fn open_with(path: &Path, config: JournalConfig) -> Option<Self> {
         match Catalog::open(path) {
             Ok(catalog) => Some(Self {
-                journal: Arc::new(Journal::start(
-                    catalog,
-                    JournalConfig {
-                        save_history,
-                        ..JournalConfig::default()
-                    },
-                )),
+                journal: Arc::new(Journal::start(catalog, config)),
             }),
             Err(error) => {
                 eprintln!(
