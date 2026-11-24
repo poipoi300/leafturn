@@ -188,10 +188,11 @@ impl ReadState {
                     return Navigated::Moved;
                 }
             }
-            Command::TogglePageMode => {
-                super::toggle_page_mode(&mut self.options.book);
-                self.anchor = frame.restart();
-                return Navigated::Moved;
+            Command::Book(edit) => {
+                if edit.apply(&mut self.options.book) {
+                    self.anchor = frame.restart();
+                    return Navigated::Moved;
+                }
             }
             Command::Sort(command) => {
                 let current = self.options.book.sort_mode;

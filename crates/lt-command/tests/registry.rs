@@ -333,7 +333,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 55);
+    assert_eq!(published.len(), 56);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -495,6 +495,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
         ("WheelUp", CommandId::PreviousScrollPage),
         // Shortcut lists separate with commas, so the key keeps NeeView's name.
         ("Ctrl+OemComma", CommandId::OpenSettings),
+        ("Ctrl+Shift+P", CommandId::CommandPalette),
     ] {
         assert_eq!(shortcuts[trigger], id);
     }

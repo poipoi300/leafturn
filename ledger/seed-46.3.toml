@@ -1159,14 +1159,21 @@ tests = [
 note = "The reader MVP uses a pinned, virtualized list. The Windows selection and reveal replay remains pending."
 
 [[rules]]
+ids = ["cmd.SetPageModeTwo"]
+tests = ["test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action"]
+note = "Leafturn's `page.mode.facing`. The reader sets the book's page mode and starts the frame again at its first page, as NeeView's book settings do; setting the mode already shown changes nothing. The command palette finds it by this name and marks it while facing pages are shown."
+
+[[rules]]
 ids = ["cmd.JumpPage"]
 tests = [
     "test:lt-ui::registered_jump_uses_one_based_positions_and_keeps_book_bounds",
     "test:lt-ui::page_list_selects_the_requested_occurrence_and_follows_reader_turns",
     "test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions",
     "test:lt-ui::rapid_page_scrubbing_publishes_only_the_committed_revision",
+    "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action",
+    "test:lt-ui::palette_restores_focus_without_dispatching_viewer_bindings_while_typing",
 ]
-note = "List activation and the page slider dispatch the one-based command, and the reader keeps the keyboard. A burst of jumps decodes only the last, and a frame for a jump that a later command replaced is never shown. The Windows reference replay remains pending."
+note = "List activation and the page slider dispatch the one-based command, and the reader keeps the keyboard. A burst of jumps decodes only the last, and a frame for a jump that a later command replaced is never shown. The command palette stands in for NeeView's page dialog: it asks for the number in its field, starting at the page shown, steps it with the arrow keys and refuses anything outside the book with a reason, without closing. The Windows reference replay remains pending."
 
 [[rules]]
 ids = ["panel.PageSlider"]
@@ -1193,8 +1200,9 @@ ids = ["cmd.ToggleVisibleFilmStrip", "cmd.ToggleHideFilmStrip"]
 tests = [
     "test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order",
     "test:lt-command::filmstrip_commands_report_the_strip_and_need_it_for_auto_hide",
+    "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action",
 ]
-note = "`panel.filmstrip.toggle` shows, hides or toggles the strip and returns the keyboard to the page when it hides a focused strip. `panel.filmstrip.hide-toggle` is available only while the strip is shown, as NeeView's `CanExecute` asks; with it on, the strip lies over the page and appears while the pointer is over the slider or the strip, or either holds the keyboard. Both report their checked state to the registry. Neither state is saved yet, and the Windows reference replay remains pending."
+note = "`panel.filmstrip.toggle` shows, hides or toggles the strip and returns the keyboard to the page when it hides a focused strip. `panel.filmstrip.hide-toggle` is available only while the strip is shown, as NeeView's `CanExecute` asks; with it on, the strip lies over the page and appears while the pointer is over the slider or the strip, or either holds the keyboard. Both report their checked state to the registry, and the command palette runs both. Neither state is saved yet, and the Windows reference replay remains pending."
 
 [[rules]]
 ids = ["cmd.ToggleVisiblePageSlider"]
@@ -1389,7 +1397,10 @@ note = "Leafturn's own Home, End and Page Up and Down shortcuts are not part of 
 # features supply behavior and platform verification.
 [[rules]]
 ids = ["cmd.None", "cmdalias.ToggleVisibleThumbnailList"]
-tests = ["test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition"]
+tests = [
+    "test:lt-command::neeview_command_names_resolve_or_have_an_explicit_disposition",
+    "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action",
+]
 input_accepted = true
 
 # Only the retired names a test feeds through the importer.
@@ -1635,6 +1646,8 @@ tests = [
     "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
     "test:lt-ui::input_turns_distinct_pages_in_both_directions_through_reader_commands",
     "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom",
+    "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action",
+    "test:lt-ui::palette_restores_focus_without_dispatching_viewer_bindings_while_typing",
 ]
 expected = "Turn past the current frame in book order, advancing between halves of divided pages and stopping at the ends. A turn that cannot move leaves the frame, its pixels and its atlas as they are, shows no loading placeholder and, under the default PageEndAction None, shows the First page or Last page notice. The shortcuts that run it come from the selected input scheme and read order (`cmdpreset.*`): in the default preset a left click goes on and a right click goes back, a click runs on release and not after a drag or a wheel turn, and a book read the other way runs the partner command (`Command.IsReversePageMove`). Leafturn binds the plain arrows to `page.left` and `page.right`, which follow the screen, and Page Up and Page Down to the same commands without reversal."
 input_accepted = true
@@ -1826,10 +1839,18 @@ tests = [
 ]
 
 [[rules]]
-ids = ["cmd.ViewScaleStretch", "cfg.View.IsScaleStretchTracking"]
+ids = ["cfg.View.IsScaleStretchTracking"]
 tests = [
     "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection",
     "test:lt-ui::tracking_reapplies_stretch_without_changing_book_scale",
+]
+
+[[rules]]
+ids = ["cmd.ViewScaleStretch"]
+tests = [
+    "test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection",
+    "test:lt-ui::tracking_reapplies_stretch_without_changing_book_scale",
+    "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action",
 ]
 
 [[rules]]

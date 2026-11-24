@@ -1,0 +1,1008 @@
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, TestApp, TestAppWindow, point};
+use lt_command::{Argument, ArgumentKind, Preset, ToggleMode};
+use lt_core::{
+    book_setting::{PageMode, PageSortMode, ReadOrder},
+    page_order::{PageGeneration, PageHandle, PageListing, PageOrder},
+    stretch::StretchMode,
+};
+use lt_input::{Assignment, InputRouter, Overrides, Slot};
+
+use super::{search::PromptError, *};
+use crate::reader::{
+    LoadedPage, PageLoader, ReaderOptions, page_list,
+    tests::{indices, page},
+    theme::chrome_contrast::{BUILT_INS, contrast, over, theme},
+};
+
+const PAGES: usize = 5;
+/// PLAN §8.4: the palette opens in under 30 ms with the whole roster.
+const OPEN_BUDGET: Duration = Duration::from_millis(30);
+
+/// The application side of the palette, recording what it is asked to run.
+struct Recorder(Rc<RefCell<Vec<Invocation>>>);
+
+impl CommandHost for Recorder {
+    fn runs(&self, id: CommandId) -> bool {
+        matches!(id, CommandId::OpenBook | CommandId::BookmarkToggle)
+    }
+
+    fn describe(&self, _: WindowId, state: &mut ReaderState, _: &App) {
+        if let Some(book) = state.book.as_mut() {
+            book.can_bookmark = true;
+            book.bookmarked = true;
+        }
+    }
+
+    fn run(&self, invocation: Invocation, _: AnyWindowHandle, _: &mut App) {
+        self.0.borrow_mut().push(invocation);
+    }
+}
+
+#[derive(Clone)]
+struct Listing(PageOrder);
+
+impl PageListing for Listing {
+    fn order(&self) -> &PageOrder {
+        &self.0
+    }
+
+    fn label(&self, _: PageHandle) -> Option<Cow<'_, str>> {
+        Some("page.png".into())
+    }
+}
+
+/// A book with a page list that can be sorted.
+struct Listed(Listing);
+
+impl PageLoader for Listed {
+    fn decode(&mut self, index: usize) -> Result<LoadedPage, String> {
+        Ok(page(index))
+    }
+
+    fn sort(&mut self, _: PageSortMode, index: usize) -> Option<usize> {
+        Some(index)
+    }
+
+    fn listing(&self) -> Option<Arc<dyn PageListing>> {
+        Some(Arc::new(self.0.clone()))
+    }
+}
+
+fn settle(app: &mut TestApp, window: &mut TestAppWindow<ReaderView>) {
+    for _ in 0..3 {
+        app.run_until_parked();
+        window.draw();
+    }
+}
+
+/// A five-page book, with a page list and sorting when `listed`.
+fn open(app: &mut TestApp, options: ReaderOptions, listed: bool) -> TestAppWindow<ReaderView> {
+    app.update(|cx| cx.set_reduce_motion(true));
+    let mut window = app.open_window(move |window, cx| {
+        if listed {
+            let generation = PageGeneration::fresh();
+            let listing = Listing(PageOrder::new(generation, (0..5).collect()));
+            ReaderView::with_loader(
+                "Palette".into(),
+                options,
+                move || Ok((PAGES.try_into().unwrap(), Listed(listing))),
+                window,
+                cx,
+            )
+        } else {
+            ReaderView::with_options(
+                "Palette".into(),
+                options,
+                || Ok((PAGES.try_into().unwrap(), |index| Ok(page(index)))),
+                window,
+                cx,
+            )
+        }
+    });
+    settle(app, &mut window);
+    window
+}
+
+fn rows(window: &TestAppWindow<ReaderView>) -> (Vec<PaletteRow>, usize) {
+    window.read(|view, _| {
+        let (rows, cursor) = view.palette_rows();
+        (rows.to_vec(), cursor)
+    })
+}
+
+/// The first row the palette lists for `query`, typed into an open palette.
+fn find(window: &mut TestAppWindow<ReaderView>, query: &str) -> PaletteRow {
+    window.simulate_keystroke("ctrl-shift-p");
+    assert!(window.read(|view, _| view.palette_open()));
+    window.simulate_input(query);
+    window.draw();
+    rows(window)
+        .0
+        .first()
+        .cloned()
+        .expect("the query finds a command")
+}
+
+fn retype(window: &mut TestAppWindow<ReaderView>, text: &str) {
+    // The field's Select All, which macOS spells with Cmd.
+    window.simulate_keystroke(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    window.simulate_input(text);
+    window.draw();
+}
+
+fn prompt(
+    window: &TestAppWindow<ReaderView>,
+) -> Option<(CommandId, Option<&'static str>, Option<String>)> {
+    window.read(|view, _| {
+        view.palette_prompt()
+            .map(|(id, choice, error)| (id, choice, error.map(str::to_owned)))
+    })
+}
+
+fn field(window: &mut TestAppWindow<ReaderView>) -> String {
+    window.read(|view, cx| view.palette.field().read(cx).value().to_string())
+}
+
+fn top(query: &str) -> (CommandId, Field) {
+    let hit = search::search(query, CommandId::all())[0];
+    (hit.id, hit.field)
+}
+
+fn slot(command: CommandId) -> Slot {
+    Slot {
+        command,
+        variant: 0,
+    }
+}
+
+#[test]
+fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
+    use CommandId::*;
+    use Field::{Alias, Id, Title};
+
+    // Old NeeView names, dotted IDs and titles, in any case and in pieces.
+    // A title that matches as well as a NeeView name needs no alias beside it.
+    assert_eq!(top("NextPage"), (NextPage, Title));
+    assert_eq!(top("PrevPage"), (PreviousPage, Alias("PrevPage")));
+    assert_eq!(
+        top("setpagemodetwo"),
+        (SetFacingPages, Alias("SetPageModeTwo"))
+    );
+    assert_eq!(
+        top("ViewScaleStretch"),
+        (RefitView, Alias("ViewScaleStretch"))
+    );
+    assert_eq!(top("JumpPage"), (JumpPage, Alias("JumpPage")));
+    assert_eq!(top("page.mode.facing"), (SetFacingPages, Id));
+    assert_eq!(top("Facing pages"), (SetFacingPages, Title));
+    assert_eq!(
+        top("page mode two"),
+        (SetFacingPages, Alias("SetPageModeTwo"))
+    );
+    assert_eq!(top("pages facing"), (SetFacingPages, Title));
+    assert_eq!(
+        top("pages - facing"),
+        (SetFacingPages, Title),
+        "punctuation is ignored"
+    );
+    assert_eq!(top("reapply"), (RefitView, Title));
+    // A retired NeeView name finds its successor.
+    assert_eq!(
+        top("ToggleVisibleThumbnailList").0,
+        ToggleFilmstrip,
+        "retired names stay searchable"
+    );
+    // The ranking is a function of the query alone, ties in roster order.
+    let ranked = |query| -> Vec<CommandId> {
+        search::search(query, CommandId::all())
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect()
+    };
+    assert_eq!(ranked("pg"), ranked("pg"));
+    let all = ranked("");
+    assert_eq!(all.len(), CommandId::all().len());
+    assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(ranked("zqzq").is_empty());
+    // A name that has the letters only out of order is not a match.
+    assert!(!ranked("page").contains(&OpenBook));
+
+    // `cmd.None` is NeeView's unbound slot, the empty name: it resolves to no
+    // command, so the palette has no row for it to find or run.
+    assert_eq!(
+        lt_command::resolve_neeview(""),
+        Ok(lt_command::LegacyResolution::Unbound)
+    );
+    assert!(
+        CommandId::all()
+            .iter()
+            .all(|spec| spec.aliases().all(|alias| !alias.is_empty()))
+    );
+
+    // The user's keymap: facing pages moves to Ctrl+Shift+2.
+    let mut overrides = Overrides::new(Preset::default());
+    let bind = |text: &str| Assignment {
+        trigger: text.parse().unwrap(),
+        argument: None,
+    };
+    overrides.set(slot(SetFacingPages), vec![bind("Ctrl+Shift+2")]);
+    let options = ReaderOptions {
+        input: InputRouter::new(lt_command::InputSettings::default(), &overrides).unwrap(),
+        ..ReaderOptions::default()
+    };
+    let mut app = TestApp::new();
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    let recorder = Recorder(ran.clone());
+    app.update(|cx| install_command_host(recorder, cx));
+    let mut window = open(&mut app, options, false);
+    assert_eq!(window.read(|view, _| indices(view)), [0]);
+
+    // Found by its old name, with its state and live shortcut.
+    let facing = find(&mut window, "SetPageModeTwo");
+    assert_eq!(facing.id, SetFacingPages);
+    assert_eq!(facing.alias, Some("SetPageModeTwo"));
+    assert_eq!(facing.availability, Ok(()));
+    assert_eq!(facing.checked, Some(false));
+    assert_eq!(facing.shortcuts(), "Ctrl+Shift+2");
+    assert_eq!(facing.spoken(), "Facing pages, NeeView SetPageModeTwo, off");
+    let next = window.read(|view, _| view.palette_rows().0.to_vec());
+    assert!(next.iter().all(|row| row.id != CommandPalette));
+
+    // Disabled commands say why and do not run.
+    retype(&mut window, "PrevPage");
+    let previous = rows(&window).0[0].clone();
+    assert_eq!(previous.id, PreviousPage);
+    assert_eq!(
+        previous.availability,
+        Err(Unavailable::Disabled(DisabledReason::PageBoundary))
+    );
+    assert!(previous.spoken().ends_with("unavailable: No page that way"));
+    window.simulate_keystroke("enter");
+    assert!(window.read(|view, _| view.palette_open()));
+    assert_eq!(
+        window.read(|view, _| view.palette_refusal().map(str::to_owned)),
+        Some("Previous page — No page that way".into())
+    );
+    for (query, id, reason) in [
+        ("ToggleFullScreen", Fullscreen, Unavailable::NotYet),
+        ("ToggleSortMode", TogglePageSort, Unavailable::NotHere),
+        (
+            "ToggleVisiblePageList",
+            TogglePageList,
+            Unavailable::NotHere,
+        ),
+    ] {
+        retype(&mut window, query);
+        let row = rows(&window).0[0].clone();
+        assert_eq!((row.id, row.availability), (id, Err(reason)), "{query}");
+    }
+    // Checked actions, and the application's commands through its host.
+    retype(&mut window, "ToggleBookmark");
+    let bookmark = rows(&window).0[0].clone();
+    assert_eq!(
+        (bookmark.id, bookmark.checked, bookmark.availability),
+        (BookmarkToggle, Some(true), Ok(()))
+    );
+    assert_eq!(
+        bookmark.shortcuts(),
+        "Ctrl+d",
+        "spelled as the Shortcuts page spells it"
+    );
+    retype(&mut window, "fit to window");
+    assert_eq!(rows(&window).0[0].checked, Some(true));
+    retype(&mut window, "LoadAs");
+    window.simulate_keystroke("enter");
+    assert!(!window.read(|view, _| view.palette_open()));
+    app.run_until_parked();
+    assert_eq!(
+        ran.borrow().iter().map(|run| run.id()).collect::<Vec<_>>(),
+        [OpenBook]
+    );
+
+    // A typed page number: refused until it is a page of the book.
+    find(&mut window, "JumpPage");
+    window.simulate_keystroke("enter");
+    assert_eq!(prompt(&window), Some((JumpPage, None, None)));
+    assert_eq!(field(&mut window), "1", "the jump starts at the page shown");
+    window.simulate_keystroke("up");
+    assert_eq!(
+        field(&mut window),
+        "2",
+        "the arrows step like NeeView's dialog"
+    );
+    window.simulate_keystroke("end");
+    assert_eq!(field(&mut window), "5");
+    window.simulate_input("x");
+    window.simulate_keystroke("enter");
+    let refused = |error: PromptError| Some((JumpPage, None, Some(error.to_string())));
+    assert_eq!(
+        prompt(&window),
+        refused(PromptError::NotANumber("x".into()))
+    );
+    for (typed, error) in [
+        (
+            "9",
+            PromptError::OutOfRange {
+                number: 9,
+                count: 5,
+            },
+        ),
+        (
+            "0",
+            PromptError::OutOfRange {
+                number: 0,
+                count: 5,
+            },
+        ),
+        ("", PromptError::Empty),
+    ] {
+        retype(&mut window, typed);
+        if typed.is_empty() {
+            window.simulate_keystroke("backspace");
+        }
+        window.simulate_keystroke("enter");
+        assert_eq!(prompt(&window), refused(error), "{typed:?}");
+        assert!(window.read(|view, _| view.palette_open()));
+    }
+    assert_eq!(
+        PromptError::OutOfRange {
+            number: 9,
+            count: 5
+        }
+        .to_string(),
+        "Page 9 is not in this book. Enter 1 to 5."
+    );
+    retype(&mut window, "4");
+    window.simulate_keystroke("enter");
+    assert!(!window.read(|view, _| view.palette_open()));
+    settle(&mut app, &mut window);
+    assert_eq!(window.read(|view, _| indices(view)), [3]);
+
+    // The real page-mode command, then its checkmark.
+    find(&mut window, "SetPageModeTwo");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    window.read(|view, _| {
+        assert_eq!(view.transforms.book.page_mode, PageMode::WidePage);
+        assert_eq!(indices(view).len(), 2);
+    });
+    assert_eq!(find(&mut window, "SetPageModeTwo").checked, Some(true));
+    window.simulate_keystroke("escape");
+
+    // The filmstrip runs from the palette, and its auto-hide needs it shown.
+    let strip = find(&mut window, "ToggleVisibleFilmStrip");
+    assert_eq!(
+        (strip.id, strip.availability, strip.checked),
+        (CommandId::ToggleFilmstrip, Ok(()), Some(false))
+    );
+    retype(&mut window, "ToggleHideFilmStrip");
+    assert_eq!(
+        rows(&window).0[0].availability,
+        Err(Unavailable::Disabled(DisabledReason::NoFilmstrip))
+    );
+    retype(&mut window, "ToggleVisibleFilmStrip");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert!(window.read(|view, _| view.filmstrip.visible));
+    let hide = find(&mut window, "ToggleHideFilmStrip");
+    assert_eq!(
+        (hide.id, hide.availability),
+        (CommandId::ToggleHideFilmstrip, Ok(()))
+    );
+    retype(&mut window, "ToggleVisibleFilmStrip");
+    assert_eq!(rows(&window).0[0].checked, Some(true));
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert!(!window.read(|view, _| view.filmstrip.visible));
+
+    // An enum value: the NeeView name starts the field at its value, the
+    // arrows choose another, and a bad name is refused.
+    find(&mut window, "SetBackgroundBlack");
+    window.simulate_keystroke("enter");
+    assert_eq!(prompt(&window), Some((SetBackground, Some("Black"), None)));
+    assert_eq!(field(&mut window), "Black");
+    window.simulate_keystroke("up");
+    assert_eq!(prompt(&window), Some((SetBackground, Some("Themed"), None)));
+    window.update(|view, window, cx| {
+        let state = view.command_state(window, cx);
+        let themed = SetBackground
+            .spec()
+            .invocation(Some(Argument::Background(Background::Themed)))
+            .unwrap();
+        assert_eq!(
+            themed.checked(&state),
+            Some(true),
+            "the current canvas is marked"
+        );
+    });
+    retype(&mut window, "purple");
+    window.simulate_keystroke("enter");
+    let (_, _, error) = prompt(&window).unwrap();
+    assert_eq!(
+        error.as_deref(),
+        Some("“purple” is not one of: Themed, Black, White, Auto.")
+    );
+    retype(&mut window, "wh");
+    assert_eq!(
+        prompt(&window).unwrap().1,
+        Some("White"),
+        "typing moves the cursor"
+    );
+    window.simulate_keystroke("enter");
+    assert!(!window.read(|view, _| view.palette_open()));
+    assert_eq!(
+        window.read(|view, _| view.appearance.background),
+        BackgroundMode::White
+    );
+    // Found by its title, a choice starts at the current value.
+    find(&mut window, "canvas background");
+    window.simulate_keystroke("enter");
+    assert_eq!(field(&mut window), "White");
+    assert_eq!(prompt(&window), Some((SetBackground, Some("White"), None)));
+    window.simulate_keystroke("escape");
+    window.simulate_keystroke("escape");
+    // Reading order and panning take named values too.
+    find(&mut window, "SetBookReadOrderLeft");
+    window.simulate_keystroke("enter");
+    assert_eq!(field(&mut window), "Left to right");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(
+        window.read(|view, _| view.transforms.book.read_order),
+        ReadOrder::LeftToRight
+    );
+    find(&mut window, "ViewScrollDown");
+    window.simulate_keystroke("enter");
+    assert_eq!(prompt(&window).unwrap().1, Some("Down"));
+    window.simulate_keystroke("escape");
+    window.simulate_keystroke("escape");
+    assert!(!window.read(|view, _| view.palette_open()));
+}
+
+#[test]
+fn prompts_parse_every_value_their_commands_name() {
+    use CommandId::{JumpPage, PanView, SetBackground, SetReadOrder};
+
+    for id in [SetReadOrder, SetBackground, PanView] {
+        let spec = id.spec();
+        let ParameterSchema::Required(kind) = spec.parameters else {
+            panic!("{id} asks for a value");
+        };
+        let ask = Ask::new(kind, 0).unwrap();
+        // Every NeeView name that carries a value is a choice, by label and name.
+        for source in spec.legacy {
+            let argument = source.argument.unwrap();
+            let label = ask.label(argument).unwrap();
+            assert_eq!(ask.parse(label, spec), Ok(argument));
+            assert_eq!(ask.parse(&source.name.to_lowercase(), spec), Ok(argument));
+        }
+        for choice in ask.choices() {
+            assert!(spec.invocation(Some(choice.argument)).is_ok());
+        }
+    }
+    let background = Ask::new(ArgumentKind::Background, 0).unwrap();
+    assert_eq!(
+        background.parse("  ", SetBackground.spec()),
+        Err(PromptError::Empty)
+    );
+    assert_eq!(
+        background.parse(".", SetBackground.spec()),
+        Err(PromptError::Unknown {
+            typed: ".".into(),
+            choices: "Themed, Black, White, Auto".into()
+        }),
+        "punctuation names no choice"
+    );
+    // "SetBackground…" names three values, so it picks none.
+    assert_eq!(
+        background.parse("SetBackground", SetBackground.spec()),
+        Err(PromptError::Ambiguous("SetBackground".into()))
+    );
+    assert_eq!(
+        PromptError::Ambiguous("a".into()).to_string(),
+        "“a” fits more than one choice. Type more of it."
+    );
+    assert_eq!(
+        PromptError::Empty.to_string(),
+        "Type a value, or press Escape to go back."
+    );
+    let page = Ask::new(ArgumentKind::PageNumber, 3).unwrap();
+    assert_eq!(page.placeholder(), "Page number, 1 to 3");
+    assert!(page.choices().is_empty());
+    assert_eq!(
+        page.parse("2", JumpPage.spec()),
+        Ok(Argument::PageNumber(2))
+    );
+    assert_eq!(page.label(Argument::PageNumber(2)), None);
+    assert_eq!(Ask::new(ArgumentKind::PageNumber, 0), None);
+    assert_eq!(Ask::new(ArgumentKind::Toggle, 3), None);
+}
+
+#[test]
+fn palette_restores_focus_without_dispatching_viewer_bindings_while_typing() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default(), true);
+    let jump = CommandId::JumpPage
+        .spec()
+        .invocation(Some(Argument::PageNumber(3)))
+        .unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_jump(jump, window, cx)));
+    settle(&mut app, &mut window);
+    let snapshot = |window: &TestAppWindow<ReaderView>| {
+        window.read(|view, _| {
+            (
+                indices(view),
+                view.sizing.selection.mode(),
+                view.sort_mode,
+                view.page_list.open,
+                view.appearance.source(),
+                view.appearance.background,
+                view.transforms.book.page_mode,
+                view.transforms.manual.angle(),
+            )
+        })
+    };
+    let before = snapshot(&window);
+    assert_eq!(before.0, [2]);
+    assert_eq!(before.1, StretchMode::Fit);
+
+    // Opening with the whole roster stays inside the budget, the first time
+    // too, when the field is made.
+    let roster = CommandId::all().len() - 1;
+    let mut opens = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        window.simulate_keystroke("ctrl-shift-p");
+        window.draw();
+        opens.push(start.elapsed());
+        assert_eq!(rows(&window).0.len(), roster);
+        window.simulate_keystroke("escape");
+    }
+    eprintln!("palette open latency over {roster} commands: {opens:?}");
+    for (time, open) in opens.iter().enumerate() {
+        assert!(*open <= OPEN_BUDGET, "open {time} took {open:?}");
+    }
+
+    // Typed text never reaches the viewer: no turn, stretch, sort, page list,
+    // theme, canvas, page mode or rotation key runs.
+    let canvas = window.update(|view, window, cx| {
+        view.focus.focus(window, cx);
+        view.focus.clone()
+    });
+    window.simulate_keystroke("ctrl-shift-p");
+    assert!(window.update(|view, window, _| view.typing(window)));
+    window.simulate_input("zfr0 12 ophst");
+    for key in [
+        "left", "right", "z", "f", "r", "o", "p", "s", "t", "1", "2", "0",
+    ] {
+        window.simulate_keystroke(key);
+    }
+    window.simulate_event(ScrollEvent {
+        position: point(px(300.0), px(400.0)),
+        delta: ScrollDelta::Lines(point(0.0, -9.0)),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    });
+    settle(&mut app, &mut window);
+    assert_eq!(snapshot(&window), before, "nothing reached the viewer");
+    assert!(window.read(|view, _| view.palette_open()));
+    // Tab stays in the palette.
+    window.simulate_keystroke("tab");
+    assert!(window.update(|view, window, _| view.typing(window)));
+
+    // The list, by keyboard.
+    retype(&mut window, "");
+    window.simulate_keystroke("backspace");
+    let (all, cursor) = rows(&window);
+    assert_eq!((all.len(), cursor), (roster, 0));
+    let last = roster - 1;
+    for (key, expected) in [
+        ("down", 1),
+        ("down", 2),
+        ("up", 1),
+        ("pagedown", 1 + VISIBLE_ROWS),
+        ("pageup", 1),
+        ("up", 0),
+        ("up", 0),
+        ("end", last),
+        ("down", last),
+        ("pagedown", last),
+        ("home", 0),
+    ] {
+        window.simulate_keystroke(key);
+        assert_eq!(rows(&window).1, expected, "{key}");
+    }
+    assert_eq!(snapshot(&window), before, "list keys are not viewer keys");
+
+    // Readable states: what is on, what cannot run, and why.
+    let row = |id: CommandId| all.iter().find(|row| row.id == id).unwrap().clone();
+    let fit = row(CommandId::FitToWindow);
+    assert_eq!((fit.checked, fit.shortcuts().as_str()), (Some(true), "f"));
+    assert_eq!(fit.spoken(), "Fit to window, on");
+    assert_eq!(row(CommandId::ActualSize).checked, Some(false));
+    assert_eq!(row(CommandId::SortPagesByEntry).checked, Some(true));
+    assert_eq!(row(CommandId::TogglePageList).checked, Some(false));
+    assert_eq!(row(CommandId::NextPage).availability, Ok(()));
+    let jump = row(CommandId::JumpPage);
+    assert_eq!((jump.title(), jump.asks), ("Jump to page…".into(), true));
+    assert_eq!(
+        row(CommandId::OpenBook).availability,
+        Err(Unavailable::NotYet),
+        "without a host the application's commands wait"
+    );
+    let detail = window.read(|view, _| selection_detail(view.palette.session.as_ref().unwrap()));
+    assert_eq!(detail, "book.open · NeeView LoadAs · Not available yet");
+
+    // Escape closes and gives the keyboard back to the page.
+    window.simulate_keystroke("escape");
+    assert!(!window.read(|view, _| view.palette_open()));
+    assert!(window.update(|_, window, _| canvas.is_focused(window)));
+
+    // From the toolbar's sort button, and closed by its own shortcut.
+    let sort = window.update(|view, window, cx| {
+        view.sort_focus.focus(window, cx);
+        view.sort_focus.clone()
+    });
+    window.simulate_keystroke("ctrl-shift-p");
+    assert!(window.read(|view, _| view.palette_open()));
+    window.simulate_keystroke("ctrl-shift-p");
+    assert!(!window.read(|view, _| view.palette_open()));
+    assert!(window.update(|_, window, _| sort.is_focused(window)));
+
+    // From the page slider.
+    let slider = window.update(|view, window, cx| {
+        view.page_slider.focus.focus(window, cx);
+        view.page_slider.focus.clone()
+    });
+    window.simulate_keystroke("ctrl-shift-p");
+    assert!(window.read(|view, _| view.palette_open()));
+    window.simulate_keystroke("escape");
+    assert!(window.update(|_, window, _| slider.is_focused(window)));
+
+    // From the page list, through a prompt and back.
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_page_list(page_list::toggle(ToggleMode::On), window, cx));
+    });
+    let list = window.read(|view, _| view.page_list.focus.clone());
+    assert!(window.update(|_, window, _| list.is_focused(window)));
+    find(&mut window, "jump");
+    window.simulate_keystroke("enter");
+    assert!(prompt(&window).is_some());
+    window.simulate_keystroke("escape");
+    assert_eq!(prompt(&window), None, "Escape leaves the prompt first");
+    assert_eq!(field(&mut window), "jump", "and brings the query back");
+    window.simulate_keystroke("escape");
+    assert!(!window.read(|view, _| view.palette_open()));
+    assert!(window.update(|_, window, _| list.is_focused(window)));
+
+    // A press outside the panel closes it too.
+    window.simulate_keystroke("ctrl-shift-p");
+    window.draw();
+    window.simulate_click(point(px(4.0), px(400.0)), gpui_kit::MouseButton::Left);
+    assert!(!window.read(|view, _| view.palette_open()));
+    assert!(window.update(|_, window, _| list.is_focused(window)));
+}
+
+#[test]
+fn palette_colours_come_from_theme_tokens_and_pass_wcag() {
+    for (name, choice) in BUILT_INS {
+        let theme = theme(choice);
+        let colors = RowColors::new(&theme);
+        assert_eq!(
+            colors.current,
+            paint(theme.color(ColorToken::ListCurrentBackground))
+        );
+        let ink = theme.color(ColorToken::OsdForeground);
+        let surface = over(theme.osd_background(BackgroundMode::Themed), 1.0, [0.0; 3]);
+        let selected = over(theme.color(ColorToken::ListCurrentBackground), 1.0, surface);
+        for (fill, base) in [("surface", surface), ("selected row", selected)] {
+            for (pair, fraction, minimum) in [
+                ("title", 1.0, 4.5),
+                ("shortcut, reason and detail", alpha::MUTED_TEXT, 4.5),
+                ("field outline", alpha::HOVER_BORDER, 3.0),
+            ] {
+                let ratio = contrast(over(ink, fraction, base), base);
+                assert!(
+                    ratio >= minimum,
+                    "{name} {pair} on {fill} is {ratio:.2}:1, needs {minimum}:1"
+                );
+            }
+            let focus = over(theme.color(ColorToken::ListFocusBorder), 1.0, base);
+            assert!(
+                contrast(focus, base) >= 3.0 || contrast(focus, surface) >= 3.0,
+                "{name} focus on {fill}"
+            );
+        }
+    }
+}
+
+#[test]
+fn book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists() {
+    use CommandId::{
+        SetFacingPages, SetReadOrder, SetSinglePage, ToggleDividePages, TogglePageMode,
+        ToggleReadOrder, ToggleWidePages,
+    };
+
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default(), false);
+    let mut run = |id: CommandId, argument: Option<Argument>| {
+        let invocation = id.spec().invocation(argument).unwrap();
+        let ran =
+            window.update(|view, window, cx| view.dispatch_registered(invocation, window, cx));
+        settle(&mut app, &mut window);
+        let book = window.read(|view, _| view.transforms.book.clone());
+        (
+            ran,
+            book.page_mode,
+            book.read_order,
+            book.wide_page,
+            book.divide_page,
+        )
+    };
+    use PageMode::{SinglePage, WidePage};
+    use ReadOrder::{LeftToRight, RightToLeft};
+    assert_eq!(
+        run(TogglePageMode, None),
+        (true, WidePage, RightToLeft, true, false)
+    );
+    // Asking for the mode already shown changes nothing, and still answers.
+    assert_eq!(
+        run(SetFacingPages, None),
+        (true, WidePage, RightToLeft, true, false)
+    );
+    assert_eq!(
+        run(SetSinglePage, None),
+        (true, SinglePage, RightToLeft, true, false)
+    );
+    assert_eq!(
+        run(ToggleReadOrder, None),
+        (true, SinglePage, LeftToRight, true, false)
+    );
+    let right = Some(Argument::ReadOrder(RightToLeft));
+    assert_eq!(
+        run(SetReadOrder, right),
+        (true, SinglePage, RightToLeft, true, false)
+    );
+    assert_eq!(
+        run(ToggleWidePages, None),
+        (true, SinglePage, RightToLeft, false, false)
+    );
+    let on = Some(Argument::Toggle(ToggleMode::On));
+    assert_eq!(
+        run(ToggleWidePages, on),
+        (true, SinglePage, RightToLeft, true, false)
+    );
+    assert_eq!(
+        run(ToggleDividePages, None),
+        (true, SinglePage, RightToLeft, true, true)
+    );
+    let off = Some(Argument::Toggle(ToggleMode::Off));
+    assert_eq!(
+        run(ToggleDividePages, off),
+        (true, SinglePage, RightToLeft, true, false)
+    );
+
+    // What the palette says the reader runs is what its dispatcher takes.
+    let state = window.update(|view, window, cx| view.command_state(window, cx));
+    for spec in CommandId::all() {
+        let argument = match spec.parameters {
+            ParameterSchema::Required(kind) => Ask::new(kind, PAGES).map(|ask| match ask {
+                Ask::Page { .. } => Argument::PageNumber(1),
+                Ask::Choice(choices) => choices[0].argument,
+            }),
+            _ => None,
+        };
+        let invocation = spec.invocation(argument).unwrap();
+        if !reader_runs(spec.id) {
+            assert!(
+                !window.update(|view, window, cx| view.dispatch_registered(invocation, window, cx)),
+                "{} is not the reader's",
+                spec.id
+            );
+        }
+    }
+    assert!(state.book.is_some());
+    assert_eq!(state.window.unwrap().background, Some(Background::Themed));
+    // Without a book the layout commands have nothing to change.
+    let mut app = TestApp::new();
+    let mut empty = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Empty".into(),
+            || {
+                Err::<
+                    (
+                        std::num::NonZeroUsize,
+                        fn(usize) -> Result<LoadedPage, String>,
+                    ),
+                    _,
+                >("No book".to_owned())
+            },
+            window,
+            cx,
+        )
+    });
+    settle(&mut app, &mut empty);
+    let facing = SetFacingPages.spec().invocation(None).unwrap();
+    assert!(!empty.update(|view, window, cx| view.dispatch_book(facing, window, cx)));
+    let settings = CommandId::OpenSettings.spec().invocation(None).unwrap();
+    assert!(!empty.update(|view, window, cx| view.dispatch_book(settings, window, cx)));
+    assert!(!empty.update(|view, window, cx| view.dispatch_palette(settings, window, cx)));
+}
+
+#[test]
+fn every_reason_reads_as_its_own_sentence() {
+    use DisabledReason::*;
+    let reasons = [
+        NoWindow,
+        NoBook,
+        Loading,
+        NoPages,
+        PageBoundary,
+        PageOutOfRange,
+        FolderGrantDenied,
+        NoAdjacentBook,
+        NoParent,
+        CannotBookmark,
+        AlreadyInFullscreenState,
+        NoFilmstrip,
+    ]
+    .map(Unavailable::Disabled)
+    .into_iter()
+    .chain([Unavailable::NotHere, Unavailable::NotYet]);
+    let mut texts: Vec<&str> = reasons.map(Unavailable::text).collect();
+    assert!(texts.iter().all(|text| !text.is_empty()));
+    let count = texts.len();
+    texts.sort_unstable();
+    texts.dedup();
+    assert_eq!(texts.len(), count);
+}
+
+#[test]
+fn clicks_run_rows_and_choices_and_a_closed_palette_ignores_them() {
+    let mut overrides = Overrides::new(Preset::default());
+    // A palette bound to a key that types still takes that key as text.
+    overrides.set(
+        slot(CommandId::CommandPalette),
+        vec![Assignment {
+            trigger: "Q".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    let options = ReaderOptions {
+        input: InputRouter::new(lt_command::InputSettings::default(), &overrides).unwrap(),
+        ..ReaderOptions::default()
+    };
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, options, false);
+    let open = |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.palette_open());
+
+    // Late clicks after the palette closed do nothing.
+    window.update(|view, window, cx| {
+        view.click_row(0, window, cx);
+        view.click_choice(0, window, cx);
+    });
+    assert!(!open(&window));
+
+    window.simulate_keystroke("q");
+    assert!(open(&window));
+    window.simulate_input("q");
+    window.simulate_keystroke("q");
+    assert!(open(&window), "typing the palette's key does not close it");
+    assert_eq!(field(&mut window), "qq");
+
+    // Focus that leaves the field still leaves the viewer out.
+    window.update(|_, window, cx| window.blur(cx));
+    window.simulate_keystroke("pagedown");
+    settle(&mut app, &mut window);
+    assert_eq!(window.read(|view, _| indices(view)), [0]);
+    assert!(window.update(|view, window, _| view.typing(window)));
+    window.update(|view, window, cx| {
+        let field = view.palette.field().clone();
+        field.update(cx, |field, cx| field.focus(window, cx));
+    });
+
+    // A click on a row asks or runs; a click on a choice runs it.
+    retype(&mut window, "SetBackground");
+    window.update(|view, window, cx| {
+        view.click_choice(0, window, cx);
+        let count = view.palette_rows().0.len();
+        view.click_row(count, window, cx);
+        assert!(view.palette_prompt().is_none());
+        view.click_row(0, window, cx);
+    });
+    assert_eq!(prompt(&window).unwrap().0, CommandId::SetBackground);
+    window.update(|view, window, cx| {
+        // The list is not under the prompt.
+        view.click_row(0, window, cx);
+        view.click_choice(1, window, cx);
+    });
+    assert!(!open(&window));
+    assert_eq!(
+        window.read(|view, _| view.appearance.background),
+        BackgroundMode::Black
+    );
+}
+
+#[test]
+fn an_open_palette_follows_the_keymap_and_the_book() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default(), false);
+    let facing = |window: &TestAppWindow<ReaderView>| {
+        rows(window)
+            .0
+            .into_iter()
+            .find(|row| row.id == CommandId::SetFacingPages)
+            .unwrap()
+    };
+    window.simulate_keystroke("ctrl-shift-p");
+    assert_eq!(facing(&window).shortcuts(), "Ctrl+2");
+    // The keymap changes under the open palette.
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(
+        slot(CommandId::SetFacingPages),
+        vec![Assignment {
+            trigger: "Ctrl+Shift+2".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    window.update(|view, window, cx| {
+        view.use_shortcuts(&overrides);
+        view.restate_palette(window, cx);
+    });
+    assert_eq!(facing(&window).shortcuts(), "Ctrl+Shift+2");
+    // So does the book: a frame that arrives restates the rows, keeping the
+    // cursor, and a jump asked for meanwhile takes the new page count.
+    window.simulate_keystroke("down");
+    retype(&mut window, "JumpPage");
+    window.simulate_keystroke("enter");
+    window.simulate_input("8");
+    window.simulate_keystroke("enter");
+    let refused = PromptError::OutOfRange {
+        number: 8,
+        count: 5,
+    }
+    .to_string();
+    assert_eq!(prompt(&window).unwrap().2, Some(refused));
+    window.update(|view, window, cx| {
+        let (frame, _) = view.frame.unwrap();
+        view.frame = Some((frame, 8.try_into().unwrap()));
+        view.restate_palette(window, cx);
+    });
+    window.simulate_keystroke("enter");
+    assert!(
+        !window.read(|view, _| view.palette_open()),
+        "page 8 is now in the book"
+    );
+    // A palette bound to an editing key leaves that key to the field.
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(
+        slot(CommandId::CommandPalette),
+        vec![
+            Assignment {
+                trigger: "Ctrl+Shift+P".parse().unwrap(),
+                argument: None,
+            },
+            Assignment {
+                trigger: "Delete".parse().unwrap(),
+                argument: None,
+            },
+        ],
+    );
+    window.update(|view, _, _| view.use_shortcuts(&overrides));
+    window.simulate_keystroke("ctrl-shift-p");
+    window.simulate_keystroke("delete");
+    assert!(window.read(|view, _| view.palette_open()));
+}

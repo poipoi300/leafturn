@@ -346,6 +346,8 @@ roster! {
     CloseApplication => "app.close", "Close application", Always, &[nv!("CloseApplication")];
     OpenSettings => "app.settings", "Open settings", Always, &[nv!("OpenOptionsWindow")],
         native_shortcut: Some("Ctrl+OemComma");
+    CommandPalette => "app.palette", "Command palette", Window, &[],
+        native_shortcut: Some("Ctrl+Shift+P");
     TogglePageList => "panel.page-list.toggle", "Toggle page list", Window, &[
         nv!("ToggleVisiblePageList", shortcut: "P", parameter_type: Some("Toggle")),
     ],

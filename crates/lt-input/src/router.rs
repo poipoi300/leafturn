@@ -134,7 +134,7 @@ impl InputRouter {
                 Some(binding)
                     if binding.invocation.id().spec().availability
                         == lt_command::Availability::Always
-                        && !leaves_to_text(&chord) =>
+                        && !chord.leaves_to_text() =>
                 {
                     if repeat && !binding.invocation.id().repeats_when_held() {
                         Outcome::Held
@@ -288,30 +288,4 @@ fn is_access_key(chord: &Chord) -> bool {
             ..Modifiers::default()
         }
         && chord.key != Key::Named(NamedKey::Function(4))
-}
-
-/// Chords a text field uses itself: typing, and every key that moves the caret
-/// or edits, with or without Ctrl or Shift.
-fn leaves_to_text(chord: &Chord) -> bool {
-    chord.is_text_entry()
-        || matches!(
-            chord.key,
-            Key::Named(
-                NamedKey::Left
-                    | NamedKey::Right
-                    | NamedKey::Up
-                    | NamedKey::Down
-                    | NamedKey::Home
-                    | NamedKey::End
-                    | NamedKey::PageUp
-                    | NamedKey::PageDown
-                    | NamedKey::Enter
-                    | NamedKey::Escape
-                    | NamedKey::Tab
-                    | NamedKey::Space
-                    | NamedKey::Backspace
-                    | NamedKey::Delete
-                    | NamedKey::Insert
-            )
-        )
 }

@@ -1414,7 +1414,9 @@ fn index(setting: &Setting) -> usize {
 }
 
 /// Gives the Kit search field the reader theme's ink, caret and selection.
-fn style_search(theme: &ReaderTheme, cx: &mut App) {
+/// Colours the Kit text fields, the settings search and the command palette's
+/// field, from `theme`.
+pub(in crate::reader) fn style_search(theme: &ReaderTheme, cx: &mut App) {
     let palette = Palette::new(theme);
     let selection = paint(theme.color(ColorToken::ListCurrentBackground));
     KitTheme::update(cx, |kit| {
