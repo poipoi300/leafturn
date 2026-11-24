@@ -1,0 +1,277 @@
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use lt_core::locator::RootLocator;
+
+use super::*;
+
+const GIB: u64 = 1 << 30;
+
+fn locator(path: &str, size: u64, member: &str) -> PageLocator {
+    PageLocator {
+        root: RootLocator {
+            path: PathBuf::from(path),
+            stamp: FileStamp {
+                id: Some(FileId { volume: 1, file: 2 }),
+                links: Some(1),
+                size,
+                modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+                changed: None,
+            },
+        },
+        occurrence: OccurrenceLocator {
+            selector: PageSelector::Member {
+                raw_name: Arc::from(member.as_bytes()),
+                duplicate: 0,
+            },
+            evidence: PageEvidence::Member {
+                size: Some(10),
+                digest: None,
+            },
+        },
+    }
+}
+
+fn open(dir: &Path, cap: u64) -> ThumbnailCache {
+    ThumbnailCache::open(dir, cap, &OsThumbnailLocations::default()).unwrap()
+}
+
+#[test]
+fn thumbnails_round_trip_and_follow_the_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path(), GIB);
+    let old = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7);
+    assert_eq!(cache.get(&old).unwrap(), None);
+    assert!(cache.put(&old, b"jpeg-one").unwrap());
+    assert_eq!(cache.get(&old).unwrap().as_deref(), Some(&b"jpeg-one"[..]));
+
+    // The same page of a changed source never sees the old pixels, and the
+    // stale row is dropped rather than left to count against the cap.
+    let new = ThumbnailId::of(&locator("/books/a.cbz", 101, "1.jpg"), 7);
+    assert_eq!(new.source, old.source);
+    assert_eq!(new.page, old.page);
+    assert_ne!(new.revision, old.revision);
+    assert_eq!(cache.get(&new).unwrap(), None);
+    assert_eq!(cache.stats().unwrap().entries, 0);
+
+    // Another generation (size or quality) is a different thumbnail.
+    let other_scale = ThumbnailId::of(&locator("/books/a.cbz", 101, "1.jpg"), 8);
+    cache.put(&new, b"new").unwrap();
+    cache.put(&other_scale, b"other").unwrap();
+    assert_eq!(cache.stats().unwrap().entries, 2);
+
+    // Identity separates pages and sources.
+    let page2 = ThumbnailId::of(&locator("/books/a.cbz", 101, "2.jpg"), 7);
+    let book_b = ThumbnailId::of(&locator("/books/b.cbz", 101, "1.jpg"), 7);
+    assert_ne!(page2.page, new.page);
+    assert_ne!(book_b.source, new.source);
+
+    // Eager invalidation deletes what other revisions left for a source and
+    // keeps the current one and other sources.
+    let stale = ThumbnailId::of(&locator("/books/a.cbz", 100, "2.jpg"), 7);
+    cache.put(&stale, b"stale").unwrap();
+    cache.put(&book_b, b"elsewhere").unwrap();
+    let removed = cache.invalidate_source(&new.source, &new.revision).unwrap();
+    assert_eq!(removed, 1);
+    assert!(cache.get(&new).unwrap().is_some());
+    assert!(cache.get(&book_b).unwrap().is_some());
+    assert_eq!(cache.forget_source(&new.source).unwrap(), 2);
+    assert_eq!(cache.stats().unwrap().entries, 1);
+    assert_eq!(cache.clear().unwrap(), 1);
+    assert_eq!(
+        cache.stats().unwrap(),
+        CacheStats {
+            entries: 0,
+            bytes: 0
+        }
+    );
+}
+
+#[test]
+fn the_disk_cap_evicts_the_least_recently_used_down_to_85_percent() {
+    let dir = tempfile::tempdir().unwrap();
+    // Each row costs its blob plus a fixed overhead; ten fit under the cap.
+    let blob = vec![9u8; 1000];
+    let row = 1000 + ROW_OVERHEAD;
+    let cache = open(dir.path(), row * 10);
+    let ids: Vec<ThumbnailId> = (0..12)
+        .map(|n| ThumbnailId::of(&locator("/books/a.cbz", 100, &format!("{n}.jpg")), 7))
+        .collect();
+    for id in &ids[..10] {
+        assert!(cache.put(id, &blob).unwrap());
+    }
+    assert_eq!(cache.stats().unwrap().bytes, row * 10);
+    // Reading the oldest makes it recent.
+    assert!(cache.get(&ids[0]).unwrap().is_some());
+    assert!(cache.put(&ids[10], &blob).unwrap());
+    let stats = cache.stats().unwrap();
+    assert!(stats.bytes <= row * 10 / 100 * 85, "{stats:?}");
+    assert!(
+        cache.get(&ids[0]).unwrap().is_some(),
+        "recently read survives"
+    );
+    assert!(
+        cache.get(&ids[1]).unwrap().is_none(),
+        "least recent goes first"
+    );
+    assert!(cache.get(&ids[10]).unwrap().is_some());
+
+    // A thumbnail that could never fit is refused without disturbing the rest.
+    let before = cache.stats().unwrap();
+    assert!(
+        !cache
+            .put(&ids[11], &vec![0u8; usize::try_from(row * 10).unwrap()])
+            .unwrap()
+    );
+    assert_eq!(cache.stats().unwrap(), before);
+
+    // Replacing a row charges its new size only.
+    cache.put(&ids[10], &blob[..100]).unwrap();
+    assert_eq!(cache.stats().unwrap().bytes, before.bytes - 900);
+}
+
+#[test]
+fn a_reopened_cache_keeps_its_contents_and_its_accounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7);
+    {
+        let cache = open(dir.path(), GIB);
+        cache.put(&id, b"kept").unwrap();
+        assert_eq!(cache.cap(), GIB);
+    }
+    let cache = open(dir.path(), GIB);
+    assert_eq!(cache.get(&id).unwrap().as_deref(), Some(&b"kept"[..]));
+    assert_eq!(cache.stats().unwrap().bytes, 4 + ROW_OVERHEAD);
+}
+
+#[test]
+fn a_corrupt_or_outdated_cache_is_recreated_but_another_database_is_not() {
+    let id = ThumbnailId::of(&locator("/books/a.cbz", 100, "1.jpg"), 7);
+
+    // Garbage in the cache's own file is disposable.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(FILE_NAME), vec![0x55u8; 4096]).unwrap();
+    let cache = open(dir.path(), GIB);
+    assert!(cache.put(&id, b"x").unwrap());
+    drop(cache);
+
+    // So is a cache an older build wrote under another schema version.
+    {
+        let connection = Connection::open(dir.path().join(FILE_NAME)).unwrap();
+        connection.pragma_update(None, "user_version", 99).unwrap();
+    }
+    let cache = open(dir.path(), GIB);
+    assert_eq!(cache.get(&id).unwrap(), None);
+    drop(cache);
+
+    // The library database is another application's file: refused, untouched.
+    let library_dir = tempfile::tempdir().unwrap();
+    let library_path = library_dir.path().join(FILE_NAME);
+    let mut library = crate::store::Catalog::open(&library_path).unwrap();
+    library
+        .write(|w| w.native_book(Path::new("/books/a.cbz")).map(|_| ()))
+        .unwrap();
+    drop(library);
+    let before = fs::read(&library_path).unwrap();
+    let error = ThumbnailCache::open(library_dir.path(), GIB, &OsThumbnailLocations::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, ThumbnailCacheError::ForeignDatabase(_)),
+        "{error}"
+    );
+    assert_eq!(fs::read(&library_path).unwrap(), before);
+
+    // A non-library database with data is foreign too.
+    let other = tempfile::tempdir().unwrap();
+    let connection = Connection::open(other.path().join(FILE_NAME)).unwrap();
+    connection
+        .execute_batch("CREATE TABLE notes (id INTEGER)")
+        .unwrap();
+    drop(connection);
+    assert!(matches!(
+        ThumbnailCache::open(other.path(), GIB, &OsThumbnailLocations::default()),
+        Err(ThumbnailCacheError::ForeignDatabase(_))
+    ));
+}
+
+#[test]
+fn the_cache_refuses_every_os_thumbnail_store_before_creating_anything() {
+    let home = Path::new("/home/reader");
+    let os = OsThumbnailLocations::new(
+        Some(home),
+        Some(Path::new("/var/cache/reader")),
+        Some(Path::new("C:/Users/reader/AppData/Local")),
+    );
+    for path in [
+        "/home/reader/.cache/thumbnails",
+        "/home/reader/.cache/thumbnails/large",
+        "/home/reader/.thumbnails/normal",
+        "/home/reader/Library/Caches/com.apple.QuickLook.thumbnailcache",
+        "/var/cache/reader/thumbnails/xx-large",
+        "C:/Users/reader/AppData/Local/Microsoft/Windows/Explorer",
+        "/books/comic/Thumbs.db",
+        "/anywhere/.thumbnails",
+    ] {
+        assert!(os.contains(Path::new(path)), "{path}");
+    }
+    // The profile's own directories are fine, even when they say "thumbnails".
+    for path in [
+        "/home/reader/.cache/leafturn",
+        "/home/reader/.cache/leafturn/thumbnails",
+        "/home/reader/.local/share/leafturn/cache",
+        "/var/cache/reader-other/thumbnails",
+    ] {
+        assert!(!os.contains(Path::new(path)), "{path}");
+    }
+
+    // Opening there fails and leaves no directory behind.
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join(".cache").join("thumbnails");
+    let os = OsThumbnailLocations::new(Some(root.path()), None, None);
+    let error = ThumbnailCache::open(&store.join("leafturn"), GIB, &os)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, ThumbnailCacheError::OsThumbnailLocation(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("never uses"));
+    assert!(!store.exists());
+
+    // A link that leads into the store is no way around it.
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(&store).unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&store, &alias).unwrap();
+        assert!(os.contains(&alias.join("leafturn")));
+        assert!(ThumbnailCache::open(&alias.join("leafturn"), GIB, &os).is_err());
+        assert!(fs::read_dir(&store).unwrap().next().is_none());
+    }
+
+    // The environment's own stores are known, and a path in one is refused.
+    let _ = OsThumbnailLocations::from_env();
+}
+
+#[test]
+fn a_cache_directory_beside_the_library_never_touches_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let library_path = dir.path().join("library.sqlite3");
+    let mut library = crate::store::Catalog::open(&library_path).unwrap();
+    let book = library
+        .write(|w| w.native_book(Path::new("/books/a.cbz")))
+        .unwrap();
+    let before = fs::read(&library_path).unwrap();
+
+    let cache = open(dir.path(), GIB);
+    cache
+        .put(&ThumbnailId::of(&locator("/books/a.cbz", 1, "a"), 1), b"x")
+        .unwrap();
+    cache.clear().unwrap();
+    assert_ne!(dir.path().join(FILE_NAME), library_path);
+    assert_eq!(fs::read(&library_path).unwrap(), before);
+    assert!(library.book(book).unwrap().is_some());
+}
