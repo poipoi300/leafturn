@@ -11,8 +11,8 @@ source = "NeeView/Command/Commands/LoadAsCommand.cs"
 tier = "P1"
 owner = "lt-platform"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Open file: Select and open the compressed file or image file."
-tests = []
+expected = "Open file: Select and open the compressed file or image file. Not behaviour_matches yet. Ctrl+O (Cmd+O on macOS) and Ctrl+Shift+O open the system's file and folder pickers, which take several choices: the first book replaces the window that asked and each other opens in a window of its own, where NeeView loads them together. A book is also opened by path from the command line, the shell and a drop, as one request. NeeView's `Args[0]` path parameter is not a typed command argument yet; the palette passes it when it lands, and a path reaches the same request today. A file that is not a book is an error in the window that asked, which keeps working, as a failed load does in NeeView."
+tests = ["test:lt-platform::book_activation_preserves_spaces_unicode_dash_and_unc_paths", "test:lt-command::open_reload_and_close_follow_the_window_the_address_and_the_book", "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window"]
 
 [rows.defaults]
 group = "File"
@@ -23,10 +23,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.LoadRecentBook"
@@ -56,8 +55,8 @@ source = "NeeView/Command/Commands/ReLoadCommand.cs"
 tier = "P1"
 owner = "lt-platform"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Reload: Reload the book"
-tests = []
+expected = "Reload: Reload the book Leafturn binds F5. The book opens again on the page it was left on, read from the window and not from the library, so it works without one. As in NeeView, the command needs only an address, so it retries a book whose open failed once the file is back or the folder is granted, and a load in progress ignores it."
+tests = ["test:lt-command::open_reload_and_close_follow_the_window_the_address_and_the_book", "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window"]
 
 [rows.defaults]
 group = "File"
@@ -68,10 +67,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.Unload"
@@ -79,8 +77,8 @@ source = "NeeView/Command/Commands/UnloadCommand.cs"
 tier = "P1"
 owner = "lt-platform"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Close: Close the open workbook."
-tests = []
+expected = "Close: Close the open workbook. Leafturn binds Ctrl+Shift+W (Cmd+Shift+W on macOS), which is not the shortcut for closing the window. The window stays open and empty, the reading position is saved, and nothing is left to reload, as `CanUnload` is true for an open or a loading book only."
+tests = ["test:lt-command::open_reload_and_close_follow_the_window_the_address_and_the_book", "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window"]
 
 [rows.defaults]
 group = "File"
@@ -91,10 +89,9 @@ show_message = false
 touch = ""
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cmd.OpenExplorer"
@@ -19318,7 +19315,7 @@ tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "`ArchiveType.ZipArchive` is accepted wherever upstream stores it and selects the 46.3 behaviour."
-tests = ["test:lt-core::locator_resolution_refuses_ambiguous_matches", "test:lt-format-host::cbz_follows_central_directory_order_and_decodes_each_duplicate", "test:lt-format-host::zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity", "test:lt-format-host::zip_reader_applies_name_policy_and_surfaces_typed_errors", "test:lt-format-host::a_zip_read_through_a_shaped_medium_is_serial_and_billed_to_the_link", "test:lt-provider-zip::a_remote_directory_is_read_in_growing_windows_that_stay_inside_it", "test:lt-provider-zip::a_remote_member_is_fetched_in_large_reads_that_stop_at_its_end", "test:lt-sched::blocked_zip_mount_keeps_foreground_work_available_elsewhere", "test:lt-format-host::a_directory_longer_than_the_first_window_is_still_read_once", "test:lt-spike-c-remote-zip::the_specified_fixture_holds_the_distant_seek_bounds"]
+tests = ["test:lt-core::locator_resolution_refuses_ambiguous_matches", "test:lt-format-host::cbz_follows_central_directory_order_and_decodes_each_duplicate", "test:lt-format-host::zip_reader_streams_first_entries_and_preserves_raw_duplicate_identity", "test:lt-format-host::zip_reader_applies_name_policy_and_surfaces_typed_errors", "test:lt-format-host::a_zip_read_through_a_shaped_medium_is_serial_and_billed_to_the_link", "test:lt-provider-zip::a_remote_directory_is_read_in_growing_windows_that_stay_inside_it", "test:lt-provider-zip::a_remote_member_is_fetched_in_large_reads_that_stop_at_its_end", "test:lt-sched::blocked_zip_mount_keeps_foreground_work_available_elsewhere", "test:lt-format-host::a_directory_longer_than_the_first_window_is_still_read_once", "test:lt-spike-c-remote-zip::the_specified_fixture_holds_the_distant_seek_bounds", "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window"]
 
 [rows.defaults]
 enum = "ArchiveType"
@@ -25631,8 +25628,8 @@ source = "NeeView/App.Option.cs"
 tier = "P1"
 owner = "lt-app"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`--new-window` is accepted on the command line with the upstream meaning."
-tests = []
+expected = "`--new-window` is accepted on the command line with the upstream meaning. `--new-window`, `-n` and `=on` open every book in a window of its own; `=off`, and no option, use the selected window, which is NeeView's default with multiple launches turned off. Leafturn is one process with many windows, so a second launch of the same profile (native, or beside the program with `--portable`) hands its books to the running one and exits, where NeeView starts or reuses a process. Holding Shift at launch does not ask for a new window. Only the books and `--new-window` pass to the running program; other options apply to the launch that started it."
+tests = ["test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window"]
 
 [rows.defaults]
 Default = "on"
@@ -25642,10 +25639,9 @@ short = "n"
 type = "SwitchOption?"
 
 [rows.status]
-input_accepted = false
-behaviour_matches = false
+input_accepted = true
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cli.slideshow"
@@ -25819,17 +25815,16 @@ source = "NeeView/App.Option.cs"
 tier = "P1"
 owner = "lt-app"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Positional arguments are paths to open, resolved against the working directory."
-tests = []
+expected = "Positional arguments are paths to open, resolved against the working directory. Not behaviour_matches yet. Every path, `file://` URI and `%U` expansion is one queue in order, without repeats and with a refused string reported beside its text. A name that starts with `-` is a book after `--`, spaces, Unicode, long and UNC paths are kept (a `file://host/share` URI is a UNC path on Windows and refused elsewhere), and a relative name resolves against the launch's own directory, which a second launch hands to the running program with its arguments. The first book opens in the selected window and each other in a window of its own, where NeeView loads several as one temporary list; Phase 2's playlists give them one book. A launch with no book is a usage error, or an empty window with `--blank`."
+tests = ["test:lt-platform::book_activation_preserves_spaces_unicode_dash_and_unc_paths", "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window"]
 
 [rows.defaults]
 type = "List<string>"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cli.protocol"

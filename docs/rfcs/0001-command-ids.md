@@ -87,6 +87,22 @@ buttons, so the settings window and this command, through the palette, are
 how a reader changes the canvas. `ToggleBackground`, `SetBackgroundCheck`,
 `SetBackgroundCheckDark` and `SetBackgroundCustom` stay deferred.
 
+[#38](https://github.com/poipoi300/leafturn/issues/38) gives `book.open`,
+`book.reload` and `book.close` their behaviour, and keeps their IDs. Every way
+of opening a book (the command line, a second launch's hand-off, a platform
+open event, the picker and a drop) becomes one request of paths in order. The
+first book replaces the window the source names, or the selected one, and each
+other opens in a window of its own; `--new-window` sends all of them to new
+windows. NeeView's `LoadAs` takes the path as `Args[0]`. A typed path argument
+joins the roster when the command palette needs it, as a new `ArgumentKind`
+and not a new ID, and until then a path reaches the same request. `book.reload`
+asks only for an address, as `CanReload` does, so it also retries a window
+whose open failed. That is a new availability, `Reload`, over a `retryable`
+flag in the reader state. `book.close` asks for an open or a loading book, as
+`CanUnload` does, which is the new availability `Close`. NeeView binds no key
+to either, so Leafturn binds **F5** to reload and **Ctrl+Shift+W** (**Cmd+Shift+W**
+on macOS) to close the book, which is not the shortcut for closing the window.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
