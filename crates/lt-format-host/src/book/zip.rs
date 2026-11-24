@@ -195,16 +195,16 @@ impl ZipBook {
     }
 
     pub(super) fn locator(&self, slot: usize) -> Option<OccurrenceLocator> {
-        let entry = self.index.get(slot)?;
-        let raw_name = entry.entry.name;
-        let preceding = (0..slot)
-            .filter(|&other| self.index.raw_name(other) == Some(raw_name))
-            .count();
-        Some(occurrence(
-            Arc::from(raw_name),
-            u32::try_from(preceding).expect("ZIP index is bounded"),
-            entry.entry.uncompressed_size,
-        ))
+        self.pages().locator(slot)
+    }
+
+    /// The read capabilities of this index, without its mutable listing state.
+    pub(super) fn pages(&self) -> ZipPages {
+        ZipPages {
+            source: Arc::clone(&self.source),
+            index: Arc::clone(&self.index),
+            encoding: self.encoding,
+        }
     }
 
     pub(super) fn resolve(
@@ -234,15 +234,7 @@ impl ZipBook {
     }
 
     pub(super) fn page_decode(&self, root: &RootLocator, slot: usize) -> PageDecode {
-        let entry = self.index.get(slot).expect("slot is within the index");
-        PageDecode::zip(
-            root.clone(),
-            label(entry, self.encoding).into_owned(),
-            Arc::clone(&self.source),
-            Arc::clone(&self.index),
-            slot,
-            entry.entry.uncompressed_size,
-        )
+        self.pages().page_decode(root, slot)
     }
 
     pub(super) fn policy(&self) -> NamePolicy {
@@ -281,6 +273,42 @@ pub(super) fn check_revision(
         return Err(BookError::Changed);
     }
     Ok(())
+}
+
+/// A ZIP book's immutable read capabilities: its source and central
+/// directory index, shareable with background work.
+#[derive(Clone)]
+pub(super) struct ZipPages {
+    source: Arc<crate::source::FileSource>,
+    index: Arc<ZipIndex>,
+    encoding: NameEncoding,
+}
+
+impl ZipPages {
+    pub(super) fn locator(&self, slot: usize) -> Option<OccurrenceLocator> {
+        let entry = self.index.get(slot)?;
+        let raw_name = entry.entry.name;
+        let preceding = (0..slot)
+            .filter(|&other| self.index.raw_name(other) == Some(raw_name))
+            .count();
+        Some(occurrence(
+            Arc::from(raw_name),
+            u32::try_from(preceding).expect("ZIP index is bounded"),
+            entry.entry.uncompressed_size,
+        ))
+    }
+
+    pub(super) fn page_decode(&self, root: &RootLocator, slot: usize) -> PageDecode {
+        let entry = self.index.get(slot).expect("slot is within the index");
+        PageDecode::zip(
+            root.clone(),
+            label(entry, self.encoding).into_owned(),
+            Arc::clone(&self.source),
+            Arc::clone(&self.index),
+            slot,
+            entry.entry.uncompressed_size,
+        )
+    }
 }
 
 fn occurrence(raw_name: Arc<[u8]>, duplicate: u32, size: u64) -> OccurrenceLocator {

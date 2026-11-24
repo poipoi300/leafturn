@@ -214,6 +214,81 @@ impl PageListing for BookListing {
     }
 }
 
+impl Contents {
+    /// The same read capabilities for a container other than ZIP, which shares
+    /// its own through [`zip::ZipPages`].
+    fn share(&self) -> Option<Self> {
+        Some(match self {
+            Self::Zip(_) => return None,
+            Self::Archive {
+                session,
+                source,
+                provider,
+            } => Self::Archive {
+                session: Arc::clone(session),
+                source: Arc::clone(source),
+                provider: Arc::clone(provider),
+            },
+            Self::Folder(snapshot) => Self::Folder(Arc::clone(snapshot)),
+            Self::Loose(source) => Self::Loose(Arc::clone(source)),
+        })
+    }
+}
+
+/// Read capabilities for every page of one listing generation, apart from
+/// the book's order and anchor. Work beside the reader, such as thumbnails,
+/// reads pages through it without holding the book. A handle from another
+/// generation is refused, so a reader made before a listing changed never
+/// reads a page the new listing took the slot of.
+#[derive(Clone)]
+pub struct PageReader {
+    root: RootLocator,
+    generation: PageGeneration,
+    pages: ReaderPages,
+}
+
+#[derive(Clone)]
+enum ReaderPages {
+    Zip(zip::ZipPages),
+    Table {
+        contents: Arc<Contents>,
+        pages: Arc<Vec<Page>>,
+    },
+}
+
+impl PageReader {
+    /// The read capability for one page occurrence of this generation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a handle from another listing generation.
+    pub fn page_decode(&self, handle: PageHandle) -> Result<PageDecode, BookError> {
+        let slot = self.generation.slot(handle).ok_or(BookError::Changed)?;
+        match &self.pages {
+            ReaderPages::Zip(zip) => Ok(zip.page_decode(&self.root, slot)),
+            ReaderPages::Table { contents, pages } => Ok(PageDecode::from_page(
+                &self.root,
+                contents,
+                pages.get(slot).ok_or(BookError::Changed)?,
+            )),
+        }
+    }
+
+    /// The durable locator of a page occurrence of this generation.
+    #[must_use]
+    pub fn locator(&self, handle: PageHandle) -> Option<PageLocator> {
+        let slot = self.generation.slot(handle)?;
+        let occurrence = match &self.pages {
+            ReaderPages::Zip(zip) => zip.locator(slot)?,
+            ReaderPages::Table { pages, .. } => pages.get(slot)?.locator.clone(),
+        };
+        Some(PageLocator {
+            root: self.root.clone(),
+            occurrence,
+        })
+    }
+}
+
 /// One snapshot of a book's pages and its current traversal order.
 pub struct Book {
     root: RootLocator,
@@ -714,6 +789,24 @@ impl Book {
             DecodeBudget::default(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
+    }
+
+    /// Shares read capabilities for every page of the current listing
+    /// generation, whatever order the book is later sorted into.
+    #[must_use]
+    pub fn page_reader(&self) -> PageReader {
+        let pages = match &self.contents {
+            Contents::Zip(zip) => ReaderPages::Zip(zip.pages()),
+            contents => ReaderPages::Table {
+                contents: Arc::new(contents.share().expect("only ZIP shares its own pages")),
+                pages: Arc::clone(&self.pages),
+            },
+        };
+        PageReader {
+            root: self.root.clone(),
+            generation: self.generation,
+            pages,
+        }
     }
 
     /// Captures immutable read capabilities for a worker without moving the
