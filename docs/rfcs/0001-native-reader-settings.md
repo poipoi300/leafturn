@@ -175,6 +175,26 @@ The native settings tests exercise persisted defaults and recovery. NeeView
 fixtures. Full converter and real-profile coverage stays in
 [#6](https://github.com/poipoi300/leafturn/issues/6).
 
+[#36](https://github.com/poipoi300/leafturn/issues/36) changes no key or table. It
+fixes what version 1 does with NeeView settings that outrun or predate the reader,
+so each keeps one contract and the ledger can say which entry point a row's
+evidence reaches. A key that this file does not model is reported, never applied,
+and never written back:
+
+| NeeView setting | Schema (46.3) | `settings.toml` | Import dry run |
+| --- | --- | --- | --- |
+| `Archive.Zip.IsFileWriteAccessEnabled`, `Image.Standard.IsAnimated{Gif,Png,Webp}Enabled` | read and written | unknown key | staged, not applied |
+| `View.IsLimitMove`, `View.IsMoveLockStart` | read only, retired in 46 | retired key | reported as legacy, which is upstream's outcome: its setters discard the value |
+| `View.AutoRotate`, `View.BaseScale`, `Performance.IsPreExtractToMemory` | not serialised, retired | retired key | reported as ignored by upstream |
+
+ZIP write access therefore stays `false` in Phase 1, and animated GIF and WebP
+pages show their first frame because the reader builds every page without
+animation. Animation, solid archives and the importer's converters for the
+remaining retired keys are Phase 2 and are tracked on their ledger rows
+(converters in [#6](https://github.com/poipoi300/leafturn/issues/6)). A script
+`Config` map is not part of this file's contract; the runtime that would offer
+one is [#9](https://github.com/poipoi300/leafturn/issues/9).
+
 [#37](https://github.com/poipoi300/leafturn/issues/37) adds the optional `History`
 table with NeeView's `IsSaveHistory`, default `true`. It controls the
 reading journal of [RFC 0025](0025-library-db.md): off, nothing new is

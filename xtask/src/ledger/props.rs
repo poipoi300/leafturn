@@ -592,10 +592,13 @@ fn forward_target(source: &Source, setter: Range<usize>) -> Option<(String, Null
     Some((source.text_of(assign - 1).to_owned(), on_null))
 }
 
-/// A string literal or the last identifier of a `nameof(...)` argument.
+/// A string literal, an interpolated string whose holes are all `nameof(...)`,
+/// or the last identifier of a `nameof(...)` argument.
 fn name_argument(source: &Source, arg: Range<usize>) -> Option<String> {
     if arg.len() == 1 {
-        return source.string_value(arg.start);
+        return source
+            .string_value(arg.start)
+            .or_else(|| source.nameof_interpolation(arg.start));
     }
     if !source.is(arg.start, "nameof") {
         return None;
@@ -733,7 +736,7 @@ mod tests {
             [JsonIgnore] public string Name { get { return _sound ?? ""; } set { } }
             [JsonPropertyName(nameof(Name))] public string? NameRaw { get; set; }
             [JsonPropertyName("Folders")] public int FoldersLegacy { get; set; }
-            [Obsolete("Typo"), Alternative(nameof(Ratio), 39)] public double? Ratoi { get { return this.Ratio; } set { } }
+            [Obsolete("Typo"), Alternative($"{nameof(Ratio)}", 39)] public double? Ratoi { get { return this.Ratio; } set { } }
             [Obsolete, Alternative("nv.Config.X", 42, Level.Warning, IsFullName = true)] public Mode Old { get => default; set { } }
             [Obsolete("no used"), Alternative(null, 46)] public bool Dead { get => false; set { } }
             [Obsolete] public int Bare { get; set; }

@@ -81,6 +81,9 @@ pub struct Rule {
     pub behaviour_matches: Option<bool>,
     /// Lanes with a passing run.
     pub verified_on_platform: Option<Vec<String>>,
+    /// Milestone a row without tests waits for, instead of the tier's default
+    /// in `[pending]`. It is how a P2 or P3 row names the phase that will test it.
+    pub pending: Option<String>,
 }
 
 /// The seed file.
@@ -138,6 +141,16 @@ pub enum SeedError {
     #[error("seed `[pending]` names no milestone for tier {0}")]
     NoMilestone(&'static str),
 }
+
+/// What the generator says of a settings property that upstream reads and
+/// writes: three entry points, two of which, the importer (#6) and the script
+/// map (#9), a reading-MVP row cannot have evidence for.
+pub const UPSTREAM_ROUND_TRIP: &str =
+    "round-trips through UserSetting.json, the settings UI and `nv.Config`";
+
+/// What a P0 row says instead: it claims no entry point beyond its tests, and
+/// the import and script claims point at the issues that decide them.
+pub const READING_MVP_ROUND_TRIP: &str = "is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9)";
 
 /// How specifically a rule selects a row: exact ID, then command group, then longest prefix.
 type Specificity = (u8, usize);
@@ -265,20 +278,34 @@ impl Seed {
             field: "owner",
         })?;
         let tests = last(|rule| rule.tests.as_ref()).unwrap_or_default();
-        let pending = match tier {
-            Tier::P0 | Tier::P1 if tests.is_empty() => Some(
+        let named = matching
+            .iter()
+            .rev()
+            .find_map(|(_, rule)| rule.pending.clone());
+        let pending = match (tier, named) {
+            _ if !tests.is_empty() => None,
+            (_, Some(milestone)) => Some(milestone),
+            (Tier::P0 | Tier::P1, None) => Some(
                 self.pending
                     .get(tier.as_str())
                     .cloned()
                     .ok_or(SeedError::NoMilestone(tier.as_str()))?,
             ),
-            _ => None,
+            (Tier::P2 | Tier::P3, None) => None,
         };
         let mut expected = matching
             .iter()
             .rev()
             .find_map(|(_, rule)| rule.expected.clone())
-            .unwrap_or(draft.expected);
+            .unwrap_or_else(|| {
+                if tier == Tier::P0 {
+                    draft
+                        .expected
+                        .replace(UPSTREAM_ROUND_TRIP, READING_MVP_ROUND_TRIP)
+                } else {
+                    draft.expected
+                }
+            });
         if let Some(note) = matching
             .iter()
             .rev()
@@ -409,6 +436,60 @@ pub(crate) mod tests {
                 "cfg.Susie.IsEnabled works. Windows only."
             )
         );
+    }
+
+    #[test]
+    fn a_later_tier_names_its_milestone_and_a_p0_row_claims_only_phase_one_entry_points() {
+        let seed = Seed::parse(
+            r#"
+            [pending]
+            P0 = "phase-1"
+            P1 = "phase-2"
+
+            [[rules]]
+            prefix = "cfg."
+            tier = "P0"
+            owner = "lt-core"
+
+            [[rules]]
+            ids = ["cfg.Later"]
+            tier = "P2"
+            pending = "phase-3"
+
+            [[rules]]
+            ids = ["cfg.Tested"]
+            tier = "P2"
+            pending = "phase-3"
+            tests = ["test:lt-core::t"]
+
+            [[rules]]
+            ids = ["cfg.Explicit"]
+            expected = "Own text."
+            "#,
+        )
+        .unwrap();
+        let round_trip = |id: &str| Draft {
+            expected: format!("`{id}` (bool) {UPSTREAM_ROUND_TRIP}; upstream default `true`."),
+            ..draft(id, None)
+        };
+        let rows = seed
+            .apply(vec![
+                round_trip("cfg.Core"),
+                round_trip("cfg.Later"),
+                round_trip("cfg.Tested"),
+                round_trip("cfg.Explicit"),
+            ])
+            .unwrap();
+        assert!(
+            rows[0].expected.contains(READING_MVP_ROUND_TRIP),
+            "{rows:#?}"
+        );
+        assert!(!rows[0].expected.contains(UPSTREAM_ROUND_TRIP));
+        assert_eq!(rows[0].status.pending.as_deref(), Some("phase-1"));
+        assert!(rows[1].expected.contains(UPSTREAM_ROUND_TRIP));
+        assert_eq!(rows[1].status.pending.as_deref(), Some("phase-3"));
+        assert_eq!(rows[2].status.pending, None);
+        assert_eq!(rows[3].expected, "Own text.");
     }
 
     fn error(seed: &str, drafts: Vec<Draft>) -> String {

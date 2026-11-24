@@ -827,6 +827,126 @@ ids = ["cli.protocol"]
 tier = "P2"
 note = "Registration of the URL scheme is per platform; the argument form is accepted everywhere."
 
+# --- the reading MVP boundary (#36) -----------------------------------------
+# Phase 1 reads folders and ZIPs as baseline stills and keeps its own settings
+# in settings.toml (PLAN §§3, 9 and 13). Fourteen `cfg` rows reach past that,
+# and each is settled here instead of being carried as P0 evidence it cannot
+# have. A row that keeps its test credits
+# `lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts`,
+# which holds the schema, the native loader and the importer to the same
+# persistence contract. A row that moves names its milestone and, where one
+# decides it, the issue: #6 for the importer's converters, #9 for the script
+# runtime that replaces QuickJS. `xtask::reading_mvp_scope_dispositions_are_explicit`
+# holds this table to the checked-in ledger.
+#
+#   row                                         tier  because
+#   Archive.Zip.IsFileWriteAccessEnabled        P0    Phase 1 is read-only, default off
+#   (new) archive.ZipArchive.WriteAccess        P2    in-place ZIP entry deletion
+#   (new) mode.PageContent.AnimatedStill        P0    the first frame is the baseline
+#   Image.Standard.IsAnimated{Gif,Png,Webp}     P1    playback arrives with animation
+#   Image.Standard.SupportFileTypes             P1    the import converts a pre-46 list
+#   Performance.PreExtractSolidSize             P1    solid 7z and RAR books
+#   Performance.IsPreExtractToMemory            P3    retired no-op, script-only
+#   View.ViewOrigin, IsViewStartPositionCenter  P1    the import converts them
+#   View.MainViewMergin                         P1    the import forwards it
+#   View.AutoRotate, BaseScale                  P3    script aliases of BookSetting
+#   View.IsLimitMove, IsMoveLockStart           P0    discarded upstream, reported here
+
+[[extra_rows]]
+id = "archive.ZipArchive.WriteAccess"
+source = "NeeView/Archiver/ZipArchive.cs"
+expected = "With `Config.Archive.Zip.IsFileWriteAccessEnabled` on, the entries of a ZIP file that is opened as a book can be deleted in place, provided `Config.System.IsFileWriteAccessEnabled` is on too (`ZipArchive.CanDelete` is false for a nested archive, and 46.3 compiles its rename out). Leafturn stages a sibling archive, verifies it, re-checks the source revision and replaces the original atomically with a recovery copy (PLAN §4.5)."
+[extra_rows.defaults]
+write_access_default = false
+
+[[extra_rows]]
+id = "mode.PageContent.AnimatedStill"
+source = "NeeView/Page/PageContentFactory.cs"
+expected = "An animated GIF or WebP page shows its first frame as an ordinary still, as 46.3 does where it builds a page without animated images (`PageContentFactory`). The Phase 1 reader always builds pages that way. APNG is not covered until a fixture has one."
+[extra_rows.defaults]
+animated_image_allowed = false
+
+[[rules]]
+ids = ["archive.ZipArchive.WriteAccess"]
+tier = "P2"
+owner = "lt-format-host"
+pending = "phase-3"
+
+[[rules]]
+ids = ["mode.PageContent.AnimatedStill"]
+tier = "P0"
+owner = "lt-format-host"
+tests = [
+    "test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect",
+    "test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts",
+]
+input_accepted = true
+behaviour_matches = true
+note = "The fixture's GIF and WebP carry a second, green frame, and the page decodes to the red and blue first frame."
+
+[[rules]]
+ids = ["cfg.Archive.Zip.IsFileWriteAccessEnabled"]
+owner = "lt-settings"
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
+behaviour_matches = true
+expected = "`Config.Archive.Zip.IsFileWriteAccessEnabled` (bool) keeps NeeView's default `false`, and Phase 1 cannot turn it on: Leafturn's native settings has no key for it, so a `settings.toml` that carries one is refused with an unknown-key report and never applied, and the sparse writer never emits it. A value imported from UserSetting.json is staged and not applied. Writing to a ZIP is `archive.ZipArchive.WriteAccess` (Phase 3)."
+
+[[rules]]
+ids = [
+    "cfg.Image.Standard.IsAnimatedGifEnabled",
+    "cfg.Image.Standard.IsAnimatedPngEnabled",
+    "cfg.Image.Standard.IsAnimatedWebpEnabled",
+]
+tier = "P1"
+note = "Playback arrives with animation in Phase 2 (PLAN §13). Until then the Phase 1 reader shows the first frame (`mode.PageContent.AnimatedStill`) and the native settings has no animation key."
+
+[[rules]]
+ids = ["cfg.Image.Standard.SupportFileTypes"]
+tier = "P1"
+note = "Pre-46 files carry the whole list here, and 46.3 uses a non-null list as the whole supported set until `StoreFileTypeToDiff` turns it into additions and exceptions against its defaults. The import has to do the same against Leafturn's defaults (`SupportFileTypesAdd` and `SupportFileTypesExcept` are P0 and tested). The importer stages the list unconverted, and the converter waits for #6 in Phase 2."
+
+[[rules]]
+ids = ["cfg.Performance.PreExtractSolidSize"]
+tier = "P1"
+owner = "lt-format-host"
+note = "It sizes the in-memory pre-extract of a solid archive (`PreExtractMemory`), which only 7z and RAR books use. They arrive in Phase 2 (PLAN §13), and the value carries over as the solid-archive policy of PLAN §4.5. Folder and ZIP books never reach it."
+
+[[rules]]
+ids = ["cfg.Performance.IsPreExtractToMemory"]
+tier = "P3"
+owner = "lt-settings"
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
+expected = "`Config.Performance.IsPreExtractToMemory` is a retired no-op: 46.3 returns `true`, ignores the setter and neither reads nor writes it in UserSetting.json, so only a script could reach it. Leafturn declines it. The import reports it as ignored by upstream, native settings refuses a `[Performance]` key of that name with a retired-key report, and the script map is not carried over (#9)."
+
+[[rules]]
+ids = ["cfg.View.ViewOrigin"]
+tier = "P1"
+expected = "`Config.View.ViewOrigin` is an obsolete JSON twin that 46.3 reads from older UserSetting.json files and never writes. Its setter assigns `ViewHorizontalOrigin` and `ViewVerticalOrigin`: `Center` sets both to `Center`, `DirectionDependent` sets both to `CenterOrDirectionDependent`, and `DirectionDependentAndTop` sets `CenterOrDirectionDependent` and `CenterOrTop`. The importer reports it as legacy and does not convert it yet, so a file that carries it loses its origin until the converter lands (#6, Phase 2). The live settings are `cfg.View.ViewHorizontalOrigin` and `cfg.View.ViewVerticalOrigin` (P0, native)."
+
+[[rules]]
+ids = ["cfg.View.IsViewStartPositionCenter"]
+tier = "P1"
+expected = "`Config.View.IsViewStartPositionCenter` is a retired flag that 46.3 reads from older UserSetting.json files and never writes. Its setter assigns `ViewOrigin`, so `true` gives `Center` on both axes and `false` gives `CenterOrDirectionDependent` on both. The importer reports it as legacy and does not convert it yet, so a file that carries it loses its origin until the converter lands (#6, Phase 2). The live settings are `cfg.View.ViewHorizontalOrigin` and `cfg.View.ViewVerticalOrigin` (P0, native)."
+
+[[rules]]
+ids = ["cfg.View.MainViewMergin"]
+tier = "P1"
+expected = "`Config.View.MainViewMergin` is the typo spelling of `MainViewMargin`: 46.3 reads it from older UserSetting.json files, assigns it to `MainViewMargin` and never writes it. The importer stages the value as `View.MainViewMargin`. Reading it into the reader's margin is part of the import (#6, Phase 2); `cfg.View.MainViewMargin` is P0 and tested."
+
+[[rules]]
+ids = ["cfg.View.AutoRotate", "cfg.View.BaseScale"]
+tier = "P3"
+owner = "lt-settings"
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
+note = "46.3 keeps it only as a script alias of the current book's value in `BookSetting`. Leafturn declines the alias: the import reports it as ignored by upstream, native settings refuses a `[View]` key of that name with a retired-key report, and the live setting is the `cfg.BookSetting` row of the same name. The scripts that used the alias do not ship (#9)."
+
+[[rules]]
+ids = ["cfg.View.IsLimitMove", "cfg.View.IsMoveLockStart"]
+owner = "lt-settings"
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
+behaviour_matches = true
+note = "Its setter is empty, so 46.3 discards the value. Leafturn's native settings does the same: a `[View]` key of that name is refused with a retired-key report, so it is never applied and the file is not rewritten, and `View.MovementConstraint` is the live setting. The import reports it as legacy and not migrated, which is the upstream outcome; nothing is left for the converters of #6."
+
 # --- evidence -------------------------------------------------------------
 [[rules]]
 ids = ["cmd.SetSortModeEntry", "cmd.SetSortModeFileName", "cmd.ToggleSortMode"]
@@ -887,7 +1007,7 @@ tests = [
 ]
 expected = "`Config.Book.PageEndAction` (PageEndAction) is read from the native `Book` table and from UserSetting.json, and written sparsely; upstream default `None`. Only `None` has a behaviour so far: a turn past either end of the book stays on the page and shows the First page or Last page notice. The other four values are stored and act as `None`; the settings window does not list the key yet."
 input_accepted = true
-note = "Not behaviour_matches until every PageEndAction member behaves. The nv.Config view waits for the script host."
+note = "Not behaviour_matches until every PageEndAction member behaves. A script `Config` map waits for the runtime that replaces QuickJS (#9)."
 
 [[rules]]
 ids = ["mode.PageEndAction.None"]
@@ -901,7 +1021,7 @@ input_accepted = true
 behaviour_matches = true
 
 # Native schema evidence. The full upstream round-trip expectation also
-# covers the settings UI, nv.Config and the NeeView file.
+# covers the settings UI, a script `Config` map (#9) and the NeeView file (#6).
 
 [[rules]]
 ids = [
@@ -939,7 +1059,7 @@ tests = [
     "test:lt-ui::settings_edits_apply_live_and_persist_sparsely",
     "test:lt-ui::toolbar_choices_reach_every_reader_and_persist",
 ]
-note = "Native settings.toml, the toolbar toggle and the settings window offer System, Light and Dark with NeeView's Dark default, and a change reaches every open reader. The monochrome, high-contrast and custom themes, UserSetting.json import and nv.Config remain."
+note = "Native settings.toml, the toolbar toggle and the settings window offer System, Light and Dark with NeeView's Dark default, and a change reaches every open reader. The monochrome, high-contrast and custom themes, UserSetting.json import (#6) and a script `Config` map (#9) remain."
 
 [[rules]]
 ids = ["cfg.Background.BackgroundType"]
@@ -949,7 +1069,7 @@ tests = [
     "test:lt-ui::settings_edits_apply_live_and_persist_sparsely",
     "test:lt-ui::toolbar_choices_reach_every_reader_and_persist",
 ]
-note = "Native settings.toml keeps Black and White under NeeView's spellings. Leafturn's default canvas follows the theme (`Themed`, a Leafturn value) where upstream's is Black. The toolbar, `view.background.set` and the settings window change it in every open reader. Auto, Check, CheckDark and Custom, UserSetting.json import and nv.Config remain."
+note = "Native settings.toml keeps Black and White under NeeView's spellings. Leafturn's default canvas follows the theme (`Themed`, a Leafturn value) where upstream's is Black. The toolbar, `view.background.set` and the settings window change it in every open reader. Auto, Check, CheckDark and Custom, UserSetting.json import (#6) and a script `Config` map (#9) remain."
 
 # --- NeeView importer evidence --------------------------------------------
 # `input_accepted` here means the NeeView importer reads the file, setting or
@@ -964,6 +1084,7 @@ tests = [
     "test:lt-settings::legacy_profile_is_brought_up_to_46_3",
 ]
 input_accepted = true
+note = "The evidence is the dry run's staging on derived fixtures. Applying a staged profile to Leafturn's settings, and holding the converters to NeeView's own, are Phase 2 (#6)."
 
 [[rules]]
 ids = ["cfg.History.IsSaveHistory"]
@@ -975,7 +1096,7 @@ tests = [
     "test:lt-app::a_reopened_book_returns_to_the_remembered_duplicate_member",
 ]
 input_accepted = true
-note = "Native settings.toml carries `[History] IsSaveHistory` (default true) and the settings window offers it. Off, including when switched off in the settings window mid-session, the journal writes neither memory nor history, and memory already saved still resumes books. 46.3 also deletes History.json at exit; clearing the library is the history panel's. The UserSetting.json import and nv.Config remain."
+note = "Native settings.toml carries `[History] IsSaveHistory` (default true) and the settings window offers it. Off, including when switched off in the settings window mid-session, the journal writes neither memory nor history, and memory already saved still resumes books. 46.3 also deletes History.json at exit; clearing the library is the history panel's. The UserSetting.json import (#6) and a script `Config` map (#9) remain."
 
 [[rules]]
 ids = ["file.History.json"]
@@ -1504,7 +1625,7 @@ tests = [
     "test:lt-app::the_loading_placeholder_comes_from_the_file_and_the_flag_hides_it_for_a_session",
 ]
 expected = "`Config.Performance.IsLoadingPageVisible` (bool) is read from the native `Performance` table, written sparsely, edited in the settings window and applied live; upstream default `true`. On, a page that has nothing to draw (no retained frame, preview or tile) gets the loading placeholder after a 0.5 s grace period; off, it never appears. NeeView 46.3 declares the key and reads it nowhere, so there is no upstream behaviour to match."
-note = "Not behaviour_matches: upstream's help text says the key keeps the current page up until the next loads, which Leafturn always does, and nothing reads it. Here it is the placeholder's off switch (#91). UserSetting.json import and nv.Config remain."
+note = "Not behaviour_matches: upstream's help text says the key keeps the current page up until the next loads, which Leafturn always does, and nothing reads it. Here it is the placeholder's off switch (#91). UserSetting.json import (#6) and a script `Config` map (#9) remain."
 
 [[rules]]
 ids = ["cfg.Notice.NowLoadingShowMessageStyle"]
@@ -1519,7 +1640,7 @@ tests = [
     "test:lt-app::the_loading_placeholder_comes_from_the_file_and_the_flag_hides_it_for_a_session",
 ]
 expected = "`Config.Notice.NowLoadingShowMessageStyle` (ShowMessageStyle) is read from the native `Notice` table, written sparsely, edited in the settings window and applied live; upstream default `Normal`. `None` hides the loading placeholder, `Normal` and `NormalIconOnly` centre it with or without the words, and `Tiny` and `TinyIconOnly` tuck it into the corner."
-note = "Not behaviour_matches: upstream shows its overlay over any loading page after 0.5 s and fades it in over another 0.5 s, where Leafturn shows it only for a page with nothing to draw (#91). The fade and the delay are the same. UserSetting.json import and nv.Config remain."
+note = "Not behaviour_matches: upstream shows its overlay over any loading page after 0.5 s and fades it in over another 0.5 s, where Leafturn shows it only for a page with nothing to draw (#91). The fade and the delay are the same. UserSetting.json import (#6) and a script `Config` map (#9) remain."
 
 [[rules]]
 ids = [

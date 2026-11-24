@@ -7077,7 +7077,7 @@ source = "NeeView/Config/PerformanceConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Performance.CacheMemorySize` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `200`."
+expected = "`Config.Performance.CacheMemorySize` (int) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `200`."
 tests = ["test:lt-core::shares_never_exceed_the_cap_for_awkward_counts", "test:lt-ui::the_shared_budget_paces_uploads_holds_its_cap_and_empties_on_release"]
 
 [rows.defaults]
@@ -7095,7 +7095,7 @@ source = "NeeView/Config/PerformanceConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Performance.PreLoadSize` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `5`."
+expected = "`Config.Performance.PreLoadSize` (int) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `5`."
 tests = ["test:lt-sched::shared_decode_uses_one_lease_and_reserves_foreground_capacity", "test:lt-sched::blocked_zip_mount_keeps_foreground_work_available_elsewhere"]
 
 [rows.defaults]
@@ -7113,7 +7113,7 @@ source = "NeeView/Config/PerformanceConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Performance.JobWorkerSize` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `4`."
+expected = "`Config.Performance.JobWorkerSize` (int) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `4`."
 tests = ["test:lt-sched::shared_decode_uses_one_lease_and_reserves_foreground_capacity"]
 
 [rows.defaults]
@@ -7131,7 +7131,7 @@ source = "NeeView/Config/PerformanceConfig.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Performance.MaximumSize` (Size) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new(4096, 4096)`."
+expected = "`Config.Performance.MaximumSize` (Size) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `new(4096, 4096)`."
 tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation", "test:lt-format-host::local_tiff_samples_are_bound_to_the_preview_revision", "test:lt-format-host::large_jpeg_preview_is_readable_before_full_refinement", "test:lt-raster::large_tiff_preview_and_tiles_use_bounded_source_reads", "test:lt-ui::tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale"]
 
 [rows.defaults]
@@ -7149,7 +7149,7 @@ source = "NeeView/Config/PerformanceConfig.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Performance.IsLimitSourceSize` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.Performance.IsLimitSourceSize` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation", "test:lt-format-host::local_tiff_samples_are_bound_to_the_preview_revision", "test:lt-format-host::large_jpeg_preview_is_readable_before_full_refinement", "test:lt-raster::large_tiff_preview_and_tiles_use_bounded_source_reads", "test:lt-ui::tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale"]
 
 [rows.defaults]
@@ -7167,7 +7167,7 @@ source = "NeeView/Config/PerformanceConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Performance.IsLoadingPageVisible` (bool) is read from the native `Performance` table, written sparsely, edited in the settings window and applied live; upstream default `true`. On, a page that has nothing to draw (no retained frame, preview or tile) gets the loading placeholder after a 0.5 s grace period; off, it never appears. NeeView 46.3 declares the key and reads it nowhere, so there is no upstream behaviour to match. Not behaviour_matches: upstream's help text says the key keeps the current page up until the next loads, which Leafturn always does, and nothing reads it. Here it is the placeholder's off switch (#91). UserSetting.json import and nv.Config remain."
+expected = "`Config.Performance.IsLoadingPageVisible` (bool) is read from the native `Performance` table, written sparsely, edited in the settings window and applied live; upstream default `true`. On, a page that has nothing to draw (no retained frame, preview or tile) gets the loading placeholder after a 0.5 s grace period; off, it never appears. NeeView 46.3 declares the key and reads it nowhere, so there is no upstream behaviour to match. Not behaviour_matches: upstream's help text says the key keeps the current page up until the next loads, which Leafturn always does, and nothing reads it. Here it is the placeholder's off switch (#91). UserSetting.json import (#6) and a script `Config` map (#9) remain."
 tests = ["test:lt-sched::cancelled_or_stale_attempts_never_publish_to_the_current_view", "test:lt-ui::scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive", "test:lt-ui::tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale", "test:lt-ui::loading_placeholder_appears_only_for_pages_without_pixels", "test:lt-ui::a_turn_over_a_retained_page_never_shows_the_placeholder", "test:lt-ui::a_turn_gives_the_wait_for_its_page_a_grace_period_of_its_own", "test:lt-ui::a_failed_page_with_nothing_to_show_waits_to_say_it_is_loading", "test:lt-ui::the_placeholder_follows_edits_of_its_settings", "test:lt-ui::the_placeholder_draws_in_every_style_with_an_accessible_status", "test:lt-settings::native_loading_placeholder_defaults_to_neeview_and_saves_sparsely", "test:lt-app::the_loading_placeholder_comes_from_the_file_and_the_flag_hides_it_for_a_session"]
 
 [rows.defaults]
@@ -7182,10 +7182,10 @@ verified_on_platform = []
 [[rows]]
 id = "cfg.Performance.PreExtractSolidSize"
 source = "NeeView/Config/PerformanceConfig.cs"
-tier = "P0"
-owner = "lt-core"
+tier = "P1"
+owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Performance.PreExtractSolidSize` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1000`."
+expected = "`Config.Performance.PreExtractSolidSize` (int) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1000`. It sizes the in-memory pre-extract of a solid archive (`PreExtractMemory`), which only 7z and RAR books use. They arrive in Phase 2 (PLAN §13), and the value carries over as the solid-archive policy of PLAN §4.5. Folder and ZIP books never reach it."
 tests = []
 
 [rows.defaults]
@@ -7196,16 +7196,16 @@ type = "int"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
+pending = "phase-2"
 
 [[rows]]
 id = "cfg.Performance.IsPreExtractToMemory"
 source = "NeeView/Config/PerformanceConfig.cs"
-tier = "P0"
-owner = "lt-core"
+tier = "P3"
+owner = "lt-settings"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Performance.IsPreExtractToMemory` is not serialised: UserSetting.json neither carries nor restores it."
-tests = []
+expected = "`Config.Performance.IsPreExtractToMemory` is a retired no-op: 46.3 returns `true`, ignores the setter and neither reads nor writes it in UserSetting.json, so only a script could reach it. Leafturn declines it. The import reports it as ignored by upstream, native settings refuses a `[Performance]` key of that name with a retired-key report, and the script map is not carried over (#9)."
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
 
 [rows.defaults]
 default = true
@@ -7218,7 +7218,6 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Image.Standard.UseWicInformation"
@@ -7241,10 +7240,10 @@ verified_on_platform = []
 [[rows]]
 id = "cfg.Image.Standard.SupportFileTypes"
 source = "NeeView/Config/ImageStandardConfig.cs"
-tier = "P0"
+tier = "P1"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.SupportFileTypes` is a legacy key: read from older UserSetting.json files and never written; upstream default `null`."
+expected = "`Config.Image.Standard.SupportFileTypes` is a legacy key: read from older UserSetting.json files and never written; upstream default `null`. Pre-46 files carry the whole list here, and 46.3 uses a non-null list as the whole supported set until `StoreFileTypeToDiff` turns it into additions and exceptions against its defaults. The import has to do the same against Leafturn's defaults (`SupportFileTypesAdd` and `SupportFileTypesExcept` are P0 and tested). The importer stages the list unconverted, and the converter waits for #6 in Phase 2."
 tests = []
 
 [rows.defaults]
@@ -7257,7 +7256,7 @@ type = "FileTypeCollection"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
+pending = "phase-2"
 
 [[rows]]
 id = "cfg.Image.Standard.SupportFileTypesAdd"
@@ -7265,7 +7264,7 @@ source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.SupportFileTypesAdd` (FileTypeCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new()`."
+expected = "`Config.Image.Standard.SupportFileTypesAdd` (FileTypeCollection) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `new()`."
 tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation"]
 
 [rows.defaults]
@@ -7283,7 +7282,7 @@ source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.SupportFileTypesExcept` (FileTypeCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new()`."
+expected = "`Config.Image.Standard.SupportFileTypesExcept` (FileTypeCollection) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `new()`."
 tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation"]
 
 [rows.defaults]
@@ -7301,7 +7300,7 @@ source = "NeeView/Config/ImageStandardConfig.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAspectRatioEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.Image.Standard.IsAspectRatioEnabled` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-format-host::still_decode_rejects_damage_and_oversize_before_allocation", "test:lt-format-host::local_tiff_samples_are_bound_to_the_preview_revision", "test:lt-format-host::large_jpeg_preview_is_readable_before_full_refinement", "test:lt-raster::large_tiff_preview_and_tiles_use_bounded_source_reads", "test:lt-ui::tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale"]
 
 [rows.defaults]
@@ -7316,10 +7315,10 @@ verified_on_platform = []
 [[rows]]
 id = "cfg.Image.Standard.IsAnimatedGifEnabled"
 source = "NeeView/Config/ImageStandardConfig.cs"
-tier = "P0"
+tier = "P1"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAnimatedGifEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Image.Standard.IsAnimatedGifEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Playback arrives with animation in Phase 2 (PLAN §13). Until then the Phase 1 reader shows the first frame (`mode.PageContent.AnimatedStill`) and the native settings has no animation key."
 tests = []
 
 [rows.defaults]
@@ -7330,15 +7329,15 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
+pending = "phase-2"
 
 [[rows]]
 id = "cfg.Image.Standard.IsAnimatedPngEnabled"
 source = "NeeView/Config/ImageStandardConfig.cs"
-tier = "P0"
+tier = "P1"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAnimatedPngEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Image.Standard.IsAnimatedPngEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Playback arrives with animation in Phase 2 (PLAN §13). Until then the Phase 1 reader shows the first frame (`mode.PageContent.AnimatedStill`) and the native settings has no animation key."
 tests = []
 
 [rows.defaults]
@@ -7349,15 +7348,15 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
+pending = "phase-2"
 
 [[rows]]
 id = "cfg.Image.Standard.IsAnimatedWebpEnabled"
 source = "NeeView/Config/ImageStandardConfig.cs"
-tier = "P0"
+tier = "P1"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Image.Standard.IsAnimatedWebpEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Image.Standard.IsAnimatedWebpEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Playback arrives with animation in Phase 2 (PLAN §13). Until then the Phase 1 reader shows the first frame (`mode.PageContent.AnimatedStill`) and the native settings has no animation key."
 tests = []
 
 [rows.defaults]
@@ -7368,7 +7367,7 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
+pending = "phase-2"
 
 [[rows]]
 id = "cfg.Image.Standard.IsAllFileSupported"
@@ -7451,7 +7450,7 @@ source = "NeeView/Config/ZipArchiveConfig.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Archive.Zip.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Archive.Zip.IsEnabled` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
 tests = ["test:lt-app::zip_options_choose_the_archive_extensions_and_name_policy"]
 
 [rows.defaults]
@@ -7469,7 +7468,7 @@ source = "NeeView/Config/ZipArchiveConfig.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Archive.Zip.SupportFileTypes` (FileTypeCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new FileTypeCollection(\".zip\")`."
+expected = "`Config.Archive.Zip.SupportFileTypes` (FileTypeCollection) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `new FileTypeCollection(\".zip\")`."
 tests = ["test:lt-app::zip_options_choose_the_archive_extensions_and_name_policy"]
 
 [rows.defaults]
@@ -7485,10 +7484,10 @@ verified_on_platform = []
 id = "cfg.Archive.Zip.IsFileWriteAccessEnabled"
 source = "NeeView/Config/ZipArchiveConfig.cs"
 tier = "P0"
-owner = "lt-format-host"
+owner = "lt-settings"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Archive.Zip.IsFileWriteAccessEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+expected = "`Config.Archive.Zip.IsFileWriteAccessEnabled` (bool) keeps NeeView's default `false`, and Phase 1 cannot turn it on: Leafturn's native settings has no key for it, so a `settings.toml` that carries one is refused with an unknown-key report and never applied, and the sparse writer never emits it. A value imported from UserSetting.json is staged and not applied. Writing to a ZIP is `archive.ZipArchive.WriteAccess` (Phase 3)."
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
 
 [rows.defaults]
 default = false
@@ -7496,9 +7495,8 @@ type = "bool"
 
 [rows.status]
 input_accepted = false
-behaviour_matches = false
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Archive.Zip.Encoding"
@@ -7506,7 +7504,7 @@ source = "NeeView/Config/ZipArchiveConfig.cs"
 tier = "P0"
 owner = "lt-format-host"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Archive.Zip.Encoding` (ZipEncoding) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Local`."
+expected = "`Config.Archive.Zip.Encoding` (ZipEncoding) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `Local`."
 tests = ["test:lt-format-host::zip_reader_applies_name_policy_and_surfaces_typed_errors"]
 
 [rows.defaults]
@@ -7953,7 +7951,7 @@ source = "NeeView/Config/HistoryConfig.cs"
 tier = "P1"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.History.IsSaveHistory` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native settings.toml carries `[History] IsSaveHistory` (default true) and the settings window offers it. Off, including when switched off in the settings window mid-session, the journal writes neither memory nor history, and memory already saved still resumes books. 46.3 also deletes History.json at exit; clearing the library is the history panel's. The UserSetting.json import and nv.Config remain."
+expected = "`Config.History.IsSaveHistory` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native settings.toml carries `[History] IsSaveHistory` (default true) and the settings window offers it. Off, including when switched off in the settings window mid-session, the journal writes neither memory nor history, and memory already saved still resumes books. 46.3 also deletes History.json at exit; clearing the library is the history panel's. The UserSetting.json import (#6) and a script `Config` map (#9) remain."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder", "test:lt-catalog::history_can_be_turned_off_and_on_while_the_journal_runs", "test:lt-catalog::a_failing_write_is_reported_kept_and_not_retried_in_a_loop", "test:lt-app::a_reopened_book_returns_to_the_remembered_duplicate_member"]
 
 [rows.defaults]
@@ -9010,7 +9008,7 @@ source = "NeeView/Config/ThemeConfig.cs"
 tier = "P1"
 owner = "lt-theme"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Theme.ThemeType` (ThemeSource) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new(NeeView.ThemeType.Dark)`. Native settings.toml, the toolbar toggle and the settings window offer System, Light and Dark with NeeView's Dark default, and a change reaches every open reader. The monochrome, high-contrast and custom themes, UserSetting.json import and nv.Config remain."
+expected = "`Config.Theme.ThemeType` (ThemeSource) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new(NeeView.ThemeType.Dark)`. Native settings.toml, the toolbar toggle and the settings window offer System, Light and Dark with NeeView's Dark default, and a change reaches every open reader. The monochrome, high-contrast and custom themes, UserSetting.json import (#6) and a script `Config` map (#9) remain."
 tests = ["test:lt-settings::native_theme_type_keeps_the_neeview_default_and_spellings", "test:lt-ui::theme_toggle_offers_system_light_and_dark_with_accessible_names", "test:lt-ui::system_theme_follows_os_appearance_changes", "test:lt-ui::settings_window_finds_settings_by_leafturn_and_neeview_names", "test:lt-ui::settings_edits_apply_live_and_persist_sparsely", "test:lt-ui::toolbar_choices_reach_every_reader_and_persist"]
 
 [rows.defaults]
@@ -9226,7 +9224,7 @@ source = "NeeView/Config/BackgroundConfig.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Background.BackgroundType` (BackgroundType) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Black`. Native settings.toml keeps Black and White under NeeView's spellings. Leafturn's default canvas follows the theme (`Themed`, a Leafturn value) where upstream's is Black. The toolbar, `view.background.set` and the settings window change it in every open reader. Auto, Check, CheckDark and Custom, UserSetting.json import and nv.Config remain."
+expected = "`Config.Background.BackgroundType` (BackgroundType) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Black`. Native settings.toml keeps Black and White under NeeView's spellings. Leafturn's default canvas follows the theme (`Themed`, a Leafturn value) where upstream's is Black. The toolbar, `view.background.set` and the settings window change it in every open reader. Auto, Check, CheckDark and Custom, UserSetting.json import (#6) and a script `Config` map (#9) remain."
 tests = ["test:lt-settings::native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings", "test:lt-ui::settings_window_finds_settings_by_leafturn_and_neeview_names", "test:lt-ui::settings_edits_apply_live_and_persist_sparsely", "test:lt-ui::toolbar_choices_reach_every_reader_and_persist"]
 
 [rows.defaults]
@@ -9754,7 +9752,7 @@ source = "NeeView/Config/NoticeConfig.cs"
 tier = "P2"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Notice.NowLoadingShowMessageStyle` (ShowMessageStyle) is read from the native `Notice` table, written sparsely, edited in the settings window and applied live; upstream default `Normal`. `None` hides the loading placeholder, `Normal` and `NormalIconOnly` centre it with or without the words, and `Tiny` and `TinyIconOnly` tuck it into the corner. Not behaviour_matches: upstream shows its overlay over any loading page after 0.5 s and fades it in over another 0.5 s, where Leafturn shows it only for a page with nothing to draw (#91). The fade and the delay are the same. UserSetting.json import and nv.Config remain."
+expected = "`Config.Notice.NowLoadingShowMessageStyle` (ShowMessageStyle) is read from the native `Notice` table, written sparsely, edited in the settings window and applied live; upstream default `Normal`. `None` hides the loading placeholder, `Normal` and `NormalIconOnly` centre it with or without the words, and `Tiny` and `TinyIconOnly` tuck it into the corner. Not behaviour_matches: upstream shows its overlay over any loading page after 0.5 s and fades it in over another 0.5 s, where Leafturn shows it only for a page with nothing to draw (#91). The fade and the delay are the same. UserSetting.json import (#6) and a script `Config` map (#9) remain."
 tests = ["test:lt-ui::loading_placeholder_appears_only_for_pages_without_pixels", "test:lt-ui::a_turn_over_a_retained_page_never_shows_the_placeholder", "test:lt-ui::a_turn_gives_the_wait_for_its_page_a_grace_period_of_its_own", "test:lt-ui::a_failed_page_with_nothing_to_show_waits_to_say_it_is_loading", "test:lt-ui::the_placeholder_follows_edits_of_its_settings", "test:lt-ui::the_placeholder_draws_in_every_style_with_an_accessible_status", "test:lt-settings::native_loading_placeholder_defaults_to_neeview_and_saves_sparsely", "test:lt-app::the_loading_placeholder_comes_from_the_file_and_the_flag_hides_it_for_a_session"]
 
 [rows.defaults]
@@ -14606,7 +14604,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.RotateCenter` (DragControlCenter) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `View`."
+expected = "`Config.View.RotateCenter` (DragControlCenter) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `View`."
 tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14624,7 +14622,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.ScaleCenter` (DragControlCenter) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `View`."
+expected = "`Config.View.ScaleCenter` (DragControlCenter) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `View`."
 tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14642,7 +14640,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.FlipCenter` (DragControlCenter) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `View`."
+expected = "`Config.View.FlipCenter` (DragControlCenter) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `View`."
 tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14660,7 +14658,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsScaleStretchTracking` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.View.IsScaleStretchTracking` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-ui::stretch_shortcuts_and_registered_presets_share_the_reader_selection", "test:lt-ui::tracking_reapplies_stretch_without_changing_book_scale"]
 
 [rows.defaults]
@@ -14678,7 +14676,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsKeepScale` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.View.IsKeepScale` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14696,7 +14694,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsKeepScaleBooks` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.View.IsKeepScaleBooks` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14714,7 +14712,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsKeepAngle` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.View.IsKeepAngle` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14732,7 +14730,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsKeepAngleBooks` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.View.IsKeepAngleBooks` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14750,7 +14748,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsKeepFlip` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.View.IsKeepFlip` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14768,7 +14766,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsKeepFlipBooks` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.View.IsKeepFlipBooks` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14786,7 +14784,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.ViewHorizontalOrigin` (ViewHorizontalOrigin) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `CenterOrDirectionDependent`."
+expected = "`Config.View.ViewHorizontalOrigin` (ViewHorizontalOrigin) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `CenterOrDirectionDependent`."
 tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14804,7 +14802,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.ViewVerticalOrigin` (ViewVerticalOrigin) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `CenterOrDirectionDependent`."
+expected = "`Config.View.ViewVerticalOrigin` (ViewVerticalOrigin) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `CenterOrDirectionDependent`."
 tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14822,7 +14820,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.ViewOriginCenterRatio` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`."
+expected = "`Config.View.ViewOriginCenterRatio` (double) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `1.0`."
 tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14840,7 +14838,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.AngleFrequency` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `0.0`."
+expected = "`Config.View.AngleFrequency` (double) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `0.0`."
 tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14858,7 +14856,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.MovementConstraint` (MovementConstraint) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `LockUntilResized`."
+expected = "`Config.View.MovementConstraint` (MovementConstraint) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `LockUntilResized`."
 tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14876,7 +14874,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.StretchMode` (PageStretchMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Uniform`."
+expected = "`Config.View.StretchMode` (PageStretchMode) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `Uniform`."
 tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
@@ -14894,7 +14892,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.AllowStretchScaleUp` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.View.AllowStretchScaleUp` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
 tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
@@ -14912,7 +14910,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.AllowStretchScaleDown` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.View.AllowStretchScaleDown` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
 tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
@@ -14930,7 +14928,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsBaseScaleEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.View.IsBaseScaleEnabled` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
 tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
@@ -14948,7 +14946,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.AllowFileContentAutoRotate` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.View.AllowFileContentAutoRotate` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy", "test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate", "test:lt-app::command_line_settings_supply_book_rotation_and_view_preferences"]
 
 [rows.defaults]
@@ -14966,7 +14964,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsRotateStretchEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.View.IsRotateStretchEnabled` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
 tests = ["test:lt-core::rotate_manual_uses_reference_increments_centres_and_retention", "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -14984,7 +14982,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.MainViewMargin` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `0.0`."
+expected = "`Config.View.MainViewMargin` (double) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `0.0`."
 tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
@@ -15002,7 +15000,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsKeepPageTransform` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.View.IsKeepPageTransform` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::page_transforms_follow_retention_settings_across_turns_and_books", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -15020,7 +15018,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.ScrollDuration` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `0.2`."
+expected = "`Config.View.ScrollDuration` (double) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `0.2`."
 tests = ["test:lt-core::scroll_and_page_move_durations_are_independent_and_follow_reduced_motion", "test:lt-ui::scrolls_glide_and_page_moves_slide_for_their_own_durations", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -15038,7 +15036,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.PageMoveType` (PageMoveType) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Scroll`."
+expected = "`Config.View.PageMoveType` (PageMoveType) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `Scroll`."
 tests = ["test:lt-core::scroll_and_page_move_durations_are_independent_and_follow_reduced_motion", "test:lt-ui::scrolls_glide_and_page_moves_slide_for_their_own_durations", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -15056,7 +15054,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.PageMoveDuration` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `0.0`."
+expected = "`Config.View.PageMoveDuration` (double) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `0.0`."
 tests = ["test:lt-core::scroll_and_page_move_durations_are_independent_and_follow_reduced_motion", "test:lt-ui::scrolls_glide_and_page_moves_slide_for_their_own_durations", "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults"]
 
 [rows.defaults]
@@ -15074,7 +15072,7 @@ source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.AutoRotatePolicy` (AutoRotatePolicy) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `FitToViewArea`."
+expected = "`Config.View.AutoRotatePolicy` (AutoRotatePolicy) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `FitToViewArea`."
 tests = ["test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy", "test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate", "test:lt-app::command_line_settings_supply_book_rotation_and_view_preferences"]
 
 [rows.defaults]
@@ -15089,13 +15087,14 @@ verified_on_platform = []
 [[rows]]
 id = "cfg.View.ViewOrigin"
 source = "NeeView/Config/ViewConfig.cs"
-tier = "P0"
+tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.ViewOrigin` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.View.ViewOrigin` is an obsolete JSON twin that 46.3 reads from older UserSetting.json files and never writes. Its setter assigns `ViewHorizontalOrigin` and `ViewVerticalOrigin`: `Center` sets both to `Center`, `DirectionDependent` sets both to `CenterOrDirectionDependent`, and `DirectionDependentAndTop` sets `CenterOrDirectionDependent` and `CenterOrTop`. The importer reports it as legacy and does not convert it yet, so a file that carries it loses its origin until the converter lands (#6, Phase 2). The live settings are `cfg.View.ViewHorizontalOrigin` and `cfg.View.ViewVerticalOrigin` (P0, native)."
 tests = []
 
 [rows.defaults]
+alternative = "ViewHorizontalOrigin, ViewVerticalOrigin"
 default = "Center"
 obsolete = true
 since = 42
@@ -15105,18 +15104,19 @@ type = "ViewOrigin"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
+pending = "phase-2"
 
 [[rows]]
 id = "cfg.View.IsViewStartPositionCenter"
 source = "NeeView/Config/ViewConfig.cs"
-tier = "P0"
+tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsViewStartPositionCenter` is an obsolete key that import still accepts and maps to nothing."
+expected = "`Config.View.IsViewStartPositionCenter` is a retired flag that 46.3 reads from older UserSetting.json files and never writes. Its setter assigns `ViewOrigin`, so `true` gives `Center` on both axes and `false` gives `CenterOrDirectionDependent` on both. The importer reports it as legacy and does not convert it yet, so a file that carries it loses its origin until the converter lands (#6, Phase 2). The live settings are `cfg.View.ViewHorizontalOrigin` and `cfg.View.ViewVerticalOrigin` (P0, native)."
 tests = []
 
 [rows.defaults]
+alternative = "ViewHorizontalOrigin,ViewVerticalOrigin"
 default = false
 obsolete = true
 since = 40
@@ -15126,15 +15126,15 @@ type = "bool"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
+pending = "phase-2"
 
 [[rows]]
 id = "cfg.View.MainViewMergin"
 source = "NeeView/Config/ViewConfig.cs"
-tier = "P0"
+tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.MainViewMergin` is an obsolete key that import still accepts and maps to `MainViewMargin`."
+expected = "`Config.View.MainViewMergin` is the typo spelling of `MainViewMargin`: 46.3 reads it from older UserSetting.json files, assigns it to `MainViewMargin` and never writes it. The importer stages the value as `View.MainViewMargin`. Reading it into the reader's margin is part of the import (#6, Phase 2); `cfg.View.MainViewMargin` is P0 and tested."
 tests = []
 
 [rows.defaults]
@@ -15148,18 +15148,19 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
+pending = "phase-2"
 
 [[rows]]
 id = "cfg.View.AutoRotate"
 source = "NeeView/Config/ViewConfig.cs"
-tier = "P0"
-owner = "lt-core"
+tier = "P3"
+owner = "lt-settings"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.AutoRotate` is not serialised: UserSetting.json neither carries nor restores it."
-tests = []
+expected = "`Config.View.AutoRotate` is not serialised: UserSetting.json neither carries nor restores it. 46.3 keeps it only as a script alias of the current book's value in `BookSetting`. Leafturn declines the alias: the import reports it as ignored by upstream, native settings refuses a `[View]` key of that name with a retired-key report, and the live setting is the `cfg.BookSetting` row of the same name. The scripts that used the alias do not ship (#9)."
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
 
 [rows.defaults]
+alternative = "nv.Config.BookSetting.AutoRotate"
 default_expr = "_bookSetting?.AutoRotate ?? default"
 json = "none"
 obsolete = true
@@ -15170,18 +15171,18 @@ type = "AutoRotateType"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.BaseScale"
 source = "NeeView/Config/ViewConfig.cs"
-tier = "P0"
-owner = "lt-core"
+tier = "P3"
+owner = "lt-settings"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.BaseScale` is not serialised: UserSetting.json neither carries nor restores it."
-tests = []
+expected = "`Config.View.BaseScale` is not serialised: UserSetting.json neither carries nor restores it. 46.3 keeps it only as a script alias of the current book's value in `BookSetting`. Leafturn declines the alias: the import reports it as ignored by upstream, native settings refuses a `[View]` key of that name with a retired-key report, and the live setting is the `cfg.BookSetting` row of the same name. The scripts that used the alias do not ship (#9)."
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
 
 [rows.defaults]
+alternative = "nv.Config.BookSetting.BaseScale"
 default_expr = "_bookSetting?.BaseScale ?? 1.0"
 json = "none"
 obsolete = true
@@ -15192,16 +15193,15 @@ type = "double"
 input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsLimitMove"
 source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
-owner = "lt-core"
+owner = "lt-settings"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsLimitMove` is a legacy key: read from older UserSetting.json files and never written; upstream default `MovementConstraint.IsLimited`."
-tests = []
+expected = "`Config.View.IsLimitMove` is a legacy key: read from older UserSetting.json files and never written; upstream default `MovementConstraint.IsLimited`. Its setter is empty, so 46.3 discards the value. Leafturn's native settings does the same: a `[View]` key of that name is refused with a retired-key report, so it is never applied and the file is not rewritten, and `View.MovementConstraint` is the live setting. The import reports it as legacy and not migrated, which is the upstream outcome; nothing is left for the converters of #6."
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
 
 [rows.defaults]
 alternative = "MovementConstraint"
@@ -15213,18 +15213,17 @@ type = "bool"
 
 [rows.status]
 input_accepted = false
-behaviour_matches = false
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.View.IsMoveLockStart"
 source = "NeeView/Config/ViewConfig.cs"
 tier = "P0"
-owner = "lt-core"
+owner = "lt-settings"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.View.IsMoveLockStart` is a legacy key: read from older UserSetting.json files and never written; upstream default `MovementConstraint.IsLockStart`."
-tests = []
+expected = "`Config.View.IsMoveLockStart` is a legacy key: read from older UserSetting.json files and never written; upstream default `MovementConstraint.IsLockStart`. Its setter is empty, so 46.3 discards the value. Leafturn's native settings does the same: a `[View]` key of that name is refused with a retired-key report, so it is never applied and the file is not rewritten, and `View.MovementConstraint` is the live setting. The import reports it as legacy and not migrated, which is the upstream outcome; nothing is left for the converters of #6."
+tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
 
 [rows.defaults]
 alternative = "MovementConstraint"
@@ -15236,9 +15235,8 @@ type = "bool"
 
 [rows.status]
 input_accepted = false
-behaviour_matches = false
+behaviour_matches = true
 verified_on_platform = []
-pending = "phase-1"
 
 [[rows]]
 id = "cfg.Mouse.IsGestureEnabled"
@@ -16023,7 +16021,7 @@ source = "NeeView/Config/BookConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Book.WideRatio` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`."
+expected = "`Config.Book.WideRatio` (double) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `1.0`."
 tests = ["test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::wide_threshold_is_strict_and_late_dimensions_keep_the_anchor"]
 
 [rows.defaults]
@@ -16041,7 +16039,7 @@ source = "NeeView/Config/BookConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Book.ExcludeRegexes` (StringCollection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `new StringCollection(\"^__MACOSX$;^\\\\.DS_Store$\")`."
+expected = "`Config.Book.ExcludeRegexes` (StringCollection) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `new StringCollection(\"^__MACOSX$;^\\\\.DS_Store$\")`."
 tests = ["test:lt-format-host::folder_book_excludes_junk_and_keeps_occurrence_identity"]
 
 [rows.defaults]
@@ -16191,7 +16189,7 @@ source = "NeeView/Config/BookConfig.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Book.PageEndAction` (PageEndAction) is read from the native `Book` table and from UserSetting.json, and written sparsely; upstream default `None`. Only `None` has a behaviour so far: a turn past either end of the book stays on the page and shows the First page or Last page notice. The other four values are stored and act as `None`; the settings window does not list the key yet. Not behaviour_matches until every PageEndAction member behaves. The nv.Config view waits for the script host."
+expected = "`Config.Book.PageEndAction` (PageEndAction) is read from the native `Book` table and from UserSetting.json, and written sparsely; upstream default `None`. Only `None` has a behaviour so far: a turn past either end of the book stays on the page and shows the First page or Last page notice. The other four values are stored and act as `None`; the settings window does not list the key yet. Not behaviour_matches until every PageEndAction member behaves. A script `Config` map waits for the runtime that replaces QuickJS (#9)."
 tests = ["test:lt-settings::native_page_end_action_keeps_the_neeview_default_and_spellings", "test:lt-ui::turning_past_a_book_edge_keeps_the_current_frame"]
 
 [rows.defaults]
@@ -17119,7 +17117,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.PageMode` (PageMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `SinglePage`."
+expected = "`Config.BookSetting.PageMode` (PageMode) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `SinglePage`."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order"]
 
 [rows.defaults]
@@ -17137,7 +17135,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.BookReadOrder` (PageReadOrder) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RightToLeft`. A remembered half is a physical side, so it survives a change of reading order."
+expected = "`Config.BookSetting.BookReadOrder` (PageReadOrder) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `RightToLeft`. A remembered half is a physical side, so it survives a change of reading order."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse", "test:lt-core::a_remembered_half_returns_to_the_same_physical_side_in_either_reading_order", "test:lt-settings::source_case_divide_resume_right_half"]
 
 [rows.defaults]
@@ -17155,7 +17153,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.IsSupportedDividePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.BookSetting.IsSupportedDividePage` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
@@ -17173,7 +17171,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.IsSupportedSingleFirstPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.BookSetting.IsSupportedSingleFirstPage` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::cover_alone_restarts_the_facing_pairs_after_the_first_page"]
 
 [rows.defaults]
@@ -17191,7 +17189,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.IsSupportedSingleLastPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.BookSetting.IsSupportedSingleLastPage` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::last_page_alone_prevents_pairing_from_either_side"]
 
 [rows.defaults]
@@ -17209,7 +17207,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.IsSupportedWidePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Disposition of the upstream loss: 46.3 writes `IsWide` to `Props` only when the flag is on and reads from a blank memory that has it on, so a book saved with the flag off reopens with it on. Leafturn stores the flag and restores it off. The importer still follows 46.3's reader for a `Props` string."
+expected = "`Config.BookSetting.IsSupportedWidePage` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`. Disposition of the upstream loss: 46.3 writes `IsWide` to `Props` only when the flag is on and reads from a blank memory that has it on, so a book saved with the flag off reopens with it on. Leafturn stores the flag and restores it off. The importer still follows 46.3's reader for a `Props` string."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::a_wide_insert_breaks_pairing_only_when_wide_pages_count_as_two", "test:lt-settings::source_case_history_wide_flag_roundtrip", "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder"]
 
 [rows.defaults]
@@ -17227,7 +17225,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.IsRecursiveFolder` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.BookSetting.IsRecursiveFolder` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = ["test:lt-source::folder_recursion_is_explicit_bounded_and_cycle_safe"]
 
 [rows.defaults]
@@ -17245,7 +17243,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.SortMode` (PageSortMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Entry`."
+expected = "`Config.BookSetting.SortMode` (PageSortMode) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `Entry`."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-ui::sort_commands_keep_the_occurrence_and_decode_in_the_new_order"]
 
 [rows.defaults]
@@ -17263,7 +17261,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.AutoRotate` (AutoRotateType) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `None`."
+expected = "`Config.BookSetting.AutoRotate` (AutoRotateType) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `None`."
 tests = ["test:lt-core::rotate_auto_left_right_uses_raw_frame_orientation_and_policy", "test:lt-core::rotate_auto_forced_ignores_policy_but_respects_placeholder_gate", "test:lt-app::command_line_settings_supply_book_rotation_and_view_preferences"]
 
 [rows.defaults]
@@ -17281,7 +17279,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSetting.BaseScale` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`."
+expected = "`Config.BookSetting.BaseScale` (double) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `1.0`."
 tests = ["test:lt-core::stretch_policies_preserve_aspect_and_honor_scale_limits"]
 
 [rows.defaults]
@@ -17336,7 +17334,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.PageMode` (PageMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `SinglePage`. Native settings.toml defaults and round trip are tested at the schema boundary."
+expected = "`Config.BookSettingDefault.PageMode` (PageMode) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `SinglePage`. Native settings.toml defaults and round trip are tested at the schema boundary."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order"]
 
 [rows.defaults]
@@ -17354,7 +17352,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.BookReadOrder` (PageReadOrder) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RightToLeft`. A remembered half is a physical side, so it survives a change of reading order."
+expected = "`Config.BookSettingDefault.BookReadOrder` (PageReadOrder) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `RightToLeft`. A remembered half is a physical side, so it survives a change of reading order."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse", "test:lt-core::a_remembered_half_returns_to_the_same_physical_side_in_either_reading_order", "test:lt-settings::source_case_divide_resume_right_half"]
 
 [rows.defaults]
@@ -17372,7 +17370,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsSupportedDividePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
+expected = "`Config.BookSettingDefault.IsSupportedDividePage` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse"]
 
 [rows.defaults]
@@ -17390,7 +17388,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsSupportedSingleFirstPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
+expected = "`Config.BookSettingDefault.IsSupportedSingleFirstPage` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::cover_alone_restarts_the_facing_pairs_after_the_first_page"]
 
 [rows.defaults]
@@ -17408,7 +17406,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsSupportedSingleLastPage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
+expected = "`Config.BookSettingDefault.IsSupportedSingleLastPage` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::last_page_alone_prevents_pairing_from_either_side"]
 
 [rows.defaults]
@@ -17426,7 +17424,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsSupportedWidePage` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Disposition of the upstream loss: 46.3 writes `IsWide` to `Props` only when the flag is on and reads from a blank memory that has it on, so a book saved with the flag off reopens with it on. Leafturn stores the flag and restores it off. The importer still follows 46.3's reader for a `Props` string."
+expected = "`Config.BookSettingDefault.IsSupportedWidePage` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`. Disposition of the upstream loss: 46.3 writes `IsWide` to `Props` only when the flag is on and reads from a blank memory that has it on, so a book saved with the flag off reopens with it on. Leafturn stores the flag and restores it off. The importer still follows 46.3's reader for a `Props` string."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values", "test:lt-core::reading_defaults_show_one_whole_page_in_right_to_left_order", "test:lt-core::a_wide_insert_breaks_pairing_only_when_wide_pages_count_as_two", "test:lt-settings::source_case_history_wide_flag_roundtrip", "test:lt-catalog::reader_resume_resolves_the_saved_occurrence_after_restart_and_reorder"]
 
 [rows.defaults]
@@ -17444,7 +17442,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.IsRecursiveFolder` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
+expected = "`Config.BookSettingDefault.IsRecursiveFolder` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`. Native settings.toml defaults and round trip are tested at the schema boundary."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
@@ -17462,7 +17460,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.SortMode` (PageSortMode) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Entry`. Native settings.toml defaults and round trip are tested at the schema boundary."
+expected = "`Config.BookSettingDefault.SortMode` (PageSortMode) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `Entry`. Native settings.toml defaults and round trip are tested at the schema boundary."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
@@ -17480,7 +17478,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.AutoRotate` (AutoRotateType) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `None`. Native settings.toml defaults and round trip are tested at the schema boundary."
+expected = "`Config.BookSettingDefault.AutoRotate` (AutoRotateType) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `None`. Native settings.toml defaults and round trip are tested at the schema boundary."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
@@ -17498,7 +17496,7 @@ source = "NeeView/Config/BookSettingConfig.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.BookSettingDefault.BaseScale` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`. Native settings.toml defaults and round trip are tested at the schema boundary."
+expected = "`Config.BookSettingDefault.BaseScale` (double) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `1.0`. Native settings.toml defaults and round trip are tested at the schema boundary."
 tests = ["test:lt-settings::native_reader_settings_preserve_current_and_default_book_values"]
 
 [rows.defaults]
@@ -17750,7 +17748,7 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.PresetInputScheme` (InputScheme) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `TypeA`."
+expected = "`Config.Command.PresetInputScheme` (InputScheme) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `TypeA`."
 tests = []
 
 [rows.defaults]
@@ -17769,7 +17767,7 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.PresetPageReadOrder` (PageReadOrder) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `RightToLeft`."
+expected = "`Config.Command.PresetPageReadOrder` (PageReadOrder) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `RightToLeft`."
 tests = []
 
 [rows.defaults]
@@ -17788,7 +17786,7 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsAccessKeyEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Command.IsAccessKeyEnabled` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
 tests = []
 
 [rows.defaults]
@@ -17807,7 +17805,7 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsReversePageMove` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Command.IsReversePageMove` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
 tests = []
 
 [rows.defaults]
@@ -17826,7 +17824,7 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsReversePageMoveWheel` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.Command.IsReversePageMoveWheel` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `false`."
 tests = []
 
 [rows.defaults]
@@ -17845,7 +17843,7 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsReversePageMoveHorizontalWheel` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Command.IsReversePageMoveHorizontalWheel` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
 tests = []
 
 [rows.defaults]
@@ -17864,7 +17862,7 @@ source = "NeeView/Config/CommandConfig.cs"
 tier = "P0"
 owner = "lt-command"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Command.IsHorizontalWheelLimitedOnce` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Command.IsHorizontalWheelLimitedOnce` (bool) is a reading setting; its UserSetting.json round trip is Phase 2 (#6) and no `nv.Config` map ships in Phase 1 (#9); upstream default `true`."
 tests = []
 
 [rows.defaults]
@@ -25318,7 +25316,7 @@ source = "NeeView/SaveData/SaveDataProfile.cs"
 tier = "P0"
 owner = "lt-settings"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Import reads `UserSetting.json` from a profile directory or backup ZIP without modifying the source."
+expected = "Import reads `UserSetting.json` from a profile directory or backup ZIP without modifying the source. The evidence is the dry run's staging on derived fixtures. Applying a staged profile to Leafturn's settings, and holding the converters to NeeView's own, are Phase 2 (#6)."
 tests = ["test:lt-settings::current_profile_stages_every_file_with_nothing_lost_but_the_search_history", "test:lt-settings::legacy_profile_is_brought_up_to_46_3"]
 
 [rows.defaults]
@@ -25927,3 +25925,38 @@ input_accepted = false
 behaviour_matches = false
 verified_on_platform = []
 pending = "phase-2"
+
+[[rows]]
+id = "archive.ZipArchive.WriteAccess"
+source = "NeeView/Archiver/ZipArchive.cs"
+tier = "P2"
+owner = "lt-format-host"
+platforms = ["wayland", "x11", "macos", "windows"]
+expected = "With `Config.Archive.Zip.IsFileWriteAccessEnabled` on, the entries of a ZIP file that is opened as a book can be deleted in place, provided `Config.System.IsFileWriteAccessEnabled` is on too (`ZipArchive.CanDelete` is false for a nested archive, and 46.3 compiles its rename out). Leafturn stages a sibling archive, verifies it, re-checks the source revision and replaces the original atomically with a recovery copy (PLAN §4.5)."
+tests = []
+
+[rows.defaults]
+write_access_default = false
+
+[rows.status]
+input_accepted = false
+behaviour_matches = false
+verified_on_platform = []
+pending = "phase-3"
+
+[[rows]]
+id = "mode.PageContent.AnimatedStill"
+source = "NeeView/Page/PageContentFactory.cs"
+tier = "P0"
+owner = "lt-format-host"
+platforms = ["wayland", "x11", "macos", "windows"]
+expected = "An animated GIF or WebP page shows its first frame as an ordinary still, as 46.3 does where it builds a page without animated images (`PageContentFactory`). The Phase 1 reader always builds pages that way. APNG is not covered until a fixture has one. The fixture's GIF and WebP carry a second, green frame, and the page decodes to the red and blue first frame."
+tests = ["test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect", "test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
+
+[rows.defaults]
+animated_image_allowed = false
+
+[rows.status]
+input_accepted = true
+behaviour_matches = true
+verified_on_platform = []
