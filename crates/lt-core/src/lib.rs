@@ -12,6 +12,7 @@ pub mod notice;
 pub mod page_order;
 pub mod pan_zoom;
 pub mod pyramid;
+pub mod read_guard;
 pub mod reading;
 pub mod residency;
 pub mod spread;

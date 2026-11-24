@@ -364,7 +364,7 @@ impl ReadState {
                     self.refined = true;
                 }
                 Err(error) => {
-                    let (DecodeFailure::Credit { error, .. } | DecodeFailure::Page(error)) = error;
+                    let error = error.into_message();
                     self.detail_error = Some(format!("Page {} detail — {error}", index + 1));
                 }
             }
@@ -408,8 +408,7 @@ impl ReadState {
                 self.dimensions
                     .entry(page.index)
                     .or_insert((f64::from(w), f64::from(h)));
-                let (DecodeFailure::Credit { error, .. } | DecodeFailure::Page(error)) = error;
-                page.result = Some(Err(error));
+                page.result = Some(Err(error.into_message()));
             }
         }
         false

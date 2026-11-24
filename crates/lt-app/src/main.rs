@@ -829,6 +829,7 @@ impl ScheduledBook for ReaderBook {
             frame,
         };
         let policy = self.policy.clone();
+        let guard = page.read_guard();
         let data = Arc::new(move |cancelled| {
             let quality = match quality {
                 Quality::Preview => DecodeQuality::Preview,
@@ -851,6 +852,7 @@ impl ScheduledBook for ReaderBook {
                         },
                         error: error.to_string(),
                     },
+                    _ if error.is_mount_blocked() => DecodeFailure::Blocked,
                     _ => DecodeFailure::Page(error.to_string()),
                 })?;
             if let Some(regions) = decoded.regions.take() {
@@ -867,6 +869,7 @@ impl ScheduledBook for ReaderBook {
                 .map_err(DecodeFailure::Page)
         });
         Ok(DecodeJob {
+            guard,
             key,
             work: Work {
                 data: data as _,
@@ -1010,6 +1013,7 @@ fn region_page(
         volume: page.root().stamp.id.map_or(0, |id| id.volume),
         serial: page.serial(),
     };
+    let guard = page.read_guard();
     let sprites = RegionSprites::new(
         size,
         decoded.detail_size,
@@ -1029,7 +1033,8 @@ fn region_page(
             .map(|frame| frame.pixels)
             .map_err(|error| error.to_string())
         }),
-    );
+    )
+    .with_guard(guard);
     DecodeOutput {
         page: LoadedPage {
             name,
