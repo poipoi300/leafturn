@@ -5,9 +5,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::adjacent::{ActiveBooks, Neighbours};
+use crate::{
+    adjacent::{ActiveBooks, Neighbours, Status},
+    bookmark,
+};
 use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
-use lt_command::{CommandId, DisabledReason};
+use lt_command::{CommandId, DisabledReason, ToggleMode};
 use lt_format_host::{
     adjacent::{AdjacentBooks, AdjacentError, AdjacentLimits},
     book::{FolderOptions, is_still},
@@ -31,9 +34,17 @@ gpui_kit::actions!(
         OpenBookFolder,
         OpenPreviousBook,
         OpenNextBook,
-        OpenParentBook
+        OpenParentBook,
+        ToggleBookmark
     ]
 );
+
+/// NeeView's `ToggleBookmark` shortcut, Ctrl+D, with Cmd for Ctrl on macOS.
+const BOOKMARK_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-d"
+} else {
+    "ctrl-d"
+};
 
 #[derive(Clone, Default)]
 pub(super) struct ReaderLaunch {
@@ -125,6 +136,8 @@ impl ReaderLaunch {
             KeyBinding::new(previous, OpenPreviousBook, None),
             KeyBinding::new(next, OpenNextBook, None),
             KeyBinding::new(parent, OpenParentBook, None),
+            // NeeView's `ToggleBookmark` binding.
+            KeyBinding::new(BOOKMARK_KEY, ToggleBookmark, None),
         ]);
         let files = self.clone();
         let folders = self.clone();
@@ -138,6 +151,38 @@ impl ReaderLaunch {
         });
         cx.on_action(move |_: &OpenNextBook, cx| next.move_book(CommandId::NextBook, cx));
         cx.on_action(move |_: &OpenParentBook, cx| parent.move_book(CommandId::ParentBook, cx));
+        let bookmark = self.clone();
+        cx.on_action(move |_: &ToggleBookmark, cx| {
+            bookmark.bookmark_active(ToggleMode::Toggle, cx);
+        });
+    }
+
+    /// Runs `bookmark.toggle` with `mode` for the book the active reader
+    /// window shows. The shortcut and the command palette both come here, so
+    /// each acts on the active book and nothing happens without one.
+    pub fn bookmark_active(&self, mode: ToggleMode, cx: &mut App) {
+        if let Some(window) = cx
+            .active_window()
+            .and_then(|handle| handle.downcast::<ReaderView>())
+        {
+            self.bookmark_book(mode, window, cx);
+        }
+    }
+
+    /// The registry decides from how opening the window's book has gone, and
+    /// the library is changed before this returns. A deferred change could
+    /// run out of order with the next one, or after the app has flushed the
+    /// library on quitting. Toggling is a rare action, and one commit is short.
+    fn bookmark_book(&self, mode: ToggleMode, window: WindowHandle<ReaderView>, cx: &mut App) {
+        let status = ActiveBooks::status(window.window_id(), cx);
+        match bookmark::run(self.library.as_ref(), status.as_ref(), mode) {
+            bookmark::Outcome::Done { .. }
+            | bookmark::Outcome::Refused(DisabledReason::NoBook | DisabledReason::Loading) => {}
+            bookmark::Outcome::Refused(reason) => {
+                eprintln!("Cannot bookmark this book — {reason:?}");
+            }
+            bookmark::Outcome::Failed(error) => eprintln!("{error}"),
+        }
     }
 
     fn prompt(&self, directory: bool, cx: &mut App) {
@@ -281,7 +326,7 @@ impl ReaderLaunch {
         window: &mut Window,
         cx: &mut Context<ReaderView>,
     ) -> ReaderView {
-        ActiveBooks::record(window.window_handle().window_id(), &path, cx);
+        let progress = ActiveBooks::record(window.window_handle().window_id(), &path, cx);
         let this = self.edited(cx);
         let theme = this.theme.clone();
         let remembered = this
@@ -297,21 +342,39 @@ impl ReaderLaunch {
             options,
             this.book.decode,
             move || {
-                let provider = still_version(&this.still);
-                let mut book = open(&path, &this.book, stills(this.still.clone()))?;
-                let start = remember::start(&mut book, remembered.as_ref(), &policy, &opened)?;
-                let count = NonZeroUsize::new(book.count())
-                    .ok_or("This folder has no supported image pages")?;
-                Ok((
-                    count,
-                    ReaderBook {
-                        book,
-                        policy: this.still,
-                        provider,
-                        start,
-                        journal,
-                    },
-                ))
+                let opened = (|| {
+                    let provider = still_version(&this.still);
+                    let mut book = open(&path, &this.book, stills(this.still.clone()))?;
+                    let start = remember::start(&mut book, remembered.as_ref(), &policy, &opened)?;
+                    let count = NonZeroUsize::new(book.count())
+                        .ok_or("This folder has no supported image pages")?;
+                    let root = remember::root(&book).ok_or("The book has no first page")?;
+                    Ok((
+                        count,
+                        root,
+                        ReaderBook {
+                            book,
+                            policy: this.still,
+                            provider,
+                            start,
+                            journal,
+                        },
+                    ))
+                })();
+                // The window's commands act on a book only once it is open.
+                let mut status = progress
+                    .lock()
+                    .expect("status lock is never held across a panic");
+                match opened {
+                    Ok((count, root, book)) => {
+                        *status = Status::Open(root);
+                        Ok((count, book))
+                    }
+                    Err::<_, String>(error) => {
+                        *status = Status::Failed;
+                        Err(error)
+                    }
+                }
             },
             window,
             cx,
@@ -827,6 +890,185 @@ PageEndAction = "Loop"
         app.dispatch_action(window.into(), OpenNextBook);
         settle(&mut app);
         assert_eq!(root(&app), top);
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
+    fn the_bookmark_shortcut_targets_the_active_book_and_keeps_its_page() {
+        use lt_catalog::store::Catalog;
+
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let series = series(directory.path());
+        let (vol_1, vol_2, vol_10) = (
+            series.join("Vol 1.cbz"),
+            series.join("Vol 2.cbz"),
+            series.join("Vol 10.cbz"),
+        );
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--library".as_ref(),
+                library.as_os_str(),
+                vol_2.as_os_str(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let books = launch.library().unwrap();
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(vol_2.clone(), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
+        let bookmarked = |path: &Path| books.is_bookmarked(&path.canonicalize().unwrap());
+        let press = |app: &mut gpui_kit::TestAppContext, keys: &str| {
+            app.simulate_keystrokes(window.into(), keys);
+            app.run_until_parked();
+            app.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+
+        // Read to the second page, then bookmark the book on screen.
+        press(&mut app, "right");
+        assert!(
+            visual
+                .window_title()
+                .unwrap()
+                .ends_with(" — chapter/page 2.PNG")
+        );
+        press(&mut app, BOOKMARK_KEY);
+        assert!(bookmarked(&vol_2));
+        assert!(!bookmarked(&vol_1) && !bookmarked(&vol_10));
+
+        // The next volume is the active book now, and the shortcut leaves the
+        // first one's bookmark alone, then clears only its own.
+        press(&mut app, "alt-pagedown");
+        assert!(visual.window_title().unwrap().contains("Vol 10.cbz"));
+        assert!(!bookmarked(&vol_10));
+        press(&mut app, BOOKMARK_KEY);
+        assert!(bookmarked(&vol_10) && bookmarked(&vol_2));
+        press(&mut app, BOOKMARK_KEY);
+        assert!(!bookmarked(&vol_10) && bookmarked(&vol_2));
+
+        // Back on the first volume the bookmark is still there, and so is the
+        // page it was left on, which clearing the bookmark must not forget.
+        press(&mut app, "alt-pageup");
+        assert!(
+            visual
+                .window_title()
+                .unwrap()
+                .ends_with(" — chapter/page 2.PNG")
+        );
+        press(&mut app, BOOKMARK_KEY);
+        assert!(!bookmarked(&vol_2));
+        app.update(|cx| cx.shutdown());
+        drop((books, launch));
+
+        let catalog = Catalog::open(&library).unwrap();
+        assert!(catalog.bookmarks().unwrap().is_empty());
+        let id = catalog
+            .find_native(&vol_2.canonicalize().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            catalog
+                .book(id)
+                .unwrap()
+                .unwrap()
+                .memory
+                .unwrap()
+                .setting
+                .page,
+            "chapter/page 2.PNG"
+        );
+        assert!(
+            catalog
+                .history()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.book == id)
+        );
+    }
+
+    #[test]
+    fn a_book_that_failed_to_open_is_not_bookmarked() {
+        use lt_catalog::store::Catalog;
+
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let empty = directory.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--library".as_ref(),
+                library.as_os_str(),
+                empty.as_os_str(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(empty.clone(), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        // The folder has no pages, so the window shows no book to bookmark.
+        let status = app.update(|cx| ActiveBooks::status(window.window_id(), cx));
+        assert_eq!(status, Some(Status::Failed));
+        app.simulate_keystrokes(window.into(), BOOKMARK_KEY);
+        app.run_until_parked();
+        app.update(|cx| cx.shutdown());
+        drop(launch);
+        assert!(
+            Catalog::open(&library)
+                .unwrap()
+                .bookmarks()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_bookmark_command_is_refused_without_a_library() {
+        let directory = tempfile::tempdir().unwrap();
+        let series = series(directory.path());
+        let args = super::super::arguments()
+            .try_get_matches_from(["lt-app".as_ref(), series.join("Vol 2.cbz").as_os_str()])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        assert!(launch.library().is_none());
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(series.join("Vol 2.cbz"), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        // The reader keeps running, and no library file appears.
+        app.simulate_keystrokes(window.into(), BOOKMARK_KEY);
+        app.run_until_parked();
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
+        assert!(visual.window_title().unwrap().contains("Vol 2.cbz"));
+        assert!(!directory.path().join("library.sqlite").exists());
         app.update(|cx| cx.shutdown());
     }
 

@@ -7,7 +7,7 @@ use std::{
 };
 
 use lt_catalog::{
-    journal::{Journal, JournalConfig, JournalError, JournalHandle, Reading},
+    journal::{BookmarkChange, Journal, JournalConfig, JournalError, JournalHandle, Reading},
     resume::{Found, NameMatches, OpenedPages, Resume, Start, resume},
     store::{Catalog, SavedOccurrence},
     thumbnails::{OsThumbnailLocations, ThumbnailCache, ThumbnailCacheError, ThumbnailId},
@@ -602,5 +602,74 @@ fn history_can_be_turned_off_and_on_while_the_journal_runs() {
     assert_eq!(
         persisted(&database, &book.root.path).unwrap().setting.page,
         "2.jpg"
+    );
+}
+
+#[test]
+fn the_journal_bookmarks_the_book_it_remembers_and_keeps_its_page() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("library.sqlite");
+    let book = Opened::new(
+        root(directory.path(), 0),
+        &[("1.jpg", 1, None), ("2.jpg", 2, None)],
+        &[0, 1],
+    );
+    let path = book.root.path.clone();
+    let journal = restart(&database, NEVER);
+    let handle = journal.handle();
+
+    // Clearing a book nobody has seen creates nothing.
+    assert!(!handle.bookmark(path.clone(), BookmarkChange::Off).unwrap());
+    assert!(!handle.is_bookmarked(path.clone()).unwrap());
+    assert_eq!(Catalog::open(&database).unwrap().bookmarks().unwrap(), []);
+
+    // A report still waiting joins the book the bookmark made.
+    assert!(
+        handle
+            .bookmark(path.clone(), BookmarkChange::Toggle)
+            .unwrap()
+    );
+    handle.record(book.reading(1, BookSetting::default()));
+    handle.flush().unwrap();
+    assert!(handle.bookmark(path.clone(), BookmarkChange::On).unwrap());
+    assert!(handle.is_bookmarked(path.clone()).unwrap());
+    journal.close().unwrap();
+    let catalog = Catalog::open(&database).unwrap();
+    assert_eq!(catalog.bookmarks().unwrap().len(), 1);
+    assert_eq!(catalog.history().unwrap().len(), 1);
+    drop(catalog);
+    assert_eq!(persisted(&database, &path).unwrap().setting.page, "2.jpg");
+
+    // The next run still sees it, toggles it off and keeps the page.
+    let journal = restart(&database, NEVER);
+    let handle = journal.handle();
+    assert!(handle.is_bookmarked(path.clone()).unwrap());
+    assert!(
+        !handle
+            .bookmark(path.clone(), BookmarkChange::Toggle)
+            .unwrap()
+    );
+    assert!(!handle.bookmark(path.clone(), BookmarkChange::Off).unwrap());
+    journal.close().unwrap();
+    let catalog = Catalog::open(&database).unwrap();
+    assert_eq!(catalog.bookmarks().unwrap(), []);
+    assert_eq!(catalog.history().unwrap().len(), 1);
+    drop(catalog);
+    assert_eq!(persisted(&database, &path).unwrap().setting.page, "2.jpg");
+
+    // Bookmarks do not depend on saving history.
+    let journal = restart(
+        &database,
+        JournalConfig {
+            save_history: false,
+            ..NEVER
+        },
+    );
+    let handle = journal.handle();
+    assert!(handle.bookmark(path.clone(), BookmarkChange::On).unwrap());
+    journal.close().unwrap();
+    assert_eq!(
+        Catalog::open(&database).unwrap().bookmarks().unwrap().len(),
+        1
     );
 }

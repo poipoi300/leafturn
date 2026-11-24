@@ -90,9 +90,26 @@ enum Message {
         PathBuf,
         mpsc::Sender<Result<Option<ReadingMemory>, StoreError>>,
     ),
+    Bookmark(
+        PathBuf,
+        BookmarkChange,
+        mpsc::Sender<Result<bool, StoreError>>,
+    ),
+    IsBookmarked(PathBuf, mpsc::Sender<Result<bool, StoreError>>),
     Flush(mpsc::Sender<Result<(), StoreError>>),
     SaveHistory(bool, mpsc::Sender<()>),
     Shutdown,
+}
+
+/// How a bookmark request changes the book's membership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BookmarkChange {
+    /// Bookmark an unmarked book and clear a bookmarked one.
+    Toggle,
+    /// Bookmark the book, keeping an existing bookmark as it is.
+    On,
+    /// Clear the book's bookmark.
+    Off,
 }
 
 /// Reading memory could not be written or read.
@@ -224,6 +241,37 @@ impl JournalHandle {
         Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
     }
 
+    /// Changes the bookmark of the book at `path` and returns whether it is
+    /// bookmarked afterwards. The book shares its record with history, so
+    /// bookmarking keeps the saved page and history, and clearing the
+    /// bookmark does too. The change is durable on return and is made even
+    /// when the journal does not save history. The path must be the one the
+    /// reader's page locators carry as their root.
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog failure, or that the journal stopped.
+    pub fn bookmark(&self, path: PathBuf, change: BookmarkChange) -> Result<bool, JournalError> {
+        let (reply, answer) = mpsc::channel();
+        self.sender
+            .send(Message::Bookmark(path, change, reply))
+            .map_err(|_| JournalError::Stopped)?;
+        Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
+    }
+
+    /// Whether the book at `path` is bookmarked.
+    ///
+    /// # Errors
+    ///
+    /// Returns the catalog failure, or that the journal stopped.
+    pub fn is_bookmarked(&self, path: PathBuf) -> Result<bool, JournalError> {
+        let (reply, answer) = mpsc::channel();
+        self.sender
+            .send(Message::IsBookmarked(path, reply))
+            .map_err(|_| JournalError::Stopped)?;
+        Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
+    }
+
     /// Writes everything waiting and returns once it is durable.
     ///
     /// # Errors
@@ -327,6 +375,16 @@ fn run(
                     });
                 let _ = reply.send(answer);
             }
+            Ok(Message::Bookmark(path, change, reply)) => {
+                let _ = reply.send(change_bookmark(&mut catalog, &path, change));
+            }
+            Ok(Message::IsBookmarked(path, reply)) => {
+                let answer = catalog.find_native(&path).and_then(|found| match found {
+                    Some(id) => catalog.is_bookmarked(id),
+                    None => Ok(false),
+                });
+                let _ = reply.send(answer);
+            }
             Ok(Message::Flush(reply)) => {
                 let _ = reply.send(write_all(&mut catalog, &mut pending, shared, |_| true));
             }
@@ -402,6 +460,35 @@ fn write_all(
         }
     }
     result
+}
+
+/// Applies `change` to the bookmark of the book at `path` in one transaction
+/// and returns whether the book is bookmarked afterwards. Clearing a bookmark
+/// of a book the catalog has never seen creates nothing.
+fn change_bookmark(
+    catalog: &mut Catalog,
+    path: &std::path::Path,
+    change: BookmarkChange,
+) -> Result<bool, StoreError> {
+    catalog.write(|writer| {
+        let Some(id) = writer.find_native(path)? else {
+            return match change {
+                BookmarkChange::Off => Ok(false),
+                BookmarkChange::Toggle | BookmarkChange::On => {
+                    let id = writer.native_book(path)?;
+                    writer.set_bookmark(id, Some(now()))?;
+                    Ok(true)
+                }
+            };
+        };
+        let bookmarked = match change {
+            BookmarkChange::Toggle => !writer.is_bookmarked(id)?,
+            BookmarkChange::On => true,
+            BookmarkChange::Off => false,
+        };
+        writer.set_bookmark(id, bookmarked.then(now))?;
+        Ok(bookmarked)
+    })
 }
 
 fn memory_of(reading: &Reading, shuffle: Option<crate::store::Shuffle>) -> ReadingMemory {

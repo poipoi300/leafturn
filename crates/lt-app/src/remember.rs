@@ -1,10 +1,13 @@
 //! Reading memory in the app: recalled when a book opens, written while it
 //! is read and flushed when the process ends.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use lt_catalog::{
-    journal::{Journal, JournalConfig, JournalHandle, Reading},
+    journal::{BookmarkChange, Journal, JournalConfig, JournalHandle, Reading},
     resume::{self, NameMatches, OpenedPages, Resume},
     store::{Catalog, ReadingMemory},
 };
@@ -56,6 +59,31 @@ impl Library {
                 None
             }
         }
+    }
+
+    /// Whether the book rooted at `root` is bookmarked. A library that cannot
+    /// answer says no. Only tests read it until the command palette shows the
+    /// checkmark.
+    #[cfg(test)]
+    pub fn is_bookmarked(&self, root: &Path) -> bool {
+        match self.journal.handle().is_bookmarked(root.to_owned()) {
+            Ok(bookmarked) => bookmarked,
+            Err(error) => {
+                eprintln!("Could not read the bookmark — {error}");
+                false
+            }
+        }
+    }
+
+    /// Changes the bookmark of the book rooted at `root`, the path its page
+    /// locators carry, and returns whether it is bookmarked afterwards. The
+    /// bookmark shares the book's record with history, so the saved page
+    /// survives both turning it on and off.
+    pub fn bookmark(&self, root: &Path, change: BookmarkChange) -> Result<bool, String> {
+        self.journal
+            .handle()
+            .bookmark(root.to_owned(), change)
+            .map_err(|error| format!("Could not save the bookmark — {error}"))
     }
 
     /// Reports readings to the library.
@@ -147,6 +175,12 @@ pub(super) fn start(
             None
         }
     })
+}
+
+/// The path the library keys `book` by: the root its page locators carry.
+pub(super) fn root(book: &Book) -> Option<PathBuf> {
+    let handle = book.order().request(0)?.handle();
+    Some(book.locator(handle)?.root.path)
 }
 
 /// The reading a settled frame stands for, if its page has an identity.

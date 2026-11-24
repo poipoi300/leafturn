@@ -148,7 +148,7 @@ roster! {
     PreviousBook => "book.previous", "Previous book", Sibling(BookDirection::Previous), &[nv!("PrevBook", shortcut: "Up", mouse_gesture: "LU")];
     NextBook => "book.next", "Next book", Sibling(BookDirection::Next), &[nv!("NextBook", shortcut: "Down", mouse_gesture: "LD")];
     ParentBook => "book.parent", "Open parent folder", Parent, &[nv!("MoveToParentBook", shortcut: "Alt+Up")];
-    BookmarkToggle => "bookmark.toggle", "Toggle bookmark", Book, &[
+    BookmarkToggle => "bookmark.toggle", "Toggle bookmark", Availability::Bookmark, &[
         nv!("ToggleBookmark", shortcut: "Ctrl+D", show_message: true, parameter_type: Some("ToggleBookmark")),
     ],
         parameters: TOGGLE,

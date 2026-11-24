@@ -9,15 +9,31 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use gpui_kit::{App, Global, WindowId};
 use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
 use lt_format_host::adjacent::{AdjacentBooks, AdjacentError};
 
+/// Whether the book a window was asked to open is ready to act on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Status {
+    /// The loader has not finished.
+    Loading,
+    /// The book could not be opened, so the window shows no book.
+    Failed,
+    /// The book is open. Its root path is the one the library keys it by.
+    Open(PathBuf),
+}
+
+/// Where the loader reports how opening the window's book ended.
+pub(super) type Progress = Arc<Mutex<Status>>;
+
 /// What a reader window shows, and which book command may still act for it.
 struct Shown {
     path: PathBuf,
+    progress: Progress,
     /// Changes whenever the book does or a move starts, so a listing that
     /// finishes after either is stale.
     generation: u64,
@@ -32,7 +48,8 @@ impl Global for ActiveBooks {}
 impl ActiveBooks {
     /// Notes that `window` now shows the book at `path`, and forgets windows
     /// that have closed. A move still listing for the old book is stale.
-    pub fn record(window: WindowId, path: &Path, cx: &mut App) {
+    /// The loader reports how opening ended through the returned handle.
+    pub fn record(window: WindowId, path: &Path, cx: &mut App) -> Progress {
         let open: Vec<_> = cx
             .windows()
             .iter()
@@ -41,13 +58,29 @@ impl ActiveBooks {
         let books = cx.default_global::<Self>();
         books.0.retain(|id, _| open.contains(id));
         let generation = books.0.get(&window).map_or(0, |shown| shown.generation + 1);
+        let progress = Progress::new(Mutex::new(Status::Loading));
         books.0.insert(
             window,
             Shown {
                 path: path.to_owned(),
+                progress: Arc::clone(&progress),
                 generation,
             },
         );
+        progress
+    }
+
+    /// How opening the book `window` shows has gone, or `None` for a window
+    /// that shows nothing.
+    pub fn status(window: WindowId, cx: &App) -> Option<Status> {
+        let shown = cx.try_global::<Self>()?.0.get(&window)?;
+        Some(
+            shown
+                .progress
+                .lock()
+                .expect("status lock is never held across a panic")
+                .clone(),
+        )
     }
 
     /// Starts a move from the book `window` shows, which supersedes any move

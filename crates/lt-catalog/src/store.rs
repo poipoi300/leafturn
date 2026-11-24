@@ -130,6 +130,15 @@ pub struct HistoryEntry {
     pub last_access: Timestamp,
 }
 
+/// A book kept as a bookmark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BookmarkEntry {
+    /// Identity of the shared book memory.
+    pub book: BookId,
+    /// When the bookmark was made, in 100 ns ticks since the Unix epoch.
+    pub created_at: Timestamp,
+}
+
 /// A catalog operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -239,6 +248,28 @@ impl Catalog {
             .collect::<Result<_, _>>()?;
         Ok(entries)
     }
+
+    /// Whether the book has a bookmark. A bookmark does not depend on history
+    /// membership or on any memory.
+    pub fn is_bookmarked(&self, id: BookId) -> Result<bool, StoreError> {
+        is_bookmarked(&self.connection, id)
+    }
+
+    /// Lists bookmarks newest first. Equal instants are ordered by ascending book ID.
+    pub fn bookmarks(&self) -> Result<Vec<BookmarkEntry>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT book_id, created_at FROM bookmark ORDER BY created_at DESC, book_id",
+        )?;
+        let entries = statement
+            .query_map([], |row| {
+                Ok(BookmarkEntry {
+                    book: BookId(row.get(0)?),
+                    created_at: Timestamp(row.get(1)?),
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(entries)
+    }
 }
 
 /// Operations on the catalog's current write transaction.
@@ -252,6 +283,11 @@ impl Writer<'_> {
         let path = native_path_key(path)?;
         find_path(&self.transaction, &path)?
             .map_or_else(|| insert_book(&self.transaction, "native", Some(&path)), Ok)
+    }
+
+    /// Looks up the confirmed absolute filesystem path without creating a book.
+    pub fn find_native(&self, path: &Path) -> Result<Option<BookId>, StoreError> {
+        find_path(&self.transaction, &native_path_key(path)?)
     }
 
     /// Finds an imported origin or registers it with an optional mapping hint.
@@ -330,9 +366,35 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Whether the book has a bookmark, as seen within the write transaction.
+    pub fn is_bookmarked(&self, id: BookId) -> Result<bool, StoreError> {
+        is_bookmarked(&self.transaction, id)
+    }
+
+    /// Sets or removes the book's bookmark without changing its memory or its
+    /// history membership. Setting an existing bookmark keeps the time it was
+    /// first made.
+    pub fn set_bookmark(&mut self, id: BookId, at: Option<Timestamp>) -> Result<(), StoreError> {
+        match at {
+            Some(at) => {
+                self.transaction.execute(
+                    "INSERT INTO bookmark (book_id, created_at) VALUES (?1, ?2)
+                     ON CONFLICT (book_id) DO NOTHING",
+                    params![id.0, at.0],
+                )?;
+            }
+            None => {
+                self.transaction
+                    .execute("DELETE FROM bookmark WHERE book_id = ?1", [id.0])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Applies a confirmed filesystem book path. If that path names another catalog book,
     /// that ID survives. The newest memory and newest history access win independently,
-    /// the destination wins memory ties, and every imported alias follows the survivor.
+    /// the destination wins memory ties, and every imported alias follows the survivor. A bookmark on either book remains,
+    /// and the survivor keeps the older of two bookmark times.
     pub fn relink(&mut self, id: BookId, path: &Path) -> Result<BookId, StoreError> {
         let from = self.book(id)?.ok_or(StoreError::UnknownBook(id))?;
         if from.resolution == BookResolution::Virtual {
@@ -363,10 +425,18 @@ impl Writer<'_> {
             params![id.0, other.0],
         )?;
         transaction.execute(
+            "INSERT INTO bookmark (book_id, created_at)
+             SELECT ?2, created_at FROM bookmark WHERE book_id = ?1
+             ON CONFLICT (book_id) DO UPDATE
+             SET created_at = min(bookmark.created_at, excluded.created_at)",
+            params![id.0, other.0],
+        )?;
+        transaction.execute(
             "UPDATE book_origin SET book_id = ?2 WHERE book_id = ?1",
             params![id.0, other.0],
         )?;
         transaction.execute("DELETE FROM history WHERE book_id = ?1", [id.0])?;
+        transaction.execute("DELETE FROM bookmark WHERE book_id = ?1", [id.0])?;
         transaction.execute("DELETE FROM book WHERE id = ?1", [id.0])?;
         transaction.commit()?;
         Ok(other)
@@ -408,6 +478,14 @@ fn find_path(connection: &Connection, path: &str) -> Result<Option<BookId>, Stor
             |row| row.get(0).map(BookId),
         )
         .optional()?)
+}
+
+fn is_bookmarked(connection: &Connection, id: BookId) -> Result<bool, StoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bookmark WHERE book_id = ?1)",
+        [id.0],
+        |row| row.get(0),
+    )?)
 }
 
 fn insert_book(

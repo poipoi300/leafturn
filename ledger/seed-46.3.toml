@@ -982,6 +982,17 @@ tests = [
 note = "The Reading MVP has no bookshelf, so the collection is the supported folders and archive books in the open book's parent directory, as the bookshelf would list that place: folders before archives, then NeeView's natural name order with the name's bytes breaking ties, with the folder-book `ExcludeRegexes` and hidden entries left out and no wrap at either end. A parent too large to list within 100,000 entries is refused, not cut short. Moving to the parent opens the directory as a folder book, so it needs a supported page of its own. A book that is gone keeps its place in the order. The commands are disabled with no neighbour, when the system refuses the directory (the folder grant), and at a filesystem root. Phase 2's bookshelf supplies the panel's own collection. Leafturn binds Alt+PageUp, Alt+PageDown and Alt+Up, because Up and Down already move through the page list and the settings window."
 
 [[rules]]
+ids = ["cmd.ToggleBookmark"]
+tests = [
+    "test:lt-catalog::bookmark_toggle_shares_book_memory_with_history",
+    "test:lt-command::bookmark_command_is_disabled_without_a_book",
+    "test:lt-app::the_bookmark_shortcut_targets_the_active_book_and_keeps_its_page",
+]
+expected = "Toggle bookmark: Toggle bookmark for currently open book. The bookmark is a membership row on the book's one library record, beside its history membership and saved page, so clearing it keeps the book recent and on its page, and a book that is both has a single memory. The command takes NeeView's shared ToggleMode: Toggle flips, On and Off are idempotent. It is disabled with no book open and with no library attached, and its checkmark follows the active book's bookmark."
+input_accepted = true
+note = "Not behaviour_matches yet. The Folder parameter is not read, because the Reading MVP keeps one flat set of bookmarks; Phase 2 adds bookmark folders, hierarchy, the library panel and the import of NeeView's Bookmark.json. The command's message ('Bookmark added' or removed) waits for the app's on-screen messages, and a book is bookmarked by its canonical path, so one that has moved is a new book until relink. Leafturn binds Ctrl+D (Cmd+D on macOS), NeeView's shortcut, to the book the active reader window shows."
+
+[[rules]]
 ids = ["mode.PageSortMode.Entry", "mode.PageSortMode.FileName"]
 tests = [
     "test:lt-core::book_sort_is_total_and_keeps_the_current_occurrence",
