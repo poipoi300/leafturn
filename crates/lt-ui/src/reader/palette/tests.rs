@@ -898,3 +898,74 @@ fn clicks_run_rows_and_choices_and_a_closed_palette_ignores_them() {
         BackgroundMode::Black
     );
 }
+
+#[test]
+fn an_open_palette_follows_the_keymap_and_the_book() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default(), false);
+    let facing = |window: &TestAppWindow<ReaderView>| {
+        rows(window)
+            .0
+            .into_iter()
+            .find(|row| row.id == CommandId::SetFacingPages)
+            .unwrap()
+    };
+    window.simulate_keystroke("ctrl-shift-p");
+    assert_eq!(facing(&window).shortcuts(), "Ctrl+2");
+    // The keymap changes under the open palette.
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(
+        slot(CommandId::SetFacingPages),
+        vec![Assignment {
+            trigger: "Ctrl+Shift+2".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    window.update(|view, window, cx| {
+        view.use_shortcuts(&overrides);
+        view.restate_palette(window, cx);
+    });
+    assert_eq!(facing(&window).shortcuts(), "Ctrl+Shift+2");
+    // So does the book: a frame that arrives restates the rows, keeping the
+    // cursor, and a jump asked for meanwhile takes the new page count.
+    window.simulate_keystroke("down");
+    retype(&mut window, "JumpPage");
+    window.simulate_keystroke("enter");
+    window.simulate_input("8");
+    window.simulate_keystroke("enter");
+    let refused = PromptError::OutOfRange {
+        number: 8,
+        count: 5,
+    }
+    .to_string();
+    assert_eq!(prompt(&window).unwrap().2, Some(refused));
+    window.update(|view, window, cx| {
+        let (frame, _) = view.frame.unwrap();
+        view.frame = Some((frame, 8.try_into().unwrap()));
+        view.restate_palette(window, cx);
+    });
+    window.simulate_keystroke("enter");
+    assert!(
+        !window.read(|view, _| view.palette_open()),
+        "page 8 is now in the book"
+    );
+    // A palette bound to an editing key leaves that key to the field.
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(
+        slot(CommandId::CommandPalette),
+        vec![
+            Assignment {
+                trigger: "Ctrl+Shift+P".parse().unwrap(),
+                argument: None,
+            },
+            Assignment {
+                trigger: "Delete".parse().unwrap(),
+                argument: None,
+            },
+        ],
+    );
+    window.update(|view, _, _| view.use_shortcuts(&overrides));
+    window.simulate_keystroke("ctrl-shift-p");
+    window.simulate_keystroke("delete");
+    assert!(window.read(|view, _| view.palette_open()));
+}

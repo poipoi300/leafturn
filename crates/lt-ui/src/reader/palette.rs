@@ -399,6 +399,9 @@ impl ReaderView {
     /// Brings the open palette up to date with the reader: availability,
     /// checkmarks and bindings change with the book, the window and the
     /// keymap, while the order and the cursor stay where the reader left them.
+    /// It runs when a frame arrives, when the keymap changes and before a
+    /// command runs, never on every paint: the application's part may ask
+    /// its library.
     pub(super) fn restate_palette(&mut self, window: &Window, cx: &App) {
         if self.palette.session.is_none() {
             return;
@@ -424,6 +427,13 @@ impl ReaderView {
             row.availability = availability;
             row.checked = checked;
             row.bindings = bindings;
+        }
+        // A listing that finished while the jump was asked for has more pages.
+        if let Some(prompt) = session.prompt.as_mut()
+            && let Ask::Page { count } = &mut prompt.ask
+            && let Some(book) = &state.book
+        {
+            *count = book.page_count;
         }
         session.state = state;
     }
@@ -539,10 +549,11 @@ impl ReaderView {
     ) {
         let modifiers = event.keystroke.modifiers;
         // The shortcut that opened the palette closes it, as bound now,
-        // unless it types: a character bound to it still goes in the field.
+        // unless the field uses it: a character or an editing key bound to
+        // it still goes to the field.
         if let Ok(chord) =
             Chord::from_event(super::input::modifiers(modifiers), &event.keystroke.key)
-            && !chord.is_text_entry()
+            && !chord.leaves_to_text()
             && self
                 .input
                 .keymap()

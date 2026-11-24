@@ -1044,12 +1044,17 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let keymap = cx.subscribe(model, |view, model, settings::KeymapEdited, cx| {
-            let overrides = model.read(cx).shortcuts().overrides().clone();
-            view.use_shortcuts(&overrides);
-            // The palette lists the shortcuts as they are now.
-            cx.notify();
-        });
+        let keymap = cx.subscribe_in(
+            model,
+            window,
+            |view, model, settings::KeymapEdited, window, cx| {
+                let overrides = model.read(cx).shortcuts().overrides().clone();
+                view.use_shortcuts(&overrides);
+                // The palette lists the shortcuts as they are now.
+                view.restate_palette(window, cx);
+                cx.notify();
+            },
+        );
         let edits = cx.subscribe_in(
             model,
             window,
@@ -1332,6 +1337,8 @@ impl ReaderView {
         self.apply_update(update, window, cx);
         // Pixels, or an error, may have ended the wait.
         self.sync_placeholder(cx);
+        // An open palette states its commands for the frame that arrived.
+        self.restate_palette(window, cx);
     }
 
     fn apply_update(
@@ -1828,8 +1835,6 @@ impl Render for ReaderView {
             self.transforms.slide.cancel();
             self.clear_outgoing(window, cx);
         }
-        // The open palette follows the reader, its keymap and its window.
-        self.restate_palette(window, cx);
         // The Auto canvas changes once a page has settled, never mid-move.
         if !self.page_moving() {
             self.appearance.auto.settle();

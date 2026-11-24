@@ -179,6 +179,32 @@ impl Chord {
         } = self.modifiers;
         !(ctrl || alt || meta) && matches!(self.key, Key::Char(_) | Key::Named(NamedKey::Space))
     }
+
+    /// Whether a text field uses this chord itself: typing, and every key that
+    /// moves the caret or edits, with or without Ctrl or Shift.
+    pub fn leaves_to_text(&self) -> bool {
+        self.is_text_entry()
+            || matches!(
+                self.key,
+                Key::Named(
+                    NamedKey::Left
+                        | NamedKey::Right
+                        | NamedKey::Up
+                        | NamedKey::Down
+                        | NamedKey::Home
+                        | NamedKey::End
+                        | NamedKey::PageUp
+                        | NamedKey::PageDown
+                        | NamedKey::Enter
+                        | NamedKey::Escape
+                        | NamedKey::Tab
+                        | NamedKey::Space
+                        | NamedKey::Backspace
+                        | NamedKey::Delete
+                        | NamedKey::Insert
+                )
+            )
+    }
 }
 
 impl FromStr for Chord {
