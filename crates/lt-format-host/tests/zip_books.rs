@@ -577,6 +577,49 @@ fn a_zip_read_through_a_shaped_medium_is_serial_and_billed_to_the_link() {
     assert_eq!(local.page_decode(request).unwrap().serial(), remote);
 }
 
+#[test]
+fn a_zip_on_a_sequential_mount_reports_its_reads_to_a_guard_that_abandons_them() {
+    use lt_source::{Link, LinkProfile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote.cbz");
+    fs::write(&path, fixture([(MemberSpec::stored(b"page 1.png"), PNG)])).unwrap();
+    let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let mut book = local_zip(&path, &shaped_options(&link));
+    let request = book.order().request(0).unwrap();
+    let page = book.page_decode(request).unwrap();
+    let guard = page.read_guard().expect("a sequential mount is watched");
+    assert!(guard.stalled_for(Instant::now()).is_none(), "between reads");
+    guard.abandon();
+    let error = book.decode(0).err().unwrap();
+    assert!(error.is_mount_blocked(), "{error:?}");
+
+    // A book opened again reads through a fresh guard.
+    let mut again = local_zip(&path, &shaped_options(&link));
+    let request = again.order().request(0).unwrap();
+    assert!(!Arc::ptr_eq(
+        &page.read_guard().unwrap(),
+        &again.page_decode(request).unwrap().read_guard().unwrap()
+    ));
+    assert_eq!(again.decode(0).unwrap().frame.shape.width, 41);
+}
+
+#[test]
+fn a_zip_on_a_random_access_disk_has_no_guard() {
+    use lt_source::ByteSource as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.cbz");
+    fs::write(&path, fixture([(MemberSpec::stored(b"page 1.png"), PNG)])).unwrap();
+    let book = local_zip(&path, &ZipOptions::default());
+    let request = book.order().request(0).unwrap();
+    let page = book.page_decode(request).unwrap();
+    // The temp directory may itself be a network mount.
+    let remote = lt_source::FileSource::open(&path).unwrap().seek_class()
+        == lt_source::SeekClass::Sequential;
+    assert_eq!(page.read_guard().is_some(), remote);
+}
+
 fn shaped_options(link: &Arc<lt_source::Link>) -> ZipOptions {
     use lt_format_host::source::Medium;
     use lt_source::{ByteSource, FileSource, ShapedSource};

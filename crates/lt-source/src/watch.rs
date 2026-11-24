@@ -114,6 +114,16 @@ impl Drop for InFlightRead<'_> {
     }
 }
 
+impl lt_core::read_guard::ReadGuard for ReadWatch {
+    fn stalled_for(&self, now: Instant) -> Option<Duration> {
+        self.blocked_for(now)
+    }
+
+    fn abandon(&self) {
+        Self::abandon(self);
+    }
+}
+
 /// Publishes the start and end of every read to a [`ReadWatch`], and turns
 /// the result of an abandoned read into [`MountBlocked`].
 #[derive(Debug)]
@@ -260,6 +270,17 @@ mod tests {
         }));
         assert!(unwound.is_err());
         assert_eq!(watch.blocked_for(Instant::now()), None);
+    }
+
+    #[test]
+    fn a_watch_is_a_read_guard() {
+        use lt_core::read_guard::ReadGuard;
+        let watch = ReadWatch::new();
+        let guard: Arc<dyn ReadGuard> = watch.clone();
+        let _read = watch.enter();
+        assert!(guard.stalled_for(Instant::now()).is_some());
+        guard.abandon();
+        assert!(watch.is_abandoned());
     }
 
     #[test]

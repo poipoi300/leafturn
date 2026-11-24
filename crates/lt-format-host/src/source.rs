@@ -61,8 +61,12 @@ impl std::fmt::Debug for Medium {
 
 /// A read-only file.
 pub struct FileSource {
-    inner: lt_source::FileSource,
+    inner: Arc<lt_source::FileSource>,
+    /// The reads' route when they are not straight from `inner`: the medium,
+    /// and the watch of a source where reads cost round trips.
     medium: Option<Arc<dyn lt_source::ByteSource>>,
+    /// Reports the reads of a sequential source, which a mount can stop answering.
+    watch: Option<Arc<lt_source::ReadWatch>>,
     remote_read: usize,
     /// ZIP members refused for want of credit, held for their resubmission.
     refused: Mutex<Vec<HeldMember>>,
@@ -106,23 +110,52 @@ impl FileSource {
         let inner = lt_source::FileSource::open(path)?;
         let remote_read = medium.map_or(lt_provider_zip::REMOTE_READ, |medium| medium.remote_read);
         let medium = medium.map(|medium| (medium.open)(path)).transpose()?;
-        Ok(Self {
-            inner,
-            medium,
-            remote_read,
-            refused: Mutex::new(Vec::new()),
-        })
+        Ok(Self::assemble(inner, medium, remote_read))
     }
 
     /// Wraps a file already opened and verified by the source layer.
     #[must_use]
-    pub const fn from_local(inner: lt_source::FileSource) -> Self {
+    pub fn from_local(inner: lt_source::FileSource) -> Self {
+        Self::assemble(inner, None, lt_provider_zip::REMOTE_READ)
+    }
+
+    /// Routes the reads of `inner` through `medium`, and through a
+    /// [`lt_source::ReadWatch`] when they cost round trips, as on a network mount.
+    fn assemble(
+        inner: lt_source::FileSource,
+        medium: Option<Arc<dyn lt_source::ByteSource>>,
+        remote_read: usize,
+    ) -> Self {
+        let inner = Arc::new(inner);
+        let sequential = medium.as_ref().map_or_else(
+            || lt_source::ByteSource::seek_class(&*inner),
+            |medium| medium.seek_class(),
+        ) == lt_source::SeekClass::Sequential;
+        let (medium, watch) = if sequential {
+            let watch = lt_source::ReadWatch::new();
+            let reads = medium.unwrap_or_else(|| Arc::clone(&inner) as _);
+            let watched = lt_source::WatchedSource::new(reads, Arc::clone(&watch));
+            (Some(Arc::new(watched) as _), Some(watch))
+        } else {
+            (medium, None)
+        };
         Self {
             inner,
-            medium: None,
-            remote_read: lt_provider_zip::REMOTE_READ,
+            medium,
+            watch,
+            remote_read,
             refused: Mutex::new(Vec::new()),
         }
+    }
+
+    /// What a watchdog sees of this file's reads, if they can stop answering:
+    /// a source where reads cost round trips reports to it. A read that
+    /// outlives the mount's patience is abandoned through it, and the file
+    /// then refuses every read with [`lt_source::MountBlocked`]. A reopened
+    /// file has a fresh guard.
+    #[must_use]
+    pub fn read_guard(&self) -> Option<Arc<dyn lt_core::read_guard::ReadGuard>> {
+        self.watch.clone().map(|watch| watch as _)
     }
 
     /// Bytes of one read when a member is fetched from a sequential source.
@@ -178,7 +211,7 @@ impl FileSource {
     pub(crate) fn local(&self) -> &dyn lt_source::ByteSource {
         self.medium
             .as_deref()
-            .unwrap_or(&self.inner as &dyn lt_source::ByteSource)
+            .unwrap_or(&*self.inner as &dyn lt_source::ByteSource)
     }
 
     /// A provider-facing read. The provider boundary carries errors as text,
@@ -230,7 +263,7 @@ impl FileSource {
 
     /// Evidence captured when the file was opened.
     #[must_use]
-    pub const fn stamp(&self) -> lt_core::locator::FileStamp {
+    pub fn stamp(&self) -> lt_core::locator::FileStamp {
         self.inner.stamp()
     }
 
@@ -416,12 +449,11 @@ mod tests {
             .write(true)
             .open(file.path())
             .unwrap();
-        let source = FileSource {
-            inner: lt_source::FileSource::from_file(write_only).unwrap(),
-            medium: None,
-            remote_read: 0,
-            refused: Mutex::new(Vec::new()),
-        };
+        let source = FileSource::assemble(
+            lt_source::FileSource::from_file(write_only).unwrap(),
+            None,
+            0,
+        );
         assert!(matches!(
             source.read_at(0, &mut [0; 4]),
             Err(ReadError::Io(_))
