@@ -421,27 +421,17 @@ fn a_page_pinned_for_the_reader_still_names_the_guard_of_its_tiles() {
 }
 
 #[test]
-fn one_stuck_read_quarantines_one_worker_even_when_another_shares_its_source() {
-    let mut app = TestApp::new();
-    let client = start(&mut app, policy(NEVER, Duration::ZERO));
-    // Two pages of one book read the same source, on a bucket with two slots.
-    let mount = Mount::shut();
-    client.submit(
-        1,
-        true,
-        vec![
-            fetch(page(&mount, 0, Device::Local(7))),
-            fetch(page(&mount, 1, Device::Local(7))),
-        ],
-    );
-    settle(&mut app, || mount.starts() == 2 && mount.abandoned());
-    // Only the first stuck read is the mount's verdict; the other's reads fail
-    // at once on the abandoned source, so it returns and is not stuck.
-    let first = next(&mut app, &client);
-    assert!(blocked(&first));
-    mount.open();
-    let second = next(&mut app, &client);
-    assert!(second.value.is_ok(), "the other worker was not quarantined");
+fn only_a_serial_buckets_reads_are_watched() {
+    // A bucket with several slots may run several executions on one source,
+    // so a read in flight could be any of theirs: it is left to the scheduler.
+    let guard = || Some(Mount::answering() as Arc<dyn ReadGuard>);
+    let run = || -> Arc<dyn Fn(Arc<AtomicBool>) -> WorkerResult + Send + Sync> {
+        Arc::new(|_| unreachable!("never run"))
+    };
+    assert!(Worker::new(MOUNT, guard(), run()).guard.is_some());
+    for device in [DISK, Device::Memory] {
+        assert!(Worker::new(device, guard(), run()).guard.is_none());
+    }
 }
 
 #[test]

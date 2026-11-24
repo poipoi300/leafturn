@@ -469,6 +469,7 @@ impl ThumbnailClient {
         } = job;
         let work = Work {
             data: Worker::new(
+                device,
                 guard,
                 Arc::new(move |cancelled| {
                     let image = data(cancelled)?;
@@ -798,6 +799,7 @@ impl DecodeService {
                             let guard = source.read_guard();
                             let work = Work {
                                 data: Worker::new(
+                                    device,
                                     guard,
                                     Arc::new(move |cancelled: Arc<AtomicBool>| {
                                         let sprite = source
@@ -896,7 +898,6 @@ impl DecodeService {
                                     guard: Arc::clone(guard),
                                     cancelled: Arc::clone(&cancelled),
                                     cancelled_at: None,
-                                    settled: false,
                                 },
                             );
                         }
@@ -1005,10 +1006,15 @@ struct Worker {
 }
 
 impl Worker {
+    /// Work that reads `device`. Only a serial bucket's reads are watched: the
+    /// scheduler runs one execution of it at a time, so a read in flight is
+    /// that execution's, which a guard shared by several could not tell.
     fn new(
+        device: Device,
         guard: Option<Arc<dyn ReadGuard>>,
         run: Arc<dyn Fn(Arc<AtomicBool>) -> WorkerResult + Send + Sync>,
     ) -> Self {
+        let guard = guard.filter(|_| matches!(device, Device::Serial(_)));
         Self { guard, run }
     }
 }
@@ -1022,9 +1028,6 @@ struct Watched {
     cancelled: Arc<AtomicBool>,
     /// When the service first saw the demand cancelled.
     cancelled_at: Option<Instant>,
-    /// Another execution on the same source was quarantined, which abandoned
-    /// the source for all of them: the read in flight is that one's, not this.
-    settled: bool,
 }
 
 /// Quarantines the mount of every execution stuck in a read: one still
@@ -1042,9 +1045,6 @@ fn quarantine_stuck_reads(
     let stuck: Vec<Attempt> = watched
         .iter_mut()
         .filter_map(|(attempt, watch)| {
-            if watch.settled {
-                return None;
-            }
             if watch.cancelled_at.is_none() && watch.cancelled.load(Ordering::Acquire) {
                 watch.cancelled_at = Some(now);
             }
@@ -1065,18 +1065,10 @@ fn quarantine_stuck_reads(
         let Some(watch) = watched.remove(&attempt) else {
             continue;
         };
-        if watch.settled {
-            continue;
-        }
-        // Later reads of the book fail at once, and the stuck read's bytes
-        // are discarded when it returns.
-        watch.guard.abandon();
-        for other in watched.values_mut() {
-            if std::ptr::addr_eq(Arc::as_ptr(&other.guard), Arc::as_ptr(&watch.guard)) {
-                other.settled = true;
-            }
-        }
         if let Some(blocked) = scheduler.quarantine(attempt) {
+            // Later reads of the book fail at once, and the stuck read's bytes
+            // are discarded when it returns.
+            watch.guard.abandon();
             for id in blocked.subscribers {
                 notices.notify(id, blocked.key.clone(), Err(DecodeFailure::Blocked));
             }
@@ -1116,6 +1108,7 @@ fn subscribe(scheduler: &mut Table, notices: &mut Notices, id: Subscriber, jobs:
         } = work;
         let work = Work {
             data: Worker::new(
+                device,
                 guard,
                 Arc::new(move |cancelled| {
                     data(cancelled).map(|output| {
@@ -1433,6 +1426,7 @@ mod tests {
                 },
                 Work {
                     data: Worker::new(
+                        Device::Local(0),
                         None,
                         Arc::new(|_| unreachable!("the test controls completion")),
                     ),
@@ -1606,6 +1600,7 @@ mod tests {
                 },
                 Work {
                     data: Worker::new(
+                        Device::Local(0),
                         None,
                         Arc::new(|_| -> Result<(Pixels, u64), DecodeFailure> {
                             unreachable!("the test controls completion")

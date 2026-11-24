@@ -235,13 +235,13 @@ impl PageDecode {
     }
 
     /// What a watchdog sees of this page's reads, when they cost round trips
-    /// and so can stop answering: a ZIP or a loose image on a network mount.
-    /// Folder pages and archives read through their own workers and have none.
-    /// A book opened again has a fresh guard.
+    /// and so can stop answering: a ZIP on a network mount, whose reads share
+    /// one serial bucket. Other pages have none. A book opened again has a
+    /// fresh guard.
     pub fn read_guard(&self) -> Option<Arc<dyn lt_core::read_guard::ReadGuard>> {
         match &self.input {
-            Input::Zip { source, .. } | Input::Loose(source) => source.read_guard(),
-            Input::Archive { .. } | Input::Folder { .. } => None,
+            Input::Zip { source, .. } => source.read_guard(),
+            Input::Archive { .. } | Input::Folder { .. } | Input::Loose(_) => None,
         }
     }
 
