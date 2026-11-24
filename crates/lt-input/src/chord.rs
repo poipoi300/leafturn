@@ -120,7 +120,13 @@ const NAMED: &[(&str, NamedKey)] = &[
 ];
 
 /// Characters spelled as words so that `+` can separate chord parts.
-const SPELLED: &[(&str, char)] = &[("plus", '+'), ("minus", '-')];
+const SPELLED: &[(&str, char)] = &[
+    ("plus", '+'),
+    ("minus", '-'),
+    // NeeView names the comma key as .NET does, because a shortcut list uses
+    // the comma itself as its separator.
+    ("oemcomma", ','),
+];
 
 fn modifier(text: &str) -> Option<fn(&mut Modifiers) -> &mut bool> {
     match text {
@@ -237,6 +243,7 @@ impl fmt::Display for Key {
             Key::Named(key) => key.fmt(f),
             Key::Char('+') => f.write_str("Plus"),
             Key::Char('-') => f.write_str("Minus"),
+            Key::Char(',') => f.write_str("OemComma"),
             Key::Char(ch) => write!(f, "{ch}"),
         }
     }
@@ -315,7 +322,9 @@ mod tests {
     }
 
     #[test]
-    fn plus_and_minus_are_spelled_as_words() {
+    fn plus_minus_and_comma_are_spelled_as_words() {
+        assert_eq!(chord("Ctrl+OemComma").key, Key::Char(','));
+        assert_eq!(chord("Ctrl+OemComma").to_string(), "Ctrl+OemComma");
         assert_eq!(chord("Ctrl+Plus").key, Key::Char('+'));
         assert_eq!(chord("Ctrl+Plus").to_string(), "Ctrl+Plus");
         assert_eq!(chord("Ctrl+Minus").to_string(), "Ctrl+Minus");
