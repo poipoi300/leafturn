@@ -14,9 +14,9 @@ fn trigger(text: &str) -> Trigger {
     text.parse().unwrap()
 }
 
-/// Moves `command` from `old` to `new` through the editor the settings window
-/// uses, which every open reader follows.
-fn rebind(app: &mut TestAppContext, command: CommandId, old: &str, new: &str) {
+/// Moves `command` from every key it has to `new` through the editor the
+/// settings window uses, which every open reader follows.
+fn rebind(app: &mut TestAppContext, command: CommandId, new: &str) {
     let model = app.update(|cx| SettingsModel::global(cx).unwrap());
     app.update(|cx| {
         model.update(cx, |model, cx| {
@@ -24,7 +24,9 @@ fn rebind(app: &mut TestAppContext, command: CommandId, old: &str, new: &str) {
                 .edit_shortcuts(
                     |editor| {
                         let slot = first_slot(command);
-                        editor.unbind(slot, trigger(old)).unwrap();
+                        for old in editor.shortcut(slot).triggers {
+                            editor.unbind(slot, old).unwrap();
+                        }
                         editor
                             .bind(slot, trigger(new), Resolution::Refuse)
                             .map_err(|error| error.to_string())
@@ -86,8 +88,8 @@ fn rebound_book_next_and_bookmark_toggle_run_from_their_new_keys_only() {
     press(&mut app, window, "secondary-d");
     assert!(!bookmarked(&vol_2));
 
-    rebind(&mut app, CommandId::NextBook, "Alt+PageDown", "Ctrl+J");
-    rebind(&mut app, CommandId::BookmarkToggle, "Ctrl+D", "Ctrl+B");
+    rebind(&mut app, CommandId::NextBook, "Ctrl+J");
+    rebind(&mut app, CommandId::BookmarkToggle, "Ctrl+B");
 
     // The old keys do nothing now.
     press(&mut app, window, "alt-pagedown");

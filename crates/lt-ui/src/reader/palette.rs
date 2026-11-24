@@ -834,11 +834,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         self.close_palette(window, cx);
-        if reader_runs(invocation.id()) {
-            self.dispatch_registered(invocation, window, cx);
-        } else {
-            self.dispatch_hosted(invocation, window, cx);
-        }
+        self.dispatch_registered(invocation, window, cx);
     }
 
     /// Hands `invocation` to the application, once the window is free, if it

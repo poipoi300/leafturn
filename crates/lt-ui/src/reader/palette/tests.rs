@@ -297,7 +297,11 @@ fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
     );
     assert_eq!(
         bookmark.shortcuts(),
-        "Ctrl+d",
+        if cfg!(target_os = "macos") {
+            "Meta+d, Ctrl+d"
+        } else {
+            "Ctrl+d"
+        },
         "spelled as the Shortcuts page spells it"
     );
     retype(&mut window, "fit to window");
@@ -1047,7 +1051,9 @@ fn a_shortcut_the_reader_does_not_own_reaches_the_application_host() {
     }
     settle(&mut app, &mut window);
     // Closing the application is the one hosted command with no shortcut.
-    let ids: Vec<_> = expected.iter().map(|invocation| invocation.id()).collect();
+    // macOS gives open and bookmark a second trigger each.
+    let mut ids: Vec<_> = expected.iter().map(|invocation| invocation.id()).collect();
+    ids.dedup();
     assert_eq!(
         ids,
         [

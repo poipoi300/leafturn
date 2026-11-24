@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(title(app, window), page_two);
 
         // Close leaves an empty window with nothing to reload or close again.
-        app.simulate_keystrokes(window.into(), "ctrl-shift-w");
+        app.simulate_keystrokes(window.into(), "secondary-shift-w");
         settle(app, window);
         assert_eq!(status(app, window), Some(Status::Empty));
         let empty = root(app, window);
@@ -618,7 +618,7 @@ mod tests {
             if action == 0 {
                 app.simulate_keystrokes(window.into(), "f5");
             } else {
-                app.simulate_keystrokes(window.into(), "ctrl-shift-w");
+                app.simulate_keystrokes(window.into(), "secondary-shift-w");
             }
             settle(app, window);
             assert_eq!(root(app, window), empty);
