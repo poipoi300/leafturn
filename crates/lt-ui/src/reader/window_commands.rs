@@ -10,7 +10,7 @@
 //! change the platform window and read their state back from it, so what the
 //! registry reports as checked is what the window is doing.
 
-use gpui_kit::{Context, WeakFocusHandle, Window};
+use gpui_kit::{Context, FocusHandle, WeakFocusHandle, Window};
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 
 use super::ReaderView;
@@ -85,15 +85,37 @@ impl ReaderView {
     }
 
     /// NeeView's `ToggleMaximize` takes a fullscreen window to maximized, and
-    /// a maximized one back to normal.
+    /// a maximized one back to normal. Leaving fullscreen is the platform's
+    /// to finish, so the maximize waits for the window to be out of it.
     fn toggle_maximized(&mut self, window: &mut Window) {
         if window.is_fullscreen() {
             window.toggle_fullscreen();
+            self.maximize_after_fullscreen = true;
+        } else {
+            self.chrome.toggle_maximized(window);
+        }
+    }
+
+    /// Maximizes a window that has left fullscreen for `ToggleWindowMaximize`.
+    pub(super) fn finish_maximize(&mut self, window: &mut Window) {
+        if self.maximize_after_fullscreen && !window.is_fullscreen() {
+            self.maximize_after_fullscreen = false;
             if !self.chrome.maximized(window) {
                 self.chrome.toggle_maximized(window);
             }
+        }
+    }
+
+    /// Whether `handle` is a panel that is on screen, or not a panel at all.
+    fn on_screen(&self, handle: &FocusHandle) -> bool {
+        if *handle == self.page_list.focus {
+            self.page_list.open
+        } else if *handle == self.page_slider.focus {
+            self.page_slider.visible
+        } else if *handle == self.filmstrip.focus {
+            self.filmstrip.visible
         } else {
-            self.chrome.toggle_maximized(window);
+            true
         }
     }
 
@@ -109,17 +131,18 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         if toggle && self.focus.is_focused(window) {
-            if let Some(handle) = self.focus_return.take().and_then(|weak| weak.upgrade()) {
+            let handle = self.focus_return.take().and_then(|weak| weak.upgrade());
+            if let Some(handle) = handle.filter(|handle| self.on_screen(handle)) {
                 handle.focus(window, cx);
             }
             return;
         }
+        let from = toggle.then(|| window.focused(cx)).flatten();
         if close_panels {
             self.page_list.open = false;
         }
-        self.focus_return = toggle
-            .then(|| window.focused(cx))
-            .flatten()
+        self.focus_return = from
+            .filter(|handle| self.on_screen(handle))
             .map(|handle| handle.downgrade());
         self.focus.focus(window, cx);
         cx.notify();

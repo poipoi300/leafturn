@@ -1216,7 +1216,7 @@ tests = [
     "test:lt-ui::the_palette_runs_the_window_commands_and_hands_close_to_the_application",
     "test:lt-command::reader_queries_explain_blocked_turns_and_show_current_settings",
 ]
-note = "Registered as `window.fullscreen` (the three fullscreen names, with a toggle argument) and `window.maximize`. F11 toggles fullscreen, and Escape leaves it when no keymap trigger, text field, palette or panel with the keyboard has taken the key; NeeView binds none. A request for the state the window is in is reported as disabled, where NeeView ignores it. Fullscreen and maximized are separate states, as in `WindowStateManager`, so `ToggleWindowMaximize` from fullscreen leaves it and maximizes. Entering and leaving keep the page and the place of the keyboard, and the checked state follows the platform window. Native traces on a headless Wayland compositor and the Windows reference replay remain pending."
+note = "Registered as `window.fullscreen` (the three fullscreen names, with a toggle argument) and `window.maximize`. F11 toggles fullscreen, and Escape leaves it when no keymap trigger, text field, palette or panel with the keyboard has taken the key; NeeView binds none. A request for the state the window is in is reported as disabled, where NeeView ignores it. Fullscreen and maximized are separate states, as in `WindowStateManager`, so `ToggleWindowMaximize` from fullscreen leaves it and then maximizes. GPUI's Windows `zoom` only maximizes, so there the command cannot restore a window. Entering and leaving keep the page and the place of the keyboard, and the checked state follows the platform window. Native traces on a headless Wayland compositor and the Windows reference replay remain pending."
 
 [[rules]]
 ids = ["cmd.FocusMainView"]

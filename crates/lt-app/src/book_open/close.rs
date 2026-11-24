@@ -124,6 +124,8 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        let title = visual.window_title().unwrap();
+        assert!(title.ends_with(" — page 10.png"), "{title}");
         let commits = journal.commits();
         // The turn and the close arrive together: the page is still being
         // prepared when the registered command reaches the application.

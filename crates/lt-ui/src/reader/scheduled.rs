@@ -631,11 +631,13 @@ pub(super) async fn run(
             let mut loaded = state.loaded(&client, false);
             loaded.edge = state.edge.take();
             let frame = loaded.frame;
+            // The book hears what settled before the reader can say it has,
+            // so a close that waits for the reader loses no position.
+            state.remember(&mut book);
             if completed.send(Ok(loaded)).await.is_err() {
                 return;
             }
             state.preview_sent = true;
-            state.remember(&mut book);
             if std::mem::take(&mut listing) {
                 match book.finish_listing(state.anchor.index()) {
                     Ok(Some((count, index))) => {

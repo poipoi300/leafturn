@@ -210,7 +210,10 @@ is the same NeeView 46.3 commit: `ToggleFullScreenCommand`,
 `FocusMainViewCommandParameter`. The window commands act on the reader window
 that runs them and read their state back from it, so the checked and enabled
 results the palette and a menu show are what the window is doing. The palette
-no longer lists them as unavailable.
+no longer lists them as unavailable. A row the palette finds by a NeeView name
+that fixes the argument (`SetFullScreen`, `CancelFullScreen`) is judged and
+run with that argument, so `CancelFullScreen` is disabled in a window that is
+not fullscreen, where the row found by the title toggles.
 
 **Fullscreen.** The three upstream names share `window.fullscreen` with a
 toggle argument: toggle, on or off. A request for the state the window is in
@@ -230,7 +233,11 @@ reader fits that page to the new size as it does for any resize.
 
 **Maximize.** `ToggleWindowMaximize` maximizes a window that is not
 maximized and restores one that is. From fullscreen it leaves fullscreen and
-maximizes, as `ToggleMaximize` does when the state is not `Maximized`.
+maximizes, as `ToggleMaximize` does when the state is not `Maximized`; the
+maximize waits until the platform has left fullscreen, because leaving it is
+asynchronous on Windows and macOS. GPUI's Windows `zoom` only maximizes, so
+there the command cannot restore a maximized window until GPUI offers a
+restore; the other platforms toggle.
 
 **Focus.** `FocusMainView` takes the `FocusMainView` parameter that
 `window.focus.reader` already carries: `IsToggle` (on by default) and
@@ -245,7 +252,9 @@ needs a window and nothing else, as NeeView's `CanExecute` is always true.
 can bind one, which the reader hands to the application as the palette does.
 The application waits, up to three seconds, for each reader window to answer
 the page commands it was given, so a turn still being prepared settles first.
-It then writes the reading memory to the library and quits. The quit hook
+The reader tells the book which page settled before it reports the turn
+answered, so the library has the position when the wait ends. It then writes
+the reading memory to the library and quits. The quit hook
 that flushes the library stays, for a window closed by its title bar.
 
 | Leafturn ID | NeeView 46.3 names |

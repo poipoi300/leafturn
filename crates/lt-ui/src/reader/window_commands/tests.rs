@@ -11,7 +11,8 @@ use lt_core::{
 
 use super::*;
 use crate::reader::{
-    CommandHost, LoadedPage, PageLoader, ReaderOptions, Unavailable, install_command_host,
+    CommandHost, LoadedPage, PageLoader, PaletteRow, ReaderOptions, Unavailable,
+    install_command_host,
     tests::{indices, page},
 };
 
@@ -84,6 +85,13 @@ fn settle(app: &mut TestApp, window: &mut TestAppWindow<ReaderView>) {
 
 /// A five-page book with a page list, opened in a window that maximizes.
 fn open(app: &mut TestApp) -> (TestAppWindow<ReaderView>, Rc<Cell<bool>>) {
+    open_with(app, ReaderOptions::default())
+}
+
+fn open_with(
+    app: &mut TestApp,
+    options: ReaderOptions,
+) -> (TestAppWindow<ReaderView>, Rc<Cell<bool>>) {
     app.update(|cx| cx.set_reduce_motion(true));
     let mut window = app.open_window(|window, cx| {
         let listing = Listing(PageOrder::new(
@@ -92,7 +100,7 @@ fn open(app: &mut TestApp) -> (TestAppWindow<ReaderView>, Rc<Cell<bool>>) {
         ));
         ReaderView::with_loader(
             "Window".into(),
-            ReaderOptions::default(),
+            options,
             move || Ok((PAGES.try_into().unwrap(), Listed(listing))),
             window,
             cx,
@@ -103,6 +111,14 @@ fn open(app: &mut TestApp) -> (TestAppWindow<ReaderView>, Rc<Cell<bool>>) {
     window.update(move |view, _, _| view.chrome = Box::new(Desktop(chrome)));
     settle(app, &mut window);
     (window, maximized)
+}
+
+/// The first row the palette lists for `query`, in a palette it leaves open.
+fn top(window: &mut TestAppWindow<ReaderView>, query: &str) -> PaletteRow {
+    window.simulate_keystroke("ctrl-shift-p");
+    window.simulate_input(query);
+    window.draw();
+    window.read(|view, _| view.palette_rows().0[0].clone())
 }
 
 fn invocation(id: CommandId, argument: Option<Argument>) -> Invocation {
@@ -322,15 +338,18 @@ fn reader_window_commands_preserve_page_and_focus_across_fullscreen() {
         "a fullscreen window is not maximized"
     );
     assert!(run(&mut window, maximize));
+    settle(&mut app, &mut window);
     assert!(!fullscreen(&mut window));
     assert!(maximized.get());
     assert_eq!(checked(&mut window, CommandId::MaximizeWindow), Some(true));
-    // From fullscreen over an unmaximized window it maximizes too.
+    // From fullscreen over an unmaximized window it maximizes too, once the
+    // platform has left fullscreen.
     assert!(run(&mut window, maximize));
     assert!(!maximized.get());
     assert!(run(&mut window, enter));
     assert!(run(&mut window, maximize));
     assert!(!fullscreen(&mut window));
+    settle(&mut app, &mut window);
     assert!(maximized.get());
     assert_eq!(reading(&window), page);
     assert_eq!(keyboard(&mut window), "page");
@@ -393,11 +412,20 @@ fn focus_main_view_returns_the_keyboard_to_the_page_without_moving_it() {
     assert!(!window.read(|view, _| view.page_list.open));
     assert_eq!(reading(&window), page);
 
-    // A remembered place that is gone is not given back.
+    // A remembered panel that is no longer on screen is not given back.
+    let slider = |mode| invocation(CommandId::TogglePageSlider, Some(Argument::Toggle(mode)));
     window.update(|view, window, cx| view.page_slider.focus.focus(window, cx));
     assert!(run(&mut window, focus));
-    window.update(|view, _, _| view.focus_return = None);
+    assert!(run(&mut window, slider(ToggleMode::Off)));
     assert!(run(&mut window, focus));
+    assert_eq!(keyboard(&mut window), "page");
+    assert!(run(&mut window, slider(ToggleMode::On)));
+    // Neither is the panel the command itself closed.
+    window.update(|view, window, cx| view.page_list.focus(window, cx));
+    assert!(run(&mut window, keep(true, true)));
+    assert_eq!(keyboard(&mut window), "page");
+    assert!(!window.read(|view, _| view.page_list.open));
+    assert!(run(&mut window, keep(true, true)));
     assert_eq!(keyboard(&mut window), "page");
 
     // The palette runs it for the window it was opened from, and the page
@@ -420,7 +448,7 @@ fn the_palette_runs_the_window_commands_and_hands_close_to_the_application() {
     let ran = Rc::new(RefCell::new(Vec::new()));
     app.update(|cx| install_command_host(Application(Rc::clone(&ran)), cx));
     let (mut window, maximized) = open(&mut app);
-    // Every one is listed as available, fullscreen with its reason after it.
+    // Every one is listed as available.
     for (query, id) in [
         ("ToggleFullScreen", CommandId::Fullscreen),
         ("SetFullScreen", CommandId::Fullscreen),
@@ -428,37 +456,49 @@ fn the_palette_runs_the_window_commands_and_hands_close_to_the_application() {
         ("FocusMainView", CommandId::FocusReader),
         ("CloseApplication", CommandId::CloseApplication),
     ] {
-        window.simulate_keystroke("ctrl-shift-p");
-        window.simulate_input(query);
-        window.draw();
-        let row = window.read(|view, _| view.palette_rows().0[0].clone());
+        let row = top(&mut window, query);
         assert_eq!(row.id, id, "{query}");
         assert_eq!(row.availability, Ok(()), "{query}");
-        assert_ne!(
-            row.availability,
-            Err(Unavailable::NotYet),
-            "{query} has no owner"
-        );
         window.simulate_keystroke("escape");
     }
 
-    // Fullscreen from the palette shows as checked.
-    window.simulate_keystroke("ctrl-shift-p");
-    window.simulate_input("ToggleFullScreen");
-    window.draw();
+    // A NeeView name that fixes the argument is judged and run with it.
+    let already = Err(Unavailable::Disabled(
+        DisabledReason::AlreadyInFullscreenState,
+    ));
+    let set = top(&mut window, "SetFullScreen");
+    assert_eq!((set.availability, set.checked), (Ok(()), Some(false)));
+    window.simulate_keystroke("escape");
+    let cancel = top(&mut window, "CancelFullScreen");
+    assert_eq!((cancel.availability, cancel.checked), (already, Some(true)));
     window.simulate_keystroke("enter");
-    app.run_until_parked();
+    assert!(window.read(|view, _| view.palette_open()), "refused");
+    assert!(!fullscreen(&mut window));
+    window.simulate_keystroke("escape");
+    top(&mut window, "SetFullScreen");
+    window.simulate_keystroke("enter");
     assert!(fullscreen(&mut window));
-    window.simulate_keystroke("ctrl-shift-p");
-    window.simulate_input("ToggleFullScreen");
-    window.draw();
-    let row = window.read(|view, _| view.palette_rows().0[0].clone());
+    let set = top(&mut window, "SetFullScreen");
+    assert_eq!((set.availability, set.checked), (already, Some(true)));
+    window.simulate_keystroke("enter");
+    assert!(window.read(|view, _| view.palette_open()), "refused");
+    assert!(fullscreen(&mut window));
+    window.simulate_keystroke("escape");
+    let cancel = top(&mut window, "CancelFullScreen");
+    assert_eq!((cancel.availability, cancel.checked), (Ok(()), Some(false)));
+    window.simulate_keystroke("enter");
+    assert!(!fullscreen(&mut window));
+
+    // Fullscreen by its title toggles, and shows as checked.
+    top(&mut window, "ToggleFullScreen");
+    window.simulate_keystroke("enter");
+    assert!(fullscreen(&mut window));
+    let row = top(&mut window, "ToggleFullScreen");
     assert_eq!(row.checked, Some(true));
     window.simulate_keystroke("escape");
-    window.simulate_keystroke("ctrl-shift-p");
-    window.simulate_input("ToggleWindowMaximize");
-    window.draw();
+    top(&mut window, "ToggleWindowMaximize");
     window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
     assert!(maximized.get());
     assert!(!fullscreen(&mut window));
 
@@ -495,4 +535,53 @@ fn close_without_a_host_does_nothing_and_a_turn_in_flight_is_unsettled() {
     });
     settle(&mut app, &mut window);
     assert!(window.read(|view, _| view.settled()));
+}
+
+#[test]
+fn escape_yields_to_the_keymap_a_text_field_and_modifiers() {
+    use lt_command::Preset;
+    use lt_input::{Assignment, InputRouter, Overrides, Slot};
+
+    // A user who binds Escape to a command keeps it in fullscreen.
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(
+        Slot {
+            command: CommandId::NextPage,
+            variant: 0,
+        },
+        vec![Assignment {
+            trigger: "Escape".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    let options = ReaderOptions {
+        input: InputRouter::new(lt_command::InputSettings::default(), &overrides).unwrap(),
+        ..ReaderOptions::default()
+    };
+    let mut app = TestApp::new();
+    let (mut window, _) = open_with(&mut app, options);
+    assert!(run(&mut window, toggle(ToggleMode::On)));
+    window.simulate_keystroke("escape");
+    settle(&mut app, &mut window);
+    assert!(fullscreen(&mut window), "the user's binding took Escape");
+    assert_eq!(reading(&window).0, [1]);
+
+    // A text field has Escape, and a modified one is not Escape.
+    let field = window.update(|view, window, cx| {
+        let field = cx.focus_handle();
+        view.track_text_input(field.clone());
+        field.focus(window, cx);
+        field
+    });
+    window.simulate_keystroke("escape");
+    assert!(fullscreen(&mut window), "a text field has Escape");
+    window.update(|view, window, cx| view.focus.focus(window, cx));
+    drop(field);
+    let mut plain = TestApp::new();
+    let (mut other, _) = open(&mut plain);
+    assert!(run(&mut other, toggle(ToggleMode::On)));
+    other.simulate_keystroke("shift-escape");
+    assert!(fullscreen(&mut other), "Shift+Escape is not Escape");
+    other.simulate_keystroke("escape");
+    assert!(!fullscreen(&mut other));
 }
