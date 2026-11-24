@@ -139,15 +139,19 @@ impl Source {
                         }
                     }
                     let argument = hole.trim().strip_prefix("nameof(")?.strip_suffix(')')?;
-                    let name = argument.trim().rsplit('.').next()?;
-                    let identifier = !name.is_empty()
-                        && !name.starts_with(|c: char| c.is_ascii_digit())
-                        && name.chars().all(|c| c.is_alphanumeric() || c == '_');
-                    if !identifier {
+                    let name = argument.trim();
+                    let identifier = |part: &str| {
+                        !part.is_empty()
+                            && !part.starts_with(|c: char| c.is_ascii_digit())
+                            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    };
+                    if !name.split('.').all(identifier) {
                         return None;
                     }
+                    let name = name.rsplit('.').next()?;
                     value.push_str(name);
                 }
+                '}' => return None,
                 other => literal.push(other),
             }
         }
@@ -564,6 +568,9 @@ mod tests {
         for text in [
             r#"$"{other}""#,
             r#"$"{nameof(1x)}""#,
+            r#"$"{nameof(a + b.C)}""#,
+            r#"$"{nameof(A..B)}""#,
+            r#"$"x}""#,
             r#"$"{nameof()}""#,
             r#"$"{nameof(A}""#,
             r#"$"\q""#,

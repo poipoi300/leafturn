@@ -841,7 +841,7 @@ note = "Registration of the URL scheme is per platform; the argument form is acc
 #
 #   row                                         tier  because
 #   Archive.Zip.IsFileWriteAccessEnabled        P0    Phase 1 is read-only, default off
-#   (new) archive.ZipArchive.WriteAccess        P2    in-place ZIP delete and rename
+#   (new) archive.ZipArchive.WriteAccess        P2    in-place ZIP entry deletion
 #   (new) mode.PageContent.AnimatedStill        P0    the first frame is the baseline
 #   Image.Standard.IsAnimated{Gif,Png,Webp}     P1    playback arrives with animation
 #   Image.Standard.SupportFileTypes             P1    the import converts a pre-46 list
@@ -855,7 +855,7 @@ note = "Registration of the URL scheme is per platform; the argument form is acc
 [[extra_rows]]
 id = "archive.ZipArchive.WriteAccess"
 source = "NeeView/Archiver/ZipArchive.cs"
-expected = "With `Config.Archive.Zip.IsFileWriteAccessEnabled` on, the entries of a ZIP file that is opened as a book can be deleted and renamed in place (`ZipArchive.CanDelete` and `CanRename` are false for a nested archive). Leafturn stages a sibling archive, verifies it, re-checks the source revision and replaces the original atomically with a recovery copy (PLAN §4.5)."
+expected = "With `Config.Archive.Zip.IsFileWriteAccessEnabled` on, the entries of a ZIP file that is opened as a book can be deleted in place, provided `Config.System.IsFileWriteAccessEnabled` is on too (`ZipArchive.CanDelete` is false for a nested archive, and 46.3 compiles its rename out). Leafturn stages a sibling archive, verifies it, re-checks the source revision and replaces the original atomically with a recovery copy (PLAN §4.5)."
 [extra_rows.defaults]
 write_access_default = false
 
@@ -880,6 +880,7 @@ tests = [
     "test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect",
     "test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts",
 ]
+input_accepted = true
 behaviour_matches = true
 note = "The fixture's GIF and WebP carry a second, green frame, and the page decodes to the red and blue first frame."
 
@@ -888,7 +889,7 @@ ids = ["cfg.Archive.Zip.IsFileWriteAccessEnabled"]
 owner = "lt-settings"
 tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
 behaviour_matches = true
-expected = "`Config.Archive.Zip.IsFileWriteAccessEnabled` (bool) keeps NeeView's default `false`, and Phase 1 cannot turn it on: Leafturn's native settings has no key for it, so a `settings.toml` that carries one is reported as unknown and ignored, and the sparse writer never emits it. A value imported from UserSetting.json is staged and not applied. Writing to a ZIP is `archive.ZipArchive.WriteAccess` (Phase 3)."
+expected = "`Config.Archive.Zip.IsFileWriteAccessEnabled` (bool) keeps NeeView's default `false`, and Phase 1 cannot turn it on: Leafturn's native settings has no key for it, so a `settings.toml` that carries one is refused with an unknown-key report and never applied, and the sparse writer never emits it. A value imported from UserSetting.json is staged and not applied. Writing to a ZIP is `archive.ZipArchive.WriteAccess` (Phase 3)."
 
 [[rules]]
 ids = [
@@ -915,7 +916,7 @@ ids = ["cfg.Performance.IsPreExtractToMemory"]
 tier = "P3"
 owner = "lt-settings"
 tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
-expected = "`Config.Performance.IsPreExtractToMemory` is a retired no-op: 46.3 returns `true`, ignores the setter and neither reads nor writes it in UserSetting.json, so only a script could reach it. Leafturn declines it. The import reports it as ignored by upstream, native settings reports a `[Performance]` key of that name as retired, and the script map is not carried over (#9)."
+expected = "`Config.Performance.IsPreExtractToMemory` is a retired no-op: 46.3 returns `true`, ignores the setter and neither reads nor writes it in UserSetting.json, so only a script could reach it. Leafturn declines it. The import reports it as ignored by upstream, native settings refuses a `[Performance]` key of that name with a retired-key report, and the script map is not carried over (#9)."
 
 [[rules]]
 ids = ["cfg.View.ViewOrigin"]
@@ -937,14 +938,14 @@ ids = ["cfg.View.AutoRotate", "cfg.View.BaseScale"]
 tier = "P3"
 owner = "lt-settings"
 tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
-note = "46.3 keeps it only as a script alias of the current book's value in `BookSetting`. Leafturn declines the alias: the import reports it as ignored by upstream, native settings reports a `[View]` key of that name as retired, and the live setting is the `cfg.BookSetting` row of the same name. The scripts that used the alias do not ship (#9)."
+note = "46.3 keeps it only as a script alias of the current book's value in `BookSetting`. Leafturn declines the alias: the import reports it as ignored by upstream, native settings refuses a `[View]` key of that name with a retired-key report, and the live setting is the `cfg.BookSetting` row of the same name. The scripts that used the alias do not ship (#9)."
 
 [[rules]]
 ids = ["cfg.View.IsLimitMove", "cfg.View.IsMoveLockStart"]
 owner = "lt-settings"
 tests = ["test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts"]
 behaviour_matches = true
-note = "Its setter is empty, so 46.3 discards the value. Leafturn's native settings does the same: a `[View]` key of that name is reported as retired and neither applied nor rewritten, and `View.MovementConstraint` is the live setting. The import reports it as legacy and not migrated, which is the upstream outcome; nothing is left for the converters of #6."
+note = "Its setter is empty, so 46.3 discards the value. Leafturn's native settings does the same: a `[View]` key of that name is refused with a retired-key report, so it is never applied and the file is not rewritten, and `View.MovementConstraint` is the live setting. The import reports it as legacy and not migrated, which is the upstream outcome; nothing is left for the converters of #6."
 
 # --- evidence -------------------------------------------------------------
 [[rules]]

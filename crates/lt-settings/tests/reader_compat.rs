@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use lt_core::pan_zoom::MovementConstraint;
 use lt_settings::native::{
-    DecodeError, LoadError, LoadOutcome, NativeSettings, SettingIssue, SettingsFile,
+    DecodeError, LoadError, LoadOutcome, NativeSettings, SaveError, SettingIssue, SettingsFile,
     UnreadableSettings,
 };
 use lt_settings::neeview::dry_run;
@@ -52,7 +52,12 @@ fn retired(path: &str) -> String {
 
 /// The import's dry run of a `UserSetting.json` that holds `config`.
 fn imported(config: &Value) -> lt_settings::neeview::ImportPlan {
-    let document = json!({ "Format": "NeeView/46.3.0", "Config": config });
+    imported_from("NeeView/46.3.0", config)
+}
+
+/// The same, for a file written by an older NeeView, so its version steps run.
+fn imported_from(format: &str, config: &Value) -> lt_settings::neeview::ImportPlan {
+    let document = json!({ "Format": format, "Config": config });
     let files = BTreeMap::from([(
         "UserSetting.json".to_owned(),
         serde_json::to_vec(&document).unwrap(),
@@ -171,6 +176,27 @@ fn reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts() {
         );
     }
     assert!(plan.settings.values.is_empty());
+    let older = imported_from(
+        "NeeView/45.0.0",
+        &json!({ "View": { "IsLimitMove": false, "IsMoveLockStart": true } }),
+    );
+    for path in ["View.IsLimitMove", "View.IsMoveLockStart"] {
+        assert_eq!(
+            reported(&older, path),
+            Some(Why::LegacyNotMigrated),
+            "{path}"
+        );
+    }
+    // Version steps stage other defaults of an old file, but nothing for these keys.
+    assert!(
+        older
+            .settings
+            .values
+            .keys()
+            .all(|key| !key.starts_with("View.")),
+        "{:?}",
+        older.settings.values
+    );
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.toml");
     std::fs::write(
@@ -186,6 +212,23 @@ fn reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts() {
         NativeSettings::default().view_transforms.movement,
         MovementConstraint::LockUntilResized
     );
+    // The refused file stays as it is, and a save of the live settings omits both keys.
+    let refusing = format!("schema_version = 1\n[View]\n{VIEW_SOURCE}IsLimitMove = true\n");
+    std::fs::write(&path, &refusing).unwrap();
+    assert!(matches!(
+        SettingsFile::new(&path).save(&live),
+        Err(SaveError::Unreadable(_))
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), refusing);
+    let mut snapped = NativeSettings::default();
+    snapped.view_transforms.movement = MovementConstraint::Snap;
+    let view = saved(&snapped)
+        .get("View")
+        .and_then(|view| view.as_table())
+        .cloned()
+        .unwrap();
+    assert!(!view.contains_key("IsLimitMove") && !view.contains_key("IsMoveLockStart"));
+    assert_eq!(view["MovementConstraint"].as_str(), Some("Snap"));
 
     // Contract 3, never serialised and reachable only from scripts: the schema
     // says neither read nor written, native settings reports the key as

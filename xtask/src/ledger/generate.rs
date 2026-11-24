@@ -465,8 +465,9 @@ fn config_draft(node: &Node) -> Option<Draft> {
         }
         (JsonAccess::Rw, None) => {
             format!(
-                "`Config.{path}` ({}) round-trips through UserSetting.json, the settings UI and `nv.Config`{shown}.",
-                property.ty
+                "`Config.{path}` ({}) {}{shown}.",
+                property.ty,
+                super::seed::UPSTREAM_ROUND_TRIP
             )
         }
     };

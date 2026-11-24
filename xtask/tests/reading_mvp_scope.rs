@@ -13,6 +13,9 @@ use xtask::ledger::validate::Workspace;
 const COMPAT_TEST: &str =
     "test:lt-settings::reader_defaults_and_legacy_fields_keep_distinct_persistence_contracts";
 
+const DECODE_TEST: &str =
+    "test:lt-format-host::baseline_stills_open_with_bounded_correct_orientation_and_aspect";
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -33,6 +36,8 @@ struct Disposition {
     pending: Option<&'static str>,
     /// Whether the persistence-contract test is credited to the row.
     credited: bool,
+    /// Whether the row's entry point accepts the input its tests give it.
+    accepted: bool,
     /// Whether a test demonstrates the row's whole expectation.
     matches: bool,
     /// What the expectation must name: the milestone, the issue or the successor.
@@ -44,6 +49,7 @@ const fn row(
     tier: Tier,
     pending: Option<&'static str>,
     credited: bool,
+    accepted: bool,
     matches: bool,
     names: &'static [&'static str],
 ) -> Disposition {
@@ -52,6 +58,7 @@ const fn row(
         tier,
         pending,
         credited,
+        accepted,
         matches,
         names,
     }
@@ -64,6 +71,7 @@ const DISPOSITIONS: [Disposition; 16] = [
         Tier::P0,
         None,
         true,
+        false,
         true,
         &["`false`", "archive.ZipArchive.WriteAccess"],
     ),
@@ -73,6 +81,7 @@ const DISPOSITIONS: [Disposition; 16] = [
         None,
         true,
         true,
+        true,
         &["first frame"],
     ),
     row(
@@ -80,6 +89,7 @@ const DISPOSITIONS: [Disposition; 16] = [
         Tier::P0,
         None,
         true,
+        false,
         true,
         &["MovementConstraint"],
     ),
@@ -88,6 +98,7 @@ const DISPOSITIONS: [Disposition; 16] = [
         Tier::P0,
         None,
         true,
+        false,
         true,
         &["MovementConstraint"],
     ),
@@ -98,12 +109,14 @@ const DISPOSITIONS: [Disposition; 16] = [
         Some("phase-2"),
         false,
         false,
+        false,
         &["Phase 2", "AnimatedStill"],
     ),
     row(
         "cfg.Image.Standard.IsAnimatedPngEnabled",
         Tier::P1,
         Some("phase-2"),
+        false,
         false,
         false,
         &["Phase 2", "AnimatedStill"],
@@ -114,12 +127,14 @@ const DISPOSITIONS: [Disposition; 16] = [
         Some("phase-2"),
         false,
         false,
+        false,
         &["Phase 2", "AnimatedStill"],
     ),
     row(
         "cfg.Performance.PreExtractSolidSize",
         Tier::P1,
         Some("phase-2"),
+        false,
         false,
         false,
         &["7z and RAR", "Phase 2"],
@@ -130,12 +145,14 @@ const DISPOSITIONS: [Disposition; 16] = [
         Some("phase-2"),
         false,
         false,
+        false,
         &["#6", "SupportFileTypesAdd"],
     ),
     row(
         "cfg.View.ViewOrigin",
         Tier::P1,
         Some("phase-2"),
+        false,
         false,
         false,
         &["#6", "ViewHorizontalOrigin"],
@@ -146,12 +163,14 @@ const DISPOSITIONS: [Disposition; 16] = [
         Some("phase-2"),
         false,
         false,
+        false,
         &["#6", "ViewHorizontalOrigin"],
     ),
     row(
         "cfg.View.MainViewMergin",
         Tier::P1,
         Some("phase-2"),
+        false,
         false,
         false,
         &["#6", "MainViewMargin"],
@@ -163,6 +182,7 @@ const DISPOSITIONS: [Disposition; 16] = [
         Some("phase-3"),
         false,
         false,
+        false,
         &["PLAN §4.5"],
     ),
     // Declined: script-only aliases and a retired no-op, with the script runtime in #9.
@@ -172,6 +192,7 @@ const DISPOSITIONS: [Disposition; 16] = [
         None,
         true,
         false,
+        false,
         &["#9"],
     ),
     row(
@@ -180,6 +201,7 @@ const DISPOSITIONS: [Disposition; 16] = [
         None,
         true,
         false,
+        false,
         &["#9", "cfg.BookSetting"],
     ),
     row(
@@ -187,6 +209,7 @@ const DISPOSITIONS: [Disposition; 16] = [
         Tier::P3,
         None,
         true,
+        false,
         false,
         &["#9", "cfg.BookSetting"],
     ),
@@ -215,9 +238,10 @@ fn reading_mvp_scope_dispositions_are_explicit() {
             "{id}: the persistence-contract test is credited to the rows it demonstrates and no others"
         );
         assert_eq!(row.status.behaviour_matches, disposition.matches, "{id}");
+        assert_eq!(row.status.input_accepted, disposition.accepted, "{id}");
         assert!(
-            !row.status.input_accepted && row.status.verified_on_platform.is_empty(),
-            "{id}: no entry point or lane is claimed that the test does not exercise"
+            row.status.verified_on_platform.is_empty(),
+            "{id}: no lane is claimed without a trace"
         );
         for name in disposition.names {
             assert!(
@@ -239,6 +263,12 @@ fn reading_mvp_scope_dispositions_are_explicit() {
             );
         }
     }
+    let still = find(&ledger, "mode.PageContent.AnimatedStill");
+    assert!(
+        still.tests.iter().any(|test| test == DECODE_TEST),
+        "{:?}",
+        still.tests
+    );
     // Every named row is settled, and the persistence-contract test is credited
     // to nothing else.
     let credited: Vec<&str> = ledger
