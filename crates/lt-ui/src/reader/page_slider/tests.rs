@@ -239,6 +239,16 @@ fn page_slider_maps_endpoints_and_jumps_in_both_reading_directions() {
         // Left and right follow the screen; Home and End name the book's ends.
         key(&mut window, "end");
         assert_eq!(thumb(&window), Some(8));
+        press(&mut window, middle);
+        key(&mut window, "right");
+        let (rightward, leftward) = if order == ReadOrder::LeftToRight {
+            (5, 3)
+        } else {
+            (3, 5)
+        };
+        window.read(|view, _| assert_eq!(indices(view), [rightward], "{order:?}"));
+        key(&mut window, "left left");
+        window.read(|view, _| assert_eq!(indices(view), [leftward], "{order:?}"));
         key(&mut window, "home right");
         let after_right = if order == ReadOrder::LeftToRight {
             1
@@ -665,13 +675,10 @@ fn a_closure_loader_decodes_only_the_last_scrub_of_a_burst() {
     decodes.lock().unwrap().clear();
     window.update(|view, window, cx| {
         view.scrub_to(2, window, cx);
-        // A page mode change between jumps still applies.
-        let toggle = KeyDownEvent {
-            keystroke: Keystroke::parse("s").unwrap(),
-            is_held: false,
-            prefer_character_input: false,
-        };
-        view.key_down(&toggle, window, cx);
+        // A page mode change restarts from the page the jumps before it
+        // reached, so that page decodes. The jumps after it decode only
+        // where they land.
+        view.key_down(&keystroke("s"), window, cx);
         view.scrub_to(4, window, cx);
         view.scrub_to(6, window, cx);
     });
@@ -680,7 +687,30 @@ fn a_closure_loader_decodes_only_the_last_scrub_of_a_burst() {
         assert_eq!(indices(view), [7, 6]);
         assert_eq!(view.completed_intent, view.intent);
     });
-    assert_eq!(*decodes.lock().unwrap(), [6, 7]);
+    assert_eq!(*decodes.lock().unwrap(), [2, 6, 7]);
+
+    // A jump outside the book leaves the reader where the batch had taken it.
+    decodes.lock().unwrap().clear();
+    window.update(|view, window, cx| {
+        view.scrub_to(4, window, cx);
+        assert!(view.dispatch_jump(jump(99), window, cx));
+    });
+    window.read(|view, _| assert_eq!(indices(view), [5, 4]));
+    assert_eq!(*decodes.lock().unwrap(), [4, 5]);
+
+    // The slider can take the reader back to the page on screen while
+    // another command is still taking it elsewhere.
+    window.update(|view, window, cx| {
+        let before = view.intent;
+        assert!(view.dispatch_jump(jump(8), window, cx));
+        view.scrub_to(4, window, cx);
+        assert_eq!(view.intent, before + 2);
+        assert_eq!(view.slider_position().map(|(_, index)| index), Some(4));
+        // Once it goes there, asking again queues nothing.
+        view.scrub_to(4, window, cx);
+        assert_eq!(view.intent, before + 2);
+    });
+    window.read(|view, _| assert_eq!(indices(view), [5, 4]));
 
     // A frame that answers a command a later one replaces is not shown, but
     // the end of the book it reached is still reported.
@@ -720,7 +750,7 @@ fn a_closure_loader_decodes_only_the_last_scrub_of_a_burst() {
             detail_error: None,
         };
         view.apply(Ok(stale), window, cx);
-        assert_eq!(indices(view), [7, 6]);
+        assert_eq!(indices(view), [5, 4]);
         assert_eq!(
             view.notice.as_ref().map(|notice| notice.text),
             Some("Last page")

@@ -819,49 +819,45 @@ impl ReaderView {
                     while let Ok(command) = input.try_recv() {
                         batch.push(command);
                     }
-                    // The last jump decides where the reader lands, so what
-                    // queued before it decodes nothing. A sort or a page mode
-                    // change there still applies.
-                    let landing = batch
-                        .iter()
-                        .rposition(|queued| matches!(queued.command, Command::Jump(..)))
-                        .unwrap_or(0);
-                    let mut changed = false;
-                    for (position, command) in batch.into_iter().enumerate() {
-                        if position < landing {
-                            if matches!(command.command, Command::Sort(_) | Command::TogglePageMode)
-                                && let Some(next) = loader.command(frame, anchor, command.command)
-                            {
-                                anchor = next;
-                                changed = true;
-                            }
-                            continue;
-                        }
+                    // The reader shows only where the batch ends, so a frame
+                    // is loaded only when a turn or a page mode change needs
+                    // the one before it, and at the end. A burst of jumps
+                    // decodes only where it lands.
+                    let mut moved = false;
+                    let mut edge = None;
+                    let mut answers = 0;
+                    for Navigation { intent, command } in batch {
+                        answers = intent;
                         // Every step uses the result of the previous command. This
                         // matters when a shift or a direction change regroups a spread.
-                        let mut loaded =
-                            if let Some(next) = loader.command(frame, anchor, command.command) {
-                                anchor = next;
-                                loader.load(anchor)
-                            } else if std::mem::take(&mut changed) {
-                                loader.load(anchor)
-                            } else {
-                                // Nothing moved. The frame it is on answers the command,
-                                // with the pages it already decoded.
-                                let mut loaded = last.clone();
-                                loaded.edge = match command.command {
-                                    Command::Turn(turn, _) => Some(turn),
-                                    _ => None,
-                                };
-                                loaded
-                            };
-                        changed = false;
-                        loaded.answers = Some(command.intent);
-                        frame = loaded.frame;
-                        last = loaded.clone();
-                        if completed.send(Ok(loaded)).await.is_err() {
-                            return;
+                        if moved && matches!(command, Command::Turn(..) | Command::TogglePageMode) {
+                            last = loader.load(anchor);
+                            frame = last.frame;
+                            moved = false;
                         }
+                        match (loader.command(frame, anchor, command), command) {
+                            (Some(next), _) => {
+                                anchor = next;
+                                moved = true;
+                                edge = None;
+                            }
+                            (None, Command::Turn(turn, _)) => edge = Some(turn),
+                            (None, _) => {}
+                        }
+                    }
+                    // Nothing moved since the last frame: that frame answers,
+                    // with the pages it already decoded.
+                    let mut loaded = if moved {
+                        loader.load(anchor)
+                    } else {
+                        last.clone()
+                    };
+                    loaded.edge = edge;
+                    loaded.answers = Some(answers);
+                    frame = loaded.frame;
+                    last = loaded.clone();
+                    if completed.send(Ok(loaded)).await.is_err() {
+                        return;
                     }
                 }
             },
@@ -924,9 +920,10 @@ impl ReaderView {
         .detach();
         // A button released while another window had focus never reaches this
         // one, so losing focus forgets every button.
-        cx.observe_window_activation(window, |view: &mut Self, window, _| {
+        cx.observe_window_activation(window, |view: &mut Self, window, cx| {
             if !window.is_window_active() {
                 view.input.reset();
+                view.end_drag(cx);
             }
         })
         .detach();
@@ -1792,6 +1789,7 @@ impl Render for ReaderView {
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_move(cx.listener(Self::slider_dragged))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::slider_released))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::slider_released))
             .on_drop(cx.listener(|_, dropped: &gpui_kit::ExternalPaths, _, cx| {
                 cx.emit(PathsDropped(dropped.paths().to_vec()));
             }));

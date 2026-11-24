@@ -1171,12 +1171,12 @@ tests = [
     "test:lt-ui::rapid_page_scrubbing_publishes_only_the_committed_revision",
     "test:lt-ui::page_slider_colours_come_from_theme_tokens_and_meet_wcag",
 ]
-note = "The slider is a bar below the canvas, shown by default as `Slider.IsEnabled` is, with the page number at its right as the default `SliderIndexLayout` places it. It follows the default `SyncBookReadDirection`, so a right-to-left book starts at the right end, and it stands on the first page of a spread as NeeView's slider value does. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`; the thumb shows the page asked for while the canvas keeps its last frame. The remaining `Slider` settings and the Windows reference replay are pending."
+note = "The slider is a bar below the canvas, shown by default as `Slider.IsEnabled` is, with the page number at its right as the default `SliderIndexLayout` places it. It follows the default `SyncBookReadDirection`, so a right-to-left book starts at the right end, and it stands on the first page of a spread as NeeView's slider value does. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`; the thumb shows the page asked for while the canvas keeps its last frame. The remaining `Slider` settings (#126) and the Windows reference replay are pending."
 
 [[rules]]
 ids = ["cmd.ToggleVisiblePageSlider"]
 tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions"]
-note = "The command shows, hides or toggles the slider, reports its checked state to the registry and returns the keyboard to the page when it hides a focused slider. Its state is not saved yet. The Windows reference replay remains pending."
+note = "The command shows, hides or toggles the slider, reports its checked state to the registry and returns the keyboard to the page when it hides a focused slider. Its state is not saved yet (#126). The Windows reference replay remains pending."
 
 [[rules]]
 ids = ["cfg.BookSetting.SortMode"]

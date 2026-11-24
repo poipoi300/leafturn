@@ -226,13 +226,25 @@ impl ReaderView {
         Some((scale, index.min(scale.last)))
     }
 
-    /// Asks for page `index` through `page.jump`, unless the thumb is
-    /// already there.
-    pub(super) fn scrub_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether asking for `index` changes where the reader lands: the book
+    /// has a frame, and `index` is not where the last command goes. While
+    /// another command is in flight, the page on screen is not that place.
+    fn slider_moves_to(&self, index: usize) -> bool {
         let Some((_, current)) = self.slider_position() else {
-            return;
+            return false;
         };
-        if index == current {
+        let settled = self.completed_intent >= self.intent
+            || self
+                .page_slider
+                .pending
+                .is_some_and(|pending| pending.intent == self.intent);
+        index != current || !settled
+    }
+
+    /// Asks for page `index` through `page.jump`, unless the reader is
+    /// already going there.
+    pub(super) fn scrub_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.slider_moves_to(index) {
             return;
         }
         // The occurrence keeps a jump queued behind a sort on the page the
@@ -253,7 +265,7 @@ impl ReaderView {
 
     /// Runs `page.first` or `page.last`, whose page the thumb shows at once.
     fn scrub_to_end(&mut self, command: CommandId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((scale, current)) = self.slider_position() else {
+        let Some((scale, _)) = self.slider_position() else {
             return;
         };
         let index = if command == CommandId::FirstPage {
@@ -261,7 +273,7 @@ impl ReaderView {
         } else {
             scale.last
         };
-        if index == current {
+        if !self.slider_moves_to(index) {
             return;
         }
         let invocation = command
@@ -311,6 +323,7 @@ impl ReaderView {
         window.prevent_default();
         self.focus.focus(window, cx);
         self.page_slider.dragging = true;
+        cx.notify();
         self.scrub_at(event.position.x, window, cx);
         cx.stop_propagation();
     }
@@ -340,6 +353,11 @@ impl ReaderView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.end_drag(cx);
+    }
+
+    /// Ends a drag, also one whose release this window will not see.
+    pub(super) fn end_drag(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.page_slider.dragging) {
             cx.notify();
         }
@@ -360,7 +378,8 @@ impl ReaderView {
         let pages = match event.keystroke.key.as_str() {
             // Left and right follow the track on screen, so they swap with
             // the reading direction. The rest follow the value, as WAI-ARIA's
-            // slider and NeeView's SmartSlider do.
+            // slider pattern asks. NeeView's SmartSlider also reverses them,
+            // but its page slider never takes the keyboard focus.
             "right" => scale.rightward(),
             "left" => -scale.rightward(),
             "up" => 1,
