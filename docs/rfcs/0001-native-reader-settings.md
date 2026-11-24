@@ -21,6 +21,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `Background` | Canvas behind the pages | `leafturn-1-background-config` |
 | `Performance` | Whether a page with nothing to show gets a placeholder | `neeview-46.3-performance-config` |
 | `Notice` | How that placeholder looks | `neeview-46.3-notice-config` |
+| `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -173,3 +174,11 @@ The native settings tests exercise persisted defaults and recovery. NeeView
 `UserSetting.json` importer evidence continues to come from the existing
 fixtures. Full converter and real-profile coverage stays in
 [#6](https://github.com/poipoi300/leafturn/issues/6).
+
+[#37](https://github.com/poipoi300/leafturn/issues/37) adds the optional `History`
+table with NeeView's `IsSaveHistory`, default `true`. It controls the
+reading journal of [RFC 0025](0025-library-db.md): off, nothing new is
+written to the library, and memory already saved still resumes books. A change
+in the settings window applies at once and drops reports still waiting. The
+settings window offers it under opening books. The file still never holds the
+page a book was left on; that belongs to the library.

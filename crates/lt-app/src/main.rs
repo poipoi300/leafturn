@@ -31,7 +31,7 @@ use lt_raster::source::{LevelSprites, RegionSprites, TileRead, oriented_bgra};
 use lt_sched::still::{Bytes, Device, Limits, Work};
 use lt_ui::reader::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    LoadedPage, Quality, ReaderOptions, ReaderView, ScheduledBook, ThemeSource,
+    LoadedPage, Quality, ReaderOptions, ReaderView, ScheduledBook, Shown, StartPage, ThemeSource,
     probe::{ReaderProbe, ReaderProbeConfig},
 };
 
@@ -39,6 +39,7 @@ const MIB: u64 = 1 << 20;
 const STAGING_BYTES: u64 = 2 * MIB;
 
 mod book_open;
+mod remember;
 use book_open::ReaderLaunch;
 
 fn arguments() -> clap::Command {
@@ -57,6 +58,13 @@ fn arguments() -> clap::Command {
                 .value_name("PATH")
                 .value_parser(value_parser!(PathBuf))
                 .help("Read book, view and appearance settings from a native settings.toml and save edits to it"),
+        )
+        .arg(
+            Arg::new("library")
+                .long("library")
+                .value_name("PATH")
+                .value_parser(value_parser!(PathBuf))
+                .help("Remember where each book was left in this library database, and return there when it reopens"),
         )
         .arg(
             Arg::new("recursive")
@@ -371,6 +379,7 @@ fn extension_is(path: &Path, extension: &str) -> bool {
 fn run(path: PathBuf, launch: ReaderLaunch, probe: Option<Probing>) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
+    let library = launch.library();
     gpui_kit::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
@@ -409,6 +418,10 @@ fn run(path: PathBuf, launch: ReaderLaunch, probe: Option<Probing>) -> ExitCode 
                 .detach();
             }
         });
+    // The last window closing ends the run; the library writes what waits.
+    if let Some(library) = library {
+        library.flush();
+    }
     if failed.load(Ordering::Relaxed) {
         ExitCode::FAILURE
     } else {
@@ -483,9 +496,25 @@ struct ReaderBook {
     book: Book,
     policy: StillPolicy,
     provider: Arc<str>,
+    /// Where a remembered book reopens.
+    start: Option<StartPage>,
+    /// Where reading is reported, if the library is open.
+    journal: Option<lt_catalog::journal::JournalHandle>,
 }
 
 impl ScheduledBook for ReaderBook {
+    fn start(&self) -> Option<StartPage> {
+        self.start
+    }
+
+    fn shown(&mut self, shown: Shown<'_>) {
+        if let Some(journal) = &self.journal
+            && let Some(reading) = remember::reading(&self.book, &shown)
+        {
+            journal.record(reading);
+        }
+    }
+
     fn listing(&self) -> Option<Arc<dyn PageListing>> {
         Some(Arc::new(self.book.listing()))
     }
@@ -1023,6 +1052,8 @@ mod tests {
             book,
             policy,
             provider,
+            start: None,
+            journal: None,
         }
     }
 

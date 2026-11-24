@@ -44,7 +44,7 @@ mod viewport;
 
 pub use decode::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
-    Quality, ScheduledBook,
+    Quality, ScheduledBook, Shown, StartPage,
 };
 
 pub use lt_theme::{BackgroundMode, ThemeType};

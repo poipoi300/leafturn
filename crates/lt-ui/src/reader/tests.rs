@@ -8,7 +8,7 @@ use lt_core::{
     book_setting::ReadOrder,
     page_order::{PageGeneration, PageHandle, PageOrder},
     pyramid::{Pyramid, TileGrid},
-    spread::PagePortion,
+    spread::{Half, PagePortion},
 };
 use lt_raster::source::{Pattern, TestCard};
 use lt_theme::BackgroundMode;
@@ -976,13 +976,29 @@ impl PageListing for SortableTestListing {
     }
 }
 
+/// The frames a test book was told were on screen.
+type Reports = Arc<Mutex<Vec<(usize, Option<Half>)>>>;
+
 struct SortableTestBook {
     listing: SortableTestListing,
     pages: ScheduledTestBook,
     unavailable: Arc<AtomicBool>,
+    start: Option<StartPage>,
+    reported: Reports,
 }
 
 impl ScheduledBook for SortableTestBook {
+    fn start(&self) -> Option<StartPage> {
+        self.start
+    }
+
+    fn shown(&mut self, shown: Shown<'_>) {
+        self.reported
+            .lock()
+            .unwrap()
+            .push((shown.index, shown.half));
+    }
+
     fn listing(&self) -> Option<Arc<dyn PageListing>> {
         Some(Arc::new(self.listing.clone()))
     }
@@ -1025,6 +1041,16 @@ fn open_sortable_reader(
     book: BookSetting,
     unavailable: Arc<AtomicBool>,
 ) -> TestAppWindow<ReaderView> {
+    open_remembered_reader(app, book, unavailable, None, Arc::default())
+}
+
+fn open_remembered_reader(
+    app: &mut TestApp,
+    book: BookSetting,
+    unavailable: Arc<AtomicBool>,
+    start: Option<StartPage>,
+    reported: Reports,
+) -> TestAppWindow<ReaderView> {
     app.open_window(|window, cx| {
         ReaderView::with_scheduled_loader(
             "Scheduled sort".into(),
@@ -1047,6 +1073,8 @@ fn open_sortable_reader(
                         },
                         pages: ScheduledTestBook::default(),
                         unavailable,
+                        start,
+                        reported,
                     },
                 ))
             },
@@ -1054,6 +1082,61 @@ fn open_sortable_reader(
             cx,
         )
     })
+}
+
+#[test]
+fn a_reopened_book_starts_on_the_remembered_page_and_reports_what_settles() {
+    let mut app = TestApp::new();
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    // The remembered page is entry ordinal 2, which this book's FileName order
+    // puts second, so the reader maps the occurrence, not the number.
+    let mut window = open_remembered_reader(
+        &mut app,
+        BookSetting {
+            sort_mode: PageSortMode::FileName,
+            ..Default::default()
+        },
+        Arc::default(),
+        Some(StartPage {
+            index: 2,
+            half: None,
+        }),
+        Arc::clone(&reported),
+    );
+    window.read(|view, _| {
+        assert!(!view.loading);
+        assert_eq!(indices(view), [1]);
+    });
+    assert_eq!(reported.lock().unwrap().as_slice(), [(1, None)]);
+    window.simulate_keystroke("right");
+    window.read(|view, _| assert_eq!(indices(view), [2]));
+    assert_eq!(reported.lock().unwrap().as_slice(), [(1, None), (2, None)]);
+
+    // A remembered first entry is a resumed page, not a fresh open: entry
+    // ordinal 0 sorts to the end of this book's FileName order.
+    let window = open_remembered_reader(
+        &mut app,
+        BookSetting {
+            sort_mode: PageSortMode::FileName,
+            ..Default::default()
+        },
+        Arc::default(),
+        Some(StartPage {
+            index: 0,
+            half: None,
+        }),
+        Arc::default(),
+    );
+    window.read(|view, _| assert_eq!(indices(view), [2]));
+    let fresh = open_sortable_reader(
+        &mut app,
+        BookSetting {
+            sort_mode: PageSortMode::FileName,
+            ..Default::default()
+        },
+        Arc::default(),
+    );
+    fresh.read(|view, _| assert_eq!(indices(view), [0]));
 }
 
 #[test]

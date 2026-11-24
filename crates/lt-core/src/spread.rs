@@ -79,6 +79,32 @@ impl FrameAnchor {
     pub const fn with_index(self, index: usize) -> Self {
         Self { index, ..self }
     }
+
+    /// Returns to a remembered page, on the physical `half` that was showing
+    /// when the book closed. The half applies only where the page divides, and
+    /// its reading-order position follows the direction the book opens in now.
+    #[must_use]
+    pub const fn resume(index: usize, half: Option<Half>, order: ReadOrder) -> Self {
+        let rtl = matches!(order, ReadOrder::RightToLeft);
+        Self {
+            index,
+            second_half: match half {
+                Some(Half::Left) => rtl,
+                Some(Half::Right) => !rtl,
+                None => false,
+            },
+            turn: Turn::Next,
+        }
+    }
+}
+
+/// A physical side of a divided page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Half {
+    /// The left side.
+    Left,
+    /// The right side.
+    Right,
 }
 
 /// Portion of the oriented source shown by a placement.
@@ -93,6 +119,16 @@ pub enum PagePortion {
 }
 
 impl PagePortion {
+    /// The side of a divided page, or `None` for a whole page.
+    #[must_use]
+    pub const fn half(self) -> Option<Half> {
+        match self {
+            Self::Whole => None,
+            Self::Left => Some(Half::Left),
+            Self::Right => Some(Half::Right),
+        }
+    }
+
     /// Source rectangle in level-0 pixels, after image orientation.
     #[must_use]
     pub fn source_rect(self, width: u32, height: u32, config: FrameConfig) -> Rect {
@@ -203,6 +239,18 @@ impl PageFrame {
             Content::Whole(index) | Content::Half { index, .. } => index,
             Content::Pair { last, .. } => last,
         }
+    }
+
+    /// The page and physical half to remember for this frame. A facing pair
+    /// is remembered by its lowest ordinal, as NeeView remembers its first
+    /// page, and shows no half.
+    #[must_use]
+    pub fn remembered(self, order: ReadOrder) -> (usize, Option<Half>) {
+        let half = self
+            .placements(order)
+            .next()
+            .and_then(|placement| placement.portion.half());
+        (self.first(), half)
     }
 
     /// The anchor after a change of page mode or divide setting.

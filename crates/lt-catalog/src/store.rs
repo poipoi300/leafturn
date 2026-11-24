@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use lt_core::{book_setting::BookSetting, locator::PageLocator};
+use lt_core::{book_setting::BookSetting, locator::PageLocator, spread::Half};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +84,12 @@ pub struct ReadingMemory {
     pub shuffle: Option<Shuffle>,
     /// Saved occurrence. A nonempty page name without an occurrence is a name-only resume.
     pub occurrence: Option<SavedOccurrence>,
+    /// The physical half of a divided page that was showing. NeeView 46.3
+    /// stores only the page and reopens on its first part; an absent half is
+    /// a whole page, a page that was not divided or a record from before
+    /// halves were kept.
+    #[serde(default, with = "codec::displayed_half")]
+    pub half: Option<Half>,
 }
 
 impl ReadingMemory {
@@ -97,6 +103,7 @@ impl ReadingMemory {
                 seed: record.sort_seed,
             }),
             occurrence: None,
+            half: None,
         }
     }
 }

@@ -10,8 +10,8 @@ use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, Vert
 use lt_core::reading::PageEndAction;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use lt_settings::native::{
-    DecodeError, LoadError, LoadOutcome, NativeSettings, SaveError, SettingIssue, SettingsFile,
-    UnreadableSettings,
+    DecodeError, HistorySettings, LoadError, LoadOutcome, NativeSettings, SaveError, SettingIssue,
+    SettingsFile, UnreadableSettings,
 };
 use lt_theme::ThemeType;
 use toml::{Table, Value};
@@ -70,6 +70,9 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         background: lt_theme::BackgroundMode::Themed,
         loading_page_visible: true,
         loading_style: lt_core::notice::ShowMessageStyle::Normal,
+        history: HistorySettings {
+            is_save_history: false,
+        },
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -117,6 +120,12 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         policy["default_source"].as_str(),
         Some("neeview-46.3-book-setting-policy-config")
     );
+    let history = document["History"].as_table().unwrap();
+    assert_eq!(
+        history["default_source"].as_str(),
+        Some("neeview-46.3-history-config")
+    );
+    assert_eq!(history["IsSaveHistory"].as_bool(), Some(false));
     assert_eq!(current["SortMode"].as_str(), Some("FileName"));
     assert_eq!(current["IsSupportedWidePage"].as_bool(), Some(false));
     assert!(!current.contains_key("PageMode"));
