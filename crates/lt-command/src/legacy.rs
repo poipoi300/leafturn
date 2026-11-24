@@ -356,7 +356,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "OpenExplorer"
         | "OpenExternalApp"
         | "OpenExternalAppAs"
-        | "OpenOptionsWindow"
         | "OpenSettingFilesFolder"
         | "OpenVersionWindow"
         | "Paste"

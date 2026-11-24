@@ -71,6 +71,13 @@ height and fit width. Each explicit stretch command selects its preset even
 if the cycle excludes it. The native keyboard defaults are **0** for actual
 size, **F** for fit, **Z** for the cycle and **R** to reapply stretch.
 
+[#90](https://github.com/poipoi300/leafturn/issues/90) adds `app.settings`,
+which opens the settings window as NeeView's `OpenOptionsWindow` does.
+Upstream binds no key to it. Leafturn binds **Ctrl+,** (**Cmd+,** on macOS),
+the platform convention for an application's settings. Its default shortcut
+is spelled `Ctrl+OemComma`, NeeView's name for the key, because shortcut lists
+are comma-separated.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -121,6 +128,7 @@ size, **F** for fit, **Z** for the cycle and **R** to reapply stretch.
 | `window.maximize` | `ToggleWindowMaximize` |
 | `window.focus.reader` | `FocusMainView` |
 | `app.close` | `CloseApplication` |
+| `app.settings` | `OpenOptionsWindow` |
 | `panel.page-list.toggle` | `ToggleVisiblePageList` |
 | `panel.page-slider.toggle` | `ToggleVisiblePageSlider` |
 | `panel.history.toggle` | `ToggleVisibleHistoryList` |

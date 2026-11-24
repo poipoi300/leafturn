@@ -1,0 +1,864 @@
+//! The declarative catalogue of user-facing native settings.
+//!
+//! The settings window builds its pages, controls and search from these
+//! entries alone. An entry names its `settings.toml` path, which is NeeView
+//! 46.3's config path wherever the concept is unchanged, so one table gives
+//! the window its reads, validated writes, defaults and search by either name.
+//! Tests hold the catalogue to the native serde schema and the upstream one.
+
+use toml::Value;
+
+use super::{NativeSettings, SettingIssue, schema};
+
+/// A page of the settings window, in navigation order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Page {
+    /// Theme and canvas.
+    Appearance,
+    /// The template a book opens with.
+    Book,
+    /// Where each book value comes from when a book opens.
+    Opening,
+    /// Rotation, zoom, start position and motion.
+    View,
+}
+
+impl Page {
+    /// Every page, in navigation order.
+    pub const ALL: [Self; 4] = [Self::Appearance, Self::Book, Self::Opening, Self::View];
+
+    /// The page's navigation title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Book => "Book defaults",
+            Self::Opening => "Opening books",
+            Self::View => "View",
+        }
+    }
+
+    /// One sentence shown under the page title.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Appearance => "Colours of the reader and the canvas behind the pages.",
+            Self::Book => "The values a book opens with when its policy uses the default.",
+            Self::Opening => {
+                "Where each value comes from when a book opens. Restore uses what that book \
+                 last used, and Continue keeps the previous book's value."
+            }
+            Self::View => "Rotation, zoom, start position and motion, shared by every book.",
+        }
+    }
+
+    /// The page's settings, in display order.
+    pub fn settings(self) -> impl Iterator<Item = &'static Setting> {
+        SETTINGS.iter().filter(move |setting| setting.page == self)
+    }
+}
+
+/// One setting: where it lives, what it is called and how it is edited.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Setting {
+    /// `Table.Key` in `settings.toml`.
+    pub path: &'static str,
+    /// The page that shows it.
+    pub page: Page,
+    /// Leafturn's name for it.
+    pub label: &'static str,
+    /// What it does, in one sentence, or empty when the page summary says it.
+    pub description: &'static str,
+    /// The control that edits it.
+    pub control: Control,
+    /// NeeView 46.3's config path for the same setting, if it has one.
+    pub neeview: Option<&'static str>,
+}
+
+/// How a setting is edited.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    /// One of a fixed set of spellings.
+    Choice(&'static [Choice]),
+    /// On or off.
+    Toggle,
+    /// A number stepped within a range.
+    Number(Range),
+}
+
+/// One value of a choice and its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// The case-sensitive spelling in `settings.toml`.
+    pub value: &'static str,
+    /// Leafturn's name for it.
+    pub label: &'static str,
+}
+
+/// The values a number control steps through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Range {
+    /// Lowest value the control offers.
+    pub min: f64,
+    /// Highest value the control offers.
+    pub max: f64,
+    /// Distance between offered values.
+    pub step: f64,
+    /// How the value is shown.
+    pub unit: Unit,
+}
+
+/// How a number is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// Seconds, to two places.
+    Seconds,
+    /// Whole degrees, with zero shown as off.
+    Degrees,
+    /// A scale factor shown as a percentage.
+    Percent,
+    /// A plain ratio, to two places.
+    Ratio,
+}
+
+impl Range {
+    /// The offered value `steps` steps from `value`, kept in range. A value
+    /// between offered values first moves to one of them.
+    #[must_use]
+    pub fn step(self, value: f64, steps: i32) -> f64 {
+        let offset = ((value - self.min) / self.step).round() + f64::from(steps);
+        let stepped = self.min + offset * self.step;
+        // Round to the step's decimal places, so 7 × 0.05 is 0.35 and saves
+        // as 0.35 rather than 0.35000000000000003.
+        let places = (0..6)
+            .find(|places| {
+                let scaled = self.step * 10f64.powi(*places);
+                (scaled - scaled.round()).abs() < 1e-9
+            })
+            .unwrap_or(6);
+        let scale = 10f64.powi(places);
+        ((stepped * scale).round() / scale).clamp(self.min, self.max)
+    }
+
+    /// The value as the control shows it.
+    #[must_use]
+    pub fn format(self, value: f64) -> String {
+        match self.unit {
+            Unit::Seconds => format!("{value:.2} s"),
+            Unit::Degrees if value == 0.0 => "Off".into(),
+            Unit::Degrees => format!("{value:.0}°"),
+            Unit::Percent => format!("{:.0}%", value * 100.0),
+            Unit::Ratio => format!("{value:.2}"),
+        }
+    }
+}
+
+/// A setting's value, independent of the file format.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingValue {
+    /// A choice's spelling.
+    Text(String),
+    /// A toggle.
+    Bool(bool),
+    /// A number.
+    Number(f64),
+}
+
+impl SettingValue {
+    fn from_toml(value: &Value) -> Self {
+        match value {
+            Value::String(text) => Self::Text(text.clone()),
+            Value::Boolean(on) => Self::Bool(*on),
+            Value::Float(number) => Self::Number(*number),
+            // The only integer, EffectProfileId, is not catalogued.
+            other => unreachable!("no catalogued setting holds {} values", other.type_str()),
+        }
+    }
+
+    fn to_toml(&self) -> Value {
+        match self {
+            Self::Text(text) => Value::String(text.clone()),
+            Self::Bool(on) => Value::Boolean(*on),
+            Self::Number(number) => Value::Float(*number),
+        }
+    }
+}
+
+impl Setting {
+    /// The `settings.toml` table.
+    #[must_use]
+    pub fn table(&self) -> &'static str {
+        self.path.split_once('.').expect("paths are Table.Key").0
+    }
+
+    /// The key within its table.
+    #[must_use]
+    pub fn key(&self) -> &'static str {
+        self.path.split_once('.').expect("paths are Table.Key").1
+    }
+
+    /// The current value.
+    #[must_use]
+    pub fn value(&self, settings: &NativeSettings) -> SettingValue {
+        let table = schema::full_table(settings, self.table()).expect("catalogued table");
+        SettingValue::from_toml(table.get(self.key()).expect("catalogued key"))
+    }
+
+    /// The value a sparse file leaves out.
+    #[must_use]
+    pub fn default_value(&self) -> SettingValue {
+        self.value(&NativeSettings::default())
+    }
+
+    /// Whether saving would leave the key out of `settings.toml`.
+    #[must_use]
+    pub fn is_default(&self, settings: &NativeSettings) -> bool {
+        self.value(settings) == self.default_value()
+    }
+
+    /// Changes the value, validated as loading the file would validate it.
+    /// On failure the settings are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the issue a load would report for the value.
+    pub fn set(
+        &self,
+        settings: &mut NativeSettings,
+        value: &SettingValue,
+    ) -> Result<(), SettingIssue> {
+        schema::assign(settings, self.table(), self.key(), value.to_toml())
+    }
+
+    /// Returns the setting to its default, which a save leaves out.
+    pub fn reset(&self, settings: &mut NativeSettings) {
+        self.set(settings, &self.default_value())
+            .expect("defaults are valid");
+    }
+
+    /// Whether every whitespace-separated term of `query` occurs, ignoring
+    /// case, in the Leafturn name, the description, the page, a choice, the
+    /// `settings.toml` or NeeView path, or the words of the NeeView key.
+    #[must_use]
+    pub fn matches(&self, query: &str) -> bool {
+        let mut text = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            self.label,
+            self.description,
+            self.page.title(),
+            self.path,
+            split_words(self.key()),
+        );
+        if let Some(neeview) = self.neeview {
+            text.push('\n');
+            text.push_str(neeview);
+        }
+        if let Control::Choice(choices) = self.control {
+            for choice in choices {
+                text.push('\n');
+                text.push_str(choice.label);
+                text.push('\n');
+                text.push_str(choice.value);
+            }
+        }
+        let text = text.to_lowercase();
+        let mut terms = query.split_whitespace().peekable();
+        terms.peek().is_some() && terms.all(|term| text.contains(&term.to_lowercase()))
+    }
+
+    /// Whether `query` names this setting exactly, by label or either path.
+    #[must_use]
+    pub fn named_by(&self, query: &str) -> bool {
+        let query = query.trim();
+        [Some(self.label), Some(self.path), self.neeview]
+            .into_iter()
+            .flatten()
+            .any(|name| name.eq_ignore_ascii_case(query))
+    }
+}
+
+/// `IsKeepAngleBooks` as `Is Keep Angle Books`, so NeeView's key reads as words.
+fn split_words(key: &str) -> String {
+    let mut words = String::with_capacity(key.len() + 8);
+    for (index, c) in key.char_indices() {
+        if index > 0 && c.is_ascii_uppercase() {
+            words.push(' ');
+        }
+        words.push(c);
+    }
+    words
+}
+
+/// Every catalogued setting, in page and display order.
+#[must_use]
+pub fn all() -> &'static [Setting] {
+    SETTINGS
+}
+
+/// The setting at a `settings.toml` or NeeView path.
+#[must_use]
+pub fn find(path: &str) -> Option<&'static Setting> {
+    SETTINGS
+        .iter()
+        .find(|setting| setting.path == path || setting.neeview == Some(path))
+}
+
+/// The settings matching `query`, best first: exact names, then catalogue order.
+#[must_use]
+pub fn search(query: &str) -> Vec<&'static Setting> {
+    let mut found: Vec<_> = SETTINGS
+        .iter()
+        .filter(|setting| setting.matches(query))
+        .collect();
+    found.sort_by_key(|setting| !setting.named_by(query));
+    found
+}
+
+/// Native settings the window leaves out, and why.
+pub const HIDDEN: &[(&str, &str)] = &[
+    (
+        "BookSetting.*",
+        "Current book values change from the reader's commands.",
+    ),
+    (
+        "BookSettingDefault.EffectProfileId",
+        "Leafturn has no effect profiles yet.",
+    ),
+    (
+        "BookSettingPolicy.EffectProfileId",
+        "Leafturn has no effect profiles yet.",
+    ),
+];
+
+const fn choice(value: &'static str, label: &'static str) -> Choice {
+    Choice { value, label }
+}
+
+const fn setting(
+    page: Page,
+    path: &'static str,
+    label: &'static str,
+    description: &'static str,
+    control: Control,
+) -> Setting {
+    Setting {
+        path,
+        page,
+        label,
+        description,
+        control,
+        neeview: Some(path),
+    }
+}
+
+const THEME: &[Choice] = &[
+    choice("System", "System"),
+    choice("Light", "Light"),
+    choice("Dark", "Dark"),
+];
+const CANVAS: &[Choice] = &[
+    choice("Themed", "Match theme"),
+    choice("Black", "Black"),
+    choice("White", "White"),
+];
+const PAGE_MODE: &[Choice] = &[
+    choice("SinglePage", "Single page"),
+    choice("WidePage", "Facing pages"),
+];
+const READ_ORDER: &[Choice] = &[
+    choice("RightToLeft", "Right to left"),
+    choice("LeftToRight", "Left to right"),
+];
+// The reader sorts by these two. The other upstream orders still load.
+const SORT: &[Choice] = &[choice("Entry", "Entry"), choice("FileName", "Filename")];
+const AUTO_ROTATE: &[Choice] = &[
+    choice("None", "Off"),
+    choice("Left", "Left"),
+    choice("Right", "Right"),
+    choice("ForcedLeft", "Always left"),
+    choice("ForcedRight", "Always right"),
+];
+const POLICY: &[Choice] = &[
+    choice("Default", "Default"),
+    choice("Continue", "Continue"),
+    choice("RestoreOrDefault", "Restore or default"),
+    choice("RestoreOrContinue", "Restore or continue"),
+    choice("RestoreOrDefaultReset", "Restore or default, reset"),
+];
+const PAGE_POLICY: &[Choice] = &[
+    choice("Default", "First page"),
+    choice("RestoreOrDefault", "Restore"),
+    choice("RestoreOrDefaultReset", "Restore, restart finished books"),
+];
+const CENTER: &[Choice] = &[
+    choice("View", "View"),
+    choice("Target", "Page"),
+    choice("Cursor", "Pointer"),
+    choice("Auto", "Automatic"),
+];
+const AUTO_ROTATE_POLICY: &[Choice] = &[
+    choice("FitToViewArea", "Match the view"),
+    choice("ToLandscape", "Landscape"),
+    choice("ToPortrait", "Portrait"),
+];
+const HORIZONTAL: &[Choice] = &[
+    choice("Center", "Centre"),
+    choice("Left", "Left"),
+    choice("Right", "Right"),
+    choice("DirectionDependent", "Turn direction"),
+    choice("BindingDirectionDependent", "Binding side"),
+    choice("CenterOrLeft", "Centre, else left"),
+    choice("CenterOrRight", "Centre, else right"),
+    choice("CenterOrDirectionDependent", "Centre, else turn direction"),
+    choice(
+        "CenterOrBindingDirectionDependent",
+        "Centre, else binding side",
+    ),
+];
+const VERTICAL: &[Choice] = &[
+    choice("Center", "Centre"),
+    choice("Top", "Top"),
+    choice("Bottom", "Bottom"),
+    choice("DirectionDependent", "Turn direction"),
+    choice("CenterOrTop", "Centre, else top"),
+    choice("CenterOrBottom", "Centre, else bottom"),
+    choice("CenterOrDirectionDependent", "Centre, else turn direction"),
+];
+const MOVEMENT: &[Choice] = &[
+    choice("None", "Free"),
+    choice("LimitToScreen", "Keep in view"),
+    choice("LockUntilResized", "Lock until larger"),
+    choice("Snap", "Snap back"),
+];
+const PAGE_MOVE: &[Choice] = &[choice("Scroll", "Slide"), choice("Fade", "Fade")];
+const SECONDS: Control = Control::Number(Range {
+    min: 0.0,
+    max: 1.0,
+    step: 0.05,
+    unit: Unit::Seconds,
+});
+
+static SETTINGS: &[Setting] = &[
+    // Appearance
+    setting(
+        Page::Appearance,
+        "Theme.ThemeType",
+        "Theme",
+        "The reader's colours. System follows the OS light or dark appearance.",
+        Control::Choice(THEME),
+    ),
+    setting(
+        Page::Appearance,
+        "Background.BackgroundType",
+        "Canvas",
+        "The colour behind the pages.",
+        Control::Choice(CANVAS),
+    ),
+    // Book defaults
+    setting(
+        Page::Book,
+        "BookSettingDefault.PageMode",
+        "Page mode",
+        "Show one page at a time or two facing pages.",
+        Control::Choice(PAGE_MODE),
+    ),
+    setting(
+        Page::Book,
+        "BookSettingDefault.BookReadOrder",
+        "Reading order",
+        "The direction the pages of a book run.",
+        Control::Choice(READ_ORDER),
+    ),
+    setting(
+        Page::Book,
+        "BookSettingDefault.IsSupportedDividePage",
+        "Divide landscape pages",
+        "In single page mode, show each half of a landscape page in turn.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Book,
+        "BookSettingDefault.IsSupportedWidePage",
+        "Landscape pages alone",
+        "In facing pages, give a landscape page a spread of its own.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Book,
+        "BookSettingDefault.IsSupportedSingleFirstPage",
+        "First page alone",
+        "In facing pages, show the first page by itself.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Book,
+        "BookSettingDefault.IsSupportedSingleLastPage",
+        "Last page alone",
+        "In facing pages, show the last page by itself.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Book,
+        "BookSettingDefault.IsRecursiveFolder",
+        "Include subfolders",
+        "Read the images in subfolders as part of a folder book.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Book,
+        "BookSettingDefault.SortMode",
+        "Page order",
+        "Entry keeps the archive's order. Filename sorts by name.",
+        Control::Choice(SORT),
+    ),
+    setting(
+        Page::Book,
+        "BookSettingDefault.AutoRotate",
+        "Auto-rotate",
+        "Turn pages whose orientation differs from the view.",
+        Control::Choice(AUTO_ROTATE),
+    ),
+    setting(
+        Page::Book,
+        "BookSettingDefault.BaseScale",
+        "Base scale",
+        "Applied after the stretch mode.",
+        Control::Number(Range {
+            min: 0.1,
+            max: 4.0,
+            step: 0.05,
+            unit: Unit::Percent,
+        }),
+    ),
+    // Opening books
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.Page",
+        "Page position",
+        "",
+        Control::Choice(PAGE_POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.PageMode",
+        "Page mode",
+        "",
+        Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.BookReadOrder",
+        "Reading order",
+        "",
+        Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.IsSupportedDividePage",
+        "Divide landscape pages",
+        "",
+        Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.IsSupportedWidePage",
+        "Landscape pages alone",
+        "",
+        Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.IsSupportedSingleFirstPage",
+        "First page alone",
+        "",
+        Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.IsSupportedSingleLastPage",
+        "Last page alone",
+        "",
+        Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.IsRecursiveFolder",
+        "Include subfolders",
+        "",
+        Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.SortMode",
+        "Page order",
+        "",
+        Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.AutoRotate",
+        "Auto-rotate",
+        "",
+        Control::Choice(POLICY),
+    ),
+    setting(
+        Page::Opening,
+        "BookSettingPolicy.BaseScale",
+        "Base scale",
+        "",
+        Control::Choice(POLICY),
+    ),
+    // View
+    setting(
+        Page::View,
+        "View.RotateCenter",
+        "Rotation centre",
+        "The point the rotate commands turn around.",
+        Control::Choice(CENTER),
+    ),
+    setting(
+        Page::View,
+        "View.ScaleCenter",
+        "Zoom centre",
+        "The point the zoom commands keep still.",
+        Control::Choice(CENTER),
+    ),
+    setting(
+        Page::View,
+        "View.FlipCenter",
+        "Flip centre",
+        "The point the flip commands mirror around.",
+        Control::Choice(CENTER),
+    ),
+    setting(
+        Page::View,
+        "View.AngleFrequency",
+        "Rotation snap",
+        "Rotations snap to multiples of this angle.",
+        Control::Number(Range {
+            min: 0.0,
+            max: 90.0,
+            step: 5.0,
+            unit: Unit::Degrees,
+        }),
+    ),
+    setting(
+        Page::View,
+        "View.IsKeepAngle",
+        "Keep the angle between pages",
+        "",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "View.IsKeepAngleBooks",
+        "Keep the angle between books",
+        "Works while the angle is kept between pages.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "View.IsKeepScale",
+        "Keep the zoom between pages",
+        "Stretch tracking pauses while the zoom is kept.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "View.IsKeepScaleBooks",
+        "Keep the zoom between books",
+        "Works while the zoom is kept between pages.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "View.IsKeepFlip",
+        "Keep flips between pages",
+        "",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "View.IsKeepFlipBooks",
+        "Keep flips between books",
+        "Works while flips are kept between pages.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "View.IsKeepPageTransform",
+        "Remember each page's view",
+        "Return to a page with the zoom, angle and flips it had.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "View.AutoRotatePolicy",
+        "Auto-rotate towards",
+        "The orientation auto-rotate turns pages to.",
+        Control::Choice(AUTO_ROTATE_POLICY),
+    ),
+    setting(
+        Page::View,
+        "View.AllowFileContentAutoRotate",
+        "Auto-rotate file pages",
+        "Also turn the placeholders for files, folders and archives.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "View.IsRotateStretchEnabled",
+        "Refit after quarter turns",
+        "Apply the stretch mode again after a quarter-turn button.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "View.ViewHorizontalOrigin",
+        "Horizontal start",
+        "Where a page wider than the view starts.",
+        Control::Choice(HORIZONTAL),
+    ),
+    setting(
+        Page::View,
+        "View.ViewVerticalOrigin",
+        "Vertical start",
+        "Where a page taller than the view starts.",
+        Control::Choice(VERTICAL),
+    ),
+    setting(
+        Page::View,
+        "View.ViewOriginCenterRatio",
+        "Centring ratio",
+        "A page up to this many times the view's size still starts centred.",
+        Control::Number(Range {
+            min: 1.0,
+            max: 2.0,
+            step: 0.05,
+            unit: Unit::Ratio,
+        }),
+    ),
+    setting(
+        Page::View,
+        "View.MovementConstraint",
+        "Movement limit",
+        "How far a page may move out of the view.",
+        Control::Choice(MOVEMENT),
+    ),
+    setting(
+        Page::View,
+        "View.ScrollDuration",
+        "Scroll time",
+        "How long a scroll command glides.",
+        SECONDS,
+    ),
+    setting(
+        Page::View,
+        "View.PageMoveType",
+        "Page change",
+        "How the next page arrives.",
+        Control::Choice(PAGE_MOVE),
+    ),
+    setting(
+        Page::View,
+        "View.PageMoveDuration",
+        "Page change time",
+        "Zero changes pages at once.",
+        SECONDS,
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::neeview::schema::Schema;
+
+    #[test]
+    fn the_catalogue_covers_every_native_setting_once() {
+        let defaults = NativeSettings::default();
+        let native: BTreeSet<String> = schema::TABLES
+            .into_iter()
+            .flat_map(|table| {
+                schema::full_table(&defaults, table)
+                    .unwrap()
+                    .keys()
+                    .map(|key| format!("{table}.{key}"))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut catalogued = BTreeSet::new();
+        for setting in all() {
+            assert!(catalogued.insert(setting.path), "{} twice", setting.path);
+            assert!(
+                native.contains(setting.path),
+                "{} is not native",
+                setting.path
+            );
+            assert!(Page::ALL.contains(&setting.page));
+            assert!(!setting.label.is_empty());
+        }
+        let hidden = |path: &str| {
+            HIDDEN
+                .iter()
+                .any(|(pattern, _)| match pattern.strip_suffix('*') {
+                    Some(prefix) => path.starts_with(prefix),
+                    None => *pattern == path,
+                })
+        };
+        for path in &native {
+            assert_ne!(
+                catalogued.contains(path.as_str()),
+                hidden(path),
+                "{path} must be catalogued or hidden, not both"
+            );
+        }
+        // Every page has something to show.
+        for page in Page::ALL {
+            assert!(page.settings().next().is_some(), "{page:?}");
+            assert!(!page.summary().is_empty());
+        }
+    }
+
+    #[test]
+    fn neeview_names_and_spellings_come_from_the_upstream_schema() {
+        let upstream = Schema::neeview_46_3();
+        for setting in all() {
+            let name = setting
+                .neeview
+                .expect("every catalogued setting is NeeView's");
+            let property = &upstream.config[name];
+            assert!(property.obsolete.is_none(), "{name}");
+            let (Control::Choice(choices), Some(enumeration)) =
+                (setting.control, &property.value.enumeration)
+            else {
+                continue;
+            };
+            let members = &upstream.enums[enumeration];
+            for choice in choices {
+                // Leafturn's themed canvas has no upstream member.
+                let leafturn = (name, choice.value) == ("Background.BackgroundType", "Themed");
+                assert_eq!(
+                    members.iter().any(|member| member.name == choice.value),
+                    !leafturn,
+                    "{name} {}",
+                    choice.value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn assigning_outside_the_schema_is_an_unknown_key() {
+        let mut settings = NativeSettings::default();
+        for (table, key) in [("Window", "State"), ("View", "Stretch")] {
+            let issue = schema::assign(&mut settings, table, key, Value::Boolean(true));
+            assert!(
+                matches!(&issue, Err(SettingIssue::UnknownKey(path)) if *path == format!("{table}.{key}")),
+                "{issue:?}"
+            );
+        }
+        assert_eq!(settings, NativeSettings::default());
+    }
+}

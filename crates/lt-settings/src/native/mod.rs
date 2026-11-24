@@ -1,5 +1,6 @@
 //! Leafturn's versioned native reader settings.
 
+pub mod catalog;
 mod schema;
 mod store;
 
@@ -7,7 +8,7 @@ use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy},
     view_transform::TransformPreferences,
 };
-use lt_theme::ThemeType;
+use lt_theme::{BackgroundMode, ThemeType};
 
 pub use schema::{DecodeError, EncodeError, SettingIssue};
 pub use store::{LoadError, LoadOutcome, SaveError, SettingsFile, UnreadableSettings};
@@ -26,6 +27,8 @@ pub struct NativeSettings {
     pub view_transforms: TransformPreferences,
     /// The reader theme, or the OS appearance it follows.
     pub theme: ThemeType,
+    /// The canvas behind the pages.
+    pub background: BackgroundMode,
 }
 
 impl NativeSettings {

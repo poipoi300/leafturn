@@ -301,6 +301,12 @@ owner = "lt-settings"
 [[rules]]
 ids = ["cmd.OpenOptionsWindow"]
 tier = "P1"
+tests = [
+    "test:lt-command::reading_command_roster_uses_unique_typed_ids",
+    "test:lt-ui::the_shortcut_toolbar_and_command_open_one_settings_window",
+    "test:lt-ui::settings_window_is_keyboard_navigable_with_accessible_names",
+]
+note = "Registered as `app.settings`, from the toolbar and Ctrl+, (Cmd+, on macOS), where upstream binds no key. The window holds the native settings, generated from one catalogue and searchable by Leafturn and NeeView names; upstream's other pages arrive with their settings."
 
 [[rules]]
 ids = ["cmd.ReloadSetting", "cmd.ExportBackup", "cmd.ImportBackup"]
@@ -907,8 +913,21 @@ tests = [
     "test:lt-settings::native_theme_type_keeps_the_neeview_default_and_spellings",
     "test:lt-ui::theme_toggle_offers_system_light_and_dark_with_accessible_names",
     "test:lt-ui::system_theme_follows_os_appearance_changes",
+    "test:lt-ui::settings_window_finds_settings_by_leafturn_and_neeview_names",
+    "test:lt-ui::settings_edits_apply_live_and_persist_sparsely",
+    "test:lt-ui::toolbar_choices_reach_every_reader_and_persist",
 ]
-note = "Native settings.toml and the toolbar toggle offer System, Light and Dark with NeeView's Dark default. The monochrome, high-contrast and custom themes, UserSetting.json import and nv.Config remain."
+note = "Native settings.toml, the toolbar toggle and the settings window offer System, Light and Dark with NeeView's Dark default, and a change reaches every open reader. The monochrome, high-contrast and custom themes, UserSetting.json import and nv.Config remain."
+
+[[rules]]
+ids = ["cfg.Background.BackgroundType"]
+tests = [
+    "test:lt-settings::native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings",
+    "test:lt-ui::settings_window_finds_settings_by_leafturn_and_neeview_names",
+    "test:lt-ui::settings_edits_apply_live_and_persist_sparsely",
+    "test:lt-ui::toolbar_choices_reach_every_reader_and_persist",
+]
+note = "Native settings.toml keeps Black and White under NeeView's spellings. Leafturn's default canvas follows the theme (`Themed`, a Leafturn value) where upstream's is Black. The toolbar, `view.background.set` and the settings window change it in every open reader. Auto, Check, CheckDark and Custom, UserSetting.json import and nv.Config remain."
 
 # --- NeeView importer evidence --------------------------------------------
 # `input_accepted` here means the NeeView importer reads the file, setting or

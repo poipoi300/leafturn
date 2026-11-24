@@ -17,6 +17,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `BookSettingPolicy` | Per-field source for a book being opened | `neeview-46.3-book-setting-policy-config` |
 | `View` | Rotation and flip preferences | `neeview-46.3-view-config` |
 | `Theme` | Reader theme choice | `neeview-46.3-theme-config` |
+| `Background` | Canvas behind the pages | `leafturn-1-background-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -70,12 +71,50 @@ toggle or `T` selects one of the three themes. Safe mode and `--theme-file`
 are session choices and are never written. A `--theme`, `--theme-file` or
 `--safe-theme` argument overrides the saved value for that session.
 
+[#90](https://github.com/poipoi300/leafturn/issues/90) adds the optional
+`Background` table, which also keeps version 1 files readable.
+`BackgroundType` takes NeeView 46.3's `Black` and `White` and Leafturn's
+`Themed`, which paints the theme's viewer colour. `Themed` is the default
+where upstream's is `Black`, so the table names a Leafturn baseline.
+NeeView's `Auto`, `Check`, `CheckDark` and `Custom` have no Leafturn canvas
+yet and fail validation. The toolbar's canvas buttons, `view.background.set`
+and the settings window write the table. Safe mode paints the themed canvas
+for its session without writing it.
+
 At the settings boundary for opening a book, pass the resolved template, current
 values, optional remembered book values and the recursion hint to
 `BookSettingPolicy::mix`. Callers record current values after a successful
 open or an explicit settings change. The archive prototype retains its current
 interface. Reader presentation, open routing and history persistence consume
 this contract in their respective issues.
+
+## Settings window
+
+The settings window edits these tables through one declarative catalogue,
+`lt_settings::native::catalog`. Each entry names its `Table.Key` path,
+NeeView's config path, its page, Leafturn's label and description, and its
+control: a choice of exact spellings, a toggle, or a number stepped within a
+range. The window's pages, controls, defaults, validation and search all come
+from it, with no code for a single setting. A test holds the catalogue to the
+serde tables: a new key must be catalogued, or listed as hidden with a reason.
+Another holds it to the NeeView 46.3 schema, so every NeeView path and
+spelling exists upstream except `Themed`. The window leaves out the current
+book values, which the reader's commands change, and `EffectProfileId`,
+because Leafturn has no effect profiles yet.
+
+Search ignores case and needs every term of the query to occur in the
+Leafturn label or description, the page, a choice's label or spelling, the
+path (NeeView's config path), or NeeView's key split into words
+(`Rotate Center`). An exact label or path ranks first.
+
+An edit is validated as a load would validate it, then applies to every open
+reader at once. Theme, canvas and `View` edits change the open readers. Book
+defaults and opening policies apply when the next book opens. A theme or
+canvas edit replaces a session choice such as `--theme` or safe mode. With
+`--settings`, a writer applies each burst of edits in order to the file's
+current contents and saves sparsely. Values edited elsewhere survive, and a
+value returned to its default leaves the file. Without `--settings`, edits
+last for the session.
 
 ## Validation and recovery
 

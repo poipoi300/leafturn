@@ -8,11 +8,10 @@ use std::{
 use gpui_kit::{App, AppContext, Context, KeyBinding, PathPromptOptions, Window, WindowHandle};
 use lt_format_host::{book::is_still, still::StillPolicy};
 use lt_settings::native::{LoadOutcome, NativeSettings, SettingsFile};
-use lt_ui::reader::{ReaderOptions, ReaderView, ThemeSource, ThemeTypeChanged};
+use lt_ui::reader::{ReaderOptions, ReaderView, ThemeSource, settings::SettingsModel};
 
 use super::{
-    OpenOptions, ReaderBook, extension_is, open, reader_policy, still_version, stills,
-    theme_setting, theme_source,
+    OpenOptions, ReaderBook, extension_is, open, reader_policy, still_version, stills, theme_source,
 };
 
 gpui_kit::actions!(leafturn, [OpenBookFile, OpenBookFolder]);
@@ -23,7 +22,7 @@ pub(super) struct ReaderLaunch {
     still: StillPolicy,
     theme: ThemeSource,
     settings: NativeSettings,
-    /// Where theme choices are saved, from `--settings`.
+    /// Where settings edits are saved, from `--settings`.
     settings_path: Option<PathBuf>,
 }
 
@@ -50,11 +49,10 @@ impl ReaderLaunch {
             || is_still(&stills(self.still.clone()), path)
     }
 
-    /// Binds the open shortcuts and starts saving theme choices.
+    /// Binds the open shortcuts and shares the settings with every window,
+    /// saving edits when a settings file was given.
     pub fn bind_open(&self, cx: &mut App) {
-        if let Some(path) = &self.settings_path {
-            theme_setting::install(path.clone(), cx);
-        }
+        SettingsModel::install(self.settings.clone(), self.settings_path.clone(), cx);
         let (open_file, open_folder) = if cfg!(target_os = "macos") {
             ("cmd-o", "cmd-shift-o")
         } else {
@@ -126,8 +124,20 @@ impl ReaderLaunch {
         ReaderOptions {
             book: self.settings.settings_for_open(None, false),
             transforms: self.settings.view_transforms,
+            background: self.settings.background,
             ..self.book.reader.clone()
         }
+    }
+
+    /// The settings as edited since launch, keeping this window's current
+    /// book values for Continue.
+    fn edited(mut self, cx: &App) -> Self {
+        if let Some(model) = SettingsModel::global(cx) {
+            let current = self.settings.current_book.clone();
+            self.settings = model.read(cx).settings().clone();
+            self.settings.current_book = current;
+        }
+        self
     }
 
     pub fn reader(
@@ -136,20 +146,22 @@ impl ReaderLaunch {
         window: &mut Window,
         cx: &mut Context<ReaderView>,
     ) -> ReaderView {
+        let this = self.edited(cx);
+        let theme = this.theme.clone();
         let mut reader = ReaderView::with_scheduled_loader(
             title(&path),
-            self.options(),
-            self.book.decode,
+            this.options(),
+            this.book.decode,
             move || {
-                let provider = still_version(&self.still);
-                let book = open(&path, &self.book, stills(self.still.clone()))?;
+                let provider = still_version(&this.still);
+                let book = open(&path, &this.book, stills(this.still.clone()))?;
                 let count = NonZeroUsize::new(book.count())
                     .ok_or("This folder has no supported image pages")?;
                 Ok((
                     count,
                     ReaderBook {
                         book,
-                        policy: self.still,
+                        policy: this.still,
                         provider,
                     },
                 ))
@@ -157,9 +169,7 @@ impl ReaderLaunch {
             window,
             cx,
         );
-        reader.select_theme(self.theme, window, cx);
-        cx.subscribe_self(|_, ThemeTypeChanged(theme), cx| theme_setting::save(*theme, cx))
-            .detach();
+        reader.select_theme(theme, window, cx);
         reader
     }
 }
@@ -300,6 +310,60 @@ IsKeepAngleBooks = true
 
         assert_eq!(launch_with(&["--theme", "light"]).theme, ThemeSource::Light);
         assert_eq!(launch_with(&["--safe-theme"]).theme, ThemeSource::Safe);
+    }
+
+    #[test]
+    fn settings_edits_reach_the_next_book_and_the_file() {
+        use lt_settings::native::catalog::{self, SettingValue};
+        use lt_ui::reader::BackgroundMode;
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.toml");
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--settings".as_ref(),
+                settings.as_os_str(),
+                "book.cbz".as_ref(),
+            ])
+            .unwrap();
+        let mut launch = ReaderLaunch::from_args(&args).unwrap();
+        launch.settings.current_book.auto_rotate = AutoRotate::ForcedLeft;
+        let app = gpui_kit::TestAppContext::single();
+        app.update(|cx| {
+            launch.bind_open(cx);
+            let model = SettingsModel::global(cx).unwrap();
+            assert_eq!(model.read(cx).file(), Some(settings.as_path()));
+            model.update(cx, |model, cx| {
+                for (path, value) in [
+                    ("BookSettingDefault.PageMode", "WidePage"),
+                    ("BookSettingPolicy.PageMode", "Default"),
+                    ("View.RotateCenter", "Cursor"),
+                    ("Background.BackgroundType", "White"),
+                ] {
+                    let setting = catalog::find(path).unwrap();
+                    model
+                        .edit(setting, SettingValue::Text(value.into()), cx)
+                        .unwrap();
+                }
+            });
+            // Before any edit is read, the launch keeps its own values.
+            assert_eq!(launch.options().book.page_mode, PageMode::SinglePage);
+            let options = launch.clone().edited(cx).options();
+            assert_eq!(options.book.page_mode, PageMode::WidePage);
+            assert_eq!(options.transforms.rotate_center, TransformCenter::Cursor);
+            assert_eq!(options.background, BackgroundMode::White);
+            // Continue still reads this window's current book.
+            assert_eq!(options.book.auto_rotate, AutoRotate::ForcedLeft);
+        });
+        app.run_until_parked();
+        let saved = SettingsFile::new(&settings).load().unwrap();
+        assert_eq!(saved.settings().default_book.page_mode, PageMode::WidePage);
+        assert_eq!(saved.settings().background, BackgroundMode::White);
+        // The file never held the window's current book values.
+        assert_eq!(saved.settings().current_book.auto_rotate, AutoRotate::None);
+        // Quit as the app does, so the writer finishes before the test ends.
+        app.update(|cx| cx.shutdown());
     }
 
     #[test]

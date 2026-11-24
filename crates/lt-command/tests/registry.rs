@@ -333,7 +333,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 54);
+    assert_eq!(published.len(), 55);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -472,7 +472,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 59);
+    assert_eq!(aliases.len(), 60);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -484,6 +484,8 @@ fn reading_command_roster_uses_unique_typed_ids() {
         ("End", CommandId::LastPage),
         ("WheelDown", CommandId::NextScrollPage),
         ("WheelUp", CommandId::PreviousScrollPage),
+        // Shortcut lists separate with commas, so the key keeps NeeView's name.
+        ("Ctrl+OemComma", CommandId::OpenSettings),
     ] {
         assert_eq!(shortcuts[trigger], id);
     }

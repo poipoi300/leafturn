@@ -292,7 +292,13 @@ fn the_pages_button_fits_across_the_compact_toolbar_breakpoint() {
         });
         window.simulate_keystroke("2");
         window.draw();
-        let pages = point(px(width - 26.0), px(24.0));
+        // Pages sits left of the settings icon at the toolbar's end.
+        let (pad, gap) = if width < 800.0 {
+            (8.0, 6.0)
+        } else {
+            (20.0, 16.0)
+        };
+        let pages = point(px(width - pad - 30.0 - gap - 14.0), px(24.0));
         window.simulate_mouse_move(pages);
         window.simulate_click(pages, MouseButton::Left);
         window.read(|view, _| assert!(view.page_list.open, "Pages at {width}px"));
