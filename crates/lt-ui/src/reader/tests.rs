@@ -1912,6 +1912,7 @@ fn scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive() {
                 refinement: false,
                 edge: None,
                 restated: false,
+                refined: false,
                 seeds: vec![],
                 detail_error: None,
             };
@@ -4391,6 +4392,44 @@ mod book_edge {
                 assert_eq!(view.completed_intent, view.intent);
             });
         }
+    }
+
+    #[test]
+    fn a_restated_frame_keeps_the_fallback_in_step_with_its_pixels() {
+        let mut app = TestApp::new();
+        let (mut window, _) = open(
+            &mut app,
+            Loader::Scheduled,
+            2,
+            Wide::Nowhere,
+            BookSetting::default(),
+        );
+        // A jump past the end of the book changes nothing, so the loader
+        // restates the frame it is on.
+        let nowhere = |window: &mut TestAppWindow<ReaderView>| {
+            window.update(|view, window, cx| {
+                assert!(view.queue_navigation(Command::Jump(7, None), window, cx));
+            });
+        };
+        let state = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| {
+                (
+                    view.detailed,
+                    view.fallback.as_ref().map(|fallback| fallback.anchor),
+                    indices(view),
+                    view.loading,
+                )
+            })
+        };
+        // The first page has no detail, so its preview is the fallback.
+        nowhere(&mut window);
+        assert_eq!(state(&window), (false, Some(0), vec![0], false));
+        // The second has, and the restated frame shows it while the preview
+        // it replaced stays the fallback.
+        window.simulate_keystroke("right");
+        assert_eq!(state(&window), (true, Some(1), vec![1], false));
+        nowhere(&mut window);
+        assert_eq!(state(&window), (true, Some(1), vec![1], false));
     }
 
     #[test]

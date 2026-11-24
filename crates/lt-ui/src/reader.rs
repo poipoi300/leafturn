@@ -384,8 +384,9 @@ struct LoadedFrame {
     /// answers as it answers one it refuses itself.
     edge: Option<Turn>,
     /// The loader publishes the frame it is already on again, as the answer to
-    /// a command that changed nothing.
+    /// a command that changed nothing, and whether its pixels hold detail.
     restated: bool,
+    refined: bool,
     seeds: Vec<PageSeed>,
     detail_error: Option<String>,
 }
@@ -458,6 +459,7 @@ impl<F: PageLoader> FrameLoader<F> {
             refinement: false,
             edge: None,
             restated: false,
+            refined: false,
             seeds: Vec::new(),
             detail_error: None,
         }
@@ -731,6 +733,7 @@ impl ReaderView {
                 let mut anchor = FrameAnchor::at(0);
                 let preview = loader.load(anchor);
                 let mut frame = preview.frame;
+                let mut last = preview.clone();
                 if completed.send(Ok(preview)).await.is_err() {
                     return;
                 }
@@ -742,6 +745,7 @@ impl ReaderView {
                         anchor = FrameAnchor::at(index);
                         let loaded = loader.load(anchor);
                         frame = loaded.frame;
+                        last = loaded.clone();
                         if completed.send(Ok(loaded)).await.is_err() {
                             return;
                         }
@@ -760,19 +764,23 @@ impl ReaderView {
                     let Ok(command) = input.recv().await else {
                         return;
                     };
-                    let next = loader.command(frame, anchor, command.command);
-                    anchor = next.unwrap_or(anchor);
-                    let mut loaded = loader.load(anchor);
+                    let mut loaded =
+                        if let Some(next) = loader.command(frame, anchor, command.command) {
+                            anchor = next;
+                            loader.load(anchor)
+                        } else {
+                            // Nothing moved. The frame it is on answers the command,
+                            // with the pages it already decoded.
+                            let mut loaded = last.clone();
+                            loaded.edge = match command.command {
+                                Command::Turn(turn, _) => Some(turn),
+                                _ => None,
+                            };
+                            loaded
+                        };
                     loaded.answers = Some(command.intent);
-                    if next.is_none() {
-                        // Nothing moved, but the reader has dropped the frames
-                        // of earlier intents, so it needs this one again.
-                        loaded.restated = true;
-                        if let Command::Turn(turn, _) = command.command {
-                            loaded.edge = Some(turn);
-                        }
-                    }
                     frame = loaded.frame;
+                    last = loaded.clone();
                     if completed.send(Ok(loaded)).await.is_err() {
                         return;
                     }
@@ -1171,11 +1179,24 @@ impl ReaderView {
             cx.notify();
             return;
         }
-        // A frame the loader only restates keeps the fallback of the one it
-        // restates, which may have been refined since.
-        if loaded.intent.is_some() && !loaded.restated {
-            self.detailed = loaded.refinement;
-            if !loaded.refinement {
+        if loaded.intent.is_some() {
+            if !loaded.restated {
+                self.detailed = loaded.refinement;
+                if !loaded.refinement {
+                    self.fallback = Some(loaded.clone());
+                }
+            } else if loaded.refined {
+                // Detail pixels are not a fallback. The one kept is this
+                // frame's preview, if the reader ever had it.
+                let kept = self.fallback.as_ref().is_some_and(|fallback| {
+                    fallback.frame == loaded.frame && fallback.anchor == loaded.anchor
+                });
+                self.detailed = kept;
+                if !kept {
+                    self.fallback = None;
+                }
+            } else {
+                self.detailed = false;
                 self.fallback = Some(loaded.clone());
             }
         }

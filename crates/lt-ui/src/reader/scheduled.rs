@@ -66,6 +66,8 @@ struct ReadState {
     preview_sent: bool,
     /// The turn the loader could not make, until a frame reports it.
     edge: Option<Turn>,
+    /// Whether a page of the current frame holds detail pixels.
+    refined: bool,
 }
 
 impl ReadState {
@@ -91,6 +93,7 @@ impl ReadState {
             detail_error: None,
             preview_sent: false,
             edge: None,
+            refined: false,
         }
     }
 
@@ -196,6 +199,7 @@ impl ReadState {
         self.epoch += 1;
         self.preview_sent = false;
         self.edge = None;
+        self.refined = false;
         self.current.clear();
         self.detail.clear();
         self.detail_error = None;
@@ -335,6 +339,7 @@ impl ReadState {
                         .find(|page| page.index == index)
                         .unwrap();
                     page.result = Some(Ok(value));
+                    self.refined = true;
                 }
                 Err(error) => {
                     let (DecodeFailure::Credit { error, .. } | DecodeFailure::Page(error)) = error;
@@ -502,6 +507,7 @@ impl ReadState {
             refinement,
             edge: None,
             restated: false,
+            refined: false,
             seeds,
             detail_error: self.detail_error.clone(),
         }
@@ -562,6 +568,7 @@ pub(super) async fn run(
             let mut loaded = state.loaded(&client, false);
             loaded.edge = edge;
             loaded.restated = true;
+            loaded.refined = state.refined;
             if completed.send(Ok(loaded)).await.is_err() {
                 return;
             }
