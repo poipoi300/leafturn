@@ -6,4 +6,5 @@ pub mod image;
 pub mod levels;
 pub mod source;
 pub mod srgb;
+pub mod thumbnail;
 pub mod viewport;
