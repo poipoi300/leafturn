@@ -236,7 +236,7 @@ fi
 {
     echo
     echo "## AT-SPI events heard"
-    grep -v '^listening$' "$out/events.txt"
+    grep -v '^listening$' "$out/events.txt" || true
 } >> "$trace"
 announced=$(grep -c "^object:announcement" "$out/events.txt" || true)
 expected=$(printf '%s\n' "Page 2 of 3, chapter/page 2.PNG" "Page 3 of 3, page 10.png")
