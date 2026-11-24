@@ -1,38 +1,35 @@
 //! `bookmark.toggle` for the book a reader window shows.
 //!
 //! The registry decides whether the command can run, from a [`ReaderState`]
-//! that says whether the book can be bookmarked and whether it already is. The
+//! that says whether the book is open, can be bookmarked and already is. The
 //! bookmark is the library's, and shares the book's record with history, so
 //! turning it on or off never moves or forgets the saved page. A shortcut and
-//! the command palette both come through [`run`].
-
-use std::path::Path;
+//! the command palette both come through [`run`], which names the book by the
+//! root path the loader confirmed, as history does.
 
 use lt_catalog::journal::BookmarkChange;
 use lt_command::{
     Argument, BookState, CommandId, DisabledReason, ReaderState, ToggleMode, WindowState,
 };
 
-use crate::remember::Library;
+use crate::{adjacent::Status, remember::Library};
 
-/// The state the registry decides from for the book at `book`, if a window
-/// shows one. Without a library nothing can be kept, so the command is
-/// refused rather than appearing to work.
-pub(super) fn reader_state(library: Option<&Library>, book: Option<&Path>) -> ReaderState {
-    let Some(book) = book else {
-        return ReaderState {
-            window: Some(WindowState::default()),
-            ..ReaderState::default()
-        };
-    };
-    ReaderState {
-        book: Some(BookState {
+/// The state the registry decides availability from. A window whose book is
+/// still loading is busy, and one that has none, or whose book failed to open,
+/// has nothing to bookmark. Without a library nothing can be kept, so the
+/// command is refused rather than appearing to work.
+fn availability_state(library: Option<&Library>, status: Option<&Status>) -> ReaderState {
+    let book = match status {
+        None | Some(Status::Failed) => None,
+        Some(Status::Loading | Status::Open(_)) => Some(BookState {
             can_bookmark: library.is_some(),
-            bookmarked: library.is_some_and(|library| library.is_bookmarked(book)),
             ..BookState::default()
         }),
+    };
+    ReaderState {
+        book,
         window: Some(WindowState::default()),
-        loading: false,
+        loading: status == Some(&Status::Loading),
     }
 }
 
@@ -47,18 +44,18 @@ pub(super) enum Outcome {
     Failed(String),
 }
 
-/// Runs `bookmark.toggle` with `mode` against `book`, the book the active
-/// reader window shows, or nothing when no window has one. Reads and writes
-/// the library, so it belongs off the main thread.
-pub(super) fn run(library: Option<&Library>, book: Option<&Path>, mode: ToggleMode) -> Outcome {
+/// Runs `bookmark.toggle` with `mode` against the book a reader window shows,
+/// or nothing when it shows none. The change is durable on return and ordered
+/// with every other command, which is why the caller does not defer it.
+pub(super) fn run(library: Option<&Library>, status: Option<&Status>, mode: ToggleMode) -> Outcome {
     let invocation = CommandId::BookmarkToggle
         .spec()
         .invocation(Some(Argument::Toggle(mode)))
         .expect("the bookmark command takes a toggle mode");
-    if let Err(reason) = invocation.enabled(&reader_state(library, book)) {
+    if let Err(reason) = invocation.enabled(&availability_state(library, status)) {
         return Outcome::Refused(reason);
     }
-    let (Some(library), Some(book)) = (library, book) else {
+    let (Some(library), Some(Status::Open(root))) = (library, status) else {
         return Outcome::Refused(DisabledReason::NoBook);
     };
     let change = match mode {
@@ -66,7 +63,7 @@ pub(super) fn run(library: Option<&Library>, book: Option<&Path>, mode: ToggleMo
         ToggleMode::On => BookmarkChange::On,
         ToggleMode::Off => BookmarkChange::Off,
     };
-    match library.bookmark(book, change) {
+    match library.bookmark(root, change) {
         Ok(bookmarked) => Outcome::Done { bookmarked },
         Err(error) => Outcome::Failed(error),
     }
@@ -74,31 +71,50 @@ pub(super) fn run(library: Option<&Library>, book: Option<&Path>, mode: ToggleMo
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use lt_catalog::store::Catalog;
 
     use super::*;
+
+    /// The state with the active book's checkmark.
+    fn reader_state(library: Option<&Library>, status: Option<&Status>) -> ReaderState {
+        let mut state = availability_state(library, status);
+        if let (Some(library), Some(Status::Open(root)), Some(book)) =
+            (library, status, state.book.as_mut())
+        {
+            book.bookmarked = library.is_bookmarked(root);
+        }
+        state
+    }
 
     fn library(directory: &Path) -> Library {
         Library::open(&directory.join("library.sqlite"), true).unwrap()
     }
 
     #[test]
-    fn without_a_book_or_a_library_the_registry_refuses() {
+    fn without_an_open_book_or_a_library_the_registry_refuses() {
         let directory = tempfile::tempdir().unwrap();
         let library = library(directory.path());
-        let book = directory.path().join("book");
-        std::fs::create_dir(&book).unwrap();
+        let root = directory.path().join("book");
+        let open = Status::Open(root.clone());
         for mode in [ToggleMode::Toggle, ToggleMode::On, ToggleMode::Off] {
+            for (status, reason) in [
+                (None, DisabledReason::NoBook),
+                (Some(Status::Failed), DisabledReason::NoBook),
+                (Some(Status::Loading), DisabledReason::Loading),
+            ] {
+                assert_eq!(
+                    run(Some(&library), status.as_ref(), mode),
+                    Outcome::Refused(reason)
+                );
+            }
             assert_eq!(
-                run(Some(&library), None, mode),
-                Outcome::Refused(DisabledReason::NoBook)
-            );
-            assert_eq!(
-                run(None, Some(&book), mode),
+                run(None, Some(&open), mode),
                 Outcome::Refused(DisabledReason::CannotBookmark)
             );
         }
-        assert!(!library.is_bookmarked(&book));
+        assert!(!library.is_bookmarked(&root));
         assert!(
             Catalog::open(&directory.path().join("library.sqlite"))
                 .unwrap()
@@ -112,13 +128,12 @@ mod tests {
     fn modes_change_the_active_book_and_the_state_follows() {
         let directory = tempfile::tempdir().unwrap();
         let library = library(directory.path());
-        let (one, two) = (directory.path().join("one"), directory.path().join("two"));
-        std::fs::create_dir(&one).unwrap();
-        std::fs::create_dir(&two).unwrap();
-        let checked = |book: &Path| {
+        let one = Status::Open(directory.path().join("one"));
+        let two = Status::Open(directory.path().join("two"));
+        let checked = |status: &Status| {
             CommandId::BookmarkToggle
                 .spec()
-                .checked(&reader_state(Some(&library), Some(book)))
+                .checked(&reader_state(Some(&library), Some(status)))
         };
         assert_eq!(checked(&one), Some(false));
         let done = |bookmarked| Outcome::Done { bookmarked };
@@ -139,11 +154,5 @@ mod tests {
             done(false)
         );
         assert_eq!(checked(&one), Some(false));
-        // A book that has gone cannot be bookmarked.
-        std::fs::remove_dir(&two).unwrap();
-        assert!(matches!(
-            run(Some(&library), Some(&two), ToggleMode::On),
-            Outcome::Failed(_)
-        ));
     }
 }
