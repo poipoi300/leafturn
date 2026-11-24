@@ -98,6 +98,18 @@ fn finish(table: &mut Table, work: &Dispatch<Id, u32>, bytes: u64) -> Option<Pub
     table.complete(work.attempt, ms(50), Some((work.data, bytes)))
 }
 
+fn request_foreground(table: &mut Table, who: Subscriber, id: Id) -> Subscription<u32> {
+    table.subscribe(
+        who,
+        id,
+        Demand {
+            group: Group::VisiblePreview,
+            ..demand(visible(0))
+        },
+        stored(Device::Memory),
+    )
+}
+
 fn drain(table: &mut Table) -> Vec<Dispatch<Id, u32>> {
     std::iter::from_fn(|| table.dispatch(ms(1))).collect()
 }
@@ -862,6 +874,74 @@ fn pools_stay_isolated_and_credit_pressure_preempts() {
         "joining a running turn takes nothing"
     );
     finish(&mut table, &turn, MIB);
+
+    // Lowering the cap while thumbnails run neither underflows nor admits more.
+    let mut table = Table::new(Limits::default());
+    table.advance(window);
+    ask(&mut table, window, thumb(1, 1, 1), 1, Device::Local(4));
+    ask(&mut table, window, thumb(1, 2, 1), 2, Device::Local(4));
+    let first = table.dispatch(ms(1)).expect("one read at a time");
+    table.set_background(0, 100);
+    assert!(table.dispatch(ms(2)).is_none());
+    assert!(finish(&mut table, &first, MIB).unwrap().value.is_none());
+    assert!(table.dispatch(ms(3)).is_none(), "nothing fits a zero cap");
+
+    // Prefetch allowance held by unseen imminent pages is not spent twice.
+    let mut table = Table::new(Limits {
+        prefetch: 7 * MIB,
+        ..Limits::default()
+    });
+    table.advance(reader);
+    table.advance(window);
+    page(&mut table, reader, 1, Group::Imminent, Device::Memory, 1);
+    let imminent = table.dispatch(ms(1)).expect("imminent page");
+    finish(&mut table, &imminent, 4 * MIB);
+    let costly = Source::<u32>::Decode(DecodeCost {
+        input: 0,
+        scratch: 4 * MIB,
+        output: 0,
+    });
+    request(
+        &mut table,
+        window,
+        thumb(1, 1, 1),
+        visible(1),
+        work(0, &costly, (Device::Memory, Device::Memory), SCALE),
+    );
+    assert!(
+        table.dispatch(ms(2)).is_none(),
+        "the allowance left is too small"
+    );
+    assert!(table.dispatch(ms(3)).is_none());
+
+    // A thumbnail that a turn joins while it runs finds room in the decode
+    // allocation for its result instead of overrunning it.
+    let mut table = Table::new(Limits {
+        decoded: 4 * MIB + MIB / 2,
+        ..Limits::default()
+    });
+    table.advance(reader);
+    table.advance(window);
+    page(
+        &mut table,
+        reader,
+        1,
+        Group::VisiblePreview,
+        Device::Memory,
+        1,
+    );
+    let shown = table.dispatch(ms(1)).expect("page");
+    finish(&mut table, &shown, 4 * MIB);
+    ask(&mut table, window, thumb(1, 1, 1), 1, Device::Memory);
+    let running = table.dispatch(ms(2)).expect("thumbnail");
+    let joined = request_foreground(&mut table, reader, thumb(1, 1, 1));
+    assert!(matches!(joined, Subscription::Waiting));
+    let published = finish(&mut table, &running, MIB).expect("current");
+    assert!(published.value.is_some());
+    assert!(
+        table.dispatch(ms(3)).is_none(),
+        "the tables stay consistent"
+    );
 
     // A page invalidated while leased is evicted first once released, ahead
     // of a valid page that was used longer ago.

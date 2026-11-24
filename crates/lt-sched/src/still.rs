@@ -816,7 +816,9 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             && (group.foreground()
                 || (cpu < self.limits.workers
                     && total <= self.limits.prefetch
-                    && (group != Group::Background || bytes.output <= self.limits.background)))
+                    && (group != Group::Background
+                        || (bytes.output <= self.limits.background
+                            && self.limits.background_entries > 0))))
     }
 
     /// Earliest time eligibility may change after a failed dispatch. Pass the
@@ -904,9 +906,15 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             // background pool, so a full decode allocation cannot starve it.
             let background = group == Group::Background;
             let admitted = if background {
-                self.shortage(bytes, false).0 == 0
-                    && bytes.reserved() <= self.limits.prefetch - self.speculation
-                    && bytes.output <= self.limits.background - self.background_output
+                let (total_short, _, prefetch_short) = self.shortage(bytes, true);
+                total_short == 0
+                    && prefetch_short == 0
+                    && self.limits.background_entries > 0
+                    && bytes.output
+                        <= self
+                            .limits
+                            .background
+                            .saturating_sub(self.background_output)
             } else {
                 self.make_room(bytes, speculative, &keep)
             };
@@ -1057,7 +1065,10 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         let value = result
             .filter(|(_, bytes)| {
                 *bytes <= running.bytes.output
-                    && (demand.group.foreground()
+                    // A turn's output was reserved in the decode allocation at
+                    // dispatch, unless the execution began as background work
+                    // and was joined by a turn since: that one must find room.
+                    && ((demand.group.foreground() && !running.background)
                         || (demand.group == Group::Background && self.make_background_room(*bytes))
                         || (demand.group != Group::Background
                             && self.make_room(
@@ -1066,7 +1077,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                                     scratch: 0,
                                     output: *bytes,
                                 },
-                                true,
+                                !demand.group.foreground(),
                                 &demand.after,
                             )))
             })

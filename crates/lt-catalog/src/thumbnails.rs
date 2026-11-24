@@ -219,9 +219,6 @@ fn walk_links(path: &Path) -> PathBuf {
                 match fs::read_link(&next) {
                     Ok(target) if links < MAX_LINKS => {
                         links += 1;
-                        if target.has_root() {
-                            resolved = PathBuf::new();
-                        }
                         // The target's components go in front of the rest.
                         for part in parts(&target).rev() {
                             pending.push_front(part);
