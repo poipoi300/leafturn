@@ -310,7 +310,7 @@ fn history_lists_recent_books_and_reopens_the_saved_occurrence() {
         assert!(view.history_rows().is_none());
         assert!(!view.window_state().history_visible);
         assert_eq!(
-            view.availability(CommandId::ToggleHistory.spec(), &windowed(), cx),
+            view.availability(CommandId::ToggleHistory.spec(), None, &windowed(), cx),
             Ok(())
         );
     });
@@ -491,7 +491,7 @@ fn history_needs_a_library_and_reports_one_that_cannot_list() {
     window.update(|view, window, cx| {
         assert!(!view.dispatch_registered(toggle(ToggleMode::On), window, cx));
         assert_eq!(
-            view.availability(CommandId::ToggleHistory.spec(), &windowed(), cx),
+            view.availability(CommandId::ToggleHistory.spec(), None, &windowed(), cx),
             Err(super::super::Unavailable::NotHere)
         );
     });

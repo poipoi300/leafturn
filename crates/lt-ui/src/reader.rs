@@ -48,6 +48,7 @@ mod thumbnails;
 mod transforms;
 mod transition;
 mod viewport;
+mod window_commands;
 
 pub use decode::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
@@ -804,6 +805,12 @@ pub struct ReaderView {
     text_inputs: Vec<FocusHandle>,
     /// The command palette, closed until `app.palette` opens it.
     palette: palette::Palette,
+    /// How the platform window maximizes.
+    chrome: Box<dyn window_commands::Chrome>,
+    /// What had the keyboard before `window.focus.reader` took it.
+    focus_return: window_commands::FocusReturn,
+    /// `window.maximize` was run from fullscreen and waits for it to end.
+    maximize_after_fullscreen: bool,
 }
 
 impl ReaderView {
@@ -1101,6 +1108,9 @@ impl ReaderView {
             input: options.input.clone(),
             text_inputs: Vec::new(),
             palette: palette::Palette::new(),
+            chrome: Box::new(window_commands::NativeChrome),
+            focus_return: None,
+            maximize_after_fullscreen: false,
         };
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);
@@ -1746,6 +1756,14 @@ impl ReaderView {
         if typing && key != "tab" {
             return;
         }
+        if !typing
+            && key == "escape"
+            && !modifiers.modified()
+            && self.escape_fullscreen(event.is_held, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
@@ -1936,6 +1954,7 @@ impl gpui_kit::EventEmitter<PathsDropped> for ReaderView {}
 
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.finish_maximize(window);
         // Reduced motion, or a move set to take no time, ends a move at once.
         let reduced = self.transition(cx).is_zero();
         if self.transforms.preferences.page_move(reduced).1.is_zero() {
