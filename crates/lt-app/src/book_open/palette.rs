@@ -1,7 +1,7 @@
-//! The book commands a reader's command palette offers, run as their
-//! shortcuts run them: opening, reloading and closing the window's book,
-//! moving to a neighbouring book, and its bookmark, and closing the
-//! application.
+//! The book commands the reader hands to the application, from its keymap
+//! and its command palette alike: opening, reloading and closing the
+//! window's book, moving to a neighbouring book, and its bookmark, and
+//! closing the application.
 
 use gpui_kit::{AnyWindowHandle, App, WindowId};
 use lt_command::{Argument, CommandId, Invocation, ReaderState};
@@ -10,7 +10,7 @@ use lt_ui::reader::{CommandHost, ReaderView};
 use super::ReaderLaunch;
 use crate::adjacent::{ActiveBooks, Status};
 
-/// The launch, as the palette's host for book commands.
+/// The launch, as the reader's host for book commands.
 pub(super) struct PaletteCommands(pub ReaderLaunch);
 
 impl CommandHost for PaletteCommands {
@@ -48,8 +48,8 @@ impl CommandHost for PaletteCommands {
         }
     }
 
-    /// Each command acts on the reader window the palette ran it from, even
-    /// when another window has become active since.
+    /// Each command acts on the reader window that ran it, even when another
+    /// window has become active since.
     fn run(&self, invocation: Invocation, window: AnyWindowHandle, cx: &mut App) {
         let Some(window) = window.downcast::<ReaderView>() else {
             return;

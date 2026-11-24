@@ -3011,8 +3011,8 @@ source = "NeeView/Command/Commands/PrevBookCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Prev Book: Open previous book on the bookshelf. The Reading MVP has no bookshelf, so the collection is the supported folders and archive books in the open book's parent directory, as the bookshelf would list that place: folders before archives, then NeeView's natural name order with the name's bytes breaking ties, with the folder-book `ExcludeRegexes` and hidden entries left out and no wrap at either end. A parent too large to list within 100,000 entries is refused, not cut short. Moving to the parent opens the directory as a folder book, so it needs a supported page of its own. A book that is gone keeps its place in the order. The commands are disabled with no neighbour, when the system refuses the directory (the folder grant), and at a filesystem root. Phase 2's bookshelf supplies the panel's own collection. Leafturn binds Alt+PageUp, Alt+PageDown and Alt+Up, because Up and Down already move through the page list and the settings window."
-tests = ["test:lt-format-host::adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books", "test:lt-app::parent_and_sibling_commands_open_through_the_reader_queue"]
+expected = "Prev Book: Open previous book on the bookshelf. The Reading MVP has no bookshelf, so the collection is the supported folders and archive books in the open book's parent directory, as the bookshelf would list that place: folders before archives, then NeeView's natural name order with the name's bytes breaking ties, with the folder-book `ExcludeRegexes` and hidden entries left out and no wrap at either end. A parent too large to list within 100,000 entries is refused, not cut short. Moving to the parent opens the directory as a folder book, so it needs a supported page of its own. A book that is gone keeps its place in the order. The commands are disabled with no neighbour, when the system refuses the directory (the folder grant), and at a filesystem root. Phase 2's bookshelf supplies the panel's own collection. Leafturn binds Alt+PageUp, Alt+PageDown and Alt+Up, because Up and Down already move through the page list and the settings window, so the preset leaves Up and Down out. The reader runs the commands from the keymap, and the shortcut editor sets their keys."
+tests = ["test:lt-format-host::adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books", "test:lt-app::parent_and_sibling_commands_open_through_the_reader_queue", "test:lt-app::rebound_book_next_and_bookmark_toggle_run_from_their_new_keys_only"]
 
 [rows.defaults]
 group = "BookMove"
@@ -3033,8 +3033,8 @@ source = "NeeView/Command/Commands/NextBookCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Next Book: Open next book on the bookshelf. The Reading MVP has no bookshelf, so the collection is the supported folders and archive books in the open book's parent directory, as the bookshelf would list that place: folders before archives, then NeeView's natural name order with the name's bytes breaking ties, with the folder-book `ExcludeRegexes` and hidden entries left out and no wrap at either end. A parent too large to list within 100,000 entries is refused, not cut short. Moving to the parent opens the directory as a folder book, so it needs a supported page of its own. A book that is gone keeps its place in the order. The commands are disabled with no neighbour, when the system refuses the directory (the folder grant), and at a filesystem root. Phase 2's bookshelf supplies the panel's own collection. Leafturn binds Alt+PageUp, Alt+PageDown and Alt+Up, because Up and Down already move through the page list and the settings window."
-tests = ["test:lt-format-host::adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books", "test:lt-app::parent_and_sibling_commands_open_through_the_reader_queue"]
+expected = "Next Book: Open next book on the bookshelf. The Reading MVP has no bookshelf, so the collection is the supported folders and archive books in the open book's parent directory, as the bookshelf would list that place: folders before archives, then NeeView's natural name order with the name's bytes breaking ties, with the folder-book `ExcludeRegexes` and hidden entries left out and no wrap at either end. A parent too large to list within 100,000 entries is refused, not cut short. Moving to the parent opens the directory as a folder book, so it needs a supported page of its own. A book that is gone keeps its place in the order. The commands are disabled with no neighbour, when the system refuses the directory (the folder grant), and at a filesystem root. Phase 2's bookshelf supplies the panel's own collection. Leafturn binds Alt+PageUp, Alt+PageDown and Alt+Up, because Up and Down already move through the page list and the settings window, so the preset leaves Up and Down out. The reader runs the commands from the keymap, and the shortcut editor sets their keys."
+tests = ["test:lt-format-host::adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books", "test:lt-app::parent_and_sibling_commands_open_through_the_reader_queue", "test:lt-app::rebound_book_next_and_bookmark_toggle_run_from_their_new_keys_only"]
 
 [rows.defaults]
 group = "BookMove"
@@ -3170,8 +3170,8 @@ source = "NeeView/Command/Commands/MoveToParentBookCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Go to parent: Open the upper hierarchy as a book. The Reading MVP has no bookshelf, so the collection is the supported folders and archive books in the open book's parent directory, as the bookshelf would list that place: folders before archives, then NeeView's natural name order with the name's bytes breaking ties, with the folder-book `ExcludeRegexes` and hidden entries left out and no wrap at either end. A parent too large to list within 100,000 entries is refused, not cut short. Moving to the parent opens the directory as a folder book, so it needs a supported page of its own. A book that is gone keeps its place in the order. The commands are disabled with no neighbour, when the system refuses the directory (the folder grant), and at a filesystem root. Phase 2's bookshelf supplies the panel's own collection. Leafturn binds Alt+PageUp, Alt+PageDown and Alt+Up, because Up and Down already move through the page list and the settings window."
-tests = ["test:lt-format-host::adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books", "test:lt-app::parent_and_sibling_commands_open_through_the_reader_queue"]
+expected = "Go to parent: Open the upper hierarchy as a book. The Reading MVP has no bookshelf, so the collection is the supported folders and archive books in the open book's parent directory, as the bookshelf would list that place: folders before archives, then NeeView's natural name order with the name's bytes breaking ties, with the folder-book `ExcludeRegexes` and hidden entries left out and no wrap at either end. A parent too large to list within 100,000 entries is refused, not cut short. Moving to the parent opens the directory as a folder book, so it needs a supported page of its own. A book that is gone keeps its place in the order. The commands are disabled with no neighbour, when the system refuses the directory (the folder grant), and at a filesystem root. Phase 2's bookshelf supplies the panel's own collection. Leafturn binds Alt+PageUp, Alt+PageDown and Alt+Up, because Up and Down already move through the page list and the settings window, so the preset leaves Up and Down out. The reader runs the commands from the keymap, and the shortcut editor sets their keys."
+tests = ["test:lt-format-host::adjacent_book_navigation_is_ordered_bounded_and_uses_supported_books", "test:lt-app::parent_and_sibling_commands_open_through_the_reader_queue", "test:lt-app::rebound_book_next_and_bookmark_toggle_run_from_their_new_keys_only"]
 
 [rows.defaults]
 group = "BookMove"
@@ -3610,8 +3610,8 @@ source = "NeeView/Command/Commands/TogglePageModeCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle page mode: Toggle page mode in sequance"
-tests = ["test:lt-core::changing_page_mode_starts_at_the_lowest_visible_ordinal", "test:lt-ui::facing_toggle_and_shift_arrows_build_the_requested_spread"]
+expected = "Toggle page mode: Toggle page mode in sequance Leafturn binds S, which the shortcut editor can change, where upstream binds no key."
+tests = ["test:lt-core::changing_page_mode_starts_at_the_lowest_visible_ordinal", "test:lt-ui::facing_toggle_and_shift_arrows_build_the_requested_spread", "test:lt-ui::the_page_mode_toggle_answers_to_the_key_the_user_binds_and_not_to_s"]
 
 [rows.defaults]
 group = "PageSetting"
@@ -4240,7 +4240,7 @@ tier = "P0"
 owner = "lt-catalog"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Toggle bookmark: Toggle bookmark for currently open book. The bookmark is a membership row on the book's one library record, beside its history membership and saved page, so clearing it keeps the book recent and on its page, and a book that is both has a single memory. The command takes NeeView's shared ToggleMode: Toggle flips, On and Off are idempotent. It is disabled with no book open and with no library attached, and its checkmark follows the active book's bookmark. Not behaviour_matches yet. The Folder parameter is not read, because the Reading MVP keeps one flat set of bookmarks; Phase 2 adds bookmark folders, hierarchy, the library panel and the import of NeeView's Bookmark.json. The command's message ('Bookmark added' or removed) waits for the app's on-screen messages, and a book is bookmarked by its canonical path, so one that has moved is a new book until relink. Leafturn binds Ctrl+D (Cmd+D on macOS), NeeView's shortcut, to the book the active reader window shows."
-tests = ["test:lt-catalog::bookmark_toggle_shares_book_memory_with_history", "test:lt-command::bookmark_command_is_disabled_without_a_book", "test:lt-app::the_bookmark_shortcut_targets_the_active_book_and_keeps_its_page"]
+tests = ["test:lt-catalog::bookmark_toggle_shares_book_memory_with_history", "test:lt-command::bookmark_command_is_disabled_without_a_book", "test:lt-app::the_bookmark_shortcut_targets_the_active_book_and_keeps_its_page", "test:lt-app::rebound_book_next_and_bookmark_toggle_run_from_their_new_keys_only"]
 
 [rows.defaults]
 group = "Bookmark"

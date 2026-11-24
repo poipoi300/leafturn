@@ -243,16 +243,9 @@ impl ReaderLaunch {
         }
     }
 
-    /// `book.reload`: opens the active window's book again on the page it was
-    /// left at. A window whose open failed tries again, which is how a book
-    /// is retried once its folder is granted or its file has come back.
-    pub fn reload_active(&self, cx: &mut App) {
-        if let Some(window) = cx.active_window().and_then(reader_window) {
-            self.reload(window, cx);
-        }
-    }
-
-    /// `book.reload` for `window`.
+    /// `book.reload`: opens `window`'s book again on the page it was left at.
+    /// A window whose open failed tries again, which is how a book is retried
+    /// once its folder is granted or its file has come back.
     pub fn reload(&self, window: WindowHandle<ReaderView>, cx: &mut App) {
         let id = window.window_id();
         let status = ActiveBooks::status(id, cx);
@@ -283,15 +276,8 @@ impl ReaderLaunch {
         });
     }
 
-    /// `book.close`: closes the active window's book, or stops it opening,
-    /// and leaves the window empty.
-    pub fn close_active(&self, cx: &mut App) {
-        if let Some(window) = cx.active_window().and_then(reader_window) {
-            self.close(window, cx);
-        }
-    }
-
-    /// `book.close` for `window`.
+    /// `book.close`: closes `window`'s book, or stops it opening, and leaves
+    /// the window empty.
     pub fn close(&self, window: WindowHandle<ReaderView>, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         if let Err(reason) = gate(CommandId::CloseBook, status.as_ref(), false) {
@@ -382,10 +368,7 @@ mod tests {
     use lt_ui::reader::PathsDropped;
 
     use super::*;
-    use crate::{
-        adjacent::Status,
-        book_open::{CloseBook, OpenBookFile, OpenParentBook, ReloadBook},
-    };
+    use crate::adjacent::Status;
 
     fn sample() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz")
@@ -553,7 +536,7 @@ mod tests {
         let (asking, other) = (all[0], all[1]);
 
         activate(app, asking);
-        app.dispatch_action(asking.into(), OpenBookFile);
+        app.simulate_keystrokes(asking.into(), "ctrl-o");
         assert!(app.did_prompt_for_paths());
         let (a, b) = (books.join("a.cbz"), books.join("b.cbz"));
         let picked = vec![a.clone(), b.clone()];
@@ -616,13 +599,13 @@ mod tests {
 
         // Reload opens the book again on the page it was left on.
         let before = root(app, window);
-        app.dispatch_action(window.into(), ReloadBook);
+        app.simulate_keystrokes(window.into(), "f5");
         settle(app, window);
         assert_ne!(root(app, window), before);
         assert_eq!(title(app, window), page_two);
 
         // Close leaves an empty window with nothing to reload or close again.
-        app.dispatch_action(window.into(), CloseBook);
+        app.simulate_keystrokes(window.into(), "secondary-shift-w");
         settle(app, window);
         assert_eq!(status(app, window), Some(Status::Empty));
         let empty = root(app, window);
@@ -633,9 +616,9 @@ mod tests {
         );
         for action in [0, 1] {
             if action == 0 {
-                app.dispatch_action(window.into(), ReloadBook);
+                app.simulate_keystrokes(window.into(), "f5");
             } else {
-                app.dispatch_action(window.into(), CloseBook);
+                app.simulate_keystrokes(window.into(), "secondary-shift-w");
             }
             settle(app, window);
             assert_eq!(root(app, window), empty);
@@ -659,7 +642,7 @@ mod tests {
             "{message:?}"
         );
         std::fs::copy(sample(), &late).unwrap();
-        app.dispatch_action(window.into(), ReloadBook);
+        app.simulate_keystrokes(window.into(), "f5");
         settle(app, window);
         assert!(matches!(status(app, window), Some(Status::Open(_))));
         assert!(title(app, window).contains("late.cbz"));
@@ -936,7 +919,7 @@ mod tests {
             window
         };
         let ask_for_siblings = |app: &mut TestAppContext, window: WindowHandle<ReaderView>| {
-            app.dispatch_action(window.into(), OpenParentBook);
+            app.simulate_keystrokes(window.into(), "alt-up");
             settle(app, window);
         };
 

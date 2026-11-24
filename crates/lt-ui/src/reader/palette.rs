@@ -50,7 +50,7 @@ const RING: f32 = 2.0;
 
 /// Commands a reader window does not run itself, which the application runs
 /// for it: opening, reloading and closing books, moving between books and
-/// bookmarks. The palette offers them once a host is installed.
+/// bookmarks. The keymap and the palette offer them once a host is installed.
 pub trait CommandHost: 'static {
     /// Whether the application runs `id`.
     fn runs(&self, id: CommandId) -> bool;
@@ -59,8 +59,7 @@ pub trait CommandHost: 'static {
     /// whether its book can be reloaded or bookmarked, to `state`.
     fn describe(&self, window: WindowId, state: &mut ReaderState, cx: &App);
 
-    /// Runs `invocation` for the reader in `window`, once the palette has
-    /// closed and the window is free.
+    /// Runs `invocation` for the reader in `window`, once the window is free.
     fn run(&self, invocation: Invocation, window: AnyWindowHandle, cx: &mut App);
 }
 
@@ -214,7 +213,7 @@ impl Palette {
 
 /// Whether this reader runs `id` itself, through [`ReaderView::dispatch_registered`].
 pub(super) const fn reader_runs(id: CommandId) -> bool {
-    super::input::Owner::of(id).is_some()
+    ReaderView::runs(id)
 }
 
 /// What a row found by a NeeView name stands for when that name fixes the
@@ -835,11 +834,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         self.close_palette(window, cx);
-        if reader_runs(invocation.id()) {
-            self.dispatch_registered(invocation, window, cx);
-        } else {
-            self.dispatch_hosted(invocation, window, cx);
-        }
+        self.dispatch_registered(invocation, window, cx);
     }
 
     /// Hands `invocation` to the application, once the window is free, if it

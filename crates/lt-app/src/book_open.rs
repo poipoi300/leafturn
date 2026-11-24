@@ -36,6 +36,8 @@ mod history;
 mod palette;
 #[cfg(test)]
 mod quarantine_tests;
+#[cfg(test)]
+mod rebind_tests;
 pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
@@ -47,32 +49,17 @@ use super::{
 gpui_kit::actions!(
     leafturn,
     [
-        OpenBookFile,
-        OpenBookFolder,
-        OpenPreviousBook,
-        OpenNextBook,
-        OpenParentBook,
-        ToggleBookmark,
-        ReloadBook,
-        CloseBook
+        /// Opens a folder as a book. The registry has no command for it, so
+        /// this is the one open shortcut that stays outside the keymap.
+        OpenBookFolder
     ]
 );
 
-/// NeeView's `ToggleBookmark` shortcut, Ctrl+D, with Cmd for Ctrl on macOS.
-const BOOKMARK_KEY: &str = if cfg!(target_os = "macos") {
-    "cmd-d"
+/// Ctrl+Shift+O, with Cmd for Ctrl on macOS.
+const OPEN_FOLDER_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-o"
 } else {
-    "ctrl-d"
-};
-
-/// `book.reload` and `book.close` have no NeeView shortcut, so Leafturn binds
-/// the browsers' reload key and Ctrl+Shift+W (Cmd on macOS), which cannot be
-/// mistaken for closing the window.
-const RELOAD_KEY: &str = "f5";
-const CLOSE_KEY: &str = if cfg!(target_os = "macos") {
-    "cmd-shift-w"
-} else {
-    "ctrl-shift-w"
+    "ctrl-shift-o"
 };
 
 #[derive(Clone, Default)]
@@ -227,63 +214,16 @@ impl ReaderLaunch {
             })
             .detach();
         }
-        let (open_file, open_folder) = if cfg!(target_os = "macos") {
-            ("cmd-o", "cmd-shift-o")
-        } else {
-            ("ctrl-o", "ctrl-shift-o")
-        };
-        // NeeView's Up and Down also move through the page list and the
-        // settings window here, so Leafturn moves between books with the
-        // modified keys. These run outside the keymap until the book
-        // commands are dispatched from it; see poipoi300/leafturn#125.
-        let (previous, next, parent) = ("alt-pageup", "alt-pagedown", "alt-up");
-        cx.bind_keys([
-            KeyBinding::new(open_file, OpenBookFile, None),
-            KeyBinding::new(open_folder, OpenBookFolder, None),
-            KeyBinding::new(previous, OpenPreviousBook, None),
-            KeyBinding::new(next, OpenNextBook, None),
-            KeyBinding::new(parent, OpenParentBook, None),
-            // NeeView's `ToggleBookmark` binding.
-            KeyBinding::new(BOOKMARK_KEY, ToggleBookmark, None),
-            KeyBinding::new(RELOAD_KEY, ReloadBook, None),
-            KeyBinding::new(CLOSE_KEY, CloseBook, None),
-        ]);
-        let files = self.clone();
+        // The book and bookmark commands run from the reader's keymap, where
+        // the shortcut editor sets their keys. Only choosing a folder has no
+        // command to bind.
+        cx.bind_keys([KeyBinding::new(OPEN_FOLDER_KEY, OpenBookFolder, None)]);
         let folders = self.clone();
-        cx.on_action(move |_: &OpenBookFile, cx| files.prompt(false, cx));
         cx.on_action(move |_: &OpenBookFolder, cx| folders.prompt(true, cx));
-        let previous = self.clone();
-        let next = self.clone();
-        let parent = self.clone();
-        cx.on_action(move |_: &OpenPreviousBook, cx| {
-            previous.move_book(CommandId::PreviousBook, cx);
-        });
-        cx.on_action(move |_: &OpenNextBook, cx| next.move_book(CommandId::NextBook, cx));
-        cx.on_action(move |_: &OpenParentBook, cx| parent.move_book(CommandId::ParentBook, cx));
-        let bookmark = self.clone();
-        cx.on_action(move |_: &ToggleBookmark, cx| {
-            bookmark.bookmark_active(ToggleMode::Toggle, cx);
-        });
-        let reload = self.clone();
-        let close = self.clone();
-        cx.on_action(move |_: &ReloadBook, cx| reload.reload_active(cx));
-        cx.on_action(move |_: &CloseBook, cx| close.close_active(cx));
-        // The command palette offers the same commands.
+        // The reader runs these commands through the same host as its palette.
         lt_ui::reader::install_command_host(palette::PaletteCommands(self.clone()), cx);
         if self.library.is_some() {
             lt_ui::reader::install_history_host(history::RecentBooks(self.clone()), cx);
-        }
-    }
-
-    /// Runs `bookmark.toggle` with `mode` for the book the active reader
-    /// window shows. The shortcut and the command palette both come here, so
-    /// each acts on the active book and nothing happens without one.
-    pub fn bookmark_active(&self, mode: ToggleMode, cx: &mut App) {
-        if let Some(window) = cx
-            .active_window()
-            .and_then(|handle| handle.downcast::<ReaderView>())
-        {
-            self.bookmark_book(mode, window, cx);
         }
     }
 
@@ -303,9 +243,7 @@ impl ReaderLaunch {
         }
     }
 
-    /// `book.open` without a path: asks for books, and opens what is chosen
-    /// as a request of the picker's own. The first book replaces the window
-    /// that asked, and each other book opens in a window of its own.
+    /// Asks the active reader window for folders to open.
     fn prompt(&self, directory: bool, cx: &mut App) {
         if let Some(window) = cx
             .active_window()
@@ -315,7 +253,10 @@ impl ReaderLaunch {
         }
     }
 
-    /// `book.open` without a path for `window`.
+    /// `book.open` without a path for `window`: asks for books, and opens
+    /// what is chosen as a request of the picker's own. The first book
+    /// replaces the window that asked, and each other book opens in a window
+    /// of its own.
     fn prompt_for(&self, directory: bool, window: WindowHandle<ReaderView>, cx: &mut App) {
         let status = ActiveBooks::status(window.window_id(), cx);
         if let Err(reason) = flow::gate(CommandId::OpenBook, status.as_ref(), false) {
@@ -344,17 +285,6 @@ impl ReaderLaunch {
             Ok(Ok(None)) | Err(_) => {}
         })
         .detach();
-    }
-
-    /// Runs `book.previous`, `book.next` or `book.parent` in the active reader
-    /// window. Nothing happens when the registry says the command cannot run.
-    fn move_book(&self, id: CommandId, cx: &mut App) {
-        if let Some(window) = cx
-            .active_window()
-            .and_then(|handle| handle.downcast::<ReaderView>())
-        {
-            self.open_adjacent(id, window, cx);
-        }
     }
 
     /// Lists the open book's parent directory off the main thread, asks the
@@ -1096,7 +1026,7 @@ PresetPageReadOrder = "LeftToRight"
                 Status::Open(books.join("second.cbz").canonicalize().unwrap()),
             ),
         ] {
-            app.dispatch_action(window.into(), OpenBookFile);
+            app.simulate_keystrokes(window.into(), "ctrl-o");
             assert!(app.did_prompt_for_paths());
             app.simulate_path_prompt_response(|options| {
                 assert!(!options.directories && options.files && options.multiple);
@@ -1140,7 +1070,7 @@ PresetPageReadOrder = "LeftToRight"
     /// A series folder with `Vol 1`, `Vol 2` and `Vol 10` archives (which sort
     /// in that order and not `Vol 1`, `Vol 10`, `Vol 2`), an `Extras` folder
     /// that sorts before them and a cover image beside them.
-    fn series(root: &Path) -> PathBuf {
+    pub(super) fn series(root: &Path) -> PathBuf {
         let source =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
         let series = root.join("Series");
@@ -1209,7 +1139,7 @@ PresetPageReadOrder = "LeftToRight"
 
         // The last volume is the end of the collection: no wrap, no new book.
         let at_end = root(&app);
-        app.dispatch_action(window.into(), OpenNextBook);
+        app.simulate_keystrokes(window.into(), "alt-pagedown");
         settle(&mut app);
         assert_eq!(root(&app), at_end);
         assert_eq!(visual.window_title().unwrap(), last);
@@ -1226,10 +1156,10 @@ PresetPageReadOrder = "LeftToRight"
         settle(&mut app);
         assert_eq!(visual.window_title().unwrap(), page_two);
         // Volume 1, then the folder that sorts before the archives.
-        app.dispatch_action(window.into(), OpenPreviousBook);
+        app.simulate_keystrokes(window.into(), "alt-pageup");
         settle(&mut app);
         assert!(visual.window_title().unwrap().contains("Vol 1.cbz"));
-        app.dispatch_action(window.into(), OpenPreviousBook);
+        app.simulate_keystrokes(window.into(), "alt-pageup");
         settle(&mut app);
         let extras = visual.window_title().unwrap();
         assert!(
@@ -1237,7 +1167,7 @@ PresetPageReadOrder = "LeftToRight"
             "{extras}"
         );
         let at_start = root(&app);
-        app.dispatch_action(window.into(), OpenPreviousBook);
+        app.simulate_keystrokes(window.into(), "alt-pageup");
         settle(&mut app);
         assert_eq!(root(&app), at_start);
 
@@ -1251,13 +1181,13 @@ PresetPageReadOrder = "LeftToRight"
             "{parent}"
         );
         let top = root(&app);
-        app.dispatch_action(window.into(), OpenParentBook);
+        app.simulate_keystrokes(window.into(), "alt-up");
         settle(&mut app);
         assert_eq!(root(&app), top);
-        app.dispatch_action(window.into(), OpenPreviousBook);
+        app.simulate_keystrokes(window.into(), "alt-pageup");
         settle(&mut app);
         assert_eq!(root(&app), top);
-        app.dispatch_action(window.into(), OpenNextBook);
+        app.simulate_keystrokes(window.into(), "alt-pagedown");
         settle(&mut app);
         assert_eq!(root(&app), top);
         app.update(|cx| cx.shutdown());
@@ -1315,7 +1245,7 @@ PresetPageReadOrder = "LeftToRight"
                 .unwrap()
                 .ends_with(" — chapter/page 2.PNG")
         );
-        press(&mut app, BOOKMARK_KEY);
+        press(&mut app, "secondary-d");
         assert!(bookmarked(&vol_2));
         assert!(!bookmarked(&vol_1) && !bookmarked(&vol_10));
 
@@ -1324,9 +1254,9 @@ PresetPageReadOrder = "LeftToRight"
         press(&mut app, "alt-pagedown");
         assert!(visual.window_title().unwrap().contains("Vol 10.cbz"));
         assert!(!bookmarked(&vol_10));
-        press(&mut app, BOOKMARK_KEY);
+        press(&mut app, "secondary-d");
         assert!(bookmarked(&vol_10) && bookmarked(&vol_2));
-        press(&mut app, BOOKMARK_KEY);
+        press(&mut app, "secondary-d");
         assert!(!bookmarked(&vol_10) && bookmarked(&vol_2));
 
         // Back on the first volume the bookmark is still there, and so is the
@@ -1338,7 +1268,7 @@ PresetPageReadOrder = "LeftToRight"
                 .unwrap()
                 .ends_with(" — chapter/page 2.PNG")
         );
-        press(&mut app, BOOKMARK_KEY);
+        press(&mut app, "secondary-d");
         assert!(!bookmarked(&vol_2));
         app.update(|cx| cx.shutdown());
         drop((books, launch));
@@ -1400,7 +1330,7 @@ PresetPageReadOrder = "LeftToRight"
         // The folder has no pages, so the window shows no book to bookmark.
         let status = app.update(|cx| ActiveBooks::status(window.window_id(), cx));
         assert_eq!(status, Some(Status::Failed));
-        app.simulate_keystrokes(window.into(), BOOKMARK_KEY);
+        app.simulate_keystrokes(window.into(), "secondary-d");
         app.run_until_parked();
         app.update(|cx| cx.shutdown());
         drop(launch);
@@ -1434,7 +1364,7 @@ PresetPageReadOrder = "LeftToRight"
         })
         .unwrap();
         // The reader keeps running, and no library file appears.
-        app.simulate_keystrokes(window.into(), BOOKMARK_KEY);
+        app.simulate_keystrokes(window.into(), "secondary-d");
         app.run_until_parked();
         let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), &app);
         assert!(visual.window_title().unwrap().contains("Vol 2.cbz"));

@@ -1869,7 +1869,7 @@ impl ReaderView {
     }
 
     /// The keys the keymap does not bind: Shift with a turning key steps one
-    /// page, and S switches between single and facing pages.
+    /// page.
     fn step_key(
         &mut self,
         key: &str,
@@ -1893,7 +1893,6 @@ impl ReaderView {
             }
             "pageup" if modifiers.shift => Command::Turn(Turn::Previous, TurnUnit::Page),
             "pagedown" if modifiers.shift => Command::Turn(Turn::Next, TurnUnit::Page),
-            "s" if !event.is_held && !modifiers.shift => Command::Book(BookEdit::PageMode(None)),
             _ => return,
         };
         self.queue_navigation(command, window, cx);

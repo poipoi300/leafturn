@@ -139,20 +139,51 @@ const fn pan(direction: Direction) -> Option<Argument> {
     })
 }
 
+/// A shortcut that uses the platform's command key on macOS, where NeeView's
+/// Ctrl shortcut stays listed beside it. Elsewhere Ctrl is all there is.
+macro_rules! macos_command {
+    ($name:ident, $shortcut:literal) => {
+        #[cfg(target_os = "macos")]
+        const $name: Option<&str> = Some($shortcut);
+        #[cfg(not(target_os = "macos"))]
+        const $name: Option<&str> = None;
+    };
+}
+
+macos_command!(OPEN_BOOK_MACOS, "Meta+O");
+macos_command!(BOOKMARK_MACOS, "Meta+D");
+
+/// Ctrl and Shift with a key, or Command and Shift on macOS.
+const CLOSE_BOOK: &str = if cfg!(target_os = "macos") {
+    "Meta+Shift+W"
+} else {
+    "Ctrl+Shift+W"
+};
+
 use Availability::{
     Always, Book, Close, Filmstrip, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Turn, Window,
 };
 
 roster! {
-    OpenBook => "book.open", "Open book", Window, &[nv!("LoadAs", shortcut: "Ctrl+O")];
-    ReloadBook => "book.reload", "Reload book", Reload, &[nv!("ReLoad", mouse_gesture: "UD")];
-    CloseBook => "book.close", "Close book", Close, &[nv!("Unload")];
-    PreviousBook => "book.previous", "Previous book", Sibling(BookDirection::Previous), &[nv!("PrevBook", shortcut: "Up", mouse_gesture: "LU")];
-    NextBook => "book.next", "Next book", Sibling(BookDirection::Next), &[nv!("NextBook", shortcut: "Down", mouse_gesture: "LD")];
+    OpenBook => "book.open", "Open book", Window, &[nv!("LoadAs", shortcut: "Ctrl+O")],
+        native_shortcut: OPEN_BOOK_MACOS;
+    ReloadBook => "book.reload", "Reload book", Reload, &[nv!("ReLoad", mouse_gesture: "UD")],
+        native_shortcut: Some("F5");
+    CloseBook => "book.close", "Close book", Close, &[nv!("Unload")],
+        native_shortcut: Some(CLOSE_BOOK);
+    PreviousBook => "book.previous", "Previous book", Sibling(BookDirection::Previous), &[
+        nv!("PrevBook", shortcut: "Up", mouse_gesture: "LU", reader_drop: "Up"),
+    ],
+        native_shortcut: Some("Alt+PageUp");
+    NextBook => "book.next", "Next book", Sibling(BookDirection::Next), &[
+        nv!("NextBook", shortcut: "Down", mouse_gesture: "LD", reader_drop: "Down"),
+    ],
+        native_shortcut: Some("Alt+PageDown");
     ParentBook => "book.parent", "Open parent folder", Parent, &[nv!("MoveToParentBook", shortcut: "Alt+Up")];
     BookmarkToggle => "bookmark.toggle", "Toggle bookmark", Availability::Bookmark, &[
         nv!("ToggleBookmark", shortcut: "Ctrl+D", show_message: true, parameter_type: Some("ToggleBookmark")),
     ],
+        native_shortcut: BOOKMARK_MACOS,
         parameters: TOGGLE,
         checked_state: Checked::Bookmark,
         osd: OsdPolicy::Always;
@@ -210,6 +241,7 @@ roster! {
         nv!("TogglePageMode", show_message: true, parameter_type: Some("TogglePageMode")),
     ],
         parameters: ParameterSchema::Optional(Argument::PageModeLoop(true)),
+        native_shortcut: Some("S"),
         osd: OsdPolicy::WhenChromeHidden;
     SetSinglePage => "page.mode.single", "Single page", Book, &[
         nv!("SetPageModeOne", shortcut: "Ctrl+1", mouse_gesture: "RU", show_message: true),
