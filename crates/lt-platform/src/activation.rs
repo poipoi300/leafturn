@@ -7,6 +7,7 @@
 //! anything unusable is reported next to its source text instead of dropped.
 //! A string is data, never an option: a file called `-x.cbz` is a file.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -85,6 +86,9 @@ fn uri_scheme(text: &str) -> Option<&str> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ActivationQueue {
     paths: Vec<PathBuf>,
+    /// The members of `paths`, so a long batch is checked for repeats in
+    /// constant time per path.
+    seen: HashSet<PathBuf>,
     rejected: Vec<(String, ActivationError)>,
 }
 
@@ -144,7 +148,7 @@ impl ActivationQueue {
     pub fn push_os(&mut self, text: &OsStr, base: &Path) {
         match text.to_str() {
             Some(text) => self.push(text, base),
-            None => self.insert(base.join(text)),
+            None => self.push_path(PathBuf::from(text), base),
         }
     }
 
@@ -163,7 +167,7 @@ impl ActivationQueue {
     }
 
     fn insert(&mut self, path: PathBuf) {
-        if !self.paths.contains(&path) {
+        if self.seen.insert(path.clone()) {
             self.paths.push(path);
         }
     }
@@ -538,6 +542,16 @@ mod tests {
         assert_eq!(request.source(), OpenSource::Drop);
         assert!(!request.new_window() && !request.is_empty());
         assert!(OpenRequest::new(OpenSource::Shell, ActivationQueue::default(), false).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_unicode_still_refuses_a_nul_byte() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+        let raw = OsString::from_vec(b"caf\xe9\0.cbz".to_vec());
+        let queue = ActivationQueue::from_os_strings([raw], &base());
+        assert!(queue.paths().is_empty());
+        assert_eq!(queue.rejected()[0].1, ActivationError::Nul);
     }
 
     #[cfg(unix)]

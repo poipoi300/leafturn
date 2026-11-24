@@ -42,8 +42,6 @@ pub(super) enum Step<W> {
     },
     /// Open a window with no book.
     Blank,
-    /// Bring the selected window forward: the request named nothing to open.
-    Activate,
 }
 
 /// What a request that was refused as a string tells the reader.
@@ -74,12 +72,8 @@ pub(super) fn plan<W: Copy>(request: &OpenRequest, first: Target<W>) -> Vec<Step
             target: targets.next().expect("the targets never end"),
         });
     }
-    if steps.is_empty() {
-        steps.push(if request.new_window() {
-            Step::Blank
-        } else {
-            Step::Activate
-        });
+    if steps.is_empty() && request.new_window() {
+        steps.push(Step::Blank);
     }
     steps
 }
@@ -159,11 +153,8 @@ mod tests {
     }
 
     #[test]
-    fn a_request_with_nothing_in_it_raises_a_window_or_opens_an_empty_one() {
-        assert_eq!(
-            plan(&request(&[], false), Target::<u8>::Selected),
-            [Step::Activate]
-        );
+    fn a_request_with_nothing_in_it_opens_an_empty_window_or_nothing() {
+        assert_eq!(plan(&request(&[], false), Target::<u8>::Selected), []);
         assert_eq!(
             plan(&request(&[], true), Target::<u8>::Selected),
             [Step::Blank]

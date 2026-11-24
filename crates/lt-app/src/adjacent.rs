@@ -8,6 +8,7 @@
 
 use std::{
     collections::HashMap,
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -15,6 +16,7 @@ use std::{
 use gpui_kit::{App, Global, WindowId};
 use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
 use lt_format_host::adjacent::{AdjacentBooks, AdjacentError};
+use lt_platform::grant::Sandbox;
 use lt_ui::reader::StartPage;
 
 /// Whether the book a window was asked to open is ready to act on.
@@ -146,7 +148,7 @@ impl Neighbours {
     /// What one listing of the open book's parent directory found. A listing
     /// that failed leaves every move disabled, and a refusal by the system is
     /// reported as the missing folder grant.
-    pub fn new(listing: Result<AdjacentBooks, AdjacentError>) -> Self {
+    pub fn new(listing: Result<AdjacentBooks, AdjacentError>, sandbox: Sandbox) -> Self {
         let mut book = BookState::default();
         let (previous, next, parent) = match listing {
             Ok(books) => (
@@ -155,7 +157,12 @@ impl Neighbours {
                 books.parent().map(Path::to_owned),
             ),
             Err(error) => {
-                book.folder_grant_denied = error.is_access_denied();
+                // A sandbox that withdraws a portal path says either "denied"
+                // or "not found".
+                book.folder_grant_denied = error.is_access_denied()
+                    || (sandbox == Sandbox::Flatpak
+                        && matches!(&error, AdjacentError::Unreadable(failure)
+                            if failure.kind() == io::ErrorKind::NotFound));
                 (None, None, None)
             }
         };
@@ -202,13 +209,16 @@ mod tests {
     use super::*;
 
     fn listing(active: &Path) -> Neighbours {
-        Neighbours::new(AdjacentBooks::scan(
-            active,
-            &FolderOptions::default().exclusions,
-            AdjacentLimits::default(),
-            |_| false,
-            |path| path.extension().is_some_and(|extension| extension == "png"),
-        ))
+        Neighbours::new(
+            AdjacentBooks::scan(
+                active,
+                &FolderOptions::default().exclusions,
+                AdjacentLimits::default(),
+                |_| false,
+                |path| path.extension().is_some_and(|extension| extension == "png"),
+            ),
+            Sandbox::None,
+        )
     }
 
     #[test]
@@ -253,15 +263,38 @@ mod tests {
     fn a_listing_that_failed_disables_every_move() {
         use CommandId::{NextBook, ParentBook, PreviousBook};
 
-        let denied = Neighbours::new(Err(AdjacentError::Unreadable(io::Error::from(
-            io::ErrorKind::PermissionDenied,
-        ))));
+        let denied = Neighbours::new(
+            Err(AdjacentError::Unreadable(io::Error::from(
+                io::ErrorKind::PermissionDenied,
+            ))),
+            Sandbox::None,
+        );
         for id in [PreviousBook, NextBook, ParentBook] {
             assert_eq!(denied.target(id), Err(DisabledReason::FolderGrantDenied));
         }
         // A root has neither neighbours nor a parent, and the state reports no
         // grant problem.
-        let root = Neighbours::new(Err(AdjacentError::NoParent));
+        // A folder that is not there is a missing grant only under a sandbox.
+        let missing = || {
+            Err(AdjacentError::Unreadable(io::Error::from(
+                io::ErrorKind::NotFound,
+            )))
+        };
+        assert!(
+            !Neighbours::new(missing(), Sandbox::None)
+                .reader_state()
+                .book
+                .unwrap()
+                .folder_grant_denied
+        );
+        assert!(
+            Neighbours::new(missing(), Sandbox::Flatpak)
+                .reader_state()
+                .book
+                .unwrap()
+                .folder_grant_denied
+        );
+        let root = Neighbours::new(Err(AdjacentError::NoParent), Sandbox::None);
         assert_eq!(
             root.target(PreviousBook),
             Err(DisabledReason::NoAdjacentBook)

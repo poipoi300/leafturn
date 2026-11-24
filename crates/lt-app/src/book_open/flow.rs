@@ -16,6 +16,7 @@ use std::{
 
 use gpui_kit::{App, AsyncApp, Global, PathPromptOptions, WindowHandle, WindowId};
 use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
+use lt_format_host::book::is_still;
 use lt_platform::{
     OpenRequest,
     grant::{Begin, BoxFuture, FileSystem, Grants, PortalError, Sandbox, Siblings},
@@ -27,6 +28,7 @@ use super::ReaderLaunch;
 use crate::{
     adjacent::{ActiveBooks, Status},
     routing::{Step, Target, plan},
+    stills,
 };
 
 /// What an empty window says.
@@ -213,11 +215,6 @@ impl ReaderLaunch {
                     self.show(Opening::failed(PathBuf::new(), message), target, cx)?;
                 }
                 Step::Blank => self.show(Opening::empty(), Target::New, cx)?,
-                Step::Activate => {
-                    if let Some(window) = selected_window(cx) {
-                        window.update(cx, |_, window, _| window.activate_window())?;
-                    }
-                }
             }
         }
         Ok(())
@@ -305,7 +302,7 @@ impl ReaderLaunch {
         self,
         active: PathBuf,
         id: CommandId,
-        window: WindowHandle<ReaderView>,
+        (window, ticket): (WindowHandle<ReaderView>, u64),
         cx: &mut AsyncApp,
     ) {
         let begin = self
@@ -327,9 +324,14 @@ impl ReaderLaunch {
             }
             Err(error) => Err(error),
         };
+        // The user may have opened another book while the portal was asking.
+        if !cx.update(|cx| ActiveBooks::is_current(window.window_id(), ticket, cx)) {
+            return;
+        }
         cx.update(|cx| match outcome {
             Ok(Siblings::Folder(folder)) => {
-                if id == CommandId::ParentBook {
+                let picture = is_still(&stills(self.still.clone()), &active);
+                if id == CommandId::ParentBook && picture {
                     let opening = Opening {
                         focus: active.file_name().map(OsString::from),
                         ..Opening::book(folder)
@@ -400,7 +402,9 @@ mod tests {
         let args = crate::arguments()
             .try_get_matches_from(["lt-app", "--portable", "--blank"])
             .unwrap();
-        ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap()
+        ReaderLaunch::from_args_with(&args, Some(&profile))
+            .unwrap()
+            .with_library()
     }
 
     fn windows(app: &TestAppContext) -> Vec<WindowHandle<ReaderView>> {
@@ -752,12 +756,17 @@ mod tests {
         let native = Profile::resolve(ProfileMode::Native, &environment).unwrap();
         let launch = ReaderLaunch::from_args_with(&args(&[]), Some(&native)).unwrap();
         assert_eq!(launch.profile(), Some(&native));
+        // The library waits until the launch is the program that runs.
+        assert!(!native.library_path().exists());
+        let launch = launch.with_library();
+        assert!(launch.library().is_some());
         assert!(native.library_path().exists());
         assert!(!directory.join("explicit.sqlite").exists());
         let explicit = directory.join("explicit.sqlite");
         let chosen = explicit.to_str().unwrap();
-        let launch =
-            ReaderLaunch::from_args_with(&args(&["--library", chosen]), Some(&native)).unwrap();
+        let launch = ReaderLaunch::from_args_with(&args(&["--library", chosen]), Some(&native))
+            .unwrap()
+            .with_library();
         assert!(explicit.exists());
         assert_eq!(
             launch.profile().map(Profile::mode),

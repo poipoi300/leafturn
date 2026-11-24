@@ -169,7 +169,9 @@ impl Grants {
         let directory = image.parent().ok_or_else(|| OpenError::Unsupported {
             path: image.to_path_buf(),
         })?;
-        if !image.starts_with(&chosen) {
+        // The grant must be an ancestor of the picture's folder, which is what
+        // `covers` later asks. An empty path is a prefix of every path.
+        if chosen.as_os_str().is_empty() || !directory.starts_with(&chosen) {
             return Err(OpenError::WrongFolder {
                 granted: chosen,
                 path: image.to_path_buf(),
@@ -350,6 +352,14 @@ mod tests {
     fn a_grant_for_another_folder_or_one_the_system_ignores_is_no_grant() {
         let world = World::default();
         let mut grants = Grants::default();
+        // Neither an empty answer nor the picture itself is a folder around it.
+        for odd in ["", "/p/a.png"] {
+            world.answer(Ok(Some(odd.into())));
+            let error = open(&mut grants, Sandbox::Flatpak, &world, "/p/a.png").unwrap_err();
+            assert!(matches!(error, OpenError::WrongFolder { .. }), "{odd:?}");
+            assert!(!grants.covers(Path::new("/elsewhere")));
+            world.revoke("/p");
+        }
         world.answer(Ok(Some("/elsewhere".into())));
         let error = open(&mut grants, Sandbox::Flatpak, &world, "/p/a.png").unwrap_err();
         assert!(matches!(error, OpenError::WrongFolder { .. }));

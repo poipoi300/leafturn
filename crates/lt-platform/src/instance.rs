@@ -18,7 +18,7 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::activation::{ActivationQueue, OpenRequest, OpenSource};
@@ -32,8 +32,14 @@ const TOKEN_BYTES: usize = 16;
 /// memory.
 const MAX_BODY: usize = 4 << 20;
 const MAX_ARGUMENTS: usize = 100_000;
-/// How long either side waits for the other to speak.
+/// How long the sender waits for the running program to answer.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// The most time the running program gives one connection to send a whole
+/// hand-off, so a peer that trickles bytes cannot hold the socket.
+const RECEIVE: Duration = Duration::from_secs(2);
+/// The file launches take turns on while one of them decides who the running
+/// program is.
+const GUARD_NAME: &str = "instance.guard";
 const ACCEPTED: u8 = 1;
 
 /// A second launch's request: its arguments, where it ran, and `--new-window`.
@@ -233,7 +239,8 @@ pub struct InstanceLock {
 impl Drop for InstanceLock {
     fn drop(&mut self) {
         // Another launch may have replaced a lock it judged stale; remove
-        // only the one this program wrote.
+        // only the one this program wrote, while no launch is deciding.
+        let _guard = self.path.parent().map(guard);
         if fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents)
             && let Err(error) = remove_lock(&self.path)
         {
@@ -262,10 +269,10 @@ impl Server {
     }
 
     fn receive(&self, mut stream: TcpStream) -> Option<Handoff> {
-        stream.set_read_timeout(Some(TIMEOUT)).ok()?;
+        let deadline = Instant::now() + RECEIVE;
         stream.set_write_timeout(Some(TIMEOUT)).ok()?;
         let mut header = [0; 4 + TOKEN_BYTES + 4];
-        stream.read_exact(&mut header).ok()?;
+        read_by(&mut stream, &mut header, deadline).ok()?;
         if &header[..4] != MAGIC || header[4..4 + TOKEN_BYTES] != self.token {
             return None;
         }
@@ -274,7 +281,7 @@ impl Server {
             .ok()
             .filter(|size| *size <= MAX_BODY)?;
         let mut body = vec![0; size];
-        stream.read_exact(&mut body).ok()?;
+        read_by(&mut stream, &mut body, deadline).ok()?;
         let handoff = Handoff::decode(&body).ok()?;
         // The sender waits for this byte, so a request that was not read
         // is never reported as delivered.
@@ -288,10 +295,44 @@ impl Server {
     }
 }
 
+/// Fills `buffer` from `stream` before `deadline`, however the bytes arrive.
+fn read_by(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut buffer[filled..])? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            read => filled += read,
+        }
+    }
+    Ok(())
+}
+
+/// Held while a launch reads, probes and publishes the lock, so two launches
+/// never decide at once which of them is the running program. The system
+/// releases it if the holder dies.
+fn guard(directory: &Path) -> Result<File, InstanceError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(GUARD_NAME))
+        .map_err(io_error("cannot open the instance guard"))?;
+    file.lock()
+        .map_err(io_error("cannot take the instance guard"))?;
+    Ok(file)
+}
+
 /// Becomes the running program for the profile whose instance directory is
 /// `directory`, or delivers `handoff` to the program that already is.
 pub fn claim(directory: &Path, handoff: &Handoff) -> Result<Claim, InstanceError> {
     fs::create_dir_all(directory).map_err(io_error("cannot create the instance directory"))?;
+    let _guard = guard(directory)?;
     let lock_path = directory.join(LOCK_NAME);
     for _ in 0..4 {
         if let Some(published) = read_lock(&lock_path) {
@@ -608,6 +649,59 @@ mod tests {
         assert!(matches!(error, InstanceError::Unresponsive(_)), "{error}");
         assert_eq!(fs::read_to_string(&lock).unwrap(), text);
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn launches_that_start_together_agree_on_one_running_program() {
+        let directory = tempfile::tempdir().unwrap();
+        let launches = 8;
+        let primaries: usize = thread::scope(|scope| {
+            let workers: Vec<_> = (0..launches)
+                .map(|number| {
+                    let path = directory.path();
+                    scope.spawn(move || {
+                        let sent = handoff(&[&format!("{number}.cbz")]);
+                        match claim(path, &sent).unwrap() {
+                            Claim::Delivered => 0,
+                            Claim::Primary(running) => {
+                                // Every other launch delivers to this one.
+                                for _ in 1..launches {
+                                    running.server.wait().unwrap();
+                                }
+                                1
+                            }
+                        }
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .sum()
+        });
+        assert_eq!(primaries, 1);
+    }
+
+    #[test]
+    fn a_peer_that_trickles_bytes_cannot_hold_the_socket_past_its_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let running = primary(directory.path());
+        let address = running.server.address().unwrap();
+        let real = handoff(&["real.cbz"]);
+        let started = Instant::now();
+        let received = thread::scope(|scope| {
+            let receiver = scope.spawn(|| running.server.wait().unwrap());
+            // One byte of a header, then silence until the test ends.
+            let mut idle = TcpStream::connect(address).unwrap();
+            idle.write_all(&MAGIC[..1]).unwrap();
+            assert!(matches!(
+                claim(directory.path(), &real).unwrap(),
+                Claim::Delivered
+            ));
+            receiver.join().unwrap()
+        });
+        assert_eq!(received, real);
+        assert!(started.elapsed() < TIMEOUT, "{:?}", started.elapsed());
     }
 
     #[test]

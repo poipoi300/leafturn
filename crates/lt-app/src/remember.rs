@@ -170,7 +170,7 @@ pub(super) fn start(
 
 /// Completes the listing and sorts as the opened settings ask, so ordinals
 /// count in the order the reader will show.
-fn settle(book: &mut Book, opened: &BookSetting) -> Result<(), String> {
+pub(super) fn settle(book: &mut Book, opened: &BookSetting) -> Result<(), String> {
     let ordering = if opened.sort_mode.reader_mode() == PageSortMode::FileName {
         PageOrdering::FileName
     } else {

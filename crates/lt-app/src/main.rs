@@ -449,9 +449,15 @@ fn single_instance(
     launch: &ReaderLaunch,
     args: &clap::ArgMatches,
     request: &OpenRequest,
+    blank: bool,
     base: &Path,
 ) -> Option<Option<Primary>> {
-    let directory = launch.profile()?.instance_directory();
+    // Without a profile there is nowhere to publish an address, so the launch
+    // runs alone.
+    let Some(profile) = launch.profile() else {
+        return Some(None);
+    };
+    let directory = profile.instance_directory();
     let handoff = Handoff {
         directory: base.to_path_buf(),
         arguments: args
@@ -460,7 +466,8 @@ fn single_instance(
             .flatten()
             .cloned()
             .collect(),
-        new_window: request.new_window(),
+        // `--blank` with no book asks the running program for an empty window.
+        new_window: request.new_window() || (blank && request.is_empty()),
     };
     match claim(directory, &handoff) {
         Ok(Claim::Delivered) => None,
@@ -503,7 +510,7 @@ fn main() -> ExitCode {
                 .clone(),
             windows: usize::from(*args.get_one::<u8>("probe-windows").expect("defaulted")),
         });
-    let blank = args.get_flag("blank") || cfg!(target_os = "macos");
+    let blank = args.get_flag("blank");
     if let Some(reasons) = launch_refusal(&request, &launch, blank, probe.is_some()) {
         eprintln!("{reasons}\n{}", arguments().render_usage());
         return ExitCode::from(2);
@@ -512,12 +519,13 @@ fn main() -> ExitCode {
     let primary = if probe.is_some() {
         None
     } else {
-        match single_instance(&launch, &args, &request, &base) {
+        match single_instance(&launch, &args, &request, blank, &base) {
             Some(primary) => primary,
             None => return ExitCode::SUCCESS,
         }
     };
-    run(request, launch, probe, primary)
+    // Only the program that will run opens the library, which has one writer.
+    run(request, launch.with_library(), probe, primary)
 }
 
 /// A hidden measurement run: the reader windows, scripted and recorded.
@@ -1852,5 +1860,69 @@ mod tests {
                 .contains("lt-archive-worker")
         );
         assert!(rar_program(None, Err(std::io::Error::other("no executable path"))).is_err());
+    }
+
+    fn portable_launch(program: &Path) -> (ReaderLaunch, clap::ArgMatches) {
+        let environment = Environment {
+            os: lt_platform::profile::Os::current(),
+            home: None,
+            xdg_config_home: None,
+            xdg_data_home: None,
+            app_data: None,
+            executable_directory: Some(program.to_path_buf()),
+        };
+        let profile = Profile::resolve(ProfileMode::Portable, &environment).unwrap();
+        let args = arguments()
+            .try_get_matches_from(["lt-app", "--portable", "--blank"])
+            .unwrap();
+        (
+            ReaderLaunch::from_args_with(&args, Some(&profile)).unwrap(),
+            args,
+        )
+    }
+
+    #[test]
+    fn a_second_launch_hands_over_and_a_blank_one_asks_for_an_empty_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let (launch, args) = portable_launch(directory.path());
+        let request = command_line_request(&args, directory.path());
+        assert!(request.is_empty());
+        let Some(Some(primary)) = single_instance(&launch, &args, &request, true, directory.path())
+        else {
+            panic!("nothing was running");
+        };
+        let Primary { server, lock } = primary;
+        let waiting = std::thread::spawn(move || server.wait().unwrap());
+        assert!(single_instance(&launch, &args, &request, true, directory.path()).is_none());
+        let handoff = waiting.join().unwrap();
+        assert!(handoff.arguments.is_empty() && handoff.new_window);
+        drop(lock);
+    }
+
+    #[test]
+    fn a_launch_that_cannot_hand_over_runs_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        // No profile: nowhere to publish an address.
+        let args = arguments()
+            .try_get_matches_from(["lt-app", "--blank"])
+            .unwrap();
+        let alone = ReaderLaunch::from_args_with(&args, None).unwrap();
+        let request = command_line_request(&args, directory.path());
+        assert!(matches!(
+            single_instance(&alone, &args, &request, true, directory.path()),
+            Some(None)
+        ));
+        // An instance directory that cannot be used is reported, not fatal.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = directory.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            let (launch, args) = portable_launch(&locked);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let outcome = single_instance(&launch, &args, &request, true, directory.path());
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(matches!(outcome, Some(None)));
+        }
     }
 }

@@ -1043,7 +1043,7 @@ tests = [
     "test:lt-app::cold_and_warm_book_opens_route_to_the_selected_window",
 ]
 input_accepted = true
-note = "Not behaviour_matches yet. Every path, `file://` URI and `%U` expansion is one queue in order, without repeats and with a refused string reported beside its text. A name that starts with `-` is a book after `--`, spaces, Unicode, long and UNC paths are kept (a `file://host/share` URI is a UNC path on Windows and refused elsewhere), and a relative name resolves against the launch's own directory, which a second launch hands to the running program with its arguments. The first book opens in the selected window and each other in a window of its own, where NeeView loads several as one temporary list; Phase 2's playlists give them one book. A launch with no book is a usage error, or an empty window with `--blank`."
+note = "Not behaviour_matches yet. Every path, `file://` URI and `%U` expansion is one queue in order, without repeats and with a refused string reported beside its text. A name that starts with `-` is a book after `--`, spaces, Unicode, long and UNC paths are kept (a `file://host/share` URI is a UNC path on Windows and refused elsewhere), and a relative name resolves against the launch's own directory, which a second launch hands to the running program with its arguments. The first book opens in the selected window and each other in a window of its own, where NeeView loads several as one temporary list; Phase 2's playlists give them one book. A launch with no book is a usage error, or an empty window with `--blank`, which a macOS bundle's launcher passes so that the shell's open events fill the window."
 
 [[rules]]
 ids = ["cli.new-window"]

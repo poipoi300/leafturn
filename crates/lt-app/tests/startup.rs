@@ -2,12 +2,29 @@
 
 use std::process::{Command, Output};
 
-/// Runs the binary with its profile in an empty directory, so no launch
-/// reads or writes the user's own settings or library.
+/// Runs the binary with its profile in an empty directory and with no
+/// display, sound server or session bus of the user's, so a launch that is
+/// unexpectedly accepted can neither touch their files nor open a window on
+/// their screen. It has nowhere to connect and exits on its own.
 fn run(args: &[&str]) -> Output {
     let profile = tempfile::tempdir().unwrap();
+    let runtime = profile.path().join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     Command::new(env!("CARGO_BIN_EXE_lt-app"))
         .args(args)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .env_remove("NIRI_SOCKET")
+        .env_remove("SWAYSOCK")
+        .env_remove("PULSE_SERVER")
+        .env_remove("PIPEWIRE_REMOTE")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("XDG_RUNTIME_DIR", &runtime)
         .env("HOME", profile.path())
         .env("USERPROFILE", profile.path())
         .env("APPDATA", profile.path())
@@ -110,12 +127,13 @@ fn an_address_that_is_not_a_local_file_is_refused_with_its_reason() {
         ("https://example.com/a.cbz", "only file: URIs"),
         ("file://remote.example/share/a.cbz", "not a local file URI"),
     ] {
-        let output = run(&[address]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
         if cfg!(windows) && address.starts_with("file://") {
-            // A host in a file URI is a UNC share on Windows, which is a path.
+            // A host in a file URI is a UNC share on Windows, which is a path:
+            // the launch would open a window.
             continue;
         }
+        let output = run(&[address]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{address}");
         assert!(
             stderr.contains(address) && stderr.contains(reason),

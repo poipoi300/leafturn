@@ -72,7 +72,10 @@ pub(super) struct ReaderLaunch {
     settings: NativeSettings,
     /// Where settings edits are saved, from `--settings`.
     settings_path: Option<PathBuf>,
-    /// Where reading position is remembered, from `--library` or the profile.
+    /// The library `--library` names, which wins over the profile's.
+    library_path: Option<PathBuf>,
+    /// Where reading position is remembered, once [`Self::with_library`] has
+    /// opened the library.
     library: Option<remember::Library>,
     /// The profile, the sandbox and the folders granted in it.
     platform: Platform,
@@ -83,7 +86,7 @@ impl ReaderLaunch {
     /// command line names are read and written.
     #[cfg(test)]
     pub fn from_args(args: &clap::ArgMatches) -> Result<Self, lt_settings::native::LoadError> {
-        Self::from_args_with(args, None)
+        Self::from_args_with(args, None).map(Self::with_library)
     }
 
     /// The launch `args` ask for. Settings and the library come from the
@@ -107,20 +110,29 @@ impl ReaderLaunch {
         if !book.reader.show_loading {
             settings.loading_page_visible = false;
         }
-        let library = library_path(args, profile)
-            .and_then(|path| remember::Library::open(&path, settings.history.is_save_history));
         Ok(Self {
             book,
             still: reader_policy(args),
             theme: theme_source(args).unwrap_or_else(|| settings.theme.into()),
             settings,
             settings_path,
-            library,
+            library_path: args.get_one::<PathBuf>("library").cloned(),
+            library: None,
             platform: Platform {
                 profile: profile.cloned(),
                 ..Platform::default()
             },
         })
+    }
+
+    /// Opens the library that remembers reading. It waits until the launch is
+    /// the program that will run: a launch that hands its books to another, or
+    /// is refused, must not open the running program's database.
+    #[must_use]
+    pub fn with_library(mut self) -> Self {
+        self.library = library_path(self.library_path.as_deref(), self.profile())
+            .and_then(|path| remember::Library::open(&path, self.settings.history.is_save_history));
+        self
     }
 
     /// The profile this launch reads and writes, if it has one.
@@ -296,7 +308,7 @@ impl ReaderLaunch {
         let listing = cx.background_executor().spawn(self.clone().listing(active));
         let launch = self.clone();
         cx.spawn(async move |cx| {
-            let neighbours = Neighbours::new(listing.await);
+            let neighbours = Neighbours::new(listing.await, launch.platform.sandbox);
             // The latest move wins, and a book opened meanwhile ends them all.
             if !cx.update(|cx| ActiveBooks::is_current(window.window_id(), ticket, cx)) {
                 return;
@@ -310,7 +322,9 @@ impl ReaderLaunch {
                 Err(DisabledReason::NoAdjacentBook | DisabledReason::NoParent) => {}
                 // The sandbox hides the folder: ask the user to grant it.
                 Err(DisabledReason::FolderGrantDenied) => {
-                    launch.grant_then_move(active_path, id, window, cx).await;
+                    launch
+                        .grant_then_move(active_path, id, (window, ticket), cx)
+                        .await;
                 }
                 Err(reason) => eprintln!("Cannot open another book — {reason:?}"),
             }
@@ -462,7 +476,12 @@ impl ReaderLaunch {
                         let provider = still_version(&this.still);
                         let mut book = open(&path, &this.book, stills(this.still.clone()))?;
                         let start = match (reload, focus) {
-                            (Some(reload), _) => Some(reload),
+                            (Some(reload), _) => {
+                                // The page was counted in the order of a
+                                // completed, sorted listing.
+                                remember::settle(&mut book, &opened)?;
+                                Some(reload)
+                            }
                             (None, Some(name)) => remember::focus(&mut book, &name, &opened)?,
                             (None, None) => {
                                 remember::start(&mut book, remembered.as_ref(), &policy, &opened)?
@@ -524,9 +543,9 @@ impl ReaderLaunch {
 
 /// The library the command line names, or else the profile's, whose
 /// directory is made first because opening a database does not make one.
-fn library_path(args: &clap::ArgMatches, profile: Option<&Profile>) -> Option<PathBuf> {
-    if let Some(path) = args.get_one::<PathBuf>("library") {
-        return Some(path.clone());
+fn library_path(named: Option<&Path>, profile: Option<&Profile>) -> Option<PathBuf> {
+    if let Some(path) = named {
+        return Some(path.to_path_buf());
     }
     let path = profile?.library_path();
     if let Some(directory) = path.parent()
