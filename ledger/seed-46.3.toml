@@ -1535,6 +1535,15 @@ ids = ["cfg.View.ScrollDuration", "cfg.View.PageMoveType", "cfg.View.PageMoveDur
 tests = [
     "test:lt-core::scroll_and_page_move_durations_are_independent_and_follow_reduced_motion",
     "test:lt-ui::scrolls_glide_and_page_moves_slide_for_their_own_durations",
+    "test:lt-ui::both_frames_are_drawn_while_a_move_runs_in_either_direction",
+    "test:lt-ui::the_outgoing_frame_and_its_budget_go_when_the_move_ends",
+    "test:lt-ui::rapid_turns_keep_two_snapshots_and_drop_what_they_supersede",
+    "test:lt-ui::immediate_page_changes_keep_no_outgoing_frame",
+    "test:lt-ui::a_turn_at_the_book_edge_starts_no_move",
+    "test:lt-ui::a_scheduled_reader_keeps_the_outgoing_tiles_and_never_shows_loading",
+    "test:lt-ui::a_page_redrawn_from_its_preview_still_leaves_with_the_move",
+    "test:lt-ui::a_page_shared_by_two_frames_still_leaves_with_the_first",
+    "test:lt-ui::a_scheduled_jump_keeps_the_frame_for_the_move_like_a_turn",
     "test:lt-settings::native_view_transform_settings_round_trip_against_neeview_defaults",
 ]
 

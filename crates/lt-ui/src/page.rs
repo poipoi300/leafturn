@@ -127,6 +127,8 @@ struct ScheduledTiles {
     top: TileKey,
     revision: u64,
     paused: bool,
+    /// Paused with its decoded sprites kept, for a frame still on screen.
+    held: bool,
 }
 
 /// The decoded sprites of one page, shared by every window showing it.
@@ -175,6 +177,7 @@ impl PageModel {
             top,
             revision: 0,
             paused: false,
+            held: false,
         });
         self.keep(
             top,
@@ -185,19 +188,33 @@ impl PageModel {
         );
     }
 
+    /// Stops tile work and keeps the sprites decoded so far, for a frame that
+    /// is leaving the screen but can still be drawn from them.
+    pub(crate) fn hold_tiles(&mut self) {
+        self.stop_tiles(true);
+    }
+
     pub(crate) fn pause_tiles(&mut self) {
+        self.stop_tiles(false);
+    }
+
+    fn stop_tiles(&mut self, keep_sprites: bool) {
         let Some(scheduled) = &mut self.scheduled else {
             return;
         };
-        if scheduled.paused {
+        if scheduled.paused && (keep_sprites || !scheduled.held) {
             return;
         }
         scheduled.paused = true;
+        scheduled.held = keep_sprites;
         scheduled.revision += 1;
         scheduled.client.cancel();
         self.demand.clear();
         self.in_flight.clear();
         self.cancelled.clear();
+        if keep_sprites {
+            return;
+        }
         self.sprites.retain(|key, _| *key == scheduled.top);
         self.cache = Residency::new(self.settings.cpu_bytes);
         if let Some(top) = self.sprites.get(&scheduled.top) {
@@ -208,6 +225,7 @@ impl PageModel {
     pub(crate) fn resume_tiles(&mut self) {
         if let Some(scheduled) = &mut self.scheduled {
             scheduled.paused = false;
+            scheduled.held = false;
         }
     }
 
@@ -736,6 +754,8 @@ pub struct PageElement {
     model: Entity<PageModel>,
     atlas: Rc<RefCell<AtlasState>>,
     projection: Projection,
+    /// Draws only what the model already holds, asking for no more tiles.
+    retired: bool,
 }
 
 enum Projection {
@@ -755,6 +775,7 @@ impl PageElement {
             model,
             atlas,
             projection: Projection::Camera(camera),
+            retired: false,
         }
     }
 
@@ -768,7 +789,16 @@ impl PageElement {
             model,
             atlas,
             projection: Projection::Positioned { view, pixel_exact },
+            retired: false,
         }
+    }
+
+    /// Draws a page that is leaving the screen: from the sprites its model
+    /// holds, without asking for tiles it never drew.
+    #[must_use]
+    pub(crate) const fn retired(mut self) -> Self {
+        self.retired = true;
+        self
     }
 }
 
@@ -830,6 +860,7 @@ impl Element for PageElement {
         cx: &mut App,
     ) {
         let started = Instant::now();
+        let retired = self.retired;
         let scale = f64::from(window.scale_factor());
         let mut atlas = self.atlas.borrow_mut();
         let state = &mut *atlas;
@@ -1103,7 +1134,9 @@ impl Element for PageElement {
                 model.retain_view(&keep);
             }
             model.touch(used);
-            model.set_demand(window_id, wanted, cx);
+            if !retired {
+                model.set_demand(window_id, wanted, cx);
+            }
         });
         if needs_frame {
             window.request_animation_frame();

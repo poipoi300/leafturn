@@ -109,6 +109,13 @@ impl Transforms {
         self.epoch.elapsed()
     }
 
+    /// Moves the clock of every glide, slide and fade forward by `by`, so a
+    /// test can stand part-way through a move.
+    #[cfg(test)]
+    pub fn advance(&mut self, by: Duration) {
+        self.epoch = self.epoch.checked_sub(by).expect("the clock has room");
+    }
+
     /// Follows a newly published frame, returning whether it is a different
     /// frame from the visible one.
     pub fn apply_frame(&mut self, loaded: &LoadedFrame, window: &mut Window) -> bool {
@@ -314,6 +321,8 @@ impl ReaderView {
     ) -> (BookSetting, ViewTransform) {
         let id = window.window_handle().window_id().as_u64();
         self.transforms.compositor.clear(window);
+        self.fade = None;
+        self.clear_outgoing(window, cx);
         for page in self.visible.drain(..).flatten() {
             page.model.update(cx, |model, _| {
                 model.release_window(id);
