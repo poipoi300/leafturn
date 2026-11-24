@@ -4,7 +4,7 @@ use std::fs;
 
 use lt_core::{book_setting::PageMode, notice::ShowMessageStyle, view_transform::TransformCenter};
 use lt_settings::native::{
-    NativeSettings, SettingIssue, SettingsFile,
+    LoadOutcome, NativeSettings, SettingIssue, SettingsFile,
     catalog::{self, Control, Page, Range, SettingValue, Unit},
 };
 use lt_theme::{BackgroundMode, ThemeType};
@@ -28,6 +28,16 @@ fn every_catalogued_value_round_trips_through_the_file() {
                     setting.path
                 );
                 choices.iter().map(|choice| text(choice.value)).collect()
+            }
+            Control::Color(presets) => {
+                assert!(
+                    presets.iter().any(|preset| default == text(preset.value)),
+                    "{} default {default:?} is offered",
+                    setting.path
+                );
+                let mut values: Vec<_> = presets.iter().map(|preset| text(preset.value)).collect();
+                values.push(text("#12AB9F"));
+                values
             }
             Control::Toggle => vec![SettingValue::Bool(true), SettingValue::Bool(false)],
             Control::Number(range) => {
@@ -69,6 +79,23 @@ fn invalid_values_are_refused_and_leave_the_settings_unchanged() {
             "Background.BackgroundType",
             text("Check"),
             "unknown variant",
+        ),
+        (
+            "Background.AutoIntensity",
+            SettingValue::Number(1.05),
+            "AutoIntensity must be between 0 and 1",
+        ),
+        (
+            "Background.AutoIntensity",
+            SettingValue::Number(f64::NAN),
+            "AutoIntensity must be between 0 and 1",
+        ),
+        ("Background.BlackColor", text("#12345"), "expected #RRGGBB"),
+        ("Background.WhiteColor", text("white"), "expected #RRGGBB"),
+        (
+            "Background.WhiteColor",
+            text("#FFFFFF80"),
+            "expected #RRGGBB",
         ),
         (
             "BookSettingPolicy.Page",
@@ -165,7 +192,24 @@ fn search_finds_settings_by_leafturn_and_neeview_names() {
     assert_eq!(paths("RotateCenter"), ["View.RotateCenter"]);
     // NeeView's key read as words, and Leafturn's names.
     assert_eq!(paths("rotate center"), ["View.RotateCenter"]);
-    assert_eq!(paths("canvas"), ["Background.BackgroundType"]);
+    assert_eq!(
+        paths("canvas"),
+        [
+            "Background.BackgroundType",
+            "Background.AutoIntensity",
+            "Background.BlackColor",
+            "Background.WhiteColor",
+        ]
+    );
+    // NeeView's Auto spelling and Leafturn's label find the canvas, and
+    // Leafturn's own keys are found by their words and paths.
+    assert_eq!(
+        paths("auto background"),
+        ["Background.BackgroundType", "Background.AutoIntensity"]
+    );
+    assert_eq!(paths("match page")[0], "Background.BackgroundType");
+    assert_eq!(paths("black color"), ["Background.BlackColor"]);
+    assert_eq!(paths("Background.WhiteColor"), ["Background.WhiteColor"]);
     assert_eq!(paths("rotation centre"), ["View.RotateCenter"]);
     // A choice's label finds its setting, on each page that offers it.
     assert_eq!(
@@ -251,6 +295,7 @@ fn native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings() {
     for (background, spelling) in [
         (BackgroundMode::Black, Some("Black")),
         (BackgroundMode::White, Some("White")),
+        (BackgroundMode::Auto, Some("Auto")),
         (BackgroundMode::Themed, None),
     ] {
         let settings = NativeSettings {
@@ -282,6 +327,64 @@ fn native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings() {
         file.load().unwrap().settings().background,
         BackgroundMode::Themed
     );
+}
+
+#[test]
+fn canvas_colours_and_auto_intensity_save_sparsely_under_leafturn_keys() {
+    const VERSION: &str = "schema_version = 1\n";
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    let defaults = NativeSettings::default().canvas;
+    assert_eq!(defaults.black, [0, 0, 0, 255]);
+    assert_eq!(defaults.white, [255; 4]);
+    assert_eq!(defaults.auto_intensity, 1.0);
+    let table = || {
+        let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        document["Background"].as_table().unwrap().clone()
+    };
+    file.save(&NativeSettings::default()).unwrap();
+    assert_eq!(table().len(), 1, "only the source: {:?}", table());
+
+    let mut settings = NativeSettings::default();
+    settings.canvas.black = [0x1c, 0x18, 0x14, 255];
+    settings.canvas.auto_intensity = 0.35;
+    file.save(&settings).unwrap();
+    let written = table();
+    assert_eq!(written["BlackColor"].as_str(), Some("#1C1814"));
+    assert_eq!(written["AutoIntensity"].as_float(), Some(0.35));
+    assert!(!written.contains_key("WhiteColor"));
+    assert_eq!(file.load().unwrap().settings(), &settings);
+
+    // Lower case loads, and the next save writes upper case.
+    fs::write(
+        &path,
+        format!(
+            "{VERSION}[Background]\ndefault_source = 'leafturn-1-background-config'\nWhiteColor = '#f4f1ea'\n"
+        ),
+    )
+    .unwrap();
+    let loaded = file.load().unwrap().settings().clone();
+    assert_eq!(loaded.canvas.white, [0xf4, 0xf1, 0xea, 255]);
+    file.save(&loaded).unwrap();
+    assert_eq!(table()["WhiteColor"].as_str(), Some("#F4F1EA"));
+
+    // A value outside the range fails the load, as any invalid value does.
+    fs::write(
+        &path,
+        format!(
+            "{VERSION}[Background]\ndefault_source = 'leafturn-1-background-config'\nAutoIntensity = 2.0\n"
+        ),
+    )
+    .unwrap();
+    let LoadOutcome::Recovered {
+        primary_error: Some(error),
+        ..
+    } = file.load().unwrap()
+    else {
+        panic!("the saved copy stands in for an invalid primary");
+    };
+    assert!(error.to_string().contains("AutoIntensity"), "{error}");
 }
 
 #[test]

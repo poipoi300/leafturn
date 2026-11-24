@@ -472,7 +472,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 60);
+    assert_eq!(aliases.len(), 61);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -558,6 +558,7 @@ fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
             "SetBookReadOrderRight" => ReadOrder(lt_core::book_setting::ReadOrder::RightToLeft),
             "SetBackgroundBlack" => Background(lt_command::Background::Black),
             "SetBackgroundWhite" => Background(lt_command::Background::White),
+            "SetBackgroundAuto" => Background(lt_command::Background::Auto),
             "SetFullScreen" => Toggle(ToggleMode::On),
             "CancelFullScreen" => Toggle(ToggleMode::Off),
             _ => return None,

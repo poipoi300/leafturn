@@ -266,6 +266,17 @@ def main() -> None:
                     wait_canvas(env, SAFE)
                     show_row_states(driver, env, width, height, SAFE)
                     capture("page-list", NAME[SAFE])
+                # The Auto canvas takes the page's colour, clamped so the dark chrome reads.
+                settings = runtime / "settings.toml"
+                settings.write_text(
+                    "schema_version = 1\n\n[Background]\n"
+                    'default_source = "leafturn-1-background-config"\nBackgroundType = "Auto"\n'
+                )
+                with process([binary, str(BOOK), "--settings", str(settings)], env, args.output / "auto.log") as reader:
+                    verify_isolation(reader, binary, env)
+                    until(lambda: read_pixel(env, width // 2, 155) == PAPER, "auto page did not appear")
+                    until(lambda: read_pixel(env, 20, 170) not in (DARK, LIGHT), "auto canvas did not follow the page")
+                    capture("reader-themes", "auto")
             if not args.samples:
                 return
             theme = runtime / "reader.json5"

@@ -679,7 +679,23 @@ tests = [
     "test:lt-theme::kit_theme_resolves_dense_tokens_and_preserves_unknown_keys",
     "test:lt-theme::invalid_theme_reports_cycles_and_contrast_failures",
     "test:lt-ui::theme_hot_reload_keeps_the_last_valid_theme_and_reader_position",
+    "test:lt-ui::canvas_black_and_white_use_the_configured_colours",
 ]
+note = "Leafturn lets the user choose the colour each one paints, in the Leafturn keys `Background.BlackColor` and `Background.WhiteColor` (`#RRGGBB`, default `#000000` and `#FFFFFF`, NeeView's colours). Upstream paints fixed black and white. The settings window edits both live, with named presets or any typed colour."
+
+[[rules]]
+ids = ["mode.BackgroundType.Auto"]
+tests = [
+    "test:lt-settings::native_background_type_defaults_to_the_theme_and_keeps_neeview_spellings",
+    "test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity",
+]
+note = "Like upstream, the colour is the top-left pixel of the first bitmap decoded for the frame's first page, kept through later decodes. Leafturn diverges in three ways: the Leafturn key `Background.AutoIntensity` (0 to 1, default 1) moves the canvas that fraction of the way from the theme's canvas towards that colour in OKLab; the result is pulled back towards the theme's canvas until the toolbar, page list and loading icon keep WCAG contrast; and the colour changes once the page has settled, after a slide or fade, where upstream paints black for a page without pixels and changes at once."
+
+[[rules]]
+ids = ["cmd.SetBackgroundAuto"]
+tests = ["test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity"]
+input_accepted = true
+note = "Resolves to `view.background.set` with the Auto canvas. The colour is clamped for contrast and follows the configured intensity, so it is not always the page's top-left pixel; see `mode.BackgroundType.Auto`."
 
 [[rules]]
 ids = ["cmd.SetBackgroundBlack", "cmd.SetBackgroundWhite"]
@@ -1076,8 +1092,14 @@ tests = [
     "test:lt-ui::settings_window_finds_settings_by_leafturn_and_neeview_names",
     "test:lt-ui::settings_edits_apply_live_and_persist_sparsely",
     "test:lt-ui::toolbar_choices_reach_every_reader_and_persist",
+    "test:lt-ui::auto_canvas_follows_the_page_at_the_configured_intensity",
+    "test:lt-ui::canvas_black_and_white_use_the_configured_colours",
 ]
-note = "Native settings.toml keeps Black and White under NeeView's spellings. Leafturn's default canvas follows the theme (`Themed`, a Leafturn value) where upstream's is Black. The toolbar, `view.background.set` and the settings window change it in every open reader. Auto, Check, CheckDark and Custom, UserSetting.json import (#6) and a script `Config` map (#9) remain."
+note = "Native settings.toml keeps Black, White and Auto under NeeView's spellings. Leafturn's default canvas follows the theme (`Themed`, a Leafturn value) where upstream's is Black. `view.background.set`, which the command palette (#49) will offer, and the settings window change it in every open reader; the toolbar no longer has canvas buttons. Check, CheckDark and Custom, UserSetting.json import (#6) and a script `Config` map (#9) remain."
+
+[[rules]]
+ids = ["cfg.Background.CustomBackground.Color"]
+note = "Distinct from the colours of Leafturn's Black and White canvases (`Background.BlackColor` and `Background.WhiteColor`): upstream paints it only for `BackgroundType.Custom`, with the rest of `BrushSource` (`Type`, `ImageFileName`, default LightGray). Leafturn has no Custom canvas yet, so `Background.CustomBackground` is an unknown key in settings.toml."
 
 # --- NeeView importer evidence --------------------------------------------
 # `input_accepted` here means the NeeView importer reads the file, setting or

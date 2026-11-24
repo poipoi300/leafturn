@@ -87,6 +87,8 @@ pub enum Control {
     Toggle,
     /// A number stepped within a range.
     Number(Range),
+    /// An opaque `#RRGGBB` colour, typed or picked from named presets.
+    Color(&'static [Choice]),
 }
 
 /// One value of a choice and its label.
@@ -256,7 +258,7 @@ impl Setting {
             text.push('\n');
             text.push_str(neeview);
         }
-        if let Control::Choice(choices) = self.control {
+        if let Control::Choice(choices) | Control::Color(choices) = self.control {
             for choice in choices {
                 text.push('\n');
                 text.push_str(choice.label);
@@ -358,6 +360,20 @@ const fn setting(
     }
 }
 
+/// A setting NeeView 46.3 has no config path for.
+const fn leafturn(
+    page: Page,
+    path: &'static str,
+    label: &'static str,
+    description: &'static str,
+    control: Control,
+) -> Setting {
+    Setting {
+        neeview: None,
+        ..setting(page, path, label, description, control)
+    }
+}
+
 const THEME: &[Choice] = &[
     choice("System", "System"),
     choice("Light", "Light"),
@@ -367,6 +383,19 @@ const CANVAS: &[Choice] = &[
     choice("Themed", "Match theme"),
     choice("Black", "Black"),
     choice("White", "White"),
+    choice("Auto", "Match page"),
+];
+const DARK_CANVASES: &[Choice] = &[
+    choice("#000000", "Black"),
+    choice("#141414", "Charcoal"),
+    choice("#101820", "Night blue"),
+    choice("#1C1814", "Umber"),
+];
+const LIGHT_CANVASES: &[Choice] = &[
+    choice("#FFFFFF", "White"),
+    choice("#F4F1EA", "Paper"),
+    choice("#E6E6E6", "Light grey"),
+    choice("#EEF2F7", "Cool white"),
 ];
 const PAGE_MODE: &[Choice] = &[
     choice("SinglePage", "Single page"),
@@ -465,8 +494,36 @@ static SETTINGS: &[Setting] = &[
         Page::Appearance,
         "Background.BackgroundType",
         "Canvas",
-        "The colour behind the pages.",
+        "The colour behind the pages. Match page takes it from the top-left pixel of the \
+         first page on screen.",
         Control::Choice(CANVAS),
+    ),
+    leafturn(
+        Page::Appearance,
+        "Background.AutoIntensity",
+        "Page colour strength",
+        "How far Match page moves from the theme's canvas towards the page's colour. It \
+         stops sooner where the toolbar, list or loading icon would lose contrast.",
+        Control::Number(Range {
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            unit: Unit::Percent,
+        }),
+    ),
+    leafturn(
+        Page::Appearance,
+        "Background.BlackColor",
+        "Black canvas colour",
+        "What the Black canvas paints.",
+        Control::Color(DARK_CANVASES),
+    ),
+    leafturn(
+        Page::Appearance,
+        "Background.WhiteColor",
+        "White canvas colour",
+        "What the White canvas paints.",
+        Control::Color(LIGHT_CANVASES),
     ),
     // Book defaults
     setting(
@@ -860,9 +917,20 @@ mod tests {
     fn neeview_names_and_spellings_come_from_the_upstream_schema() {
         let upstream = Schema::neeview_46_3();
         for setting in all() {
-            let name = setting
-                .neeview
-                .expect("every catalogued setting is NeeView's");
+            let Some(name) = setting.neeview else {
+                // Leafturn's own canvas keys have no upstream config path.
+                assert!(
+                    LEAFTURN_ONLY.contains(&setting.path),
+                    "{} needs a NeeView name",
+                    setting.path
+                );
+                assert!(
+                    !upstream.config.contains_key(setting.path),
+                    "{}",
+                    setting.path
+                );
+                continue;
+            };
             let property = &upstream.config[name];
             assert!(property.obsolete.is_none(), "{name}");
             let (Control::Choice(choices), Some(enumeration)) =
@@ -879,6 +947,38 @@ mod tests {
                     !leafturn,
                     "{name} {}",
                     choice.value
+                );
+            }
+        }
+    }
+
+    /// Catalogued settings with no NeeView 46.3 config path.
+    const LEAFTURN_ONLY: [&str; 3] = [
+        "Background.AutoIntensity",
+        "Background.BlackColor",
+        "Background.WhiteColor",
+    ];
+
+    #[test]
+    fn colour_presets_are_valid_canonical_values() {
+        for setting in all() {
+            let Control::Color(presets) = setting.control else {
+                continue;
+            };
+            assert!(
+                presets.iter().any(
+                    |preset| setting.default_value() == SettingValue::Text(preset.value.into())
+                )
+            );
+            let mut settings = NativeSettings::default();
+            for preset in presets {
+                setting
+                    .set(&mut settings, &SettingValue::Text(preset.value.into()))
+                    .unwrap();
+                // Saving writes the spelling the preset offers.
+                assert_eq!(
+                    setting.value(&settings),
+                    SettingValue::Text(preset.value.into())
                 );
             }
         }

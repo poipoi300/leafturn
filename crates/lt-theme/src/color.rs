@@ -11,6 +11,30 @@ static PALETTE: LazyLock<BTreeMap<String, BTreeMap<String, String>>> = LazyLock:
 pub(crate) const BLACK: [u8; 4] = [0, 0, 0, 255];
 pub(crate) const WHITE: [u8; 4] = [255; 4];
 
+/// The opaque colour `t` of the way from `from` to `to` in OKLab, with `t`
+/// clamped to 0..=1. Both ends keep their exact bytes.
+#[must_use]
+pub fn mix(from: [u8; 4], to: [u8; 4], t: f64) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    if t == 0.0 {
+        return [from[0], from[1], from[2], 255];
+    }
+    if t == 1.0 {
+        return [to[0], to[1], to[2], 255];
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a fraction in 0..=1 fits f32"
+    )]
+    let t = t as f32;
+    let [l0, a0, b0, _] = unpack(from).to_oklaba();
+    let [l1, a1, b1, _] = unpack(to).to_oklaba();
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    Color::from_oklaba(lerp(l0, l1), lerp(a0, a1), lerp(b0, b1), 1.0)
+        .clamp()
+        .to_rgba8()
+}
+
 fn unpack([r, g, b, a]: [u8; 4]) -> Color {
     Color::from_rgba8(r, g, b, a)
 }

@@ -14,13 +14,17 @@ pub enum ToggleMode {
     Off,
 }
 
-/// Reader canvas colors exposed in Phase 1.
+/// Reader canvases a background command selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Background {
+    /// The theme's canvas. Leafturn's; NeeView has no command for it.
+    Themed,
     /// Dark canvas.
     Black,
     /// Light canvas.
     White,
+    /// A colour taken from the page on screen.
+    Auto,
 }
 
 /// A scroll-then-turn command's settings.

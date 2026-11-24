@@ -47,11 +47,13 @@ pub struct SettingsWindow {
     controls: Vec<FocusHandle>,
     /// One focus handle per catalogued setting, for its reset button.
     resets: Vec<FocusHandle>,
+    /// The `#RRGGBB` field of each colour setting, by catalogue position.
+    hex: Vec<Option<Entity<InputState>>>,
     scroll: ScrollHandle,
     /// The reader whose theme the window takes, while it is open.
     opener: WeakEntity<ReaderView>,
     reader: Option<Subscription>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: Vec<Subscription>,
 }
 
 /// The colours of the window, all from the reader theme's tokens.
@@ -149,7 +151,18 @@ impl SettingsWindow {
         search.update(cx, |search, cx| search.focus(window, cx));
         let focus = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
         let count = catalog::all().len();
-        let subscriptions = [
+        let hex: Vec<_> = catalog::all()
+            .iter()
+            .map(|setting| {
+                matches!(setting.control, Control::Color(_)).then(|| {
+                    let SettingValue::Text(value) = setting.value(model.read(cx).settings()) else {
+                        unreachable!("a colour is text");
+                    };
+                    cx.new(|cx| InputState::new(window, cx).default_value(value))
+                })
+            })
+            .collect();
+        let mut subscriptions = vec![
             cx.subscribe(&search, |view, search, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = search.read(cx).value().to_string();
@@ -166,6 +179,13 @@ impl SettingsWindow {
                         let theme = model.read(cx).settings().theme;
                         view.restyle(built_in_theme(theme, is_dark(window.appearance())), cx);
                     }
+                    // A colour's field shows the value saved, as the file spells it.
+                    if let Some(field) = &view.hex[index(setting)]
+                        && let SettingValue::Text(value) = setting.value(model.read(cx).settings())
+                        && *field.read(cx).value() != *value
+                    {
+                        field.update(cx, |field, cx| field.set_value(value, window, cx));
+                    }
                     cx.notify();
                 },
             ),
@@ -176,6 +196,18 @@ impl SettingsWindow {
                 }
             }),
         ];
+        for (setting, field) in catalog::all().iter().zip(&hex) {
+            let Some(field) = field else { continue };
+            subscriptions.push(cx.subscribe_in(
+                field,
+                window,
+                move |view, field, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        view.commit_colour(setting, field, window, cx);
+                    }
+                },
+            ));
+        }
         let theme = reader.read(cx).appearance.theme.clone();
         style_search(&theme, cx);
         let mut view = Self {
@@ -190,6 +222,7 @@ impl SettingsWindow {
             tabs: std::array::from_fn(|_| cx.focus_handle()),
             controls: (0..count).map(|_| focus(cx)).collect(),
             resets: (0..count).map(|_| focus(cx)).collect(),
+            hex,
             scroll: ScrollHandle::new(),
             opener: reader.downgrade(),
             reader: None,
@@ -250,7 +283,7 @@ impl SettingsWindow {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.set_query("", cx);
-        self.reveal_focus(window);
+        self.reveal_focus(window, cx);
     }
 
     /// The settings a page shows: all of them, or those matching the search.
@@ -271,11 +304,16 @@ impl SettingsWindow {
         }
     }
 
-    /// Scrolls the row whose control or reset button has focus into view.
-    fn reveal_focus(&self, window: &Window) {
+    /// Scrolls the row whose control, colour field or reset button has focus
+    /// into view.
+    fn reveal_focus(&self, window: &Window, cx: &App) {
         let focused = self.visible(self.page).into_iter().position(|setting| {
             let position = index(setting);
-            self.controls[position].is_focused(window) || self.resets[position].is_focused(window)
+            self.controls[position].is_focused(window)
+                || self.resets[position].is_focused(window)
+                || self.hex[position]
+                    .as_ref()
+                    .is_some_and(|field| field.read(cx).focus_handle(cx).is_focused(window))
         });
         if let Some(row) = focused {
             self.scroll.scroll_to_item(row + 1);
@@ -304,6 +342,36 @@ impl SettingsWindow {
             .update(cx, |model, cx| model.edit(setting, value, cx))
             .err()
             .map(|issue| format!("{}: {issue}", setting.label));
+        cx.notify();
+    }
+
+    /// Applies a colour field's text. A spelling of the colour already saved
+    /// changes nothing but the field, which shows it as the file does, and
+    /// clears a refusal it corrects.
+    fn commit_colour(
+        &mut self,
+        setting: &'static Setting,
+        field: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = field.read(cx).value().trim().to_ascii_uppercase();
+        let value = if typed.starts_with('#') {
+            typed
+        } else {
+            format!("#{typed}")
+        };
+        let value = SettingValue::Text(value);
+        if value != setting.value(self.model.read(cx).settings()) {
+            self.edit(setting, value, cx);
+            return;
+        }
+        self.error = None;
+        if let SettingValue::Text(saved) = value
+            && *field.read(cx).value() != *saved
+        {
+            field.update(cx, |field, cx| field.set_value(saved, window, cx));
+        }
         cx.notify();
     }
 
@@ -340,7 +408,7 @@ impl SettingsWindow {
                 } else {
                     window.focus_next(cx);
                 }
-                self.reveal_focus(window);
+                self.reveal_focus(window, cx);
             }
             "enter" | "down" if searching && plain => self.go_to_found(window, cx),
             _ => return,
@@ -691,6 +759,9 @@ impl SettingsWindow {
             Control::Number(range) => self
                 .number(setting, range, &value, palette, window, cx)
                 .into_any_element(),
+            Control::Color(presets) => self
+                .color(setting, presets, &value, palette, window, cx)
+                .into_any_element(),
         };
         let mut row = div()
             .id(("setting", position))
@@ -941,6 +1012,109 @@ impl SettingsWindow {
             .child(step("+", format!("Increase {}", setting.label), 1))
     }
 
+    /// Named swatches as a radio group, and a field for any `#RRGGBB`,
+    /// applied on Enter or when it loses focus.
+    fn color(
+        &self,
+        setting: &'static Setting,
+        presets: &'static [Choice],
+        value: &SettingValue,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let position = index(setting);
+        let focus = &self.controls[position];
+        let focused = focus.is_focused(window);
+        let known = presets.iter().any(|preset| *value == text(preset.value));
+        let mut swatches = div()
+            .id(("swatches", position))
+            .track_focus(focus)
+            .role(Role::RadioGroup)
+            .aria_label(setting.label)
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .rounded_lg()
+            // With no preset checked, no chip can show the group's focus.
+            .border(px(RING))
+            .border_color(if focused && !known {
+                palette.ink
+            } else {
+                transparent_black()
+            })
+            .on_key_down(cx.listener(move |view, event, _, cx| {
+                view.choice_key(setting, presets, event, cx);
+            }));
+        for (offset, preset) in presets.iter().enumerate() {
+            let checked = *value == text(preset.value);
+            let chip = swatch_chip(
+                (position, offset),
+                preset.label,
+                Some(paint(hex_color(preset.value))),
+                checked,
+                focused && checked,
+                palette,
+            )
+            .aria_description(preset.value)
+            .aria_position_in_set(offset + 1)
+            .aria_size_of_set(presets.len())
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                view.controls[position].focus(window, cx);
+                view.edit(setting, text(preset.value), cx);
+            }));
+            swatches = swatches.child(chip);
+        }
+        let field = self.hex[position]
+            .as_ref()
+            .expect("a colour setting has a field");
+        let editing = field.read(cx).focus_handle(cx).is_focused(window);
+        let current = match value {
+            SettingValue::Text(spelling) => hex_color(spelling),
+            _ => unreachable!("a colour is text"),
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(swatches)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(28.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(palette.boundary())
+                            .bg(paint(current)),
+                    )
+                    .child(
+                        div()
+                            .w(px(112.0))
+                            .h(px(32.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .rounded_md()
+                            .border(px(RING))
+                            .border_color(if editing {
+                                palette.ink
+                            } else {
+                                palette.boundary()
+                            })
+                            .child(
+                                Input::new(field)
+                                    .appearance(false)
+                                    .aria_label(format!("{} as #RRGGBB", setting.label)),
+                            ),
+                    ),
+            )
+    }
+
     fn footer(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let saved = match self.model.read(cx).file() {
             Some(path) => format!("Saved to {}", path.display()),
@@ -988,6 +1162,19 @@ fn chip(
     ring: bool,
     palette: Palette,
 ) -> Stateful<Div> {
+    swatch_chip(id, label, None, checked, ring, palette)
+}
+
+/// A [`chip`] that leads with a square of `swatch`, outlined so that it
+/// shows on the surface and on the checked ink tile alike.
+fn swatch_chip(
+    id: (usize, usize),
+    label: impl Into<SharedString>,
+    swatch: Option<Hsla>,
+    checked: bool,
+    ring: bool,
+    palette: Palette,
+) -> Stateful<Div> {
     let Palette { ink, surface, .. } = palette;
     let label = label.into();
     let (group, offset) = id;
@@ -1011,6 +1198,7 @@ fn chip(
                 .px_3()
                 .flex()
                 .items_center()
+                .gap_2()
                 .rounded_md()
                 .border_1()
                 .border_color(if checked { ink } else { palette.rule() })
@@ -1028,6 +1216,15 @@ fn chip(
                 } else {
                     FontWeight::NORMAL
                 })
+                .children(swatch.map(|color| {
+                    div()
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(if checked { surface } else { palette.boundary() })
+                        .bg(color)
+                }))
                 .child(label),
         );
     if ring {
@@ -1059,10 +1256,26 @@ fn describe(setting: &Setting, value: &SettingValue) -> String {
             .find(|choice| choice.value == spelling)
             .map_or_else(|| spelling.clone(), |choice| choice.label.to_owned()),
         (Control::Number(range), SettingValue::Number(number)) => range.format(*number),
+        (Control::Color(presets), SettingValue::Text(spelling)) => presets
+            .iter()
+            .find(|preset| preset.value == spelling)
+            .map_or_else(|| spelling.clone(), |preset| preset.label.to_owned()),
         (_, SettingValue::Bool(true)) => "On".into(),
         (_, SettingValue::Bool(false)) => "Off".into(),
         _ => unreachable!("controls edit values of their own kind"),
     }
+}
+
+/// An opaque colour from a `#RRGGBB` value the catalogue has validated.
+fn hex_color(value: &str) -> [u8; 4] {
+    let digits = value.trim_start_matches('#');
+    let channel = |at: usize| {
+        digits
+            .get(at..at + 2)
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            .unwrap_or(0)
+    };
+    [channel(0), channel(2), channel(4), 255]
 }
 
 fn text(value: &str) -> SettingValue {

@@ -116,6 +116,15 @@ impl Transforms {
         self.epoch = self.epoch.checked_sub(by).expect("the clock has room");
     }
 
+    /// The listing's handle for the frame's first page in book order, which
+    /// survives a sort that moves it to another ordinal.
+    pub fn first_handle(&self) -> Option<PageHandle> {
+        self.frame_pages
+            .iter()
+            .min_by_key(|(placement, _)| placement.index)
+            .and_then(|(_, handle)| *handle)
+    }
+
     /// Follows a newly published frame, returning whether it is a different
     /// frame from the visible one.
     pub fn apply_frame(&mut self, loaded: &LoadedFrame, window: &mut Window) -> bool {

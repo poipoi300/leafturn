@@ -374,7 +374,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "RenameBook"
         | "SaveSetting"
         | "SelectArchiver"
-        | "SetBackgroundAuto"
         | "SetBackgroundCheck"
         | "SetBackgroundCheckDark"
         | "SetBackgroundCustom"
