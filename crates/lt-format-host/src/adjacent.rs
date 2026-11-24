@@ -201,7 +201,7 @@ impl AdjacentBooks {
         let listed = books
             .iter()
             .position(|book| book.name == name)
-            .or_else(|| spelled_on_disk(&active, directory, &books));
+            .or_else(|| spelled_on_disk(&directory.join(name), directory, &books));
         let position = listed.unwrap_or_else(|| {
             // Where a missing book would stand. Its kind is guessed from its
             // name, because there is nothing left to ask.

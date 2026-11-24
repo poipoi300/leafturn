@@ -321,6 +321,12 @@ fn symbolic_links_count_as_what_they_point_to() {
     symlink(parent.path().join("Book"), parent.path().join(".link")).unwrap();
     let alias = scan(&parent.path().join(".link")).unwrap();
     assert!(!alias.contains_active());
+    // Nor is it with a trailing separator, which names the target directory.
+    assert!(
+        !scan(&parent.path().join(".link/"))
+            .unwrap()
+            .contains_active()
+    );
 
     // A symbolic link to an image is no page of a folder book, so it does not
     // make the parent a book.
