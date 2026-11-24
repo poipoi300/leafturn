@@ -190,8 +190,24 @@ opens. A theme, canvas or placeholder edit replaces a session choice such as
 `--theme`, `--hide-page-loading` or safe mode. With
 `--settings`, a writer applies each burst of edits in order to the file's
 current contents and saves sparsely. Values edited elsewhere survive, and a
-value returned to its default leaves the file. Without `--settings`, edits
-last for the session.
+value returned to its default leaves the file. Without `--settings` or a
+profile, edits last for the session.
+
+## Where the files live
+
+[#38](https://github.com/poipoi300/leafturn/issues/38) selects a profile when a
+launch names no file, as [PLAN §9](../../PLAN.md) lays out. The native profile
+keeps `settings.toml` in the user's configuration directory and
+`library.sqlite` in the data directory: `$XDG_CONFIG_HOME` and `$XDG_DATA_HOME`
+(`~/.config` and `~/.local/share`) in a `leafturn` directory on Linux,
+`~/Library/Application Support/Leafturn` on macOS and `%APPDATA%\Leafturn` on
+Windows. `--portable` keeps both beside the program instead. `--settings` and
+`--library` still name a file and win over the profile's. With a profile,
+settings edits are saved without `--settings`, and reading position is
+remembered without `--library`. A running program publishes its address in the
+profile's directory, so a second launch of the same profile hands its books to
+the first, and the native and portable profiles never share a program. The
+file format does not change.
 
 The window's last page, Shortcuts, is not part of the catalogue. It edits the
 keymap, which [RFC 95](0095-keymap-file.md) saves to `keymap.toml` beside

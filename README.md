@@ -59,6 +59,21 @@ Set `BookSetting.AutoRotate` to `Left`, `Right`, `ForcedLeft` or `ForcedRight`.
 Set the centres, angle snap and retention in `View`. **Ctrl+O** opens a file
 in the same reader, and **Ctrl+Shift+O** opens a folder. Use **Cmd** on macOS.
 
+## Opening books
+
+`lt-app [--new-window] [--] BOOK...` opens folders, images and archives, and
+`file://` URIs. Put `--` before a name that starts with `-`. Leafturn keeps
+one running program per profile: a second launch hands its books to the first
+and exits. The first book opens in the window you used last, and each other
+opens in a window of its own; `--new-window` opens every book in a new window,
+and `--blank` starts an empty window. The picker takes several books, and files
+dropped on a window open in that window. **F5** reloads the book on the page
+you left it, and **Ctrl+Shift+W** closes it and leaves the window empty. A book
+that cannot be opened is an error in its window, and the window keeps working.
+Settings and reading position are saved in your configuration and data
+directories, or beside the program with `--portable`. Under Flatpak, **Alt+Up**
+on a picture asks you to grant its folder before showing the other pictures.
+
 ## Page order
 
 Choose the current order in the reader toolbar or press **O** to toggle. **1**
