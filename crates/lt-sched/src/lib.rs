@@ -5,6 +5,7 @@
 
 pub mod media;
 pub mod still;
+pub mod thumbnail;
 
 /// The pending demand for a serial worker. New requests replace pending
 /// work, without interrupting the operation already in progress.
