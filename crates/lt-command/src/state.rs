@@ -57,6 +57,9 @@ pub struct BookState {
     pub folder_grant_denied: bool,
     /// A parent book exists.
     pub has_parent: bool,
+    /// The reader can store a bookmark for this book. A library must be
+    /// attached to keep it, as NeeView's `CanBookmark` needs a book path.
+    pub can_bookmark: bool,
     /// The book is bookmarked.
     pub bookmarked: bool,
     /// Active stretch mode.
@@ -120,6 +123,8 @@ pub enum DisabledReason {
     NoAdjacentBook,
     /// There is no accessible parent to open.
     NoParent,
+    /// The book cannot be bookmarked, because no library is attached to keep it.
+    CannotBookmark,
     /// The window already has the requested fullscreen state.
     AlreadyInFullscreenState,
 }
@@ -145,6 +150,8 @@ pub enum Availability {
     Sibling(BookDirection),
     /// An accessible parent book is needed.
     Parent,
+    /// A book that can be bookmarked is needed.
+    Bookmark,
 }
 
 impl Availability {
@@ -190,6 +197,12 @@ impl Availability {
                 return exists.then_some(()).ok_or(Reason::NoAdjacentBook);
             }
             Self::Parent => return book.has_parent.then_some(()).ok_or(Reason::NoParent),
+            Self::Bookmark => {
+                return book
+                    .can_bookmark
+                    .then_some(())
+                    .ok_or(Reason::CannotBookmark);
+            }
             _ => {}
         }
 

@@ -346,6 +346,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             has_previous_book: true,
             has_next_book: true,
             has_parent: true,
+            can_bookmark: true,
             ..BookState::default()
         }),
         window: Some(WindowState::default()),
@@ -700,4 +701,74 @@ fn reader_queries_explain_blocked_turns_and_show_current_settings() {
         assert_eq!(policy.should_show(false), visible_chrome);
         assert_eq!(policy.should_show(true), hidden_chrome);
     }
+}
+
+#[test]
+fn bookmark_command_is_disabled_without_a_book() {
+    use CommandId::BookmarkToggle;
+
+    let spec = BookmarkToggle.spec();
+    // No book, no window: nothing to bookmark, and nothing to check.
+    let mut state = ReaderState::default();
+    assert_eq!(spec.enabled(&state), Err(DisabledReason::NoBook));
+    assert_eq!(spec.checked(&state), None);
+    // A window alone is not a book.
+    state.window = Some(WindowState::default());
+    assert_eq!(spec.enabled(&state), Err(DisabledReason::NoBook));
+
+    // A book the reader cannot keep a bookmark for, such as one opened
+    // without a library, is refused with its own reason.
+    state.book = Some(BookState::default());
+    assert_eq!(spec.enabled(&state), Err(DisabledReason::CannotBookmark));
+    assert_eq!(spec.checked(&state), Some(false));
+    state.loading = true;
+    assert_eq!(spec.enabled(&state), Err(DisabledReason::Loading));
+    state.loading = false;
+
+    // With a library the command is enabled whatever else the book has: the
+    // page count does not matter and a first or last page is no boundary.
+    state.book.as_mut().unwrap().can_bookmark = true;
+    assert_eq!(spec.enabled(&state), Ok(()));
+    assert_eq!(spec.checked(&state), Some(false));
+    state.book.as_mut().unwrap().bookmarked = true;
+    assert_eq!(spec.enabled(&state), Ok(()));
+    assert_eq!(spec.checked(&state), Some(true));
+
+    // Every mode of the shared Toggle parameter runs against the active book,
+    // and the checked state follows the book and not the argument.
+    for mode in [ToggleMode::Toggle, ToggleMode::On, ToggleMode::Off] {
+        let invocation = spec.invocation(Some(Argument::Toggle(mode))).unwrap();
+        assert_eq!(invocation.id(), BookmarkToggle);
+        assert_eq!(invocation.argument(), Some(Argument::Toggle(mode)));
+        assert_eq!(invocation.enabled(&state), Ok(()));
+        assert_eq!(invocation.checked(&state), Some(true));
+        assert_eq!(
+            invocation.enabled(&ReaderState::default()),
+            Err(DisabledReason::NoBook)
+        );
+    }
+    assert_eq!(
+        spec.invocation(None).unwrap().argument(),
+        Some(Argument::Toggle(ToggleMode::Toggle))
+    );
+    assert!(spec.invocation(Some(Argument::PageNumber(1))).is_err());
+
+    // The normal binding and the upstream name reach the same command, so a
+    // shortcut and the palette both act on whichever book is open.
+    let shortcuts: Vec<_> = spec.default_shortcuts().collect();
+    assert_eq!(shortcuts.len(), 1);
+    assert_eq!(shortcuts[0].shortcut, "Ctrl+D");
+    assert_eq!(spec.aliases().collect::<Vec<_>>(), ["ToggleBookmark"]);
+    let LegacyResolution::Command {
+        base: LegacyName::Registered { id, .. },
+        ..
+    } = resolve_neeview("ToggleBookmark").unwrap()
+    else {
+        panic!("ToggleBookmark is a registered upstream name");
+    };
+    assert_eq!(id, BookmarkToggle);
+    assert_eq!(
+        CommandId::from_dotted("bookmark.toggle"),
+        Some(BookmarkToggle)
+    );
 }
