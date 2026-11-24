@@ -3,6 +3,7 @@
 
 mod legacy;
 mod parameter;
+mod preset;
 mod roster;
 mod state;
 
@@ -15,6 +16,7 @@ pub use parameter::{
     Argument, ArgumentError, ArgumentKind, Background, Direction, LineBreakStop, ParameterSchema,
     ScrollPage, ScrollPattern, ToggleMode,
 };
+pub use preset::{InputSettings, PageReadOrder, Preset, PresetShortcut, Source};
 pub use roster::CommandId;
 pub use state::{
     Availability, BookDirection, BookState, Checked, DisabledReason, ReaderState, TurnDirection,
@@ -44,9 +46,10 @@ impl OsdPolicy {
 }
 
 /// Input schemes from NeeView 46.3's command-table presets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InputScheme {
     /// Click to turn and wheel to scroll, the upstream default.
+    #[default]
     TypeA,
     /// Wheel to turn and right-click for the context menu.
     TypeB,
@@ -75,8 +78,9 @@ pub struct LegacyBinding {
     pub type_b: Option<&'static str>,
     /// Type C shortcut override.
     pub type_c: Option<&'static str>,
-    /// Leafturn's replacement for the Type A shortcut, where it differs.
-    pub reader_shortcut: Option<&'static str>,
+    /// Comma-separated upstream tokens that Leafturn leaves out of every
+    /// preset, because a native command owns them.
+    pub reader_drop: &'static str,
     /// Parameter supplied by the alias or its preset, if needed.
     pub argument: Option<Argument>,
 }
@@ -93,15 +97,6 @@ impl LegacyBinding {
             _ => self.shortcut,
         }
     }
-}
-
-/// A default Leafturn keyboard or mouse binding.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DefaultShortcut {
-    /// Comma-separated shortcut spellings, pending input normalization.
-    pub shortcut: &'static str,
-    /// Parameter supplied by this binding.
-    pub argument: Option<Argument>,
 }
 
 /// Metadata for one action in the Phase 1 registry.
@@ -126,6 +121,28 @@ pub struct CommandSpec {
     native_shortcut: Option<&'static str>,
 }
 
+impl CommandId {
+    /// Whether holding the shortcut repeats the command. A held arrow keeps
+    /// turning, scrolling, panning and zooming; a held toggle or jump runs
+    /// once, as NeeView's commands do not see key repeats at all.
+    pub const fn repeats_when_held(self) -> bool {
+        matches!(
+            self,
+            Self::PreviousPage
+                | Self::NextPage
+                | Self::PageLeft
+                | Self::PageRight
+                | Self::PreviousOnePage
+                | Self::NextOnePage
+                | Self::PreviousScrollPage
+                | Self::NextScrollPage
+                | Self::PanView
+                | Self::ZoomIn
+                | Self::ZoomOut
+        )
+    }
+}
+
 impl CommandSpec {
     /// Every upstream name the palette can use to find this action.
     pub fn aliases(&self) -> impl Iterator<Item = &'static str> + '_ {
@@ -137,23 +154,6 @@ impl CommandSpec {
                     .iter()
                     .any(|binding| Some(binding.name) == alias.successor)
                     .then_some(alias.name)
-            }))
-    }
-
-    /// Default Leafturn keyboard and mouse shortcuts, before presets and user changes.
-    pub fn default_shortcuts(&self) -> impl Iterator<Item = DefaultShortcut> + '_ {
-        self.native_shortcut
-            .into_iter()
-            .map(|shortcut| DefaultShortcut {
-                shortcut,
-                argument: None,
-            })
-            .chain(self.legacy.iter().filter_map(|binding| {
-                let shortcut = binding.reader_shortcut.unwrap_or(binding.shortcut);
-                (!shortcut.is_empty()).then_some(DefaultShortcut {
-                    shortcut,
-                    argument: binding.argument,
-                })
             }))
     }
 

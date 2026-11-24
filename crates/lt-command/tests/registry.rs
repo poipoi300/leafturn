@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lt_command::{
     Argument, ArgumentError, ArgumentKind, Availability, Background, BookState, Checked, CommandId,
     DeferredPhase, Direction, DisabledReason, Disposition, InputScheme, LegacyName,
-    LegacyResolution, LineBreakStop, NameError, OsdPolicy, ParameterSchema, ReaderState,
+    LegacyResolution, LineBreakStop, NameError, OsdPolicy, ParameterSchema, Preset, ReaderState,
     RetiredAlias, ScriptEvent, ScrollPattern, Stretch, ToggleMode, TurnDirection, WindowState,
     resolve_neeview,
 };
@@ -396,10 +396,13 @@ fn reading_command_roster_uses_unique_typed_ids() {
             "{dotted}"
         );
 
-        for shortcut in spec.default_shortcuts() {
-            for trigger in shortcut.shortcut.split(',') {
-                assert_eq!(shortcuts.insert(trigger, spec.id), None, "{trigger}");
-            }
+        for shortcut in spec.preset_shortcuts(Preset::default()) {
+            assert_eq!(
+                shortcuts.insert(shortcut.trigger.clone(), spec.id),
+                None,
+                "{}",
+                shortcut.trigger
+            );
             assert!(spec.invocation(shortcut.argument).is_ok(), "{dotted}");
         }
 
