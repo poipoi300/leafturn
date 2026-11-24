@@ -68,6 +68,8 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         page_end_action: PageEndAction::None,
         theme: ThemeType::Dark,
         background: lt_theme::BackgroundMode::Themed,
+        loading_page_visible: true,
+        loading_style: lt_core::notice::ShowMessageStyle::Normal,
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
