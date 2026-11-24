@@ -1389,12 +1389,32 @@ tests = [
 ]
 
 [[rules]]
+ids = ["cfg.Performance.IsLoadingPageVisible", "cfg.Notice.NowLoadingShowMessageStyle"]
+tests = [
+    "test:lt-ui::loading_placeholder_appears_only_for_pages_without_pixels",
+    "test:lt-ui::a_turn_over_a_retained_page_never_shows_the_placeholder",
+    "test:lt-ui::a_turn_gives_the_wait_for_its_page_a_grace_period_of_its_own",
+    "test:lt-ui::a_failed_page_with_nothing_to_show_waits_to_say_it_is_loading",
+    "test:lt-ui::the_placeholder_follows_edits_of_its_settings",
+    "test:lt-settings::native_loading_placeholder_defaults_to_neeview_and_saves_sparsely",
+    "test:lt-app::the_loading_placeholder_comes_from_the_file_and_the_flag_hides_it_for_a_session",
+]
+input_accepted = true
+
+[[rules]]
 ids = ["cfg.Performance.IsLoadingPageVisible"]
 tests = [
     "test:lt-sched::cancelled_or_stale_attempts_never_publish_to_the_current_view",
     "test:lt-ui::scheduled_navigation_keeps_its_fallback_until_current_pixels_arrive",
     "test:lt-ui::tiled_reader_preserves_seams_and_pinned_preview_at_fractional_scale",
 ]
+expected = "`Config.Performance.IsLoadingPageVisible` (bool) is read from the native `Performance` table, written sparsely, edited in the settings window and applied live; upstream default `true`. On, a page that has nothing to draw (no retained frame, preview or tile) gets the loading placeholder after a 0.5 s grace period; off, it never appears. NeeView 46.3 declares the key and reads it nowhere, so there is no upstream behaviour to match."
+note = "Not behaviour_matches: upstream's help text says the key keeps the current page up until the next loads, which Leafturn always does, and nothing reads it. Here it is the placeholder's off switch (#91). UserSetting.json import and nv.Config remain."
+
+[[rules]]
+ids = ["cfg.Notice.NowLoadingShowMessageStyle"]
+expected = "`Config.Notice.NowLoadingShowMessageStyle` (ShowMessageStyle) is read from the native `Notice` table, written sparsely, edited in the settings window and applied live; upstream default `Normal`. `None` hides the loading placeholder, `Normal` and `NormalIconOnly` centre it with or without the words, and `Tiny` and `TinyIconOnly` tuck it into the corner."
+note = "Not behaviour_matches: upstream shows its overlay over any loading page after 0.5 s and fades it in over another 0.5 s, where Leafturn shows it only for a page with nothing to draw (#91). The fade and the delay are the same. UserSetting.json import and nv.Config remain."
 
 [[rules]]
 ids = [
