@@ -65,7 +65,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ -n $external_audio_dir ]]; then
-  resolved_audio_dir=$(readlink -f "$external_audio_dir")
+  resolved_audio_dir=$(readlink -m "$external_audio_dir")
   if [[ $resolved_audio_dir == /run/user/* || $resolved_audio_dir == /run/user ]]; then
     echo "isolation: PRIVATE_AUDIO_DIR must not point into /run/user: $external_audio_dir" >&2
     exit 1
