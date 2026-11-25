@@ -1820,7 +1820,10 @@ tests = [
     "test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds",
     "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages",
     "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles",
+    "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap",
+    "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only",
 ]
+note = "Upstream binds no key to Zoom in, Zoom out or Reset view. Leafturn binds the equals and plus keys, the minus and underscore keys, and Shift+R, which the shortcut editor can change. The reader runs them from the keymap and from no fixed key."
 
 [[rules]]
 ids = ["cmd.FirstPage", "cmd.LastPage"]
@@ -2022,7 +2025,11 @@ tests = [
     "test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention",
     "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling",
     "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid",
+    "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap",
+    "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only",
+    "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets",
 ]
+note = "Upstream binds no key to these commands. Leafturn binds the square brackets to Rotate left and right and V to Flip vertically, which the shortcut editor can change; Flip horizontally has no key, because every NeeView preset gives H to the history panel. The reader runs them from the keymap and from no fixed key. A quarter turn (Shift with a bracket) and the switch to nearest-neighbour sampling (N) have no command, so they stay fixed keys."
 
 [[rules]]
 ids = [
