@@ -160,6 +160,14 @@ const CLOSE_BOOK: &str = if cfg!(target_os = "macos") {
     "Ctrl+Shift+W"
 };
 
+/// Zoom in on the equals key and on the plus key. The window system names a
+/// shifted symbol by the symbol on one platform and by its base key with
+/// Shift held on another, so each spelling is listed.
+const ZOOM_IN: &str = "=,Plus,Shift+=";
+/// Zoom out on the minus key and on the underscore key, spelled the same
+/// ways.
+const ZOOM_OUT: &str = "Minus,_,Shift+Minus";
+
 use Availability::{
     Always, Book, Close, Filmstrip, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Turn, Window,
 };
@@ -338,19 +346,24 @@ roster! {
     ZoomIn => "view.zoom.in", "Zoom in", Pages, &[
         nv!("ViewScaleUp", shortcut: "RightButton+WheelUp", parameter_type: Some("ViewScale")),
     ],
+        native_shortcut: Some(ZOOM_IN),
         parameters: ZOOM;
     ZoomOut => "view.zoom.out", "Zoom out", Pages, &[
         nv!("ViewScaleDown", shortcut: "RightButton+WheelDown", parameter_type: Some("ViewScale"), parameter_owner: Some("ViewScaleUp")),
     ],
+        native_shortcut: Some(ZOOM_OUT),
         parameters: ZOOM;
-    ResetView => "view.reset", "Reset view", Pages, &[nv!("ViewReset")];
+    ResetView => "view.reset", "Reset view", Pages, &[nv!("ViewReset")],
+        native_shortcut: Some("Shift+R");
     RotateLeft => "view.rotate.left", "Rotate left", Pages, &[
         nv!("ViewRotateLeft", parameter_type: Some("ViewRotate")),
     ],
+        native_shortcut: Some("["),
         parameters: ROTATE;
     RotateRight => "view.rotate.right", "Rotate right", Pages, &[
         nv!("ViewRotateRight", parameter_type: Some("ViewRotate"), parameter_owner: Some("ViewRotateLeft")),
     ],
+        native_shortcut: Some("]"),
         parameters: ROTATE;
     FlipHorizontal => "view.flip.horizontal", "Flip horizontally", Pages, &[
         nv!("ToggleViewFlipHorizontal", parameter_type: Some("Toggle")),
@@ -360,6 +373,7 @@ roster! {
     FlipVertical => "view.flip.vertical", "Flip vertically", Pages, &[
         nv!("ToggleViewFlipVertical", parameter_type: Some("Toggle")),
     ],
+        native_shortcut: Some("V"),
         parameters: TOGGLE,
         checked_state: Checked::FlipVertical;
     Fullscreen => "window.fullscreen", "Fullscreen", Fullscreen, &[

@@ -47,7 +47,7 @@ fn keymap_overrides_round_trip_sparsely_over_presets() {
             // A new key, a removed preset key, a key taken from another
             // command, and a pan direction of its own.
             editor
-                .bind(rotate, trigger("Shift+R"), Resolution::Refuse)
+                .bind(rotate, trigger("Shift+Q"), Resolution::Refuse)
                 .unwrap();
             assert!(editor.unbind(next, trigger("PageDown")).unwrap(), "{label}");
             editor
@@ -83,7 +83,7 @@ fn keymap_overrides_round_trip_sparsely_over_presets() {
             assert_eq!(loaded.base, preset, "{label}");
             let reloaded = ShortcutEditor::new(&loaded).unwrap();
             let keymap = reloaded.keymap();
-            assert_eq!(runs(keymap, "Shift+R"), Some(rotate), "{label}");
+            assert_eq!(runs(keymap, "Shift+Q"), Some(rotate), "{label}");
             assert_eq!(runs(keymap, "R"), Some(rotate), "{label}");
             assert_eq!(runs(keymap, "PageDown"), None, "{label}");
             assert_eq!(runs(keymap, "W"), Some(pan_up), "{label}");

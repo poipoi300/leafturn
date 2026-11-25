@@ -2153,8 +2153,8 @@ source = "NeeView/Command/Commands/ViewScaleUpCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Zoom in: Enlarge the image. The right button with the wheel zooms, and releasing the button afterwards does not also run the right click's binding."
-tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom"]
+expected = "Zoom in: Enlarge the image. The right button with the wheel zooms, and releasing the button afterwards does not also run the right click's binding. Upstream binds no key to zooming. Leafturn binds the equals and plus keys to Zoom in and the minus and underscore keys to Zoom out, which the shortcut editor can change. The reader runs them from the keymap and from no fixed key."
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2177,8 +2177,8 @@ source = "NeeView/Command/Commands/ViewScaleDownCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Zoom out: Reduce the image. The right button with the wheel zooms, and releasing the button afterwards does not also run the right click's binding."
-tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom"]
+expected = "Zoom out: Reduce the image. The right button with the wheel zooms, and releasing the button afterwards does not also run the right click's binding. Upstream binds no key to zooming. Leafturn binds the equals and plus keys to Zoom in and the minus and underscore keys to Zoom out, which the shortcut editor can change. The reader runs them from the keymap and from no fixed key."
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles", "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text", "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2275,8 +2275,8 @@ source = "NeeView/Command/Commands/ViewRotateLeftCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Left rotate: Rotate the image to the left."
-tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid"]
+expected = "Left rotate: Rotate the image to the left. Upstream binds no key to these commands. Leafturn binds the square brackets to Rotate left and right and V to Flip vertically, which the shortcut editor can change; Flip horizontally has no key, because every NeeView preset gives H to the history panel. The reader runs them from the keymap and from no fixed key. A quarter turn (Shift with a bracket) and the switch to nearest-neighbour sampling (N) have no command, so they stay fixed keys."
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets", "test:lt-ui::the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2299,8 +2299,8 @@ source = "NeeView/Command/Commands/ViewRotateRightCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Right rotate: Rotate the image to the right."
-tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid"]
+expected = "Right rotate: Rotate the image to the right. Upstream binds no key to these commands. Leafturn binds the square brackets to Rotate left and right and V to Flip vertically, which the shortcut editor can change; Flip horizontally has no key, because every NeeView preset gives H to the history panel. The reader runs them from the keymap and from no fixed key. A quarter turn (Shift with a bracket) and the switch to nearest-neighbour sampling (N) have no command, so they stay fixed keys."
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets", "test:lt-ui::the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2420,8 +2420,8 @@ source = "NeeView/Command/Commands/ToggleViewFlipHorizontalCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Flip horizontal: Flip the image left and right."
-tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid"]
+expected = "Flip horizontal: Flip the image left and right. Upstream binds no key to these commands. Leafturn binds the square brackets to Rotate left and right and V to Flip vertically, which the shortcut editor can change; Flip horizontally has no key, because every NeeView preset gives H to the history panel. The reader runs them from the keymap and from no fixed key. A quarter turn (Shift with a bracket) and the switch to nearest-neighbour sampling (N) have no command, so they stay fixed keys."
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets", "test:lt-ui::the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2488,8 +2488,8 @@ source = "NeeView/Command/Commands/ToggleViewFlipVerticalCommand.cs"
 tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Flip vertical: Flip the image upside down."
-tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid"]
+expected = "Flip vertical: Flip the image upside down. Upstream binds no key to these commands. Leafturn binds the square brackets to Rotate left and right and V to Flip vertically, which the shortcut editor can change; Flip horizontally has no key, because every NeeView preset gives H to the history panel. The reader runs them from the keymap and from no fixed key. A quarter turn (Shift with a bracket) and the switch to nearest-neighbour sampling (N) have no command, so they stay fixed keys."
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets", "test:lt-ui::the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2556,8 +2556,8 @@ source = "NeeView/Command/Commands/ViewResetCommand.cs"
 tier = "P0"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "View reset: Reset rotation, scaling, movement, and flip by manipulating the view."
-tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles"]
+expected = "View reset: Reset rotation, scaling, movement, and flip by manipulating the view. Upstream binds no key to Reset view. Leafturn binds Shift+R, which the shortcut editor can change and which stays apart from R, Reapply stretch mode. The reader runs it from the keymap and from no fixed key."
+tests = ["test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds", "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages", "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets"]
 
 [rows.defaults]
 group = "ViewManipulation"

@@ -589,3 +589,135 @@ fn the_page_mode_toggle_answers_to_the_key_the_user_binds_and_not_to_s() {
     settle(&mut app, &mut window);
     assert_eq!(page_mode(&window), PageMode::WidePage);
 }
+
+/// What the keys changed: angle, scale and the two flips.
+fn view_state(window: &TestAppWindow<ReaderView>) -> (f64, f64, bool, bool) {
+    use lt_core::view_transform::FlipAxis;
+    window.read(|view, _| {
+        let manual = view.transforms.manual;
+        (
+            manual.angle(),
+            manual.scale(),
+            manual.flipped(FlipAxis::Horizontal),
+            manual.flipped(FlipAxis::Vertical),
+        )
+    })
+}
+
+/// A reader whose keymap moved each command from its keys to `new`, through
+/// the editor the settings window uses.
+fn rebound(app: &mut TestApp, moves: &[(CommandId, &str)]) -> TestAppWindow<ReaderView> {
+    use lt_input::{Resolution, ShortcutEditor, editor::first_slot};
+    let mut editor = ShortcutEditor::new(&Overrides::new(Preset::default())).unwrap();
+    for &(command, new) in moves {
+        let slot = first_slot(command);
+        for old in editor.shortcut(slot).triggers {
+            editor.unbind(slot, old).unwrap();
+        }
+        editor
+            .bind(slot, new.parse().unwrap(), Resolution::Refuse)
+            .unwrap();
+    }
+    open(
+        app,
+        options(
+            ReadOrder::RightToLeft,
+            InputSettings::default(),
+            editor.overrides(),
+        ),
+    )
+}
+
+#[test]
+fn the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default());
+    window.simulate_keystroke("[");
+    assert_eq!(view_state(&window).0, -45.0, "[ rotates left");
+    window.simulate_keystroke("]");
+    assert_eq!(view_state(&window).0, 0.0, "] rotates right");
+    window.simulate_keystroke("v");
+    assert!(view_state(&window).3, "V flips vertically");
+    // H belongs to the history panel in every NeeView preset, so flipping
+    // horizontally has no key until the user gives it one.
+    window.simulate_keystroke("h");
+    assert!(!view_state(&window).2);
+    // The window system names the shifted keys either way: by the symbol, or
+    // by the base key with Shift held.
+    let mut zoomed = 1.0;
+    for key in ["=", "+", "shift-="] {
+        window.simulate_keystroke(key);
+        let scale = view_state(&window).1;
+        assert!(scale > zoomed, "{key} zooms in");
+        zoomed = scale;
+    }
+    for key in ["-", "_"] {
+        window.simulate_keystroke(key);
+        let scale = view_state(&window).1;
+        assert!(scale < zoomed, "{key} zooms out");
+        zoomed = scale;
+    }
+    window.simulate_keystroke("shift-r");
+    assert_eq!(view_state(&window), (0.0, 1.0, false, false), "Shift+R");
+}
+
+#[test]
+fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
+    let mut app = TestApp::new();
+    let mut window = rebound(
+        &mut app,
+        &[
+            (CommandId::RotateLeft, "Q"),
+            (CommandId::FlipHorizontal, "W"),
+            (CommandId::ZoomIn, "E"),
+            (CommandId::ResetView, "Y"),
+            (CommandId::RotateRight, "U"),
+            (CommandId::FlipVertical, "I"),
+            (CommandId::ZoomOut, "K"),
+        ],
+    );
+    let untouched = view_state(&window);
+    assert_eq!(untouched, (0.0, 1.0, false, false));
+
+    // The old keys do nothing, however the window system spells them.
+    for key in ["[", "]", "h", "v", "=", "+", "shift-=", "-", "_", "shift-r"] {
+        window.simulate_keystroke(key);
+        assert_eq!(view_state(&window), untouched, "{key} is retired");
+    }
+
+    // A text field owns typing, so the new keys run nothing there either.
+    let field = window.update(|view, window, cx| {
+        let field = cx.focus_handle();
+        view.track_text_input(field.clone());
+        field.focus(window, cx);
+        field
+    });
+    for key in ["q", "w", "e", "y", "u", "i", "k"] {
+        window.simulate_keystroke(key);
+        assert_eq!(view_state(&window), untouched, "{key} types");
+    }
+    window.update(|view, window, cx| view.focus.focus(window, cx));
+    drop(field);
+
+    // The new keys run them.
+    window.simulate_keystroke("q");
+    assert_eq!(view_state(&window).0, -45.0, "Q rotates left");
+    window.simulate_keystroke("w");
+    assert!(view_state(&window).2, "W flips horizontally");
+    window.simulate_keystroke("e");
+    let zoomed = view_state(&window).1;
+    assert!(zoomed > 1.0, "E zooms in");
+    window.simulate_keystroke("k");
+    assert!(view_state(&window).1 < zoomed, "K zooms out");
+    window.simulate_keystroke("u");
+    window.simulate_keystroke("i");
+    let (angle, _, _, vertical) = view_state(&window);
+    assert!(vertical, "I flips vertically");
+    assert_ne!(angle, -45.0, "U rotates right");
+    // Shift+R reset the view before the edit. It must not now.
+    let before = view_state(&window);
+    window.simulate_keystroke("shift-r");
+    assert_eq!(view_state(&window), before, "Shift+R is retired");
+    window.simulate_keystroke("y");
+    assert_eq!(view_state(&window), untouched, "Y resets");
+}

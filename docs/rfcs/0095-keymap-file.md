@@ -107,10 +107,18 @@ has taken one of them, the status says which. Reset all returns every
 command to the preset and leaves the file with only the preset.
 
 Every command the page lists runs from the keymap: the reader runs the
-page, page-mode and panel commands, and hands the book, bookmark and
-application commands to the application, which acts on that reader's window.
-Opening a folder has no command, so Ctrl+Shift+O (Cmd+Shift+O on macOS) is the
-one fixed key left.
+page, page-mode, view, rotate, flip and panel commands, and hands the book,
+bookmark and application commands to the application, which acts on that
+reader's window. Three book and view keys stay fixed because no command
+stands behind them:
+
+- Opening a folder has Ctrl+Shift+O (Cmd+Shift+O on macOS).
+- A quarter turn, which NeeView's navigator makes, is Shift with a square
+  bracket (the window system may name the key by the brace instead).
+- N switches between nearest-neighbour and bilinear sampling.
+
+Flip horizontally has no key by default: NeeView gives H to the history panel
+in every preset, and V flips vertically.
 
 Every accepted change applies to every open reader at once and is written to
 `keymap.toml` off the UI thread, the latest of a burst once. The page is

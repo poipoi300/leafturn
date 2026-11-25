@@ -971,40 +971,40 @@ fn shortcut_editor_rebinds_a_command_and_reports_conflicts() {
         assert!(rows.iter().all(|row| !row.modified));
     });
     assert_eq!(bound(&window, refit), ["r"]);
-    assert_eq!(bound(&window, rotate), Vec::<String>::new());
+    assert_eq!(bound(&window, rotate), ["]"]);
 
     // Typing in the search stays in the settings window: the reader does
     // not rotate, and an unbound key finds nothing.
-    search(&mut window, "Shift+R");
+    search(&mut window, "Shift+Q");
     assert!(shown_rows(&window).is_empty());
     assert_eq!(angle(&reader), 0.0);
 
-    // Record Shift+R for Rotate right. Nothing holds it, so it binds, the
+    // Record Shift+Q for Rotate right. Nothing holds it, so it binds, the
     // file holds only that change and the reader runs it at once.
     record_found(&mut window, "rotate right");
-    window.simulate_keystroke("shift-r");
+    window.simulate_keystroke("shift-q");
     window.read(|view, _| {
         assert_eq!(view.shortcuts.recording(), None);
         assert_eq!(
             view.shortcut_notice(),
-            Some("Shift+r now runs Rotate right.")
+            Some("Shift+q now runs Rotate right.")
         );
     });
-    assert_eq!(bound(&window, rotate), ["Shift+r"]);
+    assert_eq!(bound(&window, rotate), ["]", "Shift+q"]);
     app.run_until_parked();
     let text = written_keymap(&keymap);
     assert!(text.contains("\"view.rotate.right\""), "{text}");
     assert!(!text.contains("view.refit"), "{text}");
-    reader.simulate_keystroke("shift-r");
+    reader.simulate_keystroke("shift-q");
     let turned = angle(&reader);
     assert_ne!(turned, 0.0);
 
-    // "What does Shift+R do?" The key finds the command, from any page.
+    // "What does Shift+Q do?" The key finds the command, from any page.
     window.simulate_keystroke("secondary-f");
     window.update(|view, window, cx| {
         view.select_page(Section::Settings(Page::View), window, cx);
     });
-    search(&mut window, "Shift+R");
+    search(&mut window, "Shift+Q");
     assert_eq!(shown_rows(&window), [rotate]);
     window.read(|view, _| assert_eq!(view.page(), Section::Shortcuts));
     search(&mut window, "view.rotate.right");
@@ -1025,7 +1025,7 @@ fn shortcut_editor_rebinds_a_command_and_reports_conflicts() {
         assert_eq!(view.shortcuts.recording(), None);
     });
     assert_eq!(bound(&window, refit), ["r"]);
-    assert_eq!(bound(&window, rotate), ["Shift+r"]);
+    assert_eq!(bound(&window, rotate), ["]", "Shift+q"]);
     // The window stays open: Escape only cancelled.
     assert!(app.windows().contains(&window.handle().into()));
 
@@ -1040,7 +1040,7 @@ fn shortcut_editor_rebinds_a_command_and_reports_conflicts() {
             Some("r now runs Rotate right and no longer runs Reapply stretch mode.")
         );
     });
-    assert_eq!(bound(&window, rotate), ["Shift+r", "r"]);
+    assert_eq!(bound(&window, rotate), ["]", "Shift+q", "r"]);
     assert_eq!(bound(&window, refit), Vec::<String>::new());
     reader.simulate_keystroke("r");
     assert_ne!(angle(&reader), turned);
@@ -1147,14 +1147,14 @@ fn shortcut_editor_rebinds_a_command_and_reports_conflicts() {
     // Remove one binding with its chip.
     search(&mut window, "rotate right");
     window.update(|view, window, cx| {
-        view.shortcuts.remove[&(rotate, trigger("Shift+R"))].focus(window, cx);
+        view.shortcuts.remove[&(rotate, trigger("Shift+Q"))].focus(window, cx);
     });
     activate_focused(&mut window);
-    assert!(!bound(&window, rotate).contains(&"Shift+r".to_owned()));
+    assert!(!bound(&window, rotate).contains(&"Shift+q".to_owned()));
     window.read(|view, _| {
         assert_eq!(
             view.shortcut_notice(),
-            Some("Shift+r no longer runs Rotate right.")
+            Some("Shift+q no longer runs Rotate right.")
         );
     });
 
