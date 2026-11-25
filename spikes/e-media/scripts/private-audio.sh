@@ -15,7 +15,8 @@
 #   # PRIVATE_AUDIO_PW_PID, PRIVATE_AUDIO_WP_PID.
 #   private_audio_stop
 
-PRIVATE_AUDIO_DIR=
+# Do not clobber a caller-provided PRIVATE_AUDIO_DIR on source (e.g. headless-session.sh).
+PRIVATE_AUDIO_DIR=${PRIVATE_AUDIO_DIR:-}
 PRIVATE_AUDIO_SINK=
 PRIVATE_AUDIO_PULSE_SERVER=
 PRIVATE_AUDIO_PW_PID=
@@ -58,10 +59,23 @@ private_audio_start() {
     echo "private-audio: refusing to use user runtime dir: $dir" >&2
     return 1
   fi
+  if [[ -e $dir ]]; then
+    if [[ ! -d $dir ]] || [[ -n $(find "$dir" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+      echo "private-audio: runtime dir must be absent or empty: $dir" >&2
+      return 1
+    fi
+  else
+    mkdir -m 700 -p "$dir"
+  fi
+  chmod 700 "$dir"
+  local pulse_socket="$dir/pulse/native"
+  if (( ${#pulse_socket} >= 104 )); then
+    echo "private-audio: socket path too long for AF_UNIX (${#pulse_socket} >= 104): $pulse_socket" >&2
+    return 1
+  fi
 
   mkdir -p "$dir/home" "$dir/config/pipewire" "$dir/config/wireplumber/wireplumber.conf.d" \
     "$dir/state" "$dir/cache"
-  chmod 700 "$dir"
 
   cat >"$dir/config/pipewire/private.conf" <<CONF
 context.properties = {

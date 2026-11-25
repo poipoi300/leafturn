@@ -76,7 +76,7 @@ fn connect(server: Option<&str>, name: &str) -> io::Result<(Mainloop, Context)> 
     let mut context =
         Context::new(&mainloop, name).ok_or_else(|| io::Error::other("no audio context"))?;
     context
-        .connect(server, FlagSet::NOFLAGS, None)
+        .connect(server, FlagSet::NOAUTOSPAWN, None)
         .map_err(io_error)?;
     loop {
         iterate(&mut mainloop)?;
@@ -242,8 +242,22 @@ mod private {
         runtime_dir: PathBuf,
         pulse_server: String,
         sink_name: String,
-        pipewire: Child,
+        pipewire: Option<Child>,
         wireplumber: Option<Child>,
+    }
+
+    pub(super) fn validate_socket_path(path: &Path) -> io::Result<()> {
+        if path.as_os_str().len() >= 104 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "private audio socket path exceeds AF_UNIX limit ({} >= 104): {}",
+                    path.as_os_str().len(),
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn validate_sink_name(name: &str) -> io::Result<()> {
@@ -457,6 +471,19 @@ context.objects = [
         pub fn start(sink_name: &str) -> io::Result<Self> {
             validate_sink_name(sink_name)?;
             let runtime_dir = make_private_dir()?;
+            let pulse_socket = runtime_dir.join("pulse/native");
+            let pulse_server = format!("unix:{}", pulse_socket.display());
+            // Construct the Drop guard immediately so any early setup or spawn
+            // failure removes `runtime_dir` and reaps any started child.
+            let mut server = Self {
+                runtime_dir,
+                pulse_server,
+                sink_name: sink_name.to_owned(),
+                pipewire: None,
+                wireplumber: None,
+            };
+            validate_socket_path(&pulse_socket)?;
+
             for sub in [
                 "home",
                 "config/pipewire",
@@ -464,37 +491,41 @@ context.objects = [
                 "state",
                 "cache",
             ] {
-                fs::create_dir_all(runtime_dir.join(sub))?;
+                fs::create_dir_all(server.runtime_dir.join(sub))?;
             }
-            let pw_conf = runtime_dir.join("config/pipewire/private.conf");
+            let pw_conf = server.runtime_dir.join("config/pipewire/private.conf");
             fs::write(&pw_conf, pipewire_config(sink_name))?;
             fs::write(
-                runtime_dir.join("config/wireplumber/wireplumber.conf.d/99-private-policy.conf"),
+                server
+                    .runtime_dir
+                    .join("config/wireplumber/wireplumber.conf.d/99-private-policy.conf"),
                 WIREPLUMBER_PROFILE,
             )?;
+            fs::write(
+                server.runtime_dir.join("pulse-client.conf"),
+                "autospawn = no\n",
+            )?;
 
-            let mut pw_cmd =
-                isolated_command("pipewire", &runtime_dir, &runtime_dir.join("pipewire.log"))?;
+            let mut pw_cmd = isolated_command(
+                "pipewire",
+                &server.runtime_dir,
+                &server.runtime_dir.join("pipewire.log"),
+            )?;
             pw_cmd
-                .env("PIPEWIRE_CONFIG_DIR", runtime_dir.join("config/pipewire"))
+                .env(
+                    "PIPEWIRE_CONFIG_DIR",
+                    server.runtime_dir.join("config/pipewire"),
+                )
                 .args(["-c"])
                 .arg(&pw_conf);
-            let pipewire = pw_cmd.spawn()?;
-
-            let pulse_socket = runtime_dir.join("pulse/native");
-            let pulse_server = format!("unix:{}", pulse_socket.display());
-            let mut server = Self {
-                runtime_dir,
-                pulse_server,
-                sink_name: sink_name.to_owned(),
-                pipewire,
-                wireplumber: None,
-            };
+            server.pipewire = Some(pw_cmd.spawn()?);
 
             let pw_socket = server.runtime_dir.join("pipewire-0");
             let deadline = Instant::now() + Duration::from_secs(5);
             while !(pw_socket.exists() && pulse_socket.exists()) {
-                ensure_running(&mut server.pipewire, "pipewire")?;
+                if let Some(pw) = server.pipewire.as_mut() {
+                    ensure_running(pw, "pipewire")?;
+                }
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -514,7 +545,9 @@ context.objects = [
 
             let ready_deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < ready_deadline {
-                ensure_running(&mut server.pipewire, "pipewire")?;
+                if let Some(pw) = server.pipewire.as_mut() {
+                    ensure_running(pw, "pipewire")?;
+                }
                 if let Some(wp) = server.wireplumber.as_mut() {
                     ensure_running(wp, "wireplumber")?;
                 }
@@ -559,7 +592,7 @@ context.objects = [
         #[must_use]
         pub fn pids(&self) -> (u32, u32) {
             (
-                self.pipewire.id(),
+                self.pipewire.as_ref().map_or(0, Child::id),
                 self.wireplumber.as_ref().map_or(0, Child::id),
             )
         }
@@ -573,6 +606,10 @@ context.objects = [
                 .env("PIPEWIRE_RUNTIME_DIR", &self.runtime_dir)
                 .env("PULSE_SERVER", &self.pulse_server)
                 .env("PULSE_SINK", &self.sink_name)
+                .env(
+                    "PULSE_CLIENTCONFIG",
+                    self.runtime_dir.join("pulse-client.conf"),
+                )
                 .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
         }
@@ -583,7 +620,9 @@ context.objects = [
             if let Some(mut wp) = self.wireplumber.take() {
                 stop_child(&mut wp);
             }
-            stop_child(&mut self.pipewire);
+            if let Some(mut pw) = self.pipewire.take() {
+                stop_child(&mut pw);
+            }
             let _ = fs::remove_dir_all(&self.runtime_dir);
         }
     }
@@ -737,6 +776,14 @@ mod tests {
         let _ = exited.wait().unwrap();
         let err = private::ensure_running(&mut exited, "pipewire").unwrap_err();
         assert!(err.to_string().contains("exited early"));
+
+        let long_path = std::path::PathBuf::from(format!("/{}/pulse/native", "a".repeat(100)));
+        assert_eq!(
+            private::validate_socket_path(&long_path)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

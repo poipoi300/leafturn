@@ -102,7 +102,8 @@ started per run inside the test's own `XDG_RUNTIME_DIR` (`spikes/e-media/scripts
 `lt_format_host::stream::pulse::PrivateAudioServer`), loading zero hardware SPA libraries or D-Bus access
 and pairing it with a stateless, hardware-disabled policy-only WirePlumber profile so dynamic streams link
 only to the virtual `agent-test` sink; `e-media check-sink` and `check-audio` also reject any server that
-exposes a non-null sink, closing both the 2 s guard window and any forwarding-sink risk.
+exposes a non-null sink, closing both the 2 s guard window and any forwarding-sink risk (requires
+`pipewire`, `wireplumber` and `pactl` on Linux).
 The check exists because **PipeWire plays a stream addressed to a missing sink on its default sink**, which
 was measured here with 0.2 s of silence: `PulseSink` therefore refuses a sink the server does not list.
 

@@ -250,4 +250,100 @@ private_audio_stop
     let check: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(check["null_sink"], "agent-test");
     assert_eq!(check["sinks"], 1);
+
+    // Non-empty existing directory must be refused rather than chmodded.
+    let populated = dir.path().join("populated");
+    fs::create_dir(&populated).unwrap();
+    fs::write(populated.join("keep"), b"data").unwrap();
+    let refused = Command::new("bash")
+        .args([
+            "-c",
+            &format!(
+                r#"set -euo pipefail; source "{}"; private_audio_start "{}" agent-test"#,
+                helper.display(),
+                populated.display()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("must be absent or empty"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
+#[test]
+fn headless_session_reuses_private_audio_dir_and_rejects_user_runtime_dir() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/headless-session.sh");
+    let emedia = env!("CARGO_BIN_EXE_e-media");
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let out = tempfile::tempdir().unwrap();
+
+    // 1. PRIVATE_AUDIO_DIR pointing into /run/user/ must be preserved across
+    //    `source private-audio.sh` and immediately rejected.
+    let mut reject_cmd = Command::new("bash");
+    reject_cmd
+        .current_dir(out.path())
+        .env_clear()
+        .env("PATH", &path)
+        .env("EMEDIA", emedia)
+        .env("PRIVATE_AUDIO_DIR", "/run/user/1000")
+        .arg(&script)
+        .args([
+            "/dev/dri/renderD129",
+            "1280x720",
+            &out.path().join("reject").display().to_string(),
+            "none",
+            "--",
+            "true",
+        ]);
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        reject_cmd.env("TMPDIR", tmpdir);
+    }
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        reject_cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let reject_out = reject_cmd.output().unwrap();
+    assert!(!reject_out.status.success());
+    let reject_err = String::from_utf8_lossy(&reject_out.stderr);
+    assert!(
+        reject_err.contains("PRIVATE_AUDIO_DIR must not point into /run/user"),
+        "expected /run/user refusal, got: {reject_err}"
+    );
+
+    // 2. Passing a pre-started server via PRIVATE_AUDIO_DIR must reuse that server
+    //    (not clobber PRIVATE_AUDIO_DIR and spin up a fresh server with AUDIO_SINK).
+    let server = PrivateAudioServer::start("shared-null").unwrap();
+    let mut reuse_cmd = Command::new("bash");
+    reuse_cmd
+        .current_dir(out.path())
+        .env_clear()
+        .env("PATH", &path)
+        .env("EMEDIA", emedia)
+        .env("PRIVATE_AUDIO_DIR", server.runtime_dir())
+        .env("AUDIO_SINK", "missing-on-shared")
+        .arg(&script)
+        .args([
+            "/dev/dri/renderD129",
+            "1280x720",
+            &out.path().join("reuse").display().to_string(),
+            "none",
+            "--",
+            "true",
+        ]);
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        reuse_cmd.env("TMPDIR", tmpdir);
+    }
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        reuse_cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let reuse_out = reuse_cmd.output().unwrap();
+    assert!(!reuse_out.status.success());
+    let reuse_err = String::from_utf8_lossy(&reuse_out.stderr);
+    assert!(
+        reuse_err.contains("audio sink missing-on-shared is missing"),
+        "expected check-sink failure against reused server, got: {reuse_err}"
+    );
 }

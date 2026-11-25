@@ -92,14 +92,18 @@ fn pulse_open_and_sink_exists_use_private_xdg_runtime_dir_without_pulse_server()
         String::from_utf8_lossy(&live.stderr),
     );
 
-    // Empty private runtime dir, PULSE_SERVER unset: must NOT fall back to /run/user/<uid>.
+    // Empty private runtime dir, PULSE_SERVER unset: must NOT fall back to /run/user/<uid>
+    // or autospawn a PulseAudio daemon.
     let empty_dir = tempfile::tempdir().unwrap();
+    let client_conf = empty_dir.path().join("pulse-client.conf");
+    std::fs::write(&client_conf, "autospawn = no\n").unwrap();
     let mut empty_cmd = Command::new(&exe);
     empty_cmd
         .env_clear()
         .env("PATH", &path)
         .env("HOME", empty_dir.path())
         .env("XDG_RUNTIME_DIR", empty_dir.path())
+        .env("PULSE_CLIENTCONFIG", &client_conf)
         .env("LT_PULSE_CHILD_MODE", "empty")
         .args([
             "--exact",

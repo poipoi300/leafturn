@@ -31,6 +31,7 @@ shift 4
 [[ $1 == -- ]] && shift
 sink=${AUDIO_SINK:-agent-test}
 emedia=${EMEDIA:-e-media}
+external_audio_dir=${PRIVATE_AUDIO_DIR:-}
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=private-audio.sh
 source "$here/private-audio.sh"
@@ -63,10 +64,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ -n ${PRIVATE_AUDIO_DIR:-} ]]; then
-  resolved_audio_dir=$(readlink -f "$PRIVATE_AUDIO_DIR")
+if [[ -n $external_audio_dir ]]; then
+  resolved_audio_dir=$(readlink -f "$external_audio_dir")
   if [[ $resolved_audio_dir == /run/user/* || $resolved_audio_dir == /run/user ]]; then
-    echo "isolation: PRIVATE_AUDIO_DIR must not point into /run/user: $PRIVATE_AUDIO_DIR" >&2
+    echo "isolation: PRIVATE_AUDIO_DIR must not point into /run/user: $external_audio_dir" >&2
     exit 1
   fi
   audio_dir=$resolved_audio_dir
