@@ -10068,7 +10068,7 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.Opacity` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`. Deferred to Phase 2. NeeView applies it only while `IsHidePageSlider` makes the slider lie over the page, and a docked slider is opaque (`PageSliderView.IsBackgroundOpacityEnabled`). Leafturn's slider always docks, so the key would change nothing. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
+expected = "`Config.Slider.Opacity` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`. Deferred to Phase 2. NeeView applies it to the background of chrome that lies over the page, not to a docked slider (`PageSliderView.IsBackgroundOpacityEnabled`): the slider while `IsHidePageSlider` or auto-hide mode makes it overlay, and the overlay filmstrip and media bar. Leafturn's slider always docks, so the key would change nothing there, and its auto-hiding filmstrip waits with the rest of the overlay chrome. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
 tests = []
 
 [rows.defaults]

@@ -306,6 +306,7 @@ impl ReaderView {
         self.end_drag(window, cx);
         let slider = &mut self.page_slider;
         slider.visible = visible;
+        slider.config.is_enabled = visible;
         slider.hovered = false;
         slider.hover = None;
         if !visible && slider.focus.is_focused(window) {
@@ -472,6 +473,9 @@ impl ReaderView {
                 cx.notify();
             }
         } else {
+            // Unlinked mid-drag (the strip was hidden or the key turned
+            // off): the page goes at once and nothing is held back.
+            self.page_slider.held = None;
             self.scrub_to(index, window, cx);
         }
     }

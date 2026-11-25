@@ -170,7 +170,7 @@ impl StagedSettings {
             .get(&at("Thickness"))
             .and_then(Value::as_f64)
             .map_or(default.thickness, |thickness| {
-                (thickness.clamp(15.0, 50.0) * 1e5).round() / 1e5
+                (thickness.clamp(15.0, 50.0) * 1e5).round_ties_even() / 1e5
             });
         SliderSettings {
             is_enabled: self.flag(&at("IsEnabled"), default.is_enabled),

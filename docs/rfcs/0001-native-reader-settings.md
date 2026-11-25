@@ -239,7 +239,7 @@ value under its NeeView path without applying it:
 | --- | --- |
 | `IsHidePageSlider` | Backs `cmd.ToggleHidePageSlider`, the auto-hiding slider that lies over the page and shows when the pointer reaches the bottom edge. The reader has no overlay chrome for it, and the command is a Phase 2 row |
 | `IsHidePageSliderInAutoHideMode` | Hides the slider when the window enters NeeView's auto-hide mode, which Leafturn has not built (`cfg.AutoHide.*`) |
-| `Opacity` | NeeView applies it only while `IsHidePageSlider` makes the slider lie over the page, and a docked slider is opaque. Leafturn's always docks |
+| `Opacity` | NeeView applies it to the background of chrome that lies over the page, not to a docked slider: the slider while `IsHidePageSlider` (or `IsHidePageSliderInAutoHideMode` in auto-hide mode) makes it overlay, and the overlay filmstrip and media bar. Leafturn's slider always docks, and its auto-hiding filmstrip waits with the rest of the overlay chrome |
 | `IsVisiblePlaylistMark` | Draws the playlist's marks along the track, and there are no playlists until Phase 2 |
 
 The retired `IsHidePageSliderInFullscreen` is a retired key in

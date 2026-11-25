@@ -1023,7 +1023,7 @@ fn syncing_to_the_page_mode_moves_a_drag_in_whole_spreads() {
         let mut app = TestApp::new();
         let mut window = open_with(
             &mut app,
-            PAGES,
+            PAGES + 1,
             BookSetting {
                 page_mode: PageMode::WidePage,
                 single_last_page,
@@ -1049,9 +1049,10 @@ fn syncing_to_the_page_mode_moves_a_drag_in_whole_spreads() {
         [0, 1, 2, 3, 5, 6, 7, 8].map(|page| landed(true, false, page)),
         [0, 2, 2, 4, 4, 6, 6, 8]
     );
-    // The last page is reached as asked when it stands alone.
-    assert_eq!(landed(true, false, 8), 8);
-    assert_eq!(landed(true, true, 8), 8);
+    // An odd distance from the last page leaves it out, unless it stands
+    // alone, when it is reached as asked.
+    assert_eq!(landed(true, false, 9), 8);
+    assert_eq!(landed(true, true, 9), 9);
 
     // A single page on screen takes no part in it.
     let mut app = TestApp::new();
@@ -1140,8 +1141,31 @@ fn the_wheel_over_the_bar_turns_pages_or_does_what_it_does_over_the_page() {
     wheel_over(&mut other, at_other, -1.0);
     other.read(|view, _| assert_eq!(indices(view), over_the_page));
 
-    // A change applies to a window already open.
+    // The page's wheel is whatever it is bound to, and the bar follows it.
+    // With the wheel bound to the last page, the page-turning bar still
+    // turns pages and the dependent bar goes to the end.
+    let rebind = |window: &mut TestAppWindow<ReaderView>| {
+        let slot = |command| lt_input::Slot {
+            command,
+            variant: 0,
+        };
+        let mut overrides = lt_input::Overrides::new(lt_command::Preset::default());
+        overrides.set(slot(CommandId::NextScrollPage), Vec::new());
+        overrides.set(
+            slot(CommandId::LastPage),
+            vec![lt_input::Assignment {
+                trigger: "WheelDown".parse().unwrap(),
+                argument: None,
+            }],
+        );
+        window.update(|view, _, _| view.use_shortcuts(&overrides));
+    };
     let mut window = open(&mut app, PAGES, BookSetting::default(), false);
+    rebind(&mut window);
+    let at = track(&window)[1];
+    wheel_over(&mut window, at, -1.0);
+    window.read(|view, _| assert_eq!(indices(view), [1], "MovePage ignores the binding"));
+    // A change applies to a window already open.
     window.update(|view, window, cx| {
         view.apply_slider_settings(
             configured(|slider| {
@@ -1150,11 +1174,9 @@ fn the_wheel_over_the_bar_turns_pages_or_does_what_it_does_over_the_page() {
             window,
             cx,
         );
-        assert_eq!(
-            view.page_slider.config.mouse_wheel_action,
-            SliderMouseWheelAction::CommandDependent
-        );
     });
+    wheel_over(&mut window, at, -1.0);
+    window.read(|view, _| assert_eq!(indices(view), [8], "the bar runs the page's binding"));
 }
 
 #[test]
@@ -1245,8 +1267,38 @@ fn a_linked_filmstrip_holds_the_page_until_the_pointer_is_let_go() {
     });
 
     // The keyboard always moves at once.
-    key(&mut window, "end");
+    key(&mut window, "home");
+    window.read(|view, _| assert_eq!(indices(view), [0]));
+
+    // Unlinking in the middle of a drag lets the page go at once, and the
+    // release does not take it back to where the strip had held it.
+    let mut window = open_linked(&mut app, true, true);
+    let [left, middle, right] = track(&window);
+    window.simulate_mouse_down(left, MouseButton::Left);
+    let moved = |at| gpui_kit::MouseMoveEvent {
+        position: at,
+        modifiers: Modifiers::default(),
+        pressed_button: Some(MouseButton::Left),
+    };
+    window.simulate_event(moved(middle));
+    window.read(|view, _| assert_eq!(view.page_slider.held, Some(4)));
+    window.update(|view, window, cx| {
+        view.apply_slider_settings(
+            configured(|slider| slider.is_linked_film_strip = false),
+            window,
+            cx,
+        );
+    });
+    window.simulate_event(moved(right));
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.page_slider.held, None);
+        assert_eq!(indices(view), [8]);
+    });
+    window.simulate_mouse_up(right, MouseButton::Left);
+    window.draw();
     window.read(|view, _| assert_eq!(indices(view), [8]));
+    assert_eq!(thumb(&window), Some(8));
 
     // Unlinked, or with no strip, every position asks for its page.
     for (linked, strip) in [(false, true), (true, false), (false, false)] {
