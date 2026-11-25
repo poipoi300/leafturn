@@ -1181,7 +1181,7 @@ fn native_preedit_marks_the_field_and_commits_once_without_running_a_command() {
 
     // The keys an engine reads reach nothing: not the candidate list, not
     // the palette's own shortcut, not a viewer or application binding, and
-    // the characters of the keystrokes are not typed a second time.
+    // not Kit's own editing keys.
     for key in [
         "enter",
         "down",
