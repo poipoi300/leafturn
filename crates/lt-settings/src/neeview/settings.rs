@@ -8,7 +8,10 @@
 use std::collections::BTreeMap;
 
 use lt_core::book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, SelectMode};
+use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
 use serde_json::{Map, Value};
+
+use crate::native::SliderSettings;
 
 use super::props;
 use super::report::{Report, Why};
@@ -146,6 +149,53 @@ impl StagedSettings {
             .get(path)
             .and_then(Value::as_bool)
             .unwrap_or(default)
+    }
+
+    /// The page slider's `Slider` section as native settings.
+    ///
+    /// A missing key holds NeeView's default. `Thickness` is taken as
+    /// NeeView's setter takes it, clamped to 15 to 50 and rounded to five
+    /// places. The enumerations arrive already read as upstream's fuzzy
+    /// converter reads them, an unknown member as its zero member.
+    /// `IsHidePageSlider`, `IsHidePageSliderInAutoHideMode`, `Opacity` and
+    /// `IsVisiblePlaylistMark` have no native setting and stay staged under
+    /// their NeeView paths.
+    #[must_use]
+    pub fn slider(&self) -> SliderSettings {
+        let default = SliderSettings::default();
+        let at = |name: &str| format!("Slider.{name}");
+        let name = |key: &str| self.name(&at(key));
+        let thickness = self
+            .values
+            .get(&at("Thickness"))
+            .and_then(Value::as_f64)
+            .map_or(default.thickness, |thickness| {
+                (thickness.clamp(15.0, 50.0) * 1e5).round() / 1e5
+            });
+        SliderSettings {
+            is_enabled: self.flag(&at("IsEnabled"), default.is_enabled),
+            thickness,
+            index_layout: match name("SliderIndexLayout") {
+                Some("None") => SliderIndexLayout::None,
+                Some("Left") => SliderIndexLayout::Left,
+                Some("Right") => SliderIndexLayout::Right,
+                _ => default.index_layout,
+            },
+            direction: match name("SliderDirection") {
+                Some("LeftToRight") => SliderDirection::LeftToRight,
+                Some("RightToLeft") => SliderDirection::RightToLeft,
+                Some("SyncBookReadDirection") => SliderDirection::SyncBookReadDirection,
+                _ => default.direction,
+            },
+            is_sync_page_mode: self.flag(&at("IsSyncPageMode"), default.is_sync_page_mode),
+            mouse_wheel_action: match name("MouseWheelAction") {
+                Some("MovePage") => SliderMouseWheelAction::MovePage,
+                Some("CommandDependent") => SliderMouseWheelAction::CommandDependent,
+                _ => default.mouse_wheel_action,
+            },
+            is_linked_film_strip: self
+                .flag(&at("IsSliderLinkedFilmStrip"), default.is_linked_film_strip),
+        }
     }
 
     /// `BookSetting` or `BookSettingDefault` as a typed setting.
