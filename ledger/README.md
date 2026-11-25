@@ -2,9 +2,8 @@
 
 Record one `[[rows]]` table per observable behaviour in `ledger/neeview-46.3.toml`.
 The stable ID follows the behaviour across renames and platform implementations.
-Start with the inventory in [the parity plan](../docs/council/grok-parity.md) and
-check each default against the pinned 46.3 source. The full contract and replay
-procedure are in [PLAN §3](../PLAN.md#3-parity-what-it-means-and-how-its-tracked).
+Check each default against the pinned NeeView 46.3 source (`scripts/fetch-neeview-ref.sh`).
+The oracle trace format and replay procedure are in [docs/oracle/README.md](../docs/oracle/README.md).
 
 | Field | TOML form and meaning |
 | --- | --- |

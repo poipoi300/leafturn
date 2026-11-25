@@ -1,7 +1,7 @@
 # RFC 0025 · Library database
 
 Issue [#25](https://github.com/poipoi300/leafturn/issues/25) establishes the
-`library.sqlite` contract under [PLAN §§4, 9 and 11](../../PLAN.md).
+`library.sqlite` contract.
 A folder or archive book can leave history, appear in several bookmark
 folders, or be temporarily unreachable and still have one reading memory.
 

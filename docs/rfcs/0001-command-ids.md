@@ -149,7 +149,7 @@ screen, where it was deferred before. A fourth value, `Themed`, selects the
 theme's canvas and has no NeeView name. The toolbar no longer holds canvas
 buttons, so the settings window and this command, through the palette, are
 how a reader changes the canvas. `ToggleBackground`, `SetBackgroundCheck`,
-`SetBackgroundCheckDark` and `SetBackgroundCustom` stay deferred.
+`SetBackgroundCheckDark` and `SetBackgroundCustom` are tracked in [#170](https://github.com/poipoi300/leafturn/issues/170).
 
 [#38](https://github.com/poipoi300/leafturn/issues/38) gives `book.open`,
 `book.reload` and `book.close` their behaviour, and keeps their IDs. Every way

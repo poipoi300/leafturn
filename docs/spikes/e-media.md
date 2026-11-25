@@ -389,18 +389,13 @@ handling are open.
 
 ## Follow-ups
 
-| Owner | Next step | Closes when |
-| --- | --- | --- |
-| Media | Repeat the gate and the 4K windowed runs on the §12 reference machines (a Ryzen 5 5600G, an M1) and an OS-cold, disk-backed run | numbers recorded per lane |
-| Media | Windows and macOS: the arena and ring are `memfd` and `mmap`, the audio sink is PulseAudio, the worker runs only on Linux; choose the cross-platform audio output (for example `cpal`) and the transport per OS | the worker suite runs on those CI lanes |
-| Media | Wire `lt:format` `probe`/`open` and `describe` (duration, tracks) for video pages on the media worker | a `.mp4` opens as a video page without a stream |
-| Media | An LGPL FFmpeg build recipe per OS with assembly, measured for speed and size, with a per-channel patent review (PLAN §11) | an SBOM entry and a recipe checked in CI |
-| Media | Hardware decode behind `HwPolicy`, measured on VAAPI, D3D11VA and VideoToolbox | a CPU and latency comparison against the software path at 4K |
-| Media | Confinement: the media workers run with process isolation only; D's Landlock and seccomp filters were tuned for libheif | the worker confines itself and the suite passes under it |
-| Media | `SetRate` with audio (time stretch), bitmap subtitles, colourspace and HDR, rotation metadata | each has a conformance case |
-| Plugins | The adapter from `lt_source::ByteSource` to a worker source in `lt-format-host`, used by the archive path | the archive conformance case runs through it |
-| Platforms | Real-display present latency and the 60 Hz versus other refresh rates, which this headless setup cannot show | a measured display latency for the A/V sum |
-| Release | Check the CI lanes: the workflow now installs FFmpeg, GStreamer, libmpv, libpulse and GPUI's libraries, and GitHub Actions has not started jobs on this account, so none of it has run there. Ubuntu's FFmpeg is older than the 9.x `ffmpeg-next` targets | a green Linux, macOS and Windows run |
+Open work from this spike is tracked in GitHub issues (private audio server isolation landed in #12, seek flush measurement in #13, and duration-less audio gaps in #14):
+
+- Hardware video decode behind `HwPolicy`: #15.
+- `lt_source::ByteSource` host adapter: #174.
+- macOS and Windows worker transport and OS confinement: #175.
+- Reader video integration (`lt:format` `probe`/`open`/`describe` for video pages, cross-platform `cpal` audio, LGPL FFmpeg build recipe and SBOM, media worker confinement, `SetRate` time-stretch, subtitles, colourspace/HDR, rotation metadata, reference-machine and display-latency runs): #177.
+- Linux CI `pipewire` / `wireplumber` runner setup: #153.
 
 Repeat on every FFmpeg, GStreamer or Kit upgrade: the suite, the gate, the seek and storm runs and the 4K
 tables; they take about an hour in total on this machine.
