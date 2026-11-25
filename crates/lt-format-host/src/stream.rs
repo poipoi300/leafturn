@@ -47,6 +47,43 @@ const MAX_CUES_AHEAD: usize = 1024;
 /// Bytes of the shared PCM ring: five seconds of 48 kHz stereo.
 const RING_BYTES: usize = 1 << 20;
 
+/// Monotonic time source for host-side media scheduling and probe pacing.
+///
+/// The default [`SystemClock`] reads [`Instant::now`]. Tests can inject a
+/// virtual clock so presentation decisions never race the host OS.
+pub trait HostClock: Send + Sync {
+    /// Time elapsed since this clock's origin. Must be non-decreasing.
+    fn elapsed(&self) -> Duration;
+}
+
+/// A [`HostClock`] backed by [`Instant::now`].
+#[derive(Debug)]
+pub struct SystemClock {
+    start: Instant,
+}
+
+impl SystemClock {
+    /// Starts a monotonic clock anchored at now.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostClock for SystemClock {
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+}
+
 /// How long a stream start, open and bind may take.
 #[derive(Clone, Debug)]
 pub struct StreamSpec {
@@ -419,7 +456,8 @@ struct State {
 }
 
 struct Shared {
-    start: Instant,
+    clock: Arc<dyn HostClock>,
+    origin: Duration,
     send: Mutex<Channel>,
     state: Mutex<State>,
     arrived: Condvar,
@@ -444,7 +482,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Shared {
     fn mono_us(&self) -> MonoUs {
-        u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+        let elapsed = self.clock.elapsed().saturating_sub(self.origin);
+        u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
     }
 
     /// Whether the clock starts only when audio reaches the sink or the
@@ -800,7 +839,15 @@ impl MediaSession {
         let (ours, theirs) = UnixStream::pair()?;
         let child = ChildProcess::spawn(&spec.program, &theirs, spec.memory_bytes, &spec.cpus)?;
         drop(theirs);
-        Self::attach_child(spec, ours, Some(child), source, caps, sink)
+        Self::attach_child(
+            spec,
+            ours,
+            Some(child),
+            source,
+            caps,
+            sink,
+            Arc::new(SystemClock::new()),
+        )
     }
 
     /// Runs the handshake over an existing connection to a worker that the
@@ -816,7 +863,32 @@ impl MediaSession {
         caps: StreamCaps,
         sink: Option<Box<dyn PcmSink>>,
     ) -> Result<Self, StreamError> {
-        Self::attach_child(spec, ours, None, source, caps, sink)
+        Self::attach_child(
+            spec,
+            ours,
+            None,
+            source,
+            caps,
+            sink,
+            Arc::new(SystemClock::new()),
+        )
+    }
+
+    /// Like [`MediaSession::attach`], driven by `clock` instead of the wall
+    /// clock. Handshake and socket timeouts still use wall-clock time.
+    ///
+    /// # Errors
+    ///
+    /// Protocol and worker failures.
+    pub fn attach_with_clock(
+        spec: &StreamSpec,
+        ours: UnixStream,
+        source: &StreamSource,
+        caps: StreamCaps,
+        sink: Option<Box<dyn PcmSink>>,
+        clock: Arc<dyn HostClock>,
+    ) -> Result<Self, StreamError> {
+        Self::attach_child(spec, ours, None, source, caps, sink, clock)
     }
 
     /// [`MediaSession::attach`] for a worker process this crate started;
@@ -828,6 +900,7 @@ impl MediaSession {
         source: &StreamSource,
         mut caps: StreamCaps,
         sink: Option<Box<dyn PcmSink>>,
+        clock: Arc<dyn HostClock>,
     ) -> Result<Self, StreamError> {
         let mut child = child;
         let mut last_event: Option<StreamWorker> = None;
@@ -936,8 +1009,10 @@ impl MediaSession {
         ours.set_write_timeout(Some(spec.send_timeout))
             .map_err(|error| wire(WireError::Io(error), &last_event, &mut child))?;
         let audio_active = ring.is_some();
+        let origin = clock.elapsed();
         let shared = Arc::new(Shared {
-            start: Instant::now(),
+            clock,
+            origin,
             send: Mutex::new(send),
             state: Mutex::new(State {
                 scheduler: FrameScheduler::new(),
@@ -1012,6 +1087,12 @@ impl MediaSession {
         lock(&self.shared.child)
             .as_ref()
             .map(|child| child.child.id())
+    }
+
+    /// The monotonic clock driving this session.
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn HostClock> {
+        Arc::clone(&self.shared.clock)
     }
 
     /// Host time in microseconds since the session started.
@@ -1230,6 +1311,34 @@ impl MediaSession {
             .arrived
             .wait_timeout(state, timeout)
             .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Blocks until at least `count` frames have been received, the stream
+    /// ends or fails, or `timeout` passes. Returns `true` when `count`
+    /// frames have been received.
+    #[must_use]
+    pub fn wait_frames_received(&self, count: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.shared.state);
+        while state.stats.frames_received < count
+            && !state.ended
+            && state.error.is_none()
+            && !self.shared.closing.load(Ordering::Acquire)
+        {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, result) = self
+                .shared
+                .arrived
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+            if result.timed_out() {
+                break;
+            }
+        }
+        state.stats.frames_received >= count
     }
 
     /// The subtitle cue covering the clock, if any.
@@ -2327,5 +2436,52 @@ mod tests {
         assert!(latency > Duration::ZERO && latency <= Duration::from_millis(200));
         sink.flush().unwrap();
         assert_eq!(sink.latency().unwrap(), Duration::ZERO);
+    }
+
+    #[test]
+    fn system_clock_advances_monotonically() {
+        let clock = SystemClock::default();
+        let first = clock.elapsed();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(clock.elapsed() > first);
+    }
+
+    #[test]
+    fn attach_with_clock_drives_due_frames_and_waits_without_wall_clock_races() {
+        use crate::stream::testing::{Script, VirtualClock, scripted_worker};
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let worker = scripted_worker(theirs, Script::new(5));
+        let clock = Arc::new(VirtualClock::new());
+        // Pre-advance the shared clock to verify session time starts at zero.
+        clock.advance(Duration::from_secs(10));
+        let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        let session = MediaSession::attach_with_clock(
+            &spec,
+            ours,
+            &source(),
+            caps(),
+            None,
+            Arc::clone(&clock) as Arc<dyn HostClock>,
+        )
+        .unwrap();
+        assert_eq!(session.clock().elapsed(), Duration::from_secs(10));
+        assert_eq!(session.mono_us(), 0);
+        // Nothing arrives before play, so waiting times out cleanly.
+        assert!(!session.wait_frames_received(1, Duration::from_millis(15)));
+
+        session.play().unwrap();
+        assert!(session.wait_frames_received(3, Duration::from_secs(5)));
+        // Clock is still frozen at zero even if wall-clock time passes.
+        assert_eq!(session.clock_us(), 0);
+        // Jump past frame 0 (pts 0) to 40 ms so frame 0 drops and frame 1 shows.
+        clock.advance(Duration::from_millis(40));
+        assert_eq!(session.mono_us(), 40_000);
+        let lease = session.next_frame().expect("frame 1 is due at 40 ms");
+        assert_eq!(lease.pts_us(), 33_333);
+        assert_eq!(session.stats().0.late_dropped, 1);
+        drop(lease);
+        drop(session);
+        worker.join().unwrap();
     }
 }
