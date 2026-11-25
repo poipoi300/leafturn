@@ -6191,3 +6191,34 @@ mod auto_canvas {
         check_a_sort_keeps_the_page();
     }
 }
+
+#[test]
+fn the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling() {
+    let mut app = TestApp::new();
+    let mut window = open_sortable_reader(&mut app, BookSetting::default(), Arc::default());
+    window.draw();
+    let angle =
+        |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.transforms.manual.angle());
+    // The window system names a shifted bracket by the brace or by the
+    // bracket with Shift held.
+    window.simulate_keystroke("{");
+    assert_eq!(angle(&window), -90.0);
+    window.simulate_keystroke("shift-[");
+    assert_eq!(angle(&window), -180.0);
+    window.simulate_keystroke("}");
+    window.simulate_keystroke("shift-]");
+    assert_eq!(angle(&window), 0.0);
+    // A bracket alone is Rotate left and right, run by the keymap, so the
+    // quarter turn leaves it alone.
+    window.update(|view, _, cx| {
+        assert!(!view.transform_key("[", false, cx));
+        assert!(!view.transform_key("]", false, cx));
+    });
+    window.update(|view, _, cx| {
+        view.transforms.preferences.rotate_stretch_enabled = true;
+        assert!(view.transform_key("{", false, cx));
+        assert!(view.sizing.refit_requested);
+        view.transforms.centres = None;
+        assert!(!view.transform_key("{", false, cx));
+    });
+}

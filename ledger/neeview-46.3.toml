@@ -2276,7 +2276,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Left rotate: Rotate the image to the left. Upstream binds no key to these commands. Leafturn binds the square brackets to Rotate left and right and V to Flip vertically, which the shortcut editor can change; Flip horizontally has no key, because every NeeView preset gives H to the history panel. The reader runs them from the keymap and from no fixed key. A quarter turn (Shift with a bracket) and the switch to nearest-neighbour sampling (N) have no command, so they stay fixed keys."
-tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets"]
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets", "test:lt-ui::the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2300,7 +2300,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Right rotate: Rotate the image to the right. Upstream binds no key to these commands. Leafturn binds the square brackets to Rotate left and right and V to Flip vertically, which the shortcut editor can change; Flip horizontally has no key, because every NeeView preset gives H to the history panel. The reader runs them from the keymap and from no fixed key. A quarter turn (Shift with a bracket) and the switch to nearest-neighbour sampling (N) have no command, so they stay fixed keys."
-tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets"]
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets", "test:lt-ui::the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2421,7 +2421,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Flip horizontal: Flip the image left and right. Upstream binds no key to these commands. Leafturn binds the square brackets to Rotate left and right and V to Flip vertically, which the shortcut editor can change; Flip horizontally has no key, because every NeeView preset gives H to the history panel. The reader runs them from the keymap and from no fixed key. A quarter turn (Shift with a bracket) and the switch to nearest-neighbour sampling (N) have no command, so they stay fixed keys."
-tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets"]
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets", "test:lt-ui::the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling"]
 
 [rows.defaults]
 group = "ViewManipulation"
@@ -2489,7 +2489,7 @@ tier = "P1"
 owner = "lt-core"
 platforms = ["wayland", "x11", "macos", "windows"]
 expected = "Flip vertical: Flip the image upside down. Upstream binds no key to these commands. Leafturn binds the square brackets to Rotate left and right and V to Flip vertically, which the shortcut editor can change; Flip horizontally has no key, because every NeeView preset gives H to the history panel. The reader runs them from the keymap and from no fixed key. A quarter turn (Shift with a bracket) and the switch to nearest-neighbour sampling (N) have no command, so they stay fixed keys."
-tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets"]
+tests = ["test:lt-ui::registered_rotate_and_flip_commands_share_shortcut_state_and_respect_retention", "test:lt-raster::rotated_and_flipped_pages_match_reference_sampling", "test:lt-ui::transform_survives_a_scheduled_source_revision_with_its_own_sample_grid", "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap", "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only", "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets", "test:lt-ui::the_quarter_turn_keys_turn_by_ninety_degrees_in_either_spelling"]
 
 [rows.defaults]
 group = "ViewManipulation"
