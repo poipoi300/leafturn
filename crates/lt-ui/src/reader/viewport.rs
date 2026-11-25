@@ -202,28 +202,6 @@ impl ReaderView {
             .is_none_or(|(frame, count)| frame.step(turn, unit, count).is_some())
     }
 
-    /// Keys for the view commands that have no NeeView default.
-    pub(super) fn view_key(
-        &mut self,
-        key: &str,
-        shift: bool,
-        held: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let id = match key {
-            "=" | "+" => CommandId::ZoomIn,
-            "-" | "_" => CommandId::ZoomOut,
-            "r" if shift && !held => CommandId::ResetView,
-            _ => return false,
-        };
-        let command = id
-            .spec()
-            .invocation(None)
-            .expect("view commands have default arguments");
-        self.dispatch_view(command, window, cx)
-    }
-
     /// Starts the incoming frame displaced towards where it lies, when page
     /// changes slide, so it eases into place.
     pub(super) fn start_page_slide(&mut self, window: &Window, cx: &Context<Self>) {

@@ -203,7 +203,7 @@ impl ShortcutEditor {
     }
 
     /// The rows that answer `query`: those bound to it when it spells a
-    /// trigger ("what does Shift+R do?"), then those whose title, ID,
+    /// trigger ("what does Shift+Q do?"), then those whose title, ID,
     /// upstream names or trigger spellings hold every term. An empty query
     /// answers every row.
     pub fn find(&self, query: &str) -> Vec<Shortcut> {

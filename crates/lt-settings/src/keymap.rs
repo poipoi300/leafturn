@@ -226,7 +226,7 @@ mod tests {
         editor
             .bind(
                 first_slot(CommandId::RotateRight),
-                "Shift+R".parse().unwrap(),
+                "Shift+Q".parse().unwrap(),
                 Resolution::Refuse,
             )
             .unwrap();

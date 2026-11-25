@@ -3,13 +3,14 @@ use super::*;
 use gpui_kit::{
     KeyDownEvent, KeyUpEvent, Keystroke, TestApp, TestAppWindow, Toggled, WindowAppearance,
 };
-use lt_command::{Background, CommandId, resolve_neeview};
+use lt_command::{Background, CommandId, InputSettings, Preset, resolve_neeview};
 use lt_core::{
     book_setting::ReadOrder,
     page_order::{PageGeneration, PageHandle, PageOrder},
     pyramid::{Pyramid, TileGrid},
     spread::{Half, PagePortion},
 };
+use lt_input::{Assignment, Slot};
 use lt_raster::source::{Pattern, TestCard};
 use lt_theme::BackgroundMode;
 use std::{
@@ -22,6 +23,23 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// A keymap that flips horizontally on Q. The preset gives the command no key,
+/// because every NeeView preset gives H to the history panel.
+fn flip_on_q() -> InputRouter {
+    let mut overrides = Overrides::new(Preset::default());
+    overrides.set(
+        Slot {
+            command: CommandId::FlipHorizontal,
+            variant: 0,
+        },
+        vec![Assignment {
+            trigger: "Q".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    InputRouter::new(InputSettings::default(), &overrides).unwrap()
+}
 
 pub(super) fn page(index: usize) -> LoadedPage {
     picture(index, 400, 560)
@@ -1073,6 +1091,7 @@ fn open_remembered_reader(
             "Scheduled sort".into(),
             ReaderOptions {
                 book,
+                input: flip_on_q(),
                 ..Default::default()
             },
             lt_sched::still::Limits {
@@ -2516,6 +2535,7 @@ fn reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi() {
                             auto_rotate: AutoRotate::ForcedRight,
                             ..BookSetting::default()
                         },
+                        input: flip_on_q(),
                         ..ReaderOptions::default()
                     },
                     || {
@@ -2563,13 +2583,13 @@ fn reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi() {
     press(&mut app, "0");
     for (key, order) in [
         (None, [2, 0, 3, 1]),
-        (Some("h"), [0, 2, 1, 3]),
+        (Some("q"), [0, 2, 1, 3]),
         (Some("v"), [1, 3, 0, 2]),
     ] {
         if let Some(key) = key {
             press(&mut app, key);
         }
-        if key == Some("h") {
+        if key == Some("q") {
             press(&mut app, "n");
         }
         draw(&mut app);
@@ -2591,7 +2611,7 @@ fn reader_presents_refined_auto_rotation_and_flips_at_fractional_dpi() {
                 "{key:?} at {x},{y}"
             );
         }
-        let parity = u32::from(key == Some("h"));
+        let parity = u32::from(key == Some("q"));
         for y in 174..186 {
             for x in 194..206 {
                 let channel = if (x + y + parity).is_multiple_of(2) {
@@ -2622,7 +2642,7 @@ fn transform_survives_a_scheduled_source_revision_with_its_own_sample_grid() {
         })
         .unwrap();
     });
-    window.simulate_keystrokes("] h n");
+    window.simulate_keystrokes("] q n");
     window.update(|view, window, cx| {
         assert!(view.detailed);
         assert_eq!(view.transforms.manual.angle(), -45.0);
@@ -2674,6 +2694,7 @@ mod viewport {
             app,
             ReaderOptions {
                 transforms,
+                input: flip_on_q(),
                 ..ReaderOptions::default()
             },
             reduced_motion,
@@ -3346,7 +3367,7 @@ mod viewport {
                 px(lt_core::geom::floor_clamped(view.max.x * 0.9, 100_000) as f32),
                 px(250.0),
             ));
-            window.simulate_keystroke("h");
+            window.simulate_keystroke("q");
             window.draw();
             window.draw();
             let g = geometry(&window);

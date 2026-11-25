@@ -897,7 +897,7 @@ PresetPageReadOrder = "LeftToRight"
                         |editor| {
                             editor.bind(
                                 first_slot(CommandId::RotateRight),
-                                "Shift+R".parse().unwrap(),
+                                "Shift+Q".parse().unwrap(),
                                 Resolution::Refuse,
                             )
                         },
@@ -905,9 +905,9 @@ PresetPageReadOrder = "LeftToRight"
                     )
                     .unwrap();
             });
-            assert_eq!(runs(&launch, "Shift+R"), None);
+            assert_eq!(runs(&launch, "Shift+Q"), None);
             let edited = launch.clone().edited(cx);
-            assert_eq!(runs(&edited, "Shift+R"), Some(CommandId::RotateRight));
+            assert_eq!(runs(&edited, "Shift+Q"), Some(CommandId::RotateRight));
         });
         app.run_until_parked();
         let saved = KeymapFile::new(&keymap).load().unwrap();

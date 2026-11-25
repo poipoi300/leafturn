@@ -504,9 +504,33 @@ fn reading_command_roster_uses_unique_typed_ids() {
         ("Alt+PageDown", CommandId::NextBook),
         ("F5", CommandId::ReloadBook),
         ("S", CommandId::TogglePageMode),
+        // Rotation, flip, zoom and reset, which the reader runs from the
+        // keymap. The plus and underscore keys come by symbol on some
+        // platforms and as Shift with the base key on others.
+        ("[", CommandId::RotateLeft),
+        ("]", CommandId::RotateRight),
+        ("V", CommandId::FlipVertical),
+        ("=", CommandId::ZoomIn),
+        ("Plus", CommandId::ZoomIn),
+        ("Shift+=", CommandId::ZoomIn),
+        ("Minus", CommandId::ZoomOut),
+        ("_", CommandId::ZoomOut),
+        ("Shift+Minus", CommandId::ZoomOut),
+        ("Shift+R", CommandId::ResetView),
+        // R reapplies the stretch mode, so Shift keeps reset apart from it.
+        ("R", CommandId::RefitView),
+        // NeeView gives H to the history panel in every preset.
+        ("H", CommandId::ToggleHistory),
     ] {
         assert_eq!(shortcuts[trigger], id);
     }
+    assert!(
+        CommandId::all()
+            .iter()
+            .filter(|spec| spec.id == CommandId::FlipHorizontal)
+            .all(|spec| spec.preset_shortcuts(Preset::default()).is_empty()),
+        "Flip horizontally has no key, because H is the history panel's"
+    );
     // Up and Down move through the page list and the settings window, so the
     // book commands that NeeView puts there give them up.
     assert!(!shortcuts.contains_key("Up") && !shortcuts.contains_key("Down"));
@@ -915,4 +939,41 @@ fn filmstrip_commands_report_the_strip_and_need_it_for_auto_hide() {
         hide.enabled(&ReaderState::default()),
         Err(DisabledReason::NoWindow)
     );
+}
+
+#[test]
+fn view_and_transform_keys_bind_the_same_commands_in_all_six_presets() {
+    for preset in Preset::ALL {
+        let mut holders: BTreeMap<String, CommandId> = BTreeMap::new();
+        for spec in CommandId::all() {
+            for shortcut in spec.preset_shortcuts(preset) {
+                if let Some(other) = holders.insert(shortcut.trigger.clone(), spec.id) {
+                    panic!(
+                        "{preset:?}: {} is bound to {other} and {}",
+                        shortcut.trigger, spec.id
+                    );
+                }
+            }
+        }
+        for (trigger, id) in [
+            ("[", CommandId::RotateLeft),
+            ("]", CommandId::RotateRight),
+            ("V", CommandId::FlipVertical),
+            ("=", CommandId::ZoomIn),
+            ("Plus", CommandId::ZoomIn),
+            ("Shift+=", CommandId::ZoomIn),
+            ("Minus", CommandId::ZoomOut),
+            ("_", CommandId::ZoomOut),
+            ("Shift+Minus", CommandId::ZoomOut),
+            ("Shift+R", CommandId::ResetView),
+        ] {
+            assert_eq!(holders[trigger], id, "{preset:?}: {trigger}");
+        }
+        // The two views keep their own keys beside them.
+        assert_eq!(holders["R"], CommandId::RefitView, "{preset:?}");
+        assert_eq!(holders["H"], CommandId::ToggleHistory, "{preset:?}");
+        // Zoom answers to repeats, which the one-shot rotate keys do not.
+        assert!(CommandId::ZoomIn.repeats_when_held());
+        assert!(!CommandId::RotateLeft.repeats_when_held());
+    }
 }

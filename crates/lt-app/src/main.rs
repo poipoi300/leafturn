@@ -57,7 +57,7 @@ fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
         .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.cbr>...")
-        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, H and V flip, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
+        .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, V flips vertically, = and - zoom, Shift+R resets the view, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
                 .num_args(1..)

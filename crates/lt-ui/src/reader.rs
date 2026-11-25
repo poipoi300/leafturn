@@ -1822,11 +1822,7 @@ impl ReaderView {
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
-        if !typing && !event.is_held && self.transform_key(key, modifiers.shift, window, cx) {
-            cx.stop_propagation();
-            return;
-        }
-        if !typing && self.view_key(key, modifiers.shift, event.is_held, window, cx) {
+        if !typing && !event.is_held && self.transform_key(key, modifiers.shift, cx) {
             cx.stop_propagation();
             return;
         }

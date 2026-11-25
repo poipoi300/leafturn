@@ -540,7 +540,7 @@ impl SettingsWindow {
                 )
                 .child(div().text_color(palette.muted()).child(
                     "What keys, clicks and the wheel do in the reader. Search by command \
-                         or by key, such as Shift+R or WheelUp.",
+                         or by key, such as Shift+Q or WheelUp.",
                 )),
         );
         if modified {
