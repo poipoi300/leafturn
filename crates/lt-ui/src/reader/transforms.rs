@@ -422,37 +422,18 @@ impl ReaderView {
         cx.notify();
     }
 
-    pub(super) fn transform_key(
-        &mut self,
-        key: &str,
-        shift: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let id = match key {
-            "{" | "}" | "[" | "]" if shift || matches!(key, "{" | "}") => {
-                let Some((_, frame)) = self.transforms.centres else {
-                    return false;
-                };
-                let step = if matches!(key, "[" | "{") {
-                    -90.0
-                } else {
-                    90.0
-                };
-                self.transforms.manual.rotate_quarter(step, frame);
-                let stretch = self.transforms.preferences.rotate_stretch_enabled;
-                self.transforms.turned(stretch);
-                if stretch {
-                    self.sizing.refit_requested = true;
-                }
-                cx.notify();
-                return true;
-            }
-            "[" if !shift => CommandId::RotateLeft,
-            "]" if !shift => CommandId::RotateRight,
-            "h" if !shift => CommandId::FlipHorizontal,
-            "v" if !shift => CommandId::FlipVertical,
-            "n" if !shift => {
+    /// The two transform keys that have no roster command, and so no entry in
+    /// the keymap: a quarter turn, which NeeView's navigator makes with a
+    /// shifted bracket, and the switch between nearest-neighbour and bilinear
+    /// sampling. The keymap has already declined the key. Every roster command
+    /// runs from the keymap alone.
+    pub(super) fn transform_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
+        // The window system names a shifted bracket by the brace on one
+        // platform and by the bracket with Shift held on another.
+        let step = match (key, shift) {
+            ("{", _) | ("[", true) => -90.0,
+            ("}", _) | ("]", true) => 90.0,
+            ("n", false) => {
                 self.transforms.filter = if self.transforms.filter == Filter::Nearest {
                     Filter::Bilinear
                 } else {
@@ -463,12 +444,16 @@ impl ReaderView {
             }
             _ => return false,
         };
-        self.dispatch_transform(
-            id.spec()
-                .invocation(None)
-                .expect("transform command defaults"),
-            window,
-            cx,
-        )
+        let Some((_, frame)) = self.transforms.centres else {
+            return false;
+        };
+        self.transforms.manual.rotate_quarter(step, frame);
+        let stretch = self.transforms.preferences.rotate_stretch_enabled;
+        self.transforms.turned(stretch);
+        if stretch {
+            self.sizing.refit_requested = true;
+        }
+        cx.notify();
+        true
     }
 }
