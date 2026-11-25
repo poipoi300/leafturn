@@ -1,15 +1,16 @@
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
-    Bounds, Element as _, IntoElement as _, Keystroke, MouseButton, Point, TestApp, TestAppWindow,
-    WindowBounds, WindowOptions, point, size,
+    Bounds, Element as _, IntoElement as _, Keystroke, Modifiers, MouseButton, Point, ScrollDelta,
+    ScrollEvent, TestApp, TestAppWindow, WindowBounds, WindowOptions, point, size,
 };
 use lt_command::{ReaderState, WindowState};
 use lt_core::{
-    book_setting::{BookSetting, PageMode, PageSortMode},
+    book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder},
     locator::DecodeMember,
     page_order::{PageGeneration, PageListing, PageOrder},
     reading::Turn,
+    slider::SliderDirection,
     spread::{FrameAnchor, FrameConfig, PageFrame, PagePlacement, PagePortion},
 };
 
@@ -28,6 +29,16 @@ fn open(
     book: BookSetting,
     wide: bool,
 ) -> TestAppWindow<ReaderView> {
+    open_with(app, pages, book, wide, SliderSettings::default())
+}
+
+fn open_with(
+    app: &mut TestApp,
+    pages: usize,
+    book: BookSetting,
+    wide: bool,
+    slider: SliderSettings,
+) -> TestAppWindow<ReaderView> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(0.0), px(0.0)),
@@ -40,6 +51,7 @@ fn open(
             "Slider".into(),
             ReaderOptions {
                 book,
+                slider,
                 ..ReaderOptions::default()
             },
             move || {
@@ -164,8 +176,8 @@ fn toggle_invocation(mode: ToggleMode) -> Invocation {
 fn page_slider_maps_endpoints_and_jumps_in_both_reading_directions() {
     // The scale: ordinals and physical track positions.
     let count = NonZeroUsize::new(PAGES).unwrap();
-    let ltr = Scale::new(count, ReadOrder::LeftToRight);
-    let rtl = Scale::new(count, ReadOrder::RightToLeft);
+    let ltr = Scale::new(count, false);
+    let rtl = Scale::new(count, true);
     assert_eq!([ltr.position(0), ltr.position(8)], [0.0, 1.0]);
     assert_eq!([rtl.position(0), rtl.position(8)], [1.0, 0.0]);
     assert_eq!(rtl.position(2), 0.75);
@@ -181,15 +193,12 @@ fn page_slider_maps_endpoints_and_jumps_in_both_reading_directions() {
         [0, 8, 5]
     );
     assert_eq!(ltr.large_step(), 1);
-    let one = Scale::new(NonZeroUsize::MIN, ReadOrder::RightToLeft);
+    let one = Scale::new(NonZeroUsize::MIN, true);
     assert_eq!(
         (one.position(0), one.index_at(0.0), one.index_at(1.0)),
         (1.0, 0, 0)
     );
-    assert_eq!(
-        Scale::new(NonZeroUsize::MIN, ReadOrder::LeftToRight).position(0),
-        0.0
-    );
+    assert_eq!(Scale::new(NonZeroUsize::MIN, false).position(0), 0.0);
 
     for order in [ReadOrder::LeftToRight, ReadOrder::RightToLeft] {
         let book = BookSetting {
@@ -812,5 +821,441 @@ fn page_slider_colours_come_from_theme_tokens_and_meet_wcag() {
                 "{name} {mode:?}: page number is {number:.2}:1"
             );
         }
+    }
+}
+
+fn configured(edit: impl FnOnce(&mut SliderSettings)) -> SliderSettings {
+    let mut slider = SliderSettings::default();
+    edit(&mut slider);
+    slider
+}
+
+/// The track's bounds, which sit inside the bar's padding and its label.
+fn track_bounds(window: &TestAppWindow<ReaderView>) -> Bounds<Pixels> {
+    window.read(|view, _| view.page_slider.track.get().expect("the track is laid out"))
+}
+
+#[test]
+fn thickness_sizes_the_bar_and_the_default_draws_as_before() {
+    // NeeView's default thickness is the bar the reader always drew.
+    let default = Metrics::new(25.0);
+    assert_eq!(
+        (default.bar, default.track, default.thumb),
+        (HEIGHT, TRACK_HEIGHT, THUMB)
+    );
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, PAGES, BookSetting::default(), false);
+    let default_track = track_bounds(&window);
+    window.read(|view, _| assert_eq!(view.page_slider.height(), 36.0));
+    assert_eq!(f32::from(default_track.size.height), 22.0);
+
+    // The range's ends and a step between them grow the bar, its pointer
+    // target and its thumb together.
+    for (thickness, bar, track, thumb) in [
+        (15.0, 26.0, 16.0, 8.4),
+        (40.0, 51.0, 41.0, 22.4),
+        (50.0, 61.0, 51.0, 28.0),
+    ] {
+        let metrics = Metrics::new(thickness);
+        assert_eq!(
+            (metrics.bar, metrics.track, metrics.thumb),
+            (bar, track, thumb)
+        );
+        let window = open_with(
+            &mut app,
+            PAGES,
+            BookSetting::default(),
+            false,
+            configured(|slider| slider.thickness = thickness),
+        );
+        window.read(|view, _| assert_eq!(view.page_slider.height(), bar));
+        assert_eq!(f32::from(track_bounds(&window).size.height), track - 4.0);
+    }
+
+    // A change applies to a window already open, and the page gives way to
+    // the bar as it grows.
+    let canvas = |window: &mut TestAppWindow<ReaderView>| {
+        window.draw();
+        window.read(|view, _| view.transforms.centres.unwrap().0.height())
+    };
+    let before = canvas(&mut window);
+    window.update(|view, window, cx| {
+        view.apply_slider_settings(configured(|slider| slider.thickness = 50.0), window, cx);
+    });
+    let scale = window.update(|_, window, _| f64::from(window.scale_factor()));
+    assert_eq!(f32::from(track_bounds(&window).size.height), 47.0);
+    assert!((before - canvas(&mut window) - 25.0 * scale).abs() < 1e-6);
+}
+
+#[test]
+fn the_index_layout_places_or_removes_the_page_number() {
+    let mut app = TestApp::new();
+    let mut ends = |layout| {
+        let window = open_with(
+            &mut app,
+            PAGES,
+            BookSetting::default(),
+            false,
+            configured(|slider| slider.index_layout = layout),
+        );
+        let track = track_bounds(&window);
+        (f32::from(track.left()), f32::from(track.right()))
+    };
+    // The bar pads each side by 12 px and the track's inner area stands
+    // inside its own padding.
+    let none = ends(SliderIndexLayout::None);
+    let right = ends(SliderIndexLayout::Right);
+    let left = ends(SliderIndexLayout::Left);
+    assert_eq!(
+        none.0, right.0,
+        "the label at the right leaves the left end"
+    );
+    assert_eq!(none.1, left.1, "the label at the left leaves the right end");
+    assert!(right.1 < none.1, "the label takes room from the right");
+    assert!(left.0 > none.0, "the label takes room from the left");
+    // The same label, on the other side.
+    assert!(
+        (none.0 - right.0).abs() < 1e-3 && ((none.1 - right.1) - (left.0 - none.0)).abs() < 1.0
+    );
+
+    // A change applies to a window already open.
+    let mut window = open(&mut app, PAGES, BookSetting::default(), false);
+    for layout in [
+        SliderIndexLayout::Left,
+        SliderIndexLayout::None,
+        SliderIndexLayout::Right,
+    ] {
+        window.update(|view, window, cx| {
+            view.apply_slider_settings(
+                configured(|slider| slider.index_layout = layout),
+                window,
+                cx,
+            );
+        });
+        window.draw();
+        let track = track_bounds(&window);
+        let expected = match layout {
+            SliderIndexLayout::Left => left,
+            SliderIndexLayout::None => none,
+            SliderIndexLayout::Right => right,
+        };
+        assert_eq!(
+            (f32::from(track.left()), f32::from(track.right())),
+            expected,
+            "{layout:?}"
+        );
+    }
+}
+
+#[test]
+fn the_direction_setting_decides_which_end_is_the_first_page() {
+    // A press on the left end of the track, which is the first page when
+    // the slider runs left to right.
+    let first_at_left = |order, direction| {
+        let mut app = TestApp::new();
+        let mut window = open_with(
+            &mut app,
+            PAGES,
+            BookSetting {
+                read_order: order,
+                ..BookSetting::default()
+            },
+            false,
+            configured(|slider| slider.direction = direction),
+        );
+        let [left, middle, _] = track(&window);
+        // Away from the end, so the press has somewhere to go.
+        press(&mut window, middle);
+        press(&mut window, left);
+        window.read(|view, _| indices(view) == [0])
+    };
+    use SliderDirection::{LeftToRight, RightToLeft, SyncBookReadDirection};
+    for (order, direction, first_at_left_end) in [
+        (ReadOrder::LeftToRight, LeftToRight, true),
+        (ReadOrder::RightToLeft, LeftToRight, true),
+        (ReadOrder::LeftToRight, RightToLeft, false),
+        (ReadOrder::RightToLeft, RightToLeft, false),
+        (ReadOrder::LeftToRight, SyncBookReadDirection, true),
+        (ReadOrder::RightToLeft, SyncBookReadDirection, false),
+    ] {
+        assert_eq!(
+            first_at_left(order, direction),
+            first_at_left_end,
+            "{order:?} {direction:?}"
+        );
+    }
+
+    // The keys follow the screen, so they swap with the direction too.
+    let mut app = TestApp::new();
+    let mut window = open_with(
+        &mut app,
+        PAGES,
+        BookSetting {
+            read_order: ReadOrder::RightToLeft,
+            ..BookSetting::default()
+        },
+        false,
+        configured(|slider| slider.direction = LeftToRight),
+    );
+    window.read(|view, _| assert!(!view.slider_reversed()));
+    let middle = track(&window)[1];
+    press(&mut window, middle);
+    key(&mut window, "right");
+    window.read(|view, _| assert_eq!(indices(view), [5]));
+    // A change applies to a window already open.
+    window.update(|view, window, cx| {
+        view.apply_slider_settings(
+            configured(|slider| slider.direction = SyncBookReadDirection),
+            window,
+            cx,
+        );
+        assert!(view.slider_reversed());
+    });
+    key(&mut window, "right");
+    window.read(|view, _| assert_eq!(indices(view), [4]));
+}
+
+#[test]
+fn syncing_to_the_page_mode_moves_a_drag_in_whole_spreads() {
+    // From the spread at pages 4 and 5, a drag over page `requested` lands
+    // on `landed`, as `PageSlider.GetFixedIndex` computes it.
+    let landed = |sync: bool, single_last_page: bool, requested: usize| {
+        let mut app = TestApp::new();
+        let mut window = open_with(
+            &mut app,
+            PAGES,
+            BookSetting {
+                page_mode: PageMode::WidePage,
+                single_last_page,
+                ..BookSetting::default()
+            },
+            false,
+            configured(|slider| slider.is_sync_page_mode = sync),
+        );
+        window.update(|view, window, cx| view.scrub_to(4, window, cx));
+        window.draw();
+        window.update(|view, window, cx| view.drag_to(requested, window, cx));
+        window.draw();
+        window.read(|view, _| view.slider_position().unwrap().1)
+    };
+    // Off, every page is reachable.
+    assert_eq!(
+        [3, 5, 6, 7, 8].map(|page| landed(false, false, page)),
+        [3, 5, 6, 7, 8]
+    );
+    // On, a request under two pages away stays on the spread, and a longer
+    // one takes the even part of the distance.
+    assert_eq!(
+        [0, 1, 2, 3, 5, 6, 7, 8].map(|page| landed(true, false, page)),
+        [0, 2, 2, 4, 4, 6, 6, 8]
+    );
+    // The last page is reached as asked when it stands alone.
+    assert_eq!(landed(true, false, 8), 8);
+    assert_eq!(landed(true, true, 8), 8);
+
+    // A single page on screen takes no part in it.
+    let mut app = TestApp::new();
+    let mut window = open_with(
+        &mut app,
+        PAGES,
+        BookSetting::default(),
+        false,
+        configured(|slider| slider.is_sync_page_mode = true),
+    );
+    window.update(|view, window, cx| view.drag_to(5, window, cx));
+    window.read(|view, _| assert_eq!(view.slider_position().unwrap().1, 5));
+}
+
+fn wheel_over(window: &mut TestAppWindow<ReaderView>, at: Point<Pixels>, notches: f32) {
+    let lines = lt_platform::wheel_scroll_lines().map_or(3.0, |lines| lines as f32);
+    window.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Lines(point(0.0, notches * lines)),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    });
+    window.draw();
+}
+
+#[test]
+fn the_wheel_over_the_bar_turns_pages_or_does_what_it_does_over_the_page() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, PAGES, BookSetting::default(), false);
+    let at = track(&window)[1];
+    press(&mut window, at);
+    window.read(|view, _| assert_eq!(indices(view), [4]));
+
+    // `MovePage`: a notch down is the next page and a notch up the previous.
+    wheel_over(&mut window, at, -1.0);
+    window.read(|view, _| assert_eq!(indices(view), [5]));
+    wheel_over(&mut window, at, -2.0);
+    window.read(|view, _| assert_eq!(indices(view), [7]));
+    wheel_over(&mut window, at, 3.0);
+    window.read(|view, _| assert_eq!(indices(view), [4]));
+    // Half notches add up to a notch, as they do over the page.
+    wheel_over(&mut window, at, 0.5);
+    window.read(|view, _| assert_eq!(indices(view), [4]));
+    wheel_over(&mut window, at, 0.5);
+    window.read(|view, _| assert_eq!(indices(view), [3]));
+    // The reading direction does not change what down means.
+    let mut rtl = open(
+        &mut app,
+        PAGES,
+        BookSetting {
+            read_order: ReadOrder::RightToLeft,
+            ..BookSetting::default()
+        },
+        false,
+    );
+    let at = track(&rtl)[1];
+    wheel_over(&mut rtl, at, -1.0);
+    rtl.read(|view, _| assert_eq!(indices(view), [1]));
+
+    // `CommandDependent`: the bar does what the wheel does over the page,
+    // whatever that is bound to.
+    let mut window = open_with(
+        &mut app,
+        PAGES,
+        BookSetting::default(),
+        false,
+        configured(|slider| {
+            slider.mouse_wheel_action = SliderMouseWheelAction::CommandDependent;
+        }),
+    );
+    let canvas = point(px(300.0), px(150.0));
+    wheel_over(&mut window, canvas, -1.0);
+    let over_the_page = window.read(|view, _| indices(view));
+    assert_ne!(over_the_page, [0], "the wheel did something over the page");
+    let mut other = open_with(
+        &mut app,
+        PAGES,
+        BookSetting::default(),
+        false,
+        configured(|slider| {
+            slider.mouse_wheel_action = SliderMouseWheelAction::CommandDependent;
+        }),
+    );
+    let at_other = track(&other)[1];
+    wheel_over(&mut other, at_other, -1.0);
+    other.read(|view, _| assert_eq!(indices(view), over_the_page));
+
+    // A change applies to a window already open.
+    let mut window = open(&mut app, PAGES, BookSetting::default(), false);
+    window.update(|view, window, cx| {
+        view.apply_slider_settings(
+            configured(|slider| {
+                slider.mouse_wheel_action = SliderMouseWheelAction::CommandDependent;
+            }),
+            window,
+            cx,
+        );
+        assert_eq!(
+            view.page_slider.config.mouse_wheel_action,
+            SliderMouseWheelAction::CommandDependent
+        );
+    });
+}
+
+#[test]
+fn a_linked_filmstrip_holds_the_page_until_the_pointer_is_let_go() {
+    let open_linked = |app: &mut TestApp, linked: bool, strip: bool| {
+        let mut window = open_with(
+            app,
+            PAGES,
+            BookSetting {
+                read_order: ReadOrder::LeftToRight,
+                ..BookSetting::default()
+            },
+            false,
+            configured(|slider| slider.is_linked_film_strip = linked),
+        );
+        if strip {
+            window.update(|view, window, cx| {
+                let on = CommandId::ToggleFilmstrip
+                    .spec()
+                    .invocation(Some(Argument::Toggle(ToggleMode::On)))
+                    .unwrap();
+                assert!(view.dispatch_filmstrip(on, window, cx));
+            });
+            window.draw();
+        }
+        window
+    };
+    let mid_drag = |window: &mut TestAppWindow<ReaderView>| {
+        let [left, middle, _] = track(window);
+        window.simulate_mouse_move(left);
+        window.simulate_mouse_down(left, MouseButton::Left);
+        window.simulate_event(gpui_kit::MouseMoveEvent {
+            position: middle,
+            modifiers: Modifiers::default(),
+            pressed_button: Some(MouseButton::Left),
+        });
+        window.draw();
+        middle
+    };
+
+    // Linked with the strip on screen: the thumb and the strip follow the
+    // pointer and the page waits for the release.
+    let mut app = TestApp::new();
+    let mut window = open_linked(&mut app, true, true);
+    let middle = mid_drag(&mut window);
+    assert_eq!(thumb(&window), Some(4));
+    window.read(|view, _| {
+        assert_eq!(indices(view), [0], "the page has not moved");
+        assert_eq!(view.filmstrip.selected, 4, "the strip has");
+        assert_eq!(view.page_slider.held, Some(4));
+    });
+    window.simulate_mouse_up(middle, MouseButton::Left);
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(indices(view), [4]);
+        assert_eq!(view.page_slider.held, None);
+    });
+    assert_eq!(thumb(&window), Some(4));
+
+    // A drag that returns to where it began changes nothing.
+    let [left, middle, right] = track(&window);
+    window.simulate_mouse_down(middle, MouseButton::Left);
+    for at in [right, middle] {
+        window.simulate_event(gpui_kit::MouseMoveEvent {
+            position: at,
+            modifiers: Modifiers::default(),
+            pressed_button: Some(MouseButton::Left),
+        });
+    }
+    let intent = window.read(|view, _| view.intent);
+    window.simulate_mouse_up(middle, MouseButton::Left);
+    window.read(|view, _| assert_eq!((indices(view), view.intent), (vec![4], intent)));
+
+    // A release this window never sees ends the drag at its next move, and
+    // the page still goes where the drag had reached.
+    window.simulate_mouse_down(left, MouseButton::Left);
+    window.simulate_event(gpui_kit::MouseMoveEvent {
+        position: right,
+        modifiers: Modifiers::default(),
+        pressed_button: Some(MouseButton::Left),
+    });
+    window.read(|view, _| assert_eq!(indices(view), [4]));
+    window.simulate_mouse_move(middle);
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(indices(view), [8]);
+        assert!(!view.page_slider.dragging);
+    });
+
+    // The keyboard always moves at once.
+    key(&mut window, "end");
+    window.read(|view, _| assert_eq!(indices(view), [8]));
+
+    // Unlinked, or with no strip, every position asks for its page.
+    for (linked, strip) in [(false, true), (true, false), (false, false)] {
+        let mut window = open_linked(&mut app, linked, strip);
+        let middle = mid_drag(&mut window);
+        window.read(|view, _| {
+            assert_eq!(indices(view), [4], "{linked} {strip}");
+            assert_eq!(view.page_slider.held, None);
+        });
+        window.simulate_mouse_up(middle, MouseButton::Left);
     }
 }

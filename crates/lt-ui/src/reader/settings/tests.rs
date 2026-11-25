@@ -5,9 +5,13 @@ use gpui_kit::{
     Role, TestApp, TestAppWindow, Toggled, WindowHandle, point, px,
 };
 use lt_command::{Argument, Background, CommandId};
-use lt_core::{book_setting::PageMode, view_transform::TransformCenter};
+use lt_core::{
+    book_setting::PageMode,
+    slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction},
+    view_transform::TransformCenter,
+};
 use lt_settings::native::{
-    NativeSettings, SettingsFile,
+    NativeSettings, SettingsFile, SliderSettings,
     catalog::{self, Page},
 };
 use lt_theme::{BackgroundMode, ColorToken, ThemeType};
@@ -47,6 +51,7 @@ fn open(
         transforms: settings.view_transforms,
         background: settings.background,
         canvas: settings.canvas,
+        slider: settings.slider,
         ..ReaderOptions::default()
     };
     let theme = settings.theme;
@@ -152,6 +157,30 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
             "Background.BackgroundType",
         ),
         ("scrollduration", Page::View, "View.ScrollDuration"),
+        ("slider thickness", Page::Slider, "Slider.Thickness"),
+        (
+            "slider.mousewheelaction",
+            Page::Slider,
+            "Slider.MouseWheelAction",
+        ),
+        (
+            "wheel over the slider",
+            Page::Slider,
+            "Slider.MouseWheelAction",
+        ),
+        (
+            "page number position",
+            Page::Slider,
+            "Slider.SliderIndexLayout",
+        ),
+        ("sliderdirection", Page::Slider, "Slider.SliderDirection"),
+        ("spreads", Page::Slider, "Slider.IsSyncPageMode"),
+        (
+            "filmstrip link",
+            Page::Slider,
+            "Slider.IsSliderLinkedFilmStrip",
+        ),
+        ("show the page slider", Page::Slider, "Slider.IsEnabled"),
     ] {
         search(&mut window, query);
         assert_eq!(found(&window), Some(expected), "{query}");
@@ -343,9 +372,11 @@ fn settings_window_is_keyboard_navigable_with_accessible_names() {
     });
     window.simulate_keystrokes("end up home");
     window.read(|view, _| assert_eq!(view.page(), Section::Settings(Page::Appearance)));
-    // Shortcuts is the last page, after View.
+    // Shortcuts is the last page, after Slider and View.
     window.simulate_keystroke("end");
     window.read(|view, _| assert_eq!(view.page(), Section::Shortcuts));
+    window.simulate_keystrokes("up");
+    window.read(|view, _| assert_eq!(view.page(), Section::Settings(Page::Slider)));
     window.simulate_keystrokes("up tab");
     assert!(editing(&mut window, "View.RotateCenter"));
     window.simulate_keystroke("tab");
@@ -1549,4 +1580,158 @@ fn leaving_the_search_mid_composition_drops_the_preedit_and_a_colour_escape_canc
             );
         }
     }
+}
+
+fn toggle_slider(reader: &mut TestAppWindow<ReaderView>) {
+    let toggle = CommandId::TogglePageSlider
+        .spec()
+        .invocation(Some(Argument::Toggle(lt_command::ToggleMode::Toggle)))
+        .unwrap();
+    reader.update(|view, window, cx| assert!(view.dispatch_registered(toggle, window, cx)));
+}
+
+fn written(path: &Path, table: &str) -> Vec<String> {
+    let document: Table = fs::read_to_string(path).unwrap().parse().unwrap();
+    document[table]
+        .as_table()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| *key != "default_source")
+        .map(|(key, value)| format!("{key} = {value}"))
+        .collect()
+}
+
+#[test]
+fn the_page_slider_toggle_is_saved_and_every_reader_follows_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    let mut app = TestApp::new();
+    let (mut first, window) = open(&mut app, NativeSettings::default(), Some(&path));
+    let mut second = reader(&mut app, ReaderOptions::default());
+    let shown =
+        |reader: &TestAppWindow<ReaderView>| reader.read(|view, _| view.page_slider.visible);
+    assert!(shown(&first) && shown(&second));
+
+    // `panel.page-slider.toggle` in one reader saves the setting, and the
+    // other readers follow it.
+    toggle_slider(&mut first);
+    app.run_until_parked();
+    assert!(!shown(&first) && !shown(&second));
+    window.read(|view, cx| assert!(!view.model.read(cx).settings().slider.is_enabled));
+    assert!(!file.load().unwrap().settings().slider.is_enabled);
+    assert_eq!(written(&path, "Slider"), ["IsEnabled = false"]);
+
+    // A reader opened afterwards starts as the setting says.
+    let options = window.read(|view, cx| ReaderOptions {
+        slider: view.model.read(cx).settings().slider,
+        ..ReaderOptions::default()
+    });
+    let third = reader(&mut app, options);
+    assert!(!shown(&third));
+
+    // Showing it again returns the key to its default, which the file omits.
+    toggle_slider(&mut second);
+    app.run_until_parked();
+    assert!(shown(&first) && shown(&second) && shown(&third));
+    assert!(file.load().unwrap().settings().slider.is_enabled);
+    assert_eq!(written(&path, "Slider"), Vec::<String>::new());
+
+    // A reader with the bar hidden takes it back to the page, not the bar.
+    first.update(|view, window, cx| view.page_slider.focus.focus(window, cx));
+    toggle_slider(&mut first);
+    first.update(|view, window, _| assert!(view.focus.is_focused(window)));
+}
+
+#[test]
+fn slider_edits_apply_live_to_every_reader_and_save_sparsely() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    let mut app = TestApp::new();
+    let (reader, mut window) = open(&mut app, NativeSettings::default(), Some(&path));
+    reader.read(|view, _| {
+        assert_eq!(view.page_slider.config, SliderSettings::default());
+        assert_eq!(view.page_slider.height(), 36.0);
+    });
+
+    // The settings window edits each key through its own control.
+    search(&mut window, "slider thickness");
+    window.simulate_keystrokes("enter right right");
+    reader.read(|view, _| {
+        assert_eq!(view.page_slider.config.thickness, 27.0);
+        assert_eq!(view.page_slider.height(), 38.0);
+    });
+    search(&mut window, "slider direction");
+    window.simulate_keystrokes("enter left");
+    reader.read(|view, _| {
+        assert_eq!(
+            view.page_slider.config.direction,
+            SliderDirection::RightToLeft
+        );
+    });
+    search(&mut window, "page number position");
+    window.simulate_keystrokes("enter left");
+    reader.read(|view, _| {
+        assert_eq!(
+            view.page_slider.config.index_layout,
+            SliderIndexLayout::Left
+        );
+    });
+    search(&mut window, "wheel over the slider");
+    window.simulate_keystrokes("enter right");
+    reader.read(|view, _| {
+        assert_eq!(
+            view.page_slider.config.mouse_wheel_action,
+            SliderMouseWheelAction::CommandDependent
+        );
+    });
+    search(&mut window, "move by spreads");
+    window.simulate_keystroke("enter");
+    activate_focused(&mut window);
+    reader.read(|view, _| assert!(view.page_slider.config.is_sync_page_mode));
+    search(&mut window, "link the slider to the filmstrip");
+    window.simulate_keystroke("enter");
+    activate_focused(&mut window);
+    reader.read(|view, _| assert!(!view.page_slider.config.is_linked_film_strip));
+    search(&mut window, "show the page slider");
+    window.simulate_keystroke("enter");
+    activate_focused(&mut window);
+    reader.read(|view, _| assert!(!view.page_slider.visible));
+    app.run_until_parked();
+
+    let saved = file.load().unwrap().settings().slider;
+    assert_eq!(
+        saved,
+        SliderSettings {
+            is_enabled: false,
+            thickness: 27.0,
+            index_layout: SliderIndexLayout::Left,
+            direction: SliderDirection::RightToLeft,
+            is_sync_page_mode: true,
+            mouse_wheel_action: SliderMouseWheelAction::CommandDependent,
+            is_linked_film_strip: false,
+        }
+    );
+    // Only what differs is written, under NeeView's spellings.
+    assert_eq!(
+        written(&path, "Slider"),
+        [
+            "IsEnabled = false",
+            "IsSliderLinkedFilmStrip = false",
+            "IsSyncPageMode = true",
+            r#"MouseWheelAction = "CommandDependent""#,
+            r#"SliderDirection = "RightToLeft""#,
+            r#"SliderIndexLayout = "Left""#,
+            "Thickness = 27.0",
+        ]
+    );
+
+    // A key set back to its default leaves the file.
+    search(&mut window, "show the page slider");
+    window.simulate_keystroke("enter");
+    activate_focused(&mut window);
+    reader.read(|view, _| assert!(view.page_slider.visible));
+    app.run_until_parked();
+    assert!(!written(&path, "Slider").contains(&"IsEnabled = false".to_owned()));
 }
