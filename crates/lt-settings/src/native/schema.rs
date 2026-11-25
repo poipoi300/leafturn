@@ -5,12 +5,13 @@ use lt_core::book_setting::{
 use lt_core::notice::ShowMessageStyle;
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::reading::PageEndAction;
+use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
-use super::{FilmStripSettings, HistorySettings, NativeSettings};
+use super::{FilmStripSettings, HistorySettings, NativeSettings, SliderSettings};
 use crate::neeview::schema::Schema;
 
 const VERSION: i64 = 1;
@@ -38,8 +39,10 @@ const FILM_STRIP_SOURCE: &str = "neeview-46.3-film-strip-config";
 /// `FilmStrip.ThumbnailSize`, retired in NeeView 39 for `ImageWidth`.
 const THUMBNAIL_SIZE: &str = "ThumbnailSize";
 const IMAGE_WIDTH: &str = "ImageWidth";
+const SLIDER: &str = "Slider";
+const SLIDER_SOURCE: &str = "neeview-46.3-slider-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 11] = [
+pub(super) const TABLES: [&str; 12] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -51,6 +54,7 @@ pub(super) const TABLES: [&str; 11] = [
     NOTICE,
     HISTORY,
     FILM_STRIP,
+    SLIDER,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
@@ -151,6 +155,8 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         FILM_STRIP_SOURCE,
         &mut issues,
     );
+    let slider: SliderValues =
+        read_table(document.remove(SLIDER), SLIDER, SLIDER_SOURCE, &mut issues);
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -166,6 +172,9 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         issues.push(issue);
     }
     if let Err(issue) = validate_film_strip(&film_strip) {
+        issues.push(issue);
+    }
+    if let Err(issue) = validate_slider(&slider) {
         issues.push(issue);
     }
     if !issues.is_empty() {
@@ -188,6 +197,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         film_strip: FilmStripSettings {
             image_width: film_strip.image_width,
         },
+        slider: slider.settings(),
     })
 }
 
@@ -201,6 +211,8 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
         image_width: settings.film_strip.image_width,
     };
     validate_film_strip(&film_strip)?;
+    let slider = SliderValues::of(settings);
+    validate_slider(&slider)?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
         (
@@ -284,6 +296,10 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             FILM_STRIP.into(),
             Value::Table(write_table(film_strip, FILM_STRIP_SOURCE)?),
         ),
+        (
+            SLIDER.into(),
+            Value::Table(write_table(slider, SLIDER_SOURCE)?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -315,6 +331,7 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         FILM_STRIP => Table::try_from(FilmStripValues {
             image_width: settings.film_strip.image_width,
         }),
+        SLIDER => Table::try_from(SliderValues::of(settings)),
         _ => return None,
     };
     Some(full.expect("native settings serialize to a TOML table"))
@@ -385,6 +402,11 @@ pub(super) fn assign(
             validate_film_strip(&film_strip)?;
             settings.film_strip.image_width = film_strip.image_width;
         }
+        SLIDER => {
+            let slider: SliderValues = full.try_into().map_err(invalid)?;
+            validate_slider(&slider)?;
+            settings.slider = slider.settings();
+        }
         _ => {
             let history: HistoryValues = full.try_into().map_err(invalid)?;
             settings.history.is_save_history = history.is_save_history;
@@ -439,6 +461,16 @@ fn validate_film_strip(values: &FilmStripValues) -> Result<(), SettingIssue> {
     Err(SettingIssue::InvalidValue {
         table: FILM_STRIP,
         reason: "ImageWidth must be between 32 and 512".into(),
+    })
+}
+
+fn validate_slider(values: &SliderValues) -> Result<(), SettingIssue> {
+    if (15.0..=50.0).contains(&values.thickness) {
+        return Ok(());
+    }
+    Err(SettingIssue::InvalidValue {
+        table: SLIDER,
+        reason: "Thickness must be between 15 and 50".into(),
     })
 }
 
@@ -914,6 +946,81 @@ impl Default for FilmStripValues {
             image_width: FilmStripSettings::default().image_width,
         }
     }
+}
+
+/// The `SliderConfig` values the reader acts on.
+#[derive(Serialize, Deserialize)]
+struct SliderValues {
+    #[serde(rename = "IsEnabled")]
+    is_enabled: bool,
+    #[serde(rename = "Thickness")]
+    thickness: f64,
+    #[serde(rename = "SliderIndexLayout", with = "SliderIndexLayoutDef")]
+    index_layout: SliderIndexLayout,
+    #[serde(rename = "SliderDirection", with = "SliderDirectionDef")]
+    direction: SliderDirection,
+    #[serde(rename = "IsSyncPageMode")]
+    is_sync_page_mode: bool,
+    #[serde(rename = "MouseWheelAction", with = "SliderMouseWheelActionDef")]
+    mouse_wheel_action: SliderMouseWheelAction,
+    #[serde(rename = "IsSliderLinkedFilmStrip")]
+    is_linked_film_strip: bool,
+}
+
+impl SliderValues {
+    fn of(settings: &NativeSettings) -> Self {
+        let slider = settings.slider;
+        Self {
+            is_enabled: slider.is_enabled,
+            thickness: slider.thickness,
+            index_layout: slider.index_layout,
+            direction: slider.direction,
+            is_sync_page_mode: slider.is_sync_page_mode,
+            mouse_wheel_action: slider.mouse_wheel_action,
+            is_linked_film_strip: slider.is_linked_film_strip,
+        }
+    }
+
+    fn settings(&self) -> SliderSettings {
+        SliderSettings {
+            is_enabled: self.is_enabled,
+            thickness: self.thickness,
+            index_layout: self.index_layout,
+            direction: self.direction,
+            is_sync_page_mode: self.is_sync_page_mode,
+            mouse_wheel_action: self.mouse_wheel_action,
+            is_linked_film_strip: self.is_linked_film_strip,
+        }
+    }
+}
+
+impl Default for SliderValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SliderIndexLayout")]
+enum SliderIndexLayoutDef {
+    None,
+    Left,
+    Right,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SliderDirection")]
+enum SliderDirectionDef {
+    LeftToRight,
+    RightToLeft,
+    SyncBookReadDirection,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SliderMouseWheelAction")]
+enum SliderMouseWheelActionDef {
+    MovePage,
+    CommandDependent,
 }
 
 /// The `PerformanceConfig` values the reader acts on.

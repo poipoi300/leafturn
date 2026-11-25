@@ -22,11 +22,19 @@ pub enum Page {
     /// Rotation, zoom, start position, motion, the loading placeholder and the
     /// filmstrip.
     View,
+    /// The page slider along the bottom of the reader.
+    Slider,
 }
 
 impl Page {
     /// Every page, in navigation order.
-    pub const ALL: [Self; 4] = [Self::Appearance, Self::Book, Self::Opening, Self::View];
+    pub const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Book,
+        Self::Opening,
+        Self::View,
+        Self::Slider,
+    ];
 
     /// The page's navigation title.
     #[must_use]
@@ -36,6 +44,7 @@ impl Page {
             Self::Book => "Book defaults",
             Self::Opening => "Opening books",
             Self::View => "View",
+            Self::Slider => "Slider",
         }
     }
 
@@ -52,6 +61,10 @@ impl Page {
             Self::View => {
                 "Rotation, zoom, start position, motion, the loading placeholder and the \
                  filmstrip, shared by every book."
+            }
+            Self::Slider => {
+                "The page slider along the bottom of the reader: whether it shows, its size, \
+                 direction, page number and wheel."
             }
         }
     }
@@ -400,6 +413,20 @@ const LIGHT_CANVASES: &[Choice] = &[
     choice("#F4F1EA", "Paper"),
     choice("#E6E6E6", "Light grey"),
     choice("#EEF2F7", "Cool white"),
+];
+const SLIDER_DIRECTION: &[Choice] = &[
+    choice("LeftToRight", "Left to right"),
+    choice("RightToLeft", "Right to left"),
+    choice("SyncBookReadDirection", "Follow the reading direction"),
+];
+const SLIDER_INDEX: &[Choice] = &[
+    choice("None", "Hidden"),
+    choice("Left", "Left of the slider"),
+    choice("Right", "Right of the slider"),
+];
+const SLIDER_WHEEL: &[Choice] = &[
+    choice("MovePage", "Turn pages"),
+    choice("CommandDependent", "Do what the wheel does over the page"),
 ];
 const PAGE_MODE: &[Choice] = &[
     choice("SinglePage", "Single page"),
@@ -873,6 +900,60 @@ static SETTINGS: &[Setting] = &[
             step: 8.0,
             unit: Unit::Pixels,
         }),
+    ),
+    setting(
+        Page::Slider,
+        "Slider.IsEnabled",
+        "Show the page slider",
+        "The page slider toggle changes and saves this setting.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Slider,
+        "Slider.Thickness",
+        "Slider thickness",
+        "The height of the slider's track. The bar and its thumb grow with it.",
+        Control::Number(Range {
+            min: 15.0,
+            max: 50.0,
+            step: 1.0,
+            unit: Unit::Pixels,
+        }),
+    ),
+    setting(
+        Page::Slider,
+        "Slider.SliderDirection",
+        "Slider direction",
+        "Which end of the slider is the first page.",
+        Control::Choice(SLIDER_DIRECTION),
+    ),
+    setting(
+        Page::Slider,
+        "Slider.SliderIndexLayout",
+        "Page number position",
+        "Where the slider shows the page number.",
+        Control::Choice(SLIDER_INDEX),
+    ),
+    setting(
+        Page::Slider,
+        "Slider.IsSyncPageMode",
+        "Move by spreads",
+        "While two pages show, dragging the slider moves in whole spreads rather than single pages.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Slider,
+        "Slider.MouseWheelAction",
+        "Wheel over the slider",
+        "What the wheel does while the pointer is over the slider.",
+        Control::Choice(SLIDER_WHEEL),
+    ),
+    setting(
+        Page::Slider,
+        "Slider.IsSliderLinkedFilmStrip",
+        "Link the slider to the filmstrip",
+        "While the filmstrip shows, dragging the slider moves only the strip, and the page changes when you let go.",
+        Control::Toggle,
     ),
 ];
 

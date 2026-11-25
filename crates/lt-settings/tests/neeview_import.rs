@@ -1533,3 +1533,104 @@ fn the_report_prints_every_section() {
         assert!(text.contains(line), "missing {line:?} in:\n{text}");
     }
 }
+
+#[test]
+fn the_slider_section_is_staged_and_read_as_native_slider_settings() {
+    use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
+    use lt_settings::native::SliderSettings;
+
+    let plan_for = |slider: &str| {
+        let text =
+            format!(r#"{{ "Format": "NeeView/46.3.0", "Config": {{ "Slider": {slider} }} }}"#);
+        let profile = Profile::from_files([("UserSetting.json".to_owned(), text.into_bytes())]);
+        dry_run(&profile, schema(), &no_map(), None).unwrap()
+    };
+
+    // NeeView writes only what differs from its defaults, so a profile that
+    // names no `Slider` keeps the defaults.
+    assert_eq!(plan_for("{}").settings.slider(), SliderSettings::default());
+
+    // Every key `SliderConfig` serialises, spelled as upstream writes it.
+    let plan = plan_for(
+        r#"{ "IsEnabled": false, "IsHidePageSlider": true,
+             "IsHidePageSliderInAutoHideMode": false, "IsVisiblePlaylistMark": false,
+             "Thickness": 40.123456789, "Opacity": 0.5, "SliderIndexLayout": "Left",
+             "SliderDirection": "LeftToRight", "IsSliderLinkedFilmStrip": false,
+             "IsSyncPageMode": true, "MouseWheelAction": "CommandDependent" }"#,
+    );
+    assert!(
+        plan.report.unmapped.is_empty(),
+        "{:?}",
+        plan.report.unmapped
+    );
+    assert_eq!(
+        plan.settings.slider(),
+        SliderSettings {
+            is_enabled: false,
+            // NeeView's setter rounds to five places.
+            thickness: 40.12346,
+            index_layout: SliderIndexLayout::Left,
+            direction: SliderDirection::LeftToRight,
+            is_sync_page_mode: true,
+            mouse_wheel_action: SliderMouseWheelAction::CommandDependent,
+            is_linked_film_strip: false,
+        }
+    );
+    // The keys with no native setting stay staged under NeeView's paths.
+    for (path, value) in [
+        ("Slider.IsHidePageSlider", json!(true)),
+        ("Slider.IsHidePageSliderInAutoHideMode", json!(false)),
+        ("Slider.IsVisiblePlaylistMark", json!(false)),
+        ("Slider.Opacity", json!(0.5)),
+    ] {
+        assert_eq!(plan.settings.values[path], value, "{path}");
+    }
+
+    // The other members of each enumeration.
+    let plan = plan_for(
+        r#"{ "SliderIndexLayout": "None", "SliderDirection": "RightToLeft",
+             "MouseWheelAction": "MovePage", "Thickness": 30 }"#,
+    );
+    let slider = plan.settings.slider();
+    assert_eq!(slider.index_layout, SliderIndexLayout::None);
+    assert_eq!(slider.direction, SliderDirection::RightToLeft);
+    assert_eq!(slider.mouse_wheel_action, SliderMouseWheelAction::MovePage);
+    assert_eq!(slider.thickness, 30.0);
+    let plan =
+        plan_for(r#"{ "SliderIndexLayout": "Right", "SliderDirection": "SyncBookReadDirection" }"#);
+    assert_eq!(plan.settings.slider(), SliderSettings::default());
+
+    // `Thickness` is clamped as upstream's setter clamps it.
+    for (given, taken) in [("3", 15.0), ("90.5", 50.0), ("15", 15.0), ("50", 50.0)] {
+        let plan = plan_for(&format!(r#"{{ "Thickness": {given} }}"#));
+        assert_eq!(plan.settings.slider().thickness, taken, "{given}");
+    }
+
+    // A member outside an enumeration reads as its zero member, as upstream's
+    // converter reads it, and is reported.
+    let plan = plan_for(
+        r#"{ "SliderIndexLayout": "Top", "SliderDirection": "Up", "MouseWheelAction": "Zoom" }"#,
+    );
+    let slider = plan.settings.slider();
+    assert_eq!(slider.index_layout, SliderIndexLayout::None);
+    assert_eq!(slider.direction, SliderDirection::LeftToRight);
+    assert_eq!(slider.mouse_wheel_action, SliderMouseWheelAction::MovePage);
+    assert_eq!(plan.report.unmapped.len(), 3);
+
+    // A value of the wrong type is reported and leaves the default.
+    let plan = plan_for(r#"{ "Thickness": "thick", "IsEnabled": 0 }"#);
+    assert_eq!(plan.settings.slider(), SliderSettings::default());
+    assert_eq!(plan.report.unmapped.len(), 2);
+
+    // The key NeeView 38 retired forwards to its successor.
+    let profile = Profile::from_files([(
+        "UserSetting.json".to_owned(),
+        br#"{ "Format": "NeeView/37.0.0", "Config": { "Slider": { "IsHidePageSliderInFullscreen": false } } }"#
+            .to_vec(),
+    )]);
+    let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+    assert_eq!(
+        plan.settings.values["Slider.IsHidePageSliderInAutoHideMode"],
+        json!(false)
+    );
+}

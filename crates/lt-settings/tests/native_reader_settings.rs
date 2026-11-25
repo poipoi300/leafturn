@@ -75,6 +75,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
             is_save_history: false,
         },
         film_strip: lt_settings::native::FilmStripSettings::default(),
+        slider: lt_settings::native::SliderSettings::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -702,5 +703,210 @@ fn native_film_strip_size_is_sparse_and_reads_the_retired_thumbnail_size() {
             source: DecodeError::Validation(issues),
             ..
         })) if matches!(&issues[..], [SettingIssue::UnknownKey(key)] if key == "FilmStrip.IsVisibleNumber")
+    ));
+}
+
+#[test]
+fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
+    use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
+    use lt_settings::native::SliderSettings;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    fs::write(&path, VERSION).unwrap();
+    // NeeView 46.3's `SliderConfig` initialisers.
+    let defaults = SliderSettings {
+        is_enabled: true,
+        thickness: 25.0,
+        index_layout: SliderIndexLayout::Right,
+        direction: SliderDirection::SyncBookReadDirection,
+        is_sync_page_mode: false,
+        mouse_wheel_action: SliderMouseWheelAction::MovePage,
+        is_linked_film_strip: true,
+    };
+    assert_eq!(file.load().unwrap().settings().slider, defaults);
+    assert_eq!(SliderSettings::default(), defaults);
+
+    // The defaults leave the file with nothing but the table's source.
+    file.save(&NativeSettings::default()).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(
+        document["Slider"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["default_source"]
+    );
+    assert_eq!(
+        document["Slider"]["default_source"].as_str(),
+        Some("neeview-46.3-slider-config")
+    );
+
+    // Each key is written alone, under its NeeView spelling, when it differs.
+    let changed = |edit: fn(&mut SliderSettings)| {
+        let mut slider = defaults;
+        edit(&mut slider);
+        slider
+    };
+    let cases: [(SliderSettings, &str, Value); 7] = [
+        (
+            changed(|s| s.is_enabled = false),
+            "IsEnabled",
+            Value::Boolean(false),
+        ),
+        (
+            changed(|s| s.thickness = 40.0),
+            "Thickness",
+            Value::Float(40.0),
+        ),
+        (
+            changed(|s| s.index_layout = SliderIndexLayout::None),
+            "SliderIndexLayout",
+            Value::String("None".into()),
+        ),
+        (
+            changed(|s| s.direction = SliderDirection::RightToLeft),
+            "SliderDirection",
+            Value::String("RightToLeft".into()),
+        ),
+        (
+            changed(|s| s.is_sync_page_mode = true),
+            "IsSyncPageMode",
+            Value::Boolean(true),
+        ),
+        (
+            changed(|s| s.mouse_wheel_action = SliderMouseWheelAction::CommandDependent),
+            "MouseWheelAction",
+            Value::String("CommandDependent".into()),
+        ),
+        (
+            changed(|s| s.is_linked_film_strip = false),
+            "IsSliderLinkedFilmStrip",
+            Value::Boolean(false),
+        ),
+    ];
+    for (slider, key, written) in cases {
+        let settings = NativeSettings {
+            slider,
+            ..NativeSettings::default()
+        };
+        file.save(&settings).unwrap();
+        let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        let mut keys: Vec<_> = document["Slider"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        let mut expected = vec!["default_source".to_owned(), key.to_owned()];
+        expected.sort();
+        assert_eq!(keys, expected, "{key}");
+        assert_eq!(document["Slider"][key], written, "{key}");
+        assert_eq!(file.load().unwrap().settings(), &settings, "{key}");
+    }
+    // Every other spelling round trips too.
+    for (layout, direction, wheel) in [
+        ("Left", "LeftToRight", "MovePage"),
+        ("Right", "SyncBookReadDirection", "CommandDependent"),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                "{VERSION}[Slider]\ndefault_source = 'neeview-46.3-slider-config'\n\
+                 SliderIndexLayout = '{layout}'\nSliderDirection = '{direction}'\n\
+                 MouseWheelAction = '{wheel}'\n"
+            ),
+        )
+        .unwrap();
+        let loaded = file.load().unwrap();
+        file.save(loaded.settings()).unwrap();
+        assert_eq!(file.load().unwrap().settings(), loaded.settings());
+    }
+
+    // An integer thickness loads like a float, at both ends of the range.
+    let load = |table: &str| {
+        fs::write(
+            &path,
+            format!("{VERSION}[Slider]\ndefault_source = 'neeview-46.3-slider-config'\n{table}"),
+        )
+        .unwrap();
+        file.load().map(|loaded| loaded.settings().slider)
+    };
+    assert_eq!(load("Thickness = 15\n").unwrap().thickness, 15.0);
+    assert_eq!(load("Thickness = 50.0\n").unwrap().thickness, 50.0);
+
+    // Without the previous copy, a file that fails to load reports why.
+    fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    for table in [
+        "Thickness = 14.9\n",
+        "Thickness = 50.5\n",
+        "Thickness = nan\n",
+    ] {
+        let Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) = load(table)
+        else {
+            panic!("{table:?} loaded");
+        };
+        assert!(
+            matches!(&issues[..], [SettingIssue::InvalidValue { table: "Slider", reason }] if reason.contains("between 15 and 50")),
+            "{table:?}: {issues:?}"
+        );
+    }
+    for table in [
+        "SliderIndexLayout = 'Top'\n",
+        "SliderDirection = 'righttoleft'\n",
+        "MouseWheelAction = 'Zoom'\n",
+        "IsEnabled = 1\n",
+    ] {
+        assert!(
+            matches!(
+                load(table),
+                Err(LoadError::Primary(UnreadableSettings::Decode {
+                    source: DecodeError::Validation(_),
+                    ..
+                }))
+            ),
+            "{table:?}"
+        );
+    }
+    let invalid = NativeSettings {
+        slider: SliderSettings {
+            thickness: 10.0,
+            ..defaults
+        },
+        ..NativeSettings::default()
+    };
+    assert!(file.save(&invalid).is_err());
+
+    // Keys without a native behaviour are unknown, and the retired alias is
+    // reported as retired.
+    for key in [
+        "IsHidePageSlider",
+        "IsHidePageSliderInAutoHideMode",
+        "Opacity",
+        "IsVisiblePlaylistMark",
+    ] {
+        assert!(
+            matches!(
+                load(&format!("{key} = true\n")),
+                Err(LoadError::Primary(UnreadableSettings::Decode {
+                    source: DecodeError::Validation(issues),
+                    ..
+                })) if matches!(&issues[..], [SettingIssue::UnknownKey(path)] if *path == format!("Slider.{key}"))
+            ),
+            "{key}"
+        );
+    }
+    assert!(matches!(
+        load("IsHidePageSliderInFullscreen = true\n"),
+        Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) if matches!(&issues[..], [SettingIssue::RetiredKey(path)] if path == "Slider.IsHidePageSliderInFullscreen")
     ));
 }

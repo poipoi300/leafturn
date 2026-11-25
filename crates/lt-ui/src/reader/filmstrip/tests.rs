@@ -9,7 +9,7 @@ use gpui_kit::{
     TestAppWindow, WindowBounds, WindowOptions, point, size,
 };
 use lt_core::{
-    book_setting::{BookSetting, PageMode, PageSortMode},
+    book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder},
     locator::{DecodeMember, FileStamp, RootLocator},
     page_order::{PageGeneration, PageHandle, PageListing, PageOrder},
 };
@@ -370,8 +370,8 @@ fn over_strip(window: &mut TestAppWindow<ReaderView>) -> Point<Pixels> {
 fn filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order() {
     // The strip's arithmetic in both directions.
     let count = NonZeroUsize::new(10).unwrap();
-    let ltr = Strip::new(count, 100.0, ReadOrder::LeftToRight);
-    let rtl = Strip::new(count, 100.0, ReadOrder::RightToLeft);
+    let ltr = Strip::new(count, 100.0, false);
+    let rtl = Strip::new(count, 100.0, true);
     assert_eq!((ltr.slot(0), ltr.slot(9), ltr.slot(99)), (0, 9, 9));
     assert_eq!((rtl.slot(0), rtl.slot(9)), (9, 0));
     assert_eq!(ltr.visible(0.0, 250.0), 0..3);
@@ -906,4 +906,51 @@ fn filmstrip_colours_come_from_theme_tokens_and_meet_wcag() {
             }
         }
     }
+}
+
+#[test]
+fn the_strip_follows_the_slider_direction_rather_than_the_read_order() {
+    use lt_core::slider::SliderDirection;
+    use lt_settings::native::SliderSettings;
+
+    let mut app = TestApp::new();
+    let Opened {
+        window: mut rtl, ..
+    } = open(&mut app, 400, ReadOrder::RightToLeft, &[]);
+    show_strip(&mut rtl);
+    // A right-to-left book starts at the right end, as its slider does.
+    rtl.read(|view, _| assert_eq!(built(view).last(), Some(&0)));
+    // A slider that runs left to right takes the strip with it, though the
+    // book is still read from the right.
+    let direction = |direction| SliderSettings {
+        direction,
+        ..SliderSettings::default()
+    };
+    rtl.update(|view, window, cx| {
+        view.apply_slider_settings(direction(SliderDirection::LeftToRight), window, cx);
+    });
+    settle(&mut rtl);
+    rtl.read(|view, _| {
+        assert_eq!(view.transforms.book.read_order, ReadOrder::RightToLeft);
+        assert_eq!(built(view)[0], 0);
+        assert!(left(view, 0) < left(view, 1));
+    });
+    rtl.update(|view, window, cx| view.filmstrip.focus.focus(window, cx));
+    key(&mut rtl, "right");
+    rtl.read(|view, _| assert_eq!(view.filmstrip.cursor, 1));
+
+    // And a left-to-right book whose slider runs the other way is mirrored.
+    let Opened {
+        window: mut ltr, ..
+    } = open(&mut app, 400, ReadOrder::LeftToRight, &[]);
+    show_strip(&mut ltr);
+    ltr.read(|view, _| assert_eq!(built(view)[0], 0));
+    ltr.update(|view, window, cx| {
+        view.apply_slider_settings(direction(SliderDirection::RightToLeft), window, cx);
+    });
+    settle(&mut ltr);
+    ltr.read(|view, _| {
+        assert_eq!(built(view).last(), Some(&0));
+        assert!(left(view, 1) < left(view, 0));
+    });
 }
