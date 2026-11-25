@@ -671,13 +671,16 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
             (CommandId::FlipHorizontal, "W"),
             (CommandId::ZoomIn, "E"),
             (CommandId::ResetView, "Y"),
+            (CommandId::RotateRight, "U"),
+            (CommandId::FlipVertical, "I"),
+            (CommandId::ZoomOut, "K"),
         ],
     );
     let untouched = view_state(&window);
     assert_eq!(untouched, (0.0, 1.0, false, false));
 
     // The old keys do nothing, however the window system spells them.
-    for key in ["[", "h", "=", "+", "shift-=", "shift-r"] {
+    for key in ["[", "]", "h", "v", "=", "+", "shift-=", "-", "_", "shift-r"] {
         window.simulate_keystroke(key);
         assert_eq!(view_state(&window), untouched, "{key} is retired");
     }
@@ -689,7 +692,7 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
         field.focus(window, cx);
         field
     });
-    for key in ["q", "w", "e", "y"] {
+    for key in ["q", "w", "e", "y", "u", "i", "k"] {
         window.simulate_keystroke(key);
         assert_eq!(view_state(&window), untouched, "{key} types");
     }
@@ -702,7 +705,15 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
     window.simulate_keystroke("w");
     assert!(view_state(&window).2, "W flips horizontally");
     window.simulate_keystroke("e");
-    assert!(view_state(&window).1 > 1.0, "E zooms in");
+    let zoomed = view_state(&window).1;
+    assert!(zoomed > 1.0, "E zooms in");
+    window.simulate_keystroke("k");
+    assert!(view_state(&window).1 < zoomed, "K zooms out");
+    window.simulate_keystroke("u");
+    window.simulate_keystroke("i");
+    let (angle, _, _, vertical) = view_state(&window);
+    assert!(vertical, "I flips vertically");
+    assert_ne!(angle, -45.0, "U rotates right");
     // Shift+R reset the view before the edit. It must not now.
     let before = view_state(&window);
     window.simulate_keystroke("shift-r");

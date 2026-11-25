@@ -1820,10 +1820,7 @@ tests = [
     "test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds",
     "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages",
     "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles",
-    "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap",
-    "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only",
 ]
-note = "Upstream binds no key to Zoom in, Zoom out or Reset view. Leafturn binds the equals and plus keys, the minus and underscore keys, and Shift+R, which the shortcut editor can change. The reader runs them from the keymap and from no fixed key."
 
 [[rules]]
 ids = ["cmd.FirstPage", "cmd.LastPage"]
@@ -1844,8 +1841,23 @@ tests = [
     "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles",
     "test:lt-input::wheel_turns_respect_axis_reverse_limits_and_focused_text",
     "test:lt-ui::canvas_clicks_turn_pages_and_right_clicks_coexist_with_wheel_zoom",
+    "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap",
+    "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only",
+    "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets",
 ]
-note = "The right button with the wheel zooms, and releasing the button afterwards does not also run the right click's binding."
+note = "The right button with the wheel zooms, and releasing the button afterwards does not also run the right click's binding. Upstream binds no key to zooming. Leafturn binds the equals and plus keys to Zoom in and the minus and underscore keys to Zoom out, which the shortcut editor can change. The reader runs them from the keymap and from no fixed key."
+
+[[rules]]
+ids = ["cmd.ViewReset"]
+tests = [
+    "test:lt-core::zoom_and_pan_keep_configured_anchor_and_bounds",
+    "test:lt-ui::registered_view_commands_pan_zoom_reset_and_scroll_through_pages",
+    "test:lt-ui::viewport_interaction_keeps_preview_while_refinement_settles",
+    "test:lt-ui::the_preset_runs_rotate_flip_zoom_and_reset_from_the_keymap",
+    "test:lt-ui::rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only",
+    "test:lt-command::view_and_transform_keys_bind_the_same_commands_in_all_six_presets",
+]
+note = "Upstream binds no key to Reset view. Leafturn binds Shift+R, which the shortcut editor can change and which stays apart from R, Reapply stretch mode. The reader runs it from the keymap and from no fixed key."
 
 [[rules]]
 ids = ["cmd.PrevScrollPage", "cmd.NextScrollPage"]

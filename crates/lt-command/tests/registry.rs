@@ -972,8 +972,18 @@ fn view_and_transform_keys_bind_the_same_commands_in_all_six_presets() {
         // The two views keep their own keys beside them.
         assert_eq!(holders["R"], CommandId::RefitView, "{preset:?}");
         assert_eq!(holders["H"], CommandId::ToggleHistory, "{preset:?}");
-        // Zoom answers to repeats, which the one-shot rotate keys do not.
-        assert!(CommandId::ZoomIn.repeats_when_held());
-        assert!(!CommandId::RotateLeft.repeats_when_held());
+    }
+    // Zoom answers to a held key, which the rotate, flip and reset keys do not.
+    for id in [CommandId::ZoomIn, CommandId::ZoomOut] {
+        assert!(id.repeats_when_held(), "{id}");
+    }
+    for id in [
+        CommandId::ResetView,
+        CommandId::RotateLeft,
+        CommandId::RotateRight,
+        CommandId::FlipHorizontal,
+        CommandId::FlipVertical,
+    ] {
+        assert!(!id.repeats_when_held(), "{id}");
     }
 }

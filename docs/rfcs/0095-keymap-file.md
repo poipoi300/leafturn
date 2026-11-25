@@ -109,7 +109,8 @@ command to the preset and leaves the file with only the preset.
 Every command the page lists runs from the keymap: the reader runs the
 page, page-mode, view, rotate, flip and panel commands, and hands the book,
 bookmark and application commands to the application, which acts on that
-reader's window. Three keys stay fixed because no command stands behind them:
+reader's window. Three book and view keys stay fixed because no command
+stands behind them:
 
 - Opening a folder has Ctrl+Shift+O (Cmd+Shift+O on macOS).
 - A quarter turn, which NeeView's navigator makes, is Shift with a square
