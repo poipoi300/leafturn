@@ -19,7 +19,7 @@ the product. Issue [#34](https://github.com/poipoi300/leafturn/issues/34).
 Two fixtures, both generated in a scratch directory the harness creates and removes (it never touches a file
 it did not make):
 
-- **PLAN §12's fixture** (`docs/council/astra-core.md`): 3,600 stored members of about 1 MiB each (a 3.5 GiB
+- **The distant-seek benchmark fixture:** 3,600 stored members of about 1 MiB each (a 3.5 GiB
   archive) with a 218 KiB directory. Twelve of the members, at seeded ordinals in the back three quarters,
   are real noise JPEGs at quality 90; the others are 1 MiB of filler that is never decoded.
 - **Scaling rows:** stored noise PNGs of about 1 MiB among one-pixel PNGs, with 10,000, 100,000 and
@@ -238,9 +238,8 @@ the Windows captures of #19 (replayed under #80).
 
 ## Follow-ups
 
-| Owner | Item | Closes when |
-| --- | --- | --- |
-| ~~`lt-ui` after #33~~ | #98, done: every watched worker (a ZIP or image on a network mount) runs on a thread of its own; the decode service polls its `ReadGuard` and quarantines a stuck mount, fails its subscribers and queued demand with a "retry / open elsewhere" notice, and `book.reload` retries it and reopens the book through a fresh watch | the scenario in `blocked.rs` passes through the reader's own loop: `lt-app`'s `a_mount_that_stops_answering_is_quarantined_and_a_retry_recovers` |
-| Windows | #99: run this report against an SMB share and a UNC path; verify `seek_class` and the Windows quarantine behaviour | the shaped and real SMB rows agree or the model is corrected |
-| Reader | Keep directory prefetch ahead of a jump for million-entry archives | the cold 1M row meets 1.5 s whenever the book has been open for 3 s |
-| Maintainer | Decide the remote ZIP cancel row (≤ 65 ms at 512 KiB reads, or ≤ 50 ms at 128 KiB reads with a matching decoder buffer) | PLAN §12 states it |
+Open work from this report is tracked in GitHub issues (reader mount quarantine landed in #98):
+
+- Real SMB share and Windows UNC verification: #99.
+- Non-blocking immediate pages / directory handling for cold 1M-entry remote ZIPs: #102.
+- Maintainer decision on the remote ZIP cancel latency budget (`≤ 65 ms` vs `≤ 50 ms`): #157.

@@ -6,13 +6,13 @@ on [GPUI Kit](https://github.com/longbridge/gpui-kit). "Leafturn" is a working n
 
 The [first reader build](docs/kill-test/README.md) opens CBZ and CBR comics on Linux.
 
-- [PLAN.md](PLAN.md): the master plan (architecture, rendering, plugins, UX and theming, import,
-  packaging, performance budgets, roadmap, risks).
-- [docs/council/](docs/council/): the nine independent plans the master plan was merged from, the
-  shared brief, and [JUDGMENT.md](docs/council/JUDGMENT.md) with the scorecard and what was taken
-  from each.
-- `scripts/fetch-neeview-ref.sh` checks out the NeeView source at the reference commit into
-  `ref/NeeView` (git-ignored). The council plans cite paths in that tree.
+- [GitHub issues](https://github.com/poipoi300/leafturn/issues) and the
+  [Leafturn project board](https://github.com/users/poipoi300/projects/2): the roadmap, milestones
+  and open work.
+- `docs/rfcs/`: stable public contracts for command IDs, native settings, `library.sqlite`, theme
+  tokens and `keymap.toml`.
+- `scripts/fetch-neeview-ref.sh` checks out the NeeView 46.3 behavioural source into
+  `ref/NeeView` (git-ignored).
 
 Leafturn is an independent project, compatible with and inspired by NeeView. It is not affiliated
 with or endorsed by NeeView's author.

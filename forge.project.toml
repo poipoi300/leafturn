@@ -8,7 +8,7 @@ kind = "app"
 languages = ["rust"]
 tags = ["reader", "comics"]
 default_branch = "main"
-docs = "PLAN.md"
+docs = "README.md"
 
 [forge]
 template_revision = "f97f4ad0f2c8555f40b11be3b42769a34f76a4b0"

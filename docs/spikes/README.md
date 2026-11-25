@@ -1,8 +1,7 @@
 # Phase 0 spike reports
 
-Use one report per spike A–F. Record the outcome even when a spike fails. Take
-the time box and pass/fail criteria from [PLAN §13](../../PLAN.md#13-roadmap)
-and the reference profiles and latency budgets from [PLAN §12](../../PLAN.md#12-performance-budgets).
+Use one report per spike A–F. Record the outcome even when a spike fails,
+naming the pass/fail thresholds, reference profiles and latency budgets up front.
 
 ## Harness layout
 
@@ -48,5 +47,5 @@ scope change or retry the evidence supports and what this permits Phase 1 to sta
 
 ## Follow-ups
 
-List the owner, next experiment or issue, and the condition for closing each
-open question. Identify which measurements must be repeated on a Kit upgrade.
+Link the GitHub issues tracking open work rather than keeping untracked action
+lists here. Identify which measurements must be repeated on a Kit upgrade.

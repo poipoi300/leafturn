@@ -1,12 +1,12 @@
 # Leafturn
 
 Leafturn is a cross-platform image, comic and book reader targeting NeeView 46.3
-workflow parity. Start with [PLAN.md](PLAN.md). Phase 0 tests feasibility on
-Wayland, X11, macOS and Windows before Phase 1 implements the reading MVP.
+workflow parity. Roadmap, milestones and open work live in GitHub issues and the
+[Leafturn project board](https://github.com/users/poipoi300/projects/2).
 
 ## Where code lives
 
-- `crates/lt-*` holds the product crates in PLAN §4.1. Each crate root names its
+- `crates/lt-*` holds the product crates. Each crate root names its
   responsibilities and permitted dependencies. Only `lt-ui` and `lt-app` may
   pull in GPUI. The executable entry point is `lt-app`.
 - `lt-core` owns the pure reader model. Its dependency allow-list starts empty.
@@ -22,8 +22,8 @@ Wayland, X11, macOS and Windows before Phase 1 implements the reading MVP.
 - `ledger/` defines the parity row contract. `ledger/neeview-46.3.toml` and
   `crates/lt-settings/data/neeview-46.3-schema.json` are generated from the
   NeeView source; edit `ledger/seed-46.3.toml` or the generator in `xtask`,
-  never the generated files. `docs/spikes/` holds measurement reports.
-  PLAN §§11–13 govern provenance, release gates and performance budgets.
+  never the generated files. `docs/spikes/` holds measurement reports, and
+  `docs/rfcs/` holds the public API and schema contracts.
 - `oracle/` holds the capture tooling, cases and traces for the Windows
   reference runs described in `docs/oracle/`. `NOTICE` credits upstream;
   extend it when translating more NeeView material.
@@ -77,7 +77,7 @@ pedantic lints need a demonstrated benefit before becoming workspace policy.
 
 Open small PRs with the test evidence a reviewer can reproduce. Sign off commits
 for the DCO. A change to WIT, theme tokens, command IDs or the config schema
-requires the lightweight RFC described in PLAN §11.
+requires a lightweight RFC under `docs/rfcs/`.
 
 ## Working rules from forge
 

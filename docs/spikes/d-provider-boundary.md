@@ -300,15 +300,14 @@ product code. The public plugin ABI stays unfrozen.
 
 ## Follow-ups
 
-| Owner | Next step | Closes when |
-| --- | --- | --- |
-| Formats | PDFium worker on a machine with PDFium (paged `list` + page `decode`), against this WIT | the worker passes `providers/conformance` and the per-tile budget |
-| Formats | animated provider (GIF/APNG frames, host clock) | a third provider shape exists, so the freeze criterion is met |
-| Plugins | adapter from `lt_source::ByteSource` to `lt_format_api::ByteSource` in `lt-format-host::source`, with `lt_source::FileSource` exposing its descriptor; then `open-member` / child sources in the WIT | the archive conformance case pages and extracts through it |
-| Plugins | Wasm worker that confines before starting Wasmtime and caps memory with a cgroup | `confinement.seccomp` reads true for the Wasm worker in the harness |
-| Platforms | macOS worker (`shm_open`, `SO_NOSIGPIPE`, Seatbelt or XPC) and Windows (`DuplicateHandle`, Job Object, restricted token) | the worker suite runs on those CI lanes |
-| Plugins | trust levels, manifest and hash enablement (PLAN §6.3): not built in this spike | an unsigned plugin starts disabled in the registry |
-| Release | repeat the tile and throughput runs on the idle §12 reference machines (5600G, M1) | numbers recorded per lane |
+Open work from this spike is tracked in GitHub issues:
+
+- PDFium document worker: #160.
+- Animated raster provider (third provider shape before ABI freeze): #163.
+- Pre-freeze `lt:format@1` WIT updates (`open-member`, error/deadline semantics, background worker restart), `lt_source::ByteSource` adapter, and seccomp/cgroup Wasm worker confinement: #174.
+- macOS and Windows native-worker transport and confinement: #175.
+- Plugin trust levels, manifest/hash enablement, signed index and SDK: #176.
+- Reference-machine (5600G, M1) measurements: #54.
 
 Repeat on every Wasmtime upgrade: compile time, cache-hit load, the per-tile
 and throughput tables, and the guest limit search. Wasmtime's component

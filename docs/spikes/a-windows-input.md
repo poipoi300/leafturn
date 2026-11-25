@@ -218,17 +218,16 @@ needs on Linux; accessibility and real-IME gaps are the open release blockers.
 
 ## Follow-ups
 
-| Owner | Item | Close when |
-| --- | --- | --- |
-| Spike A (next pass) | Run the manual plan on macOS, Windows, GNOME, KDE with fcitx5, ibus, Orca, NVDA, VoiceOver | each row has a result and an event log |
-| UI crates | Name Kit icon buttons through our skin; minimal reproduction of the lost-node bug | tree stays complete after redraws; CI asserts every control has a name (Kit `TestQueryExt`) |
-| Platform | Wayland image clipboard write; stale-serial handling for programmatic copy | `wl-paste --type image/png` returns the bytes |
-| Packaging | bit-reproducible build | two clean builds hash equal |
-| Layout | tab drag-out gesture | dropping a tab outside the window opens a floating window |
-| X11 | runtime scale updates; XDND drop test | scale changes follow `Xft.dpi` |
+Open work from this spike is tracked in GitHub issues:
+
+- Real-desktop manual checks on macOS, Windows, GNOME and KDE (fcitx5, ibus, Orca, NVDA, VoiceOver): #20, #50, #55.
+- Wayland image clipboard write and stale-serial handling: #154.
+- X11 runtime scale updates (`Xft.dpi`) and XDND drop verification: #155.
+- Tab drag-out gesture for floating windows: #164.
+- Bit-reproducible release builds: #183.
 
 **Repeat on every Kit upgrade:** all lane scenarios, the X11 XIM stand-in, the AT-SPI tree and
-unnamed-control counts, and the two clean builds.
+unnamed-control counts, and the two clean builds (#185).
 
 ## Manual test plan
 

@@ -4,9 +4,8 @@
 
 Can NeeView 46.3's behaviour and save data be turned into (a) a machine-checked parity ledger and
 (b) a correct, idempotent importer, and what does doing so say about identity and settings
-semantics before any panel work starts? The decision it informs is the "if it fails" clause of the
-spike F row in [PLAN §13](../../PLAN.md#13-roadmap): fix identity and settings semantics before
-panel work, and re-estimate script and alias coverage.
+semantics before any panel work starts? The decision it informs is whether to fix identity and
+settings semantics before panel work and re-estimate script and alias coverage.
 
 Spike F is not one of the A/B spikes, so there is no first-week Wayland CBZ/CBR result to record.
 
@@ -367,22 +366,13 @@ These are estimates from the counts above, not measurements.
 
 ## Follow-ups
 
-| Owner | Next step | Closes when |
-| --- | --- | --- |
-| Maintainer | Stand up the Windows VM of `docs/oracle/README.md` §2 and run its first-session checklist. | The ten open questions in `docs/oracle/README.md` §10 have recorded answers. |
-| `xtask` | Fixture generator and shot decoder specified in `docs/oracle/README.md` §3. | `fixtures/oracle/manifest.json` exists and a decoded shot round-trips a page ID, half and rotation. |
-| Maintainer | Capture the `spread-*`, `divide-*`, `rotate-*` traces, then `policy-*`, `history-*`, `import-backup-twice`. | Traces are under `oracle/traces/` and criterion 1 can be re-scored. |
-| Maintainer | Export one real 46.3 backup (consented, redacted) and run `cargo run -p xtask -- import-dry-run` on it. | Every value is staged or explained; the fixture `Format` build number and any shape the derived fixtures got wrong are corrected. Criterion 3 re-scored. |
-| `lt-catalog` | Turn the identity items of the decision into the SQLite schema: `book`, `history`, `bookmark`, tree row IDs with import keys, location resolution state, merge inside one transaction with rollback records. | The in-memory `Library` is replaced and the idempotency tests run against the database. |
-| `lt-settings` | Leafturn's own settings schema with a mapping from each `cfg.*` row; staged values that have no Leafturn meaning (Windows paths, Susie, WIC) become explicit declines. | The dry run's "staged" count splits into mapped and declined, with no silent third group. |
-| `lt-settings` | Conversions not implemented: panel layout renames, drag-action parameter changes, the pre-46 effect layers, pre-39 font sizes, external-app placeholders, pre-44 bookmark re-sort, and 43 of the 45 retired settings whose setter converts or drops the value (`Book.BookThumbnailFileName`, `Bookshelf.ExcludePattern`, `SlideShow.IsSlideShowByLoop` and others; `System.IsNaturalSortEnabled` and `Panels.IsVisibleItemsCount` are done). Each is reported today when its input is present. | Each has a step and a test, or a written decline in its ledger row. |
-| `xtask`, `lt-settings` | Generate the three drag-action parameter types into the importer schema; the importer checks them against a hand-written table (`DRAG_PARAMETERS`). | The table is gone and the schema test covers them. |
-| `lt-settings` | `Commands` entries under an unknown name are reported as unknown without checking their members, although NeeView deserialises every entry first; drag actions are checked first. More generally, drive "would NeeView load this file" from its converters and from reference traces, not from hand-written checks. | A file NeeView refuses is refused for the same reason, shown by a trace. |
-| `lt-settings` | Read backups through `lt-provider-zip` instead of the `zip` crate, now that `main` has it. | `zip` is no longer a dependency of `lt-settings`. |
-| `lt-settings` | Stage the context menu, search histories and Susie plugin list (reported as "not staged"). | They have records or written declines. |
-| `lt-command` | Command ID type carrying base, clone number and script reference; table mapping every `cmd.*` and `cmdalias.*` row to a Leafturn ID. | A test fails when an upstream name has no mapping (PLAN §8.3). |
-| `lt-script` | Smallest `nv` broker that can run one event script, then the sample-script conformance list. | Criterion 4 re-scored. |
-| Coordinator | Correct PLAN: clone names are `Name:N` (§3, §8.3); `Pagemark.json` is a pre-39 file 46.3 cannot read (§9); backups are `.nvzip`; history is saved newest first. | PLAN and the seed inventory agree with the ledger. |
+Open work from this spike is tracked in GitHub issues (Phase 1 command IDs, native settings, SQLite reading memory and oracle fixture tooling landed in #18, #23, #24, #25, #36 and #42):
+
+- Windows VM oracle checklist and trace capture / replay: #19, #80.
+- Converter-driven NeeView import fidelity: #6.
+- Expanded SQLite schema (bookmark tree, playlists, folder configs, location resolution, merge+rollback): #165.
+- Real 46.3 backup dry-run, per-field `BookSettingPolicy`, full `cfg.*` mapping/declines, replacing `zip` with `lt-provider-zip` in `lt-settings`, generating drag-action parameter schemas and staging/declining context menu, search histories and Susie list: #166.
+- Scripting runtime replacement and event broker: #9, #56.
 
 **Repeat on a Kit upgrade:** nothing. This spike does not touch GPUI Kit. **Repeat when the
 parity target moves off 46.3:** `ledger generate` against the new tag (the diff of the ledger is

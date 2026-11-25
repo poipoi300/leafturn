@@ -734,27 +734,14 @@ distribution channel is the per-channel rights review PLAN §11 already requires
 
 ### Proposals that need sign-off
 
-These follow from the report but nothing measured here settles them; `PLAN.md` is unchanged.
-
-- **§13 "ten nearby ≤ 1.4×".** Restate as "within one restart group"; across blocks the cost is the sum
-  of the blocks' prefixes. As written, P7 fails (9.2×) for both chosen backends.
-- **§7 RAR assumption.** "The unRAR licence restriction means RAR ships as a separable pack" is a fact
-  for the 7-Zip route. For libarchive the reader files carry BSD-2-Clause headers but name no
-  provenance, so whether RAR can travel in the archive pack is for the per-channel rights review PLAN §11
-  already requires; this report does not settle it.
-- **PLAN §13 "huge progressive or tiled sources" under spike C.** Not run here; they are image-decode
-  sources. Either spike B's fixtures own them, or this row stays open.
-- **The 40 ms RTT half of the distant-seek gate (§12)** and **successive-request cost against a kept
-  cursor (P8)** need a run on a throttled share and a cursor-keeping scenario respectively; today they
-  are arithmetic and design.
+Open budget and licensing decisions arising from these measurements (re-scoping the 1.4× solid-archive gate to one restart group and the RAR/libarchive provenance rights review) are tracked in #157.
 
 ### What this branch ships
 
 `lt-source` (positional `ByteSource`, window, counting, cancel, cursor), `lt-provider-zip`
 (end-record location, streaming directory iterator, budgeted index, verified members, name
 policies, test-archive builder), `lt_core::natural` and `lt_core::archive_name`, and
-`spikes/c-archives` (generators, adapters, scenarios, driver, summariser, .NET oracle). Decisions
-about PLAN text are proposals; `PLAN.md` is unchanged.
+`spikes/c-archives` (generators, adapters, scenarios, driver, summariser, .NET oracle).
 
 ## What is measured and what is assumed
 
@@ -782,15 +769,12 @@ about PLAN text are proposals; `PLAN.md` is unchanged.
 
 ## Follow-ups
 
-| Owner | Item | Closes when |
-| --- | --- | --- |
-| Spike F | Capture `StrCmpLogicalW` and NeeView's page order on Windows for the 35 `oracle-pending` corpus cases and for `zip-cd-reordered`, `names-*` and `names-duplicates` | each case is `captured` or the Rust comparer matches it; `corpus.json` statuses updated |
-| Phase 1 | Wire `lt-provider-zip` + `lt-source` into the book model: `ZipIndex` per root revision, the streaming iterator for the first screen, `NamePolicy` setting with `Auto` default | CBZ opens through `ByteSource` with the §12 index budget held in the book test |
-| Phase 2 | Archive worker: `sevenz-rust2` for 7z, reader-only libarchive for RAR/TAR/LZH, typed errors (including an encrypted-RAR-4 check before libarchive's `corrupt`), quota-charged spool, restart-group planner with a kept block cursor | the strategy above passes against `solid-1g`, `solid-1g-blocks` and a real RAR corpus, including P8 for successive requests |
-| Phase 2 | Verify `sevenz-rust2` on PPMd, bzip2, BCJ2 and AES-protected 7z, and enable the cargo features after a dependency review | a fixture per method reads correctly or falls back to libarchive |
-| Phase 2 | Spill-to-disk index pages for archives beyond ~1.15M entries | a 5M-entry ZIP stays under the budget |
-| Phase 2 | A recovery mode for ZIPs with a missing or lying directory via libarchive's streaming reader (libarchive opened 5 of 6 such files here) | the product decision on recovery is made |
-| Phase 1/2 | OS-cold NVMe, SMB and 40 ms RTT runs of `index`, `random-member` and `nested`, with directory prefetch, and a source that blocks, for the cancel gate | the §12 distant-seek and cancel gates are measured. Distant seek and blocked mount: [c-remote-zip.md](c-remote-zip.md) (simulated share; real SMB: #99; `index` and `nested` still open) |
-| Phase 2 | Fuzz `lt-provider-zip` (directory, extra fields, member readers) and the archive worker | PLAN §11 smoke fuzz job exists |
-| Every upgrade of `sevenz-rust2`, libarchive, `flate2` or the Rust toolchain | Re-run the matrix (`driver`) | numbers within 15 % or the report is updated |
-| Maintainer | Decide how this branch integrates (the PR route was blocked for this session) | branch merged or a PR opened |
+Open work from this spike is tracked in GitHub issues (Phase 1 ZIP/CBZ reader integration landed in #22 and simulated remote seeks in #34 / [c-remote-zip.md](c-remote-zip.md)):
+
+- Windows `StrCmpLogicalW` and archive-order oracle captures: #19, #80.
+- Real SMB / Windows remote ZIP measurements and cold 1M-entry directory handling: #99, #102.
+- 7z/CB7, full RAR/CBR, TAR/CBT, LZH, PPMd/bzip2/BCJ2/AES 7z and kept-cursor solid scheduling: #159.
+- Nested archives with ancestry budgets: #161.
+- Spill-to-disk index pages beyond ~1.15M entries and broken-directory ZIP recovery: #162.
+- Fuzzing `lt-provider-zip` and the archive worker: #184.
+- Re-run the `driver` matrix on every upgrade of `sevenz-rust2`, libarchive, `flate2` or the Rust toolchain.

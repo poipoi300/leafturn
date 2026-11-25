@@ -7,10 +7,9 @@ the findings from the pinned 46.3 source (`ref/NeeView`, commit `686a433`, fetch
 
 ## 1. Scope
 
-This serves the first clause of the spike F pass row in [PLAN §13](../../PLAN.md#13-roadmap):
-"Reference traces captured for odd/even spreads, divide, wide pages and rotation", and the trace
-replay in [PLAN §3](../../PLAN.md#3-parity-what-it-means-and-how-its-tracked) ("visible page IDs
-and halves, final settings, exported files, screenshots where pixels matter"). It defines:
+This serves the spike F oracle criterion ("Reference traces captured for odd/even spreads, divide,
+wide pages and rotation") and behavioural trace replay ("visible page IDs and halves, final
+settings, exported files, screenshots where pixels matter"), tracked in #19 and #80. It defines:
 
 - a disposable Windows VM and a hermetic way to launch NeeView 46.3 in it;
 - the synthetic books a trace runs against;
@@ -605,8 +604,7 @@ target version, in one reviewed change that lists every behavioural difference.
   playlists in the default profile folder.
 - The backup's default extension is `.nvzip`, and it never contains `Pagemark.json`
   (`NeeView/SaveData/Exporter.cs:20-59`).
-- There are five event scripts, as PLAN §8.6 says; the seed inventory
-  (`docs/council/grok-parity.md` §2.8) lists three.
+- There are five event scripts; the initial parity seed inventory listed three.
 - `History.json` is written newest first (`NeeView/BookHistory/BookHistoryCollection.cs:363`,
   `CreateMemento`), where the seed inventory §2.9 says newest last. `history-order-on-disk`
   settles it.

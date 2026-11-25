@@ -475,19 +475,11 @@ integrated GPU (Ryzen 5 5600G class).
 
 ## Follow-ups
 
-| Item | Owner | Close when |
-| --- | --- | --- |
-| Run the probe suite on macOS (M1) and Windows (4-core iGPU) | platform owners | C1–C9 measured on both; this report gains two lanes |
-| Exposure p95 at two 4K windows (177 ms) | renderer owner | an adaptive upload cap and decode allowance meet 150 ms at 4K in `churn-4k`. **Steady part met on Linux (#33):** through the reader on a real 24k × 16k TIFF the 8 MiB per-frame allowance was the limit; at 32 MiB, spent from a credit that refills with time and is shared by the windows, the 600 s 4K churn is p95 50 and 46 ms. **Still open:** the cold 4K fit view takes 0.9 s to reach full detail on the Radeon 610M (#103); macOS and Windows in #104. See [atlas-budget](../atlas-budget/README.md) |
-| RSS drifts about 1 MiB/min during churn | renderer owner | a 60-minute churn with GPUI tracing off shows a flat RSS, or a heap profile finds the source. **Measured on Linux (#33):** two one-hour churns with tracing off stay within about −50 / +60 MiB of their means after minute 10, with second-half slopes of +0.53 and −0.81 MiB/min, so bounded but not flat in sign; the tracing-buffer explanation was not tested; macOS and Windows in #104 |
-| RSS duplicates atlas-resident sprites, because `RenderImage` keeps its bytes | renderer owner | an upstream GPUI API that uploads from a callback or releases CPU bytes, or the budget split recorded in §4.4 |
-| The atlas filters in gamma space (`Bgra8Unorm`) | renderer owner | rung-2 refine is the quality path; or upstream an sRGB atlas option |
-| 16 MP "readable ≤ 350 ms" on the reference CPU | spike C | scaled or region JPEG decode measured; or a preview level ≥ 1024 px |
-| Full-resolution rung-2 or rung-3 frames exceed the 8 MiB upload cap | renderer owner | a separate allowance for compositor frames, measured at 1440p |
-| GPUI throttles inactive windows to 30 fps by default | UI owner | decide per window kind; the probe runs with the limit off |
-| Live level-1 seams use the checkerboard, which is flat at level 1 | renderer owner | the probe's `seams` scenario takes the scene pattern and `seams-live` reports level 1 at 125% and 150%. **Headless (#33):** `Pattern::Checker2px` is visible at level 1 and `seams.rs` and the reader test cover 125% and 150%; the live capture is still open |
-| CBZ/CBR on screen on Wayland in week one (template kill test) | Phase 1 owner | a CBZ and a CBR page drawn through this page element from spike C's providers |
-| Rerun on every Kit upgrade (PLAN §13) | release owner | `run-suite.sh`, the seam test and the mask characterisation test pass on the new pin |
+Open work from this spike is tracked in GitHub issues:
+
+- Run the probe suite on macOS (M1) and Windows (4-core iGPU) reference machines: #104 (Linux steady-state 4K churn and cold 4K reveal landed in #33 and #103; see [atlas-budget](../atlas-budget/README.md)).
+- `RenderImage` CPU RAM duplication, gamma vs linear-light atlas filtering, live level-1 `seams-live` capture, inactive-window throttling and compositor-frame upload allowances: #156.
+- Nightly GPUI Kit upgrade checks: #185.
 
 Repeat on a Kit upgrade:
 

@@ -1,7 +1,7 @@
 # RFC 0001 · Native reader settings
 
 Issue [#23](https://github.com/poipoi300/leafturn/issues/23) defines the first
-native settings format under [PLAN §§9 and 11](../../PLAN.md). A sparse file must
+native settings format. A sparse file must
 preserve the values that Continue uses after a restart, even when the configured
 defaults change.
 
@@ -237,10 +237,10 @@ value under its NeeView path without applying it:
 
 | Key | Why |
 | --- | --- |
-| `IsHidePageSlider` | Backs `cmd.ToggleHidePageSlider`, the auto-hiding slider that lies over the page and shows when the pointer reaches the bottom edge. The reader has no overlay chrome for it, and the command is a Phase 2 row |
-| `IsHidePageSliderInAutoHideMode` | Hides the slider when the window enters NeeView's auto-hide mode, which Leafturn has not built (`cfg.AutoHide.*`) |
-| `Opacity` | NeeView applies it to the background of chrome that lies over the page, not to a docked slider: the slider while `IsHidePageSlider` (or `IsHidePageSliderInAutoHideMode` in auto-hide mode) makes it overlay, and the overlay filmstrip and media bar. Leafturn's slider always docks, and its auto-hiding filmstrip waits with the rest of the overlay chrome |
-| `IsVisiblePlaylistMark` | Draws the playlist's marks along the track, and there are no playlists until Phase 2 |
+| `IsHidePageSlider` | Backs `cmd.ToggleHidePageSlider`, the auto-hiding slider that lies over the page and shows when the pointer reaches the bottom edge. Tracked in [#164](https://github.com/poipoi300/leafturn/issues/164) |
+| `IsHidePageSliderInAutoHideMode` | Hides the slider when the window enters NeeView's auto-hide mode (`cfg.AutoHide.*`). Tracked in [#164](https://github.com/poipoi300/leafturn/issues/164) |
+| `Opacity` | NeeView applies it to the background of chrome that lies over the page, not to a docked slider. Tracked with overlay chrome in [#164](https://github.com/poipoi300/leafturn/issues/164) |
+| `IsVisiblePlaylistMark` | Draws the playlist's marks along the track. Tracked with playlists in [#165](https://github.com/poipoi300/leafturn/issues/165) |
 
 The retired `IsHidePageSliderInFullscreen` is a retired key in
 `settings.toml`, and the importer forwards it to
@@ -294,7 +294,7 @@ profile, edits last for the session.
 ## Where the files live
 
 [#38](https://github.com/poipoi300/leafturn/issues/38) selects a profile when a
-launch names no file, as [PLAN §9](../../PLAN.md) lays out. The native profile
+launch names no file. The native profile
 keeps `settings.toml` in the user's configuration directory and
 `library.sqlite` in the data directory: `$XDG_CONFIG_HOME` and `$XDG_DATA_HOME`
 (`~/.config` and `~/.local/share`) in a `leafturn` directory on Linux,
