@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use lt_format_api::stream::{AudioFormat, BackendKind, ClockMaster, StreamCaps};
 use lt_format_host::stream::{
-    MediaSession, PcmSink, StreamError, StreamSource, StreamSpec, parse_cpu_list,
+    HostClock, MediaSession, PcmSink, StreamError, StreamSource, StreamSpec, parse_cpu_list,
 };
 use serde_json::json;
 
@@ -84,7 +84,8 @@ impl UiLoad {
 struct Shell {
     video: Entity<VideoView<Arc<MediaSession>>>,
     load: Option<UiLoad>,
-    started: Instant,
+    clock: Arc<dyn HostClock>,
+    origin: Duration,
     scroll: UniformListScrollHandle,
     panel_opens: Rc<RefCell<u64>>,
     panel_was_open: bool,
@@ -117,7 +118,7 @@ impl Render for Shell {
         let Some(load) = self.load else {
             return root;
         };
-        let elapsed = self.started.elapsed();
+        let elapsed = self.clock.elapsed().saturating_sub(self.origin);
         self.scroll
             .scroll_to_item(load.top_row(elapsed), ScrollStrategy::Top);
         let rows = load.rows;
@@ -522,13 +523,14 @@ pub struct MediaProbe {
     collector: FrameTimingCollector,
     panel_opens: Rc<RefCell<u64>>,
     sink: Box<dyn Write>,
-    started: Instant,
+    clock: Arc<dyn HostClock>,
+    origin: Duration,
     second: u64,
     last_present: Option<Instant>,
 }
 
 impl MediaProbe {
-    /// Opens the window.
+    /// Opens the window, pacing UI load and elapsed time with `session`'s clock.
     ///
     /// # Errors
     ///
@@ -539,9 +541,26 @@ impl MediaProbe {
         sink: Box<dyn Write>,
         cx: &mut App,
     ) -> gpui_kit::Result<Self> {
+        let clock = session.clock();
+        Self::open_with_clock(config, session, sink, clock, cx)
+    }
+
+    /// Opens the window using `clock` for UI load pacing and elapsed time.
+    ///
+    /// # Errors
+    ///
+    /// When the window cannot be opened.
+    pub fn open_with_clock(
+        config: &ProbeConfig,
+        session: Arc<MediaSession>,
+        sink: Box<dyn Write>,
+        clock: Arc<dyn HostClock>,
+        cx: &mut App,
+    ) -> gpui_kit::Result<Self> {
         let _ = gpui_kit::profiler::set_trace_enabled(true);
         let video_log = Rc::new(RefCell::new(VideoLog::default()));
         let panel_opens = Rc::new(RefCell::new(0));
+        let origin = clock.elapsed();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -560,12 +579,14 @@ impl MediaProbe {
         let feed = Arc::clone(&session);
         let log = Rc::clone(&video_log);
         let opens = Rc::clone(&panel_opens);
+        let shell_clock = Arc::clone(&clock);
         let handle = cx.open_window(options, move |_, cx| {
             let video = cx.new(|_| VideoView::new(feed, log));
             cx.new(|_| Shell {
                 video,
                 load,
-                started: Instant::now(),
+                clock: shell_clock,
+                origin,
                 scroll: UniformListScrollHandle::new(),
                 panel_opens: opens,
                 panel_was_open: false,
@@ -578,10 +599,17 @@ impl MediaProbe {
             collector: FrameTimingCollector::new(),
             panel_opens,
             sink,
-            started: Instant::now(),
+            clock,
+            origin,
             second: 0,
             last_present: None,
         })
+    }
+
+    /// Time elapsed since this probe opened according to its clock.
+    #[must_use]
+    pub fn elapsed(&self) -> Duration {
+        self.clock.elapsed().saturating_sub(self.origin)
     }
 
     /// Opens the probe and records every second until `config.seconds` have
@@ -602,7 +630,7 @@ impl MediaProbe {
             let outcome = loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let ticked = probe.tick();
-                if ticked.is_err() || probe.started.elapsed().as_secs_f64() >= seconds {
+                if ticked.is_err() || probe.elapsed().as_secs_f64() >= seconds {
                     break ticked;
                 }
             };
