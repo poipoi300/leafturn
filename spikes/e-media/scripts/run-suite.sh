@@ -10,12 +10,15 @@
 #
 # Runs pin the worker and the app to four cores with their SMT siblings
 # (`taskset -c 0-3,16-19`) to approximate PLAN §12's 4-core reference
-# machine, and repeat the heavy ones unpinned. The null sink must exist:
-#   pactl load-module module-null-sink sink_name=agent-test
+# machine, and repeat the heavy ones unpinned. Each windowed gate run
+# starts its own private PipeWire/PulseAudio server (exposing only the
+# `agent-test` null sink) so nothing touches the user's audio daemon.
 set -euo pipefail
 
 bin=$1 media=$2 out=$3 backends=${4:-"ffmpeg gstreamer mpv"}
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=private-audio.sh
+source "$here/private-audio.sh"
 amd=/dev/dri/renderD129
 cores=0-3,16-19
 worker=$bin/lt-media-worker
@@ -24,7 +27,16 @@ export EMEDIA=$bin/e-media ZED_DEVICE_ID=0x13c0
 
 ( while sleep 5; do printf '%s %s\n' "$(date +%s)" "$(cat /proc/loadavg)"; done ) >>"$out/loadavg.txt" &
 load_pid=$!
-trap 'kill $load_pid 2>/dev/null || true' EXIT
+record_pid=
+gate_audio=
+cleanup() {
+  [[ -n $record_pid ]] && kill "$record_pid" 2>/dev/null || true
+  [[ -n $record_pid ]] && wait "$record_pid" 2>/dev/null || true
+  private_audio_stop
+  [[ -n $gate_audio ]] && rm -rf "$gate_audio"
+  kill "$load_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 clip() { # name width height fps seconds gop
   [[ -e $media/$1.mp4 ]] && return
@@ -77,14 +89,22 @@ for backend in $backends; do
     done
   done
   # The gate: 1080p30 with audio for 10 minutes, a real window, the UI scrolling
-  # and the settings panel opening, with the sink's monitor recorded for A/V.
-  "$EMEDIA" avsync-record --source agent-test.monitor --out "$d/clicks.jsonl" --seconds 640 >"$d/avsync-record.json" &
+  # and the settings panel opening, with the private null sink's monitor recorded for A/V.
+  gate_audio=$(mktemp -d "${TMPDIR:-/tmp}/lte-audio.XXXXXX")
+  private_audio_start "$gate_audio" agent-test
+  env -i PATH="$PATH" HOME="$gate_audio/home" XDG_RUNTIME_DIR="$gate_audio" \
+    PIPEWIRE_RUNTIME_DIR="$gate_audio" PULSE_SERVER="$PRIVATE_AUDIO_PULSE_SERVER" \
+    "$EMEDIA" avsync-record --source agent-test.monitor --out "$d/clicks.jsonl" --seconds 640 >"$d/avsync-record.json" &
   record_pid=$!
-  "$here/headless-session.sh" "$amd" 2560x1440 "$d/gate" 60,300,590 -- \
+  PRIVATE_AUDIO_DIR="$gate_audio" "$here/headless-session.sh" "$amd" 2560x1440 "$d/gate" 60,300,590 -- \
     taskset -c "$cores" "$bin/lt-media-probe" "$d/gate/probe.jsonl" --worker "$worker" --backend "$backend" \
       --clip "$media/c1080.mp4" --box 1920x1080 --window 2560x1440 --seconds 600 $(sink "$backend") --ui-load \
       --cpus "$cores" $(clock "$backend") || echo "!! gate"
   wait "$record_pid" || echo "!! avsync-record"
+  record_pid=
+  private_audio_stop
+  rm -rf "$gate_audio"
+  gate_audio=
   "$EMEDIA" avsync-match --probe "$d/gate/probe.jsonl" --clicks "$d/clicks.jsonl" >"$d/avsync.json" || echo "!! avsync-match"
   "$EMEDIA" summarize "$d/gate/probe.jsonl" >"$d/gate/summary.json" || echo "!! summarize"
 done
