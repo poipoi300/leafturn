@@ -230,7 +230,9 @@ wp=$PRIVATE_AUDIO_WP_PID
 [[ $PRIVATE_AUDIO_PULSE_SERVER == "unix:{audio}/pulse/native" ]]
 [[ $PRIVATE_AUDIO_PULSE_SERVER != */run/user/* ]]
 env -i PATH="$PATH" HOME="{audio}/home" XDG_RUNTIME_DIR="{audio}" \
-  PULSE_SERVER="$PRIVATE_AUDIO_PULSE_SERVER" "{emedia}" check-sink --sink agent-test
+  PULSE_SERVER="$PRIVATE_AUDIO_PULSE_SERVER" \
+  ${{LLVM_PROFILE_FILE:+LLVM_PROFILE_FILE="$LLVM_PROFILE_FILE"}} \
+  "{emedia}" check-sink --sink agent-test
 private_audio_stop
 ! kill -0 "$pw" 2>/dev/null
 ! kill -0 "$wp" 2>/dev/null
