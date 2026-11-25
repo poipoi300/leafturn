@@ -23,7 +23,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px, transparent_black,
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
-use lt_core::{book_setting::ReadOrder, page_order::PageRequest};
+use lt_core::page_order::PageRequest;
 use lt_theme::{ColorToken, ReaderTheme};
 
 use super::{
@@ -89,11 +89,11 @@ pub(super) struct Strip {
 }
 
 impl Strip {
-    pub fn new(count: NonZeroUsize, pitch: f32, order: ReadOrder) -> Self {
+    pub fn new(count: NonZeroUsize, pitch: f32, reversed: bool) -> Self {
         Self {
             count: count.get(),
             pitch,
-            reversed: order == ReadOrder::RightToLeft,
+            reversed,
         }
     }
 
@@ -210,7 +210,7 @@ pub(super) struct Filmstrip {
     /// The viewport width at the last layout.
     width: f32,
     /// The ordinal kept in view: the first page of the frame on screen.
-    selected: usize,
+    pub(super) selected: usize,
     /// The ordinal under the keyboard cursor.
     cursor: usize,
     /// Bring this ordinal into view at the next layout.
@@ -240,6 +240,12 @@ impl Filmstrip {
             self.cursor = selected;
             self.reveal = Some(selected);
         }
+    }
+
+    /// Brings the page on screen back into view at the next layout, after the
+    /// strip has been mirrored.
+    pub fn reveal_selected(&mut self) {
+        self.reveal = Some(self.selected);
     }
 
     /// `FilmStrip.ImageWidth`, in logical pixels.
@@ -341,6 +347,7 @@ impl ReaderView {
     /// Whether the strip is on screen now.
     pub(super) fn filmstrip_shown(&self, window: &Window) -> bool {
         let in_use = self.page_slider.hovered
+            || self.page_slider.dragging()
             || self.filmstrip.focus.is_focused(window)
             || self.page_slider.focus.is_focused(window);
         self.page_list.listing.is_some() && self.filmstrip.shown(in_use)
@@ -365,8 +372,9 @@ impl ReaderView {
             && let Some(listing) = listing
             && let Some(count) = NonZeroUsize::new(listing.order().len())
         {
+            let reversed = self.slider_reversed();
             let strip = &mut self.filmstrip;
-            let layout = Strip::new(count, strip.cells.pitch(), self.transforms.book.read_order);
+            let layout = Strip::new(count, strip.cells.pitch(), reversed);
             let width = (width - 2.0 * BAR_PAD).max(0.0);
             strip.width = width;
             strip.offset = match strip.reveal.take() {
@@ -434,8 +442,9 @@ impl ReaderView {
         let Some(count) = NonZeroUsize::new(listing.order().len()) else {
             return;
         };
+        let reversed = self.slider_reversed();
         let strip = &mut self.filmstrip;
-        let layout = Strip::new(count, strip.cells.pitch(), self.transforms.book.read_order);
+        let layout = Strip::new(count, strip.cells.pitch(), reversed);
         let cursor = strip.cursor.min(count.get() - 1);
         // A page's worth of cells, at least one.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

@@ -389,6 +389,7 @@ impl ReaderLaunch {
             show_loading: self.settings.loading_page_visible,
             loading_style: self.settings.loading_style,
             film_strip: self.settings.film_strip,
+            slider: self.settings.slider,
             input: InputRouter::new(
                 InputSettings {
                     preset: self.keymap.base,
@@ -811,6 +812,101 @@ PageEndAction = "Loop"
         assert_eq!(saved.settings().background, BackgroundMode::White);
         // The file never held the window's current book values.
         assert_eq!(saved.settings().current_book.auto_rotate, AutoRotate::None);
+        // Quit as the app does, so the writer finishes before the test ends.
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
+    fn hiding_the_page_slider_is_saved_and_a_new_window_starts_hidden() {
+        use lt_command::Argument;
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("settings.toml");
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--settings".as_ref(),
+                settings.as_os_str(),
+                "book.cbz".as_ref(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
+        let mut app = gpui_kit::TestAppContext::single();
+        let first = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(source.clone(), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        let shown = |app: &mut gpui_kit::TestAppContext, window: WindowHandle<ReaderView>| {
+            app.update(|cx| window.read(cx).unwrap().window_state().slider_visible)
+        };
+        assert!(
+            shown(&mut app, first),
+            "NeeView shows the slider by default"
+        );
+
+        // `panel.page-slider.toggle` runs in the reader.
+        let toggle = CommandId::TogglePageSlider
+            .spec()
+            .invocation(Some(Argument::Toggle(ToggleMode::Toggle)))
+            .unwrap();
+        app.update_window(first.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        app.update(|cx| {
+            first
+                .update(cx, |reader, window, cx| {
+                    assert!(reader.dispatch_registered(toggle, window, cx));
+                })
+                .unwrap();
+        });
+        app.run_until_parked();
+        assert!(!shown(&mut app, first));
+
+        // The setting is saved, and nothing else changed in the file.
+        let saved = SettingsFile::new(&settings).load().unwrap();
+        assert!(!saved.settings().slider.is_enabled);
+        assert_eq!(
+            saved.settings().slider,
+            lt_settings::native::SliderSettings {
+                is_enabled: false,
+                ..Default::default()
+            }
+        );
+
+        // A window opened afterwards starts hidden, and so does the next
+        // book in a window that was already open.
+        let second =
+            app.update(|cx| super::super::open_window(source.clone(), launch.clone(), cx).unwrap());
+        app.run_until_parked();
+        assert!(!shown(&mut app, second));
+        app.update(|cx| launch.clone().replace(source.clone(), second, cx))
+            .unwrap();
+        app.run_until_parked();
+        assert!(!shown(&mut app, second));
+        // The window that hid it and the new one follow the same setting, so
+        // showing it in either shows it in both and saves the default again.
+        app.update(|cx| {
+            second
+                .update(cx, |reader, window, cx| {
+                    assert!(reader.dispatch_registered(toggle, window, cx));
+                })
+                .unwrap();
+        });
+        app.run_until_parked();
+        assert!(shown(&mut app, first) && shown(&mut app, second));
+        assert!(
+            SettingsFile::new(&settings)
+                .load()
+                .unwrap()
+                .settings()
+                .slider
+                .is_enabled
+        );
         // Quit as the app does, so the writer finishes before the test ends.
         app.update(|cx| cx.shutdown());
     }

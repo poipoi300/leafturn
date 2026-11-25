@@ -8,6 +8,7 @@ use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy},
     notice::ShowMessageStyle,
     reading::PageEndAction,
+    slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction},
     view_transform::TransformPreferences,
 };
 use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
@@ -45,6 +46,46 @@ pub struct NativeSettings {
     pub history: HistorySettings,
     /// The filmstrip's thumbnail size.
     pub film_strip: FilmStripSettings,
+    /// Whether the page slider is shown and how it behaves.
+    pub slider: SliderSettings,
+}
+
+/// NeeView's `Config.Slider`, narrowed to what the reader honours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderSettings {
+    /// `Slider.IsEnabled`: whether the slider is shown. The reader's
+    /// `panel.page-slider.toggle` changes and saves it.
+    pub is_enabled: bool,
+    /// `Slider.Thickness`: the height of the slider's track in logical
+    /// pixels, from 15 to 50. The bar and the thumb grow with it.
+    pub thickness: f64,
+    /// `Slider.SliderIndexLayout`: where the page number stands.
+    pub index_layout: SliderIndexLayout,
+    /// `Slider.SliderDirection`: which end of the track is the first page.
+    pub direction: SliderDirection,
+    /// `Slider.IsSyncPageMode`: whether dragging the thumb moves in whole
+    /// spreads while the book shows two pages.
+    pub is_sync_page_mode: bool,
+    /// `Slider.MouseWheelAction`: what the wheel does over the slider.
+    pub mouse_wheel_action: SliderMouseWheelAction,
+    /// `Slider.IsSliderLinkedFilmStrip`: while the filmstrip is shown, a drag
+    /// moves only the strip and the page changes when the pointer is let go.
+    pub is_linked_film_strip: bool,
+}
+
+impl Default for SliderSettings {
+    /// NeeView 46.3's `SliderConfig` initialiser.
+    fn default() -> Self {
+        Self {
+            is_enabled: true,
+            thickness: 25.0,
+            index_layout: SliderIndexLayout::default(),
+            direction: SliderDirection::default(),
+            is_sync_page_mode: false,
+            mouse_wheel_action: SliderMouseWheelAction::default(),
+            is_linked_film_strip: true,
+        }
+    }
 }
 
 /// NeeView's `Config.FilmStrip`, narrowed to what the reader honours.
@@ -94,6 +135,7 @@ impl Default for NativeSettings {
             loading_style: ShowMessageStyle::default(),
             history: HistorySettings::default(),
             film_strip: FilmStripSettings::default(),
+            slider: SliderSettings::default(),
         }
     }
 }

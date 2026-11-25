@@ -15,6 +15,7 @@ pub mod pyramid;
 pub mod read_guard;
 pub mod reading;
 pub mod residency;
+pub mod slider;
 pub mod spread;
 pub mod stretch;
 pub mod view_transform;

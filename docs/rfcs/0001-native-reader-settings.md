@@ -23,6 +23,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `Notice` | How that placeholder looks | `neeview-46.3-notice-config` |
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
+| `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -168,11 +169,88 @@ does. When a file names both keys, `ImageWidth` wins whatever their order. The
 writer never writes `ThumbnailSize`. The settings window lists `ImageWidth` on
 the View page in steps of 8 px, and an edit resizes every open strip. The
 filmstrip's visibility and auto-hide (`IsEnabled`, `IsHideFilmStrip`) are
-session state for now, like the page slider's, and every other `FilmStrip` key
+session state for now, and every other `FilmStrip` key
 is unknown to the native schema. The thumbnails themselves are made at NeeView's
 256 px and quality 80 and kept in a disposable cache in the profile's data
 directory (`thumbnails/thumbnails-v1.sqlite`, beside `library.sqlite`), never
 in an OS thumbnail store.
+
+[#126](https://github.com/poipoi300/leafturn/issues/126) adds the optional
+`Slider` table, which also keeps version 1 files readable. Its keys, types and
+baselines are NeeView 46.3's `SliderConfig` initialisers:
+
+| Key | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `IsEnabled` | boolean | `true` | Whether the page slider is shown |
+| `Thickness` | float, 15 to 50 | `25.0` | The height of the slider's track in logical pixels |
+| `SliderIndexLayout` | `None`, `Left`, `Right` | `Right` | Where the page number stands |
+| `SliderDirection` | `LeftToRight`, `RightToLeft`, `SyncBookReadDirection` | `SyncBookReadDirection` | Which end of the track is the first page |
+| `IsSyncPageMode` | boolean | `false` | Whether a drag moves in whole spreads while two pages show |
+| `MouseWheelAction` | `MovePage`, `CommandDependent` | `MovePage` | What the wheel does over the slider |
+| `IsSliderLinkedFilmStrip` | boolean | `true` | Whether, while the filmstrip is shown, a drag moves only the strip and the page changes when the pointer is let go |
+
+The spellings are case-sensitive. A `Thickness` outside 15 to 50 or not a
+number fails validation, where NeeView's setter clamps it. A `Slider` table
+written by the reader holds only the keys that differ, so a file that names
+nothing but its source reads as the defaults.
+
+`IsEnabled` is what `panel.page-slider.toggle` changes. The reader saves it
+when the command runs, as the toolbar saves the theme, so the next window opens
+as the last one left the slider and every open window follows. The other keys
+are edited in the settings window's Slider page, and every open reader applies
+an edit at once:
+
+- `Thickness` sizes the bar. The bar is `Thickness + 11` px tall, which is the
+  36 px it always was at the default, and the thumb scales with it
+  (`Thickness × 14 / 25`), so the default draws as it did.
+- `SliderIndexLayout` puts the "page / count" label before the track, after it
+  or nowhere.
+- `SliderDirection` is `PageSlider.UpdateIsSliderDirectionReversed`: the first
+  page is at the left end for `LeftToRight`, at the right end for
+  `RightToLeft`, and at the end the book starts reading from for
+  `SyncBookReadDirection`. The filmstrip takes the same direction, as
+  NeeView's does.
+- `IsSyncPageMode` is `PageSlider.GetFixedIndex`. It applies while the book
+  shows facing pages. A drag then moves in whole spreads from where the slider
+  stands: a request under two pages away stays, and a longer one rounds toward
+  the current page to an even distance. The first page, and the last page when
+  it stands alone, are reached as asked. With one page on screen the slider
+  first steps past it. NeeView's `Book.IsStaticWidePage` pair alignment is not
+  modelled, so it is never applied, as at upstream's default. The keyboard
+  moves a page at a time whatever the setting, since NeeView's slider takes
+  no keys.
+- `MouseWheelAction` is `PageSliderViewModel.MouseWheel`, over the whole bar.
+  `MovePage` turns one page per wheel notch, down for the next and up for the
+  previous, counting partial notches as the canvas wheel does.
+  `CommandDependent` does what the wheel does over the page. Either way the
+  bar takes the wheel.
+- `IsSliderLinkedFilmStrip` is `PageSlider.IsThumbnailLinked`. While the
+  filmstrip is enabled and the key is on, a press or drag on the track moves
+  the thumb and scrolls the strip but asks the reader for nothing. The page
+  changes when the pointer is let go, or when the window loses the pointer.
+  Without the filmstrip, or with the key off, each position asks for its page
+  at once, as before. The keyboard always moves at once.
+
+Four upstream keys have no native setting. Each is unknown to the native
+schema, so a file that names one fails validation, and the importer stages the
+value under its NeeView path without applying it:
+
+| Key | Why |
+| --- | --- |
+| `IsHidePageSlider` | Backs `cmd.ToggleHidePageSlider`, the auto-hiding slider that lies over the page and shows when the pointer reaches the bottom edge. The reader has no overlay chrome for it, and the command is a Phase 2 row |
+| `IsHidePageSliderInAutoHideMode` | Hides the slider when the window enters NeeView's auto-hide mode, which Leafturn has not built (`cfg.AutoHide.*`) |
+| `Opacity` | NeeView applies it to the background of chrome that lies over the page, not to a docked slider: the slider while `IsHidePageSlider` (or `IsHidePageSliderInAutoHideMode` in auto-hide mode) makes it overlay, and the overlay filmstrip and media bar. Leafturn's slider always docks, and its auto-hiding filmstrip waits with the rest of the overlay chrome |
+| `IsVisiblePlaylistMark` | Draws the playlist's marks along the track, and there are no playlists until Phase 2 |
+
+The retired `IsHidePageSliderInFullscreen` is a retired key in
+`settings.toml`, and the importer forwards it to
+`IsHidePageSliderInAutoHideMode` as NeeView does.
+
+The importer reads the section as `StagedSettings::slider()`. A missing key
+holds the default above. `Thickness` is taken as NeeView's setter takes it,
+clamped to 15 to 50 and rounded to five places. An enumeration member upstream
+would not know reads as the enumeration's zero member and is reported, as it is
+for every setting.
 
 At the settings boundary for opening a book, pass the resolved template, current
 values, optional remembered book values and the recursion hint to
@@ -203,8 +281,8 @@ path (NeeView's config path), or NeeView's key split into words
 (`Rotate Center`). An exact label or path ranks first.
 
 An edit is validated as a load would validate it, then applies to every open
-reader at once. Theme, canvas, `View`, `Performance` and `Notice` edits change
-the open readers. A colour is applied from its presets at once, and from its
+reader at once. Theme, canvas, `View`, `Performance`, `Notice`, `FilmStrip` and
+`Slider` edits change the open readers. A colour is applied from its presets at once, and from its
 typed `#RRGGBB` field on Enter or when the field loses focus. Book defaults and opening policies apply when the next book
 opens. A theme, canvas or placeholder edit replaces a session choice such as
 `--theme`, `--hide-page-loading` or safe mode. With

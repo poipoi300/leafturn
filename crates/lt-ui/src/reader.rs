@@ -108,6 +108,8 @@ pub struct ReaderOptions {
     pub input: InputRouter,
     /// The filmstrip's thumbnail size.
     pub film_strip: lt_settings::native::FilmStripSettings,
+    /// Whether the page slider shows and how it behaves.
+    pub slider: lt_settings::native::SliderSettings,
 }
 
 impl Default for ReaderOptions {
@@ -127,6 +129,7 @@ impl Default for ReaderOptions {
             input: InputRouter::new(InputSettings::default(), &Overrides::default())
                 .expect("NeeView's default shortcuts are triggers"),
             film_strip: lt_settings::native::FilmStripSettings::default(),
+            slider: lt_settings::native::SliderSettings::default(),
         }
     }
 }
@@ -1052,7 +1055,7 @@ impl ReaderView {
         cx.observe_window_activation(window, |view: &mut Self, window, cx| {
             if !window.is_window_active() {
                 view.input.reset();
-                view.end_drag(cx);
+                view.end_drag(window, cx);
             }
         })
         .detach();
@@ -1077,7 +1080,7 @@ impl ReaderView {
             sort_focus: cx.focus_handle().tab_stop(true),
             page_list: page_list::PageList::new(cx),
             history: history::HistoryPanel::new(cx),
-            page_slider: page_slider::PageSlider::new(cx),
+            page_slider: page_slider::PageSlider::new(options.slider, cx),
             filmstrip: filmstrip::Filmstrip::new(options.film_strip.image_width, cx),
             filmstrip_layout: None,
             thumbnails: thumbnails::Thumbnails::new(),
@@ -1186,6 +1189,7 @@ impl ReaderView {
                             .set_image_width(settings.film_strip.image_width);
                         cx.notify();
                     }
+                    "Slider" => view.apply_slider_settings(settings.slider, window, cx),
                     _ => {}
                 }
             },

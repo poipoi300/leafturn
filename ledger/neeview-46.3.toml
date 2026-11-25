@@ -1289,8 +1289,8 @@ source = "NeeView/Command/Commands/ToggleVisiblePageSliderCommand.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "Toggle slider: Toggle visible / hide of the slider. The command shows, hides or toggles the slider, reports its checked state to the registry and returns the keyboard to the page when it hides a focused slider. Its state is not saved yet (#126). The Windows reference replay remains pending."
-tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions"]
+expected = "Toggle slider: Toggle visible / hide of the slider. The command shows, hides or toggles the slider, reports its checked state to the registry and returns the keyboard to the page when it hides a focused slider. As NeeView's command sets `Slider.IsEnabled`, so does this one: the reader saves it, every open reader follows it, and the next window or book starts as it was left. The Windows reference replay remains pending."
+tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions", "test:lt-ui::the_page_slider_toggle_is_saved_and_every_reader_follows_it", "test:lt-app::hiding_the_page_slider_is_saved_and_a_new_window_starts_hidden"]
 
 [rows.defaults]
 group = "Window"
@@ -9975,18 +9975,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+expected = "`Config.Slider.IsEnabled` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Native `settings.toml` keeps `Slider.IsEnabled` sparsely (default true) and the settings window edits it. `panel.page-slider.toggle` saves it as NeeView's command does, every open reader follows, and a new window or book starts as it was left. The UserSetting.json import reads it into the native settings, and a script `Config` map (#9) remains."
+tests = ["test:lt-settings::native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings", "test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely", "test:lt-ui::the_page_slider_toggle_is_saved_and_every_reader_follows_it", "test:lt-app::hiding_the_page_slider_is_saved_and_a_new_window_starts_hidden"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.IsHidePageSlider"
@@ -9994,7 +9993,7 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsHidePageSlider` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
+expected = "`Config.Slider.IsHidePageSlider` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. Deferred to Phase 2. It backs `cmd.ToggleHidePageSlider`, the auto-hiding slider that lies over the page and shows when the pointer reaches the bottom edge, and the reader has no overlay chrome for it. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
 tests = []
 
 [rows.defaults]
@@ -10013,7 +10012,7 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsHidePageSliderInAutoHideMode` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Slider.IsHidePageSliderInAutoHideMode` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Deferred to Phase 2. It hides the slider when the window enters NeeView's auto-hide mode (`cfg.AutoHide.*`), which Leafturn has not built. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
 tests = []
 
 [rows.defaults]
@@ -10032,7 +10031,7 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsVisiblePlaylistMark` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
+expected = "`Config.Slider.IsVisiblePlaylistMark` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. Deferred to Phase 2. It shows the playlist's marks along the track, and Leafturn has no playlists yet. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
 tests = []
 
 [rows.defaults]
@@ -10051,18 +10050,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.Thickness` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `25.0`."
-tests = []
+expected = "`Config.Slider.Thickness` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `25.0`. Native `settings.toml` keeps `Slider.Thickness` sparsely (default 25, 15 to 50, which NeeView's setter clamps to and validation refuses outside of) and the settings window steps it by 1 px. The bar is `Thickness + 11` px tall and the thumb is `Thickness × 14 / 25` px across, so the default draws as before, and a change resizes every open slider and the canvas above it. The import clamps and rounds as the setter does."
+tests = ["test:lt-settings::native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings", "test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely", "test:lt-ui::thickness_sizes_the_bar_and_the_default_draws_as_before"]
 
 [rows.defaults]
 default = 25.0
 type = "double"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.Opacity"
@@ -10070,7 +10068,7 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.Opacity` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`."
+expected = "`Config.Slider.Opacity` (double) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `1.0`. Deferred to Phase 2. NeeView applies it to the background of chrome that lies over the page, not to a docked slider (`PageSliderView.IsBackgroundOpacityEnabled`): the slider while `IsHidePageSlider` or auto-hide mode makes it overlay, and the overlay filmstrip and media bar. Leafturn's slider always docks, so the key would change nothing there, and its auto-hiding filmstrip waits with the rest of the overlay chrome. Native `settings.toml` does not name it, so a file that does fails validation, and the importer stages the value under its NeeView path without applying it."
 tests = []
 
 [rows.defaults]
@@ -10089,18 +10087,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.SliderIndexLayout` (SliderIndexLayout) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Right`."
-tests = []
+expected = "`Config.Slider.SliderIndexLayout` (SliderIndexLayout) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `Right`. `None`, `Left` and `Right` hide the page number or put it before or after the track, live in every open reader. Leafturn's label is read-only text, where NeeView's is an editable box that jumps when a number is typed."
+tests = ["test:lt-settings::native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings", "test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely", "test:lt-ui::the_index_layout_places_or_removes_the_page_number"]
 
 [rows.defaults]
 default = "Right"
 type = "SliderIndexLayout"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.SliderDirection"
@@ -10108,18 +10105,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.SliderDirection` (SliderDirection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `SyncBookReadDirection`."
-tests = []
+expected = "`Config.Slider.SliderDirection` (SliderDirection) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `SyncBookReadDirection`. `LeftToRight`, `RightToLeft` and `SyncBookReadDirection` put the first page at the left end, the right end or the end the book starts reading from, as `PageSlider.UpdateIsSliderDirectionReversed` does, live in every open reader. The filmstrip takes the same direction, as NeeView's does, and the arrow keys on the track follow the screen."
+tests = ["test:lt-settings::native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings", "test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely", "test:lt-core::the_direction_follows_the_book_only_when_it_is_synced", "test:lt-ui::the_direction_setting_decides_which_end_is_the_first_page", "test:lt-ui::the_strip_follows_the_slider_direction_rather_than_the_read_order"]
 
 [rows.defaults]
 default = "SyncBookReadDirection"
 type = "SliderDirection"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.IsSliderLinkedFilmStrip"
@@ -10127,18 +10123,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsSliderLinkedFilmStrip` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`."
-tests = []
+expected = "`Config.Slider.IsSliderLinkedFilmStrip` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `true`. While the filmstrip is enabled and the key is on, a press or drag on the track moves the thumb and the strip but asks the reader for nothing, and the page changes when the pointer is let go (or the window loses it), as `PageSlider.IsThumbnailLinked` decides. Otherwise each position asks for its page at once, as before. The keyboard always moves at once."
+tests = ["test:lt-settings::native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings", "test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely", "test:lt-ui::a_linked_filmstrip_holds_the_page_until_the_pointer_is_let_go"]
 
 [rows.defaults]
 default = true
 type = "bool"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.IsSyncPageMode"
@@ -10146,18 +10141,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsSyncPageMode` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`."
-tests = []
+expected = "`Config.Slider.IsSyncPageMode` (bool) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `false`. While facing pages show, a drag moves in whole spreads from where the slider stands, as `PageSlider.GetFixedIndex` computes it: a request under two pages away stays, a longer one rounds toward the current page to an even distance, and the first page and a last page that stands alone are reached as asked. NeeView's pair alignment under `Book.IsStaticWidePage` is not modelled, which leaves it off as upstream's default does. The keyboard moves a page at a time, since NeeView's slider takes no keys."
+tests = ["test:lt-settings::native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings", "test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely", "test:lt-core::a_synced_slider_moves_in_whole_spreads_toward_the_request", "test:lt-core::a_lone_page_on_screen_first_steps_past_itself", "test:lt-core::the_end_page_that_stands_alone_is_taken_as_it_is", "test:lt-ui::syncing_to_the_page_mode_moves_a_drag_in_whole_spreads"]
 
 [rows.defaults]
 default = false
 type = "bool"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.MouseWheelAction"
@@ -10165,18 +10159,17 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.MouseWheelAction` (SliderMouseWheelAction) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `MovePage`."
-tests = []
+expected = "`Config.Slider.MouseWheelAction` (SliderMouseWheelAction) round-trips through UserSetting.json, the settings UI and `nv.Config`; upstream default `MovePage`. Over the whole bar, `MovePage` turns one page per notch, down for the next and up for the previous, counting partial notches as the canvas wheel does, and `CommandDependent` does what the wheel does over the page. Either way the bar takes the wheel, as NeeView's does."
+tests = ["test:lt-settings::native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings", "test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely", "test:lt-ui::the_wheel_over_the_bar_turns_pages_or_does_what_it_does_over_the_page"]
 
 [rows.defaults]
 default = "MovePage"
 type = "SliderMouseWheelAction"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.Slider.IsHidePageSliderInFullscreen"
@@ -10184,8 +10177,8 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-layout"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "`Config.Slider.IsHidePageSliderInFullscreen` is an obsolete key that import still accepts and maps to `IsHidePageSliderInAutoHideMode`."
-tests = []
+expected = "`Config.Slider.IsHidePageSliderInFullscreen` is an obsolete key that import still accepts and maps to `IsHidePageSliderInAutoHideMode`. The importer forwards a version-37 profile's value to `IsHidePageSliderInAutoHideMode` as NeeView does, and `settings.toml` names it a retired key."
+tests = ["test:lt-settings::the_slider_section_is_staged_and_read_as_native_slider_settings", "test:lt-settings::native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings"]
 
 [rows.defaults]
 alternative = "IsHidePageSliderInAutoHideMode"
@@ -10195,10 +10188,9 @@ since = 38
 type = "bool"
 
 [rows.status]
-input_accepted = false
+input_accepted = true
 behaviour_matches = false
 verified_on_platform = []
-pending = "phase-2"
 
 [[rows]]
 id = "cfg.FilmStrip.IsEnabled"
@@ -25828,8 +25820,8 @@ source = "NeeView/Config/FilmStripConfig.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "A strip of neighbouring page thumbnails along the main view that follows the current page and opens the page that is clicked. Hidden by default, as `FilmStrip.IsEnabled` is, so the reader's screenshots are unchanged. When shown, the strip docks above the page slider and builds only the cells its viewport meets plus one either side, so it asks for those thumbnails alone; cells scrolled away withdraw their requests and a late reply is dropped. Cells are keyed by occurrence, so repeated names stay apart, and a right-to-left book mirrors the strip as the default `SyncBookReadDirection` does. The strip keeps the first page of the frame in view, marks the pages on screen and labels each cell with its name and page. Left and Right follow the screen, Home and End the book, Enter and Space jump through `page.jump`, Escape returns to the page, and a click jumps and leaves the keyboard on the page. A thumbnail that cannot be made shows the page number in a frame. The page slider previews the thumbnail under the pointer or the thumb from the same entry without moving the reader. The wheel scrolls the strip rather than following `MouseWheelAction`, and `IsVisibleNumber`, `IsSelectedCenter`, `IsDetailPopupEnabled`, `IsVisiblePlaylistMark` and the slider link (`Slider.IsSliderLinkedFilmStrip`) are pending, as is the Windows reference replay."
-tests = ["test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order", "test:lt-ui::slider_and_filmstrip_share_the_thumbnail_for_an_occurrence", "test:lt-ui::filmstrip_colours_come_from_theme_tokens_and_meet_wcag", "test:lt-app::book_thumbnails_are_private_cached_and_keyed_by_occurrence", "test:lt-format-host::a_page_reader_reads_its_own_generation_in_any_order"]
+expected = "A strip of neighbouring page thumbnails along the main view that follows the current page and opens the page that is clicked. Hidden by default, as `FilmStrip.IsEnabled` is, so the reader's screenshots are unchanged. When shown, the strip docks above the page slider and builds only the cells its viewport meets plus one either side, so it asks for those thumbnails alone; cells scrolled away withdraw their requests and a late reply is dropped. Cells are keyed by occurrence, so repeated names stay apart, and a right-to-left book mirrors the strip as the default `SyncBookReadDirection` does. The strip keeps the first page of the frame in view, marks the pages on screen and labels each cell with its name and page. Left and Right follow the screen, Home and End the book, Enter and Space jump through `page.jump`, Escape returns to the page, and a click jumps and leaves the keyboard on the page. A thumbnail that cannot be made shows the page number in a frame. The page slider previews the thumbnail under the pointer or the thumb from the same entry without moving the reader. The strip runs in the slider's direction (`Slider.SliderDirection`) and, while it is enabled, `Slider.IsSliderLinkedFilmStrip` holds the page back during a slider drag until the pointer is let go. The wheel scrolls the strip rather than following `MouseWheelAction`, and `IsVisibleNumber`, `IsSelectedCenter`, `IsDetailPopupEnabled` and `IsVisiblePlaylistMark` are pending, as is the Windows reference replay."
+tests = ["test:lt-ui::filmstrip_requests_visible_thumbnails_and_keeps_selection_in_reading_order", "test:lt-ui::slider_and_filmstrip_share_the_thumbnail_for_an_occurrence", "test:lt-ui::the_strip_follows_the_slider_direction_rather_than_the_read_order", "test:lt-ui::a_linked_filmstrip_holds_the_page_until_the_pointer_is_let_go", "test:lt-ui::filmstrip_colours_come_from_theme_tokens_and_meet_wcag", "test:lt-app::book_thumbnails_are_private_cached_and_keyed_by_occurrence", "test:lt-format-host::a_page_reader_reads_its_own_generation_in_any_order"]
 
 [rows.defaults]
 side_panel = false
@@ -25863,8 +25855,8 @@ source = "NeeView/Config/SliderConfig.cs"
 tier = "P1"
 owner = "lt-ui"
 platforms = ["wayland", "x11", "macos", "windows"]
-expected = "The page slider scrubs through the open book and shows the page number according to its index layout. The slider is a bar below the canvas, shown by default as `Slider.IsEnabled` is, with the page number at its right as the default `SliderIndexLayout` places it. It follows the default `SyncBookReadDirection`, so a right-to-left book starts at the right end, and it stands on the first page of a spread as NeeView's slider value does. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`; the thumb shows the page asked for while the canvas keeps its last frame. The remaining `Slider` settings (#126) and the Windows reference replay are pending."
-tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions", "test:lt-ui::rapid_page_scrubbing_publishes_only_the_committed_revision", "test:lt-ui::page_slider_colours_come_from_theme_tokens_and_meet_wcag"]
+expected = "The page slider scrubs through the open book and shows the page number according to its index layout. The slider is a bar below the canvas, shown by default as `Slider.IsEnabled` is, with the page number at its right as the default `SliderIndexLayout` places it. It follows the default `SyncBookReadDirection`, so a right-to-left book starts at the right end, and it stands on the first page of a spread as NeeView's slider value does. A press, a drag and the keys jump through `page.jump`, `page.first` and `page.last`; the thumb shows the page asked for while the canvas keeps its last frame. The `Slider` settings (#126) shape it live in every open reader: visibility, thickness, the page number's place, the direction, the spread step, the wheel and the filmstrip link, each on its own row. `IsHidePageSlider`, `IsHidePageSliderInAutoHideMode`, `Opacity` and `IsVisiblePlaylistMark` wait for the overlay slider, the window auto-hide mode and playlists. The Windows reference replay is pending."
+tests = ["test:lt-ui::page_slider_maps_endpoints_and_jumps_in_both_reading_directions", "test:lt-ui::rapid_page_scrubbing_publishes_only_the_committed_revision", "test:lt-ui::page_slider_colours_come_from_theme_tokens_and_meet_wcag", "test:lt-ui::thickness_sizes_the_bar_and_the_default_draws_as_before", "test:lt-ui::slider_edits_apply_live_to_every_reader_and_save_sparsely"]
 
 [rows.defaults]
 side_panel = false
