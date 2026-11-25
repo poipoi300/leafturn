@@ -12,13 +12,16 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, px, size};
-use lt_format_api::stream::{BackendKind, ClockMaster, StreamCaps};
-use lt_format_host::stream::testing::{Script, scripted_worker};
-use lt_format_host::stream::{MediaSession, StreamSource, StreamSpec};
+use lt_format_api::stream::{BackendKind, ClockMaster, SLOTS, StreamCaps};
+use lt_format_host::stream::testing::{Script, VirtualClock, scripted_worker};
+use lt_format_host::stream::{HostClock, MediaSession, StreamSource, StreamSpec};
 use lt_ui::media_probe::{MediaProbe, ProbeConfig, UiLoad};
 use lt_ui::video::{FrameFeed, Picture, VideoLog, VideoView};
 
-fn session(frames: u32) -> (Arc<MediaSession>, JoinHandle<()>) {
+const DRAW_STEP: Duration = Duration::from_millis(12);
+const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn session(frames: u32) -> (Arc<MediaSession>, Arc<VirtualClock>, JoinHandle<()>) {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let worker = scripted_worker(theirs, Script::new(frames));
     let caps = StreamCaps {
@@ -31,16 +34,52 @@ fn session(frames: u32) -> (Arc<MediaSession>, JoinHandle<()>) {
     };
     let source = StreamSource::from_span(tempfile::tempfile().unwrap(), 0, 0, None).unwrap();
     let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
-    let session = MediaSession::attach(&spec, ours, &source, caps, None).unwrap();
-    (Arc::new(session), worker)
+    let clock = Arc::new(VirtualClock::new());
+    let session = MediaSession::attach_with_clock(
+        &spec,
+        ours,
+        &source,
+        caps,
+        None,
+        Arc::clone(&clock) as Arc<dyn HostClock>,
+    )
+    .unwrap();
+    (Arc::new(session), clock, worker)
 }
 
-fn draw(cx: &mut HeadlessAppContext, window: gpui_kit::AnyWindowHandle, frames: usize) {
+/// Waits until the scripted worker has filled every free arena slot (up to
+/// `total_frames`) so advancing virtual time never races the worker thread.
+fn wait_worker_slots(session: &MediaSession, total_frames: u32) {
+    let (scheduler, _) = session.stats();
+    let consumed = scheduler.presented + scheduler.late_dropped;
+    let wanted = (consumed + u64::from(SLOTS)).min(u64::from(total_frames));
+    assert!(
+        session.wait_frames_received(wanted, WORKER_TIMEOUT),
+        "worker did not deliver frame {wanted} in time (error: {:?}, stats: {:?})",
+        session.error(),
+        session.stats(),
+    );
+}
+
+fn draw_once(cx: &mut HeadlessAppContext, window: gpui_kit::AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn draw_paced(
+    cx: &mut HeadlessAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    session: &MediaSession,
+    clock: &VirtualClock,
+    total_frames: u32,
+    frames: usize,
+    step: Duration,
+) {
     for _ in 0..frames {
-        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-            .unwrap();
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(12));
+        wait_worker_slots(session, total_frames);
+        draw_once(cx, window);
+        clock.advance(step);
     }
 }
 
@@ -60,8 +99,8 @@ impl Write for Shared {
 
 #[test]
 fn the_video_view_shows_each_due_picture_once_and_times_what_it_costs() {
-    let (session, worker) = session(30);
-    session.play().unwrap();
+    let total_frames = 30;
+    let (session, clock, worker) = session(total_frames);
     let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
     let log = Rc::new(RefCell::new(VideoLog::default()));
     let shown_log = Rc::clone(&log);
@@ -71,11 +110,21 @@ fn the_video_view_shows_each_due_picture_once_and_times_what_it_costs() {
             cx.new(|_| VideoView::new(view_session, shown_log))
         })
         .unwrap();
-    draw(&mut cx, window.into(), 40);
+    session.play().unwrap();
+    draw_paced(
+        &mut cx,
+        window.into(),
+        &session,
+        &clock,
+        total_frames,
+        40,
+        DRAW_STEP,
+    );
     let log = log.borrow();
     assert!(log.renders >= 40);
     let counters: Vec<u32> = log.shown.iter().filter_map(|s| s.counter).collect();
     assert!(counters.len() >= 5, "{counters:?}");
+    assert_eq!(counters[0], 0);
     assert!(
         counters.windows(2).all(|pair| pair[0] < pair[1]),
         "{counters:?}"
@@ -150,7 +199,9 @@ fn rows_padded_past_the_picture_width_are_repacked_and_a_cue_renders() {
             cx.new(|_| VideoView::new(Feed(RefCell::new(Some(vec![255; 40]))), shown))
         })
         .unwrap();
-    draw(&mut cx, window.into(), 4);
+    for _ in 0..4 {
+        draw_once(&mut cx, window.into());
+    }
     let log = log.borrow();
     assert_eq!(log.shown.len(), 1);
     assert_eq!(log.shown[0].bytes, 4 * 2 * 4);
@@ -174,10 +225,28 @@ fn open_probe(
         .unwrap()
 }
 
+fn open_probe_with_clock(
+    cx: &mut HeadlessAppContext,
+    session: &Arc<MediaSession>,
+    out: &Shared,
+    ui_load: Option<UiLoad>,
+    clock: Arc<dyn HostClock>,
+) -> MediaProbe {
+    let config = ProbeConfig {
+        window: (640.0, 360.0),
+        seconds: 1.0,
+        ui_load,
+    };
+    let session = Arc::clone(session);
+    let sink = Box::new(out.clone());
+    cx.update(|app| MediaProbe::open_with_clock(&config, session, sink, clock, app))
+        .unwrap()
+}
+
 #[test]
 fn the_probe_window_records_a_line_per_second_under_ui_load() {
-    let (session, worker) = session(60);
-    session.play().unwrap();
+    let total_frames = 60;
+    let (session, clock, worker) = session(total_frames);
     let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
     let out = Shared::default();
     let load = UiLoad {
@@ -186,8 +255,24 @@ fn the_probe_window_records_a_line_per_second_under_ui_load() {
         panel_every: Duration::from_millis(100),
         panel_open_for: Duration::from_millis(60),
     };
-    let mut probe = open_probe(&mut cx, &session, &out, Some(load));
-    draw(&mut cx, probe.window(), 30);
+    let mut probe = open_probe_with_clock(
+        &mut cx,
+        &session,
+        &out,
+        Some(load),
+        Arc::clone(&clock) as Arc<dyn HostClock>,
+    );
+    session.play().unwrap();
+    draw_paced(
+        &mut cx,
+        probe.window(),
+        &session,
+        &clock,
+        total_frames,
+        30,
+        DRAW_STEP,
+    );
+    assert_eq!(probe.elapsed(), DRAW_STEP * 30);
     probe.tick().unwrap();
     let text = String::from_utf8(out.0.borrow().clone()).unwrap();
     let record: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
@@ -205,15 +290,91 @@ fn the_probe_window_records_a_line_per_second_under_ui_load() {
 
 #[test]
 fn a_probe_without_ui_load_still_plays() {
-    let (session, worker) = session(20);
-    session.play().unwrap();
+    let total_frames = 20;
+    let (session, clock, worker) = session(total_frames);
     let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
     let out = Shared::default();
     let mut probe = open_probe(&mut cx, &session, &out, None);
-    draw(&mut cx, probe.window(), 20);
+    session.play().unwrap();
+    draw_paced(
+        &mut cx,
+        probe.window(),
+        &session,
+        &clock,
+        total_frames,
+        20,
+        DRAW_STEP,
+    );
     probe.tick().unwrap();
-    assert!(!out.0.borrow().is_empty());
+    let text = String::from_utf8(out.0.borrow().clone()).unwrap();
+    assert!(!text.is_empty());
+    let record: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(record["missing"], 0);
+    assert!(record["shown"].as_u64().unwrap() >= 3, "{record}");
     drop(probe);
+    drop(cx);
+    drop(session);
+    worker.join().unwrap();
+}
+
+#[test]
+fn advancing_the_virtual_clock_past_a_due_frame_reports_missing_frames() {
+    let total_frames = 20;
+    let (session, clock, worker) = session(total_frames);
+    let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+    let out = Shared::default();
+    let mut probe = open_probe_with_clock(
+        &mut cx,
+        &session,
+        &out,
+        None,
+        Arc::clone(&clock) as Arc<dyn HostClock>,
+    );
+    session.play().unwrap();
+    // Show frame 0 at t = 0.
+    wait_worker_slots(&session, total_frames);
+    draw_once(&mut cx, probe.window());
+    // Wait until frames 1, 2, 3 are queued, then jump past frame 1 (33.3 ms) to 80 ms.
+    wait_worker_slots(&session, total_frames);
+    clock.advance(Duration::from_millis(80));
+    draw_once(&mut cx, probe.window());
+    probe.tick().unwrap();
+    let text = String::from_utf8(out.0.borrow().clone()).unwrap();
+    let record: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(record["shown"], 2, "{record}");
+    assert_eq!(record["missing"], 1, "{record}");
+    assert_eq!(record["late_dropped"], 1, "{record}");
+    assert_eq!(record["counters"], serde_json::json!([0, 2]), "{record}");
+    drop(probe);
+    drop(cx);
+    drop(session);
+    worker.join().unwrap();
+}
+
+#[test]
+fn advancing_the_virtual_clock_past_frame_zero_drops_the_flash_frame() {
+    let total_frames = 10;
+    let (session, clock, worker) = session(total_frames);
+    let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+    let log = Rc::new(RefCell::new(VideoLog::default()));
+    let shown_log = Rc::clone(&log);
+    let view_session = Arc::clone(&session);
+    let window = cx
+        .open_window(size(px(640.0), px(360.0)), move |_, cx| {
+            cx.new(|_| VideoView::new(view_session, shown_log))
+        })
+        .unwrap();
+    session.play().unwrap();
+    wait_worker_slots(&session, total_frames);
+    // Jump past frame 0 (pts 0) so frame 1 (pts 33.3 ms) is already due.
+    clock.advance(Duration::from_millis(40));
+    draw_once(&mut cx, window.into());
+    let log = log.borrow();
+    assert_eq!(log.shown.len(), 1);
+    assert_eq!(log.shown[0].counter, Some(1));
+    assert!(!log.shown[0].flash);
+    assert_eq!(session.stats().0.late_dropped, 1);
+    drop(log);
     drop(cx);
     drop(session);
     worker.join().unwrap();
