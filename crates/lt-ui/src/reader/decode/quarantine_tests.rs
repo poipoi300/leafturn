@@ -341,7 +341,10 @@ fn retries_leave_at_most_the_capped_number_of_workers_stuck_on_a_mount() {
     // until then and never starts a worker.
     let fresh = Mount::answering();
     let mut recovered = false;
-    for epoch in 10..110 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut epoch = 9;
+    while Instant::now() < deadline {
+        epoch += 1;
         client.submit(epoch, true, vec![fetch(page(&fresh, 0, MOUNT))]);
         let reply = next(&mut app, &client);
         if reply.value.is_ok() {

@@ -26,6 +26,7 @@ use crate::reader::{
 
 const PAGES: usize = 5;
 /// PLAN §8.4: the palette opens in under 30 ms with the whole roster.
+/// `.config/nextest.toml` runs this test alone so parallel tests do not skew it.
 const OPEN_BUDGET: Duration = Duration::from_millis(30);
 
 /// The application side of the palette, recording what it is asked to run.

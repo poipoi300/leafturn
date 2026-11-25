@@ -1,0 +1,11 @@
+# Wall-clock latency budget tests run alone so parallel workspace tests
+# (archive fixtures, media workers) cannot inflate their measurements.
+
+[test-groups.wall-clock-budget]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(lt-ui) & test(=reader::palette::tests::palette_restores_focus_without_dispatching_viewer_bindings_while_typing)'
+priority = 100
+test-group = "wall-clock-budget"
+threads-required = "num-test-threads"
