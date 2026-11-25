@@ -20,7 +20,7 @@ use lt_theme::{BackgroundMode, ColorToken, ReaderTheme, ThemeType};
 
 use super::{KeymapEdited, SettingEdited, SettingsModel};
 use crate::reader::{
-    ReaderView,
+    ReaderView, composition,
     page_list::RowColors,
     theme::{alpha, built_in_theme, is_dark, paint},
 };
@@ -207,12 +207,22 @@ impl SettingsWindow {
             })
             .collect();
         let mut subscriptions = vec![
-            cx.subscribe(&search, |view, search, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let query = search.read(cx).value().to_string();
-                    view.set_query(&query, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &search,
+                window,
+                |view, search, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let query = search.read(cx).value().to_string();
+                        view.set_query(&query, cx);
+                    }
+                    // Focus left the field mid-composition: the preedit is
+                    // dropped, and the query stays what was accepted.
+                    InputEvent::Blur => {
+                        composition::cancel(search, window, cx);
+                    }
+                    _ => {}
+                },
+            ),
             // Edits from readers, such as the toolbar theme, show here. A
             // theme edit restyles the window even after its reader is gone.
             cx.subscribe_in(
@@ -249,11 +259,23 @@ impl SettingsWindow {
                 window,
                 move |view, field, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        // A preedit is not part of the colour.
+                        composition::cancel(field, window, cx);
                         view.commit_colour(setting, field, window, cx);
                     }
                 },
             ));
         }
+        // While an input method composes in the field that has the keyboard,
+        // it owns every key.
+        let typing: Vec<_> = std::iter::once(search.clone())
+            .chain(hex.iter().flatten().cloned())
+            .collect();
+        subscriptions.push(composition::intercept(
+            window.window_handle(),
+            move |_, _| typing.clone(),
+            cx,
+        ));
         let theme = reader.read(cx).appearance.theme.clone();
         style_search(&theme, cx);
         let mut view = Self {
@@ -474,7 +496,21 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// Whether the field that has the keyboard has an input-method
+    /// composition open. The keys are the engine's then.
+    fn composing(&self, window: &mut Window, cx: &mut App) -> bool {
+        std::iter::once(&self.search)
+            .chain(self.hex.iter().flatten())
+            .any(|field| {
+                field.read(cx).focus_handle(cx).is_focused(window)
+                    && composition::composing(field, window, cx)
+            })
+    }
+
     fn capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composing(window, cx) {
+            return;
+        }
         // A binding being recorded takes every key, and Escape cancels it.
         if self.record_key(event, window, cx) {
             cx.stop_propagation();

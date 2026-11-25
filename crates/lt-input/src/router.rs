@@ -29,6 +29,18 @@ pub enum Context {
     /// or a list filter. It owns typing and navigation, and viewer bindings
     /// never fire.
     TextInput,
+    /// A text field with an open input-method composition. The input method
+    /// owns the keyboard, the mouse and the wheel: no binding fires, not even
+    /// an application command, and an Alt chord is left to the engine whether
+    /// or not access keys are on.
+    Composing,
+}
+
+impl Context {
+    /// Whether a text field, composing or not, owns the event.
+    pub const fn in_text(self) -> bool {
+        matches!(self, Self::TextInput | Self::Composing)
+    }
 }
 
 /// What the router needs to know about the moment of an event.
@@ -127,6 +139,11 @@ impl InputRouter {
     /// A key went down, or repeated.
     pub fn key(&mut self, scene: Scene, chord: Chord, repeat: bool) -> Outcome {
         let binding = self.keymap.lookup(&Trigger::Key(chord));
+        if scene.context == Context::Composing {
+            // Escape, Enter, Space, the arrows and Backspace belong to the
+            // engine's candidate window while it composes.
+            return Outcome::Captured;
+        }
         if scene.context == Context::TextInput {
             return match binding {
                 // Only application commands, on a chord that is not typing or
@@ -170,7 +187,7 @@ impl InputRouter {
         modifiers: Modifiers,
         click_count: usize,
     ) -> Outcome {
-        if scene.context == Context::TextInput {
+        if scene.context.in_text() {
             return Outcome::Captured;
         }
         let Some(trigger) = self.mouse.press(button, at, modifiers, click_count) else {
@@ -185,7 +202,7 @@ impl InputRouter {
 
     /// A button came up over the page.
     pub fn release(&mut self, scene: Scene, button: Button, modifiers: Modifiers) -> Outcome {
-        if scene.context == Context::TextInput {
+        if scene.context.in_text() {
             self.mouse.release_elsewhere(button);
             return Outcome::Captured;
         }
@@ -225,7 +242,7 @@ impl InputRouter {
         horizontal: bool,
         units: f64,
     ) -> Outcome {
-        if scene.context == Context::TextInput {
+        if scene.context.in_text() {
             return Outcome::Captured;
         }
         let direction = match (horizontal, units > 0.0) {

@@ -34,7 +34,7 @@ use lt_theme::{BackgroundMode, ColorToken};
 
 use self::search::{Ask, Field, Hit};
 use super::{
-    ReaderView, TOOLBAR_HEIGHT,
+    ReaderView, TOOLBAR_HEIGHT, composition,
     page_list::RowColors,
     theme::{alpha, paint},
 };
@@ -193,6 +193,8 @@ struct Session {
 /// The palette's field, its subscription and the open session, if any.
 pub(super) struct Palette {
     field: Option<(Entity<InputState>, Subscription)>,
+    /// Keeps keys from the field's editing actions while it composes.
+    guard: Option<Subscription>,
     session: Option<Session>,
     scroll: UniformListScrollHandle,
 }
@@ -201,6 +203,7 @@ impl Palette {
     pub fn new() -> Self {
         Self {
             field: None,
+            guard: None,
             session: None,
             scroll: UniformListScrollHandle::new(),
         }
@@ -397,14 +400,26 @@ impl ReaderView {
             let changes = cx.subscribe_in(
                 &field,
                 window,
-                |reader, field, event: &InputEvent, _, cx| {
-                    if matches!(event, InputEvent::Change) {
+                |reader, field, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
                         let text = field.read(cx).value().to_string();
                         reader.palette_typed(text, cx);
                     }
+                    // Focus left the field mid-composition: the preedit was
+                    // never accepted and must not outlive the focus.
+                    InputEvent::Blur => {
+                        composition::cancel(field, window, cx);
+                    }
+                    _ => {}
                 },
             );
             self.track_text_input(field.read(cx).focus_handle(cx));
+            let guarded = field.clone();
+            self.palette.guard = Some(composition::intercept(
+                window.window_handle(),
+                move |_, _| vec![guarded.clone()],
+                cx,
+            ));
             self.palette.field = Some((field, changes));
         }
         super::settings::style_search(&self.appearance.theme, cx);
@@ -478,6 +493,8 @@ impl ReaderView {
             return;
         }
         session.cursor = index;
+        // A click ends the composition, as a change of focus does.
+        composition::cancel(self.palette.field(), window, cx);
         self.choose(window, cx);
     }
 
@@ -494,6 +511,7 @@ impl ReaderView {
             return;
         };
         let field = self.palette.field().clone();
+        composition::cancel(&field, window, cx);
         field.update(cx, |field, cx| field.set_value(label, window, cx));
         self.submit_prompt(window, cx);
     }
@@ -503,6 +521,7 @@ impl ReaderView {
         let Some(session) = self.palette.session.take() else {
             return;
         };
+        composition::cancel(self.palette.field(), window, cx);
         session
             .previous
             .unwrap_or_else(|| self.focus.clone())
@@ -598,6 +617,16 @@ impl ReaderView {
         } else if event.keystroke.key == "tab" {
             cx.stop_propagation();
         }
+    }
+
+    /// Whether the open palette's field has an input-method composition open.
+    pub(super) fn palette_composing(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.palette.session.is_some()
+            && self
+                .palette
+                .field
+                .as_ref()
+                .is_some_and(|(field, _)| composition::composing(field, window, cx))
     }
 
     /// What the field's navigation keys do in the palette. The field turns

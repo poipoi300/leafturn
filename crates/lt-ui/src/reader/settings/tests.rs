@@ -1,8 +1,8 @@
 use std::{fs, path::Path};
 
 use gpui_kit::{
-    Element as _, KeyUpEvent, Keystroke, MouseButton, Role, TestApp, TestAppWindow, Toggled,
-    WindowHandle, point, px,
+    Context, Element as _, Entity, EntityInputHandler as _, KeyUpEvent, Keystroke, MouseButton,
+    Role, TestApp, TestAppWindow, Toggled, WindowHandle, point, px,
 };
 use lt_command::{Argument, Background, CommandId};
 use lt_core::{book_setting::PageMode, view_transform::TransformCenter};
@@ -23,6 +23,7 @@ use crate::reader::{
         chrome_contrast::{BUILT_INS, contrast, over, theme},
     },
 };
+use gpui_kit::component::input::InputState;
 
 fn reader(app: &mut TestApp, options: ReaderOptions) -> TestAppWindow<ReaderView> {
     app.open_window(move |window, cx| {
@@ -1371,4 +1372,181 @@ fn shortcuts_page_names_its_controls_and_cancels_cleanly() {
     window.update(|view, window, _| {
         assert!(view.tabs[Section::Shortcuts.index()].is_focused(window));
     });
+}
+
+/// What the window system's input method asks of a field of the settings
+/// window, as GPUI's platform input handler forwards it.
+fn ime(
+    app: &mut TestApp,
+    window: &mut TestAppWindow<SettingsWindow>,
+    field: impl FnOnce(&SettingsWindow) -> Entity<InputState>,
+    call: impl FnOnce(&mut InputState, &mut gpui_kit::Window, &mut Context<InputState>),
+) {
+    window.update(|view, window, cx| {
+        let field = field(view);
+        field.update(cx, |field, cx| call(field, window, cx));
+    });
+    app.run_until_parked();
+    window.draw();
+}
+
+fn search_field(view: &SettingsWindow) -> Entity<InputState> {
+    view.search.clone()
+}
+
+fn marked(window: &mut TestAppWindow<SettingsWindow>) -> Option<std::ops::Range<usize>> {
+    window.update(|view, window, cx| {
+        let field = view.search.clone();
+        field.update(cx, |field, cx| field.marked_text_range(window, cx))
+    })
+}
+
+fn typed(window: &TestAppWindow<SettingsWindow>) -> String {
+    window.read(|view, cx| view.search.read(cx).value().to_string())
+}
+
+#[test]
+fn search_composition_commits_once_and_escape_cancels_without_clearing_or_closing() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    search(&mut window, "canvas");
+    let windows = app.windows().len();
+    let query = |window: &TestAppWindow<SettingsWindow>| window.read(|view, _| view.query.clone());
+    let page = window.read(|view, _| view.page());
+    assert_eq!(query(&window), "canvas");
+
+    // The preedit is marked in the field, and the search stays what was
+    // accepted. The keys the engine reads leave the window as it is.
+    ime(&mut app, &mut window, search_field, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
+    });
+    assert_eq!(
+        (typed(&window), marked(&mut window)),
+        ("canvasにほ".into(), Some(6..8))
+    );
+    assert_eq!(query(&window), "canvas");
+    for key in [
+        "enter",
+        "down",
+        "tab",
+        "secondary-f",
+        "backspace",
+        "delete",
+        "left",
+        "right",
+        "home",
+        "end",
+        "secondary-a",
+        "secondary-z",
+    ] {
+        window.simulate_keystroke(key);
+        window.draw();
+    }
+    assert_eq!(
+        (typed(&window), marked(&mut window)),
+        ("canvasにほ".into(), Some(6..8))
+    );
+    assert_eq!(app.windows().len(), windows);
+    assert_eq!(window.read(|view, _| view.page()), page);
+
+    // Escape cancels the preedit and neither clears the search nor closes.
+    window.simulate_keystroke("escape");
+    window.draw();
+    assert_eq!(
+        (typed(&window), marked(&mut window)),
+        ("canvas".into(), None)
+    );
+    assert_eq!(query(&window), "canvas");
+    assert_eq!(app.windows().len(), windows);
+
+    // The commit lands once and is what the window searches for.
+    ime(&mut app, &mut window, search_field, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+    });
+    ime(&mut app, &mut window, search_field, |field, window, cx| {
+        field.replace_text_in_range(None, "日本", window, cx);
+    });
+    assert_eq!(
+        (typed(&window), marked(&mut window)),
+        ("canvas日本".into(), None)
+    );
+    assert_eq!(query(&window), "canvas日本");
+
+    // With nothing marked Escape clears the search, as before.
+    window.simulate_keystroke("escape");
+    assert_eq!(
+        (typed(&window), query(&window)),
+        (String::new(), String::new())
+    );
+    assert_eq!(app.windows().len(), windows);
+}
+
+#[test]
+fn a_colour_field_commits_the_accepted_text_when_focus_leaves_mid_composition() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    window.draw();
+    let path = "Background.BlackColor";
+    type_colour(&mut window, path, "1c1814");
+    let hex = |view: &SettingsWindow| view.hex[index(setting(path))].clone().unwrap();
+    ime(&mut app, &mut window, hex, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "か", None, window, cx);
+    });
+    assert_eq!(field(&window, path), "1c1814か");
+    // Focus moves on, as Tab or a click would move it: the preedit is not
+    // part of the colour, so it is not an error and not in the field.
+    window.update(|view, window, cx| {
+        view.search
+            .update(cx, |search, cx| search.focus(window, cx))
+    });
+    app.run_until_parked();
+    window.draw();
+    window.read(|view, _| assert_eq!(view.error, None));
+    assert_eq!(field(&window, path), "#1C1814");
+}
+
+#[test]
+fn leaving_the_search_mid_composition_drops_the_preedit_and_a_colour_escape_cancels_it() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    search(&mut window, "canvas");
+    ime(&mut app, &mut window, search_field, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "か", None, window, cx);
+    });
+    // The keyboard moves to a page tab: the preedit goes with the focus.
+    window.update(|view, window, cx| {
+        let tab = view.tabs[view.section.index()].clone();
+        tab.focus(window, cx);
+    });
+    app.run_until_parked();
+    window.draw();
+    assert_eq!(
+        (typed(&window), marked(&mut window)),
+        ("canvas".into(), None)
+    );
+
+    // In a colour field Escape cancels the preedit, and Enter waits.
+    let path = "Background.BlackColor";
+    type_colour(&mut window, path, "1c1814");
+    let hex = |view: &SettingsWindow| view.hex[index(setting(path))].clone().unwrap();
+    for key in ["escape", "enter"] {
+        ime(&mut app, &mut window, hex, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "か", None, window, cx);
+        });
+        window.simulate_keystroke(key);
+        window.draw();
+        window.read(|view, _| assert_eq!(view.error, None, "{key}"));
+        if key == "escape" {
+            assert_eq!(field(&window, path), "1c1814");
+        } else {
+            assert_eq!(
+                field(&window, path),
+                "1c1814か",
+                "Enter belongs to the engine"
+            );
+        }
+    }
 }
