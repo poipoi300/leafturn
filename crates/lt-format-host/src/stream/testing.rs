@@ -6,7 +6,9 @@
 //! a seek, under the seek's generation.
 
 use std::os::unix::net::UnixStream;
+use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{
@@ -14,6 +16,37 @@ use lt_format_api::stream::{
     StreamWorker, pattern,
 };
 use lt_format_api::transport::Channel;
+
+use crate::stream::HostClock;
+
+/// A manual [`HostClock`] that only moves when a test advances it.
+#[derive(Debug, Default)]
+pub struct VirtualClock {
+    now: Mutex<Duration>,
+}
+
+impl VirtualClock {
+    /// Starts at zero.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            now: Mutex::new(Duration::ZERO),
+        }
+    }
+
+    /// Moves the clock forward by `delta` and returns the new reading.
+    pub fn advance(&self, delta: Duration) -> Duration {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = now.saturating_add(delta);
+        *now
+    }
+}
+
+impl HostClock for VirtualClock {
+    fn elapsed(&self) -> Duration {
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// What the scripted worker plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,5 +301,18 @@ mod tests {
         assert_eq!(script.index_at(script.pts_us(1289) - 1), 1288);
         drop(session);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn virtual_clock_only_moves_when_advanced_and_saturates() {
+        let clock = VirtualClock::default();
+        assert_eq!(clock.elapsed(), Duration::ZERO);
+        assert_eq!(
+            clock.advance(Duration::from_millis(12)),
+            Duration::from_millis(12)
+        );
+        assert_eq!(clock.elapsed(), Duration::from_millis(12));
+        assert_eq!(clock.advance(Duration::MAX), Duration::MAX);
+        assert_eq!(clock.elapsed(), Duration::MAX);
     }
 }
