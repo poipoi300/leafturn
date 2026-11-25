@@ -333,8 +333,29 @@ impl BookEdit {
         })
     }
 
+    /// Whether `book`'s current page mode allows this edit, reading the mode
+    /// requirement declared on the command in `lt-command`.
+    fn allowed(self, book: &BookSetting) -> bool {
+        let id = match self {
+            Self::PageMode(None) => CommandId::TogglePageMode,
+            Self::PageMode(Some(PageMode::SinglePage)) => CommandId::SetSinglePage,
+            Self::PageMode(Some(PageMode::WidePage)) => CommandId::SetFacingPages,
+            Self::ReadOrder(None) => CommandId::ToggleReadOrder,
+            Self::ReadOrder(Some(_)) => CommandId::SetReadOrder,
+            Self::WidePage(_) => CommandId::ToggleWidePages,
+            Self::DividePage(_) => CommandId::ToggleDividePages,
+        };
+        match id.spec().availability {
+            lt_command::Availability::PageMode(required) => book.page_mode == required,
+            _ => true,
+        }
+    }
+
     /// Applies the edit and says whether it changed anything.
     fn apply(self, book: &mut BookSetting) -> bool {
+        if !self.allowed(book) {
+            return false;
+        }
         fn toggled(mode: ToggleMode, value: bool) -> bool {
             match mode {
                 ToggleMode::Toggle => !value,
@@ -1407,8 +1428,13 @@ impl ReaderView {
         if self.frame.is_none() {
             return false;
         }
-        if self.completed_intent == self.intent && !edit.apply(&mut self.transforms.book.clone()) {
-            return true;
+        if self.completed_intent == self.intent {
+            if !edit.allowed(&self.transforms.book) {
+                return false;
+            }
+            if !edit.apply(&mut self.transforms.book.clone()) {
+                return true;
+            }
         }
         self.queue_navigation(Command::Book(edit), window, cx)
     }
