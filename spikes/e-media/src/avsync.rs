@@ -186,10 +186,21 @@ pub mod pulse {
         ///
         /// The server's error.
         pub fn open(source: &str) -> io::Result<Self> {
-            if source.is_empty() {
+            Self::open_on(None, source)
+        }
+
+        /// Opens `source` against `server` (or the default server when `None`)
+        /// as 48 kHz stereo with a 10 ms fragment.
+        ///
+        /// # Errors
+        ///
+        /// `InvalidInput` when `source` or `server` is empty, and the server's
+        /// error otherwise.
+        pub fn open_on(server: Option<&str>, source: &str) -> io::Result<Self> {
+            if source.is_empty() || server == Some("") {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "capture needs a named source",
+                    "capture needs a named source and non-empty server",
                 ));
             }
             let spec = Spec {
@@ -205,7 +216,7 @@ pub mod pulse {
                 fragsize: 48_000 / 100 * 4,
             };
             Simple::new(
-                None,
+                server,
                 "leafturn avsync",
                 Direction::Record,
                 Some(source),
@@ -361,5 +372,9 @@ mod tests {
     fn capture_needs_a_named_source() {
         let error = pulse::PulseCapture::open("").err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let empty_server = pulse::PulseCapture::open_on(Some(""), "agent-test.monitor")
+            .err()
+            .unwrap();
+        assert_eq!(empty_server.kind(), io::ErrorKind::InvalidInput);
     }
 }
