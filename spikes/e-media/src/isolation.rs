@@ -63,24 +63,56 @@ pub struct SinkInfo {
     pub null: bool,
 }
 
+/// One named sink reported by `pactl --format=json list sinks`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sink {
+    /// The sink's index.
+    pub index: u64,
+    /// The sink's name.
+    pub name: String,
+    /// Whether it is a virtual null sink rather than a hardware device.
+    pub null: bool,
+}
+
+/// Parses `pactl --format=json list sinks`.
+///
+/// # Errors
+///
+/// A message when the text is not that JSON.
+pub fn parse_sinks(json: &str) -> Result<Vec<Sink>, String> {
+    let value: Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    let items = value.as_array().ok_or("sinks is not an array")?;
+    items
+        .iter()
+        .map(|sink| {
+            let factory = sink["properties"]["factory.name"].as_str();
+            let driver = sink["driver"].as_str().unwrap_or_default();
+            Ok(Sink {
+                index: sink["index"].as_u64().ok_or("sink without an index")?,
+                name: sink["name"]
+                    .as_str()
+                    .ok_or("sink without a name")?
+                    .to_owned(),
+                null: factory == Some("support.null-audio-sink")
+                    || driver.contains("module-null-sink"),
+            })
+        })
+        .collect()
+}
+
 /// Finds the sink named `name` in `pactl --format=json list sinks`.
 ///
 /// # Errors
 ///
 /// A message when the text is not that JSON or has no such sink.
 pub fn find_sink(json: &str, name: &str) -> Result<SinkInfo, String> {
-    let value: Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
-    let sink = value
-        .as_array()
-        .ok_or("sinks is not an array")?
-        .iter()
-        .find(|sink| sink["name"] == name)
+    let sink = parse_sinks(json)?
+        .into_iter()
+        .find(|sink| sink.name == name)
         .ok_or_else(|| format!("no sink named {name}"))?;
-    let factory = sink["properties"]["factory.name"].as_str();
-    let driver = sink["driver"].as_str().unwrap_or_default();
     Ok(SinkInfo {
-        index: sink["index"].as_u64().ok_or("sink without an index")?,
-        null: factory == Some("support.null-audio-sink") || driver.contains("module-null-sink"),
+        index: sink.index,
+        null: sink.null,
     })
 }
 
@@ -96,6 +128,27 @@ pub fn null_sink_index(json: &str, name: &str) -> Result<u64, String> {
     } else {
         Err(format!("sink {name} is not a null sink"))
     }
+}
+
+/// Verifies the server exposes only virtual null sinks and returns the index
+/// of `name` together with the total sink count.
+///
+/// # Errors
+///
+/// A message when any sink is not a null sink, or `name` is absent.
+pub fn isolated_null_sink_index(json: &str, name: &str) -> Result<(u64, usize), String> {
+    let sinks = parse_sinks(json)?;
+    if let Some(real) = sinks.iter().find(|sink| !sink.null) {
+        return Err(format!(
+            "audio server exposes non-null sink {}; expected a private server with only null sinks",
+            real.name
+        ));
+    }
+    let sink = sinks
+        .iter()
+        .find(|sink| sink.name == name)
+        .ok_or_else(|| format!("no sink named {name}"))?;
+    Ok((sink.index, sinks.len()))
 }
 
 /// Checks that every stream owned by one of `pids` plays to sink `expected`.
@@ -119,13 +172,30 @@ pub fn check(inputs: &[SinkInput], pids: &[u32], expected: u64) -> Result<usize,
     Ok(seen)
 }
 
-/// Runs `pactl` and returns its JSON output.
+/// Runs `pactl` against the default server and returns its JSON output.
 ///
 /// # Errors
 ///
 /// A message when `pactl` cannot run or fails.
 pub fn pactl(what: &str) -> Result<String, String> {
-    let output = std::process::Command::new("pactl")
+    pactl_on(None, what)
+}
+
+/// Runs `pactl` against `server` (or the default server when `None`) and
+/// returns its JSON output.
+///
+/// # Errors
+///
+/// A message when `pactl` cannot run or fails.
+pub fn pactl_on(server: Option<&str>, what: &str) -> Result<String, String> {
+    let mut command = std::process::Command::new("pactl");
+    if let Some(server) = server {
+        command
+            .env("PULSE_SERVER", server)
+            .env_remove("XDG_RUNTIME_DIR")
+            .args(["-s", server]);
+    }
+    let output = command
         .args(["--format=json", "list", what])
         .output()
         .map_err(|error| error.to_string())?;
@@ -189,11 +259,46 @@ mod tests {
                 .contains("missing")
         );
         assert!(find_sink(r#"[{"name": "x"}]"#, "x").is_err());
+        assert!(find_sink(r#"[{"index": 1}]"#, "x").is_err());
         assert!(find_sink("{}", "x").is_err());
         assert!(find_sink("nope", "x").is_err());
         assert!(parse_sink_inputs("nope").is_err());
         assert!(parse_sink_inputs("{}").is_err());
         assert!(parse_sink_inputs(r#"[{"sink": 1}]"#).is_err());
         assert!(parse_sink_inputs(r#"[{"index": 1}]"#).is_err());
+    }
+
+    #[test]
+    fn isolated_sink_check_rejects_any_server_exposing_a_hardware_sink() {
+        let mixed = r#"[
+          {"index": 1, "name": "alsa_output.pci", "driver": "PipeWire", "properties": {"factory.name": "api.alsa.pcm.sink"}},
+          {"index": 15630, "name": "agent-test", "driver": "PipeWire", "properties": {"factory.name": "support.null-audio-sink"}}
+        ]"#;
+        assert!(
+            isolated_null_sink_index(mixed, "agent-test")
+                .unwrap_err()
+                .contains("non-null sink alsa_output.pci")
+        );
+
+        let isolated = r#"[
+          {"index": 17, "name": "agent-test", "driver": "PipeWire", "properties": {"factory.name": "support.null-audio-sink"}}
+        ]"#;
+        assert_eq!(
+            isolated_null_sink_index(isolated, "agent-test"),
+            Ok((17, 1))
+        );
+        assert!(
+            isolated_null_sink_index(isolated, "missing")
+                .unwrap_err()
+                .contains("no sink named missing")
+        );
+        assert!(isolated_null_sink_index("[]", "agent-test").is_err());
+    }
+
+    #[test]
+    fn pactl_on_unreachable_private_socket_returns_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = format!("unix:{}", dir.path().join("unavailable").display());
+        assert!(pactl_on(Some(&addr), "sinks").is_err());
     }
 }

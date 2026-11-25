@@ -96,10 +96,14 @@ one stream, on `agent-test`, in every run). Nothing appeared on the user's scree
 The runs in `data/` predate two hardening steps added after review, which the script now applies: the sink
 must be a null sink (`e-media check-sink`: PipeWire's `support.null-audio-sink` or PulseAudio's
 `module-null-sink`; `agent-test` was confirmed to be one, and the first HDMI device refused), and the same
-check repeats every 2 s during the run and kills the command if a stream leaves the sink. **Residual risk**:
-a stream can reach a device for up to 2 s before that guard sees it, and `easyeffects_sink` is also a null
-sink that forwards to real hardware, so naming it would pass the null check; a private audio server for the
-run would close both and is a follow-up.
+check repeats every 2 s during the run and kills the command if a stream leaves the sink. A subsequent
+hardening pass (issue #12) replaced the ambient audio server with a private PipeWire/PulseAudio server
+started per run inside the test's own `XDG_RUNTIME_DIR` (`spikes/e-media/scripts/private-audio.sh` and
+`lt_format_host::stream::pulse::PrivateAudioServer`), loading zero hardware SPA libraries or D-Bus access
+and pairing it with a stateless, hardware-disabled policy-only WirePlumber profile so dynamic streams link
+only to the virtual `agent-test` sink; `e-media check-sink` and `check-audio` also reject any server that
+exposes a non-null sink, closing both the 2 s guard window and any forwarding-sink risk (requires
+`pipewire`, `wireplumber` and `pactl` on Linux).
 The check exists because **PipeWire plays a stream addressed to a missing sink on its default sink**, which
 was measured here with 0.2 s of silence: `PulseSink` therefore refuses a sink the server does not list.
 

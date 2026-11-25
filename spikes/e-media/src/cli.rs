@@ -77,6 +77,10 @@ impl Flags {
 /// `--backend`, `--clip` (with `--member NAME` when it is a ZIP), `--box WxH`,
 /// `--sink NAME|clocked|none`, `--cpus`, `--clock host|worker`, `--max-fps N`.
 fn session(flags: &Flags) -> Result<MediaSession, String> {
+    session_on(flags, None)
+}
+
+fn session_on(flags: &Flags, pulse_server: Option<&str>) -> Result<MediaSession, String> {
     let mut spec = StreamSpec::new(flags.require("worker")?.into(), flags.backend()?);
     spec.cpus = flags.cpus()?;
     let clip = PathBuf::from(flags.require("clip")?);
@@ -102,12 +106,18 @@ fn session(flags: &Flags) -> Result<MediaSession, String> {
             CaptureSink::new(AUDIO, Duration::from_millis(100)).0,
         )),
         name => {
-            isolation::pactl("sinks")
-                .and_then(|sinks| isolation::null_sink_index(&sinks, name))
+            isolation::pactl_on(pulse_server, "sinks")
+                .and_then(|sinks| isolation::isolated_null_sink_index(&sinks, name))
                 .map_err(|error| format!("audio sink {name}: {error}"))?;
             Some(Box::new(
-                PulseSink::open(name, "leafturn e-media", AUDIO, Duration::from_millis(100))
-                    .map_err(|error| format!("audio sink {name}: {error}"))?,
+                PulseSink::open_on(
+                    pulse_server,
+                    name,
+                    "leafturn e-media",
+                    AUDIO,
+                    Duration::from_millis(100),
+                )
+                .map_err(|error| format!("audio sink {name}: {error}"))?,
             ))
         }
     };
@@ -312,7 +322,7 @@ fn avsync_match(flags: &Flags) -> Result<serde_json::Value, String> {
 fn check_audio(flags: &Flags) -> Result<serde_json::Value, String> {
     let sink = flags.require("sink")?;
     let root: u32 = flags.number("pid", 0)?;
-    let sink_index = isolation::null_sink_index(&isolation::pactl("sinks")?, sink)?;
+    let (sink_index, _) = isolation::isolated_null_sink_index(&isolation::pactl("sinks")?, sink)?;
     let inputs = isolation::parse_sink_inputs(&isolation::pactl("sink-inputs")?)?;
     let pids = procstat::tree(root);
     let seen = isolation::check(&inputs, &pids, sink_index).map_err(|leak| leak.to_string())?;
@@ -321,8 +331,8 @@ fn check_audio(flags: &Flags) -> Result<serde_json::Value, String> {
 
 fn check_sink(flags: &Flags) -> Result<serde_json::Value, String> {
     let sink = flags.require("sink")?;
-    let index = isolation::null_sink_index(&isolation::pactl("sinks")?, sink)?;
-    Ok(json!({"null_sink": sink, "sink_index": index}))
+    let (index, count) = isolation::isolated_null_sink_index(&isolation::pactl("sinks")?, sink)?;
+    Ok(json!({"null_sink": sink, "sink_index": index, "sinks": count}))
 }
 
 fn summarize_command(files: &[String]) -> Result<serde_json::Value, String> {
@@ -571,15 +581,19 @@ mod tests {
                 clip.display()
             )
         };
+        let unreachable_audio = format!("unix:{}", dir.path().join("no-audio").display());
         for (extra, why) in [
             ("--box 12", "takes WxH"),
             ("--clock sun", "unknown clock"),
             ("--sink agent-test-does-not-exist", "audio sink"),
             ("", "spawn failed"),
         ] {
-            let error = session(&Flags::parse(&words(&line(extra))).unwrap())
-                .err()
-                .unwrap();
+            let error = session_on(
+                &Flags::parse(&words(&line(extra))).unwrap(),
+                Some(&unreachable_audio),
+            )
+            .err()
+            .unwrap();
             assert!(error.contains(why), "{extra}: {error}");
         }
         let missing = session(
