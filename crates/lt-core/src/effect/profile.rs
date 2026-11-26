@@ -8,6 +8,12 @@ use super::{Effect, EffectStack, EffectType, StackError};
 /// The id of the profile every collection keeps, which cannot be renamed or
 /// deleted.
 pub const DEFAULT_PROFILE_ID: i32 = 0;
+/// The most profiles a collection keeps. Upstream sets no limit; the panel
+/// lists every profile at once, and a settings file is untrusted input.
+pub const MAX_PROFILES: usize = 64;
+/// The largest id a new profile gets. Ids count up from 1 and start over
+/// here, as upstream's counter is kept modulo this value.
+const MAX_ID: i32 = 0xFFFF;
 /// The name a new profile starts from, before a number makes it unique
 /// (upstream's `Word.Profile` + " 1").
 const NEW_NAME: &str = "Profile 1";
@@ -44,7 +50,8 @@ impl EffectProfile {
 /// (`EffectProfileCollectionConfig`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectProfiles {
-    /// `IdCounter`: the last id handed out, modulo 65535.
+    /// `IdCounter`: the last id handed out, modulo 65535. A counter below 0
+    /// starts the ids over.
     pub id_counter: i32,
     /// `Profiles`, in the order they were made.
     pub profiles: Vec<EffectProfile>,
@@ -65,8 +72,12 @@ impl Default for EffectProfiles {
 pub enum ProfileError {
     /// A collection keeps at least one profile.
     Empty,
+    /// A collection keeps at most [`MAX_PROFILES`] profiles.
+    TooMany(usize),
     /// Two profiles share an id.
     DuplicateId(i32),
+    /// The default profile has no name of its own.
+    NamedDefault,
     /// A profile's effects are invalid.
     Stack {
         /// The profile's id.
@@ -80,7 +91,17 @@ impl fmt::Display for ProfileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("there must be at least one effect profile"),
+            Self::TooMany(count) => write!(
+                f,
+                "there are {count} effect profiles, and at most {MAX_PROFILES} are kept"
+            ),
             Self::DuplicateId(id) => write!(f, "two effect profiles have id {id}"),
+            Self::NamedDefault => {
+                write!(
+                    f,
+                    "the default effect profile (id {DEFAULT_PROFILE_ID}) has no name"
+                )
+            }
             Self::Stack { id, error } => write!(f, "effect profile {id}: {error}"),
         }
     }
@@ -89,8 +110,8 @@ impl fmt::Display for ProfileError {
 impl std::error::Error for ProfileError {}
 
 impl EffectProfiles {
-    /// Checks that there is a profile, that ids are unique and that every
-    /// stack is valid.
+    /// Checks that there is a profile and not too many, that ids are unique,
+    /// that the default profile has no name and that every stack is valid.
     ///
     /// # Errors
     ///
@@ -99,12 +120,18 @@ impl EffectProfiles {
         if self.profiles.is_empty() {
             return Err(ProfileError::Empty);
         }
+        if self.profiles.len() > MAX_PROFILES {
+            return Err(ProfileError::TooMany(self.profiles.len()));
+        }
         for (index, profile) in self.profiles.iter().enumerate() {
             if self.profiles[..index]
                 .iter()
                 .any(|other| other.id == profile.id)
             {
                 return Err(ProfileError::DuplicateId(profile.id));
+            }
+            if profile.id == DEFAULT_PROFILE_ID && !profile.name.is_empty() {
+                return Err(ProfileError::NamedDefault);
             }
             profile
                 .effects
@@ -143,9 +170,18 @@ impl EffectProfiles {
         &mut self.profiles[index]
     }
 
+    /// Whether there is room for another profile.
+    #[must_use]
+    pub fn can_create(&self) -> bool {
+        self.profiles.len() < MAX_PROFILES
+    }
+
     /// Adds a profile with default effects and a fresh name
-    /// (`CreateNew`). Returns its id.
-    pub fn create(&mut self) -> i32 {
+    /// (`CreateNew`). Returns its id, or `None` when the collection is full.
+    pub fn create(&mut self) -> Option<i32> {
+        if !self.can_create() {
+            return None;
+        }
         let id = self.unique_id();
         let name = self.unique_name(NEW_NAME);
         self.profiles.push(EffectProfile {
@@ -153,21 +189,24 @@ impl EffectProfiles {
             name,
             effects: EffectStack::default(),
         });
-        self.id_counter = id % 0xFFFF;
-        id
+        self.id_counter = id % MAX_ID;
+        Some(id)
     }
 
     /// Adds a copy of profile `source`'s effects under a name derived from
     /// its own (`Clone`). Returns the new id, or `None` when `source` does
-    /// not exist.
+    /// not exist or the collection is full.
     pub fn duplicate(&mut self, source: i32) -> Option<i32> {
+        if !self.can_create() {
+            return None;
+        }
         let original = self.get(source)?;
         let effects = original.effects.clone();
         let name = original.display_name().to_owned();
         let id = self.unique_id();
         let name = self.unique_name(&name);
         self.profiles.push(EffectProfile { id, name, effects });
-        self.id_counter = id % 0xFFFF;
+        self.id_counter = id % MAX_ID;
         Some(id)
     }
 
@@ -228,14 +267,19 @@ impl EffectProfiles {
             .iter()
             .position(|profile| profile.id == selected)?;
         let len = self.profiles.len().cast_signed();
-        let index = (index.cast_signed() + offset).rem_euclid(len);
+        // Reducing the offset first keeps the sum far from overflow.
+        let index = (index.cast_signed() + offset.rem_euclid(len)).rem_euclid(len);
         Some(self.profiles[index.cast_unsigned()].id)
     }
 
+    /// The first free id after the counter, from 1 to `MAX_ID`. A counter
+    /// below 0 starts from the beginning, and one past `MAX_ID` is reduced,
+    /// so a new profile never takes the default profile's id. There are
+    /// fewer profiles than ids, so one is free.
     fn unique_id(&self) -> i32 {
-        let mut id = self.id_counter;
+        let mut id = self.id_counter.max(0) % MAX_ID;
         loop {
-            id = id.wrapping_add(1);
+            id = id % MAX_ID + 1;
             if self.get(id).is_none() {
                 return id;
             }

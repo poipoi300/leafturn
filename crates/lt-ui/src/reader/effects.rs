@@ -396,6 +396,17 @@ pub(super) fn kind_label(kind: Option<EffectType>) -> &'static str {
     kind.map_or("None", EffectType::label)
 }
 
+/// The choices of a colour field's radio group: the 16 swatches, then the
+/// field's own colour when no swatch shows it.
+pub(super) fn palette(current: Option<Argb>) -> Vec<(String, Argb)> {
+    let custom = current.filter(|color| SWATCHES.iter().all(|(_, swatch)| swatch != color));
+    SWATCHES
+        .iter()
+        .map(|&(name, swatch)| (name.to_owned(), swatch))
+        .chain(custom.map(|color| (format!("Custom {}", color.to_hex()), color)))
+        .collect()
+}
+
 /// The effect types a layer offers, `None` first.
 pub(super) fn kinds() -> impl Iterator<Item = Option<EffectType>> {
     std::iter::once(None).chain(EffectType::ALL.map(Some))
@@ -506,6 +517,27 @@ impl Effects {
     /// The focus handle of `control`.
     pub fn focus(&self, control: Control) -> &FocusHandle {
         &self.controls[control.index()]
+    }
+
+    /// Whether `handle` is one of the panel's controls, drawn or not.
+    pub fn owns(&self, handle: &FocusHandle) -> bool {
+        self.controls.contains(handle)
+    }
+
+    /// The controls the panel draws: its fixed ones and the selected layer's
+    /// fields, or none while it is closed.
+    pub fn active_controls(&self) -> &[FocusHandle] {
+        if !self.open {
+            return &[];
+        }
+        let shown = self
+            .profile()
+            .effects
+            .layers
+            .get(self.layer)
+            .and_then(|layer| layer.effect.as_ref())
+            .map_or(0, |effect| fields(effect).len());
+        &self.controls[..FIXED_CONTROLS + shown]
     }
 
     /// Takes the profiles as they are now, and returns the profile the book
@@ -628,11 +660,17 @@ impl ReaderView {
         }
         self.effects.open = open;
         if open {
-            self.effects.focus(Control::Enabled).focus(window, cx);
+            self.focus_effects(window, cx);
         } else {
             self.focus.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Gives the keyboard to the open panel's master switch, its first
+    /// control.
+    pub(super) fn focus_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.effects.focus(Control::Enabled).focus(window, cx);
     }
 
     /// The settings model effect edits go to. A host without settings gets
@@ -709,14 +747,16 @@ impl ReaderView {
         });
     }
 
-    /// Adds a profile with default effects and shows it.
+    /// Adds a profile with default effects and shows it, unless the list is
+    /// full.
     pub(super) fn new_effect_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.edit_profiles(window, cx, |profiles, _, _| Some(profiles.create())) {
+        if let Some(id) = self.edit_profiles(window, cx, |profiles, _, _| profiles.create()) {
             self.select_effect_profile(id, cx);
         }
     }
 
-    /// Adds a copy of the book's profile and shows it.
+    /// Adds a copy of the book's profile and shows it, unless the list is
+    /// full.
     pub(super) fn copy_effect_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.edit_profiles(window, cx, |profiles, _, id| profiles.duplicate(id)) {
             self.select_effect_profile(id, cx);
@@ -933,9 +973,12 @@ impl ReaderView {
                 .layers
                 .get(self.effects.layer)
                 .and_then(|layer| layer.effect.as_ref())
-                .and_then(|effect| color(effect, field))
-                .and_then(|color| SWATCHES.iter().position(|(_, swatch)| *swatch == color));
-            cycle(key, current, SWATCHES.len()).map(|next| Change::Color(SWATCHES[next].1))
+                .and_then(|effect| color(effect, field));
+            // The group offers what the panel draws, a custom colour included.
+            let choices = palette(current);
+            let at =
+                current.and_then(|color| choices.iter().position(|(_, choice)| *choice == color));
+            cycle(key, at, choices.len()).map(|next| Change::Color(choices[next].1))
         } else if field.range().is_some() {
             number_change(key)
         } else {

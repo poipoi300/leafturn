@@ -303,6 +303,9 @@ fn fs_embossed(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let u = at.x * stage.size.z;
     let v = at.y * stage.size.w;
     let alpha = premultiplied(i32(at.x), i32(at.y)).a;
+    if (alpha <= 0.0) {
+        return vec4<f32>(0.0);
+    }
     let minus = relief(sample(u - offset, v - offset), amount);
     let plus = relief(sample(u + offset, v + offset), amount);
     return encode(vec4<f32>(

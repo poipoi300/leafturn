@@ -205,6 +205,63 @@ fn every_effect_matches_the_cpu_oracle_within_its_tolerance() {
     println!("adapter: {:?}", gpu.info());
 }
 
+/// The parity difference weighs colour by alpha, so it cannot see colour
+/// under no coverage. These passes keep the source's alpha, so every pixel
+/// the source leaves transparent must come out transparent black on both
+/// renderers.
+#[test]
+fn passes_that_keep_alpha_leave_transparent_pixels_transparent_black() {
+    let mut gpu = renderer();
+    let image = sharp(61, 37);
+    let hidden = image
+        .as_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[3] == 0)
+        .count();
+    assert!(hidden > 0, "the image has transparent pixels");
+    for kind in [EffectType::Embossed, EffectType::Sharpen] {
+        let chain = EffectChain::new([kind.default_effect()]);
+        let (on_gpu, _) = gpu
+            .apply_chain(&chain, &image, RenderScale::UNIT)
+            .expect("the pass runs");
+        let on_cpu = cpu(&chain, &image, RenderScale::UNIT);
+        for (name, out) in [("GPU", &on_gpu), ("CPU", &on_cpu)] {
+            let shown = out
+                .as_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(image.as_bytes().as_chunks::<4>().0)
+                .filter(|(shown, source)| source[3] == 0 && **shown != [0; 4])
+                .count();
+            assert_eq!(shown, 0, "{kind:?} on the {name} shows hidden colour");
+        }
+    }
+}
+
+#[test]
+fn a_scale_without_a_density_runs_as_one_on_the_gpu() {
+    let mut gpu = renderer();
+    let image = smooth(48, 32);
+    let chain = EffectChain::new([
+        EffectType::Pixelate.default_effect(),
+        Effect::Blur(Blur { radius: 3.0 }),
+    ]);
+    let (unit, _) = gpu
+        .apply_chain(&chain, &image, RenderScale::UNIT)
+        .expect("the chain runs");
+    for resolution in [0.0, f32::NAN] {
+        let scale = RenderScale {
+            device: 1.0,
+            resolution,
+        };
+        let (out, _) = gpu.apply_chain(&chain, &image, scale).expect("it runs");
+        assert_eq!(out, unit, "resolution {resolution}");
+    }
+}
+
 #[test]
 fn chains_match_the_cpu_oracle_pass_by_pass() {
     let mut gpu = renderer();

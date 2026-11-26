@@ -55,6 +55,24 @@ impl RenderScale {
         device: 1.0,
         resolution: 1.0,
     };
+
+    /// This scale with each component that is not a positive finite number
+    /// replaced by 1: such a component has no density to scale by, and
+    /// would make Pixelate's bricks infinite.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let valid = |value: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                1.0
+            }
+        };
+        Self {
+            device: valid(self.device),
+            resolution: valid(self.resolution),
+        }
+    }
 }
 
 /// One effect made ready to run on an image of a known size: the constants
@@ -77,11 +95,12 @@ pub struct PreparedPass {
 }
 
 /// Prepares `effect` for an image `width` by `height` pixels rendered at
-/// `scale`. The effect is sanitized first, so any parameter values yield
-/// finite constants.
+/// `scale`. The effect and the scale are sanitized first, so any parameter
+/// values yield finite constants.
 #[must_use]
 pub fn prepare(effect: &Effect, width: u32, height: u32, scale: RenderScale) -> PreparedPass {
     let effect = effect.sanitized();
+    let scale = scale.sanitized();
     // Narrowing to f32 is how WPF passes every double to its shaders.
     #[allow(clippy::cast_possible_truncation)]
     let f = |value: f64| value as f32;

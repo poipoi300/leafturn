@@ -21,7 +21,9 @@ mod stack;
 
 pub use colorize::{ColorizePoint, MAX_POINTS, MAX_STRENGTH, MIN_POINTS, colorize_lut};
 pub use params::{Argb, ParamError, ParamKind, ParamSpec, ParamValue, round5};
-pub use profile::{DEFAULT_PROFILE_ID, EffectCache, EffectProfile, EffectProfiles, ProfileError};
+pub use profile::{
+    DEFAULT_PROFILE_ID, EffectCache, EffectProfile, EffectProfiles, MAX_PROFILES, ProfileError,
+};
 pub use stack::{EffectChain, EffectLayer, EffectStack, MAX_LAYERS, StackError};
 
 use crate::geom::Point;

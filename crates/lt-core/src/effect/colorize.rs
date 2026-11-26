@@ -58,6 +58,16 @@ pub(crate) fn default_points() -> Vec<ColorizePoint> {
     ]
 }
 
+/// A point's strength as the gradient reads it: within 0 to
+/// [`MAX_STRENGTH`], and the default of 1 when it is not a number.
+fn strength_of(point: &ColorizePoint) -> f64 {
+    if point.strength.is_nan() {
+        1.0
+    } else {
+        point.strength.clamp(0.0, MAX_STRENGTH)
+    }
+}
+
 /// The 256-entry gradient `ColorizeEffectTools.CreateLutBrush` bakes, as
 /// straight RGBA bytes, or `None` with fewer than two points.
 ///
@@ -66,16 +76,18 @@ pub(crate) fn default_points() -> Vec<ColorizePoint> {
 /// and within a span a quadratic through (0, 0), (0.5, m) and (1, 1), with
 /// `m = s1 / (s0 + s1)`, eases from one colour to the next. Channels are
 /// mixed in `f64` and truncated to bytes, exactly as upstream's `(byte)`
-/// casts do.
+/// casts do. Strengths outside 0 to 10 count as the nearest end, and one that
+/// is not a number as 1, so any points yield a gradient.
 #[must_use]
 pub fn colorize_lut(points: &[ColorizePoint]) -> Option<[[u8; 4]; 256]> {
     let n = points.len();
     if n < MIN_POINTS {
         return None;
     }
-    let lengths: Vec<f64> = points
+    let strengths: Vec<f64> = points.iter().map(strength_of).collect();
+    let lengths: Vec<f64> = strengths
         .windows(2)
-        .map(|pair| ((pair[0].strength + pair[1].strength) * 0.5).max(0.01))
+        .map(|pair| ((pair[0] + pair[1]) * 0.5).max(0.01))
         .collect();
     let sum: f64 = lengths.iter().sum();
     let mut knots = vec![0.0; n];
@@ -91,7 +103,7 @@ pub fn colorize_lut(points: &[ColorizePoint]) -> Option<[[u8; 4]; 256]> {
         }
         let v =
             ((luminance - knots[section]) / (knots[section + 1] - knots[section])).clamp(0.0, 1.0);
-        let (s0, s1) = (points[section].strength, points[section + 1].strength);
+        let (s0, s1) = (strengths[section], strengths[section + 1]);
         let m = if s0 + s1 > 0.0 { s1 / (s0 + s1) } else { 0.5 };
         let eased = ((2.0 - 4.0 * m) * v * v + (4.0 * m - 1.0) * v).clamp(0.0, 1.0);
         let (c0, c1) = (points[section].color, points[section + 1].color);

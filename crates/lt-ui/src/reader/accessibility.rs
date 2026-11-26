@@ -261,16 +261,18 @@ pub(super) enum Region {
     Filmstrip,
     PageList,
     History,
+    Effects,
 }
 
 impl Region {
-    const ORDER: [Self; 6] = [
+    const ORDER: [Self; 7] = [
         Self::Toolbar,
         Self::Page,
         Self::Slider,
         Self::Filmstrip,
         Self::PageList,
         Self::History,
+        Self::Effects,
     ];
 
     fn name(self) -> &'static str {
@@ -281,6 +283,7 @@ impl Region {
             Self::Filmstrip => "filmstrip",
             Self::PageList => "page-list",
             Self::History => "history",
+            Self::Effects => "effects",
         }
     }
 
@@ -300,6 +303,7 @@ impl ReaderView {
             Region::Filmstrip => self.filmstrip.visible && self.page_list.listing.is_some(),
             Region::PageList => self.page_list.open && self.page_list.listing.is_some(),
             Region::History => self.history.open,
+            Region::Effects => self.effects.open,
         }
     }
 
@@ -322,6 +326,11 @@ impl ReaderView {
             Region::Filmstrip => self.filmstrip.focus.is_focused(window),
             Region::PageList => self.page_list.focus.is_focused(window),
             Region::History => self.history.focus.is_focused(window),
+            Region::Effects => self
+                .effects
+                .active_controls()
+                .iter()
+                .any(|control| control.is_focused(window)),
         })
     }
 
@@ -361,6 +370,7 @@ impl ReaderView {
             Region::Filmstrip => self.filmstrip.focus.focus(window, cx),
             Region::PageList => self.page_list.focus(window, cx),
             Region::History => self.history.focus.focus(window, cx),
+            Region::Effects => self.focus_effects(window, cx),
         }
         cx.notify();
     }

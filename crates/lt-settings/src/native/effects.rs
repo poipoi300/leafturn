@@ -31,7 +31,7 @@
 
 use lt_core::effect::{
     Argb, ColorizePoint, Effect, EffectLayer, EffectProfile, EffectProfiles, EffectStack,
-    EffectType, ParamKind, ParamValue,
+    EffectType, MAX_PROFILES, ParamKind, ParamValue,
 };
 use lt_core::geom::Point;
 use toml::{Table, Value};
@@ -113,7 +113,15 @@ pub(super) fn read(value: Option<Value>, issues: &mut Vec<SettingIssue>) -> Effe
 pub(super) fn parse(table: &Table) -> Result<EffectProfiles, SettingIssue> {
     let mut keys = Keys::new(table, TABLE);
     let id_counter = id(keys.take(ID_COUNTER)?, ID_COUNTER)?;
-    let profiles = array(keys.take(PROFILES)?, PROFILES)?
+    let entries = array(keys.take(PROFILES)?, PROFILES)?;
+    // A file is untrusted, so the count is checked before any entry is read.
+    if entries.len() > MAX_PROFILES {
+        return Err(invalid(&format!(
+            "{PROFILES} has {} profiles, and at most {MAX_PROFILES} are kept",
+            entries.len()
+        )));
+    }
+    let profiles = entries
         .iter()
         .enumerate()
         .map(|(index, value)| profile(value, index))
@@ -417,7 +425,7 @@ mod tests {
 
     fn sample() -> EffectProfiles {
         let mut profiles = EffectProfiles::default();
-        let id = profiles.create();
+        let id = profiles.create().expect("room for a profile");
         let stack = &mut profiles.get_mut(id).expect("created").effects;
         stack.enabled = true;
         stack.layers[0].effect = Some(Effect::Swirl(Swirl {
@@ -629,5 +637,68 @@ mod tests {
         let mut found = Vec::new();
         read(Some(Value::Integer(1)), &mut found);
         assert_eq!(found.len(), 1);
+    }
+
+    /// `count` profiles with ids from 1, each with one empty layer.
+    fn many(count: usize) -> String {
+        let entries: Vec<String> = (1..=count)
+            .map(|id| {
+                format!(
+                    "{{ Id = {id}, Name = \"P{id}\", ImageEffect = {{ IsEnabled = true, \
+                     Layers = [{{ IsEnabled = true, EffectType = \"None\" }}] }} }}"
+                )
+            })
+            .collect();
+        format!(
+            "default_source = \"neeview-46.3-effect-profile-collection-config\"\n\
+             Profiles = [{}]",
+            entries.join(", ")
+        )
+    }
+
+    #[test]
+    fn a_file_with_too_many_profiles_is_rejected_before_its_entries_are_read() {
+        assert!(reading(&many(MAX_PROFILES)).is_empty());
+        assert_eq!(
+            reading(&many(MAX_PROFILES + 1)),
+            ["EffectProfiles: Profiles has 65 profiles, and at most 64 are kept"]
+        );
+        // Malformed entries past the limit are never looked at.
+        let source = "default_source = \"neeview-46.3-effect-profile-collection-config\"\n";
+        let junk = vec!["1"; 5000].join(", ");
+        assert_eq!(
+            reading(&format!("{source}Profiles = [{junk}]")),
+            ["EffectProfiles: Profiles has 5000 profiles, and at most 64 are kept"]
+        );
+        // The panel and the settings model take the same limit.
+        let mut issues = Vec::new();
+        let table = toml::from_str::<Table>(&many(MAX_PROFILES + 1)).expect("TOML");
+        let read = read(Some(Value::Table(table)), &mut issues);
+        assert_eq!(read, EffectProfiles::default());
+        assert_eq!(issues.len(), 1);
+    }
+
+    #[test]
+    fn the_default_profile_must_be_unnamed_and_a_bad_counter_cannot_reach_it() {
+        let source = "default_source = \"neeview-46.3-effect-profile-collection-config\"\n";
+        let layers = "ImageEffect = { IsEnabled = true, Layers = [{ IsEnabled = true, EffectType = \"None\" }] }";
+        assert_eq!(
+            reading(&format!(
+                "{source}Profiles = [{{ Id = 0, Name = \"Mine\", {layers} }}]"
+            )),
+            ["EffectProfiles: the default effect profile (id 0) has no name"]
+        );
+        // A negative counter loads, and a new profile still gets a real id.
+        let text =
+            format!("{source}IdCounter = -1\nProfiles = [{{ Id = 1, Name = \"Mine\", {layers} }}]");
+        assert!(reading(&text).is_empty());
+        let mut issues = Vec::new();
+        let table = toml::from_str::<Table>(&text).expect("TOML");
+        let mut profiles = read(Some(Value::Table(table)), &mut issues);
+        assert!(issues.is_empty());
+        let id = profiles.create().expect("room");
+        assert_eq!(id, 2);
+        assert!(profiles.can_rename(id));
+        assert!(profiles.can_delete(id));
     }
 }

@@ -225,6 +225,48 @@ fn choice_keys_wrap_and_number_keys_step() {
     assert_eq!(kinds().count(), 15);
 }
 
+#[test]
+fn a_custom_colour_is_the_last_choice_of_its_group_and_the_keyboard_reaches_it() {
+    let custom = Argb::new(0xFF, 0x12, 0x34, 0x56);
+    assert_eq!(palette(None).len(), SWATCHES.len());
+    assert_eq!(palette(Some(SWATCHES[3].1)).len(), SWATCHES.len());
+    let choices = palette(Some(custom));
+    assert_eq!(choices.len(), SWATCHES.len() + 1);
+    assert_eq!(
+        choices[SWATCHES.len()],
+        ("Custom #FF123456".to_owned(), custom)
+    );
+
+    // The group's range includes the custom swatch: End stops on it rather
+    // than jumping to Magenta, and the arrows wrap around it.
+    let last = Some(choices.len() - 1);
+    assert_eq!(cycle("end", last, choices.len()), last);
+    assert_eq!(cycle("left", last, choices.len()), Some(SWATCHES.len() - 1));
+    assert_eq!(cycle("right", last, choices.len()), Some(0));
+    assert_eq!(
+        cycle("end", Some(2), SWATCHES.len()),
+        Some(SWATCHES.len() - 1)
+    );
+}
+
+#[test]
+fn a_colour_group_shows_one_ring_for_the_keyboard() {
+    use super::panel::{group_ring, swatch_ring};
+
+    let some = Some(SWATCHES[0].1);
+    // The group draws its own ring only when no swatch is checked to carry
+    // it; a checked swatch, built in or custom, carries it otherwise.
+    assert!(group_ring(true, None));
+    assert!(!group_ring(false, None));
+    assert!(!group_ring(true, some));
+    assert!(!group_ring(true, Some(Argb::new(0xFF, 1, 2, 3))));
+    // A swatch is ringed when it is checked and the group has the keyboard:
+    // being checked alone is not the keyboard's place.
+    assert!(swatch_ring(true, true));
+    assert!(!swatch_ring(true, false));
+    assert!(!swatch_ring(false, true));
+}
+
 mod reader {
     use std::{
         num::NonZeroUsize,
@@ -741,6 +783,76 @@ mod reader {
     }
 
     #[test]
+    fn colour_keys_reach_a_custom_swatch_and_leave_it() {
+        let mut app = TestApp::new();
+        install(&mut app, None);
+        let mut window = reader(&mut app, 1);
+        assert!(run(
+            &mut window,
+            CommandId::ToggleEffectsPanel,
+            toggle(ToggleMode::On)
+        ));
+        let effect =
+            |window: &TestAppWindow<ReaderView>| stack(window).layers[0].effect.clone().unwrap();
+        let color_field = field(&effect(&window), "Color");
+        let shade = |window: &TestAppWindow<ReaderView>| {
+            let effect = effect(window);
+            color(&effect, field(&effect, "Color")).unwrap()
+        };
+        let custom = Argb::new(0xFF, 0x12, 0x34, 0x56);
+        window.update(|view, window, cx| {
+            view.change_effect_field(color_field, Change::Color(custom), window, cx);
+        });
+        window.draw();
+        focus(&mut window, Control::Field(0));
+
+        // End stays on the custom swatch, the last of 17.
+        window.simulate_keystroke("end");
+        assert_eq!(shade(&window), custom);
+        // Left goes to Magenta, and the custom swatch goes with its colour.
+        window.simulate_keystroke("left");
+        assert_eq!(color_name(shade(&window)), "Magenta");
+        window.simulate_keystroke("end");
+        assert_eq!(color_name(shade(&window)), "Magenta", "16 swatches again");
+        window.simulate_keystroke("home");
+        assert_eq!(color_name(shade(&window)), "White");
+    }
+
+    #[test]
+    fn the_profile_list_stops_growing_at_its_limit() {
+        let mut app = TestApp::new();
+        install(&mut app, None);
+        let mut window = reader(&mut app, 1);
+        for _ in 0..lt_core::effect::MAX_PROFILES + 5 {
+            window.update(|view, window, cx| view.new_effect_profile(window, cx));
+        }
+        let full = model_profiles(&window);
+        assert_eq!(full.profiles.len(), lt_core::effect::MAX_PROFILES);
+        full.validate().unwrap();
+        // A copy is refused too, and the book keeps the profile it had.
+        let before = window.read(|view, _| view.effects.profile_id());
+        window.update(|view, window, cx| view.copy_effect_profile(window, cx));
+        assert_eq!(model_profiles(&window), full);
+        assert_eq!(window.read(|view, _| view.effects.profile_id()), before);
+        // The buttons draw as unavailable without a panic.
+        assert!(run(
+            &mut window,
+            CommandId::ToggleEffectsPanel,
+            toggle(ToggleMode::On)
+        ));
+        window.draw();
+        assert!(!full.can_create());
+        // Deleting one makes room, and a new profile fits again.
+        window.update(|view, window, cx| view.delete_effect_profile(window, cx));
+        assert!(model_profiles(&window).can_create());
+        window.update(|view, window, cx| view.new_effect_profile(window, cx));
+        assert_eq!(
+            model_profiles(&window).profiles.len(),
+            lt_core::effect::MAX_PROFILES
+        );
+    }
+
+    #[test]
     fn the_panel_reads_as_named_controls() {
         let mut app = AccessKitApp::new();
         app.update(|cx| SettingsModel::install(settings(), None, cx));
@@ -935,19 +1047,70 @@ mod display {
         [r, g, b, a]
     }
 
+    fn headless() -> HeadlessAppContext {
+        HeadlessAppContext::with_platform(Arc::new(NoopTextSystem::new()), Arc::new(()), || {
+            if cfg!(target_os = "linux") {
+                gpui_kit::platform::current_headless_renderer()
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    /// Opens a one-page reader of a red page, `width` × `height` logical
+    /// pixels at scale 1, whose book uses effect profile `profile`.
+    fn open_reader(
+        app: &mut HeadlessAppContext,
+        (width, height): (f32, f32),
+        profile: i32,
+    ) -> gpui_kit::WindowHandle<ReaderView> {
+        app.open_window(size(px(width), px(height)), |window, cx| {
+            window.set_scale_factor(1.0);
+            cx.new(|cx| {
+                let mut view = ReaderView::with_options(
+                    "Effects".into(),
+                    ReaderOptions {
+                        book: BookSetting {
+                            effect_profile_id: profile,
+                            ..BookSetting::default()
+                        },
+                        ..ReaderOptions::default()
+                    },
+                    || {
+                        Ok((NonZeroUsize::MIN, |_| {
+                            Ok(LoadedPage {
+                                pixel_aspect: 1.0,
+                                name: "Red".into(),
+                                sprites: Arc::new(LevelSprites::from_rgba(
+                                    64,
+                                    48,
+                                    PAGE.repeat(64 * 48),
+                                    1,
+                                )),
+                            })
+                        }))
+                    },
+                    window,
+                    cx,
+                );
+                view.page_slider.visible = false;
+                view
+            })
+        })
+        .unwrap()
+    }
+
+    fn draw(app: &mut HeadlessAppContext, window: gpui_kit::WindowHandle<ReaderView>) {
+        for _ in 0..4 {
+            app.run_until_parked();
+            app.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+    }
+
     #[test]
     fn effects_show_over_the_whole_view_as_the_cpu_oracle_renders_them() {
-        let mut app = HeadlessAppContext::with_platform(
-            Arc::new(NoopTextSystem::new()),
-            Arc::new(()),
-            || {
-                if cfg!(target_os = "linux") {
-                    gpui_kit::platform::current_headless_renderer()
-                } else {
-                    Ok(None)
-                }
-            },
-        );
+        let mut app = headless();
         let mut profiles = super::reader_profiles();
         // Mono shows a Level layer that crushes the page's shadows over its
         // Monochrome, so the order the passes run in shows too.
@@ -968,51 +1131,10 @@ mod display {
                 cx,
             );
         });
-        let window = app
-            .open_window(size(px(320.0), px(240.0)), |window, cx| {
-                window.set_scale_factor(1.0);
-                cx.new(|cx| {
-                    let mut view = ReaderView::with_options(
-                        "Effects".into(),
-                        ReaderOptions {
-                            book: BookSetting {
-                                effect_profile_id: 1,
-                                ..BookSetting::default()
-                            },
-                            ..ReaderOptions::default()
-                        },
-                        || {
-                            Ok((NonZeroUsize::MIN, |_| {
-                                Ok(LoadedPage {
-                                    pixel_aspect: 1.0,
-                                    name: "Red".into(),
-                                    sprites: Arc::new(LevelSprites::from_rgba(
-                                        64,
-                                        48,
-                                        PAGE.repeat(64 * 48),
-                                        1,
-                                    )),
-                                })
-                            }))
-                        },
-                        window,
-                        cx,
-                    );
-                    view.page_slider.visible = false;
-                    view
-                })
-            })
-            .unwrap();
-        let draw = |app: &mut HeadlessAppContext| {
-            for _ in 0..4 {
-                app.run_until_parked();
-                app.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                    .unwrap();
-            }
-        };
-        draw(&mut app);
+        let window = open_reader(&mut app, (320.0, 240.0), 1);
+        draw(&mut app, window);
         app.advance_clock(Duration::from_millis(120));
-        draw(&mut app);
+        draw(&mut app, window);
 
         // The composite spans the whole canvas, margins and all, not just
         // the page, at full resolution.
@@ -1048,12 +1170,53 @@ mod display {
                 view.set_effects_enabled(false, window, cx);
             })
             .unwrap();
-        draw(&mut app);
+        draw(&mut app, window);
         app.advance_clock(Duration::from_millis(120));
-        draw(&mut app);
+        draw(&mut app, window);
         let screenshot = app
             .capture_screenshot(window.into())
             .expect("Linux headless pixel readback");
         assert_eq!(screenshot.get_pixel(160, 144).0, PAGE);
+    }
+
+    /// The window's minimum width, `window_min_size` in `lt-app`.
+    const MINIMUM_WIDTH: f32 = 570.0;
+
+    #[test]
+    fn the_effects_panel_stays_on_screen_beside_the_history_panel_at_the_minimum_width() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut app = headless();
+        app.update(|cx| {
+            cx.set_reduce_motion(true);
+            SettingsModel::install(NativeSettings::default(), None, cx);
+        });
+        let window = open_reader(&mut app, (MINIMUM_WIDTH, 400.0), 0);
+        draw(&mut app, window);
+        window
+            .update(&mut app, |view, _, _| {
+                view.history.open = true;
+                view.effects.open = true;
+            })
+            .unwrap();
+        draw(&mut app, window);
+        app.advance_clock(Duration::from_millis(120));
+        draw(&mut app, window);
+        let screenshot = app
+            .capture_screenshot(window.into())
+            .expect("Linux headless pixel readback");
+        // Docked past the history panel, the Effects panel would start 38 px
+        // left of the window and its edge line would be out of sight. Slid
+        // in, its edge line is the window's first column.
+        let y = 200;
+        let edge = screenshot.get_pixel(0, y).0;
+        let inside = screenshot.get_pixel(1, y).0;
+        assert_ne!(edge, inside, "the panel's left edge is on screen");
+        assert_eq!(
+            screenshot.get_pixel(5, y).0,
+            inside,
+            "and its surface follows it"
+        );
     }
 }

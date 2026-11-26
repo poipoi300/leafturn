@@ -85,10 +85,16 @@ panel's.
 
 `EffectProfiles` (`EffectProfileCollection`) keeps the profiles in the order
 they were made and `IdCounter`, the last id handed out, modulo 65535. The
-profile with id 0 is the default profile; it has no name of its own, shows
-as "Default" and can be neither renamed nor deleted, and a collection is
-never empty. A new profile is called "Profile 1", and a copy takes its
-source's name; either is numbered upward until no profile shows it
+profile with id 0 is the default profile; it has no name of its own (a
+collection that names it is invalid), shows as "Default" and can be neither
+renamed nor deleted, and a collection is never empty. A new profile gets the
+first free id after the counter, from 1 to 65535 and starting over past it,
+so it never takes id 0; a counter below 0 counts as 0. A collection keeps at
+most 64 profiles, a limit upstream lacks: the panel lists every profile at
+once, and a settings file is untrusted. A file with more fails the load
+before its entries are read, and the panel's New and Duplicate buttons are
+unavailable at the limit. A new profile is called "Profile 1", and a copy
+takes its source's name; either is numbered upward until no profile shows it
 (`CreateUniqueName`). Deleting the profile in use moves to the next profile,
 or the previous one when it was last. Stepping through profiles wraps at
 either end (`GetNext`).
@@ -164,7 +170,12 @@ exists, as upstream's `CanExecute` asks. RFC 0001 lists the IDs.
 
 ## The Effects panel
 
-`panel.effects.toggle` docks the panel beside the history panel. It shows
+`panel.effects.toggle` docks the panel beside the history panel; in a window
+too narrow for every open panel, as the 570 px minimum is for two of them,
+a panel that would pass the left edge slides back to it over its neighbours,
+so each stays on screen and the canvas is never negative. F6 visits the
+panel after the history panel, and `window.focus.reader` with its panels
+closed closes it too. It shows
 the profile's switch; the profiles as a radio group, with buttons that add,
 copy and delete one; the layers, top first, as a list box, each with a check
 that switches it, and buttons that add, move and remove one; and the
@@ -172,7 +183,11 @@ selected layer's switch, its effect as a radio group of None and the 14
 types, a Reset button and a control per parameter. A number is a spin button
 between steppers: the arrows step it, Page Up and Page Down take ten steps,
 and Home and End go to its ends. A colour is a radio group of 16 named
-swatches, with an imported colour no swatch shows listed after them. A point
+swatches, with an imported colour no swatch shows listed after them, and
+the arrows, Home and End reach that colour as the group's last choice. The
+checked swatch has a heavy edge; the keyboard's ring is drawn around the
+checked swatch of the focused group, and around the group itself only when
+none is checked. A point
 is two numbers, X and Y. Colorize shows each control point's colour and
 strength, and buttons that add a point after the last or remove the last.
 Escape closes the panel and gives the page the keyboard; Enter and Space
@@ -197,7 +212,8 @@ interpolate bilinearly by hand, and read sine, cosine and the exponential
 from the same definitions (`libm` on the CPU).
 An angle is reduced to `fract(a / 2π + 0.5) × 2π − π` before its sine and
 cosine. The spatial offsets of Magnify, Ripple and Swirl are measured from a
-centre in pixels, so they are exact at the centre on every device.
+centre in pixels, so they are exact at the centre on every device. A render
+scale component that is not a positive finite number counts as 1.
 
 In the reader, a book whose profile has passes is drawn through the CPU
 compositor, and the chain runs over the whole view, margins included, as
@@ -233,7 +249,9 @@ NeeView's shaders use.
    along a quadratic through (0, 0), (0.5, s1 / (s0 + s1)) and (1, 1)),
    sampled bilinearly with edges clamped. The result moves towards the
    colour with the gradient's chroma and the source's luma by
-   `LuminanceWeight`, and the gradient's alpha multiplies the source's.
+   `LuminanceWeight`, and the gradient's alpha multiplies the source's. A
+   strength outside 0 to 10 counts as the nearest end, and one that is not a
+   number as 1.
 5. **Blur** (WPF `BlurEffect`): the radius is `Radius` truncated, scaled in
    `f32` by the render scale, truncated again and capped at 100. A radius of
    0 copies the image. The weights are Gaussian with a standard deviation of
@@ -262,12 +280,13 @@ NeeView's shaders use.
 10. **Embossed** (`Embossed.fx`): `Color − relief(S(uv − o)) + relief(S(uv +
     o))`, with `relief(p) = Amount × (g + r) + Amount × b / 3` (the shipped
     shader divides only blue) and `o = Height × 0.001`. The centre keeps its
-    alpha.
+    alpha, and a pixel without coverage is transparent black: the shader's
+    result is premultiplied, so the base colour does not show there.
 11. **Pixelate** (`Pixelate.fx`): bricks are square in image fractions and
     span `1 / (1 − p)` device pixels of the image's larger side at any render
-    resolution, with `p = Pixelation` capped at 0.999. Odd rows shift by half
-    a brick, an upstream quirk Leafturn keeps, and a brick shows the sample
-    at its centre.
+    resolution, with `p = Pixelation`, or 0.999 when Pixelation is 1 or
+    more. Odd rows shift by half a brick, an upstream quirk Leafturn keeps,
+    and a brick shows the sample at its centre.
 12. **Magnify** (Blend SDK `Magnify.ps`): within `InnerRadius` of the
     centre the image is magnified by `1 / (1 − Amount)`; across the ring to
     `OuterRadius` the sample blends back to the pixel along `(cos(π t) + 1) /

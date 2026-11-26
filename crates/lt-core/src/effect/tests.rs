@@ -397,6 +397,40 @@ fn colorize_bakes_upstreams_gradient_bytes() {
 }
 
 #[test]
+fn the_gradient_reads_any_strength_as_one_within_range() {
+    let points = |first: f64, second: f64| {
+        [
+            ColorizePoint::new(Argb::new(255, 10, 20, 30), first),
+            ColorizePoint::new(Argb::new(255, 250, 200, 100), second),
+            ColorizePoint::new(Argb::new(255, 0, 90, 180), 2.0),
+        ]
+    };
+    for (given, read) in [
+        (f64::INFINITY, MAX_STRENGTH),
+        (f64::MAX, MAX_STRENGTH),
+        (f64::NEG_INFINITY, 0.0),
+        (-3.0, 0.0),
+        (f64::NAN, 1.0),
+    ] {
+        assert_eq!(
+            colorize_lut(&points(given, 4.0)),
+            colorize_lut(&points(read, 4.0)),
+            "first strength {given}"
+        );
+        assert_eq!(
+            colorize_lut(&points(1.0, given)),
+            colorize_lut(&points(1.0, read)),
+            "second strength {given}"
+        );
+    }
+    // Both infinite would make a span of infinity over infinity.
+    assert_eq!(
+        colorize_lut(&points(f64::INFINITY, f64::INFINITY)),
+        colorize_lut(&points(MAX_STRENGTH, MAX_STRENGTH))
+    );
+}
+
+#[test]
 fn control_points_use_upstreams_text_form() {
     let point = ColorizePoint::parse("#FF4B0082, 1.5").unwrap();
     assert_eq!(
@@ -600,8 +634,8 @@ fn profiles_are_created_named_and_numbered_like_upstream() {
     assert_eq!(profiles.profiles[0].display_name(), "Default");
     profiles.validate().unwrap();
 
-    let first = profiles.create();
-    let second = profiles.create();
+    let first = profiles.create().unwrap();
+    let second = profiles.create().unwrap();
     assert_eq!((first, second), (1, 2));
     assert_eq!(profiles.id_counter, 2);
     assert_eq!(profiles.get(first).unwrap().name, "Profile 1");
@@ -635,22 +669,133 @@ fn profiles_are_created_named_and_numbered_like_upstream() {
 
     // Ids continue from the counter and skip ids in use.
     profiles.id_counter = 0;
-    let next = profiles.create();
+    let next = profiles.create().unwrap();
     assert_eq!(next, 5);
     profiles.id_counter = 0xFFFF + 7;
-    let wrapped = profiles.create();
-    assert_eq!(wrapped, 0xFFFF + 8);
+    let wrapped = profiles.create().unwrap();
+    assert_eq!(wrapped, 8, "the counter is kept modulo 65535");
     assert_eq!(profiles.id_counter, 8);
     profiles.validate().unwrap();
+}
+
+#[test]
+fn new_profiles_never_take_the_default_profiles_id() {
+    // A counter below zero would count up through the default profile's id.
+    for counter in [-1, -7, i32::MIN, i32::MAX] {
+        let mut profiles = EffectProfiles {
+            id_counter: counter,
+            profiles: vec![EffectProfile {
+                id: 1,
+                name: "Mine".into(),
+                effects: EffectStack::default(),
+            }],
+        };
+        profiles.validate().unwrap();
+        let id = profiles.create().unwrap();
+        assert!((1..=0xFFFF).contains(&id), "{counter}: {id}");
+        assert_ne!(id, DEFAULT_PROFILE_ID);
+        assert!((0..0xFFFF).contains(&profiles.id_counter));
+        profiles.validate().unwrap();
+    }
+    // Ids count up from 1, skip those in use and start over past 65535.
+    let mut profiles = EffectProfiles {
+        id_counter: -1,
+        profiles: vec![EffectProfile {
+            id: 1,
+            name: "Mine".into(),
+            effects: EffectStack::default(),
+        }],
+    };
+    assert_eq!(profiles.create(), Some(2));
+    profiles.id_counter = 0xFFFF - 1;
+    assert_eq!(profiles.create(), Some(0xFFFF));
+    assert_eq!(profiles.id_counter, 0);
+    assert_eq!(profiles.create(), Some(3), "1 and 2 are in use");
+    // A copy takes an id the same way.
+    profiles.id_counter = -5;
+    let copy = profiles.duplicate(1).unwrap();
+    assert!((1..=0xFFFF).contains(&copy));
+}
+
+#[test]
+fn a_collection_keeps_at_most_max_profiles() {
+    let mut profiles = EffectProfiles::default();
+    while profiles.can_create() {
+        profiles.create().unwrap();
+    }
+    assert_eq!(profiles.profiles.len(), MAX_PROFILES);
+    profiles.validate().unwrap();
+    assert_eq!(profiles.create(), None);
+    assert_eq!(profiles.duplicate(DEFAULT_PROFILE_ID), None);
+    assert_eq!(profiles.profiles.len(), MAX_PROFILES);
+    // Deleting one makes room again.
+    assert!(profiles.delete(1, 1).is_some());
+    assert!(profiles.can_create());
+    assert!(profiles.create().is_some());
+
+    profiles.profiles.push(EffectProfile {
+        id: 1000,
+        name: "One too many".into(),
+        effects: EffectStack::default(),
+    });
+    let error = profiles.validate().unwrap_err();
+    assert_eq!(error, ProfileError::TooMany(MAX_PROFILES + 1));
+    assert_eq!(
+        error.to_string(),
+        "there are 65 effect profiles, and at most 64 are kept"
+    );
+}
+
+#[test]
+fn the_default_profile_has_no_name_of_its_own() {
+    let mut profiles = EffectProfiles::default();
+    profiles.profiles[0].name = "Renamed".into();
+    let error = profiles.validate().unwrap_err();
+    assert_eq!(error, ProfileError::NamedDefault);
+    assert_eq!(
+        error.to_string(),
+        "the default effect profile (id 0) has no name"
+    );
+    // Another profile may have any id, and any name.
+    profiles.profiles[0].id = 5;
+    profiles.validate().unwrap();
+}
+
+#[test]
+fn stepping_profiles_survives_any_offset() {
+    let mut profiles = EffectProfiles::default();
+    for _ in 0..4 {
+        profiles.create().unwrap();
+    }
+    let len = i128::try_from(profiles.profiles.len()).unwrap();
+    for offset in [
+        isize::MAX,
+        isize::MIN,
+        isize::MAX - 1,
+        isize::MIN + 1,
+        7,
+        -7,
+    ] {
+        for (position, profile) in profiles.profiles.clone().iter().enumerate() {
+            let expected = (i128::try_from(position).unwrap() + i128::try_from(offset).unwrap())
+                .rem_euclid(len);
+            let expected = profiles.profiles[usize::try_from(expected).unwrap()].id;
+            assert_eq!(
+                profiles.step(profile.id, offset),
+                Some(expected),
+                "{offset}"
+            );
+        }
+    }
 }
 
 #[test]
 fn deleting_and_stepping_profiles_follows_upstream() {
     let mut profiles = EffectProfiles::default();
     assert!(!profiles.can_delete(DEFAULT_PROFILE_ID));
-    let a = profiles.create();
-    let b = profiles.create();
-    let c = profiles.create();
+    let a = profiles.create().unwrap();
+    let b = profiles.create().unwrap();
+    let c = profiles.create().unwrap();
     assert_eq!(profiles.step(DEFAULT_PROFILE_ID, 1), Some(a));
     assert_eq!(profiles.step(DEFAULT_PROFILE_ID, -1), Some(c), "wraps");
     assert_eq!(profiles.step(c, 1), Some(DEFAULT_PROFILE_ID));
@@ -676,7 +821,7 @@ fn deleting_and_stepping_profiles_follows_upstream() {
 #[test]
 fn resolving_a_profile_falls_back_like_upstream() {
     let mut profiles = EffectProfiles::default();
-    let made = profiles.create();
+    let made = profiles.create().unwrap();
     assert_eq!(profiles.resolve(made).id, made);
     assert_eq!(
         profiles.resolve(42).id,

@@ -10,8 +10,8 @@ use gpui_kit::{
 use lt_core::effect::{Argb, EffectLayer, EffectStack, MAX_LAYERS, MAX_POINTS, MIN_POINTS};
 
 use super::{
-    Change, Control, Field, ReaderView, SWATCHES, color, color_name, fields, format_number,
-    kind_label, kinds, number, points,
+    Change, Control, Field, ReaderView, color, color_name, fields, format_number, kind_label,
+    kinds, number, palette, points,
 };
 use crate::reader::{TOOLBAR_HEIGHT, page_list::RowColors, theme::alpha};
 
@@ -60,6 +60,18 @@ fn ring(element: Stateful<Div>, focused: bool, ink: Hsla) -> Stateful<Div> {
         .rounded_lg()
         .border(px(RING))
         .border_color(if focused { ink } else { transparent_black() })
+}
+
+/// Whether a colour group shows its own outline: when no swatch is checked,
+/// none can carry the keyboard's.
+pub(super) fn group_ring(focused: bool, current: Option<Argb>) -> bool {
+    focused && current.is_none()
+}
+
+/// Whether a swatch shows the keyboard's outline: the checked one of the
+/// group that has the keyboard.
+pub(super) fn swatch_ring(focused: bool, checked: bool) -> bool {
+    focused && checked
 }
 
 fn heading(text: impl Into<SharedString>, paint: Paint) -> Div {
@@ -299,6 +311,7 @@ impl ReaderView {
             );
         }
         let can_delete = effects.profiles.can_delete(selected);
+        let can_create = effects.profiles.can_create();
         div()
             .flex()
             .flex_col()
@@ -312,7 +325,7 @@ impl ReaderView {
                     .child(self.effect_button(
                         Control::NewProfile,
                         "New",
-                        true,
+                        can_create,
                         Self::new_effect_profile,
                         paint,
                         window,
@@ -321,7 +334,7 @@ impl ReaderView {
                     .child(self.effect_button(
                         Control::CopyProfile,
                         "Duplicate",
-                        true,
+                        can_create,
                         Self::copy_effect_profile,
                         paint,
                         window,
@@ -742,9 +755,8 @@ impl ReaderView {
         let focus = self.effects.focus(control);
         let focused = focus.is_focused(window);
         let label = field.label();
-        let known = SWATCHES.iter().any(|(_, swatch)| Some(*swatch) == current);
-        let custom = current.filter(|_| !known);
-        let count = SWATCHES.len() + usize::from(custom.is_some());
+        let choices = palette(current);
+        let count = choices.len();
         let mut group = ring(
             div()
                 .id(("effect-colors", index))
@@ -755,19 +767,15 @@ impl ReaderView {
                 .on_key_down(cx.listener(move |reader, event, window, cx| {
                     reader.effect_field_key(field, event, window, cx);
                 })),
-            // With no swatch checked, no swatch can show the group's focus.
-            focused && custom.is_some(),
+            group_ring(focused, current),
             paint.ink,
         )
         .flex()
         .flex_wrap()
         .gap_1();
-        let swatches = SWATCHES
-            .iter()
-            .map(|&(name, swatch)| (name.to_owned(), swatch))
-            .chain(custom.map(|color| (format!("Custom {}", color.to_hex()), color)));
-        for (position, (name, swatch)) in swatches.enumerate() {
+        for (position, (name, swatch)) in choices.into_iter().enumerate() {
             let checked = Some(swatch) == current;
+            let ringed = swatch_ring(focused, checked);
             let mut chip = div()
                 .id(("effect-swatch", index * 64 + position))
                 .role(Role::RadioButton)
@@ -779,7 +787,7 @@ impl ReaderView {
                 .p(px(1.0))
                 .rounded_md()
                 .border(px(RING))
-                .border_color(if checked {
+                .border_color(if ringed {
                     paint.ink
                 } else {
                     transparent_black()
@@ -792,16 +800,21 @@ impl ReaderView {
                     cx,
                 ))
                 .child(
-                    div()
-                        .size(px(18.0))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(paint.boundary())
-                        .bg(rgba(u32::from_be_bytes([
-                            swatch.r, swatch.g, swatch.b, swatch.a,
-                        ]))),
+                    // The checked swatch has a heavy ink edge, whether or
+                    // not the keyboard is on the group; the ring around it
+                    // is the keyboard's.
+                    if checked {
+                        div().border_2().border_color(paint.ink)
+                    } else {
+                        div().border_1().border_color(paint.boundary())
+                    }
+                    .size(px(18.0))
+                    .rounded_sm()
+                    .bg(rgba(u32::from_be_bytes([
+                        swatch.r, swatch.g, swatch.b, swatch.a,
+                    ]))),
                 );
-            if focused && checked {
+            if ringed {
                 chip = chip.aria_active_descendant();
             }
             group = group.child(chip);

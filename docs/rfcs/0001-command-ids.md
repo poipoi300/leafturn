@@ -268,8 +268,9 @@ restore; the other platforms toggle.
 it gives the keyboard back to what had it before, if that is still there;
 otherwise the page takes the keyboard and the command remembers where it came
 from. Without the toggle it only takes the keyboard. `NeedClosePanels` closes
-the page list and the recent books first. It runs from the keymap and the palette, moves no page and
-needs a window and nothing else, as NeeView's `CanExecute` is always true.
+the page list, the recent books and the Effects panel first. It runs from the
+keymap and the palette, moves no page and needs a window and nothing else, as
+NeeView's `CanExecute` is always true.
 
 **Close.** `CloseApplication` has no key in NeeView and none here, but a user
 can bind one, which the reader hands to the application as the palette does.

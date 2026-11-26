@@ -14,10 +14,10 @@ use super::{Premultiplied, PreparedPass, RenderScale, encode, encode_premultipli
 /// brick in pixels, brick width, brick height]`.
 ///
 /// A brick is `1 / (1 - p)` device pixels along the longer side, with `p`
-/// capped at 0.999, as the shader computes it from WPF's derivatives of the
-/// texture coordinates; bricks are square in image fractions, so on a
-/// non-square image they share its aspect ratio. The preview scales them by
-/// its resolution.
+/// the coarseness, or 0.999 when the coarseness is 1 or more, as the shader
+/// computes it from WPF's derivatives of the texture coordinates; bricks are
+/// square in image fractions, so on a non-square image they share its
+/// aspect ratio. The preview scales them by its resolution.
 pub(super) fn pixelate_grid(
     pixelation: f64,
     width: f64,
@@ -50,6 +50,12 @@ pub(super) fn pixel(pass: &PreparedPass, source: &Premultiplied, x: u32, y: u32)
         EffectType::Embossed => {
             let (amount, offset) = (c[0], c[1]);
             let alpha = source.texel(x, y)[3];
+            // The shader shows the premultiplied result; with no coverage
+            // nothing shows, and the preview's upscale would otherwise carry
+            // the colour into the margin's neighbours.
+            if alpha <= 0.0 {
+                return [0; 4];
+            }
             // The shipped shader adds `r + g + b / 3`: only blue is divided.
             let relief =
                 |p: [f32; 4]| (amount * p[1] + amount * p[0]) + amount * p[2] * (1.0 / 3.0);

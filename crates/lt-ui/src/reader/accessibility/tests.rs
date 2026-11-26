@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::{
+    effect::EffectType,
     page_order::{PageGeneration, PageHandle, PageListing, PageOrder},
     spread::PagePortion,
 };
@@ -19,6 +20,7 @@ use super::{
 };
 use crate::reader::{
     HistoryHost, LoadedPage, PageLoader, ReaderOptions, ReaderView, RecentBook,
+    effects::Control,
     install_history_host,
     tests::{ScheduledTestBook, indices, page},
 };
@@ -725,4 +727,109 @@ fn f6_visits_the_regions_on_screen_and_escape_returns_to_the_page() {
         app.tree(window).focused().name.as_deref(),
         Some("Page 3 of 5, 003.png")
     );
+}
+
+#[test]
+fn f6_visits_the_effects_panel_and_the_reader_command_closes_it() {
+    let mut app = AccessKitApp::new();
+    let window = every_region(&mut app);
+    let region = |app: &mut AccessKitApp| {
+        app.update_window(window, |view, window, _| view.focused_region(window))
+    };
+    app.update_window(window, |view, window, cx| {
+        assert!(view.dispatch_registered(on(CommandId::ToggleEffectsPanel), window, cx));
+    });
+    assert_eq!(
+        region(&mut app),
+        Some(Region::Effects),
+        "it has the keyboard"
+    );
+
+    // The panel is a stop of its own: F6 goes on past it and Shift+F6 comes
+    // back, all the way round.
+    app.keys(window, "f6");
+    assert_eq!(region(&mut app), Some(Region::Toolbar));
+    app.keys(window, "shift-f6");
+    assert_eq!(region(&mut app), Some(Region::Effects));
+    let mut visited = Vec::new();
+    for _ in 0..Region::ORDER.len() {
+        app.keys(window, "f6");
+        visited.push(region(&mut app).expect("the keyboard stays on a region"));
+    }
+    assert_eq!(
+        visited,
+        [
+            Region::Toolbar,
+            Region::Page,
+            Region::Slider,
+            Region::Filmstrip,
+            Region::PageList,
+            Region::History,
+            Region::Effects,
+        ]
+    );
+
+    // Only the controls the panel draws are on screen: with no effect on the
+    // layer it has no fields, and with a Blur, one.
+    app.update_window(window, |view, window, cx| {
+        let enabled = view.effects.focus(Control::Enabled).clone();
+        let field = |view: &ReaderView, index| view.effects.focus(Control::Field(index)).clone();
+        assert!(view.on_screen(&enabled));
+        assert!(
+            !view.on_screen(&field(view, 0)),
+            "an empty layer has no fields"
+        );
+        view.set_effect_kind(Some(EffectType::Blur), window, cx);
+        assert!(view.on_screen(&field(view, 0)));
+        assert!(!view.on_screen(&field(view, 1)), "Blur has one field");
+        view.show_effects_panel(false, window, cx);
+        assert!(!view.on_screen(&enabled), "a closed panel draws nothing");
+        assert!(!view.on_screen(&field(view, 0)));
+        // Other focus handles are not the panel's to hide.
+        assert!(view.on_screen(&view.focus));
+    });
+
+    // The keyboard goes back from the page to the control it came from, but
+    // not to one the panel no longer draws.
+    let toggle = || {
+        CommandId::FocusReader
+            .spec()
+            .invocation(Some(Argument::Focus {
+                close_panels: false,
+                toggle: true,
+            }))
+            .unwrap()
+    };
+    app.update_window(window, |view, window, cx| {
+        view.show_effects_panel(true, window, cx);
+        view.effects.focus(Control::Field(0)).focus(window, cx);
+        assert!(view.dispatch_registered(toggle(), window, cx));
+    });
+    assert_eq!(region(&mut app), Some(Region::Page));
+    app.update_window(window, |view, window, cx| {
+        view.show_effects_panel(false, window, cx);
+        assert!(view.dispatch_registered(toggle(), window, cx));
+    });
+    assert_eq!(
+        region(&mut app),
+        Some(Region::Page),
+        "the closed panel's control does not take the keyboard back"
+    );
+
+    // `window.focus.reader` with the panels closed takes the Effects panel
+    // too, and the page keeps the keyboard.
+    app.update_window(window, |view, window, cx| {
+        view.show_effects_panel(true, window, cx);
+        let close = CommandId::FocusReader
+            .spec()
+            .invocation(Some(Argument::Focus {
+                close_panels: true,
+                toggle: false,
+            }))
+            .unwrap();
+        assert!(view.dispatch_registered(close, window, cx));
+        assert!(!view.effects.open);
+        assert!(!view.page_list.open && !view.history.open);
+    });
+    assert_eq!(region(&mut app), Some(Region::Page));
 }

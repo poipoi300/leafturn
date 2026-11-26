@@ -296,11 +296,11 @@ fn embossed_effect_matches_golden() {
         10,
         &Effect::Embossed(emboss),
         &[
-            "7c7c7cff 6a6a6aff 555555c0 6f6f6f00 909090ff a4a4a440 a1a1a1ff",
-            "717171c0 82828200 868686ff 89898940 a5a5a5ff 9c9c9cff 707070ff",
-            "7b7b7bff a9a9a940 868686ff 878787ff 757575ff 5d5d5dc0 4a4a4a00",
-            "959595ff 8e8e8eff 555555ff 646464c0 6f6f6f00 8a8a8aff 8b8b8b40",
-            "858585ff 525252c0 5a5a5a00 818181ff 8f8f8f40 a7a7a7ff a0a0a0ff",
+            "7c7c7cff 6a6a6aff 555555c0 00000000 909090ff a4a4a440 a1a1a1ff",
+            "717171c0 00000000 868686ff 89898940 a5a5a5ff 9c9c9cff 707070ff",
+            "7b7b7bff a9a9a940 868686ff 878787ff 757575ff 5d5d5dc0 00000000",
+            "959595ff 8e8e8eff 555555ff 646464c0 00000000 8a8a8aff 8b8b8b40",
+            "858585ff 525252c0 00000000 818181ff 8f8f8f40 a7a7a7ff a0a0a0ff",
         ],
     );
 }
@@ -535,6 +535,63 @@ fn transparent_images_stay_transparent() {
             "{effect:?} made a transparent image visible"
         );
     }
+}
+
+#[test]
+fn embossed_leaves_transparent_pixels_transparent_black() {
+    // The shader's result is premultiplied, so the colour its relief adds to
+    // the base colour must not show where nothing covers the pixel.
+    let image = sample(7, 5);
+    let out = run(
+        &EffectType::Embossed.default_effect(),
+        &image,
+        RenderScale::UNIT,
+    );
+    let mut hidden = 0;
+    for (shown, source) in out
+        .as_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(image.as_bytes().as_chunks::<4>().0)
+    {
+        if source[3] == 0 {
+            hidden += 1;
+            assert_eq!(*shown, [0; 4]);
+        }
+    }
+    assert!(hidden > 0, "the sample has transparent pixels");
+}
+
+#[test]
+fn a_scale_without_a_density_counts_as_one() {
+    let bad = [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    for effect in variants() {
+        let unit = prepare(&effect, 9, 7, RenderScale::UNIT);
+        for value in bad {
+            for scale in [
+                RenderScale {
+                    device: value,
+                    resolution: 1.0,
+                },
+                RenderScale {
+                    device: 1.0,
+                    resolution: value,
+                },
+            ] {
+                assert_eq!(
+                    prepare(&effect, 9, 7, scale),
+                    unit,
+                    "{effect:?} at {scale:?}"
+                );
+            }
+        }
+    }
+    let real = RenderScale {
+        device: 2.0,
+        resolution: 0.5,
+    };
+    assert_eq!(real.sanitized(), real);
 }
 
 #[test]

@@ -35,6 +35,7 @@ mod canvas;
 mod composition;
 mod compositor;
 pub(crate) mod decode;
+mod dock;
 mod effects;
 mod filmstrip;
 mod history;
@@ -2080,9 +2081,15 @@ impl Render for ReaderView {
             0.0
         };
         // The history panel docks beside the page list and the Effects
-        // panel beside it, and the canvas gives way to all three.
-        let effects_right = page_list_width + self.history.width();
-        let panel_width = effects_right + self.effects.width();
+        // panel beside it, and the canvas gives way to all three. A window
+        // too narrow for them keeps each on screen, over its neighbours.
+        let dock = dock::Dock::new(
+            f32::from(window.viewport_size().width),
+            page_list_width,
+            self.history.width(),
+            self.effects.width(),
+        );
+        let panel_width = dock.taken;
         // The slider's preview and the filmstrip ask for thumbnails before
         // anything is drawn, and only for what they draw.
         let wanted = self.thumbnail_demand(
@@ -2395,7 +2402,7 @@ impl Render for ReaderView {
                 ink,
                 appearance.surface(),
                 page_list::RowColors::new(&appearance.theme),
-                page_list_width,
+                dock.history_right,
                 window,
                 cx,
             ))
@@ -2405,7 +2412,7 @@ impl Render for ReaderView {
                     surface: appearance.surface(),
                     rows: page_list::RowColors::new(&appearance.theme),
                 },
-                effects_right,
+                dock.effects_right,
                 window,
                 cx,
             ))
