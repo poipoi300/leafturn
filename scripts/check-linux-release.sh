@@ -12,7 +12,6 @@
 #   scripts/check-linux-release.sh target/release <empty output directory>
 set -euo pipefail
 
-repo=$(pwd)
 bin=$(realpath "${1:?directory holding lt-app and lt-archive-worker}")
 out=$(realpath -m "${2:?output directory}")
 mkdir -p "$out"
@@ -54,12 +53,32 @@ cargo run -q --locked -p xtask -- linux-verify "$out/release" --gpg-home "$runti
     --fingerprint "$fingerprint" --install "$out/xtask-prefix"
 
 step "Verify and install with gpg, sha256sum and tar"
+# Accepts exactly one good, valid signature whose primary key is the
+# expected one, and nothing revoked, expired or erroneous, as xtask does.
+check_signature() {
+    local signed=$1 status valid primary
+    status=$("${gpg[@]}" --status-fd 1 --verify -- "$signed.asc" "$signed" 2> /dev/null) ||
+        { echo "gpg refused the signature on $signed" >&2; return 1; }
+    if grep -Eq '^\[GNUPG:\] (REVKEYSIG|KEYREVOKED|EXPKEYSIG|KEYEXPIRED|EXPSIG|SIGEXPIRED|BADSIG|ERRSIG|NODATA|UNEXPECTED)( |$)' <<< "$status"; then
+        echo "gpg reported a revoked, expired or bad signature on $signed" >&2
+        return 1
+    fi
+    if (($(grep -c '^\[GNUPG:\] NEWSIG' <<< "$status") != 1 || $(grep -c '^\[GNUPG:\] GOODSIG ' <<< "$status") != 1)); then
+        echo "$signed does not carry exactly one good signature" >&2
+        return 1
+    fi
+    valid=$(grep '^\[GNUPG:\] VALIDSIG ' <<< "$status" || true)
+    primary=$(awk 'NF >= 12 { print $12 }' <<< "$valid")
+    if [[ $(wc -l <<< "$valid") != 1 || $primary != "$fingerprint" ]]; then
+        echo "$signed is not validly signed by primary key $fingerprint" >&2
+        return 1
+    fi
+    echo "good signature on $signed by $primary"
+}
 (
     cd "$out/release"
     for signed in SHA256SUMS "$tarball"; do
-        "${gpg[@]}" --status-fd 1 --verify "$signed.asc" "$signed" 2> /dev/null |
-            grep -E "^\[GNUPG:\] VALIDSIG $fingerprint " > /dev/null
-        echo "good signature on $signed by $fingerprint"
+        check_signature "$signed"
     done
     sha256sum --check --strict SHA256SUMS
 )
@@ -125,6 +144,11 @@ for ((attempt=0; attempt<200; ++attempt)); do
     fi
     sleep 0.05
 done
+if ((${#wayland[@]} != 1 || ${#ipc[@]} != 1)); then
+    echo "sway never opened its Wayland and IPC sockets; its log:" >&2
+    cat "$out/sway.log" >&2
+    exit 1
+fi
 export WAYLAND_DISPLAY=${wayland[0]##*/}
 export SWAYSOCK=${ipc[0]}
 for ((attempt=0; attempt<200; ++attempt)); do
@@ -168,6 +192,16 @@ launch_primary() {
     grep -Fx "HOME=$runtime/home" "$out/$name.environ" > /dev/null
     grep -Fx "XDG_RUNTIME_DIR=$runtime" "$out/$name.environ" > /dev/null
 }
+# How many processes run the installed reader, matched by executable path.
+readers() {
+    local count=0 process
+    for process in /proc/[0-9]*; do
+        if [[ $(readlink "$process/exe" 2> /dev/null) == "$prefix/bin/lt-app" ]]; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
+}
 # A second launch hands its book to the running reader and exits at once.
 warm_launch() {
     local name=$1 started status
@@ -179,9 +213,9 @@ warm_launch() {
     started=$(date +%s%N)
     status=0
     env -i "${allow[@]}" "${variables[@]}" timeout 10s "$prefix/bin/lt-app" "${arguments[@]}" > "$out/$name.log" 2>&1 || status=$?
-    echo "$name: exit $status after $(( ($(date +%s%N) - started) / 1000000 )) ms, $(pgrep -cf "^$prefix/bin/lt-app ") reader process(es)"
+    echo "$name: exit $status after $(( ($(date +%s%N) - started) / 1000000 )) ms, $(readers) reader process(es)"
     ((status == 0))
-    (($(pgrep -cf "^$prefix/bin/lt-app ") == 1))
+    (($(readers) == 1))
 }
 stop_primary() {
     kill "$app_pid"

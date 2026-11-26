@@ -10,11 +10,10 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
-use super::gpg::{Gpg, Signer};
+use super::gpg::{Fingerprint, Signer, Signing};
 use super::tarball::{self, Kind};
 use super::{Error, Inventory, io, read};
+use crate::sha256;
 
 /// The workspace programs the tarball ships, whose crates the third-party
 /// notices cover.
@@ -29,14 +28,6 @@ pub struct Inputs<'a> {
     pub notices: &'a str,
     /// The modification time every member records.
     pub mtime: u64,
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
 }
 
 /// The bytes of each tarball member, by its path under the root.
@@ -67,14 +58,14 @@ fn contents(
 }
 
 /// Builds the tarball into `out`, lists it in the checksum file and signs
-/// both with `gpg`. Returns the file names written.
+/// both with `signing`. Returns the file names written.
 pub fn package(
     root: &Path,
     inventory: &Inventory,
     version: &str,
     inputs: &Inputs<'_>,
     out: &Path,
-    gpg: &Gpg,
+    signing: &dyn Signing,
 ) -> Result<Vec<String>, Error> {
     let files = contents(root, inventory, inputs)?;
     let bytes = tarball::write(&inventory.tarball_root(version), &files, inputs.mtime)?;
@@ -89,7 +80,7 @@ pub fn package(
     let mut written = vec![name.clone(), checksums.clone()];
     for signed in [&name, checksums] {
         let signature = format!("{signed}{suffix}");
-        gpg.sign(&out.join(signed), &out.join(&signature))?;
+        signing.sign(&out.join(signed), &out.join(&signature))?;
         written.push(signature);
     }
     Ok(written)
@@ -128,28 +119,30 @@ impl fmt::Display for Report {
     }
 }
 
-/// Parses a `sha256sum` listing into file name and digest.
+/// Parses a `sha256sum` listing into file name and digest. A name listed
+/// twice is refused, so a second digest cannot hide behind the first.
 fn parse_checksums(text: &str) -> Result<BTreeMap<String, String>, String> {
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let (digest, name) = line
-                .split_once("  ")
-                .ok_or_else(|| format!("malformed line `{line}`"))?;
-            let valid = digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-            if !valid {
-                return Err(format!("malformed digest in `{line}`"));
-            }
-            Ok((name.to_owned(), digest.to_owned()))
-        })
-        .collect()
+    let mut listed = BTreeMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let (digest, name) = line
+            .split_once("  ")
+            .ok_or_else(|| format!("malformed line `{line}`"))?;
+        let valid = digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        if !valid {
+            return Err(format!("malformed digest in `{line}`"));
+        }
+        if listed.insert(name.to_owned(), digest.to_owned()).is_some() {
+            return Err(format!("{name} is listed twice"));
+        }
+    }
+    Ok(listed)
 }
 
 /// Verifies the release in `dir` against the inventory: exactly the expected
-/// files, good signatures (by `fingerprint`, when given), matching checksums,
+/// files, good signatures by the key `fingerprint`, matching checksums,
 /// and a tarball holding exactly the inventory's members with their modes,
 /// with the checked-in files and licence notices unchanged. With `install`,
 /// the tarball is then extracted into that new, empty prefix.
@@ -158,8 +151,8 @@ pub fn verify(
     inventory: &Inventory,
     version: &str,
     dir: &Path,
-    gpg: &Gpg,
-    fingerprint: Option<&str>,
+    signing: &dyn Signing,
+    fingerprint: &Fingerprint,
     install: Option<&Path>,
 ) -> Result<Report, Error> {
     let name = inventory.tarball_name(version);
@@ -193,13 +186,8 @@ pub fn verify(
 
     let mut signers = BTreeMap::new();
     for signed in [&name, checksums] {
-        let signer = gpg.verify(&dir.join(format!("{signed}{suffix}")), &dir.join(signed))?;
-        if let Some(wanted) = fingerprint.filter(|wanted| !signer.is(wanted)) {
-            problems.push(format!(
-                "{signed}: signed by {}, not {wanted}",
-                signer.primary
-            ));
-        }
+        let signature = dir.join(format!("{signed}{suffix}"));
+        let signer = signing.verify(&signature, &dir.join(signed), fingerprint)?;
         signers.insert(signed.clone(), signer);
     }
     let listed = parse_checksums(&read(&dir.join(checksums))?).map_err(|message| Error::Parse {
@@ -290,25 +278,29 @@ pub fn verify(
     })
 }
 
-/// Extracts the files under `top` into the new, empty directory `prefix`,
-/// with their modes, and checks the modes on disk.
+/// Extracts the members under the directory `top` into the new, empty
+/// directory `prefix`, giving files and directories their archive modes.
 fn extract(entries: &[tarball::Entry], top: &str, prefix: &Path) -> Result<String, Error> {
     if prefix.exists() && fs::read_dir(prefix).map_err(io(prefix))?.next().is_some() {
         return Err(Error::Usage(format!("{} is not empty", prefix.display())));
     }
+    let inside = format!("{top}/");
     for entry in entries {
-        let Some(relative) = entry.path.strip_prefix(top) else {
+        let path = if entry.path == top {
+            prefix.to_path_buf()
+        } else if let Some(relative) = entry.path.strip_prefix(&inside) {
+            prefix.join(relative)
+        } else {
             return Err(Error::Invalid(vec![format!(
                 "{}: outside {top}",
                 entry.path
             )]));
         };
-        let path = prefix.join(relative.trim_start_matches('/'));
         if entry.kind == Kind::Directory {
             fs::create_dir_all(&path).map_err(io(&path))?;
-            continue;
+        } else {
+            crate::write_file(&path, &entry.data).map_err(io(&path))?;
         }
-        fs::write(&path, &entry.data).map_err(io(&path))?;
         set_mode(&path, entry.mode)?;
     }
     Ok(prefix.display().to_string())
@@ -324,4 +316,68 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), Error> {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) -> Result<(), Error> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, kind: Kind, mode: u32) -> tarball::Entry {
+        tarball::Entry {
+            path: path.to_owned(),
+            mode,
+            kind,
+            data: b"x".to_vec(),
+        }
+    }
+
+    #[test]
+    fn extraction_stays_inside_the_top_directory_and_creates_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("prefix");
+        let entries = [
+            entry("top", Kind::Directory, 0o755),
+            entry("top/share/doc/readme", Kind::File, 0o644),
+        ];
+        extract(&entries, "top", &prefix).unwrap();
+        assert_eq!(fs::read(prefix.join("share/doc/readme")).unwrap(), b"x");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&prefix), 0o755);
+            assert_eq!(mode(&prefix.join("share/doc/readme")), 0o644);
+        }
+        let sibling = [entry("topple/file", Kind::File, 0o644)];
+        let refused = extract(&sibling, "top", &dir.path().join("other")).unwrap_err();
+        assert!(
+            refused.to_string().contains("topple/file: outside top"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn checksum_lists_refuse_repeats_and_malformed_lines() {
+        let digest = "a".repeat(64);
+        assert_eq!(
+            parse_checksums(&format!("{digest}  x\n\n{digest}  y\n"))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            parse_checksums(&format!("{digest}  x\n{}  x\n", "b".repeat(64))),
+            Err("x is listed twice".to_owned())
+        );
+        assert!(
+            parse_checksums("no separator")
+                .unwrap_err()
+                .starts_with("malformed line")
+        );
+        assert!(
+            parse_checksums(&format!("{}  x", "A".repeat(64)))
+                .unwrap_err()
+                .starts_with("malformed digest")
+        );
+    }
 }

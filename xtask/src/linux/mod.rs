@@ -723,13 +723,14 @@ pub fn run(
             Ok(format!("wrote {}", written.join(", ")))
         }
         ("linux-verify", [dir]) => {
+            let fingerprint = gpg::Fingerprint::parse(options.required("--fingerprint")?)?;
             let report = release::verify(
                 root,
                 &inventory,
                 &package.version,
                 Path::new(dir),
                 &options.gpg(),
-                options.value("--fingerprint"),
+                &fingerprint,
                 options.value("--install").map(Path::new),
             )?;
             writeln!(out, "{report}").map_err(io(Path::new("<output>")))?;
@@ -739,7 +740,7 @@ pub fn run(
         }
         ("linux-notices", [path]) => {
             let text = notices::render(&notices::metadata(root)?, &release::SHIPPED)?;
-            write_file(Path::new(path), text.as_bytes())?;
+            crate::write_file(Path::new(path), text.as_bytes()).map_err(io(Path::new(path)))?;
             Ok(format!("wrote {path}"))
         }
         ("linux-flatpak-sources", []) => {
@@ -747,7 +748,7 @@ pub fn run(
             let path = root.join(&inventory.flatpak.cargo_sources);
             let text = serde_json::to_string_pretty(&sources)
                 .map_err(|e| parse_error(&inventory.flatpak.cargo_sources, e))?;
-            write_file(&path, format!("{text}\n").as_bytes())?;
+            crate::write_file(&path, format!("{text}\n").as_bytes()).map_err(io(&path))?;
             Ok(format!("wrote {}", inventory.flatpak.cargo_sources))
         }
         _ => Err(Error::Usage(format!(
@@ -755,13 +756,6 @@ pub fn run(
             args.join(" ")
         ))),
     }
-}
-
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(io(parent))?;
-    }
-    fs::write(path, bytes).map_err(io(path))
 }
 
 /// `--name value` options and positional arguments.

@@ -40,7 +40,7 @@
         "cargo --offline run --locked -p xtask -- linux-notices /app/share/licenses/io.github.poipoi300.Leafturn/THIRD-PARTY-NOTICES.txt"
       ],
       "sources": [
-        { "type": "dir", "path": "../..", "skip": ["target", "ref", ".git"] },
+        { "type": "dir", "path": "../..", "skip": ["target", "ref", ".git", ".flatpak-builder", "build-dir"] },
         "cargo-sources.json"
       ]
     }

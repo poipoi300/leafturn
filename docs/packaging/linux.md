@@ -33,17 +33,21 @@ shells match windows to the launcher.
 - **Formats.** The `still` extensions must equal the PNG and image providers' own lists, the `zip`
   extensions must equal `ZipOptions::default()`, and `cbr` goes to `lt-archive-worker`. A new decoder
   therefore cannot ship without a MIME type.
-- **Tarball.** The test builds a real signed tarball in a temporary directory, using fake programs, a
-  throwaway GnuPG key and the real third-party notices. It verifies the tarball by fingerprint and
-  installs it into a clean prefix. Then it checks every name, every mode (755 for programs, 644 for
-  everything else), the licence notices against the checked-in files, and that a second build is
-  byte-identical.
+- **Tarball.** The test builds a tarball of fake programs with the real third-party notices in a
+  temporary directory, signs it, verifies it by fingerprint and installs it into a clean prefix. Then
+  it checks every name, every mode (755 for programs, 644 for everything else), the licence notices
+  against the checked-in files, and that a second build is byte-identical.
+
+On every lane the test signs with a stand-in that records the file's SHA-256 and answers with
+GnuPG-shaped status lines, which go through the same strict status check as real signatures. On Linux
+it repeats the whole round trip with a throwaway GnuPG key in a short directory under `/tmp`, which
+keeps `gpg-agent`'s sockets inside the Unix socket path limit. The other tests that run `gpg` are
+Linux-only too. macOS and Windows lanes therefore need no GnuPG, and the test still runs there.
 
 Other tests cover what verification rejects: a changed tarball, a checksum file signed after
-tampering, a wrong signer, stray or missing files, wrong modes, a changed desktop file, links, `..`
-or absolute members, and a non-empty install prefix.
-
-The test runs `gpg` and `gpgconf`, so every lane that runs the xtask tests needs GnuPG on `PATH`.
+tampering or naming a file twice, a wrong signer, stray or missing files, wrong modes, a changed
+desktop file, links, `.`, `..`, empty, absolute, backslash or colon member paths, numbers too large for
+a header field, and a non-empty install prefix.
 
 ## Flatpak
 
@@ -127,8 +131,11 @@ distribution it promises to support. That build host is not chosen yet (see belo
 
 ### Signing identity
 
-The commands take the signer's fingerprint, and verification fails unless both signatures come from
-that key or its primary key. The project's release key has not been created yet, so no fingerprint is
+`linux-verify` requires `--fingerprint`, a full 40- or 64-digit key fingerprint. A signature counts
+only when GnuPG's status output holds exactly one `NEWSIG`, one `GOODSIG` and one `VALIDSIG` whose
+primary-key field is that fingerprint, and no `REVKEYSIG`, `KEYREVOKED`, `EXPKEYSIG`, `KEYEXPIRED`,
+`EXPSIG`, `SIGEXPIRED`, `BADSIG`, `ERRSIG`, `NODATA` or `UNEXPECTED`. The smoke script applies the same
+rule to plain `gpg --verify`. Every `gpg` call puts `--` before file paths. The project's release key has not been created yet, so no fingerprint is
 published here. Everything below was verified with a throwaway key made for each run. That proves the
 chain from build to installed reader, not the release identity.
 
@@ -183,8 +190,8 @@ dir>` runs everything below on the release binaries of build C. Sway runs in a p
 `/proc/<pid>/environ` is checked, so nothing reached the desktop session.
 
 - **Signed tarball smoke.** The script packages the binaries with a throwaway ed25519 key. It
-  verifies with `xtask linux-verify --fingerprint`, then again with plain `gpg --verify` (both
-  `VALIDSIG` lines name the key) and `sha256sum --check --strict`. It installs with
+  verifies with `xtask linux-verify --fingerprint`, then again with plain `gpg --verify` under the
+  same strict status rule and `sha256sum --check --strict`. It installs with
   `tar --strip-components=1` into a clean prefix and diffs that against xtask's install. All modes
   match the inventory, the licence notices equal the repository's, `desktop-file-validate` and
   `appstreamcli validate` pass, and `ldd` finds every library.

@@ -20,6 +20,14 @@ pub enum NoticeError {
     /// A package named as shipped is not in the workspace.
     #[error("{0} is not a workspace package")]
     Unknown(String),
+    /// A crate's directory or licence file could not be read.
+    #[error("{path}: {message}")]
+    Io {
+        /// The file or directory.
+        path: String,
+        /// What the system reported.
+        message: String,
+    },
     /// A crate gives neither a licence expression nor a licence file.
     #[error("{0} declares no licence")]
     Unlicensed(String),
@@ -133,6 +141,30 @@ fn linked<'a>(metadata: &'a Value, shipped: &[&str]) -> Result<Vec<&'a Value>, N
     Ok(linked)
 }
 
+fn failed(path: &Path) -> impl FnOnce(std::io::Error) -> NoticeError + '_ {
+    move |error| NoticeError::Io {
+        path: path.display().to_string(),
+        message: error.to_string(),
+    }
+}
+
+/// The licence files of the crate in `directory`: those in its root, and the
+/// `license-file` its manifest names, which may sit in a subdirectory.
+fn licence_files(directory: &Path, declared: &str) -> Result<BTreeSet<String>, NoticeError> {
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(directory).map_err(failed(directory))? {
+        let entry = entry.map_err(failed(directory))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_licence_file(&name) && entry.file_type().map_err(failed(&entry.path()))?.is_file() {
+            names.insert(name);
+        }
+    }
+    if !declared.is_empty() {
+        names.insert(declared.to_owned());
+    }
+    Ok(names)
+}
+
 /// Renders the notices for the packages `shipped` from `metadata`. Identical
 /// licence texts are printed once, under every crate that carries them.
 pub fn render(metadata: &Value, shipped: &[&str]) -> Result<String, NoticeError> {
@@ -159,22 +191,13 @@ pub fn render(metadata: &Value, shipped: &[&str]) -> Result<String, NoticeError>
         let directory = Path::new(field(package, "manifest_path"))
             .parent()
             .unwrap_or(Path::new(""));
-        let mut names: Vec<String> = fs::read_dir(directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| is_licence_file(name))
-            .collect();
-        names.sort();
-        for name in names {
-            if let Ok(text) = fs::read_to_string(directory.join(&name)) {
-                texts
-                    .entry(text.trim().to_owned())
-                    .or_default()
-                    .insert(format!("{label} ({name})"));
-            }
+        for name in licence_files(directory, field(package, "license_file"))? {
+            let path = directory.join(&name);
+            let bytes = fs::read(&path).map_err(failed(&path))?;
+            texts
+                .entry(String::from_utf8_lossy(&bytes).trim().to_owned())
+                .or_default()
+                .insert(format!("{label} ({name})"));
         }
     }
     for (text, owners) in texts {
@@ -280,17 +303,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut metadata = workspace(dir.path());
         metadata["packages"][1]["license"] = Value::Null;
-        metadata["packages"][1]["license_file"] = json!("LICENSE-MIT");
+        fs::write(
+            dir.path().join("shared/LICENSES/Custom.txt"),
+            "custom terms",
+        )
+        .unwrap();
+        metadata["packages"][1]["license_file"] = json!("LICENSES/Custom.txt");
         let notices = render(&metadata, &["app"]).unwrap();
         assert!(
-            notices.contains("- shared 1.0.0: see LICENSE-MIT\n"),
+            notices.contains("shared 1.0.0 (LICENSES/Custom.txt)\n\ncustom terms\n"),
             "{notices}"
         );
+        assert!(
+            notices.contains("- shared 1.0.0: see LICENSES/Custom.txt\n"),
+            "{notices}"
+        );
+        metadata["packages"][1]["license_file"] = json!("LICENSES/Gone.txt");
+        let gone = render(&metadata, &["app"]).unwrap_err().to_string();
+        assert!(gone.contains("Gone.txt: "), "{gone}");
         metadata["packages"][1]["license_file"] = Value::Null;
         assert_eq!(
             render(&metadata, &["app"]).unwrap_err().to_string(),
             "shared 1.0.0 declares no licence"
         );
+        metadata["packages"][1]["license"] = json!("MIT");
+        metadata["packages"][1]["manifest_path"] = json!(dir.path().join("absent/Cargo.toml"));
+        let absent = render(&metadata, &["app"]).unwrap_err().to_string();
+        assert!(absent.contains("absent: "), "{absent}");
         assert_eq!(
             render(&metadata, &["ghost"]).unwrap_err().to_string(),
             "ghost is not a workspace package"

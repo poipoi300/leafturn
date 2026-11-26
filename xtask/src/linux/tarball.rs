@@ -3,11 +3,12 @@
 //!
 //! The release holds only directories and regular files under one root
 //! directory, so the reader rejects links, device nodes, extended headers,
-//! absolute paths and `..` instead of trusting an extractor to.
+//! absolute paths, `.`, `..`, empty segments, drive colons and backslashes
+//! instead of trusting an extractor to.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::path::{Component, Path};
+use std::path::Path;
 
 use flate2::Compression;
 use flate2::GzBuilder;
@@ -65,6 +66,16 @@ pub enum TarError {
     /// The archive ends inside a member or before its end marker.
     #[error("archive ends early")]
     Truncated,
+    /// A number too large for its ustar header field.
+    #[error("{path}: {field} {value} does not fit a ustar header")]
+    TooLarge {
+        /// The member.
+        path: String,
+        /// The header field.
+        field: &'static str,
+        /// The value.
+        value: u64,
+    },
     /// The same path appears twice.
     #[error("{0}: appears twice")]
     Duplicate(String),
@@ -134,11 +145,19 @@ fn header(
     let (prefix, name) = split(path).ok_or_else(|| TarError::PathTooLong(path.to_owned()))?;
     let mut block = [0u8; BLOCK];
     block[..name.len()].copy_from_slice(name.as_bytes());
-    octal(&mut block[100..108], u64::from(mode));
-    octal(&mut block[108..116], 0);
-    octal(&mut block[116..124], 0);
-    octal(&mut block[124..136], size as u64);
-    octal(&mut block[136..148], mtime);
+    for (range, field, value) in [
+        (100..108, "mode", u64::from(mode)),
+        (108..116, "uid", 0),
+        (116..124, "gid", 0),
+        (124..136, "size", size as u64),
+        (136..148, "mtime", mtime),
+    ] {
+        octal(&mut block[range], value).ok_or_else(|| TarError::TooLarge {
+            path: path.to_owned(),
+            field,
+            value,
+        })?;
+    }
     block[156] = match kind {
         Kind::File => b'0',
         Kind::Directory => b'5',
@@ -168,11 +187,17 @@ fn split(path: &str) -> Option<(&str, &str)> {
         .next_back()
 }
 
-/// Writes `value` as zero-padded octal digits and a NUL terminator.
-fn octal(field: &mut [u8], value: u64) {
-    let digits = format!("{value:0width$o}", width = field.len() - 1);
-    field[..digits.len()].copy_from_slice(digits.as_bytes());
-    field[field.len() - 1] = 0;
+/// Writes `value` as zero-padded octal digits and a NUL terminator, or
+/// returns `None` when it needs more digits than the field holds.
+fn octal(field: &mut [u8], value: u64) -> Option<()> {
+    let width = field.len() - 1;
+    let digits = format!("{value:0width$o}");
+    if digits.len() > width {
+        return None;
+    }
+    field[..width].copy_from_slice(digits.as_bytes());
+    field[width] = 0;
+    Some(())
 }
 
 /// The header checksum: the byte sum with the checksum field read as spaces.
@@ -211,13 +236,16 @@ fn text(field: &[u8]) -> String {
     String::from_utf8_lossy(&field[..end]).into_owned()
 }
 
-/// Whether `path` stays inside the directory it is extracted to.
+/// Whether `path` stays inside the directory it is extracted to and names
+/// one file on every system: plain `/`-separated segments, none empty, `.`
+/// or `..`, and no backslash or colon a Windows extractor would read as a
+/// separator or a drive.
 fn safe(path: &str) -> bool {
     !path.is_empty()
-        && !path.contains('\\')
-        && Path::new(path)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+        && !path.contains(['\\', ':'])
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 /// Reads a gzip-compressed ustar archive written by [`write`] or any tool
@@ -248,16 +276,20 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Entry>, TarError> {
         } else {
             format!("{prefix}/{name}")
         };
-        let path = full.trim_end_matches('/').to_owned();
         let kind = match block[156] {
             b'0' | 0 => Kind::File,
             b'5' => Kind::Directory,
             other => {
                 return Err(TarError::Type {
-                    path,
+                    path: full,
                     kind: char::from(other),
                 });
             }
+        };
+        // Only a directory may end in one `/`; any other empty segment is refused.
+        let path = match kind {
+            Kind::Directory => full.strip_suffix('/').unwrap_or(&full).to_owned(),
+            Kind::File => full,
         };
         if !safe(&path) {
             return Err(TarError::UnsafePath(path));
@@ -323,6 +355,23 @@ mod tests {
     }
 
     #[test]
+    fn numbers_too_large_for_their_field_are_refused_not_truncated() {
+        let millis = 1_764_000_000_000;
+        assert_eq!(
+            write("r", &files(), millis),
+            Err(TarError::TooLarge {
+                path: "r/".to_owned(),
+                field: "mtime",
+                value: millis,
+            })
+        );
+        let mut field = [0u8; 8];
+        assert_eq!(octal(&mut field, 0o7_777_777), Some(()));
+        assert_eq!(&field, b"7777777\0");
+        assert_eq!(octal(&mut field, 0o10_000_000), None);
+    }
+
+    #[test]
     fn long_paths_use_the_prefix_field_and_overlong_ones_are_refused() {
         let deep = format!("{}/{}/{}", "d".repeat(60), "e".repeat(60), "f".repeat(90));
         let bytes = write("r", &[(deep.clone(), 0o644, vec![1])], 0).unwrap();
@@ -370,7 +419,16 @@ mod tests {
                 kind: '2'
             })
         );
-        for path in ["r/../etc/passwd", "/etc/passwd", "r\\x", "./r"] {
+        for path in [
+            "r/../etc/passwd",
+            "/etc/passwd",
+            "r\\x",
+            "./r",
+            "r/./a",
+            "r//a",
+            "a:b",
+            "r/a/",
+        ] {
             assert_eq!(
                 read(&ended(raw(path, b'0', 0, &[]))),
                 Err(TarError::UnsafePath(path.to_owned())),

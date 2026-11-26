@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use sha2::Digest as _;
-
+#[cfg(target_os = "linux")]
 use super::gpg::tests::Keyring;
+use super::gpg::tests::{Digest, FINGERPRINT};
+use super::gpg::{Fingerprint, Signing};
 use super::release::{Inputs, package, verify};
 use super::*;
 
@@ -105,18 +106,52 @@ fn linux_release_inventory_matches_signed_reader_artifacts() {
     );
     assert!(!permissions.iter().any(|p| p.starts_with("--filesystem")));
 
-    let keyring = Keyring::new();
+    let notices = notices::render(&notices::metadata(&root).unwrap(), &release::SHIPPED).unwrap();
+    let version = &package_info.version;
+    // Every lane checks the tarball, checksums, status parsing and install
+    // with the digest stand-in; Linux also signs and verifies with GnuPG.
+    let stand_in = Fingerprint::parse(FINGERPRINT).unwrap();
+    signed_release_smoke(&root, &inventory, version, &notices, &Digest, &stand_in);
+    #[cfg(target_os = "linux")]
+    {
+        let keyring = Keyring::new();
+        let armoured = signed_release_smoke(
+            &root,
+            &inventory,
+            version,
+            &notices,
+            &keyring.gpg(),
+            &keyring.fingerprint,
+        );
+        for armour in armoured {
+            assert!(
+                armour.starts_with("-----BEGIN PGP SIGNATURE-----"),
+                "{armour}"
+            );
+        }
+    }
+}
+
+/// Packages a tarball of fake programs with `signing`, checks the names,
+/// checksums and reproducibility, verifies it by `fingerprint` and installs
+/// it into a clean prefix. Returns the two signatures.
+fn signed_release_smoke(
+    root: &Path,
+    inventory: &Inventory,
+    version: &str,
+    notices: &str,
+    signing: &dyn Signing,
+    fingerprint: &Fingerprint,
+) -> [String; 2] {
     let work = tempfile::tempdir().unwrap();
     let bin = programs(work.path());
     let out = work.path().join("release");
-    let version = &package_info.version;
-    let notices = notices::render(&notices::metadata(&root).unwrap(), &release::SHIPPED).unwrap();
     let inputs = Inputs {
         bin_dir: &bin,
-        notices: &notices,
+        notices,
         mtime: 1_764_000_000,
     };
-    let written = package(&root, &inventory, version, &inputs, &out, &keyring.gpg()).unwrap();
+    let written = package(root, inventory, version, &inputs, &out, signing).unwrap();
     let name = format!("leafturn-{version}-x86_64-linux.tar.gz");
     assert_eq!(
         written,
@@ -129,19 +164,9 @@ fn linux_release_inventory_matches_signed_reader_artifacts() {
     );
     let bytes = fs::read(out.join(&name)).unwrap();
     let sums = fs::read_to_string(out.join("SHA256SUMS")).unwrap();
-    assert_eq!(
-        sums,
-        format!("{}  {name}\n", hex(&sha2::Sha256::digest(&bytes)))
-    );
-    for signature in [format!("{name}.asc"), "SHA256SUMS.asc".to_owned()] {
-        let armour = fs::read_to_string(out.join(signature)).unwrap();
-        assert!(
-            armour.starts_with("-----BEGIN PGP SIGNATURE-----"),
-            "{armour}"
-        );
-    }
+    assert_eq!(sums, format!("{}  {name}\n", crate::sha256(&bytes)));
     let again = work.path().join("again");
-    package(&root, &inventory, version, &inputs, &again, &keyring.gpg()).unwrap();
+    package(root, inventory, version, &inputs, &again, signing).unwrap();
     assert_eq!(
         fs::read(again.join(&name)).unwrap(),
         bytes,
@@ -150,16 +175,22 @@ fn linux_release_inventory_matches_signed_reader_artifacts() {
 
     let prefix = work.path().join("prefix");
     let report = verify(
-        &root,
-        &inventory,
+        root,
+        inventory,
         version,
         &out,
-        &keyring.gpg(),
-        Some(&keyring.fingerprint),
+        signing,
+        fingerprint,
         Some(&prefix),
     )
     .unwrap();
     assert_eq!(report.signers.len(), 2);
+    assert!(
+        report
+            .signers
+            .values()
+            .all(|s| s.primary == fingerprint.as_str())
+    );
     let top = format!("leafturn-{version}-x86_64-linux");
     assert!(
         report
@@ -194,12 +225,11 @@ fn linux_release_inventory_matches_signed_reader_artifacts() {
         printed.ends_with(&format!("installed under {}", prefix.display())),
         "{printed}"
     );
+    [format!("{name}.asc"), "SHA256SUMS.asc".to_owned()]
+        .map(|signature| fs::read_to_string(out.join(signature)).unwrap())
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
+#[cfg(target_os = "linux")]
 #[test]
 fn the_cli_checks_packages_and_verifies_a_release() {
     let root = workspace_root();
@@ -220,7 +250,7 @@ fn the_cli_checks_packages_and_verifies_a_release() {
             "--gpg-home",
             home,
             "--key",
-            &keyring.fingerprint,
+            keyring.fingerprint.as_str(),
             "--mtime",
             "0",
         ],
@@ -235,7 +265,7 @@ fn the_cli_checks_packages_and_verifies_a_release() {
             "--gpg-home",
             home,
             "--fingerprint",
-            &keyring.fingerprint,
+            keyring.fingerprint.as_str(),
         ],
     )
     .unwrap();
@@ -252,12 +282,12 @@ fn the_cli_checks_packages_and_verifies_a_release() {
             "--gpg-home",
             home,
             "--fingerprint",
-            "0000",
+            FINGERPRINT,
         ],
     )
     .unwrap_err();
     assert!(
-        wrong.contains("SHA256SUMS: signed by ") && wrong.contains(", not 0000"),
+        wrong.starts_with("gpg verify ") && wrong.contains(&format!(", not {FINGERPRINT}")),
         "{wrong}"
     );
 
@@ -294,6 +324,15 @@ fn cli_arguments_are_checked() {
             "`soon` is not a Unix time",
         ),
         (&["linux-verify"], "unexpected arguments to linux-verify"),
+        (&["linux-verify", "dist"], "`--fingerprint` is required"),
+        (
+            &["linux-verify", "dist", "--fingerprint", "0000"],
+            "`0000` is not a 40- or 64-digit hexadecimal key fingerprint",
+        ),
+        (
+            &["linux-verify", "--fingerprint", FINGERPRINT],
+            "unexpected arguments to linux-verify",
+        ),
     ] {
         let error = task(&root, words).unwrap_err();
         assert!(error.contains(message), "{words:?}: {error}");
@@ -541,7 +580,7 @@ fn unreadable_inputs_are_reported() {
 /// A release directory whose tarball holds `files`, correctly checksummed
 /// and signed, so verification reaches the members.
 fn publish(
-    keyring: &Keyring,
+    signing: &dyn Signing,
     inventory: &Inventory,
     out: &Path,
     files: &[(String, u32, Vec<u8>)],
@@ -552,15 +591,16 @@ fn publish(
     let bytes = tarball::write(&inventory.tarball_root(version), files, 0).unwrap();
     fs::create_dir_all(out).unwrap();
     fs::write(out.join(&name), &bytes).unwrap();
-    let mut sums = format!("{}  {name}\n", hex(&sha2::Sha256::digest(&bytes)));
+    let mut sums = format!("{}  {name}\n", crate::sha256(&bytes));
     if extra_sum {
         sums.push_str(&format!("{}  stray.bin\n", "0".repeat(64)));
     }
     fs::write(out.join("SHA256SUMS"), sums).unwrap();
-    let gpg = keyring.gpg();
-    gpg.sign(&out.join(&name), &out.join(format!("{name}.asc")))
+    signing
+        .sign(&out.join(&name), &out.join(format!("{name}.asc")))
         .unwrap();
-    gpg.sign(&out.join("SHA256SUMS"), &out.join("SHA256SUMS.asc"))
+    signing
+        .sign(&out.join("SHA256SUMS"), &out.join("SHA256SUMS.asc"))
         .unwrap();
 }
 
@@ -584,13 +624,13 @@ fn good_files(root: &Path, inventory: &Inventory, bin: &Path) -> Vec<(String, u3
 fn tampered_releases_are_refused() {
     let root = workspace_root();
     let inventory = Inventory::load(&root).unwrap();
-    let keyring = Keyring::new();
-    let gpg = keyring.gpg();
+    let gpg = Digest;
+    let fingerprint = Fingerprint::parse(FINGERPRINT).unwrap();
     let work = tempfile::tempdir().unwrap();
     let bin = programs(work.path());
     let good = good_files(&root, &inventory, &bin);
     let verify_at = |out: &Path| {
-        verify(&root, &inventory, "0.1.0", out, &gpg, None, None)
+        verify(&root, &inventory, "0.1.0", out, &gpg, &fingerprint, None)
             .unwrap_err()
             .to_string()
     };
@@ -598,7 +638,7 @@ fn tampered_releases_are_refused() {
     let mut release = |files: Vec<(String, u32, Vec<u8>)>, extra_sum: bool| {
         case += 1;
         let out = work.path().join(format!("case-{case}"));
-        publish(&keyring, &inventory, &out, &files, extra_sum);
+        publish(&gpg, &inventory, &out, &files, extra_sum);
         out
     };
 
@@ -651,11 +691,16 @@ fn tampered_releases_are_refused() {
     gpg.sign(&out.join("SHA256SUMS"), &out.join("SHA256SUMS.asc"))
         .unwrap();
     assert!(verify_at(&out).contains(", SHA256SUMS says aaaa"));
-    for malformed in ["no separator\n", "ABC  x\n"] {
+    let twice = format!("{}  {name}\n", "a".repeat(64)).repeat(2);
+    for malformed in ["no separator\n", "ABC  x\n", &twice] {
         fs::write(out.join("SHA256SUMS"), malformed).unwrap();
         gpg.sign(&out.join("SHA256SUMS"), &out.join("SHA256SUMS.asc"))
             .unwrap();
-        assert!(verify_at(&out).starts_with("SHA256SUMS: malformed"));
+        let refused = verify_at(&out);
+        assert!(
+            refused.starts_with("SHA256SUMS: malformed") || refused.ends_with("is listed twice"),
+            "{refused}"
+        );
     }
 
     let out = release(good.clone(), false);
@@ -685,7 +730,7 @@ fn tampered_releases_are_refused() {
         "0.1.0",
         &out,
         &gpg,
-        None,
+        &fingerprint,
         Some(&occupied),
     )
     .unwrap_err();
@@ -702,7 +747,7 @@ fn packaging_needs_every_input() {
         notices: "",
         mtime: 0,
     };
-    let gpg = gpg::Gpg::default();
+    let gpg = Digest;
     let missing = package(&root, &inventory, "0.1.0", &inputs, work.path(), &gpg).unwrap_err();
     assert!(missing.to_string().contains("lt-app"), "{missing}");
     inventory
