@@ -25,6 +25,7 @@ lt-settings = { path = "../lt-settings", version = "0.1.0" }
 lt-raster.workspace = true
 notify = "8.2.2"
 serde_json.workspace = true
+thiserror = "2"
 
 # Media workers are Linux-only for now (spike D).
 [target.'cfg(target_os = "linux")'.dependencies]
