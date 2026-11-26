@@ -4,6 +4,7 @@
 pub mod csharp;
 pub mod import;
 pub mod ledger;
+pub mod linux;
 pub mod oracle;
 
 use std::fs;
@@ -22,6 +23,11 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
        cargo run -p xtask -- oracle-fixtures [output directory]
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
+       cargo run -p xtask -- linux-check
+       cargo run -p xtask -- linux-package --bin-dir <dir> --out <dir> [--gpg-home <dir>] [--key <id>] [--mtime <unix time>]
+       cargo run -p xtask -- linux-verify <release dir> [--gpg-home <dir>] [--fingerprint <fpr>] [--install <empty prefix>]
+       cargo run -p xtask -- linux-notices <output file>
+       cargo run -p xtask -- linux-flatpak-sources
 
   ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
   ledger check      regenerate in memory and fail if the checked-in files differ
@@ -30,6 +36,11 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   import-dry-run    stage a NeeView profile or backup and print what an import would do
   oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
   oracle-decode     check capture fingerprints and decode the visible pages to decoded.json
+  linux-check       hold the desktop entry, AppStream metadata and Flatpak manifest to packaging/linux/release.toml
+  linux-package     build the signed Linux tarball, SHA256SUMS and their detached signatures
+  linux-verify      check a Linux release's signatures, checksums and members, optionally installing it
+  linux-notices     write the third-party notices for the shipped programs
+  linux-flatpak-sources  write the offline crate sources flatpak-builder needs from Cargo.lock
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
 
@@ -68,6 +79,9 @@ pub enum TaskError {
     /// An oracle task failed.
     #[error(transparent)]
     Oracle(#[from] oracle::Error),
+    /// A Linux release task failed.
+    #[error(transparent)]
+    Linux(#[from] linux::Error),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> TaskError + '_ {
@@ -117,6 +131,12 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
         && task == "import-dry-run"
     {
         return Ok(import::run(rest, out)?);
+    }
+    if let Some((task, rest)) = args.split_first()
+        && task.starts_with("linux-")
+    {
+        let done = linux::run(task, rest, root, out)?;
+        return writeln!(out, "{done}").map_err(io(Path::new("<output>")));
     }
     let mut reference = root.join("ref/NeeView");
     let mut words = Vec::new();
