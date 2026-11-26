@@ -5,7 +5,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const GUESTS: [&str; 2] = ["lt-png-guest", "lt-fault-guest"];
+const GUESTS: [&str; 3] = ["lt-png-guest", "lt-fault-guest", "lt-epub-guest"];
 const TARGET: &str = "wasm32-unknown-unknown";
 
 /// Variables through which a coverage or lint run would leak host-only
@@ -31,6 +31,8 @@ fn main() {
         "providers/lt-png-guest",
         "providers/lt-fault",
         "providers/lt-fault-guest",
+        "providers/lt-epub",
+        "providers/lt-epub-guest",
         "Cargo.lock",
     ] {
         println!(
