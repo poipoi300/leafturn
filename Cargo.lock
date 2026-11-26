@@ -10894,8 +10894,10 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "image",
+ "lt-catalog",
  "lt-provider-zip",
  "lt-settings",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.1",

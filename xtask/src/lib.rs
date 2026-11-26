@@ -2,6 +2,7 @@
 //! May use headless format and model crates. Product crates must not depend on xtask.
 
 pub mod csharp;
+pub mod gates;
 pub mod import;
 pub mod ledger;
 pub mod oracle;
@@ -22,6 +23,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
        cargo run -p xtask -- oracle-fixtures [output directory]
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
+       cargo run -p xtask -- gates upgrade --library <path> --book <path>
 
   ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
   ledger check      regenerate in memory and fail if the checked-in files differ
@@ -30,6 +32,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   import-dry-run    stage a NeeView profile or backup and print what an import would do
   oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
   oracle-decode     check capture fingerprints and decode the visible pages to decoded.json
+  gates upgrade     open a library with the catalog and require history and bookmarks to survive
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
 
@@ -68,6 +71,9 @@ pub enum TaskError {
     /// An oracle task failed.
     #[error(transparent)]
     Oracle(#[from] oracle::Error),
+    /// A release-gate task failed.
+    #[error(transparent)]
+    Gate(#[from] gates::Error),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> TaskError + '_ {
@@ -117,6 +123,11 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
         && task == "import-dry-run"
     {
         return Ok(import::run(rest, out)?);
+    }
+    if let Some((task, rest)) = args.split_first()
+        && task == "gates"
+    {
+        return Ok(gates::run(rest, out)?);
     }
     let mut reference = root.join("ref/NeeView");
     let mut words = Vec::new();

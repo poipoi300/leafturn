@@ -7,8 +7,10 @@ publish.workspace = true
 
 [dependencies]
 image = { workspace = true, features = ["png"] }
+lt-catalog = { version = "0.1.0", path = "../crates/lt-catalog" }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-settings = { version = "0.1.0", path = "../crates/lt-settings" }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 sha2 = "0.11.1"
