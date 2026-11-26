@@ -121,6 +121,9 @@ impl ReaderView {
         Some(
             div()
                 .id("effects-panel")
+                // A narrow window slides the panel over its neighbours, so
+                // pointer events stop here rather than reach their rows.
+                .occlude()
                 .role(Role::Group)
                 .aria_label("Effects")
                 .on_key_down(cx.listener(Self::effects_key))

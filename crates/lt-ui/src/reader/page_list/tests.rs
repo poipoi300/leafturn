@@ -240,6 +240,34 @@ fn a_row_press_is_not_transferred_to_its_replacement_after_a_sort() {
 }
 
 #[test]
+fn a_panel_slid_over_the_page_list_keeps_its_clicks() {
+    // At the 570 px minimum the Effects panel slides 38 px over the page
+    // list's left edge.
+    let mut app = TestApp::new();
+    let (mut window, listing, _) = open(&mut app, 100, 570.0);
+    window.simulate_keystroke("p");
+    window.draw();
+    window.update(|view, window, cx| view.show_effects_panel(true, window, cx));
+    window.draw();
+    let covered = window.read(|view, _| {
+        let bounds = view.page_list.scroll.0.borrow().base_handle.bounds();
+        // Inside the page list, left of the Effects panel's right edge.
+        assert!(bounds.left() < px(290.0) && px(290.0) < px(312.0));
+        point(px(290.0), bounds.top() + px(ROW_HEIGHT * 1.5))
+    });
+    window.simulate_mouse_move(covered);
+    window.simulate_click(covered, MouseButton::Left);
+    selected(&window, 0, listing.generation.handle(0));
+
+    // With the Effects panel away, the same click reaches the row.
+    window.update(|view, window, cx| view.show_effects_panel(false, window, cx));
+    window.draw();
+    window.simulate_mouse_move(covered);
+    window.simulate_click(covered, MouseButton::Left);
+    selected(&window, 1, listing.generation.handle(1));
+}
+
+#[test]
 fn a_large_page_list_only_requests_viewport_rows_and_leaves_decoding_idle() {
     let mut app = TestApp::new();
     let (mut window, listing, decodes) = open(&mut app, 100_000, 900.0);

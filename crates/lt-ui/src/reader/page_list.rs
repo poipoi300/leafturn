@@ -233,6 +233,9 @@ impl PageList {
         Some(
             div()
                 .id("page-list")
+                // A narrower window slides the history and Effects panels
+                // over this one; each panel keeps pointer events to itself.
+                .occlude()
                 .role(Role::ListBox)
                 .aria_label("Page list")
                 .track_focus(&self.focus)
