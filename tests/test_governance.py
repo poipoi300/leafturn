@@ -85,8 +85,21 @@ def test_security_policy_documents_pvr_sla_boundaries_and_non_scope():
     assert "https://github.com/poipoi300/leafturn/security/advisories/new" in text
     assert "72 hours" in text
     assert "90 days" in text
-    for boundary in ("Landlock", "seccomp", "Wasmtime", "instance.lock", "lt-format-host"):
+    for boundary in (
+        "Landlock",
+        "seccomp",
+        "Wasmtime",
+        "EPOCH_TICK",
+        "deadline.rs",
+        "2 s",
+        "15 s",
+        "currently a crate stub",
+        "not yet implemented or enforced",
+        "instance.lock",
+        "lt-format-host",
+    ):
         assert boundary in text
+    assert "10 ms epoch deadlines" not in text
 
 
 def test_attribution_audit_covers_assets_licenses_checklist_and_outreach():
@@ -147,3 +160,9 @@ def test_good_first_issue_templates_have_valid_yaml_frontmatter(filename, expect
     assert "good first issue" in labels
     assert expected_label in labels
     assert "## Acceptance Criteria" in body
+    if filename == "good-first-issue-format-plugin.md":
+        assert "providers/<crate>/tests/fixtures/README.md" in body
+        assert "providers/lt-png/tests/fixtures/README.md" in body
+    if filename == "good-first-issue-translation.md":
+        assert "stub crate" in body
+        assert "unit test verifying bundle loading" not in body

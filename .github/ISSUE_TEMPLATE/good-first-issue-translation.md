@@ -16,8 +16,9 @@ assignees: []
 
 ## Implementation Scope
 
-Leafturn stores localized strings as Fluent (`.ftl`) bundles in
-`crates/lt-i18n`. Translations require no core reader or UI layout changes.
+`crates/lt-i18n` (currently a stub crate) is the planned home for Fluent
+(`.ftl`) localization bundles. Translations will not require core reader or UI
+layout changes once the bundle loader lands.
 
 - Author original translations under the repository's `MIT OR Apache-2.0`
   license; do not copy NeeView's `.restext` files directly without provenance
@@ -31,6 +32,6 @@ Leafturn stores localized strings as Fluent (`.ftl`) bundles in
   placeholders.
 - [ ] Covers core reader toolbar controls, settings categories, and error
   messages.
-- [ ] Includes a unit test verifying bundle loading and placeholder
-  substitution in `crates/lt-i18n`.
+- [ ] Preserves original message keys and placeholder names so the bundle
+  integrates cleanly once the `crates/lt-i18n` loader is implemented.
 - [ ] All commits are DCO-signed (`git commit -s`).

@@ -85,15 +85,19 @@ The following surfaces are explicitly in scope for security reports:
 - **WASM format providers** (`crates/lt-format-host/src/wasm/mod.rs`) run in
   Wasmtime and may import only `lt:format/types`, `lt:format/source`,
   `lt:format/output`, and `lt:format/log` — never WASI filesystem, sockets, or
-  environment variables — with per-store memory limits, 10 ms epoch deadlines,
+  environment variables — with per-store memory limits, a 10 ms epoch tick
+  (`EPOCH_TICK`) enforcing per-call deadlines (2 s for `probe`; 15 s for
+  `start`, `open`, `decode`, and `list` in `crates/lt-format-host/src/deadline.rs`),
   and poison-count disablement. Any sandbox escape, unauthorized host import,
   or resource-limit bypass is in scope.
 - **Optional native codec packs** (such as `lt-archive-worker`, `lt-heif`, and
   `lt-media-worker` FFmpeg/GStreamer/libmpv backends) are untrusted-input
   parsers that must remain isolated behind worker boundaries.
-- **Scripting** (`crates/lt-script`) enforces explicit capability permissions
-  over the NeeView script facade; privilege escalation beyond granted script
-  capabilities is in scope.
+- **Scripting** (`crates/lt-script`, currently a crate stub on `main`):
+  capability enforcement over the QuickJS host and NeeView script facade is
+  not yet implemented or enforced on `main`, and remains in scope as a planned
+  security boundary (privilege escalation beyond granted script capabilities)
+  once scripting lands.
 
 ### 4. Single-Instance Hand-Off and Local Privacy
 

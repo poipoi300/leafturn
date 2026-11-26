@@ -33,5 +33,6 @@ changes to `lt-core` or `lt-ui`.
   including truncated inputs, oversized dimensions, and deterministic pixel
   output.
 - [ ] Includes synthetic or `CC0-1.0` test fixtures with documented provenance
-  in `tests/fixtures/README.md`.
+  in `providers/<crate>/tests/fixtures/README.md` (for example,
+  `providers/lt-png/tests/fixtures/README.md`).
 - [ ] Builds and passes tests offline (`cargo nextest run --locked --workspace`).
