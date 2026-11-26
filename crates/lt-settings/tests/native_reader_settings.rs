@@ -910,3 +910,32 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         })) if matches!(&issues[..], [SettingIssue::RetiredKey(path)] if path == "Slider.IsHidePageSliderInFullscreen")
     ));
 }
+
+#[test]
+fn settings_text_is_the_file_without_the_file_system() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let settings = NativeSettings {
+        history: HistorySettings {
+            is_save_history: false,
+        },
+        ..NativeSettings::default()
+    };
+    SettingsFile::new(&path).save(&settings).unwrap();
+    let text = settings.to_toml().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(NativeSettings::from_toml(&text).unwrap(), settings);
+
+    assert!(matches!(
+        NativeSettings::from_toml("schema_version = 2\n"),
+        Err(DecodeError::Version(_))
+    ));
+    assert!(matches!(
+        NativeSettings::from_toml("schema_version ="),
+        Err(DecodeError::Syntax(_))
+    ));
+    assert!(matches!(
+        NativeSettings::from_toml(&format!("{VERSION}[Unknown]\n")),
+        Err(DecodeError::Validation(_))
+    ));
+}

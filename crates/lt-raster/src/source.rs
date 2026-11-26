@@ -154,7 +154,10 @@ impl RegionSprites {
         let grid = self.pyramid.grid();
         (0..grid.sprite_edge())
             .map(|local| {
-                let point = u64::from((start + local).saturating_sub(grid.gutter()))
+                // A tile at the far edge of a level near `u32::MAX` wide
+                // reaches past `u32` once its gutter is added.
+                let point = (u64::from(start) + u64::from(local))
+                    .saturating_sub(u64::from(grid.gutter()))
                     .min(u64::from(extent).div_ceil(scale) - 1);
                 let centre = (point * scale + scale / 2).min(u64::from(extent - 1));
                 centre_sample(centre, extent, native)
@@ -174,8 +177,9 @@ pub const fn oriented_size((width, height): (u32, u32), orientation: u8) -> (u32
 }
 
 fn centre_sample(index: u64, extent: u32, source: u32) -> u32 {
-    u32::try_from((index * 2 + 1) * u64::from(source) / (2 * u64::from(extent)))
-        .expect("sample is within source")
+    // u128 holds the doubled centre times any u32 source.
+    let sample = (2 * u128::from(index) + 1) * u128::from(source) / (2 * u128::from(extent));
+    u32::try_from(sample).expect("sample is within source")
 }
 
 impl SpriteSource for RegionSprites {
@@ -481,6 +485,39 @@ mod tests {
     use lt_core::pyramid::TileGrid;
 
     use super::*;
+
+    #[test]
+    fn source_tiles_of_the_widest_images_sample_inside_the_source() {
+        let edge = u32::MAX;
+        let sprites = RegionSprites::new(
+            (edge, edge),
+            (edge, edge),
+            Bgra8Image::filled(1, 1, [0; 4]),
+            6,
+            TileRead {
+                input: 1,
+                scratch: 1,
+                volume: 0,
+                serial: false,
+            },
+            None,
+            Box::new(move |xs, ys, _| {
+                assert!(xs.iter().chain(ys).all(|&sample| sample < edge));
+                Ok(vec![0; xs.len() * ys.len() * 4])
+            }),
+        );
+        let level = sprites.pyramid().level(0);
+        let corner = TileKey {
+            level: 0,
+            col: level.cols - 1,
+            row: level.rows - 1,
+        };
+        let sprite = sprites
+            .decode_sprite(corner, &Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(sprite.width(), TileGrid::DEFAULT.sprite_edge());
+        assert_eq!(centre_sample(u64::from(edge - 1), edge, edge), edge - 1);
+    }
 
     #[test]
     fn compressed_interior_can_fall_back_to_one_native_chunk() {
