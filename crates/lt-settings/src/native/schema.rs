@@ -2,6 +2,7 @@ use lt_core::book_setting::{
     AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
     SelectMode,
 };
+use lt_core::loupe::LongButtonDownMode;
 use lt_core::notice::ShowMessageStyle;
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::reading::PageEndAction;
@@ -11,7 +12,10 @@ use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
-use super::{FilmStripSettings, HistorySettings, NativeSettings, SliderSettings};
+use super::{
+    FilmStripSettings, HistorySettings, LoupeSettings, MouseSettings, NativeSettings,
+    SliderSettings,
+};
 use crate::neeview::schema::Schema;
 
 const VERSION: i64 = 1;
@@ -41,8 +45,12 @@ const THUMBNAIL_SIZE: &str = "ThumbnailSize";
 const IMAGE_WIDTH: &str = "ImageWidth";
 const SLIDER: &str = "Slider";
 const SLIDER_SOURCE: &str = "neeview-46.3-slider-config";
+const LOUPE: &str = "Loupe";
+const LOUPE_SOURCE: &str = "neeview-46.3-loupe-config";
+const MOUSE: &str = "Mouse";
+const MOUSE_SOURCE: &str = "neeview-46.3-mouse-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 12] = [
+pub(super) const TABLES: [&str; 14] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -55,6 +63,8 @@ pub(super) const TABLES: [&str; 12] = [
     HISTORY,
     FILM_STRIP,
     SLIDER,
+    LOUPE,
+    MOUSE,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
@@ -157,6 +167,8 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     );
     let slider: SliderValues =
         read_table(document.remove(SLIDER), SLIDER, SLIDER_SOURCE, &mut issues);
+    let loupe: LoupeValues = read_table(document.remove(LOUPE), LOUPE, LOUPE_SOURCE, &mut issues);
+    let mouse: MouseValues = read_table(document.remove(MOUSE), MOUSE, MOUSE_SOURCE, &mut issues);
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -175,6 +187,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         issues.push(issue);
     }
     if let Err(issue) = validate_slider(&slider) {
+        issues.push(issue);
+    }
+    if let Err(issue) = validate_loupe(&loupe) {
+        issues.push(issue);
+    }
+    if let Err(issue) = validate_mouse(&mouse) {
         issues.push(issue);
     }
     if !issues.is_empty() {
@@ -198,6 +216,8 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
             image_width: film_strip.image_width,
         },
         slider: slider.settings(),
+        loupe: loupe.settings(),
+        mouse: mouse.settings(),
     })
 }
 
@@ -213,6 +233,10 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_film_strip(&film_strip)?;
     let slider = SliderValues::of(settings);
     validate_slider(&slider)?;
+    let loupe = LoupeValues::of(settings);
+    validate_loupe(&loupe)?;
+    let mouse = MouseValues::of(settings);
+    validate_mouse(&mouse)?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
         (
@@ -300,6 +324,14 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             SLIDER.into(),
             Value::Table(write_table(slider, SLIDER_SOURCE)?),
         ),
+        (
+            LOUPE.into(),
+            Value::Table(write_table(loupe, LOUPE_SOURCE)?),
+        ),
+        (
+            MOUSE.into(),
+            Value::Table(write_table(mouse, MOUSE_SOURCE)?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -332,6 +364,8 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
             image_width: settings.film_strip.image_width,
         }),
         SLIDER => Table::try_from(SliderValues::of(settings)),
+        LOUPE => Table::try_from(LoupeValues::of(settings)),
+        MOUSE => Table::try_from(MouseValues::of(settings)),
         _ => return None,
     };
     Some(full.expect("native settings serialize to a TOML table"))
@@ -407,10 +441,21 @@ pub(super) fn assign(
             validate_slider(&slider)?;
             settings.slider = slider.settings();
         }
-        _ => {
+        LOUPE => {
+            let loupe: LoupeValues = full.try_into().map_err(invalid)?;
+            validate_loupe(&loupe)?;
+            settings.loupe = loupe.settings();
+        }
+        MOUSE => {
+            let mouse: MouseValues = full.try_into().map_err(invalid)?;
+            validate_mouse(&mouse)?;
+            settings.mouse = mouse.settings();
+        }
+        HISTORY => {
             let history: HistoryValues = full.try_into().map_err(invalid)?;
             settings.history.is_save_history = history.is_save_history;
         }
+        _ => unreachable!("TABLES matches every native table"),
     }
     Ok(())
 }
@@ -471,6 +516,37 @@ fn validate_slider(values: &SliderValues) -> Result<(), SettingIssue> {
     Err(SettingIssue::InvalidValue {
         table: SLIDER,
         reason: "Thickness must be between 15 and 50".into(),
+    })
+}
+
+fn validate_loupe(values: &LoupeValues) -> Result<(), SettingIssue> {
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    let reason = if !positive(values.minimum_scale) {
+        "MinimumScale must be finite and positive"
+    } else if !positive(values.maximum_scale) {
+        "MaximumScale must be finite and positive"
+    } else if !positive(values.default_scale) {
+        "DefaultScale must be finite and positive"
+    } else if !positive(values.scale_step) {
+        "ScaleStep must be finite and positive"
+    } else if !(values.speed.is_finite() && values.speed >= 0.0) {
+        "Speed must be finite and non-negative"
+    } else {
+        return Ok(());
+    };
+    Err(SettingIssue::InvalidValue {
+        table: LOUPE,
+        reason: reason.into(),
+    })
+}
+
+fn validate_mouse(values: &MouseValues) -> Result<(), SettingIssue> {
+    if values.long_button_down_time.is_finite() && values.long_button_down_time > 0.0 {
+        return Ok(());
+    }
+    Err(SettingIssue::InvalidValue {
+        table: MOUSE,
+        reason: "LongButtonDownTime must be finite and positive".into(),
     })
 }
 
@@ -1054,4 +1130,114 @@ enum ShowMessageStyleDef {
     NormalIconOnly,
     Tiny,
     TinyIconOnly,
+}
+
+/// The `LoupeConfig` values.
+#[derive(Serialize, Deserialize)]
+struct LoupeValues {
+    #[serde(rename = "IsLoupeCenter")]
+    is_loupe_center: bool,
+    #[serde(rename = "MinimumScale")]
+    minimum_scale: f64,
+    #[serde(rename = "MaximumScale")]
+    maximum_scale: f64,
+    #[serde(rename = "DefaultScale")]
+    default_scale: f64,
+    #[serde(rename = "ScaleStep")]
+    scale_step: f64,
+    #[serde(rename = "IsResetByRestart")]
+    is_reset_by_restart: bool,
+    #[serde(rename = "IsResetByPageChanged")]
+    is_reset_by_page_changed: bool,
+    #[serde(rename = "IsWheelScalingEnabled")]
+    is_wheel_scaling_enabled: bool,
+    #[serde(rename = "Speed")]
+    speed: f64,
+    #[serde(rename = "IsEscapeKeyEnabled")]
+    is_escape_key_enabled: bool,
+    #[serde(rename = "IsVisibleLoupeInfo")]
+    is_visible_loupe_info: bool,
+    #[serde(rename = "IsBaseOnOriginal")]
+    is_base_on_original: bool,
+}
+
+impl LoupeValues {
+    fn of(settings: &NativeSettings) -> Self {
+        let loupe = settings.loupe;
+        Self {
+            is_loupe_center: loupe.is_loupe_center,
+            minimum_scale: loupe.minimum_scale,
+            maximum_scale: loupe.maximum_scale,
+            default_scale: loupe.default_scale,
+            scale_step: loupe.scale_step,
+            is_reset_by_restart: loupe.is_reset_by_restart,
+            is_reset_by_page_changed: loupe.is_reset_by_page_changed,
+            is_wheel_scaling_enabled: loupe.is_wheel_scaling_enabled,
+            speed: loupe.speed,
+            is_escape_key_enabled: loupe.is_escape_key_enabled,
+            is_visible_loupe_info: loupe.is_visible_loupe_info,
+            is_base_on_original: loupe.is_base_on_original,
+        }
+    }
+
+    fn settings(&self) -> LoupeSettings {
+        LoupeSettings {
+            is_loupe_center: self.is_loupe_center,
+            minimum_scale: self.minimum_scale,
+            maximum_scale: self.maximum_scale,
+            default_scale: self.default_scale,
+            scale_step: self.scale_step,
+            is_reset_by_restart: self.is_reset_by_restart,
+            is_reset_by_page_changed: self.is_reset_by_page_changed,
+            is_wheel_scaling_enabled: self.is_wheel_scaling_enabled,
+            speed: self.speed,
+            is_escape_key_enabled: self.is_escape_key_enabled,
+            is_visible_loupe_info: self.is_visible_loupe_info,
+            is_base_on_original: self.is_base_on_original,
+        }
+    }
+}
+
+impl Default for LoupeValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
+
+/// The `MouseConfig` long-press values the reader acts on.
+#[derive(Serialize, Deserialize)]
+struct MouseValues {
+    #[serde(rename = "LongButtonDownMode", with = "LongButtonDownModeDef")]
+    long_button_down_mode: LongButtonDownMode,
+    #[serde(rename = "LongButtonDownTime")]
+    long_button_down_time: f64,
+}
+
+impl MouseValues {
+    fn of(settings: &NativeSettings) -> Self {
+        Self {
+            long_button_down_mode: settings.mouse.long_button_down_mode,
+            long_button_down_time: settings.mouse.long_button_down_time,
+        }
+    }
+
+    fn settings(&self) -> MouseSettings {
+        MouseSettings {
+            long_button_down_mode: self.long_button_down_mode,
+            long_button_down_time: self.long_button_down_time,
+        }
+    }
+}
+
+impl Default for MouseValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LongButtonDownMode")]
+enum LongButtonDownModeDef {
+    None,
+    Loupe,
 }

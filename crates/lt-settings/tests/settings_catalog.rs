@@ -113,6 +113,22 @@ fn invalid_values_are_refused_and_leave_the_settings_unchanged() {
             SettingValue::Number(-1.0),
             "ScrollDuration",
         ),
+        (
+            "Loupe.DefaultScale",
+            SettingValue::Number(0.0),
+            "DefaultScale",
+        ),
+        ("Loupe.Speed", SettingValue::Number(-0.5), "Speed"),
+        (
+            "Mouse.LongButtonDownTime",
+            SettingValue::Number(0.0),
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse.LongButtonDownMode",
+            text("Repeat"),
+            "unknown variant",
+        ),
     ] {
         let setting = catalog::find(path).unwrap();
         let issue = setting.set(&mut settings, &value).unwrap_err();
@@ -273,6 +289,11 @@ fn number_ranges_step_on_their_grid_and_format_their_unit() {
         ..range
     };
     assert_eq!(ratio.format(1.5), "1.50");
+    let mag = Range {
+        unit: Unit::Magnification,
+        ..range
+    };
+    assert_eq!(mag.format(2.0), "×2.0");
     // 0.29 × 100 is 28.999999999999996 in binary, still two places.
     let odd = Range {
         step: 0.29,

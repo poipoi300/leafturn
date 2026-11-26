@@ -24,16 +24,19 @@ pub enum Page {
     View,
     /// The page slider along the bottom of the reader.
     Slider,
+    /// Magnifying glass (loupe) mode and hold-to-zoom long press.
+    Loupe,
 }
 
 impl Page {
     /// Every page, in navigation order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Book,
         Self::Opening,
         Self::View,
         Self::Slider,
+        Self::Loupe,
     ];
 
     /// The page's navigation title.
@@ -45,6 +48,7 @@ impl Page {
             Self::Opening => "Opening books",
             Self::View => "View",
             Self::Slider => "Slider",
+            Self::Loupe => "Loupe",
         }
     }
 
@@ -65,6 +69,10 @@ impl Page {
             Self::Slider => {
                 "The page slider along the bottom of the reader: whether it shows, its size, \
                  direction, page number and wheel."
+            }
+            Self::Loupe => {
+                "Magnifying glass magnification, panning, on-screen indicator, reset rules and \
+                 hold-to-zoom long press."
             }
         }
     }
@@ -140,6 +148,8 @@ pub enum Unit {
     Ratio,
     /// Whole logical pixels.
     Pixels,
+    /// A loupe magnification factor shown as `×2.0`.
+    Magnification,
 }
 
 impl Range {
@@ -171,6 +181,7 @@ impl Range {
             Unit::Percent => format!("{:.0}%", value * 100.0),
             Unit::Ratio => format!("{value:.2}"),
             Unit::Pixels => format!("{value:.0} px"),
+            Unit::Magnification => format!("×{value:.1}"),
         }
     }
 }
@@ -505,6 +516,7 @@ const LOADING_STYLE: &[Choice] = &[
     choice("Tiny", "Small message"),
     choice("TinyIconOnly", "Small icon"),
 ];
+const LONG_BUTTON_DOWN_MODE: &[Choice] = &[choice("None", "Off"), choice("Loupe", "Loupe")];
 const SECONDS: Control = Control::Number(Range {
     min: 0.0,
     max: 1.0,
@@ -953,6 +965,135 @@ static SETTINGS: &[Setting] = &[
         "Slider.IsSliderLinkedFilmStrip",
         "Link the slider to the filmstrip",
         "While the filmstrip shows, dragging the slider moves only the strip, and the page changes when you let go.",
+        Control::Toggle,
+    ),
+    // Loupe
+    setting(
+        Page::Loupe,
+        "Mouse.LongButtonDownMode",
+        "Long-press mouse button",
+        "Holding a mouse button on the page enters hold-to-zoom loupe mode.",
+        Control::Choice(LONG_BUTTON_DOWN_MODE),
+    ),
+    setting(
+        Page::Loupe,
+        "Mouse.LongButtonDownTime",
+        "Long-press delay",
+        "How long a mouse button must be held before hold-to-zoom activates.",
+        Control::Number(Range {
+            min: 0.1,
+            max: 2.0,
+            step: 0.1,
+            unit: Unit::Seconds,
+        }),
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.DefaultScale",
+        "Default magnification",
+        "The initial loupe magnification when starting fresh.",
+        Control::Number(Range {
+            min: 1.0,
+            max: 20.0,
+            step: 0.5,
+            unit: Unit::Magnification,
+        }),
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.MinimumScale",
+        "Minimum magnification",
+        "The lowest magnification the loupe can step down to.",
+        Control::Number(Range {
+            min: 1.0,
+            max: 20.0,
+            step: 0.5,
+            unit: Unit::Magnification,
+        }),
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.MaximumScale",
+        "Maximum magnification",
+        "The highest magnification the loupe can step up to.",
+        Control::Number(Range {
+            min: 1.0,
+            max: 20.0,
+            step: 1.0,
+            unit: Unit::Magnification,
+        }),
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.ScaleStep",
+        "Magnification step",
+        "How much each wheel notch or scale command changes loupe magnification.",
+        Control::Number(Range {
+            min: 0.1,
+            max: 5.0,
+            step: 0.1,
+            unit: Unit::Magnification,
+        }),
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.Speed",
+        "Pan speed",
+        "Multiplier applied to pointer movement while panning in loupe mode.",
+        Control::Number(Range {
+            min: 0.0,
+            max: 10.0,
+            step: 0.1,
+            unit: Unit::Magnification,
+        }),
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.IsLoupeCenter",
+        "Centre on pointer",
+        "Move the point under the pointer to the centre of the viewport when entering loupe mode.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.IsWheelScalingEnabled",
+        "Scale with mouse wheel",
+        "Use the vertical mouse wheel to change magnification while loupe mode is active.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.IsVisibleLoupeInfo",
+        "Show magnification indicator",
+        "Display the current magnification badge in the upper-right corner while loupe mode is active.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.IsEscapeKeyEnabled",
+        "Exit with Escape",
+        "Pressing Escape exits loupe mode.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.IsResetByPageChanged",
+        "Exit on page change",
+        "Turning or jumping to another page exits loupe mode.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.IsResetByRestart",
+        "Reset scale on entry",
+        "Return to the default magnification each time loupe mode starts instead of remembering the last level.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::Loupe,
+        "Loupe.IsBaseOnOriginal",
+        "Base magnification on original size",
+        "Measure loupe magnification against the page's original pixels rather than the current view zoom.",
         Control::Toggle,
     ),
 ];
