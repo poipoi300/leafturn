@@ -4,7 +4,8 @@ Nightly GPUI Kit canary, packaged install and upgrade, and the long-session
 soak live outside the pull-request workflow. The library is
 `tools/release_gates` (`python3 -m tools.release_gates`). Catalog migration
 goes through `cargo run -p xtask -- gates upgrade`, which opens the library
-with `lt-catalog`.
+with `lt-catalog`. `gates seed` writes the version-1 fixture with that
+catalog's native path key.
 
 ## Commands
 
@@ -98,12 +99,14 @@ inserts one bookmark at tick 60. A second open must show the same history and
 the same bookmark. An empty history, a relative book path, or a SQLite file
 that is not a Leafturn library is an error.
 
-`verify-linux --upgrader rust` shells out to xtask for that open, with
-`cargo`'s working directory set to `--root`. `--upgrader python` applies the
-same SQL in-process and is what the unit tests use for the portable ZIP. The
-xtask path is covered by `xtask` tests and by the local run below. The seeded
+`verify-linux --upgrader rust` seeds with `cargo run -p xtask -- gates seed`
+and migrates with `gates upgrade`. Both run with `cargo`'s working directory
+set to `--root`, including on macOS and Windows, so those hosts never call
+the POSIX-only Python seeder. `--upgrader python` applies the same SQL
+in-process and is what the unit tests use for the portable ZIP. The seeded
 `mapped_path` is the catalog's native path key: absolute, `.` and `..`
-collapsed, then the JSON string of that path. After the migration, xtask
+collapsed, then `serde_json` of that `OsStr`. On Unix that is
+`{"Unix":[<path bytes>]}`, not a JSON string. After the migration, xtask
 requires `Catalog::find_native` of `--book` to return the history book's id.
 
 ## GPUI Kit canary
@@ -119,11 +122,15 @@ environment, not interpolated into the shell script.
 `canary-apply` turns any exact `gpui-kit` pin (`=1.2.3`, including a pre or
 build suffix) into a `>=` bound, because a git `main` version does not satisfy
 an exact pin, and appends `[patch.crates-io]` to the workspace manifest. The
-fast leg also adds Kit's `gpui-fast` feature and patches `gpui-fast`,
-`gpui-fast-platform`, and `gpui-fast-web` from
-`https://github.com/longbridge/gpui-fast`. The kit leg patches `gpui-kit`
-from `https://github.com/longbridge/gpui-kit`. A `[patch]` table that is
-already present is refused. Refs that contain `..` or a quote are refused.
+fast leg also adds Kit's `gpui-fast` feature on every `gpui-kit` dependency
+line, including a bare string pin that sits next to a table which already
+lists other features. It does not patch `gpui-fast`, `gpui-fast-platform`, or
+`gpui-fast-web` from `https://github.com/longbridge/gpui-fast`. That
+repository publishes `gpui`, `gpui_platform`, and `gpui_web`, so a patch of
+the `gpui-fast*` names makes `cargo metadata` fail. Kit `main` resolves the
+crates its feature declares. Every leg patches `gpui-kit` from
+`https://github.com/longbridge/gpui-kit`. A `[patch]` table that is already
+present is refused. Refs that contain `..` or a quote are refused.
 
 The state file is written before any workspace file changes. A failed write
 restores from that state. The helper also writes `.cargo/config.toml` with
@@ -133,10 +140,12 @@ directory. `canary-restore` writes them back and removes files the apply step
 created.
 
 After apply, the workflow runs `cargo metadata --format-version 1` and
-`canary-verify`. The leg fails when `gpui-kit` (and, on the fast leg, the
-three `gpui-fast*` crates) did not resolve from those git URLs. An unused
-patch is ignored by Cargo and must not be reported as compatible. The summary
-sets `compatible` only when the check, the smoke, the restore, and that
+`canary-verify`. The leg fails when `gpui-kit` did not resolve from its git
+URL. On the fast leg it also fails when `gpui-fast`, `gpui-fast-platform`, or
+`gpui-fast-web` is absent from the resolved graph. A crates.io source for
+those three names is success. An unused patch is ignored by Cargo and must
+not be reported as compatible. The summary sets `compatible` only when
+the check, the smoke, the restore, and that
 resolution all succeeded. `cargo check` in that job is not `--locked`: the
 patch is allowed to update the lockfile in the runner checkout only. Restore
 still runs when the check fails, and the summary artifact is uploaded on

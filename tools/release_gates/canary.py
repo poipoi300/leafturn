@@ -1,11 +1,15 @@
-"""Patch GPUI Kit, and optionally GPUI Fast, without keeping the edit.
+"""Patch GPUI Kit without keeping the edit.
 
 Cargo only honours `[patch]` in a workspace manifest. The helper relaxes any
 exact `gpui-kit` pin (a git `main` version would not satisfy `=0.10.0`),
-enables Kit's `gpui-fast` feature on that leg, appends the patch, and writes
-`.cargo/config.toml` so the fetch uses the git CLI. The original bytes are
-recorded before any workspace file changes. `canary-restore` puts them back,
-including `Cargo.lock`.
+enables Kit's `gpui-fast` feature on that leg, appends a patch for `gpui-kit`
+only, and writes `.cargo/config.toml` so the fetch uses the git CLI. The
+original bytes are recorded before any workspace file changes.
+`canary-restore` puts them back, including `Cargo.lock`.
+
+`longbridge/gpui-fast` publishes `gpui`, `gpui_platform`, and `gpui_web`, not
+packages named `gpui-fast*`. The fast leg therefore does not patch those
+names. Kit `main` resolves the crates its `gpui-fast` feature declares.
 """
 
 import base64
@@ -20,9 +24,8 @@ from tools.release_gates import GateError
 KIT_GIT = "https://github.com/longbridge/gpui-kit"
 FAST_GIT = "https://github.com/longbridge/gpui-fast"
 KIT_PACKAGES = ("gpui-kit",)
-# Crate names Kit's `gpui-fast` feature actually depends on. Patching the
-# `gpui-pre*` names does not select these, and Cargo ignores a patch that
-# satisfies no requirement.
+# Names Kit's `gpui-fast` feature depends on. They are crates.io packages
+# declared by gpui-kit, not packages in the gpui-fast git repository.
 FAST_PACKAGES = ("gpui-fast", "gpui-fast-platform", "gpui-fast-web")
 _REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _EXACT = r"=\d+\.\d+\.\d+[0-9A-Za-z.+-]*"
@@ -85,16 +88,16 @@ def _enable_fast_feature(text: str) -> str:
         extra = '"gpui-fast"' if not piece.strip() else f'{piece}, "gpui-fast"'
         return f"{match.group(1)}{extra}{match.group(3)}"
 
-    if _FEATURES.search(text):
-        return _FEATURES.sub(add_feature, text)
+    text = _FEATURES.sub(add_feature, text)
 
     def add_table(match: re.Match[str]) -> str:
-        body = match.group(1).rstrip().rstrip(",")
+        body = match.group(1)
+        if re.search(r"features\s*=", body):
+            return match.group(0)
+        body = body.rstrip().rstrip(",")
         return 'gpui-kit = {' + body + ', features = ["gpui-fast"] }'
 
-    if _TABLE.search(text):
-        return _TABLE.sub(add_table, text)
-
+    text = _TABLE.sub(add_table, text)
     return _LOOSE_STRING.sub(
         r'gpui-kit = { version = "\1", features = ["gpui-fast"] }',
         text,
@@ -119,17 +122,15 @@ def relax_kit_pin(text: str, *, fast: bool = False) -> str:
 def patch_table(spec: CanarySpec) -> str:
     """The `[patch.crates-io]` table for this canary leg.
 
-    Kit `main` carries the `gpui-pre` pin it was built against, so the kit leg
-    moves `gpui-pre` by resolving that manifest. The fast leg also patches the
-    `gpui-fast*` crates Kit's feature depends on.
+    Only `gpui-kit` is patched. The fast leg enables Kit's `gpui-fast` feature
+    and lets that manifest resolve `gpui-fast`, `gpui-fast-platform`, and
+    `gpui-fast-web`. Patching those names from `FAST_GIT` fails `cargo
+    metadata`, because that repository does not publish them.
     """
 
     lines = ["[patch.crates-io]"]
     for name in KIT_PACKAGES:
         lines.append(f'{name} = {{ git = "{KIT_GIT}", branch = "{spec.kit_ref}" }}')
-    if spec.fast:
-        for name in FAST_PACKAGES:
-            lines.append(f'{name} = {{ git = "{FAST_GIT}", branch = "{spec.fast_ref}" }}')
     return "\n".join(lines) + "\n"
 
 
@@ -242,20 +243,23 @@ def canary_matrix(event_name: str, include_fast: str) -> dict[str, list[dict[str
 
 
 def expected_sources(spec: CanarySpec) -> dict[str, str]:
-    """Package name to the git URL that leg must have resolved."""
+    """Git URL the patched `gpui-kit` package must have resolved from.
 
-    sources = {"gpui-kit": KIT_GIT}
-    if spec.fast:
-        for name in FAST_PACKAGES:
-            sources[name] = FAST_GIT
-    return sources
+    Fast crates are not patched. `verify_resolution` only requires their names
+    when `spec.fast` is set.
+    """
+
+    del spec
+    return {"gpui-kit": KIT_GIT}
 
 
 def verify_resolution(packages: list[dict[str, object]], spec: CanarySpec) -> dict[str, str]:
-    """Fail when a patched crate was resolved from anywhere but its git source.
+    """Fail when Kit was not resolved from its git source.
 
     Cargo warns and continues when a patch matches nothing. A green `cargo
-    check` can then be the crates.io pin. This refuses that result.
+    check` can then be the crates.io pin. This refuses that result. On the
+    fast leg the three `gpui-fast*` names must also appear in the graph.
+    A crates.io source for those names is success.
     """
 
     chosen: dict[str, str] = {}
@@ -267,12 +271,17 @@ def verify_resolution(packages: list[dict[str, object]], spec: CanarySpec) -> di
         previous = chosen.get(name, "")
         if name not in chosen or "git+" in source and "git+" not in previous:
             chosen[name] = source
-    missing = [
-        name for name, git in expected_sources(spec).items() if git not in chosen.get(name, "")
-    ]
+    required = expected_sources(spec)
+    missing = [name for name, git in required.items() if git not in chosen.get(name, "")]
+    if spec.fast:
+        missing.extend(name for name in FAST_PACKAGES if name not in chosen)
     if missing:
         raise GateError("canary patch was not selected: " + ", ".join(missing))
-    return {name: chosen[name] for name in expected_sources(spec)}
+    resolved = {name: chosen[name] for name in required}
+    if spec.fast:
+        for name in FAST_PACKAGES:
+            resolved[name] = chosen[name]
+    return resolved
 
 
 def packages_from_metadata(payload: dict[str, object]) -> list[dict[str, object]]:
@@ -361,7 +370,7 @@ def compatibility_summary(
         "fast_ref": spec.fast_ref,
         "packages": list(KIT_PACKAGES + (FAST_PACKAGES if spec.fast else ())),
         "gpui_pre": (
-            "gpui-kit gpui-fast feature and gpui-fast git patches"
+            "gpui-kit gpui-fast feature; those crates resolve from the kit manifest"
             if spec.fast
             else "crates.io pin declared by the patched gpui-kit manifest"
         ),

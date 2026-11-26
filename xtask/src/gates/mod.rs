@@ -19,9 +19,9 @@ const V1_SQL: &str = include_str!("../../../crates/lt-catalog/src/store/v1.sql")
 /// A release-gate task failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The arguments do not select an upgrade.
+    /// The arguments do not select `seed` or `upgrade`.
     #[error(
-        "usage: gates upgrade --library <path> --book <path>\n\n       --book is the absolute path stored on the seeded v1 row"
+        "usage: gates seed --library <path> --book <path>\n       gates upgrade --library <path> --book <path>\n\n       --book is the absolute path stored on the seeded v1 row"
     )]
     Usage,
     /// `--book` has to be absolute so the native key matches the catalog.
@@ -244,19 +244,25 @@ fn flag<'a>(args: &'a [String], name: &str) -> Result<&'a str, Error> {
         .ok_or(Error::Usage)
 }
 
-/// `gates upgrade --library <path> --book <path>`.
+/// `gates seed|upgrade --library <path> --book <path>`.
 ///
-/// Missing library files are seeded at version 1. The JSON report is one
-/// object on `out`.
+/// `seed` writes the version-1 fixture and prints `{"seeded":true}`.
+/// `upgrade` seeds a missing library, then prints one JSON report on `out`.
 pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), Error> {
-    let Some(("upgrade", rest)) = args.split_first().map(|(cmd, rest)| (cmd.as_str(), rest)) else {
+    let Some((command, rest)) = args.split_first().map(|(cmd, rest)| (cmd.as_str(), rest)) else {
         return Err(Error::Usage);
     };
-    if rest.iter().any(|arg| arg == "--help") {
+    if !matches!(command, "seed" | "upgrade") || rest.iter().any(|arg| arg == "--help") {
         return Err(Error::Usage);
     }
     let library = PathBuf::from(flag(rest, "--library")?);
     let book = PathBuf::from(flag(rest, "--book")?);
+    if command == "seed" {
+        seed_v1(&library, &book)?;
+        let line = serde_json::to_string(&serde_json::json!({"seeded": true}))?;
+        writeln!(out, "{line}").map_err(io(Path::new("<output>")))?;
+        return Ok(());
+    }
     if !library.exists() {
         seed_v1(&library, &book)?;
     }
@@ -424,16 +430,15 @@ mod tests {
 
         let mut out = Vec::new();
         let missing = run(&["upgrade".to_owned()], &mut out).unwrap_err();
-        assert!(
-            missing.to_string().contains("usage: gates upgrade"),
-            "{missing}"
-        );
+        let missing_text = missing.to_string();
+        assert!(missing_text.contains("gates seed"), "{missing_text}");
+        assert!(missing_text.contains("gates upgrade"), "{missing_text}");
         let help = run(
             &["upgrade".to_owned(), "--help".to_owned()],
             &mut Vec::new(),
         )
         .unwrap_err();
-        assert!(help.to_string().contains("usage: gates upgrade"));
+        assert!(help.to_string().contains("gates upgrade"));
         assert!(
             run(&[], &mut Vec::new())
                 .unwrap_err()
@@ -511,6 +516,76 @@ mod tests {
         assert!(
             swapped.to_string().contains("is not history book"),
             "{swapped}"
+        );
+    }
+
+    #[test]
+    fn gates_seed_writes_a_library_the_upgrade_resolves() {
+        let (dir, library, book) = scratch("from-seed.sqlite");
+        let seed_args = [
+            "seed",
+            "--library",
+            library.to_str().unwrap(),
+            "--book",
+            book.to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let mut out = Vec::new();
+        run(&seed_args, &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\"seeded\":true"));
+
+        let mut out = Vec::new();
+        let upgrade_args = [
+            "upgrade",
+            "--library",
+            library.to_str().unwrap(),
+            "--book",
+            book.to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        run(&upgrade_args, &mut out).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(report["resolved_book"], 1);
+        assert!(report["preserved"].as_bool().unwrap());
+
+        let relative = run(
+            &[
+                "seed".to_owned(),
+                "--library".to_owned(),
+                dir.path().join("other.sqlite").display().to_string(),
+                "--book".to_owned(),
+                "book.cbz".to_owned(),
+            ],
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(relative.to_string().contains("absolute"), "{relative}");
+        assert!(
+            run(&["seed".to_owned(), "--help".to_owned()], &mut Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("usage: gates seed")
+        );
+        assert!(
+            run(&["nope".to_owned()], &mut Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("usage")
+        );
+
+        let fresh = dir.path().join("boom.sqlite");
+        let boom_args = [
+            "seed",
+            "--library",
+            fresh.to_str().unwrap(),
+            "--book",
+            book.to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let write_error = run(&boom_args, &mut Boom).unwrap_err();
+        assert!(
+            write_error.to_string().contains("<output>"),
+            "{write_error}"
         );
     }
 }

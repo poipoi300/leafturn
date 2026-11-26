@@ -49,6 +49,8 @@ from tools.release_gates.install import (
     require_desktop,
     run_command,
     run_rust_upgrade,
+    run_rust_seed,
+    rust_seed_command,
     rust_upgrade_command,
     select_offline_mode,
     unexpected_leftovers,
@@ -174,9 +176,8 @@ def test_version_one_library_keeps_history_and_gains_a_bookmark(tmp_path: Path):
     assert before["application_id"] == APPLICATION_ID
     assert before["history"] == [(1, HISTORY_ACCESS)]
     assert before["bookmarks"] == []
-    assert json.loads(
-        __import__("sqlite3").connect(library).execute("SELECT mapped_path FROM book").fetchone()[0]
-    ) == os.fspath(book)
+    stored = __import__("sqlite3").connect(library).execute("SELECT mapped_path FROM book").fetchone()[0]
+    assert json.loads(stored) == {"Unix": list(os.fsencode(os.fspath(book)))}
 
     upgraded = upgrade_v1(library, SQL)
     assert upgraded["preserved"] is True
@@ -452,6 +453,26 @@ def test_desktop_offline_and_uninstall_checks(tmp_path: Path, monkeypatch: pytes
 
 
 def test_rust_upgrade_report_is_parsed_and_rejected():
+    seed = rust_seed_command(Path("/library.sqlite"), Path("/book.cbz"))
+    assert seed[seed.index("--") :] == [
+        "--",
+        "gates",
+        "seed",
+        "--library",
+        "/library.sqlite",
+        "--book",
+        "/book.cbz",
+    ]
+
+    def accept_seed(_argv: list[str]) -> CommandResult:
+        return CommandResult(0, '{"seeded":true}\n', "")
+
+    run_rust_seed(Path("library"), Path("book"), accept_seed)
+    with pytest.raises(GateError, match="boom"):
+        run_rust_seed(Path("library"), Path("book"), lambda _argv: CommandResult(1, "", "boom"))
+    with pytest.raises(GateError, match="xtask gates seed failed"):
+        run_rust_seed(Path("library"), Path("book"), lambda _argv: CommandResult(2, "", "  "))
+
     command = rust_upgrade_command(Path("/library.sqlite"), Path("/book.cbz"))
     assert command[command.index("--"):] == [
         "--",
@@ -493,6 +514,7 @@ def test_cargo_runner_reads_the_xtask_process(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("tools.release_gates.install.subprocess.run", fake_run)
     assert _cargo_runner(["cargo", "run"]) == CommandResult(0, '{"preserved": true}\n', "")
     assert run_rust_upgrade(Path("library"), Path("book"))["preserved"] is True
+    run_rust_seed(Path("library"), Path("book"))
 
 
 def test_canary_patch_restores_the_original_bytes(tmp_path: Path):
@@ -501,7 +523,14 @@ def test_canary_patch_restores_the_original_bytes(tmp_path: Path):
     nested.mkdir(parents=True)
     original = 'gpui-kit = { version = "=0.10.0", features = ["profiler"] }\n'
     (workspace / "Cargo.toml").write_text("[workspace]\n" + original, encoding="utf-8")
-    (nested / "Cargo.toml").write_text('gpui-kit = "=0.10.0"\n', encoding="utf-8")
+    nested_original = (
+        'gpui-kit = "=0.10.0"\n'
+        "\n"
+        "[dev-dependencies]\n"
+        'gpui-kit = { version = "=0.10.0", features = ["test-support"] }\n'
+        'xim = { version = "0.6", features = ["x11rb-server"] }\n'
+    )
+    (nested / "Cargo.toml").write_text(nested_original, encoding="utf-8")
     (workspace / "Cargo.lock").write_bytes(b"lock-v1")
     cargo_dir = workspace / ".cargo"
     cargo_dir.mkdir()
@@ -520,12 +549,16 @@ def test_canary_patch_restores_the_original_bytes(tmp_path: Path):
     assert 'version = ">=0.10.0"' in patched
     assert "[patch.crates-io]" in patched
     assert KIT_GIT in patched
-    assert 'branch = "feature/fast"' in patched
+    assert 'branch = "main"' in patched
+    assert FAST_GIT not in patched
+    assert "feature/fast" not in patched
     for name in FAST_PACKAGES:
-        assert f"{name} = " in patched
+        assert f"{name} = " not in patched
     nested_text = (nested / "Cargo.toml").read_text(encoding="utf-8")
-    assert 'version = ">=0.10.0"' in nested_text
-    assert '"gpui-fast"' in nested_text
+    assert nested_text.count('"gpui-fast"') == 2
+    assert 'gpui-kit = { version = ">=0.10.0", features = ["gpui-fast"] }' in nested_text
+    assert 'features = ["test-support", "gpui-fast"]' in nested_text
+    assert 'features = ["x11rb-server"]' in nested_text
     assert '"gpui-fast"' in patched
     assert (target / "Cargo.toml").read_text(encoding="utf-8") == original
     assert "git-fetch-with-cli" in (cargo_dir / "config.toml").read_text(encoding="utf-8")
@@ -538,7 +571,7 @@ def test_canary_patch_restores_the_original_bytes(tmp_path: Path):
     restored = restore_canary(state)
     assert "Cargo.toml" in restored
     assert (workspace / "Cargo.toml").read_text(encoding="utf-8") == "[workspace]\n" + original
-    assert (nested / "Cargo.toml").read_text(encoding="utf-8") == 'gpui-kit = "=0.10.0"\n'
+    assert (nested / "Cargo.toml").read_text(encoding="utf-8") == nested_original
     assert (workspace / "Cargo.lock").read_bytes() == b"lock-v1"
     assert (cargo_dir / "config.toml").read_text(encoding="utf-8") == "build.jobs = 1\n"
     assert (cargo_dir / "keep").read_text(encoding="utf-8") == "keep\n"
@@ -593,7 +626,9 @@ def test_canary_removes_files_it_created(tmp_path: Path):
     )
     assert summary["compatible"] is True
     assert summary["resolved"] is True
-    assert summary["gpui_pre"] == "gpui-kit gpui-fast feature and gpui-fast git patches"
+    assert summary["gpui_pre"] == (
+        "gpui-kit gpui-fast feature; those crates resolve from the kit manifest"
+    )
     assert summary["packages"] == ["gpui-kit", *FAST_PACKAGES]
     ignored = compatibility_summary(
         parse_spec("main", "true", "main"),
@@ -966,7 +1001,18 @@ def test_rust_upgrader_is_selected_from_the_cli(tmp_path: Path, monkeypatch: pyt
         assert root == ROOT
         return {"preserved": True}
 
+    def seed(library: Path, book: Path, *, root: Path | None = None) -> None:
+        assert book.is_file()
+        assert root == ROOT
+        library.parent.mkdir(parents=True, exist_ok=True)
+        library.write_bytes(b"v1")
+
+    def python_seed(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("rust upgrader must seed through xtask")
+
     monkeypatch.setattr("tools.release_gates.cli.run_rust_upgrade", upgrade)
+    monkeypatch.setattr("tools.release_gates.cli.run_rust_seed", seed)
+    monkeypatch.setattr("tools.release_gates.cli.seed_v1", python_seed)
     code, _stdout, stderr = _capture(
         main,
         [
@@ -1135,12 +1181,18 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
         {"name": "gpui-kit", "source": registry},
         {"name": "gpui-kit", "source": git_kit},
         {"name": "skipped", "source": ""},
-        {"name": "gpui-fast", "source": f"git+{FAST_GIT}#1"},
-        {"name": "gpui-fast-platform", "source": f"git+{FAST_GIT}#1"},
-        {"name": "gpui-fast-web", "source": f"git+{FAST_GIT}#1"},
+        {"name": "gpui-fast", "source": registry},
+        {"name": "gpui-fast-platform", "source": registry},
+        {"name": "gpui-fast-web", "source": registry},
     ]
-    assert KIT_GIT in verify_resolution(packages, fast)["gpui-kit"]
+    resolved = verify_resolution(packages, fast)
+    assert KIT_GIT in resolved["gpui-kit"]
+    assert resolved["gpui-fast"] == registry
+    assert resolved["gpui-fast-platform"] == registry
+    assert resolved["gpui-fast-web"] == registry
     assert KIT_GIT in verify_resolution([packages[1], packages[0], *packages[2:]], fast)["gpui-kit"]
+    with pytest.raises(GateError, match="gpui-fast-web"):
+        verify_resolution(packages[:-1], fast)
     lock = '[[package]]\nname = "gpui-kit"\nsource = "' + registry + '"\n'
     with pytest.raises(GateError, match="not selected"):
         verify_resolution(packages_from_lock(lock), parse_spec("main", "false", "main"))
@@ -1202,12 +1254,16 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
     assert run_rust_upgrade(Path("library"), Path("book"), root=root)["preserved"] is True
     assert seen["cwd"] == root
 
-    assert json.loads(native_path_key(Path("/tmp/a/../b/./c"))) == "/tmp/b/c"
-    assert json.loads(native_path_key(Path("/../leafturn.cbz"))) == "/leafturn.cbz"
+    assert json.loads(native_path_key(Path("/tmp/a/../b/./c"))) == {
+        "Unix": list(os.fsencode("/tmp/b/c"))
+    }
+    assert json.loads(native_path_key(Path("/../leafturn.cbz"))) == {
+        "Unix": list(os.fsencode("/leafturn.cbz"))
+    }
     assert exec_token('Exec="unterminated') == "unterminated"
     encoded = native_path_key(Path("/tmp/café.cbz"))
     assert "\\u" not in encoded
-    assert json.loads(encoded) == "/tmp/café.cbz"
+    assert json.loads(encoded) == {"Unix": list(os.fsencode("/tmp/café.cbz"))}
     monkeypatch.setattr(os, "name", "nt")
     with pytest.raises(GateError, match="xtask"):
         native_path_key(Path("/tmp/book.cbz"))
@@ -1364,7 +1420,8 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
     assert max(slept) <= 90
 
     probe = [
-        {"summary": True, "first_preview_ms": [15.5], "input_to_paint_ms": {"n": 0, "p95": 0}},
+        {"summary": True, "first_preview_ms": [15.5], "input_to_paint_ms": {"n": 4, "p95": 99}, "rss_bytes": 999},
+        {"input_to_paint_ms": {"n": 0, "p95": 1}, "milestones": [["complete", 1]]},
         {
             "milestones": [["preview", 15.5], ["complete", 40.0]],
             "input_to_paint_ms": {"n": 3, "p50": 1, "p95": 4, "p99": 5, "max": 6},
@@ -1388,7 +1445,32 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
     with pytest.raises(GateError, match="no first preview"):
         reader_samples_from_probe([{"input_to_paint_ms": {"n": 1, "p95": 1}}])
     with pytest.raises(GateError, match="warm spread"):
-        reader_samples_from_probe([{"first_preview_ms": [1.0], "spread_turn_ms": 1.0}])
+        reader_samples_from_probe(
+            [{"summary": True, "first_preview_ms": [1.0], "input_to_paint_ms": {"n": 4, "p95": 9}}]
+        )
+    one_second = reader_samples_from_probe(
+        [
+            {
+                "t": 1,
+                "milestones": [["preview", 12.0]],
+                "input_to_paint_ms": {"n": 2, "p95": 7},
+                "rss_bytes": 10,
+                "idle_wakeups": 1,
+            },
+            {
+                "summary": True,
+                "first_preview_ms": [12.0],
+                "input_to_paint_ms": {"n": 8, "p95": 99},
+                "rss_bytes": 999,
+                "idle_wakeups": 50,
+            },
+        ]
+    )
+    assert len(one_second) == 1
+    assert one_second[0]["first_preview_ms"] == 12.0
+    assert one_second[0]["t_s"] == 1.0
+    assert one_second[0]["spread_turn_ms"] == 7
+    assert one_second[0]["rss_bytes"] == 10
     scalar = reader_samples_from_probe(
         [
             {"first_preview_ms": 3, "input_to_paint_ms": 4, "milestones": [["complete", 1]]},
@@ -1532,6 +1614,30 @@ def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypat
         )
     planned = json.loads(_capture(main, ["plan", "--channel", "windows-msi-msix"])[1])
     assert planned["windows-msi-msix"][0]["alternate"][0] == "Add-AppxPackage"
+
+
+def test_python_and_xtask_seeds_both_upgrade_through_the_catalog(tmp_path: Path):
+    """Unmocked: a Python seed and `xtask gates seed` both survive `gates upgrade`."""
+
+    os.environ["CARGO_TARGET_DIR"] = "/dev/shm/lt-target-185"
+    os.environ["CARGO_INCREMENTAL"] = "0"
+    os.environ["CARGO_BUILD_JOBS"] = "4"
+    os.environ["RUSTC_WRAPPER"] = "sccache"
+    os.environ["RUSTUP_TOOLCHAIN"] = "1.100.0"
+    book = tmp_path / "book.cbz"
+    book.write_bytes(b"cbz")
+
+    python_library = tmp_path / "python" / "library.sqlite"
+    seed_v1(python_library, book, SQL)
+    python_report = run_rust_upgrade(python_library, book, root=ROOT)
+    assert python_report["preserved"] is True
+    assert python_report["resolved_book"] == 1
+
+    rust_library = tmp_path / "rust" / "library.sqlite"
+    run_rust_seed(rust_library, book, root=ROOT)
+    rust_report = run_rust_upgrade(rust_library, book, root=ROOT)
+    assert rust_report["preserved"] is True
+    assert rust_report["resolved_book"] == 1
 
 
 def _job_level_ifs(text: str) -> list[str]:

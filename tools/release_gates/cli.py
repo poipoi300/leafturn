@@ -20,7 +20,7 @@ from tools.release_gates.canary import (
     verify_resolution,
 )
 from tools.release_gates.channels import plan, plan_all
-from tools.release_gates.install import run_rust_upgrade, verify_portable
+from tools.release_gates.install import run_rust_seed, run_rust_upgrade, verify_portable
 from tools.release_gates.library_upgrade import catalog_sql, seed_v1, upgrade_v1
 from tools.release_gates.soak import (
     SYNTHETIC,
@@ -88,6 +88,9 @@ def _verify(args: argparse.Namespace) -> int:
     binary = Path(args.binary)
 
     def prepare(library: Path, book: Path) -> None:
+        if args.upgrader == "rust":
+            run_rust_seed(library, book, root=root)
+            return
         seed_v1(library, book, sql)
 
     def upgrade(library: Path, book: Path) -> dict[str, object]:

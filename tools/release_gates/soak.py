@@ -433,9 +433,10 @@ def _summary_number(value: object, name: str) -> float | None:
 def reader_samples_from_probe(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     """Turn `lt-app --probe` JSONL into reader-probe soak samples.
 
-    `first_preview_ms` comes from the summary list or from `["preview", ms]`
-    milestones. Warm spread turns are per-second `input_to_paint_ms` p95
-    values. RSS is absent unless a row already carried `rss_bytes`.
+    A summary line (`"summary": true`) contributes `first_preview_ms` only.
+    Its aggregate `input_to_paint_ms` is not another turn. Per-second rows
+    keep `t` as `t_s` when they have one, and their `input_to_paint_ms` p95
+    is the spread turn. RSS is absent unless that row carried `rss_bytes`.
     """
 
     if rows and all(row.get("probe_kind") == READER and "spread_turn_ms" in row for row in rows):
@@ -444,12 +445,15 @@ def reader_samples_from_probe(rows: list[dict[str, object]]) -> list[dict[str, o
     turns: list[float] = []
     rss: list[object] = []
     wakeups: list[object] = []
+    stamps: list[float | None] = []
     for row in rows:
         raw_preview = row.get("first_preview_ms")
         if isinstance(raw_preview, list):
             previews.extend(_finite("first preview", float(item)) for item in raw_preview)
         elif isinstance(raw_preview, (int, float)) and not isinstance(raw_preview, bool):
             previews.append(_finite("first preview", float(raw_preview)))
+        if row.get("summary") is True:
+            continue
         for milestone in row.get("milestones") or []:
             if isinstance(milestone, list) and milestone and milestone[0] == "preview":
                 previews.append(_finite("first preview", float(milestone[1])))
@@ -461,14 +465,19 @@ def reader_samples_from_probe(rows: list[dict[str, object]]) -> list[dict[str, o
         turns.append(turn)
         rss.append(row["rss_bytes"] if "rss_bytes" in row else None)
         wakeups.append(row["idle_wakeups"] if "idle_wakeups" in row else None)
+        stamp = row.get("t")
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+            stamps.append(float(stamp))
+        else:
+            stamps.append(None)
     if not previews:
         raise GateError("reader probe recorded no first preview")
-    if len(turns) < 2:
+    if not turns:
         raise GateError("reader probe needs a warm spread turn")
     return [
         {
             "probe_kind": READER,
-            "t_s": float(index),
+            "t_s": float(index) if stamps[index] is None else stamps[index],
             "first_preview_ms": previews[0],
             "spread_turn_ms": turn,
             "rss_bytes": rss[index],

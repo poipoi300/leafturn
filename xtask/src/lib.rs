@@ -23,6 +23,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
        cargo run -p xtask -- oracle-fixtures [output directory]
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
+       cargo run -p xtask -- gates seed --library <path> --book <path>
        cargo run -p xtask -- gates upgrade --library <path> --book <path>
 
   ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
@@ -32,6 +33,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   import-dry-run    stage a NeeView profile or backup and print what an import would do
   oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
   oracle-decode     check capture fingerprints and decode the visible pages to decoded.json
+  gates seed        write a version-1 library using the catalog's native path key
   gates upgrade     open a library with the catalog and require history and bookmarks to survive
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";

@@ -20,11 +20,13 @@ def catalog_sql(root: Path) -> Path:
 
 
 def native_path_key(book: Path) -> str:
-    """JSON string `lt-catalog` stores for an absolute native path.
+    """JSON `lt-catalog` stores for an absolute native path on Unix.
 
-    Matches `native_path_key` in `crates/lt-catalog`: absolute, `.` and `..`
-    collapsed the way `Path::components` collects into a `PathBuf`, then
-    `serde_json::to_string` of that `OsStr` (UTF-8, not ASCII-escaped).
+    Matches `native_path_key` in `crates/lt-catalog` when `OsStr` serializes
+    as `{"Unix":[...]}`: absolute, `.` and `..` collapsed the way
+    `Path::components` collects into a `PathBuf`, then the raw path bytes.
+    Windows uses a different `OsStr` encoding, so that host seeds through
+    `xtask gates seed`.
     """
 
     if os.name != "posix":
@@ -40,13 +42,14 @@ def native_path_key(book: Path) -> str:
             continue
         if part != "..":
             parts.append(part)
-    return json.dumps("/" + "/".join(parts), ensure_ascii=False)
+    normalized = "/" + "/".join(parts)
+    return json.dumps({"Unix": list(os.fsencode(normalized))}, separators=(",", ":"))
 
 
 def seed_v1(library: Path, book: Path, sql_dir: Path) -> None:
     """Create a version-1 library with one native book and one history row.
 
-    `mapped_path` is the JSON string the catalog stores for an absolute path.
+    `mapped_path` is the catalog's Unix `OsStr` key for an absolute path.
     History access is [`HISTORY_ACCESS`], the value the xtask upgrade expects.
     """
 

@@ -14,7 +14,7 @@ on:
         default: true
         type: boolean
       fast_ref:
-        description: gpui-fast git ref
+        description: Recorded on the summary. The fast leg does not patch this ref.
         default: main
         type: string
 
@@ -87,7 +87,7 @@ jobs:
             --kit-ref "$KIT_REF" \
             --fast "$FAST" \
             --fast-ref "$FAST_REF"
-      - name: Require the canary git sources
+      - name: Require Kit's git source and the fast crates
         id: resolve
         if: success()
         run: |

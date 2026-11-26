@@ -313,6 +313,49 @@ def uninstall_prefix(prefix: Path) -> list[Path]:
     return left
 
 
+def rust_seed_command(library: Path, book: Path) -> list[str]:
+    """xtask command that writes a version-1 library with the catalog path key."""
+
+    return [
+        "cargo",
+        "run",
+        "--quiet",
+        "--locked",
+        "-p",
+        "xtask",
+        "--",
+        "gates",
+        "seed",
+        "--library",
+        str(library),
+        "--book",
+        str(book),
+    ]
+
+
+def run_rust_seed(
+    library: Path,
+    book: Path,
+    runner: Callable[[list[str]], CommandResult] | None = None,
+    *,
+    root: Path | None = None,
+) -> None:
+    """Seed `library` through `xtask gates seed`.
+
+    `root` is the workspace `cargo` runs in. The Rust seeder matches
+    `serde_json` of the book `OsStr` on Linux, macOS, and Windows, so the
+    Python seeder is not used when the upgrader is `xtask`.
+    """
+
+    def cargo(argv: list[str]) -> CommandResult:
+        return _cargo_runner(argv, root)
+
+    run = runner if runner is not None else cargo
+    result = run(rust_seed_command(library, book))
+    if result.returncode != 0:
+        raise GateError(result.stderr.strip() or "xtask gates seed failed")
+
+
 def rust_upgrade_command(library: Path, book: Path) -> list[str]:
     """xtask command that migrates `library` with the shipping catalog."""
 
