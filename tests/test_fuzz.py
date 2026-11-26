@@ -50,6 +50,17 @@ def test_fuzzing_stops_slow_and_oversized_inputs_and_keeps_debug_assertions():
             assert "-O --debug-assertions --features heif" in command, command
 
 
+def test_fuzz_jobs_use_the_pinned_nightly_and_cache_the_fuzz_lockfile():
+    for job in ("smoke", "campaign"):
+        names = [step.get("uses", "").split("@")[0] or step.get("run", "") for step in steps(job)]
+        cache = names.index("Swatinem/rust-cache")
+        # Without the override, rust-cache and cargo install rust-toolchain.toml's release.
+        (pin,) = (i for i, name in enumerate(names) if 'echo "RUSTUP_TOOLCHAIN=$NIGHTLY" >> "$GITHUB_ENV"' in name)
+        copy = names.index("cp Cargo.lock fuzz/Cargo.lock")
+        assert pin < cache and copy < cache, "rust-cache runs on the nightly and hashes fuzz/Cargo.lock"
+        assert copy < min(i for i, name in enumerate(names) if "cargo " in name)
+
+
 def test_failures_upload_their_reproducers():
     for job in ("smoke", "campaign"):
         (upload,) = (step for step in steps(job) if step.get("uses", "").startswith("actions/upload-artifact@"))
