@@ -38,13 +38,23 @@ pub enum RingFull {
     /// The chunk is empty or not a whole number of sample frames.
     #[error("the chunk is not a whole number of sample frames")]
     Misaligned,
+    /// The cursors are corrupt: the write cursor is off a record boundary or
+    /// further ahead of the read cursor than the ring holds. The stream
+    /// cannot continue.
+    #[error("the ring's cursors are corrupt")]
+    Corrupt,
 }
 
 const fn align_up(value: usize) -> usize {
     value.div_ceil(ALIGN) * ALIGN
 }
 
-/// Where a monotonic cursor sits in a ring of `capacity` bytes.
+/// Where a cursor sits in a ring of `capacity` bytes.
+///
+/// Cursors only wrap past `u64::MAX` in a corrupt ring. Positions stay
+/// continuous across that wrap when the capacity divides 2^64, as a power of
+/// two does. With another capacity the writer and reader can place the record
+/// after the wrap differently, and the reader's checks decide what it gets.
 fn position(cursor: u64, capacity: usize) -> usize {
     usize::try_from(cursor % capacity as u64).expect("a remainder below the capacity fits usize")
 }
@@ -199,8 +209,9 @@ impl PcmWriter {
     /// # Errors
     ///
     /// [`RingFull::Wait`] when the reader has not freed enough room yet,
-    /// [`RingFull::TooLarge`] when the record could never fit and
-    /// [`RingFull::Misaligned`] for an empty or fractional chunk.
+    /// [`RingFull::TooLarge`] when the record could never fit,
+    /// [`RingFull::Misaligned`] for an empty or fractional chunk and
+    /// [`RingFull::Corrupt`] when the cursors are corrupt.
     pub fn try_write(
         &mut self,
         generation: u32,
@@ -222,7 +233,15 @@ impl PcmWriter {
         }
         let write = self.shared.cursor(WRITE_AT).load(Ordering::Relaxed);
         let read = self.shared.cursor(READ_AT).load(Ordering::Acquire);
-        let unread = usize::try_from(write - read).unwrap_or(usize::MAX);
+        // The cursors advance by wrapping arithmetic, as the reader's do. In
+        // an intact ring the write cursor sits on a record boundary at most
+        // the ring's length ahead of the read cursor. From any other cursor a
+        // pad could be shorter than its header and end past the ring.
+        let unread = write.wrapping_sub(read);
+        if !write.is_multiple_of(ALIGN as u64) || unread > capacity as u64 {
+            return Err(RingFull::Corrupt);
+        }
+        let unread = usize::try_from(unread).expect("at most the capacity");
         let at = position(write, capacity);
         let to_end = capacity - at;
         let pad = if record > to_end { to_end } else { 0 };
@@ -247,7 +266,7 @@ impl PcmWriter {
         }
         self.shared
             .cursor(WRITE_AT)
-            .store(write + (pad + record) as u64, Ordering::Release);
+            .store(write.wrapping_add((pad + record) as u64), Ordering::Release);
         Ok(())
     }
 
@@ -378,7 +397,10 @@ impl PcmReader {
 
     /// Consumes `bytes` and tells the writer it has the room.
     fn advance(&mut self, bytes: u64) {
-        self.read += bytes;
+        // The writer may have started the cursor anywhere, up to just below
+        // `u64::MAX`; it is compared with the write cursor by wrapping
+        // arithmetic, so it advances by wrapping arithmetic too.
+        self.read = self.read.wrapping_add(bytes);
         self.shared
             .cursor(READ_AT)
             .store(self.read, Ordering::Release);
@@ -549,6 +571,96 @@ mod tests {
             .store(read + 20, Ordering::Release);
         let mut reader = ring.reader();
         assert!(reader.read(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_read_cursor_poisoned_just_below_the_top_wraps_with_the_write_cursor() {
+        let (_fd, ring) = ring();
+        // Before Bound the worker parks the read cursor 16 bytes below
+        // `u64::MAX`, behind a pad at the end of the ring and a record at
+        // its start, so reading the pad carries the cursor past the top.
+        let read = u64::MAX - 15;
+        ring.shared.cursor(READ_AT).store(read, Ordering::Release);
+        scribble(&ring, ring.capacity() - 16 + 4, &u32::MAX.to_le_bytes());
+        let mut header = [0_u8; RECORD_HEADER];
+        header[..4].copy_from_slice(&7_u32.to_le_bytes());
+        header[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        scribble(&ring, 0, &header);
+        scribble(&ring, RECORD_HEADER, &samples(4, 9));
+        ring.shared
+            .cursor(WRITE_AT)
+            .store(read.wrapping_add(16 + 32), Ordering::Release);
+        let mut reader = ring.reader();
+        let mut out = Vec::new();
+        let chunk = reader.read(&mut out).unwrap().unwrap();
+        assert_eq!((chunk.generation, chunk.frames), (7, 4));
+        assert_eq!(out, samples(4, 9));
+        assert!(reader.read(&mut out).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_read_cursor_ahead_of_the_writer_is_corruption() {
+        // The host publishes the read cursor; one ahead of the write cursor
+        // is corrupt, and the writer stops instead of counting below zero.
+        let (_fd, ring) = ring();
+        ring.shared.cursor(READ_AT).store(64, Ordering::Release);
+        let mut writer = ring.writer(usize::MAX);
+        assert_eq!(
+            writer.try_write(1, 0, &samples(4, 1)),
+            Err(RingFull::Corrupt)
+        );
+        assert_eq!(ring.shared.cursor(WRITE_AT).load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_write_cursor_off_a_record_boundary_is_corruption() {
+        // 4 bytes before the end, a pad would be shorter than its own
+        // header; nothing may be written from there.
+        let (_fd, ring) = ring();
+        let end = ring.capacity() as u64;
+        ring.shared
+            .cursor(READ_AT)
+            .store(end - 16, Ordering::Release);
+        ring.shared
+            .cursor(WRITE_AT)
+            .store(end - 4, Ordering::Release);
+        let mut writer = ring.writer(usize::MAX);
+        assert_eq!(
+            writer.try_write(1, 0, &samples(2, 1)),
+            Err(RingFull::Corrupt)
+        );
+        assert_eq!(
+            ring.shared.cursor(WRITE_AT).load(Ordering::Acquire),
+            end - 4
+        );
+        // The old writer padded from there and put the record at the ring's
+        // start; nothing may land anywhere in the ring.
+        // SAFETY: the test owns the ring and reads inside it.
+        let data = unsafe { std::slice::from_raw_parts(ring.shared.data(), ring.capacity()) };
+        assert!(
+            data.iter().all(|byte| *byte == 0),
+            "the writer wrote into the ring"
+        );
+    }
+
+    #[test]
+    fn cursors_that_start_near_the_top_carry_past_it_on_both_sides() {
+        let (_fd, ring) = ring();
+        // 16 bytes below the top, so the record pads to the ring's end and
+        // the write cursor passes `u64::MAX`.
+        let top = u64::MAX - 15;
+        for cursor in [READ_AT, WRITE_AT] {
+            ring.shared.cursor(cursor).store(top, Ordering::Release);
+        }
+        let mut writer = ring.writer(usize::MAX);
+        let mut reader = ring.reader();
+        writer.try_write(7, 0, &samples(4, 9)).unwrap();
+        assert_eq!(ring.unread_bytes(), 16 + 32);
+        let mut out = Vec::new();
+        let chunk = reader.read(&mut out).unwrap().unwrap();
+        assert_eq!((chunk.generation, chunk.frames), (7, 4));
+        assert_eq!(out, samples(4, 9));
+        assert_eq!(ring.unread_bytes(), 0);
     }
 
     #[test]
