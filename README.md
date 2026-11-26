@@ -97,7 +97,9 @@ appearance with no transitions.
 
 Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace build also
 requires the libarchive development package (`libarchive-dev` on Debian and Ubuntu) for the
-separate archive worker. Run these commands from the repository root.
+separate archive worker. The X11 tests in `crates/lt-app/tests/x11.rs` run the reader under a
+private headless sway with Xwayland (`sway` and `xwayland` on Debian and Ubuntu); without them
+they skip, except under CI, where they fail. Run these commands from the repository root.
 
 ```sh
 rustup component add llvm-tools-preview

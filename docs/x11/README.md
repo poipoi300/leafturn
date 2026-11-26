@@ -17,8 +17,9 @@ Each test starts a headless sway with Xwayland in a fresh runtime directory
 under `/tmp`, launches `lt-app` with an environment built from nothing but
 that X display, and checks from `/proc` that the reader and the X server
 belong to the lane. A virtual pointer (`zwlr_virtual_pointer_v1`) moves
-Xwayland's pointer, because headless sway has no input devices. The tests skip
-when `sway` or `Xwayland` is not on `PATH`.
+Xwayland's pointer, because headless sway has no input devices. CI installs
+`sway` and `xwayland`; elsewhere the tests skip when either is not on `PATH`,
+and under CI (`CI` set) they fail instead.
 
 ## Scale is fixed until restart
 

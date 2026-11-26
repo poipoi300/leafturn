@@ -84,6 +84,29 @@ fn eventually<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// The state letter of process `pid` in `/proc`, `None` once it is reaped.
+fn process_state(pid: u32) -> Option<char> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?.1.chars().next()
+}
+
+/// Panics with `log` once the child `pid` has exited: an unreaped child
+/// stays a zombie, so a crash is seen at once instead of as a timeout.
+fn assert_running(pid: u32, name: &str, log: &Path) {
+    if matches!(process_state(pid), None | Some('Z')) {
+        panic!(
+            "{name} exited early; {}:\n{}",
+            log.display(),
+            fs::read_to_string(log).unwrap_or_default()
+        );
+    }
+}
+
+/// Sends `signal` (`-TERM`, `-KILL`) to `pid` through kill(1).
+fn signal(pid: u32, name: &str) {
+    let _ = Command::new("kill").args([name, &pid.to_string()]).status();
+}
+
 fn on_path(tool: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
@@ -92,6 +115,9 @@ fn on_path(tool: &str) -> bool {
 /// A private headless sway whose Xwayland serves one X display.
 struct Lane {
     sway: Child,
+    /// The Xwayland serving `display`; wlroots double-forks it, so sway is
+    /// not its parent and a killed sway would leave it running.
+    xwayland: Option<u32>,
     display: String,
     runtime: PathBuf,
     directory: tempfile::TempDir,
@@ -99,13 +125,19 @@ struct Lane {
 
 impl Lane {
     /// Starts a lane, or returns `None` when sway or Xwayland is missing.
+    /// Under CI, which installs both, a missing one fails the test instead.
     fn start() -> Option<Self> {
         let missing: Vec<_> = ["sway", "Xwayland"]
             .into_iter()
             .filter(|tool| !on_path(tool))
             .collect();
         if !missing.is_empty() {
-            eprintln!("skipped: {} not on PATH", missing.join(" and "));
+            let missing = missing.join(" and ");
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "{missing} not on PATH; CI installs sway and xwayland for these tests"
+            );
+            eprintln!("skipped: {missing} not on PATH");
             return None;
         }
         // A Unix socket path holds at most 108 bytes, so the runtime
@@ -131,7 +163,8 @@ impl Lane {
             ),
         )
         .unwrap();
-        let log = File::create(directory.path().join("sway.log")).unwrap();
+        let log_path = directory.path().join("sway.log");
+        let log = File::create(&log_path).unwrap();
         let sway = Command::new("sway")
             .arg("-c")
             .arg(&config)
@@ -151,40 +184,53 @@ impl Lane {
             .expect("start sway");
         let mut lane = Self {
             sway,
+            xwayland: None,
             display: String::new(),
             runtime,
             directory,
         };
+        let sway = lane.sway.id();
         lane.display = eventually("sway to announce its Xwayland display", || {
+            assert_running(sway, "sway", &log_path);
             fs::read_to_string(&announced)
                 .ok()
                 .filter(|display| display.starts_with(':'))
         });
-        lane.assert_own_x_server();
+        lane.xwayland = Some(eventually(
+            "the lane's Xwayland serving its display",
+            || {
+                assert_running(sway, "sway", &log_path);
+                lane.own_x_server()
+            },
+        ));
         Some(lane)
     }
 
-    /// Fails unless the X server on the lane's display runs inside this
-    /// lane's private runtime directory. X display sockets live in
-    /// `/tmp/.X11-unix` for every session, so the display number alone proves
-    /// nothing, and wlroots double-forks Xwayland, so neither does its parent.
-    fn assert_own_x_server(&self) {
+    /// The pid of the Xwayland serving the lane's display from inside this
+    /// lane's private runtime directory, if there is one. X display sockets
+    /// live in `/tmp/.X11-unix` for every session, so the display number alone
+    /// proves nothing, and wlroots double-forks Xwayland, so neither does its
+    /// parent.
+    fn own_x_server(&self) -> Option<u32> {
+        fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let arguments = fs::read(entry.path().join("cmdline")).ok()?;
+            let mut arguments = arguments.split(|byte| *byte == 0);
+            let serves = arguments
+                .next()
+                .is_some_and(|program| program.ends_with(b"Xwayland"))
+                && arguments.next() == Some(self.display.as_bytes());
+            (serves && self.runs_inside(pid)).then_some(pid)
+        })
+    }
+
+    /// Whether process `pid` runs with this lane's runtime directory.
+    fn runs_inside(&self, pid: u32) -> bool {
         let runtime = format!("XDG_RUNTIME_DIR={}", self.runtime.display());
-        eventually("the lane's Xwayland serving its display", || {
-            fs::read_dir("/proc").ok()?.flatten().find(|entry| {
-                let arguments = fs::read(entry.path().join("cmdline")).unwrap_or_default();
-                let mut arguments = arguments.split(|byte| *byte == 0);
-                let serves = arguments
-                    .next()
-                    .is_some_and(|program| program.ends_with(b"Xwayland"))
-                    && arguments.next() == Some(self.display.as_bytes());
-                serves
-                    && fs::read(entry.path().join("environ"))
-                        .unwrap_or_default()
-                        .split(|byte| *byte == 0)
-                        .any(|variable| variable == runtime.as_bytes())
-            })
-        });
+        fs::read(format!("/proc/{pid}/environ"))
+            .unwrap_or_default()
+            .split(|byte| *byte == 0)
+            .any(|variable| variable == runtime.as_bytes())
     }
 
     /// A fresh profile directory for one `lt-app` instance.
@@ -222,8 +268,12 @@ impl Lane {
             .stderr(log);
         // An instrumented run writes the reader's coverage where the harness
         // says, not as `default.profraw` in the working directory.
+        // The reader runs in its profile, so a relative path is made absolute.
         if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
+            command.env(
+                "LLVM_PROFILE_FILE",
+                std::path::absolute(profile_file).unwrap(),
+            );
         }
         command
     }
@@ -231,12 +281,18 @@ impl Lane {
     /// Spawns `command` and proves from `/proc` that the process sees only
     /// this lane's X display and runtime directory.
     fn spawn(&self, command: &mut Command) -> App {
-        let app = App(command.spawn().expect("launch lt-app"));
-        let pid = app.0.id();
+        // `app` runs the reader in its profile, beside its log.
+        let log = command.get_current_dir().unwrap().join("lt-app.log");
+        let app = App {
+            child: command.spawn().expect("launch lt-app"),
+            log,
+        };
+        let pid = app.pid();
         // Before exec, /proc shows the test's own environment, and `spawn`
         // returns while the kernel is still finishing exec, when it shows
         // none. The program and its own environment arrive in that order.
         let environ = eventually("lt-app to exec", || {
+            app.assert_running();
             let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
             let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
             (exe.file_name() == Some(OsStr::new("lt-app")) && !environ.is_empty())
@@ -265,31 +321,58 @@ impl Drop for Lane {
     fn drop(&mut self) {
         // Asked to stop, sway takes its Xwayland down and removes the display's
         // socket and lock from /tmp; killed, it would leave both behind.
-        let _ = Command::new("kill")
-            .args(["-TERM", &self.sway.id().to_string()])
-            .status();
+        signal(self.sway.id(), "-TERM");
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && matches!(self.sway.try_wait(), Ok(None)) {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = self.sway.kill();
         let _ = self.sway.wait();
+        // After a crash or a kill, stop the orphaned Xwayland if it is still
+        // this lane's, and remove the lock and socket if the lock still names
+        // this sway (a new server on the same display writes its own pid).
+        if let Some(xwayland) = self.xwayland.filter(|&pid| self.runs_inside(pid)) {
+            signal(xwayland, "-TERM");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && process_state(xwayland).is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if self.runs_inside(xwayland) {
+                signal(xwayland, "-KILL");
+            }
+        }
+        let number = self.display.trim_start_matches(':');
+        let lock = PathBuf::from(format!("/tmp/.X{number}-lock"));
+        let owner = fs::read_to_string(&lock).unwrap_or_default();
+        // The lock holds the pid padded with spaces and ended by a NUL.
+        if owner.trim_matches([' ', '\0', '\n']) == self.sway.id().to_string() {
+            let _ = fs::remove_file(format!("/tmp/.X11-unix/X{number}"));
+            let _ = fs::remove_file(lock);
+        }
     }
 }
 
 /// A running `lt-app`, killed when the test lets go of it.
-struct App(Child);
+struct App {
+    child: Child,
+    log: PathBuf,
+}
 
 impl App {
     fn pid(&self) -> u32 {
-        self.0.id()
+        self.child.id()
+    }
+
+    /// Panics with the reader's log once it has exited.
+    fn assert_running(&self) {
+        assert_running(self.pid(), "lt-app", &self.log);
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -421,15 +504,17 @@ impl X {
     /// The one window `app` opens, once the window manager has it.
     fn window_of(&self, app: &App) -> Window {
         eventually("the reader window", || {
+            app.assert_running();
             let windows = self.windows_of(app.pid());
             (windows.len() == 1).then(|| windows[0])
         })
     }
 
     /// Drags `uri_list` onto `target` and drops it as an XDND source
-    /// following the protocol's version 5, as a file manager does: the drop
-    /// waits until the target has the data and accepted, and `before_drop`
-    /// runs at that moment. Returns the transcript of the conversation.
+    /// following the protocol's version 5, as a file manager does: it drops
+    /// once the target accepts, with `before_drop` run at that moment, and
+    /// answers the target's requests for the data before or after the drop
+    /// until the target finishes. Returns the transcript of the conversation.
     fn drop_uri_list(
         &self,
         target: Window,
@@ -587,6 +672,8 @@ impl X {
                         }
                     ));
                     assert!(dropped, "finished before the drop: {transcript:#?}");
+                    // A target that accepts a drop has read its data.
+                    assert!(served, "finished without the data: {transcript:#?}");
                     assert_eq!(data[0], target);
                     assert_eq!(data[1] & 1, 1, "{transcript:#?}");
                     assert_eq!(data[2], atoms.XdndActionCopy, "{transcript:#?}");
@@ -594,8 +681,9 @@ impl X {
                 }
                 _ => {}
             }
-            // A source drops once the target accepted and holds the data.
-            if served && accepted && !dropped {
+            // A source drops once the target accepts; a version 5 target may
+            // still ask for the data afterwards.
+            if accepted && !dropped {
                 before_drop.take().unwrap()();
                 send(atoms.XdndDrop, [source, 0, CURRENT_TIME, 0, 0]);
                 x.flush().unwrap();
@@ -685,12 +773,15 @@ impl Pointer {
                 if object == WL_CALLBACK {
                     break 'globals;
                 }
-                // wl_registry.global: name, interface, version.
+                // wl_registry.global: name, then the interface as a string
+                // (its length with the NUL, the bytes), then the version.
+                // Every other event is skipped unread.
+                if object != WL_REGISTRY || opcode != 0 || message.len() < 16 {
+                    continue;
+                }
                 let length = usize::try_from(word(&message, 12)).unwrap();
-                if object == WL_REGISTRY
-                    && opcode == 0
-                    && message[16..16 + length - 1] == *POINTER_MANAGER_INTERFACE
-                {
+                let interface = message.get(16..(16 + length).saturating_sub(1));
+                if length >= 1 && interface == Some(POINTER_MANAGER_INTERFACE) {
                     manager = Some(word(&message, 8));
                 }
             }
