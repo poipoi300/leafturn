@@ -21,6 +21,7 @@ pub use playlists::{
     PlaylistSummary,
 };
 pub use schema::SCHEMA_VERSION;
+pub(crate) use schema::{APPLICATION_ID, has_schema};
 pub use search::{MatchQuality, SearchHit, SearchKind, SearchQuery, SearchResult};
 pub use trees::{
     BookmarkNode, BookmarkNodeId, BookmarkNodeKind, QuickAccessNode, QuickAccessNodeId,

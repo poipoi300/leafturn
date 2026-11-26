@@ -317,6 +317,54 @@ Revealing a file builds the commands the app runs: the
 `org.freedesktop.FileManager1` D-Bus service, with `xdg-open` on the folder
 as fallback, `open -R` on macOS and `explorer.exe /select,` on Windows.
 
+### Profile backups
+
+A profile backup is one ZIP archive: `library.sqlite`, a snapshot taken
+through SQLite's backup API, so it is consistent while the app keeps
+writing, which holds the history, bookmarks, playlists and every other
+library record; the settings files under `settings/`; and `manifest.json`.
+The manifest names the format, `Leafturn.ProfileBackup` version 1, when the
+backup was made, the platform whose native paths the library holds, `unix`
+or `windows`, the schema version of the library and of each settings
+component, and the name, size and SHA-256 of every other member. An export
+never replaces a file. Once the archive is in place, a folder that cannot be
+flushed to disk does not fail the export; the outcome names it, and a
+restore does the same once every file is in place.
+
+A restore checks the whole archive before it changes anything: the format;
+that it was made on this platform, as the other's paths cannot be read; that
+the manifest and the archive list the same members, none twice, each
+`library.sqlite` or `settings/` followed by the plain file name of a
+settings file the profile has, so no member can land outside the profile;
+that no schema is newer than this build reads or unknown to it; that every
+member has the size and SHA-256 the manifest gives and stays within its
+limit (1 MiB for the manifest, 16 MiB for a settings file, 64 GiB for the
+library); and that the snapshot is a sound Leafturn library of the schema
+version the manifest gives, whose tables, indexes and triggers are exactly
+those the migrations to that version make. A snapshot in WAL mode is marked
+for a rollback journal before it is opened, as the archive holds no WAL
+file, so checking it leaves no `-wal` or `-shm` file. Each member is staged
+beside the file it replaces. Before the swap sets a library aside, SQLite
+brings it, and a library an earlier restore set aside, to its last committed
+state, as opening it would: a hot journal beside it is rolled back and a WAL
+checkpointed into it, so no failure or crash in the swap can leave either
+apart from a journal file it needs. The swap then sets each replaced file
+aside as `<name>.pre-restore`, and the library's SQLite journal files as
+`library.sqlite.pre-restore-journal`, `-wal` and `-shm`, where SQLite looks
+for them, and renames the staged file into place; a settings file the backup
+left out is set aside too. A journal file with no library beside it is set
+aside on its own, as `library.sqlite-wal.pre-restore` for example, a name no
+library pairs with, so a library an earlier restore set aside stays. A
+`.pre-restore` file an earlier restore left is moved to a temporary name
+first and removed once every file is in place. If a swap fails, every file
+is put back, those included, a library at the state SQLite brought it to. A
+library and its journal files go back together or stay set aside together,
+and those an earlier restore left go back together only once they have and
+never onto a name something holds, so no library ends up beside another's
+journal file; a file that stays keeps its `.pre-restore` or temporary name,
+and the error names each such file and where it is. A library of an earlier
+schema version is upgraded when it is next opened.
+
 ## Reading memory
 
 The version 1 row payload stores book settings, optional shuffle state and

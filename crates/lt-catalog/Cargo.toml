@@ -10,6 +10,9 @@ lt-core = { version = "0.1.0", path = "../lt-core" }
 lt-json = { version = "0.1.0", path = "../lt-json" }
 lt-source = { version = "0.1.0", path = "../lt-source" }
 
+# zip's `deflate-flate2` reads and writes deflate through flate2 without
+# choosing a backend; this selects flate2's default one, as lt-settings does.
+flate2 = "1.1"
 percent-encoding = "2.3.2"
 rusqlite = { version = "0.43", default-features = false, features = ["backup", "bundled"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -17,6 +20,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = "0.11.1"
 tempfile = "3"
 thiserror = "2"
+zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process", "std"] }
