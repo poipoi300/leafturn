@@ -41,11 +41,14 @@ run open-pages-nvidia "$nvidia" 0x2b85 wayland 1 none --scenario open-pages --wi
 run rotate-half-amd "$amd" 0x13c0 wayland 1 none --scenario rotate --preview 0.5 --windows 1 --seconds 60 --threads 4
 run rotate-third-amd "$amd" 0x13c0 wayland 1 none --scenario rotate --preview 0.333 --windows 1 --seconds 30 --threads 4
 # Live seams: tiles in window 0, one unsplit image in window 1, real output scales.
+# Zoom 0.4 draws level 1, which point-samples the 1 px checkerboard into one
+# colour; the 2 px checkerboard is a 1 px one there.
 for scale in 1.25 1.5; do
   size=$(awk -v s="$scale" 'BEGIN { printf "%d %d", 2560 / s + 0.5, 1440 / s + 0.5 }')
   for zoom in 1.37 0.4; do
-    run "seams-$scale-$zoom-amd" "$amd" 0x13c0 wayland "$scale" 4 --scenario seams --zoom "$zoom" --windows 2 \
-      --seconds 6 --width "${size% *}" --height "${size#* }"
+    if [[ $zoom == 0.4 ]]; then pattern=checker2px; else pattern=checker1px; fi
+    run "seams-$scale-$zoom-amd" "$amd" 0x13c0 wayland "$scale" 4 --scenario seams --zoom "$zoom" \
+      --pattern "$pattern" --windows 2 --seconds 6 --width "${size% *}" --height "${size#* }"
   done
 done
 run seams-1.25-1.37-nvidia "$nvidia" 0x2b85 wayland 1.25 4 --scenario seams --zoom 1.37 --windows 2 \

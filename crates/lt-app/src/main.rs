@@ -35,6 +35,7 @@ use lt_platform::{
 use lt_provider_zip::{Encoding, NamePolicy};
 use lt_raster::source::{LevelSprites, RegionSprites, TileRead, oriented_bgra};
 use lt_sched::still::{Bytes, Device, Limits, Work};
+use lt_ui::pacing::{WindowRole, inactive_frame_interval};
 use lt_ui::reader::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
     LoadedPage, Quality, ReaderOptions, ReaderView, ScheduledBook, Shown, StartPage, ThemeSource,
@@ -637,11 +638,11 @@ fn open_window_with(
     open_window_for(Opening::book(path), launch, probing, cx)
 }
 
-/// Opens a reader window. A probe window keeps drawing at the display rate
-/// while it is not the active window, as the spike B probe did, because a
-/// headless compositor never focuses it and GPUI would cap it at 30 fps. It
-/// also opens at its display's size, so a compositor that makes it fullscreen
-/// does not resize it while the probe times its first frames.
+/// Opens a reader window. An inactive reader is capped at GPUI's 30 fps; a
+/// probe window keeps the display rate, as the spike B probe did, because a
+/// headless compositor never focuses it (see `lt_ui::pacing`). It also opens
+/// at its display's size, so a compositor that makes it fullscreen does not
+/// resize it while the probe times its first frames.
 fn open_window_for(
     opening: Opening,
     launch: ReaderLaunch,
@@ -656,11 +657,11 @@ fn open_window_for(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
-        inactive_frame_interval: if probing {
-            None
+        inactive_frame_interval: inactive_frame_interval(if probing {
+            WindowRole::Probe
         } else {
-            WindowOptions::default().inactive_frame_interval
-        },
+            WindowRole::Reader
+        }),
         titlebar: Some(TitlebarOptions {
             title: Some(if opening.path.as_os_str().is_empty() {
                 "Leafturn".into()
