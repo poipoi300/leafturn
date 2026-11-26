@@ -4,8 +4,8 @@
 usage: python3 -I treewatch.py PID OUT.jsonl [SECONDS]
 
 Takes the place of memwatch in reader-session.sh (``MEMWATCH``). Every SECONDS
-(default 0.5) it writes the summed RSS and PSS of PID and every descendant,
-until PID exits. When ``PROBE_OUT`` names the probe's record file, it also
+(default 0.5) it writes the summed RSS, with its anonymous, file and
+shared-memory parts, and PSS of PID and every descendant, until PID exits. When ``PROBE_OUT`` names the probe's record file, it also
 waits for the probe's ``{"idle":true}`` line and, over a window inside that
 rest (``IDLE_SKIP`` seconds after it starts, for ``IDLE_SPAN`` seconds), sums
 the tree's on-CPU time from every thread's ``schedstat`` and its context
@@ -58,16 +58,28 @@ def field_kib(text: str, name: str) -> int:
 
 
 def memory(pids: list[int]) -> dict:
-    """Summed RSS and PSS of `pids`, in MiB, and the count that answered."""
-    rss = pss = alive = 0
+    """Summed RSS, its anonymous, file and shared-memory parts, and PSS of
+    `pids`, in MiB, and the count that answered."""
+    fields = ("VmRSS", "RssAnon", "RssFile", "RssShmem")
+    totals = dict.fromkeys(fields, 0)
+    pss = alive = 0
     for pid in pids:
         try:
-            rss += field_kib((PROC / str(pid) / "status").read_text(), "VmRSS")
+            status = (PROC / str(pid) / "status").read_text()
             pss += field_kib((PROC / str(pid) / "smaps_rollup").read_text(), "Pss")
-            alive += 1
         except OSError:
             continue
-    return {"rss_mib": rss / 1024, "pss_mib": pss / 1024, "processes": alive}
+        for name in fields:
+            totals[name] += field_kib(status, name)
+        alive += 1
+    return {
+        "rss_mib": totals["VmRSS"] / 1024,
+        "anon_mib": totals["RssAnon"] / 1024,
+        "file_mib": totals["RssFile"] / 1024,
+        "shmem_mib": totals["RssShmem"] / 1024,
+        "pss_mib": pss / 1024,
+        "processes": alive,
+    }
 
 
 def activity(pids: list[int]) -> dict:

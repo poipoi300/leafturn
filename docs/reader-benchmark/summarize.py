@@ -82,6 +82,9 @@ def load(run: Path) -> dict:
         "viewports": sorted({tuple(line["viewport"]) for line in seconds if "viewport" in line}),
         "peak_rss_mib": max((line["rss_mib"] for line in memory), default=None),
         "peak_pss_mib": max((line["pss_mib"] for line in memory), default=None),
+        # The RSS split at its peak: heap, mapped files, and shared memory
+        # such as GPU buffers mapped into the process.
+        "peak_split": max(memory, key=lambda line: line["rss_mib"], default=None),
         "max_processes": max((line["processes"] for line in memory), default=None),
         "idle": idle,
     }
@@ -194,6 +197,11 @@ def main() -> None:
             "peak_tree_rss_mib": max((run["peak_rss_mib"] for run in done if run["peak_rss_mib"]), default=None),
             "peak_tree_pss_mib": max((run["peak_pss_mib"] for run in done if run["peak_pss_mib"]), default=None),
             "max_processes": max((run["max_processes"] for run in done if run["max_processes"]), default=None),
+            "peak_split": max(
+                (run["peak_split"] for run in done if run["peak_split"]),
+                key=lambda line: line["rss_mib"],
+                default=None,
+            ),
             "idle_cpu_percent": stats([i["cpu_percent"] for i in idle]),
             "idle_switches_per_s": stats([i["switches_per_s"] for i in idle]),
             "viewports": sorted({v for run in done for v in run["viewports"]}),
