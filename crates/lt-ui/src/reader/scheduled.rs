@@ -226,7 +226,9 @@ impl ReadState {
         self.detail.clear();
         self.detail_error = None;
         self.predicted.clear();
-        self.prefetched.clear();
+        // What the last frame knew of the pages it prefetched. A turn onto
+        // them carries their detail decode instead of starting it again.
+        let hints = std::mem::take(&mut self.prefetched);
         self.next = None;
         let frame = self.frame(self.anchor, true);
         let now = client.now();
@@ -246,6 +248,9 @@ impl ReadState {
                         job,
                         demand: demand(Group::VisiblePreview, now, 0),
                     });
+                    if let Some(&Some(hint)) = hints.get(&index) {
+                        jobs.extend(carried_detail(book, client, index, hint, &key, now));
+                    }
                     (Some(key), None)
                 }
                 Err(error) => {
@@ -439,7 +444,9 @@ impl ReadState {
                         client.limits(),
                     )
                     .ok()?;
-                let mut demand = demand(Group::Imminent, now, 2);
+                // The detail is the next spread's, as near the reader as its
+                // previews: farther previews must not displace it.
+                let mut demand = demand(Group::Imminent, now, 1);
                 demand.earliest = self.horizon.detail_after();
                 demand.after.clone_from(&next.keys);
                 Some(Fetch { job, demand })
@@ -563,6 +570,34 @@ fn demand(group: Group, now: Duration, distance: u8) -> Demand<DecodeKey> {
     }
 }
 
+/// The detail of a page the last frame prefetched, now on screen. It joins
+/// the replacement demand, so a prefetch decode still running is promoted
+/// to visible work rather than cancelled and started over, and one already
+/// resident stays wanted. It waits for the page's preview as `refine` does.
+/// Its result is taken once `refine` asks for it after the preview frame.
+fn carried_detail(
+    book: &impl ScheduledBook,
+    client: &Client,
+    index: usize,
+    hint: DetailHint,
+    preview: &DecodeKey,
+    now: Duration,
+) -> Option<Fetch> {
+    // The same lease the prefetch asked for, so the work matches it.
+    let job = book
+        .job(
+            index,
+            Quality::Detail,
+            Some(hint),
+            DecodeUrgency::Prefetch,
+            client.limits(),
+        )
+        .ok()?;
+    let mut demand = demand(Group::VisibleRefinement, now, 0);
+    demand.after.push(preview.clone());
+    Some(Fetch { job, demand })
+}
+
 enum Event {
     Input(Result<Navigation, async_channel::RecvError>),
     Ready(Result<Ready, async_channel::RecvError>),
@@ -645,6 +680,8 @@ pub(super) async fn run(
                         state.listing = book.listing();
                         state.thumbnails = book.thumbnails();
                         state.dimensions.clear();
+                        // Ordinals moved: what was prefetched names other pages.
+                        state.prefetched.clear();
                         state.begin(&client, &book);
                         continue;
                     }
