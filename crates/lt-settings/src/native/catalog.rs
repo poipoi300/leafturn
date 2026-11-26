@@ -525,8 +525,8 @@ static SETTINGS: &[Setting] = &[
         Page::Appearance,
         "Background.BackgroundType",
         "Canvas",
-        "The colour behind the pages. Match page takes it from the top-left pixel of the \
-         first page on screen.",
+        "The colour behind the pages. Match page takes the main colour of the outer border \
+         of the pages on screen.",
         Control::Choice(CANVAS),
     ),
     leafturn(

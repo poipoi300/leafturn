@@ -5800,7 +5800,7 @@ mod transition {
 mod auto_canvas {
     use super::*;
     use crate::reader::{
-        canvas::{auto_color, chrome_failure, contrast, over, sample},
+        canvas::{Shown, auto_color, chrome_failure, contrast, over, sample},
         theme::{Choice, chrome_contrast::theme},
     };
     use lt_core::{pan_zoom::PageMoveType, view_transform::TransformPreferences};
@@ -5815,16 +5815,15 @@ mod auto_canvas {
     /// Long enough that no test runs past a move on the real clock.
     const SECONDS: f64 = 5.0;
 
-    /// A page whose top-left pixel is `corner` and whose every other pixel
-    /// is mid grey, so only that one pixel can give its colour.
-    fn cornered(width: u32, height: u32, corner: [u8; 4]) -> Arc<dyn SpriteSource> {
-        let [r, g, b, _] = corner;
+    /// A page of straight RGBA pixels.
+    fn painted(
+        width: u32,
+        height: u32,
+        rgba: impl Fn(u32, u32) -> [u8; 4],
+    ) -> Arc<dyn SpriteSource> {
         let image = Bgra8Image::from_fn(width, height, |x, y| {
-            if (x, y) == (0, 0) {
-                [b, g, r, 255]
-            } else {
-                [0x80, 0x80, 0x80, 255]
-            }
+            let [r, g, b, a] = rgba(x, y);
+            [b, g, r, a]
         });
         Arc::new(LevelSprites::new(
             image,
@@ -5832,12 +5831,34 @@ mod auto_canvas {
         ))
     }
 
-    fn cornered_page(index: usize, corner: [u8; 4]) -> LoadedPage {
+    /// A page whose 8 px margin is `margin`, whose inside is mid grey, and
+    /// whose top-left pixel is a cyan marker, so only the margin can give
+    /// its colour.
+    fn bordered(width: u32, height: u32, margin: [u8; 4]) -> Arc<dyn SpriteSource> {
+        painted(width, height, move |x, y| {
+            if (x, y) == (0, 0) {
+                [0x00, 0xFF, 0xFF, 255]
+            } else if x < 8 || y < 8 || x + 8 >= width || y + 8 >= height {
+                margin
+            } else {
+                [0x80, 0x80, 0x80, 255]
+            }
+        })
+    }
+
+    fn bordered_page(index: usize, margin: [u8; 4]) -> LoadedPage {
         LoadedPage {
             pixel_aspect: 1.0,
             name: format!("page {index}"),
-            sprites: cornered(40, 56, corner),
+            sprites: bordered(40, 56, margin),
         }
+    }
+
+    /// The colour of a whole page on its own.
+    fn page_colour(sprites: &dyn SpriteSource) -> Option<[u8; 4]> {
+        let pyramid = sprites.pyramid();
+        let crop = Rect::from_size(f64::from(pyramid.width()), f64::from(pyramid.height()));
+        sample(&Shown::frame([Some((sprites, crop, PagePortion::Whole))]))
     }
 
     fn canvas(window: &TestAppWindow<ReaderView>) -> [u8; 4] {
@@ -5923,8 +5944,8 @@ mod auto_canvas {
         assert_eq!(auto_color(&theme(Choice::Light), Some(LIGHT), 1.0), LIGHT);
     }
 
-    /// In a reader: the top-left pixel of the first page, at the configured
-    /// intensity, changed once each page settles and never during a move.
+    /// In a reader: the margin of the page, at the configured intensity,
+    /// changed once each page settles and never during a move.
     fn check_turns_and_moves(kind: PageMoveType) {
         let colors = [LIGHT, DARK, SATURATED, LIGHT];
         let mut app = TestApp::new();
@@ -5947,7 +5968,7 @@ mod auto_canvas {
                 options,
                 move || {
                     Ok((colors.len().try_into().unwrap(), move |index| {
-                        Ok(cornered_page(index, colors[index]))
+                        Ok(bordered_page(index, colors[index]))
                     }))
                 },
                 window,
@@ -6018,7 +6039,7 @@ mod auto_canvas {
         assert_eq!(canvas(&window), expected(2, 0.5));
     }
 
-    /// A scheduled book whose detail decode has another top-left colour than
+    /// A scheduled book whose detail decode has another margin colour than
     /// its preview.
     struct RefinedBook {
         requests: Arc<Mutex<Vec<(usize, Quality)>>>,
@@ -6069,7 +6090,7 @@ mod auto_canvas {
                             page: LoadedPage {
                                 pixel_aspect: 1.0,
                                 name: format!("page {index}"),
-                                sprites: cornered(size.0, size.1, corner),
+                                sprites: bordered(size.0, size.1, corner),
                             },
                             bytes: 0,
                             display_size: (f64::from(size.0), f64::from(size.1)),
@@ -6127,14 +6148,14 @@ mod auto_canvas {
             }
             let refined = window.read(|view, cx| {
                 view.detailed
-                    && sample(
+                    && page_colour(
                         view.visible_page(0)
                             .unwrap()
                             .model
                             .read(cx)
                             .source()
                             .as_ref(),
-                    ) == LIGHT
+                    ) == Some(LIGHT)
             });
             if refined {
                 break;
@@ -6182,6 +6203,127 @@ mod auto_canvas {
         window.read(|view, _| assert_eq!(view.appearance.auto.samples, samples + 1));
     }
 
+    /// Opens an Auto reader at full intensity over `pages`, settled.
+    fn open_auto(
+        app: &mut TestApp,
+        book: BookSetting,
+        pages: Vec<Arc<dyn SpriteSource>>,
+    ) -> TestAppWindow<ReaderView> {
+        let mut window = app.open_window(move |window, cx| {
+            ReaderView::with_options(
+                "Auto".into(),
+                ReaderOptions {
+                    background: BackgroundMode::Auto,
+                    book,
+                    ..ReaderOptions::default()
+                },
+                move || {
+                    Ok((pages.len().try_into().unwrap(), move |index: usize| {
+                        Ok(LoadedPage {
+                            pixel_aspect: 1.0,
+                            name: format!("page {index}"),
+                            sprites: Arc::clone(&pages[index]),
+                        })
+                    }))
+                },
+                window,
+                cx,
+            )
+        });
+        settle(app, &mut window);
+        window
+    }
+
+    fn shown(window: &TestAppWindow<ReaderView>) -> Option<[u8; 4]> {
+        window.read(|view, _| view.appearance.auto.shown())
+    }
+
+    /// A tall page whose left and right margins are `left` and `right`, and
+    /// whose top and bottom margins, shorter than the sides, are `rows`.
+    fn margins(left: [u8; 4], right: [u8; 4], rows: [u8; 4]) -> Arc<dyn SpriteSource> {
+        painted(24, 120, move |x, y| {
+            if !(6..114).contains(&y) {
+                rows
+            } else if x < 6 {
+                left
+            } else if x >= 18 {
+                right
+            } else {
+                [0x80, 0x80, 0x80, 255]
+            }
+        })
+    }
+
+    /// A facing pair takes the colour of its outer sides, in either reading
+    /// order, and never of the sides against the spine. Page 0 is red on
+    /// the left and dark on the right; page 1 the other way round.
+    fn check_spreads() {
+        for (order, rows, outer, pages) in [
+            (ReadOrder::LeftToRight, DARK, SATURATED, [0, 1]),
+            (ReadOrder::RightToLeft, SATURATED, DARK, [1, 0]),
+        ] {
+            // The rows are the colour of the inner sides, so reading the
+            // spine would give that colour.
+            let mut app = TestApp::new();
+            let window = open_auto(
+                &mut app,
+                BookSetting {
+                    page_mode: PageMode::WidePage,
+                    read_order: order,
+                    ..BookSetting::default()
+                },
+                vec![
+                    margins(SATURATED, DARK, rows),
+                    margins(DARK, SATURATED, rows),
+                ],
+            );
+            window.read(|view, _| assert_eq!(indices(view), pages, "{order:?}"));
+            assert_eq!(shown(&window), Some(outer), "{order:?}");
+        }
+    }
+
+    /// A divided wide page takes each half's own outer margin, not the
+    /// middle at the cut.
+    fn check_divided_halves() {
+        let wide = painted(120, 100, |x, y| {
+            if !(8..92).contains(&y) {
+                if (30..90).contains(&x) {
+                    SATURATED
+                } else {
+                    DARK
+                }
+            } else if x < 8 {
+                LIGHT
+            } else if x >= 112 {
+                DARK
+            } else if (52..68).contains(&x) {
+                SATURATED
+            } else {
+                [0x80, 0x80, 0x80, 255]
+            }
+        });
+        let mut app = TestApp::new();
+        let mut window = open_auto(
+            &mut app,
+            BookSetting {
+                divide_page: true,
+                read_order: ReadOrder::LeftToRight,
+                ..BookSetting::default()
+            },
+            vec![wide],
+        );
+        let portion = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| view.visible_page(0).unwrap().placement.portion)
+        };
+        assert_eq!(portion(&window), PagePortion::Left);
+        assert_eq!(shown(&window), Some(LIGHT));
+        window.simulate_keystroke("pagedown");
+        window.update(|view, window, cx| view.end_outgoing(window, cx));
+        settle(&mut app, &mut window);
+        assert_eq!(portion(&window), PagePortion::Right);
+        assert_eq!(shown(&window), Some(DARK));
+    }
+
     #[test]
     fn auto_canvas_follows_the_page_at_the_configured_intensity() {
         check_the_colour_and_its_clamp();
@@ -6189,6 +6331,8 @@ mod auto_canvas {
         check_turns_and_moves(PageMoveType::Fade);
         check_refinement();
         check_a_sort_keeps_the_page();
+        check_spreads();
+        check_divided_halves();
     }
 }
 
