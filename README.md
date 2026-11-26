@@ -97,7 +97,9 @@ appearance with no transitions.
 
 Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace build also
 requires the libarchive development package (`libarchive-dev` on Debian and Ubuntu) for the
-separate archive worker. Run these commands from the repository root.
+separate archive worker. The Wayland clipboard tests start a private headless sway and read the
+clipboard back with `wl-paste`, so they need `sway` and `wl-clipboard` installed. Run these
+commands from the repository root.
 
 ```sh
 rustup component add llvm-tools-preview
