@@ -4902,6 +4902,7 @@ dependencies = [
  "lt-ui",
  "pollster 0.4.0",
  "tempfile",
+ "x11rb 0.14.0",
 ]
 
 [[package]]

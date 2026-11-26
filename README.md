@@ -102,8 +102,10 @@ requires the libarchive development package (`libarchive-dev` on Debian and Ubun
 separate archive worker. The isolated audio tests in `lt-format-host` start a private
 PipeWire graph, so install `pipewire` and `wireplumber` as well (the same names on
 Debian and Ubuntu). The Wayland clipboard tests start a private headless sway and read the
-clipboard back with `wl-paste`, so they need `sway` and `wl-clipboard` installed. Run these
-commands from the repository root.
+clipboard back with `wl-paste`, so they need `sway` and `wl-clipboard` installed. The X11
+tests in `crates/lt-app/tests/x11.rs` run the reader under a private headless sway with
+Xwayland (`sway` and `xwayland` on Debian and Ubuntu); without them they skip, except under
+CI, where they fail. Run these commands from the repository root.
 
 ```sh
 rustup component add llvm-tools-preview

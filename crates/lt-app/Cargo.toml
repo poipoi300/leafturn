@@ -41,3 +41,6 @@ tempfile = "3.27.0"
 lt-source.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 pollster.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = "0.14"

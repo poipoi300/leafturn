@@ -23,7 +23,7 @@ jobs:
         libswresample-dev libswscale-dev libmpv-dev libpulse-dev
         libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
         gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
-        pipewire wireplumber sway wl-clipboard
+        pipewire wireplumber sway wl-clipboard xwayland
       rust: true
       cargo-tools: cargo-nextest@0.9.151,cargo-deny@0.21.0,cargo-llvm-cov@0.9.1
       uv-version: "0.13.8"
