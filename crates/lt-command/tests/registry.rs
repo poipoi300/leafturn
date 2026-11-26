@@ -163,6 +163,8 @@ fn neeview_command_names_resolve_or_have_an_explicit_disposition() {
                     _ => panic!("unexpected script event {stem}"),
                 };
                 assert_eq!(script.event, Some(expected));
+                assert_eq!(expected.stem(), stem);
+                assert!(ScriptEvent::ALL.contains(&expected));
                 assert_eq!(script.clone, None);
                 assert_eq!(
                     resolve_neeview(&format!("{name}:1")),

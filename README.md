@@ -12,7 +12,7 @@ The [first reader build](docs/kill-test/README.md) opens CBZ and CBR comics on L
 - [`docs/packaging/linux.md`](docs/packaging/linux.md): the Flatpak, the signed tarball, the
   locked-build recipe and what has been verified on which desktops.
 - `docs/rfcs/`: stable public contracts for command IDs, native settings, `library.sqlite`, theme
-  tokens and `keymap.toml`.
+  tokens, `keymap.toml` and Luau scripting.
 - `scripts/fetch-neeview-ref.sh` checks out the NeeView 46.3 behavioural source into
   `ref/NeeView` (git-ignored).
 
