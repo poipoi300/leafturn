@@ -7,7 +7,7 @@ pub mod trace;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
+use crate::sha256;
 
 /// An oracle operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -54,11 +54,4 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
         path: path.to_owned(),
         source,
     }
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }

@@ -653,6 +653,7 @@ fn open_window_for(
             }),
             ..Default::default()
         }),
+        app_id: Some(lt_platform::APP_ID.to_owned()),
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
