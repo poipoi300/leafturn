@@ -39,9 +39,9 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
   follows the save rules of `NeeView/SaveData/SaveData.cs` and `NeeView/Config/HistoryConfig.cs`.
 - `crates/lt-script/` follows the script surface of `NeeView/Script/` (`CommandHost.cs`,
   `BookAccessor.cs`, `PageAccessor.cs`, `ViewPageAccessor.cs`, `CommandAccessor.cs`,
-  `ScriptUnit.cs`, `ScriptCommandSource.cs`) for the `nv` facade's names and its
-  obsolete-member messages, and its Luau test fixtures port the behaviour of
-  `SampleScripts/`; see `docs/rfcs/0009-luau-scripting.md`.
+  `ScriptUnit.cs`, `ScriptCommandSource.cs`, `JavascriptEngine.cs`) for the `nv` facade's names,
+  its obsolete-member messages and the `.nvjs` report, and its Luau test fixtures port the
+  behaviour of `SampleScripts/`; see `docs/rfcs/0009-luau-scripting.md`.
 - `crates/lt-settings/src/neeview/` reimplements the save-file readers and version migrations
   (`NeeView/SaveData/`, `NeeView/Config/`, `NeeView/Book/BookMemento.cs`, `NeeView/Playlist/`,
   `NeeView/Command/`); each module names the upstream files it follows.

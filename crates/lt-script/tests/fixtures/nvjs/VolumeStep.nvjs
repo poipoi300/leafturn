@@ -1,0 +1,8 @@
+// @name Volume step
+// @description Changes the video volume by the argument, in percent.
+// @args 10
+
+var step = nv.Args.length > 0 ? Number(nv.Args[0]) / 100 : 0.1
+nv.Config.Archive.Media.Volume += step
+if (nv.Config.Archive.Media.Volume > 1.0) nv.Config.Archive.Media.Volume = 1.0
+nv.ShowMessage("Volume " + nv.Config.Archive.Media.Volume)

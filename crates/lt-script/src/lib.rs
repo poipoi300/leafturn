@@ -1,10 +1,11 @@
 //! The Luau script host: sandboxed runs, the NeeView-compatible `nv`
-//! facade, review gating and serialised command batches. RFC 0009 is the
-//! contract.
+//! facade, review gating, serialised command batches, and the report-only
+//! importer for NeeView `.nvjs` scripts. RFC 0009 is the contract.
 //! May use lt-core, lt-command, scripting runtimes and broker interfaces.
 
 mod command;
 mod host;
+pub mod nvjs_report;
 mod runtime;
 mod script;
 mod snapshot;

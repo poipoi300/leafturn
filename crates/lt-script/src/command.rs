@@ -1,4 +1,5 @@
-//! What `nv.Command.<name>` stands for.
+//! What `nv.Command.<name>` stands for, shared by the runtime and the
+//! `.nvjs` report so both resolve a name the same way.
 
 use lt_command::{
     Argument, CommandId, DeferredPhase, Disposition, LegacyName, LegacyResolution, resolve_neeview,
