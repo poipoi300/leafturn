@@ -18,6 +18,11 @@ pub mod open;
 pub mod profile;
 pub mod wheel;
 
+/// The reverse-DNS identifier the desktop entry, the AppStream metadata, the
+/// Flatpak and every window's Wayland `app_id` and X11 `WM_CLASS` share, so a
+/// shell matches a window to its launcher.
+pub const APP_ID: &str = "io.github.poipoi300.Leafturn";
+
 pub use activation::{ActivationError, ActivationQueue, OpenRequest, OpenSource, parse_activation};
 pub use open::OpenError;
 pub use wheel::{wheel_scroll_chars, wheel_scroll_lines};
