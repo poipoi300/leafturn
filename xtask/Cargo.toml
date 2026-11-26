@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 image = { workspace = true, features = ["png"] }
+lt-format-host = { path = "../crates/lt-format-host", version = "0.1.0" }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-settings = { version = "0.1.0", path = "../crates/lt-settings" }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -15,8 +16,10 @@ sha2 = "0.11.1"
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 thiserror = "2.0.18"
 toml = "1.1.2"
+wit-component = "0.263.0"
 
 [dev-dependencies]
+conformance = { path = "../providers/conformance", version = "0.1.0" }
 tempfile = "3"
 
 [lints]

@@ -5,6 +5,7 @@ pub mod csharp;
 pub mod import;
 pub mod ledger;
 pub mod oracle;
+pub mod plugin;
 
 use std::fs;
 use std::io::Write;
@@ -22,14 +23,22 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
        cargo run -p xtask -- oracle-fixtures [output directory]
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
+       cargo run -p xtask -- plugin validate <dir> [--key <minisign.pub>]...
+       cargo run -p xtask -- plugin conformance <dir> <sample>[=<frame sha256>]...
+       cargo run -p xtask -- plugin componentize <core.wasm> <component.wasm>
+       cargo run -p xtask -- plugin sync-wit
 
-  ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
-  ledger check      regenerate in memory and fail if the checked-in files differ
-  ledger validate   check the checked-in ledger against the rules in ledger/README.md
-  ledger registered check the ledger's test IDs against `cargo nextest list --message-format json`
-  import-dry-run    stage a NeeView profile or backup and print what an import would do
-  oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
-  oracle-decode     check capture fingerprints and decode the visible pages to decoded.json
+  ledger generate      extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
+  ledger check         regenerate in memory and fail if the checked-in files differ
+  ledger validate      check the checked-in ledger against the rules in ledger/README.md
+  ledger registered    check the ledger's test IDs against `cargo nextest list --message-format json`
+  import-dry-run       stage a NeeView profile or backup and print what an import would do
+  oracle-fixtures      generate the synthetic books and their manifest (default: fixtures/oracle)
+  oracle-decode        check capture fingerprints and decode the visible pages to decoded.json
+  plugin validate      check a plugin directory as Leafturn's discovery and review would
+  plugin conformance   run the conformance checks on the plugin's sample files
+  plugin componentize  wrap a wasm32-unknown-unknown build as an lt:format component
+  plugin sync-wit      copy wit/lt-format@1 to the SDK
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
 
@@ -68,6 +77,9 @@ pub enum TaskError {
     /// An oracle task failed.
     #[error(transparent)]
     Oracle(#[from] oracle::Error),
+    /// A plugin task failed.
+    #[error(transparent)]
+    Plugin(#[from] plugin::PluginCliError),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> TaskError + '_ {
@@ -113,10 +125,10 @@ fn drift(path: &str, generated: &str, checked_in: &str) -> Option<String> {
 
 /// Runs the task named by `args` against the workspace at `root`, reporting to `out`.
 pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), TaskError> {
-    if let Some((task, rest)) = args.split_first()
-        && task == "import-dry-run"
-    {
-        return Ok(import::run(rest, out)?);
+    match args.split_first() {
+        Some((task, rest)) if task == "import-dry-run" => return Ok(import::run(rest, out)?),
+        Some((task, rest)) if task == "plugin" => return Ok(plugin::run(rest, root, out)?),
+        _ => {}
     }
     let mut reference = root.join("ref/NeeView");
     let mut words = Vec::new();
