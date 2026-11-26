@@ -67,9 +67,14 @@ const O_NOFOLLOW: i32 = {
         any(
             target_arch = "x86",
             target_arch = "x86_64",
+            target_arch = "riscv32",
             target_arch = "riscv64",
             target_arch = "loongarch64",
             target_arch = "s390x",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
         )
     ))]
     {
@@ -77,10 +82,16 @@ const O_NOFOLLOW: i32 = {
     }
     #[cfg(all(
         target_os = "linux",
-        any(target_arch = "arm", target_arch = "aarch64", target_arch = "m68k")
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+        )
     ))]
     {
-        0x10000
+        0x8000
     }
     #[cfg(any(
         target_os = "macos",
