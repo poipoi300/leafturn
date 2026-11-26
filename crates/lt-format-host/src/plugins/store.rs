@@ -87,19 +87,22 @@ impl Store {
         }
         let (handle, _) = open_regular(source, "payload", MAX_PAYLOAD_BYTES)?
             .ok_or_else(|| StoreError::Io(format!("{} is missing", source.display())))?;
-        fs::create_dir_all(&self.dir).map_err(|error| io(&error))?;
+        super::create_private_dir(&self.dir).map_err(|error| io(&error))?;
         let durable = super::Durable::open(&self.dir).map_err(|error| io(&error))?;
-        let partial = self
-            .dir
-            .join(format!(".{expected}.{}.partial", std::process::id()));
-        let copied = (|| {
-            let mut reader = io::Read::take(handle, MAX_PAYLOAD_BYTES + 1);
-            let mut file = fs::File::create(&partial)?;
-            io::copy(&mut reader, &mut file)?;
-            file.flush()?;
-            file.sync_all()?;
-            set_executable(&partial, executable)
-        })();
+        let (partial, mut file) = super::create_partial(
+            &self.dir,
+            &expected.to_string(),
+            if executable { 0o700 } else { 0o600 },
+        )
+        .map_err(|error| io(&error))?;
+        let copied = io::copy(
+            &mut io::Read::take(handle, MAX_PAYLOAD_BYTES + 1),
+            &mut file,
+        )
+        .and_then(|_| file.flush())
+        .and_then(|()| file.sync_all());
+        drop(file);
+        let copied = copied.and_then(|()| set_executable(&partial, executable));
         let result = copied.map_err(|error| io(&error)).and_then(|()| {
             // The copy, not the source, is what will run.
             let (actual, _) = hash_file(&partial, "payload", MAX_PAYLOAD_BYTES)?;
@@ -371,6 +374,77 @@ mod tests {
             store.admit(&dir.path().join("absent"), reviewed, false),
             Err(StoreError::Io(message)) if message.ends_with("is missing")
         ));
+    }
+
+    #[test]
+    fn many_threads_admitting_one_payload_leave_one_intact_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("plugin.wasm");
+        let bytes: Vec<u8> = (0..4_000_000_u32).map(|n| n.to_le_bytes()[0]).collect();
+        fs::write(&source, &bytes).unwrap();
+        let hash = PayloadHash::of(&bytes);
+        let store = Store::new(dir.path().join("store"));
+        std::thread::scope(|scope| {
+            let admitting: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| store.admit(&source, hash, false)))
+                .collect();
+            for admitted in admitting {
+                assert_eq!(admitted.join().unwrap(), Ok(store.path(hash)));
+            }
+        });
+        assert_eq!(store.read(hash), Ok(bytes));
+        let names: Vec<_> = fs::read_dir(dir.path().join("store"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [hash.to_string()], "no partial left");
+    }
+
+    #[test]
+    fn a_partial_name_taken_by_a_dead_process_is_skipped_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = |path: &Path| -> u64 {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let name = name.strip_suffix(".partial").unwrap();
+            name.rsplit('.').next().unwrap().parse().unwrap()
+        };
+        let (first, _) = super::super::create_partial(dir.path(), "stem", 0o600).unwrap();
+        let next = counter(&first) + 1;
+        let stale = |n: u64| {
+            dir.path()
+                .join(format!(".stem.{}.{n}.partial", std::process::id()))
+        };
+        fs::write(stale(next), "stale").unwrap();
+        fs::write(stale(next + 1), "stale").unwrap();
+        let (second, _) = super::super::create_partial(dir.path(), "stem", 0o600).unwrap();
+        assert!(counter(&second) > next + 1, "{second:?}");
+        assert_eq!(fs::read_to_string(stale(next)).unwrap(), "stale");
+        assert_eq!(fs::read_to_string(stale(next + 1)).unwrap(), "stale");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_store_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("plugin.wasm");
+        fs::write(&source, b"approved").unwrap();
+        let store = Store::new(dir.path().join("data/store"));
+        store
+            .admit(&source, PayloadHash::of(b"approved"), false)
+            .unwrap();
+        for private in ["data", "data/store"] {
+            assert_eq!(
+                fs::metadata(dir.path().join(private))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "{private}"
+            );
+        }
     }
 
     #[cfg(unix)]

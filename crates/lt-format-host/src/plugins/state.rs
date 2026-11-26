@@ -222,6 +222,13 @@ impl PluginState {
             let trust = TrustLevel::parse(&approval.trust)
                 .filter(|trust| *trust != TrustLevel::Builtin)
                 .ok_or_else(|| problem("trust must be signed, user-wasm or user-native"))?;
+            if trust != TrustLevel::Signed && trust != TrustLevel::unsigned(approval.kind) {
+                return Err(problem(&format!(
+                    "trust {} does not fit a {} plugin",
+                    trust.name(),
+                    approval.kind.name()
+                )));
+            }
             let hash = PayloadHash::parse(&approval.sha256)
                 .ok_or_else(|| problem("sha256 must be 64 hexadecimal digits"))?;
             let grant = parse_request(
@@ -255,7 +262,10 @@ impl PluginState {
             }
             check_id(id)?;
         }
-        for id in raw.open_with.books.values() {
+        for (book, id) in &raw.open_with.books {
+            if book.is_empty() {
+                return Err("open-with.books: a book key is empty".into());
+            }
             check_id(id)?;
         }
         state.open_with = OpenWith {
@@ -358,9 +368,8 @@ impl PluginState {
         let name = path
             .file_name()
             .map_or_else(|| "plugins.toml".into(), |name| name.to_string_lossy());
-        let partial = parent.join(format!(".{name}.{}.partial", std::process::id()));
+        let (partial, mut file) = super::create_partial(parent, &name, 0o600).map_err(failed)?;
         let written = (|| {
-            let mut file = fs::File::create(&partial)?;
             file.write_all(self.render().as_bytes())?;
             file.sync_all()?;
             fs::rename(&partial, path)
@@ -481,6 +490,14 @@ mod tests {
                 "approval org.example.netpbm: trust must be",
             ),
             (
+                valid.replace("trust = \"user-wasm\"", "trust = \"user-native\""),
+                "trust user-native does not fit a wasm plugin",
+            ),
+            (
+                "schema = 1\n[open-with.books]\n\"\" = \"org.example.a\"\n".to_owned(),
+                "open-with.books: a book key is empty",
+            ),
+            (
                 valid.replacen(approval, "sha256 = \"x", 1),
                 "sha256 must be 64 hexadecimal digits",
             ),
@@ -541,6 +558,20 @@ mod tests {
             PluginState::load(dir.path()),
             Err(StateError::Read { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_state_file_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugins.toml");
+        sample().save(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

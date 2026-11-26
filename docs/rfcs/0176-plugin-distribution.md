@@ -214,8 +214,9 @@ SHA-256, its size, its signer if any, and its request line by line.
 Enabling applies a review: the provider ID, the exact hash and the exact
 grant the user was shown. If the plugin changed in between, the review is
 stale and nothing happens. Otherwise the payload is copied into the
-approved-payload store, a private directory of payloads named by their hash,
-and the approval is saved. Plugins load only from the store.
+approved-payload store, a directory of payloads named by their hash that
+is created private to the user (mode 0700 on Unix), and the approval is
+saved. Plugins load only from the store.
 
 When an enabled plugin's payload changes, or its manifest requests anything
 beyond the approved grant (a media class, a capability or more memory), it
@@ -244,7 +245,12 @@ The plugin manager's file sits beside the other config files. A file that
 does not load stops the manager and is never overwritten. Saves write a
 sibling file, sync it, rename it over the old one and sync the directory, as
 the store does for each payload it admits, so an approval revoked before a
-crash stays revoked.
+crash stays revoked. Each sibling is a new file no other save or admission
+shares, named with the process ID and a counter and created private to the
+user (0600 for the state file; 0700 or 0600 for a payload), so concurrent
+writers in one process never write the same file. A state file that
+records a trust level that does not fit its plugin's kind, or an empty book
+key, does not load.
 
 ```toml
 schema = 1

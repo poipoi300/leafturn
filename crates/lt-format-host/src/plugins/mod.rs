@@ -25,7 +25,8 @@ mod trust;
 #[cfg(feature = "wasm")]
 mod validate;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest as _, Sha256};
 
@@ -56,6 +57,45 @@ pub use store::{Store, StoreError};
 pub use trust::{KeyOrigin, TrustError, TrustLevel, TrustStore, TrustedKey, Verdict};
 #[cfg(feature = "wasm")]
 pub use validate::{ConformanceReport, Fixture, Outcome, ValidationReport, conform, validate};
+
+/// Creates a file beside the one it will be renamed to. Its name holds the
+/// process ID and a counter, so no other call in this process or another
+/// writes it, and it is created new, with `mode` on Unix, so it is never an
+/// older file. A name already taken, by a dead process whose ID this one
+/// reuses, is left alone and the next one tried.
+fn create_partial(dir: &Path, stem: &str, mode: u32) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut taken = None;
+    for _ in 0..16 {
+        let name = format!(
+            ".{stem}.{}.{}.partial",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = dir.join(name);
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => taken = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(taken.expect("the loop ran"))
+}
+
+/// Creates `dir` and any missing parents, private to the user on Unix.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
 
 /// The directory a file is renamed into, opened before the rename. On Unix
 /// a rename survives a power loss only once its directory is synced; Windows
