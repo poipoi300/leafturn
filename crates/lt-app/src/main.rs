@@ -484,6 +484,7 @@ fn single_instance(
 }
 
 fn main() -> ExitCode {
+    lt_platform::allocator::fix_mmap_threshold();
     // The probe times the open from here, as close to the launch as the
     // program can see.
     let launched = std::time::Instant::now();

@@ -11,6 +11,9 @@ png = "0.18"
 thiserror = "2"
 url = "2"
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2.191"
+
 # The owned Wayland clipboard writer. Every crate here is already in the
 # lockfile through GPUI's Linux backend.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
@@ -31,3 +34,7 @@ rustix = { version = "1", features = ["process"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "allocator"
+harness = false

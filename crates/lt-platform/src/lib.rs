@@ -6,6 +6,7 @@
 //! - [`activation`]: turning the strings a shell hands over (command-line
 //!   arguments, `open-urls` events, `%U` expansions) into one ordered queue of
 //!   paths.
+//! - [`allocator`]: the C allocator's process-wide settings.
 //! - [`instance`]: one running program per profile, and the hand-off of a
 //!   second launch's arguments to it.
 //! - [`profile`]: where a native or portable profile keeps its files.
@@ -17,6 +18,7 @@
 //!   private read-only temp extraction for archive-backed pages.
 
 pub mod activation;
+pub mod allocator;
 pub mod clipboard;
 pub mod external_app;
 pub mod grant;
