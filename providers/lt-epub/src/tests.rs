@@ -6,8 +6,11 @@ use lt_format_api::{
 };
 
 use crate::builder::{EpubZipBuilder, Storage, container_xml};
-use crate::path::{normalize_zip_path, percent_decode, resolve_relative, resolve_root_path};
+use crate::path::{
+    has_uri_scheme, normalize_zip_path, percent_decode, resolve_relative, resolve_root_path,
+};
 use crate::xml::parse_xml;
+use crate::zip::{MAX_CENTRAL_DIR_BYTES, MAX_ZIP_ENTRIES, ZipArchive, ZipEntry, read_exact_at};
 use crate::{
     CANONICAL_SCORE, EpubProvider, HINTED_SCORE, ReadingDirection, TocEntry,
     extract_listed_metadata, parse_epub, probe_epub,
@@ -1171,4 +1174,553 @@ fn duplicate_normalized_zip_paths_are_rejected_as_corrupt() {
         parse_epub(&MemSource::new(slash_collision.finish())),
         Err(ProviderError::Corrupt(msg)) if msg.contains("duplicate normalized ZIP entry path")
     ));
+}
+
+#[test]
+fn probe_and_path_edge_cases_are_handled() {
+    // Probe: truncated filename in 30+ byte local header.
+    let mut trunc_name = vec![0u8; 34];
+    trunc_name[..4].copy_from_slice(b"PK\x03\x04");
+    trunc_name[26..28].copy_from_slice(&20u16.to_le_bytes());
+    assert_eq!(probe_epub(&trunc_name, None), ProbeResult::NOT_MINE);
+
+    // Probe: data-descriptor variant (flag bit 3, compressed_size == 0) with stored mimetype.
+    let mut dd_epub = vec![0u8; 30];
+    dd_epub[..4].copy_from_slice(b"PK\x03\x04");
+    dd_epub[6..8].copy_from_slice(&(1u16 << 3).to_le_bytes());
+    dd_epub[26..28].copy_from_slice(&8u16.to_le_bytes());
+    dd_epub.extend_from_slice(b"mimetype");
+    dd_epub.extend_from_slice(b"application/epub+zip");
+    assert_eq!(probe_epub(&dd_epub, None).score, CANONICAL_SCORE);
+
+    // Probe: truncated mimetype payload (declared compressed_size exceeds head).
+    let mut trunc_payload = vec![0u8; 30];
+    trunc_payload[..4].copy_from_slice(b"PK\x03\x04");
+    trunc_payload[18..22].copy_from_slice(&20u32.to_le_bytes());
+    trunc_payload[26..28].copy_from_slice(&8u16.to_le_bytes());
+    trunc_payload.extend_from_slice(b"mimetype");
+    trunc_payload.extend_from_slice(b"application/");
+    assert_eq!(probe_epub(&trunc_payload, None), ProbeResult::NOT_MINE);
+    // Probe: name hint without an extension does not match `.epub`.
+    assert_eq!(
+        probe_epub(&trunc_payload, Some("noextension")),
+        ProbeResult::NOT_MINE
+    );
+
+    // Path edge cases: empty normalized segments, empty scheme, empty/fragment root path,
+    // percent-encoded NUL, repeated slashes in base, dot segments, and resolving to root.
+    assert_eq!(normalize_zip_path("."), None);
+    assert_eq!(normalize_zip_path("./"), None);
+    assert!(!has_uri_scheme(":noscheme"));
+    assert!(resolve_root_path("   ").is_err());
+    assert!(resolve_root_path("#fragment-only").is_err());
+    assert!(resolve_relative("OEBPS/p.xhtml", "img%00.png").is_err());
+    assert_eq!(
+        resolve_relative("a//b/p.xhtml", "./c.png")
+            .unwrap()
+            .as_deref(),
+        Some("a/b/c.png")
+    );
+    assert!(resolve_relative("OEBPS/p.xhtml", "..").is_err());
+}
+
+fn make_eocd(this_disk: u16, cd_disk: u16, count: u16, cd_size: u32, cd_offset: u32) -> Vec<u8> {
+    let mut eocd = Vec::with_capacity(22);
+    eocd.extend_from_slice(b"PK\x05\x06");
+    eocd.extend_from_slice(&this_disk.to_le_bytes());
+    eocd.extend_from_slice(&cd_disk.to_le_bytes());
+    eocd.extend_from_slice(&count.to_le_bytes());
+    eocd.extend_from_slice(&count.to_le_bytes());
+    eocd.extend_from_slice(&cd_size.to_le_bytes());
+    eocd.extend_from_slice(&cd_offset.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd
+}
+
+fn make_zip64_record(
+    this_disk: u32,
+    cd_disk: u32,
+    on_disk: u64,
+    total: u64,
+    cd_size: u64,
+    cd_offset: u64,
+) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(56);
+    rec.extend_from_slice(b"PK\x06\x06");
+    rec.extend_from_slice(&44u64.to_le_bytes());
+    rec.extend_from_slice(&45u16.to_le_bytes());
+    rec.extend_from_slice(&45u16.to_le_bytes());
+    rec.extend_from_slice(&this_disk.to_le_bytes());
+    rec.extend_from_slice(&cd_disk.to_le_bytes());
+    rec.extend_from_slice(&on_disk.to_le_bytes());
+    rec.extend_from_slice(&total.to_le_bytes());
+    rec.extend_from_slice(&cd_size.to_le_bytes());
+    rec.extend_from_slice(&cd_offset.to_le_bytes());
+    rec
+}
+
+fn make_zip64_locator(disk: u32, record_offset: u64, total_disks: u32) -> Vec<u8> {
+    let mut loc = Vec::with_capacity(20);
+    loc.extend_from_slice(b"PK\x06\x07");
+    loc.extend_from_slice(&disk.to_le_bytes());
+    loc.extend_from_slice(&record_offset.to_le_bytes());
+    loc.extend_from_slice(&total_disks.to_le_bytes());
+    loc
+}
+
+fn make_cd_entry(
+    method: u16,
+    compressed: u32,
+    uncompressed: u32,
+    disk: u16,
+    header_offset: u32,
+    name: &[u8],
+    extra: &[u8],
+) -> Vec<u8> {
+    let mut cd = Vec::with_capacity(46 + name.len() + extra.len());
+    cd.extend_from_slice(b"PK\x01\x02");
+    cd.extend_from_slice(&45u16.to_le_bytes());
+    cd.extend_from_slice(&45u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&method.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&compressed.to_le_bytes());
+    cd.extend_from_slice(&uncompressed.to_le_bytes());
+    cd.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+    cd.extend_from_slice(&u16::try_from(extra.len()).unwrap().to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&disk.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&header_offset.to_le_bytes());
+    cd.extend_from_slice(name);
+    cd.extend_from_slice(extra);
+    cd
+}
+
+/// Sparse virtual source serving `tail` at the end of a `total_len`-byte file.
+struct TailSource {
+    total_len: u64,
+    tail: Vec<u8>,
+}
+
+impl ByteSource for TailSource {
+    fn len(&self) -> Option<u64> {
+        Some(self.total_len)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        if offset >= self.total_len {
+            return Ok(0);
+        }
+        let avail = usize::try_from(self.total_len - offset)
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        buf[..avail].fill(0);
+        let tail_start = self.total_len - self.tail.len() as u64;
+        let read_end = offset + avail as u64;
+        if read_end > tail_start {
+            let from = offset.max(tail_start);
+            let to = read_end.min(self.total_len);
+            let src_start = usize::try_from(from - tail_start).unwrap();
+            let dst_start = usize::try_from(from - offset).unwrap();
+            let len = usize::try_from(to - from).unwrap();
+            buf[dst_start..dst_start + len].copy_from_slice(&self.tail[src_start..src_start + len]);
+        }
+        Ok(avail)
+    }
+}
+
+#[test]
+fn zip_eocd_and_zip64_error_paths_are_validated() {
+    // Too short (< 4 bytes) -> Unsupported.
+    assert_eq!(
+        ZipArchive::open(&MemSource::new(b"PK".to_vec())).unwrap_err(),
+        ProviderError::Unsupported
+    );
+
+    // IO failure while checking missing_end_record propagates as Truncated.
+    struct FailingShortSource;
+    impl ByteSource for FailingShortSource {
+        fn len(&self) -> Option<u64> {
+            Some(10)
+        }
+        fn read_at(&self, _: u64, _: &mut [u8]) -> Result<usize, ReadError> {
+            Err(ReadError::Io("disk error".into()))
+        }
+    }
+    assert_eq!(
+        ZipArchive::open(&FailingShortSource).unwrap_err(),
+        ProviderError::Truncated
+    );
+
+    // Multi-disk EOCD -> Unsupported.
+    assert_eq!(
+        ZipArchive::open(&MemSource::new(make_eocd(1, 0, 0, 0, 0))).unwrap_err(),
+        ProviderError::Unsupported
+    );
+
+    // EOCD with 0xFFFF_FFFF sentinel and eocd_start < 20 (no room for ZIP64 locator) -> Corrupt.
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(make_eocd(0, 0, 0, u32::MAX, 0))),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // EOCD with 0xFFFF_FFFF sentinel preceded by 20 zero bytes (no ZIP64 locator sig) -> Corrupt.
+    let mut no_locator = vec![0u8; 20];
+    no_locator.extend_from_slice(&make_eocd(0, 0, 0, u32::MAX, 0));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(no_locator)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // Directory extends past EOCD -> Corrupt.
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(make_eocd(0, 0, 0, 100, 10))),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // Entry count cannot fit in directory size -> Corrupt.
+    let mut too_many_for_size = vec![0u8; 64];
+    too_many_for_size.extend_from_slice(&make_eocd(0, 0, 5, 46, 0));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(too_many_for_size)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // ZIP64 locator on another disk -> Unsupported.
+    let mut bad_loc_disk = make_zip64_record(0, 0, 0, 0, 0, 0);
+    bad_loc_disk.extend_from_slice(&make_zip64_locator(1, 0, 2));
+    bad_loc_disk.extend_from_slice(&make_eocd(0, 0, u16::MAX, u32::MAX, u32::MAX));
+    assert_eq!(
+        ZipArchive::open(&MemSource::new(bad_loc_disk)).unwrap_err(),
+        ProviderError::Unsupported
+    );
+
+    // ZIP64 locator pointing outside archive -> Corrupt.
+    let mut bad_loc_offset = make_zip64_record(0, 0, 0, 0, 0, 0);
+    bad_loc_offset.extend_from_slice(&make_zip64_locator(0, 500, 1));
+    bad_loc_offset.extend_from_slice(&make_eocd(0, 0, u16::MAX, u32::MAX, u32::MAX));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(bad_loc_offset)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // ZIP64 end record with bad signature -> Corrupt.
+    let mut bad_rec_sig = make_zip64_record(0, 0, 0, 0, 0, 0);
+    bad_rec_sig[0..4].copy_from_slice(b"XXXX");
+    bad_rec_sig.extend_from_slice(&make_zip64_locator(0, 0, 1));
+    bad_rec_sig.extend_from_slice(&make_eocd(0, 0, u16::MAX, u32::MAX, u32::MAX));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(bad_rec_sig)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // ZIP64 end record multi-disk -> Unsupported.
+    let mut bad_rec_disk = make_zip64_record(1, 0, 0, 0, 0, 0);
+    bad_rec_disk.extend_from_slice(&make_zip64_locator(0, 0, 1));
+    bad_rec_disk.extend_from_slice(&make_eocd(0, 0, u16::MAX, u32::MAX, u32::MAX));
+    assert_eq!(
+        ZipArchive::open(&MemSource::new(bad_rec_disk)).unwrap_err(),
+        ProviderError::Unsupported
+    );
+
+    // ZIP64 end record disagreeing counts -> Corrupt.
+    let mut bad_rec_count = make_zip64_record(0, 0, 1, 2, 0, 0);
+    bad_rec_count.extend_from_slice(&make_zip64_locator(0, 0, 1));
+    bad_rec_count.extend_from_slice(&make_eocd(0, 0, u16::MAX, u32::MAX, u32::MAX));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(bad_rec_count)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // ZIP64 directory span overflow (`offset + size` overflows u64) -> Corrupt.
+    let mut span_overflow = make_zip64_record(0, 0, 0, 0, 10, u64::MAX);
+    span_overflow.extend_from_slice(&make_zip64_locator(0, 0, 1));
+    span_overflow.extend_from_slice(&make_eocd(0, 0, u16::MAX, u32::MAX, u32::MAX));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(span_overflow)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // Exceeding MAX_ZIP_ENTRIES via virtual tail source -> LimitExceeded(Entries).
+    let over_entries = MAX_ZIP_ENTRIES + 1;
+    let cd_size_entries = over_entries * 46;
+    let rec_offset_entries = cd_size_entries;
+    let mut tail_entries = make_zip64_record(0, 0, over_entries, over_entries, cd_size_entries, 0);
+    tail_entries.extend_from_slice(&make_zip64_locator(0, rec_offset_entries, 1));
+    tail_entries.extend_from_slice(&make_eocd(0, 0, u16::MAX, u32::MAX, u32::MAX));
+    let total_entries = rec_offset_entries + tail_entries.len() as u64;
+    assert_eq!(
+        ZipArchive::open(&TailSource {
+            total_len: total_entries,
+            tail: tail_entries,
+        })
+        .unwrap_err(),
+        ProviderError::LimitExceeded(Limit::Entries)
+    );
+
+    // Exceeding MAX_CENTRAL_DIR_BYTES via virtual tail source -> LimitExceeded(Memory).
+    let over_cd_bytes = MAX_CENTRAL_DIR_BYTES + 1;
+    let mut tail_mem = make_zip64_record(0, 0, 1, 1, over_cd_bytes, 0);
+    tail_mem.extend_from_slice(&make_zip64_locator(0, over_cd_bytes, 1));
+    tail_mem.extend_from_slice(&make_eocd(0, 0, u16::MAX, u32::MAX, u32::MAX));
+    let total_mem = over_cd_bytes + tail_mem.len() as u64;
+    assert_eq!(
+        ZipArchive::open(&TailSource {
+            total_len: total_mem,
+            tail: tail_mem,
+        })
+        .unwrap_err(),
+        ProviderError::LimitExceeded(Limit::Memory)
+    );
+}
+
+#[test]
+fn zip_central_entry_and_extra_field_edge_cases_are_validated() {
+    // 1. Bad central directory entry signature -> Corrupt.
+    let mut bad_sig = vec![0u8; 46];
+    bad_sig.extend_from_slice(&make_eocd(0, 0, 1, 46, 0));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(bad_sig)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // 2. Entry name exceeding MAX_ENTRY_NAME_BYTES -> LimitExceeded(Memory).
+    let long_name = vec![b'a'; 5000];
+    let mut long_cd = make_cd_entry(0, 0, 0, 0, 0, &long_name, &[]);
+    let cd_len = u32::try_from(long_cd.len()).unwrap();
+    long_cd.extend_from_slice(&make_eocd(0, 0, 1, cd_len, 0));
+    assert_eq!(
+        ZipArchive::open(&MemSource::new(long_cd)).unwrap_err(),
+        ProviderError::LimitExceeded(Limit::Memory)
+    );
+
+    // 3. Central directory entry runs past directory end (ensure_window fails).
+    let mut trunc_cd = make_cd_entry(0, 0, 0, 0, 0, b"abcdefghij", &[]);
+    trunc_cd.truncate(48); // header claims 10-byte name, only 2 bytes present
+    trunc_cd.extend_from_slice(&make_eocd(0, 0, 1, 48, 0));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(trunc_cd)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // 4. Hidden extra entry past announced count -> Corrupt.
+    let mut hidden = make_cd_entry(0, 0, 0, 0, 0, b"a.txt", &[]);
+    hidden.extend_from_slice(&make_cd_entry(0, 0, 0, 0, 0, b"b.txt", &[]));
+    let hidden_len = u32::try_from(hidden.len()).unwrap();
+    hidden.extend_from_slice(&make_eocd(0, 0, 1, hidden_len, 0));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(hidden)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // 5. Entry on another disk -> Unsupported.
+    let mut multi_disk = make_cd_entry(0, 0, 0, 1, 0, b"a.txt", &[]);
+    let md_len = u32::try_from(multi_disk.len()).unwrap();
+    multi_disk.extend_from_slice(&make_eocd(0, 0, 1, md_len, 0));
+    assert_eq!(
+        ZipArchive::open(&MemSource::new(multi_disk)).unwrap_err(),
+        ProviderError::Unsupported
+    );
+
+    // 6. Directory entry ending in `/` is indexed with `path = None`.
+    let mut dir_only = make_cd_entry(0, 0, 0, 0, 0, b"OEBPS/", &[]);
+    let dir_len = u32::try_from(dir_only.len()).unwrap();
+    dir_only.extend_from_slice(&make_eocd(0, 0, 1, dir_len, 0));
+    let archive = ZipArchive::open(&MemSource::new(dir_only)).unwrap();
+    assert!(!archive.contains_path("OEBPS"));
+
+    // 7. Extra field block overrun -> Corrupt.
+    let bad_extra = [0x55u8, 0x54, 0x20, 0x00, 0x01]; // claims 32 bytes, only 1 follows
+    let mut overrun = make_cd_entry(0, u32::MAX, 0, 0, 0, b"a", &bad_extra);
+    let overrun_len = u32::try_from(overrun.len()).unwrap();
+    overrun.extend_from_slice(&make_eocd(0, 0, 1, overrun_len, 0));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(overrun)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // 8. Non-ZIP64 extra skipped, then missing ZIP64 extra -> Corrupt.
+    let other_extra = [0x55u8, 0x54, 0x02, 0x00, 0xAA, 0xBB];
+    let mut missing_z64 = make_cd_entry(0, u32::MAX, 0, 0, 0, b"a", &other_extra);
+    let mz_len = u32::try_from(missing_z64.len()).unwrap();
+    missing_z64.extend_from_slice(&make_eocd(0, 0, 1, mz_len, 0));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(missing_z64)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // 9. ZIP64 extra too short for u64 -> Corrupt.
+    let short_u64 = [0x01u8, 0x00, 0x04, 0x00, 1, 2, 3, 4];
+    let mut su64 = make_cd_entry(0, 0, u32::MAX, 0, 0, b"a", &short_u64);
+    let su64_len = u32::try_from(su64.len()).unwrap();
+    su64.extend_from_slice(&make_eocd(0, 0, 1, su64_len, 0));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(su64)),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // 10. ZIP64 extra too short for u32 disk field -> Corrupt.
+    let short_u32 = [0x01u8, 0x00, 0x02, 0x00, 0, 0];
+    let mut su32 = make_cd_entry(0, 0, 0, u16::MAX, 0, b"a", &short_u32);
+    let su32_len = u32::try_from(su32.len()).unwrap();
+    su32.extend_from_slice(&make_eocd(0, 0, 1, su32_len, 0));
+    assert!(matches!(
+        ZipArchive::open(&MemSource::new(su32)),
+        Err(ProviderError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn zip_read_member_and_deflate_error_paths_are_validated() {
+    let base_entry = ZipEntry {
+        path: Some("x".into()),
+        flags: 0,
+        method: 0,
+        crc32: 0,
+        compressed_size: 4,
+        uncompressed_size: 4,
+        header_offset: 0,
+    };
+
+    // Stored size mismatch -> Corrupt.
+    let mut stored_mismatch = base_entry.clone();
+    stored_mismatch.compressed_size = 2;
+    assert!(matches!(
+        ZipArchive::read_member(&MemSource::new(vec![0; 64]), &stored_mismatch, 64),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // Unsupported compression method (12 = bzip2) -> Unsupported.
+    let mut bad_method = base_entry.clone();
+    bad_method.method = 12;
+    assert_eq!(
+        ZipArchive::read_member(&MemSource::new(vec![0; 64]), &bad_method, 64).unwrap_err(),
+        ProviderError::Unsupported
+    );
+
+    // Local header past end of archive -> Corrupt.
+    let mut past_eof = base_entry.clone();
+    past_eof.header_offset = 60;
+    assert!(matches!(
+        ZipArchive::read_member(&MemSource::new(vec![0; 64]), &past_eof, 64),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // Bad local header signature -> Corrupt.
+    assert!(matches!(
+        ZipArchive::read_member(&MemSource::new(vec![0; 64]), &base_entry, 64),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // Local vs central compression method mismatch -> Corrupt.
+    let mut local_diff_method = vec![0u8; 64];
+    local_diff_method[..4].copy_from_slice(b"PK\x03\x04");
+    local_diff_method[8..10].copy_from_slice(&8u16.to_le_bytes());
+    assert!(matches!(
+        ZipArchive::read_member(&MemSource::new(local_diff_method), &base_entry, 64),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // Member data span runs past end of archive -> Corrupt.
+    let mut local_past_end = vec![0u8; 32];
+    local_past_end[..4].copy_from_slice(b"PK\x03\x04");
+    assert!(matches!(
+        ZipArchive::read_member(&MemSource::new(local_past_end), &base_entry, 64),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // `read_exact_at` hitting EOF returns Truncated.
+    let mut buf = [0u8; 8];
+    assert_eq!(
+        read_exact_at(&MemSource::new(vec![1, 2, 3]), 0, &mut buf).unwrap_err(),
+        ProviderError::Truncated
+    );
+
+    // Deflate bomb where forged uncompressed_size <= max_bytes, but inflated output > max_bytes.
+    let mut bomb = EpubZipBuilder::new();
+    bomb.add_forged_deflate("x", &[b'A'; 200], 10);
+    let bomb_bytes = bomb.finish();
+    let bomb_archive = ZipArchive::open(&MemSource::new(bomb_bytes.clone())).unwrap();
+    let bomb_entry = bomb_archive.get_by_path("x").unwrap().clone();
+    assert_eq!(
+        ZipArchive::read_member(&MemSource::new(bomb_bytes), &bomb_entry, 50).unwrap_err(),
+        ProviderError::LimitExceeded(Limit::OutputBytes)
+    );
+
+    // Deflate stream shorter than declared uncompressed_size -> Corrupt.
+    let mut short_deflate = EpubZipBuilder::new();
+    short_deflate.add_forged_deflate("x", b"short", 50);
+    let short_bytes = short_deflate.finish();
+    let short_archive = ZipArchive::open(&MemSource::new(short_bytes.clone())).unwrap();
+    let short_entry = short_archive.get_by_path("x").unwrap().clone();
+    assert!(matches!(
+        ZipArchive::read_member(&MemSource::new(short_bytes), &short_entry, 100),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // Damaged deflate stream bytes -> Corrupt.
+    let mut damaged_local = vec![0u8; 40];
+    damaged_local[..4].copy_from_slice(b"PK\x03\x04");
+    damaged_local[8..10].copy_from_slice(&8u16.to_le_bytes());
+    damaged_local[30..40].copy_from_slice(&[0xFF; 10]);
+    let damaged_entry = ZipEntry {
+        path: Some("x".into()),
+        flags: 0,
+        method: 8,
+        crc32: 0,
+        compressed_size: 10,
+        uncompressed_size: 10,
+        header_offset: 0,
+    };
+    assert!(matches!(
+        ZipArchive::read_member(&MemSource::new(damaged_local.clone()), &damaged_entry, 64),
+        Err(ProviderError::Corrupt(_))
+    ));
+
+    // Underlying ByteSource returning 0 during deflate read -> Truncated.
+    struct EofAfterHeader(Vec<u8>);
+    impl ByteSource for EofAfterHeader {
+        fn len(&self) -> Option<u64> {
+            Some(self.0.len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+            if offset >= 30 {
+                return Ok(0);
+            }
+            let start = usize::try_from(offset).unwrap();
+            let count = buf.len().min(30 - start);
+            buf[..count].copy_from_slice(&self.0[start..start + count]);
+            Ok(count)
+        }
+    }
+    assert_eq!(
+        ZipArchive::read_member(&EofAfterHeader(damaged_local.clone()), &damaged_entry, 64)
+            .unwrap_err(),
+        ProviderError::Truncated
+    );
+
+    // Underlying ByteSource returning ReadError::Cancelled during deflate -> Cancelled.
+    struct CancelAfterHeader(Vec<u8>);
+    impl ByteSource for CancelAfterHeader {
+        fn len(&self) -> Option<u64> {
+            Some(self.0.len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+            if offset >= 30 {
+                return Err(ReadError::Cancelled);
+            }
+            let start = usize::try_from(offset).unwrap();
+            let count = buf.len().min(30 - start);
+            buf[..count].copy_from_slice(&self.0[start..start + count]);
+            Ok(count)
+        }
+    }
+    assert_eq!(
+        ZipArchive::read_member(&CancelAfterHeader(damaged_local), &damaged_entry, 64).unwrap_err(),
+        ProviderError::Cancelled
+    );
 }
