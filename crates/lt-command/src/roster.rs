@@ -169,7 +169,8 @@ const ZOOM_IN: &str = "=,Plus,Shift+=";
 const ZOOM_OUT: &str = "Minus,_,Shift+Minus";
 
 use Availability::{
-    Always, Book, Close, Filmstrip, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Turn, Window,
+    Always, Book, Close, Filmstrip, Fullscreen, Jump, LoupeActive, Pages, Parent, Reload, Sibling,
+    Turn, Window,
 };
 
 roster! {
@@ -427,4 +428,14 @@ roster! {
         parameters: ParameterSchema::Required(ArgumentKind::Background),
         checked_state: Checked::Background,
         osd: OsdPolicy::WhenChromeHidden;
+    ToggleLoupe => "view.loupe.toggle", "Toggle loupe", Pages, &[
+        nv!("ToggleIsLoupe", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::Loupe;
+    LoupeOn => "view.loupe.on", "Enable loupe", Pages, &[nv!("LoupeOn")],
+        checked_state: Checked::Loupe;
+    LoupeOff => "view.loupe.off", "Disable loupe", Pages, &[nv!("LoupeOff")];
+    LoupeScaleUp => "view.loupe.zoom.in", "Loupe zoom in", LoupeActive, &[nv!("LoupeScaleUp")];
+    LoupeScaleDown => "view.loupe.zoom.out", "Loupe zoom out", LoupeActive, &[nv!("LoupeScaleDown")];
 }

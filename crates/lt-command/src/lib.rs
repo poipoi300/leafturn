@@ -139,6 +139,8 @@ impl CommandId {
                 | Self::PanView
                 | Self::ZoomIn
                 | Self::ZoomOut
+                | Self::LoupeScaleUp
+                | Self::LoupeScaleDown
         )
     }
 }
