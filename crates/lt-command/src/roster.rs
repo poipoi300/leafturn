@@ -427,4 +427,15 @@ roster! {
         parameters: ParameterSchema::Required(ArgumentKind::Background),
         checked_state: Checked::Background,
         osd: OsdPolicy::WhenChromeHidden;
+    SceneOrbitLeft => "scene.orbit.left", "Orbit left", Pages, &[];
+    SceneOrbitRight => "scene.orbit.right", "Orbit right", Pages, &[];
+    SceneOrbitUp => "scene.orbit.up", "Orbit up", Pages, &[];
+    SceneOrbitDown => "scene.orbit.down", "Orbit down", Pages, &[];
+    ScenePanLeft => "scene.pan.left", "Pan scene left", Pages, &[];
+    ScenePanRight => "scene.pan.right", "Pan scene right", Pages, &[];
+    ScenePanUp => "scene.pan.up", "Pan scene up", Pages, &[];
+    ScenePanDown => "scene.pan.down", "Pan scene down", Pages, &[];
+    SceneZoomIn => "scene.zoom.in", "Zoom scene in", Pages, &[];
+    SceneZoomOut => "scene.zoom.out", "Zoom scene out", Pages, &[];
+    SceneCameraReset => "scene.camera.reset", "Reset scene camera", Pages, &[];
 }

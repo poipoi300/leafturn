@@ -129,6 +129,13 @@ number shown to the reader and accepted by NeeView replay. The native OSD confir
 bookmark change even with chrome visible. Reader setting changes display
 a message when chrome is hidden. The other commands keep the OSD quiet.
 
+[#190](https://github.com/poipoi300/leafturn/issues/190) adds the scene
+camera commands. They have no NeeView names. Each direction is its own ID,
+the same way `view.zoom.in` and `view.zoom.out` are, because a binding has
+to name the direction. They run when the open book has pages. The scene host
+turns one ID into a single `Tick` and sends it only while that page is
+current. [RFC 190](0190-3d-scene-worker.md) is the protocol.
+
 The stretch cycle takes a wrap flag and one enable flag per preset. It
 advances in NeeView order through actual size, fit, fill, match area, fit
 height and fit width. Each explicit stretch command selects its preset even
@@ -322,3 +329,14 @@ that flushes the library stays, for a window closed by its title bar.
 | `panel.filmstrip.toggle` | `ToggleVisibleFilmStrip` |
 | `panel.filmstrip.hide-toggle` | `ToggleHideFilmStrip` |
 | `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite`, `SetBackgroundAuto` |
+| `scene.orbit.left` | Leafturn |
+| `scene.orbit.right` | Leafturn |
+| `scene.orbit.up` | Leafturn |
+| `scene.orbit.down` | Leafturn |
+| `scene.pan.left` | Leafturn |
+| `scene.pan.right` | Leafturn |
+| `scene.pan.up` | Leafturn |
+| `scene.pan.down` | Leafturn |
+| `scene.zoom.in` | Leafturn |
+| `scene.zoom.out` | Leafturn |
+| `scene.camera.reset` | Leafturn |

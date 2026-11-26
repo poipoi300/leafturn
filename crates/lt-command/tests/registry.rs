@@ -333,7 +333,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 56);
+    assert_eq!(published.len(), 67);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
