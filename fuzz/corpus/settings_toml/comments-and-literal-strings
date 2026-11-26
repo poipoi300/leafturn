@@ -1,0 +1,12 @@
+# Edited by hand.
+schema_version = 1 # the only version
+
+[BookSetting]
+default_source = "neeview-46.3-book-setting-config"
+SortMode = '''Random'''
+BookReadOrder = 'LeftToRight'
+BaseScale = 15e-1
+
+[Slider]
+default_source = "neeview-46.3-slider-config"
+Thickness = +40.0

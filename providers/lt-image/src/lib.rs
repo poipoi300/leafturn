@@ -7,7 +7,7 @@ mod tiled_tiff;
 use std::io::{Read as _, Seek as _, SeekFrom};
 
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits};
 use image_webp::{DecodingError as WebpError, WebPDecoder};
 use lt_format_api::{
     AccessClass, AlphaMode, ByteSource, DecodeModes, DecodeRequest, DecodeTarget, Description,
@@ -152,6 +152,7 @@ impl FormatProvider for ImageProvider {
                     decoder.icc_profile().map_err(image_error)?
                 };
                 let has_alpha = decoder.color_type().has_alpha();
+                let native = decoder.total_bytes();
                 drop(decoder);
                 jpeg = scaled_jpeg::ScaledJpeg::probe(&*source, size);
                 let scaled =
@@ -159,15 +160,15 @@ impl FormatProvider for ImageProvider {
                 if !scaled {
                     rgba.clone()?;
                 }
-                let progressive_bytes = if jpeg.is_none_or(scaled_jpeg::ScaledJpeg::is_progressive)
-                {
+                let coefficients = jpeg.map_or_else(
                     // A JPEG the scaled decoder cannot inspect may still be
                     // progressive. Fund native coefficients before decoding.
-                    8 * (u64::from(size.0) + 31) * (u64::from(size.1) + 31)
-                } else {
-                    0
-                };
-                jpeg_full_workspace = rgba.clone().unwrap_or(0) * 2 + progressive_bytes;
+                    || 8 * (u64::from(size.0) + 31) * (u64::from(size.1) + 31),
+                    scaled_jpeg::ScaledJpeg::full_coefficient_bytes,
+                );
+                // Decoded samples stay in their native layout and reach the
+                // sink as RGBA one strip at a time.
+                jpeg_full_workspace = native + coefficients + full_jpeg_rows(size.0);
                 let full = rgba.is_ok() && jpeg_full_workspace <= scaled_jpeg::MAX_WORKSPACE;
                 let peak = if scaled {
                     jpeg.map_or(0, |jpeg| jpeg.working_set(size.0.max(size.1)))
@@ -541,6 +542,19 @@ impl Session for ImageSession {
             format,
             alpha,
         };
+        if self.format == ImageFormat::Jpeg {
+            let decoder = raster_decoder(&*self.source, self.format)?;
+            check_dimensions(decoder.dimensions(), expected)?;
+            if decoder.total_bytes().saturating_add(full_jpeg_rows(width))
+                > self.jpeg_full_workspace
+            {
+                return Err(ProviderError::Corrupt(
+                    "JPEG coding changed after open".into(),
+                ));
+            }
+            sink.reserve(shape)?;
+            return decode_jpeg_rows(decoder, width, sink);
+        }
         let pixels = if self.format == ImageFormat::WebP {
             let decoder = webp_decoder(&*self.source, MAX_METADATA_BYTES)?;
             check_dimensions(decoder.dimensions(), expected)?;
@@ -557,6 +571,44 @@ impl Session for ImageSession {
         sink.write_rows(0, pixels.as_raw())?;
         sink.commit()
     }
+}
+
+/// RGBA bytes per strip that full JPEG decodes expand into the sink.
+const STRIP_BYTES: usize = 256 << 10;
+
+/// The full JPEG decoder's per-MCU-row planes and upsampled rows, at most
+/// four components of 32 rows of i16 samples in four buffers per column,
+/// and the RGBA strip that carries decoded rows to the sink.
+fn full_jpeg_rows(width: u32) -> u64 {
+    1024 * (u64::from(width) + 31) + STRIP_BYTES as u64
+}
+
+/// Decodes a JPEG in its native sample layout and expands it to RGBA one
+/// strip at a time, so no full-size RGBA copy coexists with the samples.
+fn decode_jpeg_rows(
+    decoder: Box<dyn ImageDecoder + '_>,
+    width: u32,
+    sink: &mut dyn FrameSink,
+) -> Result<(), ProviderError> {
+    let color = decoder.color_type();
+    let expand: fn(&[u8]) -> [u8; 4] = match color {
+        ColorType::L8 => |luma| [luma[0], luma[0], luma[0], 255],
+        ColorType::Rgb8 => |rgb| [rgb[0], rgb[1], rgb[2], 255],
+        _ => return Err(ProviderError::Unsupported),
+    };
+    let channels = usize::from(color.channel_count());
+    let mut samples = vec![0; usize::try_from(decoder.total_bytes()).expect("JPEG fits memory")];
+    decoder.read_image(&mut samples).map_err(image_error)?;
+    let width = width as usize;
+    let rows = (STRIP_BYTES / (width * 4)).max(1);
+    let mut strip = Vec::with_capacity(rows * width * 4);
+    for (index, chunk) in samples.chunks(rows * width * channels).enumerate() {
+        strip.clear();
+        strip.extend(chunk.chunks_exact(channels).flat_map(expand));
+        let first = u32::try_from(index * rows).expect("JPEG rows fit u32");
+        sink.write_rows(first, &strip)?;
+    }
+    sink.commit()
 }
 
 fn check_dimensions(actual: (u32, u32), expected: (u32, u32)) -> Result<(), ProviderError> {
@@ -699,5 +751,53 @@ mod tests {
         ));
         let image = decode_webp(webp_decoder(&record, MAX_METADATA_BYTES).unwrap()).unwrap();
         assert_eq!(image.dimensions(), (3, 2));
+    }
+
+    #[test]
+    fn full_jpeg_rejects_coding_growth_after_open() {
+        use oxiarc_jpeg::{EncodeOptions, InputColor, Subsampling, encode_to_vec_with_options};
+        use std::sync::{Arc, Mutex};
+
+        struct Swapping(Arc<Mutex<Vec<u8>>>);
+
+        impl ByteSource for Swapping {
+            fn len(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+                let guard = self.0.lock().unwrap();
+                let rest = guard
+                    .get(usize::try_from(offset).unwrap()..)
+                    .unwrap_or_default();
+                let read = buf.len().min(rest.len());
+                buf[..read].copy_from_slice(&rest[..read]);
+                Ok(read)
+            }
+        }
+
+        let options = EncodeOptions {
+            subsampling: Subsampling::S444,
+            ..EncodeOptions::default()
+        };
+        let luma =
+            encode_to_vec_with_options(&[64; 16 * 16], 16, 16, InputColor::Luma, &options).unwrap();
+        let rgb = encode_to_vec_with_options(&[64; 16 * 16 * 3], 16, 16, InputColor::Rgb, &options)
+            .unwrap();
+        let shared = Arc::new(Mutex::new(luma));
+        let mut session = ImageProvider::reader()
+            .open(Box::new(Swapping(Arc::clone(&shared))))
+            .unwrap();
+        let description = session.describe().unwrap();
+        let target = DecodeTarget::Full;
+        let contract = OutputContract::for_request(&description, 0, target, 16 * 16 * 4).unwrap();
+        let mut sink = FrameBuf::new(contract);
+        *shared.lock().unwrap() = rgb;
+        assert_eq!(
+            session.decode(&DecodeRequest { index: 0, target }, &mut sink),
+            Err(ProviderError::Corrupt(
+                "JPEG coding changed after open".into()
+            ))
+        );
     }
 }

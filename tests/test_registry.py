@@ -77,6 +77,12 @@ def check_ci(workflow):
     assert "os" not in inputs
     # The pixel tests draw through Mesa's software Vulkan driver.
     assert {"mesa-vulkan-drivers", "libvulkan1"} <= set(inputs["apt-packages"].split())
+    # lt-app's X11 tests run the reader under a private headless sway with Xwayland.
+    assert {"sway", "xwayland"} <= set(inputs["apt-packages"].split())
+    # The Wayland clipboard tests copy into a headless sway and read back with wl-paste.
+    assert {"sway", "wl-clipboard"} <= set(inputs["apt-packages"].split())
+    # Isolated audio tests in lt-format-host run against a private PipeWire and WirePlumber.
+    assert {"pipewire", "wireplumber"} <= set(inputs["apt-packages"].split())
     assert inputs["rust"] == "true"
     # Every gate runs in forge's workflow; this file adds no gate steps of its own.
     for name, job in workflow["jobs"].items():
@@ -100,6 +106,14 @@ def drop_vulkan(workflow):
     inputs["apt-packages"] = inputs["apt-packages"].replace("mesa-vulkan-drivers", "")
 
 
+def dropping(package):
+    def bypass(workflow):
+        inputs = workflow["jobs"]["gates"]["with"]
+        inputs["apt-packages"] = " ".join(name for name in inputs["apt-packages"].split() if name != package)
+
+    return bypass
+
+
 def pass_secret(workflow):
     workflow["jobs"]["gates"]["secrets"] = {"forge-token": "${{ secrets.FORGE_TOKEN }}"}
 
@@ -119,10 +133,29 @@ def cancel_main(workflow):
         lambda workflow: workflow["jobs"]["spike-a"]["steps"].append({"run": "cargo deny check"}),
         linux_only,
         drop_vulkan,
+        dropping("sway"),
+        dropping("xwayland"),
+        dropping("wl-clipboard"),
+        dropping("pipewire"),
+        dropping("wireplumber"),
         pass_secret,
         cancel_main,
     ],
-    ids=["missing-pr", "skip-job", "local-gate", "local-deny", "linux-only", "no-vulkan", "pass-secret", "cancel-main"],
+    ids=[
+        "missing-pr",
+        "skip-job",
+        "local-gate",
+        "local-deny",
+        "linux-only",
+        "no-vulkan",
+        "no-sway",
+        "no-xwayland",
+        "no-wl-clipboard",
+        "no-pipewire",
+        "no-wireplumber",
+        "pass-secret",
+        "cancel-main",
+    ],
 )
 def test_registry_rejects_workflows_that_bypass_forge(bypass):
     workflow = load_ci()

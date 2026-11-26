@@ -4,6 +4,7 @@
 pub mod csharp;
 pub mod import;
 pub mod ledger;
+pub mod linux;
 pub mod oracle;
 pub mod repro;
 
@@ -23,6 +24,11 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
        cargo run -p xtask -- oracle-fixtures [output directory]
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
+       cargo run -p xtask -- linux-check
+       cargo run -p xtask -- linux-package --bin-dir <dir> --out <dir> [--gpg-home <dir>] [--key <id>] [--mtime <unix time>]
+       cargo run -p xtask -- linux-verify <release dir> --fingerprint <fpr> [--gpg-home <dir>] [--install <empty prefix>]
+       cargo run -p xtask -- linux-notices <output file>
+       cargo run -p xtask -- linux-flatpak-sources
        cargo run -p xtask -- repro-check [--rev <git rev>] [--work-dir <dir>] [--jobs <n>] [--bin <name>]... [--keep] [--rustc-wrapper <path>]
        cargo run -p xtask -- repro-env [--target-dir <dir>] [--epoch <seconds>]
 
@@ -33,6 +39,11 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   import-dry-run    stage a NeeView profile or backup and print what an import would do
   oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
   oracle-decode     check capture fingerprints and decode the visible pages to decoded.json
+  linux-check       hold the desktop entry, AppStream metadata and Flatpak manifest to packaging/linux/release.toml
+  linux-package     build the signed Linux tarball, SHA256SUMS and their detached signatures
+  linux-verify      check a Linux release's signatures, checksums and members, optionally installing it
+  linux-notices     write the third-party notices for the shipped programs
+  linux-flatpak-sources  write the offline crate sources flatpak-builder needs from Cargo.lock
   repro-check       build the release binaries from two clean checkouts of different path lengths and compare their bytes
   repro-env         print the variables a reproducible release build runs under, as NAME=value lines
 
@@ -76,6 +87,26 @@ pub enum TaskError {
     /// A reproducible-build task failed.
     #[error(transparent)]
     Repro(#[from] repro::Error),
+    /// A Linux release task failed.
+    #[error(transparent)]
+    Linux(#[from] linux::Error),
+}
+
+/// The lower-case hexadecimal SHA-256 of `bytes`.
+pub(crate) fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Writes `bytes` to `path`, creating the directories that hold it.
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> TaskError + '_ {
@@ -130,6 +161,12 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
         && matches!(task.as_str(), "repro-check" | "repro-env")
     {
         return Ok(repro::run(task, rest, root, out)?);
+    }
+    if let Some((task, rest)) = args.split_first()
+        && task.starts_with("linux-")
+    {
+        let done = linux::run(task, rest, root, out)?;
+        return writeln!(out, "{done}").map_err(io(Path::new("<output>")));
     }
     let mut reference = root.join("ref/NeeView");
     let mut words = Vec::new();
