@@ -12,14 +12,24 @@
 //! - [`grant`]: the sandbox's folder grants, behind a portal trait.
 //! - [`open`]: the recoverable ways opening a book fails.
 //! - [`wheel`]: the user's pointer-wheel scroll setting.
+//! - [`print`]: cross-platform OS print dispatch without shell invocation.
+//! - [`external_app`]: parameterised external-application launch rules and
+//!   private read-only temp extraction for archive-backed pages.
 
 pub mod activation;
 pub mod clipboard;
+pub mod external_app;
 pub mod grant;
 pub mod instance;
 pub mod open;
+pub mod print;
 pub mod profile;
 pub mod wheel;
+
+/// The reverse-DNS identifier the desktop entry, the AppStream metadata, the
+/// Flatpak and every window's Wayland `app_id` and X11 `WM_CLASS` share, so a
+/// shell matches a window to its launcher.
+pub const APP_ID: &str = "io.github.poipoi300.Leafturn";
 
 pub use activation::{ActivationError, ActivationQueue, OpenRequest, OpenSource, parse_activation};
 pub use open::OpenError;

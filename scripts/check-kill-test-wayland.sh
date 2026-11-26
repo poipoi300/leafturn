@@ -114,23 +114,28 @@ for archive in cbz cbr; do
         exit 1
     fi
     verify_page "sample.$archive — 1/3 — page 10.png" ffedca "$out/$archive.png"
-    key Right
+    # NeeView 46.3 reads right to left: Left advances and Right goes back.
+    key Left
     verify_page "sample.$archive — 2/3 — chapter/page 2.PNG" d9e9ef ""
     key PageDown
     verify_page "sample.$archive — 3/3 — page 10.png" eddccf ""
-    key Left
+    key Right
     verify_page "sample.$archive — 2/3 — chapter/page 2.PNG" d9e9ef ""
     key PageUp
     verify_page "sample.$archive — 1/3 — page 10.png" ffedca ""
     key S
     verify_page "sample.$archive — 1–2/3 — page 10.png" d9e9ef "$out/$archive-facing.png" ffedca
-    key Shift+Right
-    verify_page "sample.$archive — 2–3/3 — chapter/page 2.PNG" eddccf "" d9e9ef
     key Shift+Left
+    verify_page "sample.$archive — 2–3/3 — chapter/page 2.PNG" eddccf "" d9e9ef
+    key Shift+Right
     verify_page "sample.$archive — 1–2/3 — page 10.png" d9e9ef "" ffedca
-    key Right
-    verify_page "sample.$archive — 3/3 — page 10.png" eddccf ""
     key Left
+    verify_page "sample.$archive — 3/3 — page 10.png" eddccf ""
+    key Right
+    verify_page "sample.$archive — 1–2/3 — page 10.png" d9e9ef "" ffedca
+    key PageDown
+    verify_page "sample.$archive — 3/3 — page 10.png" eddccf ""
+    key PageUp
     verify_page "sample.$archive — 1–2/3 — page 10.png" d9e9ef "" ffedca
     key S
     verify_page "sample.$archive — 1/3 — page 10.png" ffedca ""

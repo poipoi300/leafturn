@@ -1,8 +1,17 @@
 //! What a dry run found: counts, values that have no place to go, conflicts
 //! and locations that do not resolve on this machine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io;
+
+/// Unmapped values a report lists one by one; any further ones are only
+/// counted. A save file lists far fewer in practice, while a hostile one can
+/// hold a value for every two bytes it has.
+pub const LISTED_UNMAPPED: usize = 10_000;
+/// Bytes of a listed value's file, path or JSON text that are kept; a longer
+/// one is cut at a character boundary and ends in `…`.
+pub const LISTED_TEXT_BYTES: usize = 256;
 
 /// Why a value from a save file is not carried into the staged import.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,8 +123,10 @@ pub struct Report {
     pub files: Vec<FileSummary>,
     /// Staged records per kind.
     pub counts: BTreeMap<&'static str, usize>,
-    /// Values left out.
+    /// Values left out, the first [`LISTED_UNMAPPED`] of them.
     pub unmapped: Vec<Unmapped>,
+    /// Values left out past those listed.
+    pub unmapped_not_listed: usize,
     /// Disagreements inside the source.
     pub conflicts: Vec<Conflict>,
     /// Drives and shares no mapping rule covers, with the number of locations on each.
@@ -126,6 +137,8 @@ pub struct Report {
     pub missing: Vec<String>,
     /// Facts worth a line that are neither losses nor conflicts.
     pub notes: Vec<String>,
+    /// Files with a value of the wrong type, whether listed or not.
+    mistyped: BTreeSet<String>,
 }
 
 impl Report {
@@ -140,12 +153,36 @@ impl Report {
         value: &serde_json::Value,
         why: Why,
     ) {
+        if matches!(why, Why::WrongType { .. }) && !self.mistyped.contains(file) {
+            self.mistyped.insert(file.to_owned());
+        }
+        if self.unmapped.len() == LISTED_UNMAPPED {
+            self.unmapped_not_listed += 1;
+            return;
+        }
+        // The value is written only up to the bytes kept, however large.
+        let mut text = Clipped(Vec::new());
+        let _ = serde_json::to_writer(&mut text, value);
         self.unmapped.push(Unmapped {
-            file: file.to_owned(),
-            at: at.into(),
-            value: value.to_string(),
+            file: clip(file),
+            at: clip(&at.into()),
+            value: clip_bytes(&text.0),
             why,
         });
+    }
+
+    /// Whether `file` held a value of the wrong type.
+    pub(crate) fn mistyped(&self, file: &str) -> bool {
+        self.mistyped.contains(file)
+    }
+
+    /// Keeps the unmapped values that `read`, which began as a copy of this
+    /// report, added, and drops the rest of what it gathered.
+    pub(crate) fn keep_unmapped_of(&mut self, mut read: Self) {
+        let kept = self.unmapped.len();
+        self.unmapped.extend(read.unmapped.drain(kept..));
+        self.unmapped_not_listed = read.unmapped_not_listed;
+        self.mistyped = read.mistyped;
     }
 
     pub(crate) fn conflict(
@@ -159,6 +196,47 @@ impl Report {
             at: at.into(),
             detail: detail.into(),
         });
+    }
+}
+
+/// Collects up to one byte past [`LISTED_TEXT_BYTES`], then refuses more, which
+/// stops the serialiser.
+struct Clipped(Vec<u8>);
+
+impl io::Write for Clipped {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let room = LISTED_TEXT_BYTES + 1 - self.0.len();
+        if room == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        let taken = bytes.len().min(room);
+        self.0.extend_from_slice(&bytes[..taken]);
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn clip(text: &str) -> String {
+    clip_bytes(text.as_bytes())
+}
+
+/// The UTF-8 text of `bytes`, cut to [`LISTED_TEXT_BYTES`] with `…` added
+/// when anything was left out.
+fn clip_bytes(bytes: &[u8]) -> String {
+    let cut = bytes.len() > LISTED_TEXT_BYTES;
+    let kept = &bytes[..bytes.len().min(LISTED_TEXT_BYTES)];
+    // Only a cut can end inside a character.
+    let valid = match std::str::from_utf8(kept) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&kept[..error.valid_up_to()]).expect("valid up to here"),
+    };
+    if cut {
+        format!("{valid}…")
+    } else {
+        valid.to_owned()
     }
 }
 
@@ -177,12 +255,23 @@ impl fmt::Display for Report {
         for (kind, amount) in &self.counts {
             writeln!(formatter, "  {kind}: {amount}")?;
         }
-        writeln!(formatter, "Unmapped values: {}", self.unmapped.len())?;
+        writeln!(
+            formatter,
+            "Unmapped values: {}",
+            self.unmapped.len() + self.unmapped_not_listed
+        )?;
         for unmapped in &self.unmapped {
             writeln!(
                 formatter,
                 "  {} {} = {}: {}",
                 unmapped.file, unmapped.at, unmapped.value, unmapped.why
+            )?;
+        }
+        if self.unmapped_not_listed > 0 {
+            writeln!(
+                formatter,
+                "  … {} more not listed",
+                self.unmapped_not_listed
             )?;
         }
         writeln!(formatter, "Conflicts: {}", self.conflicts.len())?;
@@ -225,7 +314,70 @@ impl fmt::Display for Report {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
+
+    const OBJECT: Why = Why::WrongType {
+        expected: "an object",
+    };
+
+    #[test]
+    fn a_flood_of_unmapped_values_is_listed_in_part_and_counted_whole() {
+        let mut report = Report::default();
+        for index in 0..LISTED_UNMAPPED + 5 {
+            report.unmapped(
+                "History.json",
+                format!("Items[{index}]"),
+                &Value::from(0),
+                OBJECT,
+            );
+        }
+        // Past the listed values, a wrong type still counts.
+        report.unmapped("UserSetting.json", "Config", &Value::from(1), OBJECT);
+        assert_eq!(report.unmapped.len(), LISTED_UNMAPPED);
+        assert_eq!(report.unmapped_not_listed, 6);
+        assert!(report.mistyped("UserSetting.json") && report.mistyped("History.json"));
+        assert!(!report.mistyped("Bookmark.json"));
+        let text = report.to_string();
+        assert!(text.contains(&format!("Unmapped values: {}\n", LISTED_UNMAPPED + 6)));
+        assert!(text.contains("  … 6 more not listed\n"));
+        assert!(!Report::default().to_string().contains("not listed"));
+    }
+
+    #[test]
+    fn long_text_is_cut_at_a_character_boundary() {
+        let mut report = Report::default();
+        let long = "é".repeat(LISTED_TEXT_BYTES);
+        report.unmapped(
+            &long,
+            long.clone(),
+            &Value::from(long.clone()),
+            Why::UnknownKey,
+        );
+        report.unmapped("f", "a", &Value::from("short"), Why::UnknownKey);
+        let [cut, whole] = &report.unmapped[..] else {
+            panic!("two values")
+        };
+        assert_eq!(cut.file, format!("{}…", "é".repeat(LISTED_TEXT_BYTES / 2)));
+        assert_eq!(cut.at, cut.file);
+        // After the opening quote, the cut falls inside a character.
+        let kept = "é".repeat((LISTED_TEXT_BYTES - 1) / 2);
+        assert_eq!(cut.value, format!("\"{kept}…"));
+        assert_eq!(whole.value, "\"short\"");
+    }
+
+    #[test]
+    fn a_dropped_reading_keeps_only_what_it_left_out() {
+        let mut report = Report::default();
+        report.unmapped("History.json", "Items[0]", &Value::Null, Why::EmptyTarget);
+        let mut read = report.clone();
+        read.count("settings", 3);
+        read.unmapped("UserSetting.json", "Config", &Value::from(1), OBJECT);
+        report.keep_unmapped_of(read);
+        assert_eq!(report.unmapped.len(), 2);
+        assert!(report.counts.is_empty() && report.mistyped("UserSetting.json"));
+    }
 
     #[test]
     fn every_reason_reads_as_a_sentence_fragment() {

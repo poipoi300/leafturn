@@ -837,7 +837,8 @@ impl MediaSession {
         sink: Option<Box<dyn PcmSink>>,
     ) -> Result<Self, StreamError> {
         let (ours, theirs) = UnixStream::pair()?;
-        let child = ChildProcess::spawn(&spec.program, &theirs, spec.memory_bytes, &spec.cpus)?;
+        let child =
+            ChildProcess::spawn(&spec.program, &[], &theirs, spec.memory_bytes, &spec.cpus)?;
         drop(theirs);
         Self::attach_child(
             spec,
