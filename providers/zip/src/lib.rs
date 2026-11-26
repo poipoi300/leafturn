@@ -21,6 +21,7 @@ mod name;
 mod provider;
 #[cfg(test)]
 mod tests;
+pub mod write;
 
 pub use directory::{EntryIter, RawEntry};
 pub use error::ZipError;
