@@ -426,3 +426,26 @@ fn big_documents_open_without_rendering_all_their_pages() {
         );
     }
 }
+
+#[test]
+fn sessions_on_several_threads_share_one_pdfium_without_corrupting_each_other() {
+    let mut threads = Vec::new();
+    for thread in 0..4_usize {
+        for mut provider in providers(PdfConfig::default()) {
+            threads.push(std::thread::spawn(move || {
+                let name = provider.backend_name();
+                for round in 0..12 {
+                    // Open, render, and drop on this thread, while the others do the same.
+                    let mut opened = Opened::new(&mut provider, &sample());
+                    let index = u32::try_from((thread + round) % 2).unwrap();
+                    let frame = opened.page(index, DecodeTarget::Scaled(300)).unwrap();
+                    assert_page_colours(&frame, index as usize, name);
+                    let _ = opened.session.outline(0, 10).unwrap();
+                }
+            }));
+        }
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}

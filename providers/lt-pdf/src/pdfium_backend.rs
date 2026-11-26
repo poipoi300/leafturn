@@ -148,7 +148,10 @@ impl Backend for PdfiumBackend {
         if pages > config.max_pages {
             return Err(ProviderError::LimitExceeded(Limit::Entries));
         }
-        Ok(Box::new(PdfiumDocument { document, pages }))
+        Ok(Box::new(PdfiumDocument {
+            document: Some(document),
+            pages,
+        }))
     }
 }
 
@@ -172,13 +175,28 @@ fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, ProviderError> {
 
 /// An open PDFium document.
 struct PdfiumDocument {
-    document: PdfDocument<'static>,
+    /// Taken out under the lock when the document drops.
+    document: Option<PdfDocument<'static>>,
     pages: u32,
 }
 
 // SAFETY: see `Library`: a document is only touched under the process lock,
 // from whichever thread holds it.
 unsafe impl Send for PdfiumDocument {}
+
+impl PdfiumDocument {
+    fn open(&self) -> Result<&PdfDocument<'static>, ProviderError> {
+        self.document.as_ref().ok_or(ProviderError::SessionExpired)
+    }
+}
+
+impl Drop for PdfiumDocument {
+    /// Closing a document calls into PDFium, so it takes the lock like any call.
+    fn drop(&mut self) {
+        let _guard = lock();
+        drop(self.document.take());
+    }
+}
 
 impl BackendDocument for PdfiumDocument {
     fn page_count(&self) -> u32 {
@@ -187,8 +205,9 @@ impl BackendDocument for PdfiumDocument {
 
     fn page_points(&mut self, index: u32) -> Result<(f32, f32), ProviderError> {
         let _guard = lock();
+        let document = self.open()?;
         let size = guarded(|| {
-            let page = self.document.pages().get(index_of(index))?;
+            let page = document.pages().get(index_of(index))?;
             Ok::<_, PdfiumError>((page.width().value, page.height().value))
         })?;
         size.map_err(|error| ProviderError::Corrupt(format!("page {index}: {error}")))
@@ -196,7 +215,8 @@ impl BackendDocument for PdfiumDocument {
 
     fn outline(&mut self, config: &PdfConfig) -> Result<Outline, ProviderError> {
         let _guard = lock();
-        guarded(|| read_outline(&self.document, config))
+        let document = self.open()?;
+        guarded(|| read_outline(document, config))
     }
 
     fn render(
@@ -210,8 +230,9 @@ impl BackendDocument for PdfiumDocument {
         let (width, height) = (to_pixels(job.window.width)?, to_pixels(job.window.height)?);
         let (left, top) = (to_pixels(job.window.x)?, to_pixels(job.window.y)?);
         let _guard = lock();
+        let document = self.open()?;
         let rendered = guarded(|| {
-            let page = self.document.pages().get(index_of(job.index))?;
+            let page = document.pages().get(index_of(job.index))?;
             let mut bitmap = PdfBitmap::empty(width, height, PdfBitmapFormat::BGRA)?;
             let config = PdfRenderConfig::new()
                 .set_target_size(page_width, page_height)
