@@ -1,0 +1,363 @@
+//! Trust levels (PLAN §6.3) and the minisign keys that make a plugin or the
+//! plugin index `signed`.
+//!
+//! A key is trusted when the application bundles it or the user pins it.
+//! Only prehashed signatures (minisign 0.8 and later) verify; legacy ones
+//! are refused rather than checked over the raw bytes.
+
+use minisign_verify::{Error as MinisignError, PublicKey, Signature};
+
+use super::manifest::PluginKind;
+
+/// How far Leafturn trusts a provider, stored with its approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TrustLevel {
+    /// Compiled into the application.
+    Builtin,
+    /// Its manifest carries a valid signature from a trusted key.
+    Signed,
+    /// An unsigned Wasm component the user enabled; shows a banner while
+    /// active.
+    UserWasm,
+    /// An unsigned native worker, off unless its exact hash is approved;
+    /// shows a banner while active.
+    UserNative,
+}
+
+impl TrustLevel {
+    /// Every level, most trusted first.
+    pub const ALL: [Self; 4] = [
+        Self::Builtin,
+        Self::Signed,
+        Self::UserWasm,
+        Self::UserNative,
+    ];
+
+    /// The spelling the plugin state file stores.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Signed => "signed",
+            Self::UserWasm => "user-wasm",
+            Self::UserNative => "user-native",
+        }
+    }
+
+    /// Reads a stored spelling.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.name() == name)
+    }
+
+    /// What the plugin manager calls it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Builtin => "Built-in",
+            Self::Signed => "Signed",
+            Self::UserWasm => "Unsigned Wasm",
+            Self::UserNative => "Unsigned native",
+        }
+    }
+
+    /// Whether an active provider at this level keeps a banner on screen.
+    #[must_use]
+    pub const fn shows_banner(self) -> bool {
+        matches!(self, Self::UserWasm | Self::UserNative)
+    }
+
+    /// The level of an unsigned plugin of `kind`.
+    #[must_use]
+    pub const fn unsigned(kind: PluginKind) -> Self {
+        match kind {
+            PluginKind::Wasm => Self::UserWasm,
+            PluginKind::Native => Self::UserNative,
+        }
+    }
+}
+
+/// Where a trusted key comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOrigin {
+    /// Shipped with the application.
+    Bundled,
+    /// Pinned by the user in the plugin manager.
+    Pinned,
+}
+
+/// A minisign public key Leafturn trusts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedKey {
+    /// Who the key belongs to, as the user or the application names it.
+    pub name: String,
+    /// The key's base64 line, as `minisign.pub` holds it.
+    pub encoded: String,
+    /// Where it comes from.
+    pub origin: KeyOrigin,
+    key: PublicKey,
+}
+
+/// A key the trust store refuses.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TrustError {
+    /// Not a minisign Ed25519 public key.
+    #[error("`{0}` is not a minisign public key")]
+    Malformed(String),
+    /// A key without a name to show.
+    #[error("a trusted key needs a name of 1-64 characters on one line")]
+    Name,
+    /// The key is already trusted.
+    #[error("key {0} is already trusted")]
+    Duplicate(String),
+    /// Bundled keys cannot be removed, and unknown ones are not there.
+    #[error("key {0} is not a pinned key")]
+    NotPinned(String),
+}
+
+/// The outcome of checking a signature against the trust store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// A trusted key signed exactly these bytes.
+    Trusted {
+        /// The key's name.
+        name: String,
+        /// The key's base64 line.
+        encoded: String,
+        /// Whether Leafturn ships the key or the user pinned it.
+        origin: KeyOrigin,
+    },
+    /// A well-formed signature from a key Leafturn does not trust.
+    UnknownKey,
+    /// The signature does not hold: changed bytes, a legacy signature or an
+    /// unreadable file.
+    Invalid(String),
+}
+
+/// The keys whose signatures make a plugin, or the plugin index, `signed`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustStore {
+    keys: Vec<TrustedKey>,
+}
+
+/// Reads a key from its base64 line, or from a whole `minisign.pub` file,
+/// whose last line is the key.
+fn read_key(text: &str) -> Result<(String, PublicKey), TrustError> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or_default();
+    PublicKey::from_base64(line)
+        .map(|key| (line.to_owned(), key))
+        .map_err(|_| TrustError::Malformed(line.to_owned()))
+}
+
+impl TrustStore {
+    /// Trusts the application's bundled keys.
+    ///
+    /// # Errors
+    ///
+    /// The first key that does not read, or a duplicate.
+    pub fn bundled<'a>(
+        keys: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, TrustError> {
+        let mut store = Self::default();
+        for (name, key) in keys {
+            store.add(name, key, KeyOrigin::Bundled)?;
+        }
+        Ok(store)
+    }
+
+    /// Trusts `key`, from its base64 line or a whole `minisign.pub` file.
+    ///
+    /// # Errors
+    ///
+    /// [`TrustError`] for a malformed or duplicate key or a missing name.
+    pub fn add(&mut self, name: &str, key: &str, origin: KeyOrigin) -> Result<(), TrustError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+            return Err(TrustError::Name);
+        }
+        let (encoded, key) = read_key(key)?;
+        if self.keys.iter().any(|known| known.encoded == encoded) {
+            return Err(TrustError::Duplicate(encoded));
+        }
+        self.keys.push(TrustedKey {
+            name: name.to_owned(),
+            encoded,
+            origin,
+            key,
+        });
+        Ok(())
+    }
+
+    /// Stops trusting a pinned key.
+    ///
+    /// # Errors
+    ///
+    /// [`TrustError::NotPinned`] for a bundled or unknown key.
+    pub fn remove(&mut self, encoded: &str) -> Result<TrustedKey, TrustError> {
+        let index = self
+            .keys
+            .iter()
+            .position(|key| key.encoded == encoded && key.origin == KeyOrigin::Pinned)
+            .ok_or_else(|| TrustError::NotPinned(encoded.to_owned()))?;
+        Ok(self.keys.remove(index))
+    }
+
+    /// The trusted keys, bundled and pinned, in the order they were added.
+    #[must_use]
+    pub fn keys(&self) -> &[TrustedKey] {
+        &self.keys
+    }
+
+    /// Checks a minisign signature of exactly `bytes`.
+    #[must_use]
+    pub fn verify(&self, bytes: &[u8], signature: &str) -> Verdict {
+        let signature = match Signature::decode(signature) {
+            Ok(signature) => signature,
+            Err(error) => return Verdict::Invalid(format!("unreadable signature: {error}")),
+        };
+        for key in &self.keys {
+            match key.key.verify(bytes, &signature, false) {
+                Ok(()) => {
+                    return Verdict::Trusted {
+                        name: key.name.clone(),
+                        encoded: key.encoded.clone(),
+                        origin: key.origin,
+                    };
+                }
+                Err(MinisignError::UnexpectedKeyId) => {}
+                Err(MinisignError::UnexpectedAlgorithm) => {
+                    return Verdict::Invalid(
+                        "a legacy signature; sign again with a current minisign, without `-l`"
+                            .into(),
+                    );
+                }
+                Err(error) => return Verdict::Invalid(error.to_string()),
+            }
+        }
+        Verdict::UnknownKey
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::testing::TestKey;
+
+    /// A real minisign signature and key, from minisign-verify's
+    /// documentation, so the test signer is held to the actual tool.
+    const MINISIGN_KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    const MINISIGN_SIGNATURE: &str = "untrusted comment: signature from minisign secret key
+RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=
+trusted comment: timestamp:1633700835\tfile:test\tprehashed
+wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==";
+
+    #[test]
+    fn levels_round_trip_and_only_unsigned_ones_show_a_banner() {
+        for level in TrustLevel::ALL {
+            assert_eq!(TrustLevel::parse(level.name()), Some(level));
+            assert!(!level.label().is_empty());
+        }
+        assert_eq!(TrustLevel::parse("trusted"), None);
+        let banners: Vec<_> = TrustLevel::ALL
+            .into_iter()
+            .filter(|level| level.shows_banner())
+            .collect();
+        assert_eq!(banners, [TrustLevel::UserWasm, TrustLevel::UserNative]);
+        assert_eq!(TrustLevel::unsigned(PluginKind::Wasm), TrustLevel::UserWasm);
+        assert_eq!(
+            TrustLevel::unsigned(PluginKind::Native),
+            TrustLevel::UserNative
+        );
+    }
+
+    #[test]
+    fn a_signature_made_by_the_minisign_tool_verifies() {
+        let store = TrustStore::bundled([("minisign docs", MINISIGN_KEY)]).unwrap();
+        assert_eq!(
+            store.verify(b"test", MINISIGN_SIGNATURE),
+            Verdict::Trusted {
+                name: "minisign docs".into(),
+                encoded: MINISIGN_KEY.into(),
+                origin: KeyOrigin::Bundled
+            }
+        );
+        assert!(matches!(
+            store.verify(b"tesT", MINISIGN_SIGNATURE),
+            Verdict::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn trusted_keys_verify_their_own_signatures_only() {
+        let (ours, theirs) = (TestKey::new(1), TestKey::new(2));
+        let mut store = TrustStore::bundled([("Leafturn", ours.public().as_str())]).unwrap();
+        let manifest = b"schema = 1\n";
+        assert!(matches!(
+            store.verify(manifest, &ours.sign(manifest)),
+            Verdict::Trusted { name, .. } if name == "Leafturn"
+        ));
+        assert_eq!(
+            store.verify(manifest, &theirs.sign(manifest)),
+            Verdict::UnknownKey
+        );
+        assert_eq!(
+            store.verify(b"schema = 2\n", &ours.sign(manifest)),
+            Verdict::Invalid("The signature verification failed".into())
+        );
+        assert_eq!(
+            store.verify(manifest, &ours.sign_legacy(manifest)),
+            Verdict::Invalid(
+                "a legacy signature; sign again with a current minisign, without `-l`".into()
+            )
+        );
+        assert!(matches!(
+            store.verify(manifest, "not a signature"),
+            Verdict::Invalid(reason) if reason.starts_with("unreadable signature")
+        ));
+        let pub_file = format!(
+            "untrusted comment: minisign public key\n{}\n\n",
+            theirs.public()
+        );
+        store
+            .add(" Example Co ", &pub_file, KeyOrigin::Pinned)
+            .unwrap();
+        assert!(matches!(
+            store.verify(manifest, &theirs.sign(manifest)),
+            Verdict::Trusted { name, encoded, origin: KeyOrigin::Pinned }
+                if name == "Example Co" && encoded == theirs.public()
+        ));
+        assert_eq!(store.keys().len(), 2);
+    }
+
+    #[test]
+    fn the_store_refuses_bad_names_malformed_and_duplicate_keys() {
+        let key = TestKey::new(3).public();
+        let mut store = TrustStore::default();
+        assert_eq!(
+            store.add("", &key, KeyOrigin::Pinned),
+            Err(TrustError::Name)
+        );
+        assert_eq!(
+            store.add("a\nb", &key, KeyOrigin::Pinned),
+            Err(TrustError::Name)
+        );
+        assert_eq!(
+            store.add("x", "RWQ", KeyOrigin::Pinned),
+            Err(TrustError::Malformed("RWQ".into()))
+        );
+        store.add("x", &key, KeyOrigin::Bundled).unwrap();
+        assert_eq!(
+            store.add("y", &key, KeyOrigin::Pinned),
+            Err(TrustError::Duplicate(key.clone()))
+        );
+        assert_eq!(store.remove(&key), Err(TrustError::NotPinned(key.clone())));
+        let pinned = TestKey::new(4).public();
+        store.add("pinned", &pinned, KeyOrigin::Pinned).unwrap();
+        assert_eq!(store.remove(&pinned).unwrap().name, "pinned");
+        assert!(TrustStore::bundled([("bad", "x")]).is_err());
+    }
+}

@@ -60,6 +60,14 @@ mod tests {
     }
 
     #[test]
+    fn the_plugin_sdk_ships_this_wit() {
+        assert!(
+            include_str!("../../../sdk/wit/lt-format@1/format.wit") == WIT,
+            "sdk/wit is stale; run `cargo run -p xtask -- plugin sync-wit`"
+        );
+    }
+
+    #[test]
     fn the_embedded_wit_declares_the_mirrored_version() {
         let declared = format!(
             "package lt:format@{}.{}.0;",

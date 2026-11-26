@@ -1,10 +1,12 @@
-//! Provider registration, probing and dispatch, Wasmtime hosting and worker supervision.
+//! Provider registration, probing and dispatch, Wasmtime hosting, worker supervision
+//! and plugin distribution.
 //! May use lt-format-api, lt-core, lt-source and lt-sched.
 
 pub mod adjacent;
 pub mod book;
 pub mod conformance;
 mod deadline;
+pub mod plugins;
 pub mod registry;
 pub mod source;
 pub mod still;
