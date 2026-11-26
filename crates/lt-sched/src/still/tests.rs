@@ -1323,3 +1323,477 @@ fn quarantining_a_shared_job_fails_every_subscriber_on_the_stuck_volume() {
         [owners[2]]
     );
 }
+
+/// One page of the 200-page 1988×3056 JPEG book the reader benchmark turns
+/// through: a 1024-square preview, and a full-resolution pyramid of about
+/// 30.9 MiB that peaks near 32 MiB while it is built. Each is the lease the
+/// app asks for and the bytes its result keeps.
+const PREVIEW: (Bytes, u64) = (
+    Bytes {
+        input: 4 * MIB,
+        scratch: 24 * MIB,
+        output: 8 * MIB,
+    },
+    7 * MIB / 2,
+);
+const DETAIL: (Bytes, u64) = (
+    Bytes {
+        input: 4 * MIB,
+        scratch: 26 * MIB,
+        output: 32 * MIB,
+    },
+    31 * MIB,
+);
+
+const fn preview(page: u32) -> u32 {
+    page * 2
+}
+
+const fn detail(page: u32) -> u32 {
+    page * 2 + 1
+}
+
+/// What a page decode reserves and keeps.
+const fn lease(key: u32) -> (Bytes, u64) {
+    if key.is_multiple_of(2) {
+        PREVIEW
+    } else {
+        DETAIL
+    }
+}
+
+/// Replays the demand a reader window makes of facing pages, one spread at
+/// a time: what `lt-ui`'s scheduled loader asks for on each turn and once
+/// the next spread's previews are in, with every decode finishing before
+/// the next turn.
+struct SpreadReader {
+    table: Table,
+    clock: Clock,
+    id: Subscriber,
+    spreads: i64,
+    running: Vec<Dispatch<u32, u32>>,
+    /// The pixels on screen, which the reader leases.
+    shown: Vec<Lease<u32>>,
+}
+
+impl SpreadReader {
+    fn new(limits: Limits, spreads: i64) -> Self {
+        let mut table = Table::new(limits);
+        let id = subscriber(1, 0);
+        table.advance(id);
+        Self {
+            table,
+            clock: Clock::default(),
+            id,
+            spreads,
+            running: Vec::new(),
+            shown: Vec::new(),
+        }
+    }
+
+    fn pages(&self, spread: i64) -> Option<[u32; 2]> {
+        let first = u32::try_from(spread * 2).ok()?;
+        (spread < self.spreads).then_some([first, first + 1])
+    }
+
+    fn ask(&mut self, key: u32, group: Group, distance: u8, after: Vec<u32>) -> Subscription<u32> {
+        let (bytes, _) = lease(key);
+        self.table.subscribe(
+            self.id,
+            key,
+            Demand {
+                group,
+                deadline: self.clock.0 + Duration::from_millis(35 + 80 * u64::from(distance)),
+                earliest: Duration::ZERO,
+                after,
+                distance,
+            },
+            Work {
+                data: key,
+                device: Device::Local(1),
+                service: key % 2,
+                cpu: 1,
+                bytes,
+            },
+        )
+    }
+
+    /// Turns onto `spread`, reading in `direction`, and lets every decode it
+    /// asks for finish. Says whether both detail pages were resident when
+    /// the turn arrived.
+    fn turn(&mut self, spread: i64, direction: i64) -> bool {
+        self.id.epoch += 1;
+        let current = self.pages(spread).expect("the spread is in the book");
+        let mut asks = Vec::new();
+        for page in current {
+            asks.push((preview(page), Group::VisiblePreview, 0, vec![]));
+            asks.push((
+                detail(page),
+                Group::VisibleRefinement,
+                0,
+                vec![preview(page)],
+            ));
+        }
+        for (offset, distance) in [(direction, 1), (2 * direction, 2), (-direction, 1)] {
+            for page in self.pages(spread + offset).into_iter().flatten() {
+                asks.push((preview(page), Group::Imminent, distance, vec![]));
+            }
+        }
+        let keys: Vec<u32> = asks.iter().map(|(key, ..)| *key).collect();
+        self.table.retarget(self.id, &keys);
+        let ready = current
+            .iter()
+            .all(|&page| self.table.is_resident(&detail(page)));
+        // The new frame replaces the old one on screen.
+        self.shown.clear();
+        for (key, group, distance, after) in asks {
+            if let Subscription::Resident(lease) = self.ask(key, group, distance, after)
+                && current.contains(&(key / 2))
+            {
+                self.shown.push(lease);
+            }
+        }
+        self.drain(current, self.pages(spread + direction));
+        ready
+    }
+
+    fn drain(&mut self, current: [u32; 2], next: Option<[u32; 2]>) {
+        let mut asked = false;
+        loop {
+            if let Some(next) = next
+                && !asked
+                && next
+                    .iter()
+                    .all(|&page| self.table.is_resident(&preview(page)))
+            {
+                asked = true;
+                for page in next {
+                    self.ask(
+                        detail(page),
+                        Group::Imminent,
+                        1,
+                        next.iter().map(|&page| preview(page)).collect(),
+                    );
+                }
+            }
+            while let Some(work) = self.table.dispatch(self.clock.0) {
+                self.running.push(work);
+            }
+            self.assert_within_limits();
+            if self.running.is_empty() {
+                break;
+            }
+            let work = self.running.remove(0);
+            let (_, bytes) = lease(work.key);
+            let publication = self
+                .table
+                .complete(work.attempt, self.clock.tick(10), Some((work.key, bytes)))
+                .unwrap();
+            if current.contains(&(work.key / 2))
+                && let Some(lease) = publication.value
+            {
+                self.shown.push(lease);
+            }
+        }
+    }
+
+    fn assert_within_limits(&self) {
+        let limits = self.table.limits();
+        assert!(self.table.charged_bytes() <= limits.bytes);
+        assert!(self.table.resident + self.table.output <= limits.decoded);
+        assert!(self.table.speculation + self.table.speculative_resident <= limits.prefetch);
+    }
+
+    fn resident(&self, pages: [u32; 2]) -> bool {
+        pages.iter().all(|&page| {
+            self.table.is_resident(&preview(page)) && self.table.is_resident(&detail(page))
+        })
+    }
+
+    fn showing(&self, pages: [u32; 2]) -> bool {
+        pages
+            .iter()
+            .all(|&page| self.shown.iter().any(|lease| **lease == detail(page)))
+    }
+}
+
+#[test]
+fn sequential_spread_turns_keep_the_next_spread_resident_under_the_default_budget() {
+    let mut reader = SpreadReader::new(Limits::default(), 30);
+    reader.turn(0, 1);
+    assert!(reader.resident(reader.pages(1).unwrap()));
+    for spread in 1..30 {
+        assert!(
+            reader.turn(spread, 1),
+            "turning onto spread {spread} found its detail evicted"
+        );
+        assert!(reader.showing(reader.pages(spread).unwrap()));
+        if let Some(next) = reader.pages(spread + 1) {
+            assert!(
+                reader.resident(next),
+                "spread {} was not ready behind spread {spread}",
+                spread + 1
+            );
+        }
+    }
+    // Reading back: the first turn changes direction, so only the spread it
+    // left was forecast; every later one finds its spread ready.
+    reader.turn(28, -1);
+    assert!(reader.resident(reader.pages(27).unwrap()));
+    for spread in (0..28).rev() {
+        assert!(
+            reader.turn(spread, -1),
+            "turning back onto spread {spread} found its detail evicted"
+        );
+        assert!(reader.showing(reader.pages(spread).unwrap()));
+        if spread > 0 {
+            assert!(reader.resident(reader.pages(spread - 1).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn sequential_spread_turns_stay_within_the_low_memory_budget() {
+    // Detail is too large to speculate on here, so every turn decodes it,
+    // and must always get the room to.
+    let mut reader = SpreadReader::new(Limits::low_memory(), 12);
+    for spread in 0..12 {
+        reader.turn(spread, 1);
+        assert!(reader.showing(reader.pages(spread).unwrap()));
+    }
+    for spread in (0..11).rev() {
+        reader.turn(spread, -1);
+        assert!(reader.showing(reader.pages(spread).unwrap()));
+    }
+}
+
+/// Asks for `key`, whose decode keeps `bytes`, at a reading `distance`.
+fn ask_for(
+    table: &mut Table,
+    id: Subscriber,
+    (key, group, distance, bytes): (u32, Group, u8, u64),
+    after: Vec<u32>,
+) -> Subscription<u32> {
+    table.subscribe(
+        id,
+        key,
+        Demand {
+            group,
+            deadline: Duration::ZERO,
+            earliest: Duration::ZERO,
+            after,
+            distance,
+        },
+        Work {
+            data: key,
+            device: Device::Local(1),
+            service: 0,
+            cpu: 1,
+            bytes: Bytes {
+                input: 0,
+                scratch: 0,
+                output: bytes,
+            },
+        },
+    )
+}
+
+/// Asks for one result and makes it resident.
+fn make_resident(table: &mut Table, id: Subscriber, row: (u32, Group, u8, u64), after: Vec<u32>) {
+    ask_for(table, id, row, after);
+    let work = table.dispatch(Duration::ZERO).unwrap();
+    table.complete(work.attempt, Duration::ZERO, Some((row.0, row.3)));
+}
+
+/// Fills a table with resident results: `(key, group, distance, bytes)`.
+fn fill(table: &mut Table, id: Subscriber, rows: &[(u32, Group, u8, u64)]) {
+    for &row in rows {
+        make_resident(table, id, row, vec![]);
+    }
+}
+
+/// Whether speculative work at `distance`, keeping `bytes`, finds room to
+/// start.
+fn speculation_starts(table: &mut Table, id: Subscriber, distance: u8, bytes: u64) -> bool {
+    ask_for(table, id, (99, Group::Imminent, distance, bytes), vec![]);
+    table.dispatch(Duration::ZERO).is_some()
+}
+
+#[test]
+fn pages_a_reader_left_go_before_its_forecast_and_pay_the_margin() {
+    let mut table = Table::new(Limits {
+        bytes: 100,
+        decoded: 100,
+        prefetch: 100,
+        ..Limits::default()
+    });
+    let old = subscriber(1, 0);
+    table.advance(old);
+    // A page the reader saw and refined, then the forecast of the next turn.
+    fill(&mut table, old, &[(1, Group::VisibleRefinement, 0, 10)]);
+    let now = subscriber(1, 1);
+    table.retarget(now, &[]);
+    fill(
+        &mut table,
+        now,
+        &[(2, Group::Imminent, 1, 30), (3, Group::Imminent, 2, 25)],
+    );
+    // A visible page short of 10 takes the page left behind. The margin
+    // past the shortage comes from nothing the reader still expects.
+    fill(&mut table, now, &[(4, Group::VisiblePreview, 0, 45)]);
+    assert!(!table.is_resident(&1));
+    assert!(table.is_resident(&2) && table.is_resident(&3));
+    // With nothing left behind, a turn still takes the forecast it needs,
+    // farthest first, but never more than it is short of.
+    let _shown = request(&mut table, now, 4, Group::VisiblePreview, vec![]);
+    fill(&mut table, now, &[(5, Group::VisiblePreview, 0, 20)]);
+    assert!(!table.is_resident(&3));
+    assert!(table.is_resident(&2));
+}
+
+#[test]
+fn speculation_never_displaces_a_forecast_as_near_as_its_own() {
+    let mut table = Table::new(Limits {
+        bytes: 100,
+        decoded: 60,
+        prefetch: 100,
+        ..Limits::default()
+    });
+    let id = subscriber(1, 0);
+    table.advance(id);
+    fill(
+        &mut table,
+        id,
+        &[(1, Group::Imminent, 1, 30), (2, Group::Imminent, 2, 30)],
+    );
+    // The spread after the next waits rather than evict the next one.
+    let far = Demand {
+        group: Group::Imminent,
+        deadline: Duration::ZERO,
+        earliest: Duration::ZERO,
+        after: vec![],
+        distance: 2,
+    };
+    let work = |key| Work {
+        data: key,
+        device: Device::Local(1),
+        service: 0,
+        cpu: 1,
+        bytes: Bytes {
+            input: 0,
+            scratch: 0,
+            output: 30,
+        },
+    };
+    table.subscribe(id, 3, far.clone(), work(3));
+    assert!(table.dispatch(Duration::ZERO).is_none());
+    assert!(table.is_resident(&1) && table.is_resident(&2));
+    // The next spread's own detail may displace the farther spread.
+    table.cancel(id, &3);
+    table.subscribe(
+        id,
+        4,
+        Demand {
+            distance: 1,
+            after: vec![1],
+            ..far
+        },
+        work(4),
+    );
+    let next = table.dispatch(Duration::ZERO).unwrap();
+    assert!(table.is_resident(&1) && !table.is_resident(&2));
+    table.complete(next.attempt, Duration::ZERO, Some((4, 30)));
+    assert!(table.is_resident(&4));
+}
+
+fn tight() -> Table {
+    Table::new(Limits {
+        bytes: 100,
+        decoded: 60,
+        prefetch: 100,
+        ..Limits::default()
+    })
+}
+
+/// A table that two reader windows, `A` and `B`, ask of.
+const A: Subscriber = Subscriber { owner: 1, epoch: 0 };
+const B: Subscriber = Subscriber { owner: 2, epoch: 0 };
+
+fn shared() -> Table {
+    let mut table = tight();
+    table.advance(A);
+    table.advance(B);
+    table
+}
+
+#[test]
+fn a_window_showing_a_page_leaves_anothers_forecast_of_it_standing() {
+    let mut table = shared();
+    fill(&mut table, A, &[(1, Group::Imminent, 1, 30)]);
+    drop(ask_for(
+        &mut table,
+        B,
+        (1, Group::VisiblePreview, 0, 30),
+        vec![],
+    ));
+    assert!(!speculation_starts(&mut table, A, 1, 40));
+    assert!(table.is_resident(&1));
+}
+
+#[test]
+fn a_window_expecting_a_page_later_leaves_the_nearer_forecast_standing() {
+    let mut table = shared();
+    fill(&mut table, A, &[(1, Group::Imminent, 1, 30)]);
+    drop(ask_for(&mut table, B, (1, Group::Imminent, 4, 30), vec![]));
+    assert!(!speculation_starts(&mut table, B, 2, 40));
+    assert!(table.is_resident(&1));
+}
+
+#[test]
+fn a_superseded_forecast_leaves_only_the_farther_one() {
+    let mut table = shared();
+    fill(&mut table, B, &[(1, Group::Imminent, 5, 30)]);
+    drop(ask_for(&mut table, A, (1, Group::Imminent, 1, 30), vec![]));
+    table.advance(subscriber(1, 1));
+    assert!(speculation_starts(&mut table, B, 2, 40));
+    assert!(!table.is_resident(&1));
+}
+
+#[test]
+fn a_stale_forecast_goes_first_once_released() {
+    let mut table = tight();
+    let id = subscriber(1, 0);
+    table.advance(id);
+    fill(
+        &mut table,
+        id,
+        &[(1, Group::Imminent, 1, 30), (2, Group::Imminent, 1, 30)],
+    );
+    let Subscription::Resident(lease) =
+        ask_for(&mut table, id, (1, Group::Imminent, 1, 30), vec![])
+    else {
+        panic!("the forecast is resident");
+    };
+    table.invalidate(|key| *key == 1);
+    drop(lease);
+    // Nobody can ask for the changed page again, so speculation as near as
+    // its old forecast takes it before the forecast that still stands.
+    assert!(speculation_starts(&mut table, id, 1, 30));
+    assert!(!table.is_resident(&1));
+    assert!(table.is_resident(&2));
+}
+
+#[test]
+fn a_forecast_detail_yields_before_its_preview() {
+    let mut table = tight();
+    let id = subscriber(1, 0);
+    table.advance(id);
+    // The next spread's preview, then the detail that waited for it.
+    fill(&mut table, id, &[(1, Group::Imminent, 1, 10)]);
+    make_resident(&mut table, id, (2, Group::Imminent, 1, 40), vec![1]);
+    // A turn short of 10 takes the detail: without its preview, the next
+    // turn would show nothing until the preview decoded again.
+    make_resident(&mut table, id, (3, Group::VisiblePreview, 0, 20), vec![]);
+    assert!(!table.is_resident(&2));
+    assert!(table.is_resident(&1));
+}
