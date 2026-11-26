@@ -94,6 +94,7 @@ pub struct FolderSnapshot {
     root: RootLocator,
     files: Vec<FolderFile>,
     recursive: bool,
+    examined_entries: u64,
 }
 
 impl FolderSnapshot {
@@ -151,6 +152,7 @@ impl FolderSnapshot {
             root,
             files: scan.files,
             recursive,
+            examined_entries: scan.entries as u64,
         })
     }
 
@@ -170,6 +172,12 @@ impl FolderSnapshot {
     #[must_use]
     pub const fn is_recursive(&self) -> bool {
         self.recursive
+    }
+
+    /// Total directory entries examined during the scan, including excluded entries and subdirectories.
+    #[must_use]
+    pub const fn examined_entries(&self) -> u64 {
+        self.examined_entries
     }
 
     /// Opens a snapshotted regular file and checks that it still matches the observed evidence.

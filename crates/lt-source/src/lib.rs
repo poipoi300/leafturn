@@ -11,6 +11,7 @@ mod mount;
 mod pool;
 mod shaped;
 mod span_cache;
+mod spool;
 mod watch;
 mod window;
 
@@ -23,5 +24,8 @@ pub use folder::{FolderFile, FolderLimits, FolderRecursion, FolderSnapshot, Snap
 pub use pool::{GLOBAL as RANGE_POOL, RANGE_POOL_BYTES, RangeLease, RangePool};
 pub use shaped::{Link, LinkProfile, ReadRecord, ShapedSource};
 pub use span_cache::{Cached, SPAN_CACHE_BYTES, SpanCache};
+pub use spool::{
+    AncestryBudget, BudgetSource, BudgetUsage, Spool, SpoolError, SpooledFile, extract_budget_limit,
+};
 pub use watch::{MountBlocked, ReadWatch, WatchedSource, is_mount_blocked};
 pub use window::Window;
