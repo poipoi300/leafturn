@@ -345,7 +345,7 @@ per second, plus a summary.
   together, and holds these rules. It checks the paint progression:
   - seed paints come first and are never readable;
   - readable is the first paint from a ≥ 1024 px level;
-  - both pages of the spread are painted at level 1 by the time the turn is full.
+  - both pages of the spread are painted at full detail (`PAGE.1`, level 0) by the time the turn is full.
 - **Clocks.** The open is timed from the reader's creation (the book being opened) and
   from the start of `main`. The session script records the Unix time just before it
   starts the program, so **exec → readable** adds the time before `main`: dynamic
