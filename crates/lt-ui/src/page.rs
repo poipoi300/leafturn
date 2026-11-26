@@ -528,8 +528,23 @@ pub struct AtlasState {
     opened: Instant,
     first_preview: Option<Duration>,
     first_complete: Option<Duration>,
+    /// Which reader frame and page this state paints, for probes.
+    tag: Option<PageTag>,
     /// Per-frame measurements, kept only while a caller records them.
     recording: Option<Recording>,
+}
+
+/// Which reader frame a page's paints belong to, so a probe can tell the
+/// frame on screen from one a later command replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageTag {
+    /// The navigation intent the frame answers.
+    pub generation: u64,
+    /// The page's place in its frame: 0, or 1 for a spread's second page.
+    pub slot: usize,
+    /// The long edge of the page's native pixels, which a preview may be
+    /// smaller than.
+    pub native_edge: u32,
 }
 
 /// What a recording window keeps until it is drained.
@@ -586,6 +601,7 @@ impl AtlasState {
             opened: Instant::now(),
             first_preview: None,
             first_complete: None,
+            tag: None,
             recording: None,
         }
     }
@@ -607,6 +623,11 @@ impl AtlasState {
     /// [`Self::take_frames`] and [`Self::take_latencies`].
     pub fn record(&mut self) {
         self.recording.get_or_insert_with(Recording::default);
+    }
+
+    /// Marks the frame and page this state paints from now on.
+    pub fn tag(&mut self, tag: PageTag) {
+        self.tag = Some(tag);
     }
 
     /// Drops every sprite this state put in the window's atlas, as when the
@@ -747,6 +768,12 @@ pub struct FrameReport {
     /// clips in the fragment shader, so this, not the visible area, is what
     /// a slow GPU pays for.
     pub raster_pixels: u64,
+    /// The frame and page the paint belongs to, if the reader tagged it.
+    pub tag: Option<PageTag>,
+    /// The long edge of the pixels the page was drawn from.
+    pub source_edge: u32,
+    /// Source pixels per device pixel: below 1, the source is magnified.
+    pub source_per_device: f64,
 }
 
 /// Paints one page through a window's atlas.
@@ -1117,6 +1144,9 @@ impl Element for PageElement {
             uncovered_detail: plan.uncovered_detail,
             atlas_bytes: state.residency.used_bytes(),
             raster_pixels,
+            tag: state.tag,
+            source_edge: pyramid.width().max(pyramid.height()),
+            source_per_device: view.source_per_device(),
         };
         if let Some(recording) = &mut state.recording {
             recording.frames.push(report);

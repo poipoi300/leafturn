@@ -28,7 +28,7 @@ use lt_input::{InputRouter, Overrides};
 use lt_raster::{compose::Filter, source::SpriteSource, viewport::Layer};
 use lt_theme::LengthToken;
 
-use crate::page::{AtlasState, PageElement, PageModel, PageSettings, SharedAtlas};
+use crate::page::{AtlasState, PageElement, PageModel, PageSettings, PageTag, SharedAtlas};
 
 mod accessibility;
 mod canvas;
@@ -806,6 +806,8 @@ pub struct ReaderView {
     recording: bool,
     /// Reports of pages that left the screen since the last drain.
     retired: crate::page::AtlasReport,
+    /// Inputs and frame attachments since the last drain, while recording.
+    log: probe::FrameLog,
     /// Applies setting and shortcut edits from the shared settings model.
     settings: Option<[gpui_kit::Subscription; 2]>,
     settings_focus: FocusHandle,
@@ -1121,6 +1123,7 @@ impl ReaderView {
             created: std::time::Instant::now(),
             recording: false,
             retired: crate::page::AtlasReport::default(),
+            log: probe::FrameLog::default(),
             settings: None,
             settings_focus: cx.focus_handle().tab_stop(true),
             input: options.input.clone(),
@@ -1248,6 +1251,18 @@ impl ReaderView {
         for page in self.visible.iter().flatten() {
             page.atlas.borrow_mut().record();
         }
+    }
+
+    /// When this reader was created: the clock of its first frame.
+    #[must_use]
+    pub const fn created(&self) -> std::time::Instant {
+        self.created
+    }
+
+    /// Takes the inputs, attachments and superseded frames recorded since
+    /// the last call. Nothing is recorded before [`Self::record_atlas`].
+    pub fn take_frame_log(&mut self) -> probe::FrameLog {
+        std::mem::take(&mut self.log)
     }
 
     /// Takes what the visible, leaving and departed pages recorded since the
@@ -1488,11 +1503,13 @@ impl ReaderView {
                 if let Some(turn) = loaded.edge {
                     self.end_of_book(turn, cx);
                 }
+                self.log.superseded += u64::from(self.recording);
                 return;
             }
         }
         if let Some(intent) = loaded.intent {
             if intent != self.intent {
+                self.log.superseded += u64::from(self.recording);
                 return;
             }
             if !loaded.refinement {
@@ -1562,6 +1579,16 @@ impl ReaderView {
                 self.fallback = Some(loaded.clone());
             }
         }
+        let generation = loaded.intent.or(loaded.answers).unwrap_or(0);
+        if self.recording {
+            self.log.attached.push(probe::Attachment {
+                at: std::time::Instant::now(),
+                generation,
+                current: self.intent,
+                pages: loaded.pages.iter().filter(|(_, page)| page.is_ok()).count(),
+                refinement: loaded.refinement,
+            });
+        }
         let first = loaded.frame.first();
         let last = loaded.frame.last();
         let range = if first == last {
@@ -1596,7 +1623,7 @@ impl ReaderView {
             } else {
                 defaults
             };
-        for (placement, result) in loaded.pages {
+        for (slot, (placement, result)) in loaded.pages.into_iter().enumerate() {
             let page = match result {
                 Ok(page) => page,
                 Err(error) => {
@@ -1695,6 +1722,18 @@ impl ReaderView {
                     drawn,
                 }
             };
+            let native_edge = visible.detail_size.map_or_else(
+                || {
+                    let pyramid = visible.model.read(cx).source().pyramid();
+                    pyramid.width().max(pyramid.height())
+                },
+                |(width, height)| width.max(height),
+            );
+            visible.atlas.borrow_mut().tag(PageTag {
+                generation,
+                slot,
+                native_edge,
+            });
             visible.model.update(cx, |model, _| model.resume_tiles());
             self.visible.push(Some(visible));
         }
@@ -1955,6 +1994,17 @@ impl ReaderView {
                 command,
             })
             .is_ok();
+        if queued && self.recording {
+            self.log.inputs.push(probe::Input {
+                generation: self.intent,
+                at: std::time::Instant::now(),
+                kind: match command {
+                    Command::Turn(..) => probe::InputKind::Turn,
+                    Command::Jump(..) => probe::InputKind::Jump,
+                    Command::Book(_) | Command::Sort(_) => probe::InputKind::Other,
+                },
+            });
+        }
         if queued && self.scheduled {
             self.loading = true;
             self.restart_grace(cx);

@@ -20,6 +20,12 @@ use super::ReaderView;
 use crate::page::{AtlasReport, FrameReport, Milestone};
 use crate::probe::Summary;
 
+mod sampler;
+
+pub use sampler::{
+    Attachment, FrameLog, Input, InputKind, READABLE_EDGE, READY_WITHIN, Sample, Sampler,
+};
+
 /// What the driver does to the reader.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ReaderScenario {
@@ -31,6 +37,9 @@ pub enum ReaderScenario {
     /// The pan, with a zoom out and back in at a fixed cadence, so levels
     /// change as well.
     Churn,
+    /// Two-page spreads turned forward at a reading pace, back to the first
+    /// page at the end of the book, then a rest with nothing issued.
+    Turns,
 }
 
 /// Driver parameters.
@@ -59,7 +68,8 @@ impl Default for ReaderProbeConfig {
 }
 
 impl ReaderProbeConfig {
-    /// Parses `scenario[:seconds[:trace]]`, such as `pan:600` or `churn:60:trace`.
+    /// Parses `scenario[:seconds[:trace]]`, such as `pan:600`, `turns:120` or
+    /// `churn:60:trace`.
     ///
     /// # Errors
     ///
@@ -77,14 +87,15 @@ impl ReaderProbeConfig {
             "open" => ReaderScenario::Open,
             "pan" => ReaderScenario::Pan,
             "churn" => ReaderScenario::Churn,
+            "turns" => ReaderScenario::Turns,
             other => return Err(format!("unknown reader scenario {other}")),
         };
         let mut config = Self {
             scenario,
-            seconds: if scenario == ReaderScenario::Open {
-                8.0
-            } else {
-                600.0
+            seconds: match scenario {
+                ReaderScenario::Open => 8.0,
+                ReaderScenario::Turns => 120.0,
+                ReaderScenario::Pan | ReaderScenario::Churn => 600.0,
             },
             trace,
             ..Self::default()
@@ -97,6 +108,17 @@ impl ReaderProbeConfig {
                 .ok_or_else(|| format!("{seconds} is not a positive duration"))?;
         }
         Ok(config)
+    }
+
+    /// The rest that ends the run, with no command and no record until it
+    /// is over, so idle activity can be measured from outside.
+    #[must_use]
+    pub fn idle(&self) -> Duration {
+        if self.scenario == ReaderScenario::Turns {
+            IDLE
+        } else {
+            Duration::ZERO
+        }
     }
 }
 
@@ -113,6 +135,10 @@ pub(crate) enum Step {
     Zoom(bool),
     /// Motion ends here: nothing is issued, and the run times the refinement.
     Rest,
+    /// Show two pages side by side.
+    Spread,
+    /// Turn to the next frame, or to the first page from the last.
+    Turn,
 }
 
 /// Time between pan commands.
@@ -131,6 +157,17 @@ const ZOOM_STEPS: u32 = 8;
 const ZOOM_SPACING: Duration = Duration::from_millis(250);
 /// Rows of a serpentine before the page is reset to its origin.
 const ROWS: u128 = 10;
+/// Time between page turns: a fast reader's pace, which leaves the loader
+/// time to prepare the next spread.
+const TURN_PERIOD: Duration = Duration::from_secs(1);
+/// The spread settles this long after the page mode changes before the
+/// first turn.
+const TURN_LEAD: Duration = Duration::from_secs(2);
+/// The rest at the end of a turns run.
+const IDLE: Duration = Duration::from_secs(10);
+/// The start of the rest, while the last turn settles, where paints are not
+/// counted as paints at rest.
+const IDLE_SETTLE: Duration = Duration::from_secs(2);
 
 /// Pan sizes as fractions of the viewport's width and height.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,8 +184,10 @@ pub(crate) fn steps(
     pan: PanSize,
 ) -> Vec<Step> {
     let mut due: Vec<(u128, Step)> = Vec::new();
-    if scenario == ReaderScenario::Open {
-        return Vec::new();
+    match scenario {
+        ReaderScenario::Open => return Vec::new(),
+        ReaderScenario::Turns => return turn_steps(from, until),
+        ReaderScenario::Pan | ReaderScenario::Churn => {}
     }
     if from < SETTLE && SETTLE <= until {
         due.push((0, Step::ActualSize));
@@ -207,6 +246,32 @@ pub(crate) fn steps(
     due.into_iter().map(|(_, step)| step).collect()
 }
 
+/// The turns scenario's commands due in `(from, until]`: the spread once
+/// the reader has settled, then a turn every period.
+fn turn_steps(from: Duration, until: Duration) -> Vec<Step> {
+    let mut due = Vec::new();
+    if from < SETTLE && SETTLE <= until {
+        due.push(Step::Spread);
+    }
+    let start = SETTLE + TURN_LEAD;
+    let period = TURN_PERIOD.as_millis();
+    let tick = |at: Duration| {
+        at.checked_sub(start)
+            .map(|since| since.as_millis() / period)
+    };
+    // Turn k is due at start + k periods, from k = 0.
+    let first = if from < start {
+        0
+    } else {
+        tick(from).map_or(0, |k| k + 1)
+    };
+    let last = tick(until);
+    if let Some(last) = last {
+        due.extend((first..=last).map(|_| Step::Turn));
+    }
+    due
+}
+
 fn invocation(id: CommandId, argument: Option<Argument>) -> Invocation {
     id.spec()
         .invocation(argument)
@@ -219,6 +284,8 @@ impl Step {
             Self::Rest => return None,
             Self::ActualSize => invocation(CommandId::ActualSize, None),
             Self::Fit => invocation(CommandId::FitToWindow, None),
+            Self::Spread => invocation(CommandId::SetFacingPages, None),
+            Self::Turn => invocation(CommandId::NextPage, None),
             Self::Pan(direction, fraction) => invocation(
                 CommandId::PanView,
                 Some(Argument::Pan {
@@ -281,6 +348,10 @@ struct Totals {
     commands: Vec<Instant>,
     /// Rests begun and not yet refined.
     rests: Vec<Instant>,
+    /// What each input made the user wait for.
+    sampler: Sampler,
+    /// Page paints during the closing rest.
+    idle_frames: usize,
 }
 
 /// What one second of a window's paints added to the totals.
@@ -336,7 +407,71 @@ impl Totals {
         latencies
     }
 
-    fn summary_json(&self, window: usize) -> String {
+    /// The open's and the turns' samples as summary fields, times from the
+    /// input and, for the open, from `launched` as well.
+    fn samples_json(&self, launched: Option<Instant>) -> String {
+        let samples = &self.sampler.samples;
+        let open = samples
+            .iter()
+            .find(|sample| sample.kind == InputKind::Open)
+            .map_or_else(
+                || "null".to_owned(),
+                |open| {
+                    let since = |at: Option<Duration>| {
+                        at.zip(launched).map_or_else(
+                            || "null".to_owned(),
+                            |(at, launched)| format!("{:.3}", millis(open.input + at - launched)),
+                        )
+                    };
+                    format!(
+                        concat!(
+                            "{{\"pages\":{},\"readable_ms\":{:.3},\"full_ms\":{},",
+                            "\"launch_readable_ms\":{},\"launch_full_ms\":{}}}"
+                        ),
+                        open.pages,
+                        millis(open.readable),
+                        optional_millis(open.full),
+                        since(Some(open.readable)),
+                        since(open.full),
+                    )
+                },
+            );
+        let turns = |pages: usize| {
+            samples
+                .iter()
+                .filter(move |sample| sample.kind == InputKind::Turn && sample.pages == pages)
+        };
+        let times = |pages, field: fn(&Sample) -> Option<Duration>| {
+            Summary::of(turns(pages).filter_map(field).map(millis).collect()).json()
+        };
+        let sampler = &self.sampler;
+        format!(
+            concat!(
+                "\"open\":{},\"spread_turns\":{},\"full_spread_turns\":{},",
+                "\"ready_spread_turns\":{},",
+                "\"spread_turn_readable_ms\":{},\"spread_turn_full_ms\":{},",
+                "\"single_turns\":{},\"single_turn_full_ms\":{},",
+                "\"attachments\":{},\"stale_attached\":{},\"superseded_frames\":{},",
+                "\"abandoned\":{},\"stale_paints\":{},\"idle_frames\":{}"
+            ),
+            open,
+            turns(2).count(),
+            turns(2).filter(|sample| sample.full.is_some()).count(),
+            turns(2).filter(|sample| sample.ready).count(),
+            times(2, |sample| Some(sample.readable)),
+            times(2, |sample| sample.full),
+            turns(1).count(),
+            times(1, |sample| sample.full),
+            sampler.attachments,
+            sampler.stale_attached,
+            sampler.superseded,
+            sampler.abandoned,
+            sampler.stale_paints,
+            self.idle_frames,
+        )
+    }
+
+    fn summary_json(&self, window: usize, launched: Option<Instant>) -> String {
         let trace = if self.draws.is_empty() && self.presents.is_empty() {
             String::new()
         } else {
@@ -369,10 +504,31 @@ impl Totals {
             mib(self.peak_atlas),
         );
         line.pop();
+        line.push(',');
+        line.push_str(&self.samples_json(launched));
         line.push_str(&trace);
         line.push('}');
         line
     }
+}
+
+fn optional_millis(duration: Option<Duration>) -> String {
+    duration.map_or_else(|| "null".to_owned(), |at| format!("{:.3}", millis(at)))
+}
+
+fn sample_json(sample: &Sample) -> String {
+    format!(
+        concat!(
+            "{{\"generation\":{},\"kind\":\"{}\",\"pages\":{},",
+            "\"readable_ms\":{:.3},\"full_ms\":{},\"ready\":{}}}"
+        ),
+        sample.generation,
+        sample.kind.name(),
+        sample.pages,
+        millis(sample.readable),
+        optional_millis(sample.full),
+        sample.ready,
+    )
 }
 
 fn second_json(
@@ -442,6 +598,15 @@ pub struct ReaderProbe {
     started: Instant,
     scripted: Duration,
     second: u64,
+    /// When the program started, for the launch-to-preview clock.
+    launched: Option<Instant>,
+    /// The same moment in Unix milliseconds, so a runner can add the time
+    /// before the program's own clock started.
+    launched_unix_ms: Option<f64>,
+    /// Whether the closing rest has begun.
+    idle: bool,
+    /// The most the shared decode service charged over the run, and its cap.
+    charged: (u64, u64),
 }
 
 impl ReaderProbe {
@@ -452,9 +617,23 @@ impl ReaderProbe {
         sink: Box<dyn Write>,
         cx: &mut App,
     ) -> Self {
-        for window in &windows {
-            let _ = window.update(cx, |reader, _, _| reader.record_atlas());
-        }
+        let totals = windows
+            .iter()
+            .map(|window| {
+                let open = window.update(cx, |reader, _, _| {
+                    reader.record_atlas();
+                    Input {
+                        generation: reader.intent,
+                        at: reader.created(),
+                        kind: InputKind::Open,
+                    }
+                });
+                Totals {
+                    sampler: open.map(Sampler::starting).unwrap_or_default(),
+                    ..Totals::default()
+                }
+            })
+            .collect();
         let count = windows.len();
         let collector = config.trace.then(|| {
             let _ = gpui_kit::profiler::set_trace_enabled(true);
@@ -464,13 +643,28 @@ impl ReaderProbe {
             windows,
             config,
             sink,
-            totals: (0..count).map(|_| Totals::default()).collect(),
+            totals,
             atlas: vec![0; count],
             collector,
             started: Instant::now(),
             scripted: Duration::ZERO,
             second: 0,
+            launched: None,
+            launched_unix_ms: None,
+            idle: false,
+            charged: (0, 0),
         }
+    }
+
+    /// Also times the open from `launched`, when the program started.
+    #[must_use]
+    pub fn launched_at(mut self, launched: Instant) -> Self {
+        self.launched = Some(launched);
+        self.launched_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|now| millis(now) - millis(launched.elapsed()));
+        self
     }
 
     /// Time since the probe started.
@@ -512,6 +706,19 @@ impl ReaderProbe {
                         Step::ActualSize | Step::Fit => {
                             reader.dispatch_stretch(command, cx);
                         }
+                        Step::Spread => {
+                            reader.dispatch_registered(command, window, cx);
+                        }
+                        Step::Turn => {
+                            // A turn from the last spread moves nowhere, and
+                            // queues no input: start the book again.
+                            let before = reader.log.inputs.len();
+                            reader.dispatch_registered(command, window, cx);
+                            if reader.log.inputs.len() == before {
+                                let first = invocation(CommandId::FirstPage, None);
+                                reader.dispatch_registered(first, window, cx);
+                            }
+                        }
                         _ => {
                             reader.dispatch_view(command, window, cx);
                         }
@@ -528,16 +735,50 @@ impl ReaderProbe {
     /// Fails when the sink cannot be written.
     pub fn tick(&mut self, cx: &mut App) -> std::io::Result<()> {
         self.second += 1;
+        // The decode service is shared: every window's line carries its peak.
+        let charged = cx
+            .try_global::<super::decode::DecodeService>()
+            .map(|service| (service.take_charged_peak(), service.limits.bytes));
+        if let Some((peak, cap)) = charged {
+            self.charged = (self.charged.0.max(peak), cap);
+        }
         let events = self
             .collector
             .as_mut()
             .map(FrameTimingCollector::collect_unseen);
         for (index, window) in self.windows.iter().enumerate() {
-            let Ok(report) = window.update(cx, |reader, _, _| reader.take_atlas_report()) else {
+            let Ok((report, log, viewport)) = window.update(cx, |reader, window, _| {
+                let scale = window.scale_factor();
+                let size = window.viewport_size();
+                let device = |length: gpui_kit::Pixels| (f32::from(length) * scale).round();
+                (
+                    reader.take_atlas_report(),
+                    reader.take_frame_log(),
+                    (device(size.width), device(size.height)),
+                )
+            }) else {
                 continue;
             };
-            let latencies = self.totals[index].add(&report);
+            let totals = &mut self.totals[index];
+            let latencies = totals.add(&report);
+            let samples = totals.sampler.feed(&log, &report.frames);
+            if self.idle {
+                totals.idle_frames += report.frames.len();
+            }
             let mut line = second_json(self.second, index, &report, &latencies, self.atlas[index]);
+            line.pop();
+            line.push_str(&format!(
+                ",\"charged_mib\":{:.3},\"viewport\":[{},{}],\"inputs\":{},\"samples\":[{}]}}",
+                mib(charged.map_or(0, |(peak, _)| peak)),
+                viewport.0,
+                viewport.1,
+                log.inputs.len(),
+                samples
+                    .iter()
+                    .map(sample_json)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ));
             if let Some(events) = &events {
                 let id = window.window_id();
                 let (mut draws, mut presents) = (Vec::new(), Vec::new());
@@ -575,16 +816,64 @@ impl ReaderProbe {
     ///
     /// Fails when the sink cannot be written.
     pub fn finish(&mut self) -> std::io::Result<()> {
+        // The last generation's wait ends with the run.
+        for (index, totals) in self.totals.iter_mut().enumerate() {
+            if let Some(sample) = totals.sampler.flush() {
+                writeln!(
+                    self.sink,
+                    "{{\"window\":{index},\"flushed\":true,\"samples\":[{}]}}",
+                    sample_json(&sample)
+                )?;
+            }
+        }
+        if let Some(unix_ms) = self.launched_unix_ms {
+            writeln!(self.sink, "{{\"launch_unix_ms\":{unix_ms:.3}}}")?;
+        }
+        writeln!(
+            self.sink,
+            "{{\"process\":true,\"peak_charged_mib\":{:.3},\"charged_cap_mib\":{:.3}}}",
+            mib(self.charged.0),
+            mib(self.charged.1)
+        )?;
         for (index, totals) in self.totals.iter().enumerate() {
-            writeln!(self.sink, "{}", totals.summary_json(index))?;
+            writeln!(self.sink, "{}", totals.summary_json(index, self.launched))?;
         }
         self.sink.flush()
+    }
+
+    /// Writes the records of the second so far and marks the closing rest,
+    /// after which nothing is issued until the run ends.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the sink cannot be written.
+    fn begin_idle(&mut self, cx: &mut App) -> std::io::Result<()> {
+        self.tick(cx)?;
+        writeln!(
+            self.sink,
+            "{{\"idle\":true,\"t\":{:.3}}}",
+            self.elapsed().as_secs_f64()
+        )?;
+        self.sink.flush()
+    }
+
+    /// Writes what the last commands' pages painted while they settled, and
+    /// counts every paint from now on as one at rest.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the sink cannot be written.
+    fn count_idle(&mut self, cx: &mut App) -> std::io::Result<()> {
+        self.tick(cx)?;
+        self.idle = true;
+        Ok(())
     }
 
     /// Drives and ticks the probe until its duration passes, then quits the
     /// application.
     pub fn run(mut self, cx: &mut App) -> gpui_kit::Task<std::io::Result<()>> {
-        let seconds = self.config.seconds;
+        let idle = self.config.idle();
+        let seconds = (self.config.seconds - idle.as_secs_f64()).max(0.0);
         cx.spawn(async move |cx| {
             let mut next_tick = Duration::from_secs(1);
             let outcome = loop {
@@ -600,6 +889,19 @@ impl ReaderProbe {
                 if ticked.is_err() || self.elapsed().as_secs_f64() >= seconds {
                     break ticked;
                 }
+            };
+            // Two timers for the whole rest, so the probe itself barely wakes:
+            // one while the last turn settles, one for the rest that counts.
+            let outcome = if outcome.is_ok() && !idle.is_zero() {
+                let begun = cx.update(|cx| self.begin_idle(cx));
+                cx.background_executor().timer(IDLE_SETTLE.min(idle)).await;
+                let counted = cx.update(|cx| self.count_idle(cx));
+                cx.background_executor()
+                    .timer(idle.saturating_sub(IDLE_SETTLE))
+                    .await;
+                begun.and(counted)
+            } else {
+                outcome
             };
             let finished = cx.update(|cx| {
                 let _ = self.tick(cx);
@@ -644,6 +946,41 @@ mod tests {
         for bad in ["spin", "pan:0", "pan:soon", "pan:-3", "pan:inf"] {
             assert!(ReaderProbeConfig::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_turns_run_sets_facing_pages_then_turns_each_period_and_rests_at_the_end() {
+        let turns = ReaderProbeConfig::parse("turns").unwrap();
+        assert_eq!(
+            (turns.scenario, turns.seconds),
+            (ReaderScenario::Turns, 120.0)
+        );
+        assert_eq!(turns.idle(), IDLE);
+        assert_eq!(
+            ReaderProbeConfig::parse("churn").unwrap().idle(),
+            Duration::ZERO
+        );
+        assert!(turn_steps(ms(0), SETTLE - ms(1)).is_empty());
+        assert_eq!(turn_steps(ms(0), SETTLE), [Step::Spread]);
+        let start = SETTLE + TURN_LEAD;
+        assert!(turn_steps(SETTLE, start - ms(1)).is_empty());
+        assert_eq!(turn_steps(SETTLE, start), [Step::Turn]);
+        assert!(turn_steps(start, start + ms(999)).is_empty());
+        assert_eq!(turn_steps(start, start + ms(1000)), [Step::Turn]);
+        // Ten seconds of script hold the spread and eleven turns, however
+        // the time is cut.
+        let whole = steps(ReaderScenario::Turns, ms(0), start + ms(10_000), PAN);
+        assert_eq!(whole.iter().filter(|step| **step == Step::Turn).count(), 11);
+        let mut parts = Vec::new();
+        for from in (0..16_000).step_by(300) {
+            parts.extend(steps(
+                ReaderScenario::Turns,
+                ms(from),
+                ms((from + 300).min(16_000)),
+                PAN,
+            ));
+        }
+        assert_eq!(parts, whole);
     }
 
     #[test]
@@ -722,6 +1059,8 @@ mod tests {
         for step in [
             Step::ActualSize,
             Step::Fit,
+            Step::Spread,
+            Step::Turn,
             Step::Pan(Direction::Down, 0.5),
             Step::Zoom(true),
             Step::Zoom(false),
@@ -745,6 +1084,9 @@ mod tests {
             uncovered_detail: 0,
             atlas_bytes: 5 << 20,
             raster_pixels: 3_000_000,
+            tag: None,
+            source_edge: 1024,
+            source_per_device: 1.0,
         }
     }
 
@@ -783,7 +1125,7 @@ mod tests {
         assert_eq!(totals.frames, 4);
         assert_eq!(totals.exposures, [40.0]);
         assert_eq!((totals.max_upload, totals.deferred), (1 << 20, 8));
-        let line = totals.summary_json(3);
+        let line = totals.summary_json(3, None);
         for field in [
             "\"summary\":true",
             "\"window\":3",
@@ -895,10 +1237,98 @@ mod tests {
         probe.finish().unwrap();
         let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 13, "twelve seconds and one summary");
+        assert_eq!(
+            lines.len(),
+            14,
+            "twelve seconds, the process line and one summary"
+        );
         assert!(lines[..12].iter().all(|line| line.contains("\"window\":0")));
         assert!(lines[0].contains("\"milestones\""));
-        assert!(lines[12].contains("\"summary\":true"));
+        assert!(lines[12].starts_with("{\"process\":true"));
+        assert!(lines[13].contains("\"summary\":true"));
         assert!(probe.elapsed() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_turns_probe_samples_the_open_and_each_turn_and_marks_the_rest() {
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        app.update(|cx| cx.set_reduce_motion(true));
+        let window = app
+            .open_window(size(px(800.0), px(400.0)), |window, cx| {
+                cx.new(|cx| {
+                    ReaderView::with_scheduled_loader(
+                        "Turns".into(),
+                        ReaderOptions {
+                            show_loading: false,
+                            ..ReaderOptions::default()
+                        },
+                        lt_sched::still::Limits::default(),
+                        || Ok((4.try_into().unwrap(), TiledBook)),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        let sink = Sink::default();
+        let launched = Instant::now();
+        let mut probe = app.update(|cx| {
+            ReaderProbe::new(
+                vec![window],
+                ReaderProbeConfig::parse("turns:30").unwrap(),
+                Box::new(sink.clone()),
+                cx,
+            )
+            .launched_at(launched)
+        });
+        let settle = |app: &mut HeadlessAppContext| {
+            for _ in 0..20 {
+                app.run_until_parked();
+                app.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+                std::thread::sleep(ms(2));
+            }
+        };
+        for second in 1..=10_u64 {
+            for tenth in 1..=10 {
+                app.update(|cx| probe.drive_until(ms(second * 1000 + tenth * 100), cx));
+                settle(&mut app);
+            }
+            app.update(|cx| probe.tick(cx)).unwrap();
+        }
+        app.update(|cx| probe.begin_idle(cx)).unwrap();
+        settle(&mut app);
+        app.update(|cx| probe.count_idle(cx)).unwrap();
+        // Nothing asks for a frame at rest.
+        app.run_until_parked();
+        app.update(|cx| probe.tick(cx)).unwrap();
+        probe.finish().unwrap();
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert!(lines.iter().any(|line| line.starts_with("{\"idle\":true")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("{\"launch_unix_ms\":"))
+        );
+        // The decode service charged something, inside its cap.
+        let process = lines
+            .iter()
+            .find(|line| line.starts_with("{\"process\":true"))
+            .unwrap();
+        assert!(!process.contains("\"peak_charged_mib\":0.000"), "{process}");
+        assert!(process.contains("\"charged_cap_mib\":416.000"), "{process}");
+        let summary = lines.last().unwrap();
+        for field in [
+            "\"open\":{\"pages\":1,",
+            "\"launch_readable_ms\":",
+            "\"stale_attached\":0,",
+            "\"idle_frames\":0",
+        ] {
+            assert!(summary.contains(field), "{field} in {summary}");
+        }
+        // Four pages in facing pages: two spreads, then back to the first.
+        assert!(text.contains("\"kind\":\"turn\",\"pages\":2"), "{text}");
+        assert!(text.contains("\"kind\":\"jump\""), "back to the first page");
     }
 }
