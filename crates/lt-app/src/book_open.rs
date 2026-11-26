@@ -130,8 +130,9 @@ impl ReaderLaunch {
             Some(file) => load_keymap(file).map_err(LaunchError::Keymap)?,
             None => Overrides::default(),
         };
-        let book = OpenOptions::from_args(args);
+        let mut book = OpenOptions::from_args(args);
         let mut settings = settings;
+        book.zip.nested = settings.nested_archive.effective_limits();
         // `--hide-page-loading` is a session choice, like `--theme`: it is not
         // saved, and the settings window replaces it.
         if !book.reader.show_loading {

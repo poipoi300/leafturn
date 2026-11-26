@@ -107,6 +107,7 @@ pub struct Registry {
     probe_failures: Vec<(String, ProviderError)>,
     pub(crate) zip_names: Option<NamePolicy>,
     pub(crate) zip_medium: Option<crate::source::Medium>,
+    pub(crate) zip_nested: Option<lt_core::archive_budget::NestedArchiveLimits>,
 }
 
 impl Registry {
@@ -131,7 +132,23 @@ impl Registry {
         })?;
         self.zip_names = Some(options.names);
         self.zip_medium.clone_from(&options.medium);
+        self.zip_nested = Some(options.nested);
         Ok(())
+    }
+
+    pub(crate) fn zip_extensions(&self) -> Vec<String> {
+        self.entries
+            .get(ZipProvider::ID)
+            .map(|entry| entry.provider.info().extensions.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn archive_extensions(&self) -> Vec<String> {
+        self.entries
+            .values()
+            .filter(|entry| entry.provider.info().media.contains(&MediaClass::Archive))
+            .flat_map(|entry| entry.provider.info().extensions.iter().cloned())
+            .collect()
     }
 
     /// Adds a provider under its own ID.

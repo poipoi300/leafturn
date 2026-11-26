@@ -150,7 +150,9 @@ fn replay_source_orders(ids: &[&str]) {
                         assert_eq!(&*raw_name, path.as_bytes(), "{id}");
                         assert_eq!(duplicate, 0, "{id}");
                     }
-                    PageSelector::Loose => panic!("expected a folder or ZIP page"),
+                    PageSelector::Loose | PageSelector::Nested { .. } => {
+                        panic!("expected a folder or ZIP page")
+                    }
                 }
                 handles[entry] = Some(handle);
             }

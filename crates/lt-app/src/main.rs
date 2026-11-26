@@ -662,15 +662,21 @@ fn open_window_for(
 
 fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, String> {
     if path.is_dir() {
-        return Book::open_folder(
-            path,
-            stills,
-            &FolderOptions {
-                recursion: options.recursion,
-                ..FolderOptions::default()
-            },
-        )
-        .map_err(|error| format!("Could not open folder — {error}"));
+        let folder_options = FolderOptions {
+            recursion: options.recursion,
+            nested: options.zip.nested,
+            ..FolderOptions::default()
+        };
+        if options.recursion == FolderRecursion::On {
+            let mut archives = Registry::default();
+            archives
+                .register_zip(&options.zip)
+                .expect("fresh registry accepts ZIP");
+            return Book::open_folder_with_archives(path, &mut archives, stills, &folder_options)
+                .map_err(|error| format!("Could not open folder — {error}"));
+        }
+        return Book::open_folder(path, stills, &folder_options)
+            .map_err(|error| format!("Could not open folder — {error}"));
     }
     if options.zip.matches(path) {
         return Book::open_zip(path, stills, &options.zip)
@@ -678,9 +684,16 @@ fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, St
     }
     let mut archives = Registry::default();
     if extension_is(path, "cbr") {
+        archives
+            .register_zip(&options.zip)
+            .expect("fresh registry accepts ZIP");
         register(&mut archives, rar_worker()?, Executor::Worker);
     }
-    Book::open(path, &mut archives, stills)
+    let book_options = lt_format_host::book::BookOptions {
+        nested: options.zip.nested,
+        ..lt_format_host::book::BookOptions::default()
+    };
+    Book::open_with_options(path, &mut archives, stills, &book_options)
         .map_err(|error| format!("Could not open book — {error}"))
 }
 

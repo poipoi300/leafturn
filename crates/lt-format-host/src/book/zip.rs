@@ -20,6 +20,8 @@ pub struct ZipOptions {
     pub names: NamePolicy,
     /// Where the archive's bytes come from, when not straight from the file.
     pub medium: Option<Medium>,
+    /// Cumulative budgets enforced when nested archives are present.
+    pub nested: NestedArchiveLimits,
 }
 
 impl Default for ZipOptions {
@@ -31,6 +33,7 @@ impl Default for ZipOptions {
                 fallback: Encoding::for_label(b"windows-1252").expect("Windows-1252 is supported"),
             },
             medium: None,
+            nested: NestedArchiveLimits::DEFAULT,
         }
     }
 }
@@ -55,19 +58,54 @@ pub(super) struct ZipBook {
     encoding: NameEncoding,
     complete: bool,
     medium: Option<Medium>,
+    nested: NestedArchiveLimits,
+    zip_extensions: Vec<String>,
     /// What opening fetched from a source where reads cost round trips, kept
     /// until the listing is finished so the directory is not fetched twice.
     cache: SpanCache,
+}
+
+pub(super) enum ZipOpen {
+    Flat(ZipBook),
+    HasNested,
+}
+
+pub(super) struct ZipOpenConfig<'a> {
+    pub(super) policy: NamePolicy,
+    pub(super) medium: Option<Medium>,
+    pub(super) nested: NestedArchiveLimits,
+    pub(super) zip_extensions: Vec<String>,
+    pub(super) archive_extensions: &'a [String],
+}
+
+pub(super) struct PromotedZip {
+    pub(super) source: Arc<crate::source::FileSource>,
+    pub(super) index: ZipIndex,
+    pub(super) policy: NamePolicy,
+    pub(super) zip_extensions: Vec<String>,
+    pub(super) nested: NestedArchiveLimits,
+}
+
+pub(super) enum FinishOutcome {
+    Unchanged,
+    Order(PageOrder),
+    Promoted(Box<PromotedZip>),
 }
 
 impl ZipBook {
     pub(super) fn open(
         root: &RootLocator,
         source: Arc<crate::source::FileSource>,
-        policy: NamePolicy,
-        medium: Option<Medium>,
+        config: ZipOpenConfig<'_>,
         stills: &Registry,
-    ) -> Result<Self, BookError> {
+    ) -> Result<ZipOpen, BookError> {
+        let ZipOpenConfig {
+            policy,
+            medium,
+            nested,
+            zip_extensions,
+            archive_extensions,
+        } = config;
         let exclusions = &FolderOptions::default().exclusions;
         let mut encoding = policy.resolve([]);
         let mut pending_fallback = match policy {
@@ -76,6 +114,8 @@ impl ZipBook {
         };
         let mut has_page = false;
         let mut has_legacy_page = false;
+        let mut has_archive = false;
+        let mut has_legacy_archive = false;
         let cache = SpanCache::new();
         let cached = Cached::new(source.local(), &cache);
         let reads = reads(&source, &cached);
@@ -85,17 +125,25 @@ impl ZipBook {
                 if let Some(fallback) = pending_fallback {
                     has_legacy_page =
                         has_legacy_page || is_page(stills, exclusions, entry, fallback);
+                    has_legacy_archive = has_legacy_archive
+                        || is_nested_archive(archive_extensions, exclusions, entry, fallback);
                     if policy.resolve([(entry.name_is_utf8(), entry.entry.name)]) == fallback {
                         encoding = fallback;
                         pending_fallback = None;
                         has_page = has_legacy_page;
+                        has_archive = has_legacy_archive;
                     }
                 }
                 has_page = has_page || is_page(stills, exclusions, entry, encoding);
-                has_page
+                has_archive = has_archive
+                    || is_nested_archive(archive_extensions, exclusions, entry, encoding);
+                has_page || has_archive
             });
         check_revision(&source, root)?;
         let (index, complete) = prefix?;
+        if has_archive {
+            return Ok(ZipOpen::HasNested);
+        }
         if complete {
             cache.clear();
         }
@@ -109,9 +157,11 @@ impl ZipBook {
             encoding,
             complete,
             medium,
+            nested,
+            zip_extensions,
             cache,
         };
-        Ok(book)
+        Ok(ZipOpen::Flat(book))
     }
 
     pub(super) fn check_revision(&self, root: &RootLocator) -> Result<(), BookError> {
@@ -125,7 +175,7 @@ impl ZipBook {
         generation: PageGeneration,
         sorting: PageOrdering,
         prefix_order_bytes: usize,
-    ) -> Result<Option<PageOrder>, BookError> {
+    ) -> Result<FinishOutcome, BookError> {
         let result = self.finish_listing(root, stills, generation, sorting, prefix_order_bytes);
         // Whatever happened, the first pass's bytes are not needed again.
         self.cache.clear();
@@ -139,9 +189,9 @@ impl ZipBook {
         generation: PageGeneration,
         sorting: PageOrdering,
         prefix_order_bytes: usize,
-    ) -> Result<Option<PageOrder>, BookError> {
+    ) -> Result<FinishOutcome, BookError> {
         if self.complete {
-            return Ok(None);
+            return Ok(FinishOutcome::Unchanged);
         }
         self.check_revision(root)?;
         let retained = self.index.resident_bytes() + prefix_order_bytes;
@@ -151,6 +201,19 @@ impl ZipBook {
         self.check_revision(root)?;
         let index = full?;
         let encoding = self.policy.resolve_index(&index);
+        let exclusions = &FolderOptions::default().exclusions;
+        if index
+            .iter()
+            .any(|entry| is_nested_archive(&self.zip_extensions, exclusions, entry, encoding))
+        {
+            return Ok(FinishOutcome::Promoted(Box::new(PromotedZip {
+                source: Arc::clone(&self.source),
+                index,
+                policy: self.policy,
+                zip_extensions: self.zip_extensions.clone(),
+                nested: self.nested,
+            })));
+        }
         let order = zip_order(&index, encoding, stills, generation, sorting, budget)?;
         self.check_revision(root)?;
         if order.is_empty() {
@@ -159,7 +222,7 @@ impl ZipBook {
         self.index = Arc::new(index);
         self.encoding = encoding;
         self.complete = true;
-        Ok(Some(order))
+        Ok(FinishOutcome::Order(order))
     }
 
     pub(super) fn order(
@@ -245,6 +308,14 @@ impl ZipBook {
 
     pub(super) const fn medium(&self) -> Option<&Medium> {
         self.medium.as_ref()
+    }
+
+    pub(super) const fn nested(&self) -> NestedArchiveLimits {
+        self.nested
+    }
+
+    pub(super) fn zip_extensions(&self) -> &[String] {
+        &self.zip_extensions
     }
 }
 
@@ -353,6 +424,29 @@ fn is_page(
     encoding: NameEncoding,
 ) -> bool {
     !entry.is_directory(encoding) && archive_image(stills, exclusions, &label(entry, encoding))
+}
+
+fn is_nested_archive(
+    archive_extensions: &[String],
+    exclusions: &RegexSet,
+    entry: EntryView<'_>,
+    encoding: NameEncoding,
+) -> bool {
+    if entry.is_directory(encoding) {
+        return false;
+    }
+    let name = label(entry, encoding);
+    name.rsplit(['/', '\\'])
+        .next()
+        .and_then(|last| last.rsplit_once('.'))
+        .is_some_and(|(_, ext)| {
+            archive_extensions
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate.trim_start_matches('.')))
+        })
+        && !name
+            .split(['/', '\\'])
+            .any(|part| exclusions.is_match(part))
 }
 
 fn zip_order(

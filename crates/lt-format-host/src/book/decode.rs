@@ -18,7 +18,7 @@ pub const LOCAL_STILL_BYTES: u64 = 8 << 30;
 const FRAME_BYTES: u64 = 64 << 20;
 const WORKING_BYTES: u64 = 128 << 20;
 const PREVIEW_EDGE: u32 = 1024;
-const ARCHIVE_CHUNK: usize = 64 << 10;
+pub(super) const ARCHIVE_CHUNK: usize = 64 << 10;
 
 /// Output requested by the reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +112,10 @@ enum Input {
         slot: usize,
     },
     Loose(Arc<FileSource>),
+    Nested {
+        book: Arc<nested::NestedBook>,
+        page_index: usize,
+    },
 }
 
 /// Immutable, revision-scoped read capability for one still page.
@@ -169,6 +173,20 @@ impl PageDecode {
                         occurrence: page.locator.selector.clone(),
                     }),
                     size.unwrap_or(u64::from(MEMBER_BYTES)),
+                )
+            }
+            Contents::Nested(book) => {
+                let page_index =
+                    usize::try_from(page.member).expect("nested page index fits usize");
+                let info = &book.pages[page_index];
+                (
+                    Input::Nested {
+                        book: Arc::clone(book),
+                        page_index,
+                    },
+                    info.decode_root.clone(),
+                    info.decode_member.clone(),
+                    info.size,
                 )
             }
             Contents::Zip(_) => unreachable!("ZIP supplies its own page capability"),
@@ -231,6 +249,18 @@ impl PageDecode {
             Input::Archive { .. } => true,
             Input::Zip { source, .. } => source.seek_class() == lt_source::SeekClass::Sequential,
             Input::Folder { .. } | Input::Loose(_) => false,
+            Input::Nested { book, page_index } => match &book.pages[*page_index].source {
+                nested::NestedPageSource::FolderFile { .. } => false,
+                nested::NestedPageSource::ProviderMember { .. } => true,
+                nested::NestedPageSource::ZipMember { container, .. } => {
+                    match &book.containers[*container] {
+                        nested::Container::Zip { source, .. } => {
+                            source.seek_class() == lt_source::SeekClass::Sequential
+                        }
+                        nested::Container::Provider { .. } => true,
+                    }
+                }
+            },
         }
     }
 
@@ -241,6 +271,7 @@ impl PageDecode {
     pub fn read_guard(&self) -> Option<Arc<dyn lt_core::read_guard::ReadGuard>> {
         match &self.input {
             Input::Zip { source, .. } => source.read_guard(),
+            Input::Nested { book, .. } => book.read_guard(),
             Input::Archive { .. } | Input::Folder { .. } | Input::Loose(_) => None,
         }
     }
@@ -260,6 +291,23 @@ impl PageDecode {
             Input::Zip { source, .. } | Input::Archive { source, .. } | Input::Loose(source) => {
                 zip::check_revision(source, &self.root)
             }
+            Input::Nested { book, page_index } => match &book.root_backing {
+                nested::RootBacking::File(source) => zip::check_revision(source, &book.book_root),
+                nested::RootBacking::Folder(snapshot) => match &book.pages[*page_index].source {
+                    nested::NestedPageSource::FolderFile { slot } => {
+                        snapshot.open(*slot)?;
+                        Ok(())
+                    }
+                    nested::NestedPageSource::ZipMember { container, .. }
+                    | nested::NestedPageSource::ProviderMember { container, .. } => {
+                        let slot = book.containers[*container]
+                            .folder_slot()
+                            .expect("folder-rooted nested container records its folder slot");
+                        snapshot.open(slot)?;
+                        Ok(())
+                    }
+                },
+            },
         }
     }
 
@@ -331,7 +379,17 @@ impl PageDecode {
         decode: impl FnOnce(&Candidate, &mut dyn Session) -> Result<T, BookError>,
     ) -> Result<T, BookError> {
         check_cancel(cancelled)?;
-        if self.size > u64::from(MEMBER_BYTES) && matches!(self.input, Input::Zip { .. }) {
+        if self.size > u64::from(MEMBER_BYTES)
+            && (matches!(self.input, Input::Zip { .. })
+                || matches!(
+                    &self.input,
+                    Input::Nested { book, page_index }
+                        if matches!(
+                            book.pages[*page_index].source,
+                            nested::NestedPageSource::ZipMember { .. }
+                        )
+                ))
+        {
             // The ZIP producer's declared expansion exceeds its output cap.
             return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
         }
@@ -428,6 +486,54 @@ impl PageDecode {
                 drop(session);
                 self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
             }
+            Input::Nested { book, page_index } => match &book.pages[*page_index].source {
+                nested::NestedPageSource::FolderFile { slot } => {
+                    let nested::RootBacking::Folder(snapshot) = &book.root_backing else {
+                        unreachable!("folder file belongs to a folder-rooted nested book");
+                    };
+                    let file = Arc::new(FileSource::from_local(snapshot.open(*slot)?));
+                    self.decode_source(
+                        stills,
+                        budget,
+                        cancelled,
+                        self.size,
+                        || Box::new(ArcFile::plain(Arc::clone(&file))),
+                        decode,
+                    )
+                }
+                nested::NestedPageSource::ZipMember { container, slot } => {
+                    self.validate()?;
+                    let bytes =
+                        nested::read_zip_member(book, *container, *slot, self.size, cancelled)?;
+                    self.decode_memory(stills, budget, cancelled, bytes, decode)
+                }
+                nested::NestedPageSource::ProviderMember {
+                    container,
+                    token,
+                    packed_size,
+                } => {
+                    self.validate()?;
+                    let nested::Container::Provider {
+                        session,
+                        from_spool,
+                        ..
+                    } = &book.containers[*container]
+                    else {
+                        unreachable!("provider member points to a provider container");
+                    };
+                    let mut session = session.lock().unwrap();
+                    check_cancel(cancelled)?;
+                    let cap = u32::try_from(self.size).expect("member size is bounded");
+                    let bytes = session.read_member(*token, cap)?;
+                    drop(session);
+                    if !*from_spool {
+                        book.budget
+                            .record_compressed(packed_size.unwrap_or(bytes.len() as u64));
+                    }
+                    book.budget.charge_expanded(bytes.len() as u64)?;
+                    self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
+                }
+            },
         })();
         check_cancel(cancelled)?;
         self.validate()?;
