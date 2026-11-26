@@ -46,7 +46,10 @@ struct Library(&'static Pdfium);
 
 // SAFETY: PDFium is thread-hostile, not thread-bound: it may be called from
 // any thread so long as calls never overlap. Every use of the `Pdfium` and of
-// the documents and pages made from it happens under `lock()`.
+// the documents and pages made from it happens under `lock()`. `pdfium-render`
+// is built with `thread_safe`, so each of its calls also takes its own
+// non-reentrant mutex inside ours: nothing reached from a PDFium call, such as
+// the `ByteSource` reads of `Cursor`, may call PDFium again.
 unsafe impl Send for Library {}
 // SAFETY: as above; shared references are only dereferenced under the lock.
 unsafe impl Sync for Library {}
@@ -180,9 +183,6 @@ struct PdfiumDocument {
     pages: u32,
 }
 
-// SAFETY: see `Library`: a document is only touched under the process lock,
-// from whichever thread holds it.
-unsafe impl Send for PdfiumDocument {}
 
 impl PdfiumDocument {
     fn open(&self) -> Result<&PdfDocument<'static>, ProviderError> {
