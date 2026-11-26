@@ -376,7 +376,7 @@ impl ReaderView {
         if self.apply_input(outcome, window, cx) {
             self.loupe.cancel_hold();
             cx.stop_propagation();
-        } else if scene.context == lt_input::Context::Viewer {
+        } else if scene.context == lt_input::Context::Viewer && button == Button::Left {
             self.arm_hold_loupe(button, logical, device, window, cx);
         }
     }
@@ -397,7 +397,7 @@ impl ReaderView {
             .input
             .release(scene, button, modifiers(event.modifiers));
         if was_hold {
-            if self.input.held().is_empty() {
+            if !self.input.held().contains(Button::Left) {
                 self.exit_loupe(window, cx);
             }
             cx.stop_propagation();
@@ -419,7 +419,7 @@ impl ReaderView {
         if let Some(button) = button(event.button) {
             self.input.release_elsewhere(button);
         }
-        if self.loupe.is_hold() && self.input.held().is_empty() {
+        if self.loupe.is_hold() && !self.input.held().contains(Button::Left) {
             self.exit_loupe(window, cx);
         }
     }

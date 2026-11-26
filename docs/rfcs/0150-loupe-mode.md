@@ -57,14 +57,14 @@ their upstream baseline sources:
 | Key | Type | Default | Validation |
 | --- | --- | --- | --- |
 | `IsLoupeCenter` | bool | `false` | boolean |
-| `MinimumScale` | float | `1.0` | finite, `> 0` |
-| `MaximumScale` | float | `10.0` | finite, `> 0` |
-| `DefaultScale` | float | `2.0` | finite, `> 0` |
-| `ScaleStep` | float | `1.0` | finite, `> 0` |
+| `MinimumScale` | float | `1.0` | `1.0..=20.0`, `<= MaximumScale` |
+| `MaximumScale` | float | `10.0` | `1.0..=20.0`, `>= MinimumScale` |
+| `DefaultScale` | float | `2.0` | `MinimumScale..=MaximumScale` |
+| `ScaleStep` | float | `1.0` | `0.1..=5.0` |
 | `IsResetByRestart` | bool | `false` | boolean |
 | `IsResetByPageChanged` | bool | `true` | boolean |
 | `IsWheelScalingEnabled` | bool | `true` | boolean |
-| `Speed` | float | `1.0` | finite, `>= 0` |
+| `Speed` | float | `1.0` | `0.0..=10.0` |
 | `IsEscapeKeyEnabled` | bool | `true` | boolean |
 | `IsVisibleLoupeInfo` | bool | `true` | boolean |
 | `IsBaseOnOriginal` | bool | `false` | boolean |
@@ -74,7 +74,7 @@ their upstream baseline sources:
 | Key | Type | Default | Validation |
 | --- | --- | --- | --- |
 | `LongButtonDownMode` | enum | `Loupe` | `None` or `Loupe` |
-| `LongButtonDownTime` | float (s) | `1.0` | finite, `> 0` |
+| `LongButtonDownTime` | float (s) | `1.0` | `0.1..=2.0` |
 
 In `settings.toml`, unimplemented upstream `LongButtonDownMode` values
 (`AutoScroll`, `Repeat`) fail validation; during NeeView `UserSetting.json`

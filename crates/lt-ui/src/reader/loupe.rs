@@ -13,7 +13,7 @@ use lt_core::{
 };
 use lt_input::{Button, mouse::MINIMUM_DRAG_DISTANCE};
 
-use super::{ReaderView, TOOLBAR_HEIGHT, theme, transforms::Transforms};
+use super::{ReaderView, TOOLBAR_HEIGHT, theme};
 
 /// Gap between the upper-right loupe badge and the toolbar / right edge, in
 /// logical pixels.
@@ -38,12 +38,10 @@ pub(super) struct LoupeController {
     hold_serial: u64,
     /// Pending long-press activation task. Dropping cancels the timer cleanly.
     hold_timer: Option<Task<()>>,
-    /// Most recent pointer position over the reader in device pixels.
+    /// Most recent pointer position observed over the reader in device pixels.
     last_pointer: Option<Point>,
     /// Most recent canvas bounds in device pixels.
     last_viewport: Option<Rect>,
-    /// Most recent page display scale (device pixels per source pixel).
-    last_base_display_scale: f64,
 }
 
 impl LoupeController {
@@ -57,7 +55,6 @@ impl LoupeController {
             hold_timer: None,
             last_pointer: None,
             last_viewport: None,
-            last_base_display_scale: 1.0,
         }
     }
 
@@ -90,13 +87,10 @@ impl LoupeController {
             .then(|| self.state.format_indicator())
     }
 
-    /// Records the current render layout so toggled or hold-to-zoom entry knows
-    /// the viewport bounds and the page's base display scale.
-    pub fn record_layout(&mut self, viewport: Rect, base_display_scale: f64) {
+    /// Records the current render canvas so toggled or hold-to-zoom entry knows
+    /// the live viewport bounds.
+    pub fn record_layout(&mut self, viewport: Rect) {
         self.last_viewport = Some(viewport);
-        if base_display_scale.is_finite() && base_display_scale > 0.0 {
-            self.last_base_display_scale = base_display_scale;
-        }
     }
 
     /// Computes the active loupe overlay transform for rendering.
@@ -204,8 +198,8 @@ impl ReaderView {
         true
     }
 
-    /// Arms a hold-to-zoom long-press timer when a mouse button goes down over
-    /// the page and `Mouse.LongButtonDownMode` is `Loupe`.
+    /// Arms a hold-to-zoom long-press timer when the primary (left) mouse button
+    /// goes down over the page and `Mouse.LongButtonDownMode` is `Loupe`.
     pub(super) fn arm_hold_loupe(
         &mut self,
         button: Button,
@@ -215,7 +209,8 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         self.loupe.last_pointer = Some(device);
-        if self.loupe.is_active()
+        if button != Button::Left
+            || self.loupe.is_active()
             || !self.loupe.config.hold_to_zoom_enabled()
             || !self.frame_drawable
             || self.visible.is_empty()
@@ -273,28 +268,16 @@ impl ReaderView {
             return false;
         }
         self.loupe.cancel_hold();
-        let viewport = self.loupe.last_viewport.unwrap_or_else(|| {
-            let size = window.viewport_size();
-            let scale = f64::from(window.scale_factor());
-            Rect::new(
-                0.0,
-                f64::from(TOOLBAR_HEIGHT) * scale,
-                f64::from(f32::from(size.width)) * scale,
-                f64::from(f32::from(size.height)) * scale,
-            )
-        });
-        let cursor = anchor.or(self.loupe.last_pointer).unwrap_or_else(|| {
-            let mouse = Transforms::pointer(window);
-            if mouse.x > 0.0 || mouse.y > 0.0 {
-                mouse
-            } else {
-                viewport.center()
-            }
-        });
-        let base_scale = self.loupe.last_base_display_scale;
+        let viewport = self
+            .loupe
+            .last_viewport
+            .unwrap_or_else(|| self.viewport_rect(window));
+        let cursor = anchor
+            .or(self.loupe.last_pointer)
+            .unwrap_or_else(|| viewport.center());
         self.loupe
             .state
-            .enter(&self.loupe.config, activation, cursor, viewport, base_scale);
+            .enter(&self.loupe.config, activation, cursor, viewport);
         true
     }
 
@@ -309,23 +292,23 @@ impl ReaderView {
         }
     }
 
-    /// Escape exits loupe mode when `Loupe.IsEscapeKeyEnabled` is true.
-    /// Returns whether Escape was consumed.
+    /// Escape cancels any pending hold-to-zoom timer and exits loupe mode when
+    /// `Loupe.IsEscapeKeyEnabled` is true. Returns whether Escape was consumed.
     pub(super) fn escape_loupe(
         &mut self,
         held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !held {
+            self.loupe.cancel_hold();
+        }
         if !self.loupe.is_active() || !self.loupe.config.is_escape_key_enabled {
             return false;
         }
-        if !held {
-            self.loupe.cancel_hold();
-            if self.loupe.state.on_escape(&self.loupe.config) {
-                self.restate_palette(window, cx);
-                cx.notify();
-            }
+        if !held && self.loupe.state.on_escape(&self.loupe.config) {
+            self.restate_palette(window, cx);
+            cx.notify();
         }
         true
     }
@@ -445,7 +428,7 @@ mod tests {
         let mut app = TestApp::new();
         let options = ReaderOptions {
             loupe: LoupeConfig {
-                long_button_down_time_ms: 80.0,
+                long_button_down_time_ms: 100.0,
                 default_scale: 2.0,
                 scale_step: 1.0,
                 speed: 1.5,
@@ -469,7 +452,7 @@ mod tests {
         assert!(window.read(|view, _| view.loupe.has_pending_timer()));
 
         // Just before the delay expires, loupe must not activate yet.
-        app.advance_clock(Duration::from_millis(79));
+        app.advance_clock(Duration::from_millis(99));
         settle(&mut app, &mut window);
         assert!(!window.read(|view, _| view.loupe_active()));
 
@@ -522,7 +505,7 @@ mod tests {
         let mut app = TestApp::new();
         let options = ReaderOptions {
             loupe: LoupeConfig {
-                long_button_down_time_ms: 80.0,
+                long_button_down_time_ms: 100.0,
                 ..LoupeConfig::default()
             },
             ..ReaderOptions::default()
@@ -534,7 +517,7 @@ mod tests {
         assert!(window.read(|view, _| view.loupe.has_pending_timer()));
         window.simulate_mouse_move(at(CANVAS.0 + 25.0, CANVAS.1));
         assert!(!window.read(|view, _| view.loupe.has_pending_timer()));
-        app.advance_clock(Duration::from_millis(110));
+        app.advance_clock(Duration::from_millis(150));
         settle(&mut app, &mut window);
         assert!(!window.read(|view, _| view.loupe_active()));
         window.simulate_mouse_up(at(CANVAS.0 + 25.0, CANVAS.1), MouseButton::Left);
@@ -694,15 +677,24 @@ mod tests {
         window.draw();
         assert_eq!(window.read(|view, _| view.loupe_indicator_text()), None);
 
-        // Narrow Loupe.MaximumScale live -> clamps active scale.
+        // Scale up to ×4.0, then narrow Loupe.MaximumScale to 3.0 -> clamps active scale.
+        let up = CommandId::LoupeScaleUp.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| {
+            assert!(view.dispatch_registered(up, window, cx));
+            assert!(view.dispatch_registered(up, window, cx));
+        });
+        assert_eq!(window.read(|view, _| view.loupe.scale()), 4.0);
+
         let max_setting = catalog::find("Loupe.MaximumScale").unwrap();
+        // MaximumScale below DefaultScale (2.0) is refused and leaves settings unchanged.
         app.update(|cx| {
             model.update(cx, |m, cx| {
-                m.edit(max_setting, SettingValue::Number(1.5), cx).unwrap();
+                assert!(m.edit(max_setting, SettingValue::Number(1.5), cx).is_err());
+                m.edit(max_setting, SettingValue::Number(3.0), cx).unwrap();
             });
         });
         window.draw();
-        assert_eq!(window.read(|view, _| view.loupe.scale()), 1.5);
+        assert_eq!(window.read(|view, _| view.loupe.scale()), 3.0);
 
         // Disable Mouse.LongButtonDownMode live -> reflected immediately.
         let mode_setting = catalog::find("Mouse.LongButtonDownMode").unwrap();
@@ -835,5 +827,234 @@ mod tests {
         window.update(|view, window, cx| assert!(view.dispatch_registered(off, window, cx)));
         settle(&mut app, &mut window);
         assert!((drawn_scale(&window) - normal_scale).abs() < 1e-6);
+    }
+
+    #[test]
+    fn right_and_middle_hold_do_not_arm_loupe_and_right_click_turns_page() {
+        let mut app = TestApp::new();
+        let options = ReaderOptions {
+            loupe: LoupeConfig {
+                long_button_down_time_ms: 100.0,
+                ..LoupeConfig::default()
+            },
+            ..ReaderOptions::default()
+        };
+        let mut window = open(&mut app, options);
+
+        // Move off page 0 first so RightClick (PreviousPage / PageRight) turns cleanly.
+        let next = CommandId::NextPage.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_registered(next, window, cx)));
+        settle(&mut app, &mut window);
+
+        // Middle button hold never arms loupe.
+        window.simulate_mouse_down(at(CANVAS.0, CANVAS.1), MouseButton::Middle);
+        assert!(!window.read(|view, _| view.loupe.has_pending_timer()));
+        app.advance_clock(Duration::from_millis(200));
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+        window.simulate_mouse_up(at(CANVAS.0, CANVAS.1), MouseButton::Middle);
+
+        // Holding Right past the long-press delay does NOT arm loupe and still
+        // executes the default RightClick page turn on release.
+        let before = window.read(|view, _| indices(view));
+        window.simulate_mouse_down(at(CANVAS.0, CANVAS.1), MouseButton::Right);
+        assert!(!window.read(|view, _| view.loupe.has_pending_timer()));
+        app.advance_clock(Duration::from_millis(200));
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+        window.simulate_mouse_up(at(CANVAS.0, CANVAS.1), MouseButton::Right);
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+        assert_ne!(
+            window.read(|view, _| indices(view)),
+            before,
+            "holding Right must not swallow RightClick page turn"
+        );
+    }
+
+    #[test]
+    fn escape_cancels_pending_hold_timer_and_still_propagates() {
+        let mut app = TestApp::new();
+        let options = ReaderOptions {
+            loupe: LoupeConfig {
+                long_button_down_time_ms: 100.0,
+                ..LoupeConfig::default()
+            },
+            ..ReaderOptions::default()
+        };
+        let mut window = open(&mut app, options);
+
+        window.simulate_mouse_down(at(CANVAS.0, CANVAS.1), MouseButton::Left);
+        assert!(window.read(|view, _| view.loupe.has_pending_timer()));
+        assert!(!window.read(|view, _| view.loupe_active()));
+
+        // Escape cancels the pending timer without claiming loupe was active.
+        window.simulate_keystroke("escape");
+        assert!(!window.read(|view, _| view.loupe.has_pending_timer()));
+
+        app.advance_clock(Duration::from_millis(200));
+        settle(&mut app, &mut window);
+        assert!(!window.read(|view, _| view.loupe_active()));
+        window.simulate_mouse_up(at(CANVAS.0, CANVAS.1), MouseButton::Left);
+    }
+
+    #[test]
+    fn toggling_side_panel_keeps_loupe_anchor_stationary() {
+        let mut app = TestApp::new();
+        let options = ReaderOptions {
+            loupe: LoupeConfig {
+                default_scale: 4.0,
+                is_loupe_center: false,
+                ..LoupeConfig::default()
+            },
+            ..ReaderOptions::default()
+        };
+        let mut window = open(&mut app, options);
+
+        // Move pointer to an off-centre spot and enter toggled loupe.
+        window.simulate_mouse_move(at(220.0, 180.0));
+        let on = CommandId::LoupeOn.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_registered(on, window, cx)));
+        settle(&mut app, &mut window);
+
+        let anchor = window.read(|view, _| view.loupe.last_pointer.unwrap());
+        let before_canvas = window.read(|view, _| view.loupe.last_viewport.unwrap());
+
+        // Opening a docked side panel and filmstrip shrinks the viewport and
+        // shifts both axes of the canvas centre.
+        let toggle_strip = CommandId::ToggleFilmstrip
+            .spec()
+            .invocation(Some(Argument::Toggle(ToggleMode::Toggle)))
+            .unwrap();
+        window.update(|view, window, cx| {
+            view.page_list.open = true;
+            assert!(view.dispatch_registered(toggle_strip, window, cx));
+            cx.notify();
+        });
+        settle(&mut app, &mut window);
+
+        let after_canvas = window.read(|view, _| view.loupe.last_viewport.unwrap());
+        assert_ne!(
+            after_canvas.center().x,
+            before_canvas.center().x,
+            "docked side panel must shift the canvas horizontal centre"
+        );
+        assert_ne!(
+            after_canvas.center().y,
+            before_canvas.center().y,
+            "docked filmstrip must shift the canvas vertical centre"
+        );
+        let mapped = window.read(|view, _| {
+            view.loupe
+                .transform(after_canvas, 1.0)
+                .expect("loupe active")
+                .map
+                .apply(anchor)
+        });
+        assert!(
+            (mapped.x - anchor.x).abs() < 1e-3 && (mapped.y - anchor.y).abs() < 1e-3,
+            "anchor shifted on side-panel toggle: mapped={mapped:?} anchor={anchor:?}"
+        );
+    }
+
+    #[test]
+    fn base_on_original_uses_rtl_main_page_placed_scale_on_mixed_height_spread() {
+        use lt_core::book_setting::{BookSetting, PageMode, ReadOrder};
+
+        let mut app = TestApp::new();
+        app.update(|cx| cx.set_reduce_motion(true));
+        let options = ReaderOptions {
+            book: BookSetting {
+                page_mode: PageMode::WidePage,
+                read_order: ReadOrder::RightToLeft,
+                single_first_page: false,
+                ..BookSetting::default()
+            },
+            loupe: LoupeConfig {
+                default_scale: 2.0,
+                is_base_on_original: true,
+                ..LoupeConfig::default()
+            },
+            ..ReaderOptions::default()
+        };
+        // Page 0 (main RTL page -> right slot 1): 4000×4000.
+        // Page 1 (secondary RTL page -> left slot 0): 1000×2000 (different fitted scale).
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::with_options(
+                "RtlSpread".into(),
+                options,
+                || {
+                    Ok((2.try_into().unwrap(), |index| match index {
+                        0 => Ok(picture(0, 4000, 4000)),
+                        _ => Ok(picture(1, 1000, 2000)),
+                    }))
+                },
+                window,
+                cx,
+            )
+        });
+        settle(&mut app, &mut window);
+
+        // Verify RTL placement: slot 0 = page 1 (left), slot 1 = page 0 (right / main).
+        assert_eq!(window.read(|view, _| indices(view)), [1, 0]);
+        let slot_scale = |window: &TestAppWindow<ReaderView>, slot: usize| {
+            window.read(|view, _| {
+                view.visible_page(slot)
+                    .and_then(|page| page.drawn)
+                    .map(|drawn| drawn.view.source_to_device.mean_scale())
+                    .expect("page drawn")
+            })
+        };
+        let left_before = slot_scale(&window, 0);
+        let right_before = slot_scale(&window, 1);
+        assert!(
+            (left_before - right_before).abs() > 0.05,
+            "spread pages should have distinct base scales: left={left_before} right={right_before}"
+        );
+
+        let on = CommandId::LoupeOn.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_registered(on, window, cx)));
+        settle(&mut app, &mut window);
+
+        // With IsBaseOnOriginal=true and DefaultScale=2.0, the RTL main page
+        // (right slot 1) must render at 2.0 device pixels per source pixel.
+        let right_after = slot_scale(&window, 1);
+        assert!(
+            (right_after - 2.0).abs() < 1e-3,
+            "RTL main page must target 2.0x original scale, got {right_after} (left={left_before}, right={right_before})"
+        );
+    }
+
+    #[test]
+    fn pointer_at_origin_is_preserved_as_loupe_anchor() {
+        let mut app = TestApp::new();
+        let options = ReaderOptions {
+            loupe: LoupeConfig {
+                default_scale: 4.0,
+                is_loupe_center: false,
+                ..LoupeConfig::default()
+            },
+            ..ReaderOptions::default()
+        };
+        let mut window = open(&mut app, options);
+
+        // Explicitly observe the pointer at (0, 0) and enter loupe.
+        window.simulate_mouse_move(at(0.0, 0.0));
+        let on = CommandId::LoupeOn.spec().invocation(None).unwrap();
+        window.update(|view, window, cx| assert!(view.dispatch_registered(on, window, cx)));
+        settle(&mut app, &mut window);
+
+        let mapped = window.read(|view, _| {
+            let canvas = view.loupe.last_viewport.unwrap();
+            view.loupe
+                .transform(canvas, 1.0)
+                .expect("loupe active")
+                .map
+                .apply(Point::new(0.0, 0.0))
+        });
+        assert!(
+            mapped.x.abs() < 1e-3 && mapped.y.abs() < 1e-3,
+            "observed (0, 0) cursor must remain the anchor, got {mapped:?}"
+        );
     }
 }

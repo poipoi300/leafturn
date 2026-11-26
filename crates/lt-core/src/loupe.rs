@@ -25,9 +25,26 @@ pub const DEFAULT_SPEED: f64 = 1.0;
 /// NeeView 46.3 `Mouse.LongButtonDownTime` default in milliseconds (`1.0` s).
 pub const DEFAULT_LONG_BUTTON_DOWN_TIME_MS: f64 = 1_000.0;
 
-/// Maximum hold duration accepted when converting to [`Duration`], in
-/// milliseconds (one hour), guarding against extreme finite floats.
-const MAX_HOLD_TIME_MS: f64 = 3_600_000.0;
+/// Minimum allowed loupe magnification (`1.0`).
+pub const MIN_SCALE: f64 = 1.0;
+/// Maximum allowed loupe magnification (`20.0`).
+pub const MAX_SCALE: f64 = 20.0;
+/// Minimum allowed loupe magnification step (`0.1`).
+pub const MIN_SCALE_STEP: f64 = 0.1;
+/// Maximum allowed loupe magnification step (`5.0`).
+pub const MAX_SCALE_STEP: f64 = 5.0;
+/// Minimum allowed loupe pan speed multiplier (`0.0`).
+pub const MIN_SPEED: f64 = 0.0;
+/// Maximum allowed loupe pan speed multiplier (`10.0`).
+pub const MAX_SPEED: f64 = 10.0;
+/// Minimum allowed long-press hold time in seconds (`0.1` s).
+pub const MIN_LONG_BUTTON_DOWN_TIME_SECS: f64 = 0.1;
+/// Maximum allowed long-press hold time in seconds (`2.0` s).
+pub const MAX_LONG_BUTTON_DOWN_TIME_SECS: f64 = 2.0;
+/// Minimum allowed long-press hold time in milliseconds (`100.0` ms).
+pub const MIN_LONG_BUTTON_DOWN_TIME_MS: f64 = 100.0;
+/// Maximum allowed long-press hold time in milliseconds (`2000.0` ms).
+pub const MAX_LONG_BUTTON_DOWN_TIME_MS: f64 = 2_000.0;
 
 /// What holding a mouse button down on the page activates
 /// (`Mouse.LongButtonDownMode`).
@@ -43,17 +60,19 @@ pub enum LongButtonDownMode {
 /// Why a [`LoupeConfig`] is not valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoupeConfigError {
-    /// `minimum_scale` must be finite and positive.
+    /// `minimum_scale` must be finite and within `1.0..=20.0`.
     InvalidMinimumScale,
-    /// `maximum_scale` must be finite and positive.
+    /// `maximum_scale` must be finite and within `1.0..=20.0`.
     InvalidMaximumScale,
-    /// `default_scale` must be finite and positive.
+    /// `minimum_scale` must not exceed `maximum_scale`.
+    InvertedScaleBounds,
+    /// `default_scale` must be finite and within `minimum_scale..=maximum_scale`.
     InvalidDefaultScale,
-    /// `scale_step` must be finite and positive.
+    /// `scale_step` must be finite and within `0.1..=5.0`.
     InvalidScaleStep,
-    /// `speed` must be finite and non-negative.
+    /// `speed` must be finite and within `0.0..=10.0`.
     InvalidSpeed,
-    /// `long_button_down_time_ms` must be finite and positive.
+    /// `long_button_down_time_ms` must be finite and within `100.0..=2000.0`.
     InvalidLongButtonDownTime,
 }
 
@@ -119,39 +138,49 @@ impl Default for LoupeConfig {
 }
 
 impl LoupeConfig {
-    /// Checks that every numeric bound is finite and within its domain.
+    /// Checks that every numeric bound is finite, within NeeView's allowed
+    /// range, and ordered (`minimum_scale <= default_scale <= maximum_scale`).
     ///
     /// # Errors
     ///
     /// Returns the first invalid field encountered.
     pub fn validate(&self) -> Result<(), LoupeConfigError> {
-        if !is_positive_finite(self.minimum_scale) {
+        if !(MIN_SCALE..=MAX_SCALE).contains(&self.minimum_scale) {
             return Err(LoupeConfigError::InvalidMinimumScale);
         }
-        if !is_positive_finite(self.maximum_scale) {
+        if !(MIN_SCALE..=MAX_SCALE).contains(&self.maximum_scale) {
             return Err(LoupeConfigError::InvalidMaximumScale);
         }
-        if !is_positive_finite(self.default_scale) {
+        if self.minimum_scale > self.maximum_scale {
+            return Err(LoupeConfigError::InvertedScaleBounds);
+        }
+        if !(self.minimum_scale..=self.maximum_scale).contains(&self.default_scale) {
             return Err(LoupeConfigError::InvalidDefaultScale);
         }
-        if !is_positive_finite(self.scale_step) {
+        if !(MIN_SCALE_STEP..=MAX_SCALE_STEP).contains(&self.scale_step) {
             return Err(LoupeConfigError::InvalidScaleStep);
         }
-        if !is_non_negative_finite(self.speed) {
+        if !(MIN_SPEED..=MAX_SPEED).contains(&self.speed) {
             return Err(LoupeConfigError::InvalidSpeed);
         }
-        if !is_positive_finite(self.long_button_down_time_ms) {
+        if !(MIN_LONG_BUTTON_DOWN_TIME_MS..=MAX_LONG_BUTTON_DOWN_TIME_MS)
+            .contains(&self.long_button_down_time_ms)
+        {
             return Err(LoupeConfigError::InvalidLongButtonDownTime);
         }
         Ok(())
     }
 
-    /// Validated `(min, max)` magnification bounds with `min <= max`.
-    /// Non-finite or non-positive values fall back to upstream defaults.
+    /// Validated `(min, max)` magnification bounds within `1.0..=20.0` with
+    /// `min <= max`. Non-finite or non-positive values fall back to upstream
+    /// defaults.
     #[must_use]
     pub fn scale_bounds(&self) -> (f64, f64) {
-        let min = positive_or(self.minimum_scale, DEFAULT_MINIMUM_SCALE);
-        let max = positive_or(self.maximum_scale, DEFAULT_MAXIMUM_SCALE).max(min);
+        let min =
+            positive_or(self.minimum_scale, DEFAULT_MINIMUM_SCALE).clamp(MIN_SCALE, MAX_SCALE);
+        let max = positive_or(self.maximum_scale, DEFAULT_MAXIMUM_SCALE)
+            .clamp(MIN_SCALE, MAX_SCALE)
+            .max(min);
         (min, max)
     }
 
@@ -174,31 +203,33 @@ impl LoupeConfig {
         }
     }
 
-    /// Positive finite scale increment, falling back to [`DEFAULT_SCALE_STEP`].
+    /// Positive finite scale increment within `0.1..=5.0`, falling back to
+    /// [`DEFAULT_SCALE_STEP`].
     #[must_use]
     pub fn effective_scale_step(&self) -> f64 {
-        positive_or(self.scale_step, DEFAULT_SCALE_STEP)
+        positive_or(self.scale_step, DEFAULT_SCALE_STEP).clamp(MIN_SCALE_STEP, MAX_SCALE_STEP)
     }
 
-    /// Non-negative finite pan speed multiplier, falling back to [`DEFAULT_SPEED`].
+    /// Non-negative finite pan speed multiplier within `0.0..=10.0`, falling
+    /// back to [`DEFAULT_SPEED`].
     #[must_use]
     pub fn effective_speed(&self) -> f64 {
         if is_non_negative_finite(self.speed) {
-            self.speed
+            self.speed.clamp(MIN_SPEED, MAX_SPEED)
         } else {
             DEFAULT_SPEED
         }
     }
 
-    /// Hold delay as a [`Duration`], guarding non-finite, zero, negative or
-    /// overflowing millisecond values.
+    /// Hold delay as a [`Duration`] within `100..=2000` ms, guarding
+    /// non-finite, zero, negative or overflowing millisecond values.
     #[must_use]
     pub fn long_button_down_duration(&self) -> Duration {
         let ms = positive_or(
             self.long_button_down_time_ms,
             DEFAULT_LONG_BUTTON_DOWN_TIME_MS,
         )
-        .min(MAX_HOLD_TIME_MS);
+        .clamp(MIN_LONG_BUTTON_DOWN_TIME_MS, MAX_LONG_BUTTON_DOWN_TIME_MS);
         Duration::from_secs_f64(ms / 1_000.0)
     }
 
@@ -259,7 +290,6 @@ pub struct LoupeState {
     scale: f64,
     anchor: Point,
     cursor: Point,
-    base_point: Point,
 }
 
 impl Default for LoupeState {
@@ -277,7 +307,6 @@ impl LoupeState {
             scale: config.clamped_default_scale(),
             anchor: Point::default(),
             cursor: Point::default(),
-            base_point: Point::default(),
         }
     }
 
@@ -319,32 +348,18 @@ impl LoupeState {
     }
 
     /// Enters loupe mode anchored at `cursor` within `viewport`.
-    ///
-    /// `base_display_scale` is the active page's rendered device-pixels-per-source-pixel
-    /// scale, used when `config.is_base_on_original` is enabled.
     pub fn enter(
         &mut self,
         config: &LoupeConfig,
         activation: LoupeActivation,
         cursor: Point,
         viewport: Rect,
-        base_display_scale: f64,
     ) {
         self.on_restart(config);
         self.scale = config.clamped_scale(self.scale);
 
         let centre = finite_point_or(viewport.center(), Point::default());
         let anchor = finite_point_or(cursor, centre);
-        let fixed = self.fixed_scale(config, base_display_scale);
-        let offset = Point::new(anchor.x - centre.x, anchor.y - centre.y);
-        // NeeView `LoupeDragTransformContext.AttachLoupeContext`:
-        // - IsLoupeCenter=true: bring the point under the pointer to viewport centre (-v).
-        // - IsLoupeCenter=false: keep the point under the pointer fixed at the pointer (-v + v / S).
-        self.base_point = if config.is_loupe_center {
-            Point::new(-offset.x, -offset.y)
-        } else {
-            Point::new(-offset.x + offset.x / fixed, -offset.y + offset.y / fixed)
-        };
         self.anchor = anchor;
         self.cursor = anchor;
         self.active = Some(activation);
@@ -455,7 +470,8 @@ impl LoupeState {
     }
 
     /// Computes the active loupe's device-space transform, or `None` when
-    /// inactive or `viewport` is empty.
+    /// inactive, `viewport` is empty, or the resulting affine map would have a
+    /// non-finite or zero scale.
     #[must_use]
     pub fn transform(
         &self,
@@ -466,19 +482,47 @@ impl LoupeState {
         if !self.is_active() || viewport.is_empty() {
             return None;
         }
-        let scale = self.fixed_scale(config, base_display_scale);
+        let centre = viewport.center();
+        if !centre.x.is_finite() || !centre.y.is_finite() {
+            return None;
+        }
+        let logical = config.clamped_scale(self.scale);
+        let scale = if config.is_base_on_original {
+            if !is_positive_finite(base_display_scale) {
+                return None;
+            }
+            let relative = logical / base_display_scale;
+            if !is_positive_finite(relative) {
+                return None;
+            }
+            relative
+        } else {
+            logical
+        };
+        // Compute base offset against the live viewport centre and live scale
+        // so resizing the window, toggling side panels, or stepping magnification
+        // never shifts the anchored point under the cursor.
+        let offset = Point::new(self.anchor.x - centre.x, self.anchor.y - centre.y);
+        let base_point = if config.is_loupe_center {
+            Point::new(-offset.x, -offset.y)
+        } else {
+            Point::new(-offset.x + offset.x / scale, -offset.y + offset.y / scale)
+        };
         let speed = config.effective_speed();
         let dx = (self.cursor.x - self.anchor.x) * speed;
         let dy = (self.cursor.y - self.anchor.y) * speed;
-        // NeeView rounds loupe translation to whole pixels for crisp sampling.
-        let translation = Point::new(
-            (self.base_point.x - dx).round_ties_even(),
-            (self.base_point.y - dy).round_ties_even(),
-        );
-        let centre = viewport.center();
+        // Keep full floating-point precision before scaling so high magnifications
+        // (e.g. ×10–×20) do not amplify pre-scale rounding error at the anchor.
+        let translation = Point::new(base_point.x - dx, base_point.y - dy);
+        if !translation.x.is_finite() || !translation.y.is_finite() {
+            return None;
+        }
         let map = Affine::translate(-centre.x + translation.x, -centre.y + translation.y)
             .then(Affine::scale(scale, scale))
             .then(Affine::translate(centre.x, centre.y));
+        if !is_finite_affine(map) || !is_positive_finite(map.mean_scale()) {
+            return None;
+        }
         Some(LoupeTransform {
             scale,
             translation,
@@ -511,6 +555,15 @@ fn is_non_negative_finite(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }
 
+fn is_finite_affine(map: Affine) -> bool {
+    map.a.is_finite()
+        && map.b.is_finite()
+        && map.c.is_finite()
+        && map.d.is_finite()
+        && map.e.is_finite()
+        && map.f.is_finite()
+}
+
 fn positive_or(value: f64, fallback: f64) -> f64 {
     if is_positive_finite(value) {
         value
@@ -530,11 +583,7 @@ fn finite_point_or(point: Point, fallback: Point) -> Point {
 /// Rounds to 5 decimal places as NeeView's `AppMath.Round` does, avoiding
 /// binary floating-point drift across fractional `ScaleStep` increments.
 fn round_scale(value: f64) -> f64 {
-    if value.is_finite() && value.abs() < 1e11 {
-        (value * 100_000.0).round_ties_even() / 100_000.0
-    } else {
-        value
-    }
+    (value * 100_000.0).round_ties_even() / 100_000.0
 }
 
 #[cfg(test)]
@@ -576,7 +625,16 @@ mod tests {
 
     #[test]
     fn validation_rejects_nan_inf_zero_and_negative_bounds() {
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for bad in [
+            0.0,
+            -1.0,
+            0.5,
+            20.5,
+            1e200,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
             assert_eq!(
                 LoupeConfig {
                     minimum_scale: bad,
@@ -601,6 +659,48 @@ mod tests {
                 .validate(),
                 Err(LoupeConfigError::InvalidDefaultScale)
             );
+        }
+        // Inverted bounds (min > max) and default outside [min, max] are rejected.
+        assert_eq!(
+            LoupeConfig {
+                minimum_scale: 8.0,
+                maximum_scale: 2.0,
+                default_scale: 5.0,
+                ..LoupeConfig::default()
+            }
+            .validate(),
+            Err(LoupeConfigError::InvertedScaleBounds)
+        );
+        assert_eq!(
+            LoupeConfig {
+                minimum_scale: 4.0,
+                default_scale: 2.0,
+                maximum_scale: 8.0,
+                ..LoupeConfig::default()
+            }
+            .validate(),
+            Err(LoupeConfigError::InvalidDefaultScale)
+        );
+        assert_eq!(
+            LoupeConfig {
+                minimum_scale: 1.0,
+                default_scale: 12.0,
+                maximum_scale: 10.0,
+                ..LoupeConfig::default()
+            }
+            .validate(),
+            Err(LoupeConfigError::InvalidDefaultScale)
+        );
+        for bad in [
+            0.0,
+            -1.0,
+            0.05,
+            5.1,
+            1e200,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
             assert_eq!(
                 LoupeConfig {
                     scale_step: bad,
@@ -609,6 +709,17 @@ mod tests {
                 .validate(),
                 Err(LoupeConfigError::InvalidScaleStep)
             );
+        }
+        for bad in [
+            0.0,
+            -1.0,
+            50.0,
+            2_001.0,
+            1e200,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
             assert_eq!(
                 LoupeConfig {
                     long_button_down_time_ms: bad,
@@ -618,16 +729,25 @@ mod tests {
                 Err(LoupeConfigError::InvalidLongButtonDownTime)
             );
         }
-        // Speed allows 0.0 (frozen pan) but rejects negative/NaN/Inf.
-        assert_eq!(
-            LoupeConfig {
-                speed: 0.0,
-                ..LoupeConfig::default()
-            }
-            .validate(),
-            Ok(())
-        );
-        for bad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        // Speed allows 0.0..=10.0 (0.0 freezes pan) and rejects out-of-range/NaN/Inf.
+        for ok in [0.0, 10.0] {
+            assert_eq!(
+                LoupeConfig {
+                    speed: ok,
+                    ..LoupeConfig::default()
+                }
+                .validate(),
+                Ok(())
+            );
+        }
+        for bad in [
+            -0.1,
+            10.1,
+            1e200,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
             assert_eq!(
                 LoupeConfig {
                     speed: bad,
@@ -659,10 +779,18 @@ mod tests {
         assert_eq!(broken.long_button_down_duration(), Duration::from_secs(1));
 
         let huge = LoupeConfig {
+            default_scale: 1e200,
+            maximum_scale: 1e200,
+            scale_step: 1e200,
+            speed: 1e200,
             long_button_down_time_ms: f64::MAX,
             ..LoupeConfig::default()
         };
-        assert_eq!(huge.long_button_down_duration(), Duration::from_secs(3600));
+        assert_eq!(huge.scale_bounds(), (1.0, MAX_SCALE));
+        assert_eq!(huge.clamped_default_scale(), MAX_SCALE);
+        assert_eq!(huge.effective_scale_step(), MAX_SCALE_STEP);
+        assert_eq!(huge.effective_speed(), MAX_SPEED);
+        assert_eq!(huge.long_button_down_duration(), Duration::from_secs(2));
     }
 
     #[test]
@@ -672,7 +800,7 @@ mod tests {
         // Default (is_loupe_center = false): point under cursor stays under cursor.
         let config = LoupeConfig::default();
         let mut loupe = LoupeState::new(&config);
-        loupe.enter(&config, LoupeActivation::Hold, cursor, VIEWPORT, 1.0);
+        loupe.enter(&config, LoupeActivation::Hold, cursor, VIEWPORT);
         let transform = loupe.transform(&config, VIEWPORT, 1.0).unwrap();
         let mapped = transform.map.apply(cursor);
         assert!(
@@ -694,11 +822,121 @@ mod tests {
             ..config
         };
         let mut loupe = LoupeState::new(&centered);
-        loupe.enter(&centered, LoupeActivation::Toggle, cursor, VIEWPORT, 1.0);
+        loupe.enter(&centered, LoupeActivation::Toggle, cursor, VIEWPORT);
         let transform = loupe.transform(&centered, VIEWPORT, 1.0).unwrap();
         let mapped = transform.map.apply(cursor);
         assert!(close(mapped.x, VIEWPORT.center().x));
         assert!(close(mapped.y, VIEWPORT.center().y));
+    }
+
+    #[test]
+    fn anchor_stays_exact_at_high_magnification_without_rounding_drift() {
+        let cursor = Point::new(333.3, 217.7);
+        for scale in [10.0, 20.0] {
+            let config = LoupeConfig {
+                default_scale: scale,
+                maximum_scale: MAX_SCALE,
+                is_loupe_center: false,
+                ..LoupeConfig::default()
+            };
+            let mut loupe = LoupeState::new(&config);
+            loupe.enter(&config, LoupeActivation::Toggle, cursor, VIEWPORT);
+            let transform = loupe.transform(&config, VIEWPORT, 1.0).unwrap();
+            let mapped = transform.map.apply(cursor);
+            assert!(
+                (mapped.x - cursor.x).abs() < 1e-3,
+                "scale={scale}: mapped.x={} cursor.x={}",
+                mapped.x,
+                cursor.x
+            );
+            assert!(
+                (mapped.y - cursor.y).abs() < 1e-3,
+                "scale={scale}: mapped.y={} cursor.y={}",
+                mapped.y,
+                cursor.y
+            );
+        }
+    }
+
+    #[test]
+    fn viewport_resize_or_panel_shift_keeps_anchor_stationary() {
+        let anchor = Point::new(310.5, 240.25);
+        let resized = Rect::new(0.0, 0.0, 740.0, 800.0);
+
+        // Uncentered: anchor stays pinned at the exact same device point across
+        // viewport resizes or side-panel toggles (no (1 - scale) * delta_c jump).
+        let config = LoupeConfig {
+            default_scale: 4.0,
+            is_loupe_center: false,
+            ..LoupeConfig::default()
+        };
+        let mut loupe = LoupeState::new(&config);
+        loupe.enter(&config, LoupeActivation::Toggle, anchor, VIEWPORT);
+        let before = loupe.transform(&config, VIEWPORT, 1.0).unwrap();
+        let after = loupe.transform(&config, resized, 1.0).unwrap();
+        let mapped_before = before.map.apply(anchor);
+        let mapped_after = after.map.apply(anchor);
+        assert!(close(mapped_before.x, anchor.x));
+        assert!(close(mapped_before.y, anchor.y));
+        assert!(close(mapped_after.x, anchor.x));
+        assert!(close(mapped_after.y, anchor.y));
+
+        // Centered: anchor follows the live viewport centre cleanly.
+        let centered = LoupeConfig {
+            is_loupe_center: true,
+            ..config
+        };
+        let mut loupe = LoupeState::new(&centered);
+        loupe.enter(&centered, LoupeActivation::Toggle, anchor, VIEWPORT);
+        let after_centered = loupe.transform(&centered, resized, 1.0).unwrap();
+        let mapped_center = after_centered.map.apply(anchor);
+        assert!(close(mapped_center.x, resized.center().x));
+        assert!(close(mapped_center.y, resized.center().y));
+    }
+
+    #[test]
+    fn transform_rejects_overflowing_or_non_finite_scale_without_panicking_pyramid() {
+        let original = LoupeConfig {
+            is_base_on_original: true,
+            ..LoupeConfig::default()
+        };
+        let mut loupe = LoupeState::new(&original);
+        loupe.enter(
+            &original,
+            LoupeActivation::Toggle,
+            VIEWPORT.center(),
+            VIEWPORT,
+        );
+
+        // Zero, negative, NaN, infinite, subnormal, and mean_scale-overflowing
+        // base_display_scale values return None instead of producing an inf affine.
+        for bad_base in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-308, 1e-200] {
+            assert_eq!(
+                loupe.transform(&original, VIEWPORT, bad_base),
+                None,
+                "base_display_scale={bad_base} must not produce a transform"
+            );
+        }
+
+        // Unvalidated huge struct values clamp to MAX_SCALE and never panic Pyramid::select_level.
+        let huge = LoupeConfig {
+            default_scale: 1e200,
+            maximum_scale: 1e200,
+            ..LoupeConfig::default()
+        };
+        let mut huge_loupe = LoupeState::new(&huge);
+        huge_loupe.enter(&huge, LoupeActivation::Hold, VIEWPORT.center(), VIEWPORT);
+        let t = huge_loupe.transform(&huge, VIEWPORT, 1.0).unwrap();
+        assert_eq!(t.scale, MAX_SCALE);
+        let pyramid = Pyramid::new(4000, 3200, TileGrid::new(512, 2));
+        let view = View {
+            source_to_device: t.map,
+            viewport: VIEWPORT,
+        };
+        assert_eq!(
+            pyramid.select_level(view.source_per_device(), None, 0.15),
+            0
+        );
     }
 
     #[test]
@@ -709,7 +947,7 @@ mod tests {
         };
         let mut loupe = LoupeState::new(&config);
         let start = VIEWPORT.center();
-        loupe.enter(&config, LoupeActivation::Hold, start, VIEWPORT, 1.0);
+        loupe.enter(&config, LoupeActivation::Hold, start, VIEWPORT);
         assert!(loupe.is_hold());
         assert!(
             !loupe.move_pointer(start),
@@ -756,7 +994,6 @@ mod tests {
             LoupeActivation::Toggle,
             VIEWPORT.center(),
             VIEWPORT,
-            1.0,
         );
         assert_eq!(loupe.format_indicator(), "×2.0");
         assert!(loupe.scale_by_notches(&config, 1));
@@ -787,7 +1024,6 @@ mod tests {
             LoupeActivation::Toggle,
             VIEWPORT.center(),
             VIEWPORT,
-            0.5,
         );
         // Relative to viewport: ×2.0 applies 2.0x over the current 0.5x view (= 1.0x original).
         assert_eq!(loupe.fixed_scale(&relative, 0.5), 2.0);
@@ -815,7 +1051,6 @@ mod tests {
             LoupeActivation::Toggle,
             VIEWPORT.center(),
             VIEWPORT,
-            1.0,
         );
         assert!(loupe.should_show_indicator(&config));
         assert!(loupe.scale_up(&config, 2));
@@ -832,7 +1067,6 @@ mod tests {
             LoupeActivation::Toggle,
             VIEWPORT.center(),
             VIEWPORT,
-            1.0,
         );
         assert_eq!(loupe.scale(), 4.0);
 
@@ -852,7 +1086,6 @@ mod tests {
             LoupeActivation::Toggle,
             VIEWPORT.center(),
             VIEWPORT,
-            1.0,
         );
         assert_eq!(loupe.scale(), 2.0);
 
@@ -906,13 +1139,7 @@ mod tests {
             ..LoupeConfig::default()
         };
         let mut loupe = LoupeState::new(&config);
-        loupe.enter(
-            &config,
-            LoupeActivation::Hold,
-            VIEWPORT.center(),
-            VIEWPORT,
-            fitted.scale,
-        );
+        loupe.enter(&config, LoupeActivation::Hold, VIEWPORT.center(), VIEWPORT);
         let loupe_transform = loupe.transform(&config, VIEWPORT, fitted.scale).unwrap();
         let magnified = loupe_transform.apply_to_fitted(fitted);
         assert!(close(magnified.scale, 1.0));

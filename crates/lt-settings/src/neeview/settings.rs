@@ -201,34 +201,49 @@ impl StagedSettings {
 
     /// The `Loupe` section as native settings.
     ///
-    /// Missing keys take NeeView 46.3's defaults. Positive scale values and
-    /// non-negative speed values are rounded to five places as upstream's
-    /// setters round them; non-positive or non-finite values fall back to
-    /// their defaults.
+    /// Missing keys take NeeView 46.3's defaults. Numeric values are rounded to
+    /// five places as upstream's setters round them and clamped into the native
+    /// schema bounds (`MinimumScale <= DefaultScale <= MaximumScale`), with
+    /// non-finite or non-positive values falling back to their defaults.
     #[must_use]
     pub fn loupe(&self) -> LoupeSettings {
+        use lt_core::loupe::{
+            MAX_SCALE, MAX_SCALE_STEP, MAX_SPEED, MIN_SCALE, MIN_SCALE_STEP, MIN_SPEED,
+        };
+
         let default = LoupeSettings::default();
         let at = |name: &str| format!("Loupe.{name}");
         let round = |v: f64| (v * 1e5).round_ties_even() / 1e5;
-        let positive = |key: &str, fallback: f64| {
+        let positive = |key: &str, min: f64, max: f64, fallback: f64| {
             self.values
                 .get(&at(key))
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .map_or(fallback, round)
+                .map_or(fallback, |v| round(v.clamp(min, max)))
         };
+        let minimum_scale = positive("MinimumScale", MIN_SCALE, MAX_SCALE, default.minimum_scale);
+        let maximum_scale = positive("MaximumScale", MIN_SCALE, MAX_SCALE, default.maximum_scale)
+            .max(minimum_scale);
+        let default_scale = positive("DefaultScale", MIN_SCALE, MAX_SCALE, default.default_scale)
+            .clamp(minimum_scale, maximum_scale);
+        let scale_step = positive(
+            "ScaleStep",
+            MIN_SCALE_STEP,
+            MAX_SCALE_STEP,
+            default.scale_step,
+        );
         let speed = self
             .values
             .get(&at("Speed"))
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .map_or(default.speed, round);
+            .map_or(default.speed, |v| round(v.clamp(MIN_SPEED, MAX_SPEED)));
         LoupeSettings {
             is_loupe_center: self.flag(&at("IsLoupeCenter"), default.is_loupe_center),
-            minimum_scale: positive("MinimumScale", default.minimum_scale),
-            maximum_scale: positive("MaximumScale", default.maximum_scale),
-            default_scale: positive("DefaultScale", default.default_scale),
-            scale_step: positive("ScaleStep", default.scale_step),
+            minimum_scale,
+            maximum_scale,
+            default_scale,
+            scale_step,
             is_reset_by_restart: self.flag(&at("IsResetByRestart"), default.is_reset_by_restart),
             is_reset_by_page_changed: self.flag(
                 &at("IsResetByPageChanged"),
@@ -254,6 +269,8 @@ impl StagedSettings {
     /// unexpectedly.
     #[must_use]
     pub fn mouse(&self) -> MouseSettings {
+        use lt_core::loupe::{MAX_LONG_BUTTON_DOWN_TIME_SECS, MIN_LONG_BUTTON_DOWN_TIME_SECS};
+
         let default = MouseSettings::default();
         let long_button_down_mode = match self.name("Mouse.LongButtonDownMode") {
             Some("Loupe") => LongButtonDownMode::Loupe,
@@ -266,7 +283,11 @@ impl StagedSettings {
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v > 0.0)
             .map_or(default.long_button_down_time, |v| {
-                (v * 1e5).round_ties_even() / 1e5
+                let clamped = v.clamp(
+                    MIN_LONG_BUTTON_DOWN_TIME_SECS,
+                    MAX_LONG_BUTTON_DOWN_TIME_SECS,
+                );
+                (clamped * 1e5).round_ties_even() / 1e5
             });
         MouseSettings {
             long_button_down_mode,
@@ -611,9 +632,23 @@ mod tests {
             staged.mouse().long_button_down_mode,
             LongButtonDownMode::Loupe
         );
-        assert_eq!(
-            staged.mouse().long_button_down_time,
-            MouseSettings::default().long_button_down_time
-        );
+        // Out-of-range or inverted upstream values clamp cleanly into valid native bounds.
+        staged
+            .values
+            .insert("Loupe.MinimumScale".into(), json!(8.0));
+        staged
+            .values
+            .insert("Loupe.MaximumScale".into(), json!(2.0));
+        staged
+            .values
+            .insert("Loupe.DefaultScale".into(), json!(1e200));
+        staged
+            .values
+            .insert("Mouse.LongButtonDownTime".into(), json!(5.0));
+        let clamped_loupe = staged.loupe();
+        assert_eq!(clamped_loupe.minimum_scale, 8.0);
+        assert_eq!(clamped_loupe.maximum_scale, 8.0);
+        assert_eq!(clamped_loupe.default_scale, 8.0);
+        assert_eq!(staged.mouse().long_button_down_time, 2.0);
     }
 }

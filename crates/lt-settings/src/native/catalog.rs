@@ -1032,7 +1032,7 @@ static SETTINGS: &[Setting] = &[
             min: 0.1,
             max: 5.0,
             step: 0.1,
-            unit: Unit::Magnification,
+            unit: Unit::Ratio,
         }),
     ),
     setting(

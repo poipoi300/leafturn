@@ -520,17 +520,22 @@ fn validate_slider(values: &SliderValues) -> Result<(), SettingIssue> {
 }
 
 fn validate_loupe(values: &LoupeValues) -> Result<(), SettingIssue> {
-    let positive = |v: f64| v.is_finite() && v > 0.0;
-    let reason = if !positive(values.minimum_scale) {
-        "MinimumScale must be finite and positive"
-    } else if !positive(values.maximum_scale) {
-        "MaximumScale must be finite and positive"
-    } else if !positive(values.default_scale) {
-        "DefaultScale must be finite and positive"
-    } else if !positive(values.scale_step) {
-        "ScaleStep must be finite and positive"
-    } else if !(values.speed.is_finite() && values.speed >= 0.0) {
-        "Speed must be finite and non-negative"
+    use lt_core::loupe::{
+        MAX_SCALE, MAX_SCALE_STEP, MAX_SPEED, MIN_SCALE, MIN_SCALE_STEP, MIN_SPEED,
+    };
+
+    let reason = if !(MIN_SCALE..=MAX_SCALE).contains(&values.minimum_scale) {
+        "MinimumScale must be between 1 and 20"
+    } else if !(MIN_SCALE..=MAX_SCALE).contains(&values.maximum_scale) {
+        "MaximumScale must be between 1 and 20"
+    } else if values.minimum_scale > values.maximum_scale {
+        "MinimumScale must not exceed MaximumScale"
+    } else if !(values.minimum_scale..=values.maximum_scale).contains(&values.default_scale) {
+        "DefaultScale must be between MinimumScale and MaximumScale"
+    } else if !(MIN_SCALE_STEP..=MAX_SCALE_STEP).contains(&values.scale_step) {
+        "ScaleStep must be between 0.1 and 5"
+    } else if !(MIN_SPEED..=MAX_SPEED).contains(&values.speed) {
+        "Speed must be between 0 and 10"
     } else {
         return Ok(());
     };
@@ -541,12 +546,16 @@ fn validate_loupe(values: &LoupeValues) -> Result<(), SettingIssue> {
 }
 
 fn validate_mouse(values: &MouseValues) -> Result<(), SettingIssue> {
-    if values.long_button_down_time.is_finite() && values.long_button_down_time > 0.0 {
+    use lt_core::loupe::{MAX_LONG_BUTTON_DOWN_TIME_SECS, MIN_LONG_BUTTON_DOWN_TIME_SECS};
+
+    if (MIN_LONG_BUTTON_DOWN_TIME_SECS..=MAX_LONG_BUTTON_DOWN_TIME_SECS)
+        .contains(&values.long_button_down_time)
+    {
         return Ok(());
     }
     Err(SettingIssue::InvalidValue {
         table: MOUSE,
-        reason: "LongButtonDownTime must be finite and positive".into(),
+        reason: "LongButtonDownTime must be between 0.1 and 2".into(),
     })
 }
 

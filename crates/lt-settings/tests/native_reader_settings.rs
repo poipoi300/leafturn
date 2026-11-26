@@ -1007,8 +1007,44 @@ fn native_loupe_and_mouse_settings_are_sparse_and_validate_bounds() {
         (
             "Loupe",
             "neeview-46.3-loupe-config",
+            "DefaultScale = 1e200\nMaximumScale = 1e200\n",
+            "MaximumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
             "MinimumScale = -1.0\n",
             "MinimumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = 0.5\n",
+            "MinimumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = 8.0\nMaximumScale = 2.0\n",
+            "MinimumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = 4.0\nDefaultScale = 2.0\nMaximumScale = 8.0\n",
+            "DefaultScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "DefaultScale = 12.0\n",
+            "DefaultScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MaximumScale = 25.0\n",
+            "MaximumScale",
         ),
         (
             "Loupe",
@@ -1025,13 +1061,43 @@ fn native_loupe_and_mouse_settings_are_sparse_and_validate_bounds() {
         (
             "Loupe",
             "neeview-46.3-loupe-config",
+            "ScaleStep = 0.05\n",
+            "ScaleStep",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "ScaleStep = 6.0\n",
+            "ScaleStep",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
             "Speed = -0.1\n",
+            "Speed",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "Speed = 10.5\n",
             "Speed",
         ),
         (
             "Mouse",
             "neeview-46.3-mouse-config",
             "LongButtonDownTime = 0.0\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = 0.05\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = 2.5\n",
             "LongButtonDownTime",
         ),
         (

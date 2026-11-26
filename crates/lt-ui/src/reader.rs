@@ -2016,6 +2016,26 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// Viewport area available to pages, excluding top toolbar, docked side
+    /// panels, page slider, and docked filmstrip, in device pixels.
+    pub(super) fn viewport_rect(&self, window: &Window) -> Rect {
+        let page_list_width = if self.page_list.open {
+            page_list::WIDTH
+        } else {
+            0.0
+        };
+        let panel_width = page_list_width + self.history.width();
+        let chrome_bottom = self.page_slider.height() + self.filmstrip.docked_height();
+        let size = window.viewport_size();
+        let scale = f64::from(window.scale_factor());
+        Rect::new(
+            0.0,
+            f64::from(TOOLBAR_HEIGHT) * scale,
+            f64::from((f32::from(size.width) - panel_width).max(0.0)) * scale,
+            f64::from((f32::from(size.height) - chrome_bottom).max(TOOLBAR_HEIGHT)) * scale,
+        )
+    }
+
     fn transition(&self, cx: &Context<Self>) -> std::time::Duration {
         self.appearance.theme.transition(cx.reduce_motion())
     }
@@ -2107,12 +2127,7 @@ impl Render for ReaderView {
         }
         let size = window.viewport_size();
         let scale = f64::from(window.scale_factor());
-        let viewport = Rect::new(
-            0.0,
-            f64::from(TOOLBAR_HEIGHT) * scale,
-            f64::from(f32::from(size.width) - panel_width) * scale,
-            f64::from(f32::from(size.height) - chrome_bottom) * scale,
-        );
+        let viewport = self.viewport_rect(window);
         let mode = self.sizing.selection.mode();
         let native_pixels = mode == StretchMode::ActualSize;
         let pixel_exact = native_pixels && self.sizing.base_scale == 1.0;
@@ -2186,12 +2201,18 @@ impl Render for ReaderView {
             let map = self
                 .transforms
                 .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
-            let base_display_scale = if left.is_some() {
-                left_fit.scale
-            } else {
-                right_fit.map_or(left_fit.scale, |fitted| fitted.scale)
+            let main_page = match self.transforms.book.read_order {
+                ReadOrder::RightToLeft => right
+                    .zip(right_fit)
+                    .or_else(|| left.map(|geometry| (geometry, left_fit))),
+                ReadOrder::LeftToRight => left
+                    .map(|geometry| (geometry, left_fit))
+                    .or_else(|| right.zip(right_fit)),
             };
-            self.loupe.record_layout(canvas, base_display_scale);
+            let base_display_scale = main_page.map_or(left_fit.scale, |(geometry, fitted)| {
+                geometry.placed(fitted, false).source_to_device.mean_scale()
+            });
+            self.loupe.record_layout(canvas);
             let loupe = self.loupe.transform(canvas, base_display_scale);
             // Without a rotation or flip a pan only moves the destinations,
             // and a zoom leaves no page at its native size.

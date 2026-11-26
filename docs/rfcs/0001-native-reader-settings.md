@@ -370,11 +370,12 @@ tables, keeping version 1 files readable. `Loupe` stores NeeView 46.3's twelve
 `LoupeConfig` keys (`IsLoupeCenter`, `MinimumScale`, `MaximumScale`,
 `DefaultScale`, `ScaleStep`, `IsResetByRestart`, `IsResetByPageChanged`,
 `IsWheelScalingEnabled`, `Speed`, `IsEscapeKeyEnabled`, `IsVisibleLoupeInfo`,
-`IsBaseOnOriginal`), with `MinimumScale`, `MaximumScale`, `DefaultScale` and
-`ScaleStep` validated finite and positive and `Speed` validated finite and
-non-negative. `Mouse` stores `LongButtonDownMode` (`None` or `Loupe`, default
-`Loupe`; upstream's `AutoScroll` and `Repeat` are rejected in `settings.toml`
-until implemented and staged as `None` on import) and `LongButtonDownTime`
-(finite positive seconds, default `1.0`). Both tables write sparsely, appear on
-the settings window's Loupe page and apply live to every open reader. See
+`IsBaseOnOriginal`), with `MinimumScale`, `MaximumScale` and `DefaultScale`
+validated within `1.0..=20.0` and ordered (`MinimumScale <= DefaultScale <=
+MaximumScale`), `ScaleStep` within `0.1..=5.0`, and `Speed` within `0.0..=10.0`.
+`Mouse` stores `LongButtonDownMode` (`None` or `Loupe`, default `Loupe`;
+upstream's `AutoScroll` and `Repeat` are rejected in `settings.toml` until
+implemented and staged as `None` on import) and `LongButtonDownTime` (finite
+seconds within `0.1..=2.0`, default `1.0`). Both tables write sparsely, appear
+on the settings window's Loupe page and apply live to every open reader. See
 [RFC 0150](0150-loupe-mode.md).
