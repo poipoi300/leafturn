@@ -21,13 +21,14 @@ use lt_core::{
     },
     reading::Turn,
 };
-use lt_format_api::{EntryKind, Frame, Limit, MediaClass, ProviderError, Session};
+use lt_format_api::{EntryKind, FormatProvider, Frame, Limit, MediaClass, ProviderError, Session};
 use lt_provider_zip::{NameEncoding, ZipError, ZipIndex, ZipProvider};
 use lt_source::{FolderSnapshot, SnapshotError};
 use regex::{RegexSet, RegexSetBuilder};
 
 pub use lt_source::{FolderLimits, FolderRecursion};
 use zip::ZipBook;
+pub(crate) use zip::ZipIndexing;
 pub use zip::ZipOptions;
 
 mod decode;
@@ -345,6 +346,7 @@ impl Book {
         }
         let zip_names = archives.zip_names;
         let zip_medium = archives.zip_medium.clone();
+        let zip_indexing = archives.zip_indexing.clone().unwrap_or_default();
         // Each provider attempt reads through its own `ArcFile`; the latest is
         // the attempt whose failure is being judged.
         let latest = Mutex::new(Arc::new(BlockedAt::default()));
@@ -365,6 +367,7 @@ impl Book {
                         Arc::clone(&source),
                         policy,
                         zip_medium.clone(),
+                        zip_indexing.clone(),
                         &stills,
                     )
                     .map_err(OpenAttempt::Terminal)?;
@@ -415,6 +418,7 @@ impl Book {
             &mut **session.lock().unwrap(),
             &stills,
             &FolderOptions::default().exclusions,
+            Names::Provider,
         )
         // The session keeps reading through the attempt that opened it; a
         // blocked read while listing is as recoverable as one while opening.
@@ -481,6 +485,70 @@ impl Book {
             .register_zip(options)
             .expect("registry starts empty");
         Self::open(path, &mut archives, stills)
+    }
+
+    /// Opens a ZIP whose central directory is missing, truncated or lying by
+    /// streaming its local headers through `recovery`, a provider the caller
+    /// starts for this purpose: the archive worker's `--zip-recovery` mode.
+    ///
+    /// Recovery is never chosen on the reader's own: [`Self::open`] and
+    /// [`Self::open_zip`] fail on such an archive. Recovered entries keep the
+    /// worker's member, size and confinement limits, and their names are
+    /// untrusted: an entry whose name is absolute, carries a drive or stream
+    /// prefix, climbs out with `..` or holds NUL is left out, as is one whose
+    /// declared size no page decode would accept.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem, open or list failure, `Unsupported` if
+    /// `recovery` does not claim the bytes, or [`BookError::Empty`] when no
+    /// safe image entry was recovered.
+    pub fn recover_zip(
+        path: &Path,
+        recovery: &mut dyn FormatProvider,
+        stills: Registry,
+    ) -> Result<Self, BookError> {
+        let path = path.canonicalize()?;
+        let source = Arc::new(FileSource::open(&path)?);
+        let root = RootLocator {
+            path,
+            stamp: source.stamp(),
+        };
+        let mut head = vec![0; lt_format_api::MAX_PROBE_HEAD];
+        let read = lt_format_api::ByteSource::read_at(&*source, 0, &mut head)
+            .map_err(ProviderError::from)?;
+        head.truncate(read);
+        let name = root.path.file_name().and_then(OsStr::to_str);
+        if recovery.probe(&head, name)?.score == 0 {
+            return Err(ProviderError::Unsupported.into());
+        }
+        let identity: Arc<str> =
+            format!("{}@{}", recovery.info().id, recovery.info().version).into();
+        let session = recovery.open(Box::new(ArcFile::plain(Arc::clone(&source))))?;
+        let session = Arc::new(Mutex::new(session));
+        let pages = list_pages(
+            &mut **session.lock().expect("session lock"),
+            &stills,
+            &FolderOptions::default().exclusions,
+            Names::Untrusted,
+        )?;
+        if source.current_stamp()? != root.stamp {
+            return Err(BookError::Changed);
+        }
+        if pages.is_empty() {
+            return Err(BookError::Empty);
+        }
+        Ok(Self::from_parts(
+            root,
+            Contents::Archive {
+                session,
+                source,
+                provider: identity,
+            },
+            stills,
+            pages,
+            PageOrdering::Entry,
+        ))
     }
 
     fn from_zip(
@@ -596,6 +664,7 @@ impl Book {
             source,
             current.policy(),
             current.medium().cloned(),
+            current.indexing(),
             &self.stills,
         )?;
         let generation = PageGeneration::fresh();
@@ -655,7 +724,7 @@ impl Book {
             return;
         }
         if let Contents::Zip(zip) = &self.contents {
-            zip.sort(&mut self.order, sorting);
+            zip.sort(&mut self.order, sorting, &self.stills, self.generation);
         } else {
             sort_pages(&self.pages, &mut self.order, sorting);
         }
@@ -939,10 +1008,38 @@ fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
     .then_with(|| compare_parts(left, right))
 }
 
+/// How far a listing trusts the member names a provider reports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// Names from a provider reading a sound archive, kept as labels.
+    Provider,
+    /// Names recovered from a damaged archive: unsafe paths are left out.
+    Untrusted,
+}
+
+/// Whether a recovered member name stays inside the book and shows as what
+/// it is: relative, without a drive or stream prefix, NUL or other control
+/// characters, bidirectional overrides, or a component that some systems
+/// read as `..` (dots, with trailing dots or spaces).
+fn is_contained(name: &str) -> bool {
+    let climbs = |part: &str| part.contains("..") && part.trim_end_matches(['.', ' ']).is_empty();
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    !name.is_empty()
+        && !name.starts_with(['/', '\\'])
+        && !name.chars().any(hidden)
+        && name
+            .split(['/', '\\'])
+            .all(|part| !climbs(part) && !part.contains(':'))
+}
+
 fn list_pages(
     archive: &mut dyn Session,
     stills: &Registry,
     exclusions: &RegexSet,
+    trust: Names,
 ) -> Result<Vec<Page>, ProviderError> {
     let mut cursor = 0;
     let mut entries = 0;
@@ -981,6 +1078,14 @@ fn list_pages(
                 .unwrap_or(encoding_rs::UTF_8);
             let name = encoding.decode_without_bom_handling(&raw_name).0;
             let name = name.trim_end();
+            if trust == Names::Untrusted
+                && (!is_contained(name)
+                    || entry
+                        .size
+                        .is_some_and(|size| size > u64::from(MEMBER_BYTES)))
+            {
+                continue;
+            }
             if !archive_image(stills, exclusions, name) {
                 continue;
             }

@@ -4910,6 +4910,8 @@ dependencies = [
  "lt-format-api",
  "lt-format-host",
  "lt-png",
+ "lt-provider-zip",
+ "tempfile",
 ]
 
 [[package]]
@@ -5139,6 +5141,8 @@ dependencies = [
  "flate2",
  "lt-format-api",
  "lt-source",
+ "memmap2",
+ "tempfile",
 ]
 
 [[package]]
