@@ -20,6 +20,14 @@ impl TestKey {
         }
     }
 
+    /// A key with its own ID, to share one with another key.
+    pub(crate) fn with_id(seed: u8, id: [u8; 8]) -> Self {
+        Self {
+            id,
+            ..Self::new(seed)
+        }
+    }
+
     /// The public key as `minisign.pub`'s second line spells it.
     pub(crate) fn public(&self) -> String {
         let mut bytes = b"Ed".to_vec();

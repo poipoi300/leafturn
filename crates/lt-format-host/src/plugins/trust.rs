@@ -5,8 +5,11 @@
 //! Only prehashed signatures (minisign 0.8 and later) verify; legacy ones
 //! are refused rather than checked over the raw bytes.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use minisign_verify::{Error as MinisignError, PublicKey, Signature};
 
+use super::discovery::MAX_SIGNATURE_BYTES;
 use super::manifest::PluginKind;
 
 /// How far Leafturn trusts a provider, stored with its approval.
@@ -153,6 +156,13 @@ fn read_key(text: &str) -> Result<(String, PublicKey), TrustError> {
         .map_err(|_| TrustError::Malformed(line.to_owned()))
 }
 
+/// The key ID and Ed25519 key of an encoded minisign public key, without the
+/// algorithm header, whose spelling (`Ed` or `ED`) names no other key.
+fn key_material(encoded: &str) -> Option<Vec<u8>> {
+    let bytes = STANDARD.decode(encoded).ok()?;
+    (bytes.len() == 42).then(|| bytes[2..].to_vec())
+}
+
 impl TrustStore {
     /// Trusts the application's bundled keys.
     ///
@@ -180,7 +190,11 @@ impl TrustStore {
             return Err(TrustError::Name);
         }
         let (encoded, key) = read_key(key)?;
-        if self.keys.iter().any(|known| known.encoded == encoded) {
+        let material = key_material(&encoded);
+        if self.keys.iter().any(|known| {
+            known.encoded == encoded
+                || material.is_some() && key_material(&known.encoded) == material
+        }) {
             return Err(TrustError::Duplicate(encoded));
         }
         self.keys.push(TrustedKey {
@@ -212,13 +226,20 @@ impl TrustStore {
         &self.keys
     }
 
-    /// Checks a minisign signature of exactly `bytes`.
+    /// Checks a minisign signature of exactly `bytes`. Keys may share a key
+    /// ID, so every key is tried before the signature is called invalid.
     #[must_use]
     pub fn verify(&self, bytes: &[u8], signature: &str) -> Verdict {
+        if signature.len() > usize::try_from(MAX_SIGNATURE_BYTES).unwrap_or(usize::MAX) {
+            return Verdict::Invalid(format!(
+                "the signature is larger than {MAX_SIGNATURE_BYTES} bytes"
+            ));
+        }
         let signature = match Signature::decode(signature) {
             Ok(signature) => signature,
             Err(error) => return Verdict::Invalid(format!("unreadable signature: {error}")),
         };
+        let mut failure = None;
         for key in &self.keys {
             match key.key.verify(bytes, &signature, false) {
                 Ok(()) => {
@@ -235,10 +256,12 @@ impl TrustStore {
                             .into(),
                     );
                 }
-                Err(error) => return Verdict::Invalid(error.to_string()),
+                Err(error) => {
+                    failure.get_or_insert_with(|| error.to_string());
+                }
             }
         }
-        Verdict::UnknownKey
+        failure.map_or(Verdict::UnknownKey, Verdict::Invalid)
     }
 }
 
@@ -331,6 +354,73 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
                 if name == "Example Co" && encoded == theirs.public()
         ));
         assert_eq!(store.keys().len(), 2);
+    }
+
+    #[test]
+    fn keys_sharing_a_key_id_are_all_tried() {
+        let (first, second, stranger) = (
+            TestKey::with_id(5, [9; 8]),
+            TestKey::with_id(6, [9; 8]),
+            TestKey::with_id(7, [9; 8]),
+        );
+        let mut store = TrustStore::default();
+        store
+            .add("First", &first.public(), KeyOrigin::Bundled)
+            .unwrap();
+        store
+            .add("Second", &second.public(), KeyOrigin::Pinned)
+            .unwrap();
+        let manifest = b"schema = 1\n";
+        for (key, name) in [(&first, "First"), (&second, "Second")] {
+            assert!(matches!(
+                store.verify(manifest, &key.sign(manifest)),
+                Verdict::Trusted { name: found, .. } if found == name
+            ));
+        }
+        // Wrong bytes, or a key nobody trusts: invalid, not unknown, since
+        // a trusted key's ID matched.
+        for signature in [second.sign(b"other"), stranger.sign(manifest)] {
+            assert_eq!(
+                store.verify(manifest, &signature),
+                Verdict::Invalid("The signature verification failed".into())
+            );
+        }
+        // A key ID no trusted key has stays unknown.
+        assert_eq!(
+            store.verify(manifest, &TestKey::new(8).sign(manifest)),
+            Verdict::UnknownKey
+        );
+    }
+
+    #[test]
+    fn one_key_is_never_trusted_twice_under_either_header_spelling() {
+        use base64::Engine as _;
+        let key = TestKey::new(10).public();
+        let mut bytes = STANDARD.decode(&key).unwrap();
+        bytes[1] = b'D';
+        let respelled = STANDARD.encode(&bytes);
+        assert_ne!(respelled, key);
+        let mut store = TrustStore::default();
+        store.add("one", &key, KeyOrigin::Pinned).unwrap();
+        assert_eq!(
+            store.add("two", &respelled, KeyOrigin::Pinned),
+            Err(TrustError::Duplicate(respelled))
+        );
+        assert_eq!(store.keys().len(), 1);
+    }
+
+    #[test]
+    fn a_signature_over_the_size_limit_is_refused_unread() {
+        let key = TestKey::new(11);
+        let store = TrustStore::bundled([("k", key.public().as_str())]).unwrap();
+        let big = "a".repeat(usize::try_from(MAX_SIGNATURE_BYTES).unwrap() + 1);
+        assert_eq!(
+            store.verify(b"x", &big),
+            Verdict::Invalid("the signature is larger than 4096 bytes".into())
+        );
+        let fine = key.sign(b"x");
+        assert!(fine.len() < 1024);
+        assert!(matches!(store.verify(b"x", &fine), Verdict::Trusted { .. }));
     }
 
     #[test]

@@ -435,6 +435,13 @@ pub(crate) mod tests {
             verify_index(b"{\"schema\": 1}", &key.sign(bytes), &trust, None),
             Err(IndexError::BadSignature(_))
         ));
+        let long = "a".repeat(usize::try_from(MAX_SIGNATURE_BYTES).unwrap() + 1);
+        assert_eq!(
+            verify_index(bytes, &long, &trust, None),
+            Err(IndexError::BadSignature(
+                "the signature is larger than 4096 bytes".into()
+            ))
+        );
         let huge = vec![b' '; MAX_INDEX_BYTES + 1];
         assert_eq!(
             verify_index(&huge, &key.sign(&huge), &trust, None),
