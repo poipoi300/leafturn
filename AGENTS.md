@@ -76,8 +76,8 @@ lints because page geometry and byte budgets cross integer widths. Other
 pedantic lints need a demonstrated benefit before becoming workspace policy.
 
 Open small PRs with the test evidence a reviewer can reproduce. Sign off commits
-for the DCO. A change to WIT, theme tokens, command IDs or the config schema
-requires a lightweight RFC under `docs/rfcs/`.
+for the DCO. A change to WIT, theme tokens, command IDs, the config schema or
+the script API requires a lightweight RFC under `docs/rfcs/`.
 
 ## Working rules from forge
 

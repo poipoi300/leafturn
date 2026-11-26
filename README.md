@@ -10,7 +10,7 @@ The [first reader build](docs/kill-test/README.md) opens CBZ and CBR comics on L
   [Leafturn project board](https://github.com/users/poipoi300/projects/2): the roadmap, milestones
   and open work.
 - `docs/rfcs/`: stable public contracts for command IDs, native settings, `library.sqlite`, theme
-  tokens and `keymap.toml`.
+  tokens, `keymap.toml` and Luau scripting.
 - `scripts/fetch-neeview-ref.sh` checks out the NeeView 46.3 behavioural source into
   `ref/NeeView` (git-ignored).
 
