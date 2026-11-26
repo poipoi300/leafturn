@@ -32,6 +32,14 @@ missing_docs = "warn"
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 
+[profile.release]
+# One codegen unit and whole-program LTO: a third smaller binary, and no
+# partitioning of a crate across units to keep deterministic. The seed in
+# .cargo/config.toml is what makes builds match; docs/reproducible-builds.md
+# has the measurements and the price (about 1.4x the build time).
+codegen-units = 1
+lto = "fat"
+
 [profile.dev]
 debug = "line-tables-only"
 
