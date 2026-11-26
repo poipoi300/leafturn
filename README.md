@@ -97,7 +97,9 @@ appearance with no transitions.
 
 Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace build also
 requires the libarchive development package (`libarchive-dev` on Debian and Ubuntu) for the
-separate archive worker. Run these commands from the repository root.
+separate archive worker. The isolated audio tests in `lt-format-host` start a private
+PipeWire graph, so install `pipewire` and `wireplumber` as well (the same names on
+Debian and Ubuntu). Run these commands from the repository root.
 
 ```sh
 rustup component add llvm-tools-preview
