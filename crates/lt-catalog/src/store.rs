@@ -512,8 +512,8 @@ impl Writer<'_> {
 
         let to = self.book(other)?.ok_or(StoreError::UnknownBook(other))?;
         let transaction = self.transaction.savepoint()?;
-        let from_wins_memory = from.memory.is_some()
-            && (to.memory.is_none() || from.remembered_at > to.remembered_at);
+        let from_wins_memory =
+            from.memory.is_some() && (to.memory.is_none() || from.remembered_at > to.remembered_at);
         if let Some(memory) = &from.memory
             && from_wins_memory
         {

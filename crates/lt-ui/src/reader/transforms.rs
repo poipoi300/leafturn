@@ -317,6 +317,9 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> (BookSetting, ViewTransform) {
         let id = window.window_handle().window_id().as_u64();
+        self.stop_slideshow_for_close();
+        self.clear_overlap_cue();
+        self.release_strip_pages(window, cx);
         self.transforms.compositor.clear(window);
         self.fade = None;
         self.clear_outgoing(window, cx);
@@ -345,6 +348,8 @@ impl ReaderView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.pause_slideshow_on_interaction(window, cx);
+        self.clear_overlap_cue();
         let transforms = &mut self.transforms;
         let Some((view, frame)) = transforms.centres else {
             return false;

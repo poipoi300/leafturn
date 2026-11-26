@@ -37,8 +37,14 @@ fn spread_shift_defaults_to_none_and_persists_across_reopen() {
         .unwrap();
     assert_eq!(catalog.spread_shift(id_a).unwrap(), Some(true));
     assert_eq!(catalog.spread_shift(id_b).unwrap(), Some(false));
-    assert_eq!(catalog.book(id_a).unwrap().unwrap().spread_shift, Some(true));
-    assert_eq!(catalog.book(id_b).unwrap().unwrap().spread_shift, Some(false));
+    assert_eq!(
+        catalog.book(id_a).unwrap().unwrap().spread_shift,
+        Some(true)
+    );
+    assert_eq!(
+        catalog.book(id_b).unwrap().unwrap().spread_shift,
+        Some(false)
+    );
     drop(catalog);
 
     // Reopen from disk: per-book spread.shift values survive intact.
@@ -73,7 +79,10 @@ fn spread_shift_survives_relink_and_journal_restarts_even_without_history() {
     // Clearing an unseen book creates no row.
     assert_eq!(handle.set_spread_shift(path.clone(), None).unwrap(), None);
     assert_eq!(
-        Catalog::open(&database).unwrap().find_native(&path).unwrap(),
+        Catalog::open(&database)
+            .unwrap()
+            .find_native(&path)
+            .unwrap(),
         None
     );
 

@@ -159,9 +159,7 @@ impl Slideshow {
     /// Delay until the next advance, or `None` when no timer should be armed.
     #[must_use]
     pub fn next_delay(&self) -> Option<Duration> {
-        self.is_playing()
-            .then(|| self.config.interval())
-            .flatten()
+        self.is_playing().then(|| self.config.interval()).flatten()
     }
 
     /// Monotonic token incremented on every state or interval transition so
@@ -179,7 +177,8 @@ impl Slideshow {
         if !config.is_valid() {
             return false;
         }
-        let interval_changed = self.config.interval_secs.to_bits() != config.interval_secs.to_bits();
+        let interval_changed =
+            self.config.interval_secs.to_bits() != config.interval_secs.to_bits();
         self.config = config;
         if self.is_playing() && interval_changed {
             self.generation = self.generation.wrapping_add(1);
@@ -331,10 +330,7 @@ mod tests {
             direction: SlideshowDirection::Backward,
             ..show.config()
         }));
-        assert_eq!(
-            show.tick(true, 3),
-            SlideshowAction::Advance(Turn::Previous)
-        );
+        assert_eq!(show.tick(true, 3), SlideshowAction::Advance(Turn::Previous));
         assert_eq!(show.tick(false, 3), SlideshowAction::WrapToLast);
 
         // Stop at end without loop.

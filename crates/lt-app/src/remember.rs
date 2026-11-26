@@ -66,6 +66,26 @@ impl Library {
         }
     }
 
+    /// The per-book `spread.shift` override persisted for `path`, if any.
+    pub fn spread_shift(&self, path: &Path) -> Option<bool> {
+        let path = path.canonicalize().ok()?;
+        match self.journal.handle().spread_shift(path) {
+            Ok(shifted) => shifted,
+            Err(error) => {
+                eprintln!("Could not read spread.shift — {error}");
+                None
+            }
+        }
+    }
+
+    /// Persists the per-book `spread.shift` override for `path`.
+    pub fn set_spread_shift(&self, path: &Path, shifted: Option<bool>) {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Err(error) = self.journal.handle().set_spread_shift(path, shifted) {
+            eprintln!("Could not save spread.shift — {error}");
+        }
+    }
+
     /// Whether the book rooted at `root` is bookmarked, for the command
     /// palette's checkmark. A library that cannot answer says no.
     pub fn is_bookmarked(&self, root: &Path) -> bool {

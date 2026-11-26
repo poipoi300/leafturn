@@ -44,6 +44,8 @@ pub(super) enum Owner {
     Background,
     Settings,
     Book,
+    Strip,
+    Slideshow,
     Palette,
     Window,
 }
@@ -55,12 +57,13 @@ impl Owner {
             ActualSize, CommandPalette, CycleStretch, FillWindow, FirstPage, FitToArea,
             FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical, FocusReader,
             Fullscreen, JumpPage, LastPage, MaximizeWindow, NextOnePage, NextPage, NextScrollPage,
-            OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage, PreviousPage,
-            PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight, SetBackground,
-            SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName,
-            ToggleDividePages, ToggleFilmstrip, ToggleHideFilmstrip, ToggleHistory, TogglePageList,
-            TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages,
-            ZoomIn, ZoomOut,
+            OpenSettings, PageLeft, PageRight, PanView, PauseSlideshow, PlaySlideshow,
+            PreviousOnePage, PreviousPage, PreviousScrollPage, RefitView, ResetView, RotateLeft,
+            RotateRight, SetBackground, SetFacingPages, SetReadOrder, SetSinglePage,
+            SetStripOrientation, SortPagesByEntry, SortPagesByName, ToggleDividePages,
+            ToggleFilmstrip, ToggleHideFilmstrip, ToggleHistory, TogglePageList, TogglePageMode,
+            TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleSlideshow, ToggleSpreadShift,
+            ToggleStripMode, ToggleStripOrientation, ToggleWidePages, ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -81,7 +84,9 @@ impl Owner {
             SetBackground => Self::Background,
             OpenSettings => Self::Settings,
             TogglePageMode | SetSinglePage | SetFacingPages | ToggleReadOrder | SetReadOrder
-            | ToggleWidePages | ToggleDividePages => Self::Book,
+            | ToggleWidePages | ToggleDividePages | ToggleSpreadShift => Self::Book,
+            ToggleStripMode | ToggleStripOrientation | SetStripOrientation => Self::Strip,
+            ToggleSlideshow | PlaySlideshow | PauseSlideshow => Self::Slideshow,
             CommandPalette => Self::Palette,
             Fullscreen | MaximizeWindow | FocusReader => Self::Window,
             _ => return None,
@@ -274,6 +279,8 @@ impl ReaderView {
             Owner::Background => self.dispatch_background(command, cx),
             Owner::Settings => self.dispatch_settings(command, window, cx),
             Owner::Book => self.dispatch_book(command, window, cx),
+            Owner::Strip => self.dispatch_strip(command, window, cx),
+            Owner::Slideshow => self.dispatch_slideshow(command, window, cx),
             Owner::Palette => self.dispatch_palette(command, window, cx),
             Owner::Window => self.dispatch_window(command, window, cx),
         }
@@ -286,6 +293,7 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.pause_slideshow_on_interaction(window, cx);
         let order = self.transforms.book.read_order;
         let (turn, unit) = match command.id() {
             CommandId::PreviousPage => (Turn::Previous, self.turn_unit),
@@ -315,12 +323,20 @@ impl ReaderView {
                 } else {
                     count.get() - 1
                 };
-                self.queue_navigation(Command::Jump(index, None), window, cx);
+                if self.strip.enabled {
+                    self.strip_jump_to(index, window, cx);
+                } else {
+                    self.queue_navigation(Command::Jump(index, None), window, cx);
+                }
                 return true;
             }
             _ => return false,
         };
-        self.queue_navigation(Command::Turn(turn, unit), window, cx);
+        if self.strip.enabled {
+            self.strip_step(turn, window, cx);
+        } else {
+            self.queue_navigation(Command::Turn(turn, unit), window, cx);
+        }
         true
     }
 
@@ -419,13 +435,22 @@ impl ReaderView {
         let setting = lt_platform::wheel_scroll_lines();
         let tilt_setting = lt_platform::wheel_scroll_chars();
         let modifiers = modifiers(event.modifiers);
+        let vertical = wheel_units(event.delta, setting);
+        let horizontal = tilt_units(event.delta, tilt_setting);
+        if self.strip.enabled
+            && scene.context == lt_input::Context::Viewer
+            && !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.meta
+            && self.strip_wheel(vertical, horizontal, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         let mut handled = false;
-        for (horizontal, units) in [
-            (false, wheel_units(event.delta, setting)),
-            (true, tilt_units(event.delta, tilt_setting)),
-        ] {
+        for (is_horizontal, units) in [(false, vertical), (true, horizontal)] {
             if units != 0.0 {
-                let outcome = self.input.wheel(scene, modifiers, horizontal, units);
+                let outcome = self.input.wheel(scene, modifiers, is_horizontal, units);
                 handled |= self.apply_input(outcome, window, cx);
             }
         }

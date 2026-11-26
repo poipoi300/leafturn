@@ -340,6 +340,9 @@ impl ReaderView {
             stretch: self.sizing.selection.mode(),
             flipped_horizontal: self.transforms.manual.flipped(FlipAxis::Horizontal),
             flipped_vertical: self.transforms.manual.flipped(FlipAxis::Vertical),
+            strip_mode: self.strip.enabled,
+            strip_orientation: self.strip.orientation,
+            slideshow_playing: self.slideshow.is_playing(),
             ..BookState::default()
         });
         let mut state = ReaderState {

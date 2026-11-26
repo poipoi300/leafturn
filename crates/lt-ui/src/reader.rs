@@ -38,6 +38,7 @@ pub(crate) mod decode;
 mod filmstrip;
 mod history;
 mod input;
+mod overlap_cue;
 mod page_list;
 mod page_slider;
 mod palette;
@@ -45,6 +46,8 @@ mod placeholder;
 pub mod probe;
 mod scheduled;
 pub mod settings;
+mod slideshow;
+mod strip;
 mod theme;
 mod thumbnails;
 mod transforms;
@@ -110,6 +113,12 @@ pub struct ReaderOptions {
     pub film_strip: lt_settings::native::FilmStripSettings,
     /// Whether the page slider shows and how it behaves.
     pub slider: lt_settings::native::SliderSettings,
+    /// Continuous strip / panorama mode settings.
+    pub strip: lt_settings::native::StripSettings,
+    /// Whether N-type smart scroll displays a brief visual overlap band cue.
+    pub scroll_overlap_cue: bool,
+    /// Slideshow playback settings.
+    pub slide_show: lt_settings::native::SlideShowSettings,
 }
 
 impl Default for ReaderOptions {
@@ -130,6 +139,9 @@ impl Default for ReaderOptions {
                 .expect("NeeView's default shortcuts are triggers"),
             film_strip: lt_settings::native::FilmStripSettings::default(),
             slider: lt_settings::native::SliderSettings::default(),
+            strip: lt_settings::native::StripSettings::default(),
+            scroll_overlap_cue: true,
+            slide_show: lt_settings::native::SlideShowSettings::default(),
         }
     }
 }
@@ -299,6 +311,7 @@ enum Command {
     Jump(usize, Option<PageRequest>),
     Book(BookEdit),
     Sort(SortCommand),
+    StripWindow { start: usize, end: usize },
 }
 
 /// A change to how the open book is laid out. The frame starts again at its
@@ -313,6 +326,8 @@ enum BookEdit {
     WidePage(ToggleMode),
     /// Divide a wide page into halves.
     DividePage(ToggleMode),
+    /// Shift spread pairing by toggling single-first-page (`spread.shift`).
+    SpreadShift(ToggleMode),
 }
 
 impl BookEdit {
@@ -329,6 +344,8 @@ impl BookEdit {
             }
             (CommandId::ToggleWidePages, Some(Argument::Toggle(mode))) => Self::WidePage(mode),
             (CommandId::ToggleDividePages, Some(Argument::Toggle(mode))) => Self::DividePage(mode),
+            (CommandId::ToggleSpreadShift, Some(Argument::Toggle(mode))) => Self::SpreadShift(mode),
+            (CommandId::ToggleSpreadShift, None) => Self::SpreadShift(ToggleMode::Toggle),
             _ => return None,
         })
     }
@@ -347,6 +364,7 @@ impl BookEdit {
             book.read_order,
             book.wide_page,
             book.divide_page,
+            book.single_first_page,
         );
         match self {
             Self::PageMode(mode) => {
@@ -363,6 +381,9 @@ impl BookEdit {
             }
             Self::WidePage(mode) => book.wide_page = toggled(mode, book.wide_page),
             Self::DividePage(mode) => book.divide_page = toggled(mode, book.divide_page),
+            Self::SpreadShift(mode) => {
+                book.single_first_page = toggled(mode, book.single_first_page);
+            }
         }
         before
             != (
@@ -370,6 +391,7 @@ impl BookEdit {
                 book.read_order,
                 book.wide_page,
                 book.divide_page,
+                book.single_first_page,
             )
     }
 }
@@ -496,6 +518,10 @@ struct LoadedFrame {
     epoch: u64,
     seeds: Vec<PageSeed>,
     detail_error: Option<String>,
+    /// Present when this update carries virtualised pages for continuous strip mode.
+    strip_window: Option<std::ops::Range<usize>>,
+    /// Decoded pages for `strip_window`, indexed by book ordinal.
+    strip_pages: Vec<(usize, PageResult)>,
 }
 
 #[derive(Clone)]
@@ -571,6 +597,41 @@ impl<F: PageLoader> FrameLoader<F> {
             epoch: 0,
             seeds: Vec::new(),
             detail_error: None,
+            strip_window: None,
+            strip_pages: Vec::new(),
+        }
+    }
+
+    fn load_strip(&mut self, range: std::ops::Range<usize>, last: &LoadedFrame) -> LoadedFrame {
+        let len = self.count.get();
+        let start = range.start.min(len);
+        let end = range
+            .end
+            .min(len)
+            .min(start.saturating_add(strip::MAX_RESIDENT_STRIP_PAGES));
+        let strip_pages = (start..end)
+            .map(|index| (index, self.decode.decode(index)))
+            .collect();
+        LoadedFrame {
+            frame: last.frame,
+            book: self.options.book.clone(),
+            anchor: start.min(len - 1),
+            count: self.count,
+            pages: Vec::new(),
+            sort_mode: self.sortable.then_some(self.options.book.sort_mode),
+            listing: self.listing.clone(),
+            thumbnails: None,
+            intent: None,
+            answers: None,
+            refinement: false,
+            edge: None,
+            restated: false,
+            refined: false,
+            epoch: 0,
+            seeds: Vec::new(),
+            detail_error: None,
+            strip_window: Some(start..end),
+            strip_pages,
         }
     }
 
@@ -601,6 +662,7 @@ impl<F: PageLoader> FrameLoader<F> {
                 self.listing = self.decode.listing();
                 Some(anchor.with_index(index))
             }
+            Command::StripWindow { .. } => None,
         }
     }
 }
@@ -821,6 +883,14 @@ pub struct ReaderView {
     focus_return: window_commands::FocusReturn,
     /// `window.maximize` was run from fullscreen and waits for it to end.
     maximize_after_fullscreen: bool,
+    /// Continuous strip / panorama reading controller.
+    strip: strip::StripController,
+    /// Visual overlap cue shown briefly after N-type smart-scroll steps.
+    overlap_cue: overlap_cue::OverlapCueState,
+    /// Slideshow playback state machine and timer controller.
+    slideshow: slideshow::SlideshowController,
+    /// Whether a user `spread.shift` toggle is awaiting emission on apply.
+    spread_shift_dirty: bool,
 }
 
 impl ReaderView {
@@ -931,8 +1001,14 @@ impl ReaderView {
                     let mut moved = false;
                     let mut edge = None;
                     let mut answers = 0;
+                    let mut strip_window = None;
                     for Navigation { intent, command } in batch {
                         answers = intent;
+                        if let Command::StripWindow { start, end } = command {
+                            strip_window = Some(start..end);
+                            continue;
+                        }
+                        strip_window = None;
                         // Every step uses the result of the previous command. This
                         // matters when a shift or a direction change regroups a spread.
                         if moved && matches!(command, Command::Turn(..) | Command::Book(_)) {
@@ -952,15 +1028,19 @@ impl ReaderView {
                     }
                     // Nothing moved since the last frame: that frame answers,
                     // with the pages it already decoded.
-                    let mut loaded = if moved {
+                    let mut loaded = if let Some(range) = strip_window {
+                        loader.load_strip(range, &last)
+                    } else if moved {
                         loader.load(anchor)
                     } else {
                         last.clone()
                     };
                     loaded.edge = edge;
                     loaded.answers = Some(answers);
-                    frame = loaded.frame;
-                    last = loaded.clone();
+                    if loaded.strip_window.is_none() {
+                        frame = loaded.frame;
+                        last = loaded.clone();
+                    }
                     if completed.send(Ok(loaded)).await.is_err() {
                         return;
                     }
@@ -1129,6 +1209,10 @@ impl ReaderView {
             chrome: Box::new(window_commands::NativeChrome),
             focus_return: None,
             maximize_after_fullscreen: false,
+            strip: strip::StripController::new(options.strip),
+            overlap_cue: overlap_cue::OverlapCueState::new(options.scroll_overlap_cue),
+            slideshow: slideshow::SlideshowController::new(options.slide_show),
+            spread_shift_dirty: false,
         };
         if let Some(model) = settings::SettingsModel::global(cx) {
             view.follow_settings(&model, window, cx);
@@ -1175,7 +1259,17 @@ impl ReaderView {
                     }
                     "View" => {
                         let preferences = settings.view_transforms;
+                        let show_overlap_cue = settings.scroll_overlap_cue;
                         view.set_transform_preferences(preferences, cx);
+                        view.set_overlap_cue_enabled(show_overlap_cue, cx);
+                    }
+                    "Book" => {
+                        let strip = settings.strip;
+                        view.apply_strip_settings(setting.path, strip, window, cx);
+                    }
+                    "SlideShow" => {
+                        let slide_show = settings.slide_show;
+                        view.apply_slideshow_settings(slide_show, window, cx);
                     }
                     "Performance" | "Notice" => {
                         view.set_placeholder(
@@ -1361,8 +1455,14 @@ impl ReaderView {
         else {
             return false;
         };
+        self.pause_slideshow_on_interaction(window, cx);
         number.checked_sub(1).is_some_and(|index| {
-            self.queue_navigation(Command::Jump(index, occurrence), window, cx)
+            if self.strip.enabled && occurrence.is_none() {
+                self.strip_jump_to(index, window, cx);
+                true
+            } else {
+                self.queue_navigation(Command::Jump(index, occurrence), window, cx)
+            }
         })
     }
 
@@ -1409,6 +1509,9 @@ impl ReaderView {
         }
         if self.completed_intent == self.intent && !edit.apply(&mut self.transforms.book.clone()) {
             return true;
+        }
+        if matches!(edit, BookEdit::SpreadShift(_)) {
+            self.spread_shift_dirty = true;
         }
         self.queue_navigation(Command::Book(edit), window, cx)
     }
@@ -1507,11 +1610,28 @@ impl ReaderView {
             self.end_of_book(turn, cx);
         }
         self.frame = Some((loaded.frame, loaded.count));
-        self.frame_drawable = loaded.pages.iter().any(|(_, page)| page.is_ok());
         self.loading = false;
+        if loaded.strip_window.is_some() {
+            if !loaded.refinement {
+                self.sort_mode = loaded.sort_mode;
+                self.transforms.book.clone_from(&loaded.book);
+                if std::mem::take(&mut self.spread_shift_dirty) {
+                    cx.emit(SpreadShiftChanged(loaded.book.single_first_page));
+                }
+            }
+            self.frame_drawable = loaded.strip_pages.iter().any(|(_, page)| page.is_ok())
+                || self.strip_resident_count() > 0;
+            self.apply_strip_pages(&loaded, window, cx);
+            cx.notify();
+            return;
+        }
+        self.frame_drawable = loaded.pages.iter().any(|(_, page)| page.is_ok());
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
             self.transforms.book.clone_from(&loaded.book);
+            if std::mem::take(&mut self.spread_shift_dirty) {
+                cx.emit(SpreadShiftChanged(loaded.book.single_first_page));
+            }
             let reordered = match (&self.page_list.listing, &loaded.listing) {
                 (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
                 (old, new) => old.is_some() != new.is_some(),
@@ -1519,6 +1639,9 @@ impl ReaderView {
             self.page_list.follow(loaded.listing.clone(), loaded.anchor);
             self.filmstrip.follow(loaded.frame.first(), reordered);
             self.thumbnails.follow(loaded.thumbnails.clone(), window);
+            if reordered && self.strip.enabled {
+                self.release_strip_pages(window, cx);
+            }
         }
         if loaded.intent.is_some()
             && self.visible.iter().any(Option::is_some)
@@ -1572,6 +1695,9 @@ impl ReaderView {
         self.progress = format!("{range}/{}", loaded.count);
         let mut title = format!("{} — {}", self.title, self.progress);
         let changed = self.transforms.apply_frame(&loaded, window);
+        if changed {
+            self.clear_overlap_cue();
+        }
         let mut previous = std::mem::take(&mut self.visible);
         let first_frame = previous.is_empty() && self.frame_revision == 0;
         // Only a different frame animates and refits: the same one published
@@ -1896,6 +2022,7 @@ impl ReaderView {
             "pagedown" if modifiers.shift => Command::Turn(Turn::Next, TurnUnit::Page),
             _ => return,
         };
+        self.pause_slideshow_on_interaction(window, cx);
         self.queue_navigation(command, window, cx);
         cx.stop_propagation();
     }
@@ -2018,6 +2145,13 @@ pub struct PathsDropped(pub Vec<std::path::PathBuf>);
 
 impl gpui_kit::EventEmitter<PathsDropped> for ReaderView {}
 
+/// Reports a per-book `spread.shift` (`single_first_page`) toggle so the host
+/// can persist it in the library database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpreadShiftChanged(pub bool);
+
+impl gpui_kit::EventEmitter<SpreadShiftChanged> for ReaderView {}
+
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_maximize(window);
@@ -2047,9 +2181,9 @@ impl Render for ReaderView {
             window,
         );
         self.thumbnails.sync(&wanted, window, cx);
-        let appearance = &self.appearance;
-        let theme = &appearance.theme;
-        let ink = appearance.foreground();
+        let canvas_color = self.appearance.canvas();
+        let ink = self.appearance.foreground();
+        let viewer_gutter = self.appearance.theme.length(LengthToken::ViewerGutter);
         let slider_height = self.page_slider.height();
         let chrome_bottom = slider_height + self.filmstrip.docked_height();
         let root = div()
@@ -2057,7 +2191,7 @@ impl Render for ReaderView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgba(u32::from_be_bytes(appearance.canvas())))
+            .bg(rgba(u32::from_be_bytes(canvas_color)))
             .text_color(ink)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_move(cx.listener(Self::slider_dragged))
@@ -2113,133 +2247,145 @@ impl Render for ReaderView {
             mode,
             ..self.sizing.preferences.policy
         };
-        let margin =
-            (theme.length(LengthToken::ViewerGutter) + self.sizing.preferences.margin) * scale;
+        let margin = (viewer_gutter + self.sizing.preferences.margin) * scale;
         self.transforms.centres = None;
         for page in self.visible.iter_mut().flatten() {
             page.drawn = None;
         }
         let mut shown = [None; 2];
-        let moved_out = self.outgoing_layer(window);
-        let mut viewport_element = if let Some(layer) = moved_out {
-            viewport_element.child(layer)
+        let mut viewport_element = if self.strip.enabled {
+            self.transforms.compositor.clear(window);
+            let strip_layer = self.render_strip(viewport, scale, window, cx);
+            viewport_element.child(strip_layer)
         } else {
-            viewport_element
-        };
-        if (left.is_some() || right.is_some())
-            && let Some(frame) = policy.measure(
-                left.map_or(failed, PageGeometry::display),
-                (self.visible.len() == 2).then_some(right.map_or(failed, PageGeometry::display)),
-                viewport,
-                margin,
-                scale,
-            )
-        {
-            let canvas = frame.canvas();
-            let centre = canvas.center();
-            self.transforms.centres = Some((viewport, centre));
-            let automatic = self.transforms.preferences.automatic_angle(
-                self.transforms.book.auto_rotate,
-                frame.content_bounds(),
-                viewport,
-                self.frames.wide_ratio,
-                false, // The reader loads decoded bitmap pages.
-            );
-            let frame = frame.with_auto_rotation(automatic);
-            let preferences = self.transforms.preferences;
-            if let Some(fit) = self.sizing.fit(
-                frame,
-                self.transforms.manual.angle(),
-                self.transforms.manual.scale(),
-                preferences.keep_scale,
-                self.frame_revision,
-            ) {
-                self.transforms.manual.set_scale(fit.scale);
-                self.transforms.glide.cancel();
-                if fit.at_origin {
-                    self.transforms.pan_zoom.reanchor();
-                } else {
-                    self.transforms.pan_zoom.detach();
-                }
-            }
-            let (left_fit, right_fit) =
-                frame.place(self.sizing.base_scale, self.transforms.manual.scale());
-            if self.transition(cx).is_zero() {
-                // Reduced motion ends whatever is still gliding.
-                self.transforms.glide.cancel();
-                self.transforms.slide.cancel();
-            }
-            let map = self
-                .transforms
-                .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
-            // Without a rotation or flip a pan only moves the destinations,
-            // and a zoom leaves no page at its native size.
-            let composited =
-                !map.has_identity_linear_part() || self.transforms.filter == Filter::Nearest;
-            let pixel_exact = pixel_exact && self.transforms.manual.scale() == 1.0;
-            let mut content = div().absolute().inset_0();
-            let mut layers = Vec::new();
-            for (slot, geometry, fitted) in [(0, left, Some(left_fit)), (1, right, right_fit)] {
-                if let (Some(page), Some(geometry), Some(mut fitted)) =
-                    (self.visible_page(slot), geometry, fitted)
-                {
-                    let pixel_exact = pixel_exact && page.detail_size.is_none();
-                    if !composited {
-                        fitted.destination = fitted.destination.translate(map.e, map.f);
+            let moved_out = self.outgoing_layer(window);
+            let mut viewport_element = if let Some(layer) = moved_out {
+                viewport_element.child(layer)
+            } else {
+                viewport_element
+            };
+            if (left.is_some() || right.is_some())
+                && let Some(frame) = policy.measure(
+                    left.map_or(failed, PageGeometry::display),
+                    (self.visible.len() == 2)
+                        .then_some(right.map_or(failed, PageGeometry::display)),
+                    viewport,
+                    margin,
+                    scale,
+                )
+            {
+                let canvas = frame.canvas();
+                let centre = canvas.center();
+                self.transforms.centres = Some((viewport, centre));
+                let automatic = self.transforms.preferences.automatic_angle(
+                    self.transforms.book.auto_rotate,
+                    frame.content_bounds(),
+                    viewport,
+                    self.frames.wide_ratio,
+                    false, // The reader loads decoded bitmap pages.
+                );
+                let frame = frame.with_auto_rotation(automatic);
+                let preferences = self.transforms.preferences;
+                if let Some(fit) = self.sizing.fit(
+                    frame,
+                    self.transforms.manual.angle(),
+                    self.transforms.manual.scale(),
+                    preferences.keep_scale,
+                    self.frame_revision,
+                ) {
+                    self.transforms.manual.set_scale(fit.scale);
+                    self.transforms.glide.cancel();
+                    if fit.at_origin {
+                        self.transforms.pan_zoom.reanchor();
+                    } else {
+                        self.transforms.pan_zoom.detach();
                     }
-                    let view = geometry.view(fitted, canvas, pixel_exact && !composited);
-                    if composited {
-                        let mut source_to_device = view.source_to_device.then(map);
-                        // At actual size a cardinal transform can still align
-                        // every centre to the device grid. Snap after rotation.
-                        if pixel_exact && (map.a == 0.0 || map.b == 0.0) {
-                            source_to_device.e = (source_to_device.e + 0.5).floor();
-                            source_to_device.f = (source_to_device.f + 0.5).floor();
+                }
+                let (left_fit, right_fit) =
+                    frame.place(self.sizing.base_scale, self.transforms.manual.scale());
+                if self.transition(cx).is_zero() {
+                    // Reduced motion ends whatever is still gliding.
+                    self.transforms.glide.cancel();
+                    self.transforms.slide.cancel();
+                }
+                let map =
+                    self.transforms
+                        .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
+                // Without a rotation or flip a pan only moves the destinations,
+                // and a zoom leaves no page at its native size.
+                let composited =
+                    !map.has_identity_linear_part() || self.transforms.filter == Filter::Nearest;
+                let pixel_exact = pixel_exact && self.transforms.manual.scale() == 1.0;
+                let mut content = div().absolute().inset_0();
+                let mut layers = Vec::new();
+                for (slot, geometry, fitted) in [(0, left, Some(left_fit)), (1, right, right_fit)] {
+                    if let (Some(page), Some(geometry), Some(mut fitted)) =
+                        (self.visible_page(slot), geometry, fitted)
+                    {
+                        let pixel_exact = pixel_exact && page.detail_size.is_none();
+                        if !composited {
+                            fitted.destination = fitted.destination.translate(map.e, map.f);
                         }
-                        layers.push(Layer {
-                            source: page.model.read(cx).source().clone(),
-                            crop: geometry.source,
-                            source_to_device,
-                        });
-                    } else if !view.viewport.is_empty() {
-                        drawn[slot] = true;
-                        shown[slot] = Some(transition::Drawn {
-                            view: geometry.placed(fitted, pixel_exact && !composited),
-                            pixel_exact,
-                            canvas: canvas.round_edges(),
-                        });
-                        content = content.child(PageElement::positioned(
-                            page.model.clone(),
-                            page.atlas.clone(),
-                            view,
-                            pixel_exact,
-                        ));
+                        let view = geometry.view(fitted, canvas, pixel_exact && !composited);
+                        if composited {
+                            let mut source_to_device = view.source_to_device.then(map);
+                            // At actual size a cardinal transform can still align
+                            // every centre to the device grid. Snap after rotation.
+                            if pixel_exact && (map.a == 0.0 || map.b == 0.0) {
+                                source_to_device.e = (source_to_device.e + 0.5).floor();
+                                source_to_device.f = (source_to_device.f + 0.5).floor();
+                            }
+                            layers.push(Layer {
+                                source: page.model.read(cx).source().clone(),
+                                crop: geometry.source,
+                                source_to_device,
+                            });
+                        } else if !view.viewport.is_empty() {
+                            drawn[slot] = true;
+                            shown[slot] = Some(transition::Drawn {
+                                view: geometry.placed(fitted, pixel_exact && !composited),
+                                pixel_exact,
+                                canvas: canvas.round_edges(),
+                            });
+                            content = content.child(PageElement::positioned(
+                                page.model.clone(),
+                                page.atlas.clone(),
+                                view,
+                                pixel_exact,
+                            ));
+                        }
                     }
                 }
-            }
-            if let Some(scene) = compositor::Scene::new(layers, canvas, self.transforms.filter) {
-                self.transforms.compositor.request(scene, window, cx);
-                content = content.children(self.transforms.compositor.image(canvas));
+                if let Some(scene) = compositor::Scene::new(layers, canvas, self.transforms.filter)
+                {
+                    self.transforms.compositor.request(scene, window, cx);
+                    content = content.children(self.transforms.compositor.image(canvas));
+                } else {
+                    self.transforms.compositor.clear(window);
+                }
+                if self.transforms.is_gliding() {
+                    window.request_animation_frame();
+                }
+                viewport_element = if let Some(opacity) = self.fade_opacity() {
+                    window.request_animation_frame();
+                    viewport_element.child(content.opacity(opacity))
+                } else {
+                    viewport_element.child(content)
+                };
             } else {
                 self.transforms.compositor.clear(window);
             }
-            if self.transforms.is_gliding() {
-                window.request_animation_frame();
+            if let Some(cue) = self.overlap_cue_element(viewport, scale, window, cx) {
+                viewport_element = viewport_element.child(cue);
             }
-            viewport_element = if let Some(opacity) = self.fade_opacity() {
-                window.request_animation_frame();
-                viewport_element.child(content.opacity(opacity))
-            } else {
-                viewport_element.child(content)
-            };
-        } else {
-            self.transforms.compositor.clear(window);
-        }
+            viewport_element
+        };
         for (page, shown) in self.visible.iter_mut().zip(shown) {
             if let Some(page) = page {
                 page.drawn = shown;
             }
         }
+        let appearance = &self.appearance;
         // The page's focus ring: ink outside, the chrome surface inside, so
         // one of them stands out from any canvas or page beneath.
         if self.page_ring && self.focus.is_focused(window) && window.last_input_was_keyboard() {
@@ -2412,5 +2558,7 @@ fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
 
 #[cfg(test)]
 mod input_tests;
+#[cfg(test)]
+mod strip_slideshow_tests;
 #[cfg(test)]
 mod tests;
