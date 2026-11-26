@@ -115,6 +115,8 @@ impl ReaderView {
             self.page_list.open
         } else if *handle == self.history.focus {
             self.history.open
+        } else if *handle == self.file_info.focus {
+            self.file_info.open
         } else if *handle == self.page_slider.focus {
             self.page_slider.visible
         } else if *handle == self.filmstrip.focus {
@@ -146,6 +148,7 @@ impl ReaderView {
         if close_panels {
             self.page_list.open = false;
             self.history.open = false;
+            self.file_info.open = false;
         }
         self.focus_return = from
             .filter(|handle| self.on_screen(handle))

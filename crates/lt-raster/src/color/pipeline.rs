@@ -342,15 +342,16 @@ impl ColorPipeline {
         }
 
         // 2. Build candidate ICC executor if we have a compatible ICC profile.
-        let icc_candidate = parsed_icc.and_then(|(profile, desc)| {
-            match build_icc_transform(&profile, model) {
-                Ok(exec) => Some((exec, desc, profile.color_space)),
-                Err(reason) => {
-                    warnings.push(ColorWarning::CorruptIccProfile { reason });
-                    None
-                }
-            }
-        });
+        let icc_candidate =
+            parsed_icc.and_then(
+                |(profile, desc)| match build_icc_transform(&profile, model) {
+                    Ok(exec) => Some((exec, desc, profile.color_space)),
+                    Err(reason) => {
+                        warnings.push(ColorWarning::CorruptIccProfile { reason });
+                        None
+                    }
+                },
+            );
 
         // 3. Build candidate CICP executor when CICP is present.
         let cicp_candidate = cicp.and_then(|tag| match build_cicp_transform(tag) {
@@ -372,10 +373,14 @@ impl ColorPipeline {
                     });
                     (
                         icc_exec,
-                        format!("ICC ({icc_desc}) → Premultiplied Linear sRGB → {}", surface_short(surface)),
+                        format!(
+                            "ICC ({icc_desc}) → Premultiplied Linear sRGB → {}",
+                            surface_short(surface)
+                        ),
                     )
                 } else {
-                    let agrees = transforms_agree(&icc_exec, cicp_built.executor.as_ref(), icc_space);
+                    let agrees =
+                        transforms_agree(&icc_exec, cicp_built.executor.as_ref(), icc_space);
                     if !agrees {
                         warnings.push(ColorWarning::ConflictingIccAndCicp {
                             icc_summary: icc_desc,
@@ -569,7 +574,12 @@ impl ColorPipeline {
                     let sr = ((1.0 - cf) * inv_k).clamp(0.0, 1.0);
                     let sg = ((1.0 - mf) * inv_k).clamp(0.0, 1.0);
                     let sb = ((1.0 - yf) * inv_k).clamp(0.0, 1.0);
-                    out.push([srgb_to_linear_f32(sr), srgb_to_linear_f32(sg), srgb_to_linear_f32(sb), 1.0]);
+                    out.push([
+                        srgb_to_linear_f32(sr),
+                        srgb_to_linear_f32(sg),
+                        srgb_to_linear_f32(sb),
+                        1.0,
+                    ]);
                 }
                 return Ok(LinearRgbaImage {
                     width,
@@ -579,7 +589,9 @@ impl ColorPipeline {
             }
             ActiveTransform::CmykToLinearSrgb(executor) => {
                 if format != PixelFormat::Cmyk8 {
-                    return Err(format!("expected Cmyk8 for CMYK ICC transform, got {format:?}"));
+                    return Err(format!(
+                        "expected Cmyk8 for CMYK ICC transform, got {format:?}"
+                    ));
                 }
                 let mut src = Vec::with_capacity(count * 4);
                 for &v in pixels {
@@ -662,6 +674,32 @@ impl ColorPipeline {
             height,
             pixels: out,
         })
+    }
+
+    /// Converts decoded pixels through premultiplied linear light and encodes
+    /// once to straight RGBA8 for tile sources that apply orientation separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when pixel byte length or transform execution fails.
+    pub fn convert_to_rgba8(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        pixels: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        if self.is_srgb_passthrough(format) {
+            return Ok(pixels);
+        }
+        let bgra = self
+            .to_linear(width, height, format, &pixels)?
+            .encode_to_presentation(self.surface);
+        let mut rgba = bgra.into_raw();
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        Ok(rgba)
     }
 
     /// Converts decoded pixels through premultiplied linear light, applies EXIF
@@ -750,7 +788,7 @@ fn build_icc_transform(
     model: ColorModel,
 ) -> Result<ActiveTransform, String> {
     let options = TransformOptions {
-        rendering_intent: RenderingIntent::Perceptual,
+        rendering_intent: RenderingIntent::RelativeColorimetric,
         allow_use_cicp_transfer: false,
         prefer_fixed_point: false,
         ..TransformOptions::default()
@@ -816,7 +854,7 @@ fn build_cicp_transform(cicp: Cicp) -> Result<BuiltCicp, String> {
         full_range: cicp.full_range,
     });
     let options = TransformOptions {
-        rendering_intent: RenderingIntent::Perceptual,
+        rendering_intent: RenderingIntent::RelativeColorimetric,
         allow_use_cicp_transfer: true,
         prefer_fixed_point: false,
         ..TransformOptions::default()
@@ -868,7 +906,9 @@ fn transforms_agree(
                 0.25f32, 0.25, 0.25, 0.5, 0.5, 0.5, 0.75, 0.75, 0.75, 1.0, 1.0, 1.0,
             ];
             if cicp.transform(&gray_rgb, &mut cicp_out[..12]).is_err()
-                || executor.transform(&gray_probes, &mut icc_out[..12]).is_err()
+                || executor
+                    .transform(&gray_probes, &mut icc_out[..12])
+                    .is_err()
             {
                 return false;
             }
@@ -911,11 +951,7 @@ fn extract_description(profile: &ColorProfile) -> Option<String> {
             }
         }
     };
-    let clean: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect();
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(120).collect();
     let trimmed = clean.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -1122,13 +1158,7 @@ fn alpha_from_u8(a: u8, mode: AlphaMode) -> f32 {
     }
 }
 
-fn unpremultiply_u8_if_needed(
-    r: u8,
-    g: u8,
-    b: u8,
-    alpha: f32,
-    mode: AlphaMode,
-) -> (f32, f32, f32) {
+fn unpremultiply_u8_if_needed(r: u8, g: u8, b: u8, alpha: f32, mode: AlphaMode) -> (f32, f32, f32) {
     unpremultiply_f32_if_needed(
         f32::from(r) / 255.0,
         f32::from(g) / 255.0,

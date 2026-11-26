@@ -545,6 +545,16 @@ impl SpriteSource for PinnedSprites {
             .read_guard()
     }
 
+    fn color_diagnostics(&self) -> Option<&lt_raster::color::ColorDiagnostics> {
+        self.lease
+            .as_ref()
+            .unwrap()
+            .output
+            .page
+            .sprites
+            .color_diagnostics()
+    }
+
     fn tile_read(&self, key: TileKey) -> Option<TileRead> {
         self.lease
             .as_ref()

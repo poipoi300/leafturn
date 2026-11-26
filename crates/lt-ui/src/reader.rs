@@ -35,6 +35,7 @@ mod canvas;
 mod composition;
 mod compositor;
 pub(crate) mod decode;
+mod file_info;
 mod filmstrip;
 mod history;
 mod input;
@@ -59,6 +60,7 @@ pub use decode::{
 };
 pub use thumbnails::ThumbnailSource;
 
+pub use file_info::PageFileInfo;
 pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
@@ -627,6 +629,7 @@ fn cached_page<'a>(
 
 struct VisiblePage {
     placement: PagePlacement,
+    name: String,
     model: gpui_kit::Entity<PageModel>,
     atlas: Rc<RefCell<AtlasState>>,
     lease: Option<decode::PagePixels>,
@@ -743,6 +746,8 @@ pub struct ReaderView {
     page_list: page_list::PageList,
     /// The recent-books panel, closed until `panel.history.toggle` opens it.
     history: history::HistoryPanel,
+    /// The file info and colour diagnostics panel.
+    file_info: file_info::FileInfoPanel,
     page_slider: page_slider::PageSlider,
     filmstrip: filmstrip::Filmstrip,
     /// The filmstrip's cells for the frame being drawn.
@@ -1080,6 +1085,7 @@ impl ReaderView {
             sort_focus: cx.focus_handle().tab_stop(true),
             page_list: page_list::PageList::new(cx),
             history: history::HistoryPanel::new(cx),
+            file_info: file_info::FileInfoPanel::new(cx),
             page_slider: page_slider::PageSlider::new(options.slider, cx),
             filmstrip: filmstrip::Filmstrip::new(options.film_strip.image_width, cx),
             filmstrip_layout: None,
@@ -1687,6 +1693,7 @@ impl ReaderView {
                 let atlas = Rc::new(RefCell::new(state));
                 VisiblePage {
                     placement,
+                    name: page.name.clone(),
                     model,
                     atlas,
                     lease: seed.map(|seed| seed.lease.clone()),
@@ -2037,9 +2044,16 @@ impl Render for ReaderView {
         } else {
             0.0
         };
-        // The history panel docks beside the page list, and the canvas
-        // gives way to both.
-        let panel_width = page_list_width + self.history.width();
+        // The history and file info panels dock beside the page list, and the
+        // canvas gives way to all open right-side panels.
+        let history_width = self.history.width();
+        let file_info_offset = page_list_width + history_width;
+        let panel_width = file_info_offset + self.file_info.width();
+        let file_info_pages = if self.file_info.open {
+            self.file_info(cx)
+        } else {
+            Vec::new()
+        };
         // The slider's preview and the filmstrip ask for thumbnails before
         // anything is drawn, and only for what they draw.
         let wanted = self.thumbnail_demand(
@@ -2345,6 +2359,13 @@ impl Render for ReaderView {
                 page_list::RowColors::new(&appearance.theme),
                 page_list_width,
                 window,
+                cx,
+            ))
+            .children(self.file_info.render(
+                &file_info_pages,
+                ink,
+                appearance.surface(),
+                file_info_offset,
                 cx,
             ))
             .children(self.palette_overlay(window, cx))

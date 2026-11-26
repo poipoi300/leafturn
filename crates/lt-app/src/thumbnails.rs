@@ -13,7 +13,6 @@ use std::{
 
 use lt_catalog::thumbnails::{OsThumbnailLocations, ThumbnailCache, ThumbnailId};
 use lt_core::page_order::PageHandle;
-use lt_format_api::PixelFormat;
 use lt_format_host::{
     book::{
         BookError, CodecInputBudget, DecodeBudget, DecodeQuality, LOCAL_STILL_BYTES, MEMBER_BYTES,
@@ -21,7 +20,10 @@ use lt_format_host::{
     },
     still::StillPolicy,
 };
-use lt_raster::thumbnail::{Thumbnail, ThumbnailPolicy, render_rgba};
+use lt_raster::{
+    color::{ColorMetadata, ColorPipeline},
+    thumbnail::{Thumbnail, ThumbnailPolicy, render_color_managed},
+};
 use lt_sched::{
     still::{Device, Limits},
     thumbnail::{DecodeCost, ScaleCost, Source, ThumbnailBudget, work},
@@ -254,14 +256,18 @@ fn make(
         )
         .map_err(|error| reserved.shortfall(error))?;
     let frame = page.frame;
-    if frame.shape.format != PixelFormat::Rgba8 {
-        return Err(DecodeFailure::Page("Unsupported pixel format".into()));
-    }
-    render_rgba(
+    let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
+        info: page.color,
+        alpha: frame.shape.alpha,
+        icc_profile: page.icc_profile.as_deref(),
+    });
+    render_color_managed(
         frame.shape.width,
         frame.shape.height,
+        frame.shape.format,
         frame.pixels,
         page.orientation,
+        &pipeline,
         policy,
     )
     .map_err(|error| DecodeFailure::Page(error.to_string()))

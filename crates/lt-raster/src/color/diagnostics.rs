@@ -228,10 +228,7 @@ impl ColorDiagnostics {
             rows.push(("CICP", cicp_label(cicp)));
         }
         rows.push(("Transform", self.active_transform.clone()));
-        rows.push((
-            "Presentation",
-            self.presentation_surface.label().to_owned(),
-        ));
+        rows.push(("Presentation", self.presentation_surface.label().to_owned()));
         rows
     }
 }

@@ -192,7 +192,9 @@ impl ScaledJpeg {
         let pixels = decoder.decode().map_err(error)?;
         let expected = size.0 as usize * size.1 as usize * 4;
         if pixels.len() != expected {
-            return Err(ProviderError::Corrupt("wrong CMYK JPEG sample count".into()));
+            return Err(ProviderError::Corrupt(
+                "wrong CMYK JPEG sample count".into(),
+            ));
         }
         sink.write_rows(0, &pixels)?;
         sink.commit()

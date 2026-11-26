@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use std::io::Cursor;
 
 use lt_format_api::{
-    AlphaMode, ByteSource, Cicp, ColorInfo, ColorModel, DecodeRequest, DecodeTarget, FormatProvider,
-    FrameBuf, MAX_ICC_PROFILE_BYTES, OutputContract, PixelFormat, ReadError,
+    AlphaMode, ByteSource, Cicp, ColorInfo, ColorModel, DecodeRequest, DecodeTarget,
+    FormatProvider, FrameBuf, MAX_ICC_PROFILE_BYTES, OutputContract, PixelFormat, ReadError,
 };
 use lt_image::ImageProvider;
 use lt_png::PngProvider;
@@ -231,7 +231,10 @@ fn display_p3_and_adobe_rgb_icc_profiles_match_analytic_reference_without_double
     }
     // Verify wide-gamut in-gamut red-orange visibly increases saturation in sRGB
     // relative to raw untagged values (confirming the P3->sRGB transform ran).
-    assert!(p3_bgra.pixel(2, 0)[2] > 180, "P3 red channel expands into sRGB");
+    assert!(
+        p3_bgra.pixel(2, 0)[2] > 180,
+        "P3 red channel expands into sRGB"
+    );
 
     // Verify no double conversion: encoding to LinearSrgb vs CompositorManagedSrgb
     // differs by exactly one sRGB OETF.
@@ -245,7 +248,8 @@ fn display_p3_and_adobe_rgb_icc_profiles_match_analytic_reference_without_double
     )
     .to_linear(1, 1, PixelFormat::Rgba8, &[180, 90, 70, 255])
     .unwrap();
-    let single_encoded = p3_linear.encode_to_presentation(PresentationSurface::CompositorManagedSrgb);
+    let single_encoded =
+        p3_linear.encode_to_presentation(PresentationSurface::CompositorManagedSrgb);
     assert_eq!(single_encoded.pixel(0, 0), p3_bgra.pixel(2, 0));
     let expected_mid_grey = [128, 128, 128];
     assert_rgb_close(p3_bgra.pixel(4, 0), expected_mid_grey, 1, "P3 mid-grey");
@@ -262,7 +266,8 @@ fn display_p3_and_adobe_rgb_icc_profiles_match_analytic_reference_without_double
         adobe_pipeline.diagnostics().icc_description.as_deref(),
         Some("Adobe RGB 1998")
     );
-    let adobe_swatches: [[u8; 3]; 4] = [[0, 255, 0], [180, 120, 60], [60, 180, 80], [128, 128, 128]];
+    let adobe_swatches: [[u8; 3]; 4] =
+        [[0, 255, 0], [180, 120, 60], [60, 180, 80], [128, 128, 128]];
     let adobe_rgba: Vec<u8> = adobe_swatches
         .iter()
         .flat_map(|&[r, g, b]| [r, g, b, 255])
@@ -294,7 +299,13 @@ fn srgb_and_grayscale_icc_profiles_convert_accurately() {
     });
     assert!(!srgb_pipeline.diagnostics().has_warnings());
     let srgb_bgra = srgb_pipeline
-        .convert_to_oriented_bgra(2, 1, PixelFormat::Rgba8, vec![255, 128, 64, 255, 10, 200, 30, 255], 0)
+        .convert_to_oriented_bgra(
+            2,
+            1,
+            PixelFormat::Rgba8,
+            vec![255, 128, 64, 255, 10, 200, 30, 255],
+            0,
+        )
         .unwrap();
     assert_rgb_close(srgb_bgra.pixel(0, 0), [255, 128, 64], 1, "sRGB swatch 0");
     assert_rgb_close(srgb_bgra.pixel(1, 0), [10, 200, 30], 1, "sRGB swatch 1");
@@ -315,7 +326,12 @@ fn srgb_and_grayscale_icc_profiles_convert_accurately() {
     let gray_bgra = gray_pipeline
         .convert_to_oriented_bgra(1, 1, PixelFormat::Rgba8, vec![128, 128, 128, 255], 0)
         .unwrap();
-    assert_rgb_close(gray_bgra.pixel(0, 0), [188, 188, 188], 1, "Linear gray 128 -> sRGB 188");
+    assert_rgb_close(
+        gray_bgra.pixel(0, 0),
+        [188, 188, 188],
+        1,
+        "Linear gray 128 -> sRGB 188",
+    );
 }
 
 #[test]
@@ -374,7 +390,12 @@ fn tagged_and_untagged_cmyk_tiff_end_to_end_follow_icc_and_fallback_policies() {
         cyan_rgb[0].abs_diff(expected_cyan_r) <= 4,
         "CMYK ICC cyan red channel should reflect LUT (~{expected_cyan_r}), got {cyan_rgb:?}"
     );
-    assert_rgb_close(tagged_bgra.pixel(1, 0), [255, 255, 255], 2, "CMYK ICC white");
+    assert_rgb_close(
+        tagged_bgra.pixel(1, 0),
+        [255, 255, 255],
+        2,
+        "CMYK ICC white",
+    );
 
     // 2. Untagged CMYK TIFF -> explicit fallback + UntaggedCmykFallback warning
     let mut untagged_tiff = Cursor::new(Vec::new());
@@ -411,8 +432,18 @@ fn tagged_and_untagged_cmyk_tiff_end_to_end_follow_icc_and_fallback_policies() {
         .convert_to_oriented_bgra(2, 1, frame.shape.format, frame.pixels, 0)
         .unwrap();
     // Fallback pure cyan -> (0, 255, 255); 50% K -> ~(127, 127, 127).
-    assert_rgb_close(untagged_bgra.pixel(0, 0), [0, 255, 255], 1, "Untagged CMYK cyan");
-    assert_rgb_close(untagged_bgra.pixel(1, 0), [127, 127, 127], 1, "Untagged CMYK 50% K");
+    assert_rgb_close(
+        untagged_bgra.pixel(0, 0),
+        [0, 255, 255],
+        1,
+        "Untagged CMYK cyan",
+    );
+    assert_rgb_close(
+        untagged_bgra.pixel(1, 0),
+        [127, 127, 127],
+        1,
+        "Untagged CMYK 50% K",
+    );
 }
 
 #[test]
@@ -463,7 +494,12 @@ fn conflicting_and_agreeing_icc_cicp_tags_in_png_follow_documented_precedence() 
         .convert_to_oriented_bgra(1, 1, frame.shape.format, frame.pixels, 0)
         .unwrap();
     // Because CICP (sRGB) won, pixel remains sRGB (180, 90, 70), NOT expanded P3!
-    assert_rgb_close(bgra.pixel(0, 0), [180, 90, 70], 1, "Conflict CICP sRGB wins");
+    assert_rgb_close(
+        bgra.pixel(0, 0),
+        [180, 90, 70],
+        1,
+        "Conflict CICP sRGB wins",
+    );
 
     // Agreeing: Display P3 ICC + Display P3 CICP (12, 13, 0, full) -> zero warnings!
     let agreeing_png = encode_png_with_tags(
@@ -494,11 +530,13 @@ fn hostile_corrupt_oversized_and_mismatched_icc_profiles_fail_safe_with_diagnost
         alpha: AlphaMode::Opaque,
         icc_profile: Some(b"not-an-icc-profile"),
     });
-    assert!(corrupt
-        .diagnostics()
-        .warnings
-        .iter()
-        .any(|w| matches!(w, ColorWarning::CorruptIccProfile { .. })));
+    assert!(
+        corrupt
+            .diagnostics()
+            .warnings
+            .iter()
+            .any(|w| matches!(w, ColorWarning::CorruptIccProfile { .. }))
+    );
     let out = corrupt
         .convert_to_oriented_bgra(1, 1, PixelFormat::Rgba8, vec![10, 20, 30, 255], 0)
         .unwrap();
@@ -511,11 +549,13 @@ fn hostile_corrupt_oversized_and_mismatched_icc_profiles_fail_safe_with_diagnost
         alpha: AlphaMode::Opaque,
         icc_profile: Some(&huge),
     });
-    assert!(oversized
-        .diagnostics()
-        .warnings
-        .iter()
-        .any(|w| matches!(w, ColorWarning::OversizedIccProfile { .. })));
+    assert!(
+        oversized
+            .diagnostics()
+            .warnings
+            .iter()
+            .any(|w| matches!(w, ColorWarning::OversizedIccProfile { .. }))
+    );
     let out = oversized
         .convert_to_oriented_bgra(1, 1, PixelFormat::Rgba8, vec![40, 50, 60, 255], 0)
         .unwrap();
@@ -528,11 +568,13 @@ fn hostile_corrupt_oversized_and_mismatched_icc_profiles_fail_safe_with_diagnost
         alpha: AlphaMode::Opaque,
         icc_profile: Some(&gray_icc),
     });
-    assert!(mismatched
-        .diagnostics()
-        .warnings
-        .iter()
-        .any(|w| matches!(w, ColorWarning::IncompatibleIccColorSpace { .. })));
+    assert!(
+        mismatched
+            .diagnostics()
+            .warnings
+            .iter()
+            .any(|w| matches!(w, ColorWarning::IncompatibleIccColorSpace { .. }))
+    );
 
     // 4. Diagnostic summary rows are populated cleanly for file info panel
     let rows = oversized.diagnostics().summary_rows();
@@ -555,17 +597,16 @@ fn alpha_premultiplication_and_linear_downsampling_preserve_edge_fidelity() {
         icc_profile: Some(&p3_icc),
     });
     let linear_2x1 = straight_pipeline
-        .to_linear(
-            2,
-            1,
-            PixelFormat::Rgba8,
-            &[180, 90, 70, 255, 0, 0, 0, 0],
-        )
+        .to_linear(2, 1, PixelFormat::Rgba8, &[180, 90, 70, 255, 0, 0, 0, 0])
         .unwrap();
     let down_1x1 = linear_2x1
         .downsample_2x()
         .encode_to_presentation(PresentationSurface::CompositorManagedSrgb);
-    assert_eq!(down_1x1.pixel(0, 0)[3], 128, "downsampled alpha must be 50%");
+    assert_eq!(
+        down_1x1.pixel(0, 0)[3],
+        128,
+        "downsampled alpha must be 50%"
+    );
     assert_rgb_close(
         down_1x1.pixel(0, 0),
         expected_opaque,

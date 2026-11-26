@@ -240,65 +240,70 @@ impl FormatProvider for ImageProvider {
                 let mut decoder = raster_decoder(&*source, format)?;
                 let dimensions = decoder.dimensions();
                 let bytes = rgba_bytes(dimensions)?.max(decoder.total_bytes());
-                let (orientation, profile, icc_oversized, pixel_format, model, bit_depth, has_alpha) =
-                    if format == ImageFormat::Tiff {
-                        let mut tiff = tiled_tiff::decoder(&*source)?;
-                        let orientation = tiled_tiff::orientation(&mut tiff)?;
-                        let (profile, icc_oversized) = tiled_tiff::profile(&mut tiff, icc_cap)?;
-                        let (pixel_format, model, bit_depth, has_alpha) =
-                            match tiff.colortype().ok() {
-                                Some(tiff::ColorType::CMYK(depth @ (8 | 16))) => {
-                                    (PixelFormat::Cmyk8, ColorModel::Cmyk, depth, false)
-                                }
-                                Some(tiff::ColorType::CMYKA(depth)) => {
-                                    (PixelFormat::Rgba8, ColorModel::Cmyk, depth, true)
-                                }
-                                Some(tiff::ColorType::Gray(depth)) => {
-                                    (PixelFormat::Rgba8, ColorModel::Gray, depth, false)
-                                }
-                                Some(tiff::ColorType::GrayA(depth)) => {
-                                    (PixelFormat::Rgba8, ColorModel::Gray, depth, true)
-                                }
-                                Some(tiff::ColorType::RGB(depth) | tiff::ColorType::Palette(depth)) => {
-                                    (PixelFormat::Rgba8, ColorModel::Rgb, depth, false)
-                                }
-                                Some(tiff::ColorType::RGBA(depth)) => {
-                                    (PixelFormat::Rgba8, ColorModel::Rgb, depth, true)
-                                }
-                                _ => {
-                                    let (model, depth) =
-                                        color_from_extended(decoder.original_color_type());
-                                    (
-                                        PixelFormat::Rgba8,
-                                        model,
-                                        depth,
-                                        decoder.color_type().has_alpha(),
-                                    )
-                                }
-                            };
-                        (
-                            orientation,
-                            profile,
-                            icc_oversized,
-                            pixel_format,
-                            model,
-                            bit_depth,
-                            has_alpha,
-                        )
-                    } else {
-                        let (profile, icc_oversized) =
-                            bound_icc(decoder.icc_profile().map_err(image_error)?, icc_cap);
-                        let (model, bit_depth) = color_from_extended(decoder.original_color_type());
-                        (
-                            orientation(decoder.exif_metadata().map_err(image_error)?),
-                            profile,
-                            icc_oversized,
-                            PixelFormat::Rgba8,
-                            model,
-                            bit_depth,
-                            decoder.color_type().has_alpha(),
-                        )
+                let (
+                    orientation,
+                    profile,
+                    icc_oversized,
+                    pixel_format,
+                    model,
+                    bit_depth,
+                    has_alpha,
+                ) = if format == ImageFormat::Tiff {
+                    let mut tiff = tiled_tiff::decoder(&*source)?;
+                    let orientation = tiled_tiff::orientation(&mut tiff)?;
+                    let (profile, icc_oversized) = tiled_tiff::profile(&mut tiff, icc_cap)?;
+                    let (pixel_format, model, bit_depth, has_alpha) = match tiff.colortype().ok() {
+                        Some(tiff::ColorType::CMYK(depth @ (8 | 16))) => {
+                            (PixelFormat::Cmyk8, ColorModel::Cmyk, depth, false)
+                        }
+                        Some(tiff::ColorType::CMYKA(depth)) => {
+                            (PixelFormat::Rgba8, ColorModel::Cmyk, depth, true)
+                        }
+                        Some(tiff::ColorType::Gray(depth)) => {
+                            (PixelFormat::Rgba8, ColorModel::Gray, depth, false)
+                        }
+                        Some(tiff::ColorType::GrayA(depth)) => {
+                            (PixelFormat::Rgba8, ColorModel::Gray, depth, true)
+                        }
+                        Some(tiff::ColorType::RGB(depth) | tiff::ColorType::Palette(depth)) => {
+                            (PixelFormat::Rgba8, ColorModel::Rgb, depth, false)
+                        }
+                        Some(tiff::ColorType::RGBA(depth)) => {
+                            (PixelFormat::Rgba8, ColorModel::Rgb, depth, true)
+                        }
+                        _ => {
+                            let (model, depth) = color_from_extended(decoder.original_color_type());
+                            (
+                                PixelFormat::Rgba8,
+                                model,
+                                depth,
+                                decoder.color_type().has_alpha(),
+                            )
+                        }
                     };
+                    (
+                        orientation,
+                        profile,
+                        icc_oversized,
+                        pixel_format,
+                        model,
+                        bit_depth,
+                        has_alpha,
+                    )
+                } else {
+                    let (profile, icc_oversized) =
+                        bound_icc(decoder.icc_profile().map_err(image_error)?, icc_cap);
+                    let (model, bit_depth) = color_from_extended(decoder.original_color_type());
+                    (
+                        orientation(decoder.exif_metadata().map_err(image_error)?),
+                        profile,
+                        icc_oversized,
+                        PixelFormat::Rgba8,
+                        model,
+                        bit_depth,
+                        decoder.color_type().has_alpha(),
+                    )
+                };
                 describe(
                     dimensions,
                     bytes * 2

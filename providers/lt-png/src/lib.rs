@@ -327,7 +327,12 @@ impl Session for PngSession {
             request.target,
             MAX_RGBA_PIXELS * 4,
         )?;
-        let mut reader = bounded_reader(&*self.source, Some((width, height)), self.reader, self.reader)?;
+        let mut reader = bounded_reader(
+            &*self.source,
+            Some((width, height)),
+            self.reader,
+            self.reader,
+        )?;
         let (color, depth) = reader.output_color_type();
         let samples = match (color, depth) {
             (ColorType::Rgba, BitDepth::Eight) => 4,
