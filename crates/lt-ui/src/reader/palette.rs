@@ -103,6 +103,7 @@ impl Unavailable {
                 DisabledReason::CannotBookmark => "Bookmarks need a library",
                 DisabledReason::AlreadyInFullscreenState => "Already that way",
                 DisabledReason::NoFilmstrip => "The filmstrip is hidden",
+                DisabledReason::LoupeInactive => "Loupe is not active",
             },
             Self::NotHere => "Not available here",
             Self::NotYet => "Not available yet",
@@ -340,6 +341,7 @@ impl ReaderView {
             stretch: self.sizing.selection.mode(),
             flipped_horizontal: self.transforms.manual.flipped(FlipAxis::Horizontal),
             flipped_vertical: self.transforms.manual.flipped(FlipAxis::Vertical),
+            loupe_active: self.loupe.is_active(),
             ..BookState::default()
         });
         let mut state = ReaderState {

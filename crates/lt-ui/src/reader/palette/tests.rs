@@ -865,6 +865,7 @@ fn every_reason_reads_as_its_own_sentence() {
         CannotBookmark,
         AlreadyInFullscreenState,
         NoFilmstrip,
+        LoupeInactive,
     ]
     .map(Unavailable::Disabled)
     .into_iter()
