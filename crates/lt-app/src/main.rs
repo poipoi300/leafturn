@@ -1465,6 +1465,104 @@ mod tests {
     }
 
     #[test]
+    fn a_6_mp_comic_page_refines_to_full_resolution_under_low_memory() {
+        use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
+        use lt_sched::still::{Demand, Group, Scheduler, Subscriber, Subscription};
+        use std::time::Duration;
+
+        let (width, height) = (1988_u32, 3056_u32);
+        let pixels: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| [x, y, x ^ y].map(|v| v.to_le_bytes()[0] | 7))
+            })
+            .collect();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .encode(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("manga.cbz");
+        let mut zip = ZipBuilder::new(std::fs::File::create(&path).unwrap());
+        zip.add(MemberSpec::stored(b"001.jpg"), &jpeg).unwrap();
+        zip.finish(b"", Zip64::Auto).unwrap();
+
+        let book = scheduled_book(&path);
+        let limits = Limits::low_memory();
+        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        // Learn the preview's input and scratch credit the way the reader does.
+        let mut urgency = DecodeUrgency::Visible;
+        let preview = loop {
+            let job = book
+                .job(0, Quality::Preview, None, urgency, limits)
+                .unwrap();
+            match run(&job) {
+                Err(DecodeFailure::Credit { bytes, .. }) => urgency = DecodeUrgency::Retry(bytes),
+                _ => break job,
+            }
+        };
+
+        let mut scheduler: Scheduler<_, _, DecodeOutput> = Scheduler::new(limits);
+        let reader = Subscriber { owner: 1, epoch: 0 };
+        scheduler.advance(reader);
+        let demand = |group| Demand {
+            group,
+            deadline: Duration::ZERO,
+            earliest: Duration::ZERO,
+            after: vec![],
+            distance: 0,
+        };
+        let subscription = scheduler.subscribe(
+            reader,
+            preview.key,
+            demand(Group::VisiblePreview),
+            preview.work,
+        );
+        assert!(matches!(subscription, Subscription::Waiting));
+        let work = scheduler.dispatch(Duration::ZERO).unwrap();
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+            panic!("the preview decodes");
+        };
+        let hint = output.detail.expect("a scaled preview offers detail");
+        let bytes = output.bytes;
+        scheduler
+            .complete(work.attempt, Duration::ZERO, Some((output, bytes)))
+            .unwrap();
+
+        // The provider's 46.35 MiB full-frame workspace plus 2 MiB staging
+        // once exceeded the 48 MiB scratch share and was refused as too large.
+        let detail = book
+            .job(
+                0,
+                Quality::Detail,
+                Some(hint),
+                DecodeUrgency::Visible,
+                limits,
+            )
+            .unwrap();
+        let scratch = detail.work.bytes.scratch;
+        let subscription = scheduler.subscribe(
+            reader,
+            detail.key,
+            demand(Group::VisibleRefinement),
+            detail.work,
+        );
+        assert!(matches!(subscription, Subscription::Waiting));
+        assert!(scratch < 22 * MIB);
+        let work = scheduler.dispatch(Duration::ZERO).unwrap();
+        // The resident preview and the detail reservation together stay
+        // within the decode share of the 192 MiB host profile.
+        assert!(scheduler.charged_bytes() <= limits.bytes);
+        assert!(limits.bytes < 192 * MIB);
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+            panic!("the detail decodes");
+        };
+        let pyramid = output.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (width, height));
+        assert_eq!(output.display_size, (f64::from(width), f64::from(height)));
+        assert!(output.detail.is_none());
+    }
+
+    #[test]
     fn jpeg_input_retry_can_fit_low_memory_prefetch() {
         use image::ImageEncoder as _;
 
