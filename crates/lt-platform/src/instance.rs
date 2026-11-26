@@ -8,9 +8,10 @@
 //! the socket refuses the connection, and replaced.
 //!
 //! On Linux the socket is a Unix domain socket in the session's runtime
-//! directory (see [`unix`]), which a Flatpak sandbox without network access
-//! still reaches; elsewhere, and on Linux when no socket path fits, it is a
-//! loopback TCP port.
+//! directory (the `unix` module), which a Flatpak sandbox without network
+//! access still reaches, and only a lock file and socket the launching user
+//! owns are trusted; elsewhere, and on Linux when no socket path fits or
+//! works, it is a loopback TCP port.
 //!
 //! The socket carries the launch's raw arguments and working directory, never
 //! parsed paths, so the running program builds the queue exactly as a cold
@@ -32,7 +33,7 @@ use crate::activation::{ActivationQueue, OpenRequest, OpenSource};
 mod unix;
 
 #[cfg(target_os = "linux")]
-use unix::Runtime;
+use unix::{Runtime, open_lock};
 
 /// The session's say in where the socket lives; only Linux has one.
 #[cfg(not(target_os = "linux"))]
@@ -45,9 +46,18 @@ impl Runtime {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn open_lock(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
 /// The file in the instance directory that publishes the running program.
 const LOCK_NAME: &str = "instance.lock";
 const LOCK_MAGIC: &str = "leafturn-instance 1";
+/// More than any lock this program writes: the magic, a hex-encoded socket
+/// path that fits in `sun_path`, and the token. A longer file is not a lock,
+/// and reading stops there, so a planted file cannot ask for memory.
+const MAX_LOCK: usize = 512;
 const MAGIC: &[u8; 4] = b"LTH1";
 const TOKEN_BYTES: usize = 16;
 /// The most a hand-off may carry, so a stray connection cannot ask for
@@ -265,8 +275,8 @@ impl Drop for InstanceLock {
         // Another launch may have replaced a lock it judged stale; remove
         // only the one this program wrote, while no launch is deciding.
         let _guard = self.path.parent().map(guard);
-        if fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents)
-            && let Err(error) = remove_lock(&self.path)
+        if lock_text(&self.path).is_some_and(|current| current == self.contents)
+            && let Err(error) = remove_if_present(&self.path)
         {
             eprintln!("Could not withdraw {}: {error}", self.path.display());
         }
@@ -441,6 +451,9 @@ fn guard(directory: &Path) -> Result<File, InstanceError> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
+        // A symlink planted in a shared directory must not choose the file.
+        #[cfg(target_os = "linux")]
+        options.custom_flags(unix::O_NOFOLLOW);
     }
     let file = options
         .open(directory.join(GUARD_NAME))
@@ -471,16 +484,18 @@ fn claim_with(
                 Ok(()) => return Ok(Claim::Delivered),
                 Err(error) if is_gone(&error) => {
                     // Only the lock that was tried is stale.
-                    if fs::read_to_string(&lock_path).is_ok_and(|now| now == published.text) {
-                        remove_lock(&lock_path).map_err(io_error("cannot remove a stale lock"))?;
+                    if lock_text(&lock_path).is_some_and(|now| now == published.text) {
+                        remove_if_present(&lock_path)
+                            .map_err(io_error("cannot remove a stale lock"))?;
                     }
                     continue;
                 }
                 Err(error) => return Err(InstanceError::Unresponsive(error)),
             }
-        } else if lock_path.exists() {
-            // Not a lock this program wrote: nothing is listening for it.
-            remove_lock(&lock_path).map_err(io_error("cannot remove an unreadable lock"))?;
+        } else if fs::symlink_metadata(&lock_path).is_ok() {
+            // Not a lock this program wrote, even a dangling symlink: nothing
+            // is listening for it. Removing a symlink never touches its target.
+            remove_if_present(&lock_path).map_err(io_error("cannot remove an unreadable lock"))?;
         }
         let bound = bind(directory, runtime)?;
         let mut token = [0; TOKEN_BYTES];
@@ -551,8 +566,8 @@ fn bind(_directory: &Path, _runtime: &Runtime) -> Result<Bound, InstanceError> {
     bind_tcp()
 }
 
-/// Removes a lock; one that is already gone is what was wanted.
-fn remove_lock(path: &Path) -> io::Result<()> {
+/// Removes a file; one that is already gone is what was wanted.
+fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -576,24 +591,41 @@ struct Published {
     endpoint: Endpoint,
     token: [u8; TOKEN_BYTES],
     text: String,
-    /// The user who wrote the lock, the only one whose socket is trusted.
-    #[cfg(target_os = "linux")]
-    owner: u32,
+}
+
+/// The text of the lock at `path`, when it is a file that may be a lock.
+fn lock_text(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    open_lock(path)
+        .ok()?
+        .take(MAX_LOCK as u64 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() <= MAX_LOCK).then_some(text)
 }
 
 fn read_lock(path: &Path) -> Option<Published> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = lock_text(path)?;
     let mut lines = text.lines();
     if lines.next()? != LOCK_MAGIC {
         return None;
     }
     let endpoint = Endpoint::parse(lines.next()?)?;
     let token = unhex(lines.next()?)?;
+    if lines.next().is_some() {
+        return None;
+    }
+    // A socket outside this profile was not published by this profile's
+    // program, so a lock naming one is no lock of this program's.
+    #[cfg(target_os = "linux")]
+    if let Endpoint::Unix(socket) = &endpoint
+        && !unix::in_scope(socket, path.parent()?)
+    {
+        return None;
+    }
     Some(Published {
         endpoint,
         token,
-        #[cfg(target_os = "linux")]
-        owner: std::os::unix::fs::MetadataExt::uid(&fs::metadata(path).ok()?),
         text,
     })
 }
@@ -614,7 +646,7 @@ fn deliver(published: &Published, handoff: &Handoff) -> io::Result<()> {
             )
         }
         #[cfg(target_os = "linux")]
-        Endpoint::Unix(path) => send(unix::connect(path, published.owner)?, published, handoff),
+        Endpoint::Unix(path) => send(unix::connect(path)?, published, handoff),
     }
 }
 
@@ -680,8 +712,32 @@ mod tests {
         }
     }
 
+    /// Claims `directory` in a session of its own, so no test reaches the
+    /// real runtime directory.
+    fn claim_here(directory: &Path, handoff: &Handoff) -> Result<Claim, InstanceError> {
+        claim_with(directory, handoff, &isolated(directory))
+    }
+
+    /// A private runtime directory inside the test's own directory.
+    #[cfg(target_os = "linux")]
+    fn isolated(directory: &Path) -> Runtime {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let session = directory.join("run");
+        // Launches that start together make it together.
+        let _ = fs::DirBuilder::new().mode(0o700).create(&session);
+        Runtime {
+            directory: Some(session),
+            flatpak_id: None,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn isolated(_directory: &Path) -> Runtime {
+        Runtime
+    }
+
     fn primary(directory: &Path) -> Primary {
-        match claim(directory, &handoff(&[])).unwrap() {
+        match claim_here(directory, &handoff(&[])).unwrap() {
             Claim::Primary(primary) => primary,
             Claim::Delivered => panic!("nothing was running"),
         }
@@ -754,7 +810,7 @@ mod tests {
         let waiting = thread::scope(|scope| {
             let receiver = scope.spawn(|| running.server.wait().unwrap());
             assert!(matches!(
-                claim(directory.path(), &sent).unwrap(),
+                claim_here(directory.path(), &sent).unwrap(),
                 Claim::Delivered
             ));
             receiver.join().unwrap()
@@ -802,6 +858,40 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_with_more_than_a_lock_in_it_is_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join(LOCK_NAME);
+        let live = primary(directory.path());
+        let real = live.lock.contents.clone();
+        // A live program's lock with a line too many, or padded past any
+        // lock's size, names no program: the launch runs as its own.
+        for planted in [
+            format!("{real}extra\n"),
+            format!("{real}{}", "#".repeat(MAX_LOCK)),
+        ] {
+            fs::write(&lock, &planted).unwrap();
+            assert!(read_lock(&lock).is_none());
+            assert!(matches!(
+                claim_here(directory.path(), &handoff(&[])).unwrap(),
+                Claim::Primary(_)
+            ));
+        }
+        drop(live);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_where_the_lock_goes_is_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join(LOCK_NAME);
+        std::os::unix::fs::symlink(directory.path().join("nowhere"), &lock).unwrap();
+        let running = primary(directory.path());
+        assert!(fs::symlink_metadata(&lock).unwrap().file_type().is_file());
+        assert!(!directory.path().join("nowhere").exists());
+        drop(running);
+    }
+
+    #[test]
     fn a_connection_without_the_token_is_ignored() {
         let directory = tempfile::tempdir().unwrap();
         let running = primary(directory.path());
@@ -821,7 +911,7 @@ mod tests {
             large.write_all(&u32::MAX.to_le_bytes()).unwrap();
             drop((wrong, foreign, large));
             assert!(matches!(
-                claim(directory.path(), &real).unwrap(),
+                claim_here(directory.path(), &real).unwrap(),
                 Claim::Delivered
             ));
             receiver.join().unwrap()
@@ -845,7 +935,7 @@ mod tests {
             let mut sink = vec![0; 4096];
             let _ = stream.read(&mut sink);
         });
-        let error = claim(directory.path(), &handoff(&["a.cbz"])).unwrap_err();
+        let error = claim_here(directory.path(), &handoff(&["a.cbz"])).unwrap_err();
         assert!(matches!(error, InstanceError::Unresponsive(_)), "{error}");
         assert_eq!(fs::read_to_string(&lock).unwrap(), text);
         holder.join().unwrap();
@@ -861,7 +951,7 @@ mod tests {
                     let path = directory.path();
                     scope.spawn(move || {
                         let sent = handoff(&[&format!("{number}.cbz")]);
-                        match claim(path, &sent).unwrap() {
+                        match claim_here(path, &sent).unwrap() {
                             Claim::Delivered => 0,
                             Claim::Primary(running) => {
                                 // Every other launch delivers to this one.
@@ -899,7 +989,7 @@ mod tests {
                 }
             });
             assert!(matches!(
-                claim(directory.path(), &real).unwrap(),
+                claim_here(directory.path(), &real).unwrap(),
                 Claim::Delivered
             ));
             let received = receiver.join().unwrap();

@@ -6,36 +6,46 @@
 //! of an app, and a native launch uses `$XDG_RUNTIME_DIR/leafturn`. The
 //! socket's name is a hash of the canonical instance directory, so profiles
 //! never share a socket and the path stays short however deep the profile
-//! lies. When the session has no runtime directory, or the socket cannot be
-//! made there, it sits in the instance directory itself, and when neither
-//! works the caller falls back to loopback TCP. Senders follow the path the
-//! lock names, so a launch that fell back is still reached.
+//! lies. When the session has no usable runtime directory, or the socket
+//! cannot be made there, it sits in the instance directory itself, and when
+//! neither works the caller falls back to loopback TCP. Senders follow the
+//! path the lock names, so a launch that fell back is still reached.
 //!
-//! The socket is `0600` and its directory must belong to this user; the
-//! runtime subdirectory must also be a real directory no one else can enter.
-//! A sender connects only to a socket owned by whoever wrote the lock, which
-//! trusts the instance directory exactly as much as the TCP lock did.
+//! Nothing another user controls is trusted. Every directory on the way to a
+//! socket must be a real directory, not a symlink, that this user owns and no
+//! one else may write; `$XDG_RUNTIME_DIR` and the directory holding a runtime
+//! socket must also be closed to everyone else. Each is checked before the
+//! socket is bound, and the socket file is created `0600`. A sender reads
+//! only a lock file this user owns, accepts only a socket path that can be
+//! this profile's, and connects only to a real socket this user owns, so a
+//! planted lock can neither redirect a hand-off nor aim it at another
+//! program's socket.
 //!
 //! A sender that cannot see the published socket, such as a sandbox given
 //! a native launch's profile, takes it for stale, as it does after logout
 //! empties `/run`; the two then run apart.
 
+mod sys;
+
 use std::{
-    ffi::OsString,
-    fs::{self, DirBuilder},
+    ffi::{OsStr, OsString, c_int},
+    fs::{self, DirBuilder, File, OpenOptions},
     io,
-    os::unix::{
-        ffi::OsStrExt as _,
-        fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
-        net::{UnixListener, UnixStream},
+    os::{
+        fd::AsFd as _,
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _},
+            net::{UnixListener, UnixStream},
+        },
     },
     path::{Component, Path, PathBuf},
-    sync::mpsc,
-    thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use super::TIMEOUT;
+pub(super) use sys::O_NOFOLLOW;
+
+use super::{TIMEOUT, is_gone, remove_if_present};
 
 /// The bytes in `sockaddr_un.sun_path`, which must also hold the closing NUL.
 const SUN_PATH: usize = 108;
@@ -44,6 +54,12 @@ const SUN_PATH: usize = 108;
 const FALLBACK_NAME: &str = "instance.sock";
 /// The runtime subdirectory a native launch keeps its sockets in.
 const NATIVE_DIRECTORY: &str = "leafturn";
+/// Launches take turns under the instance guard, so a short queue is plenty.
+const BACKLOG: c_int = 16;
+/// The permission bits that let other users into a directory.
+const OTHERS: u32 = 0o077;
+/// The permission bits that let other users change a directory's entries.
+const OTHERS_WRITE: u32 = 0o022;
 
 /// The parts of the session that decide where the socket lives.
 #[derive(Clone, Debug, Default)]
@@ -63,22 +79,102 @@ impl Runtime {
         }
     }
 
-    /// The directory sockets live in, when the session has one. A relative
-    /// `XDG_RUNTIME_DIR` is ignored, as the XDG specification asks, and an
-    /// app ID that is not a single name is not a sandbox's.
-    fn socket_directory(&self) -> Option<PathBuf> {
-        let base = self.directory.as_ref().filter(|base| base.is_absolute())?;
-        let sandbox = self.flatpak_id.as_deref().map(Path::new).filter(|id| {
-            matches!(
-                id.components().collect::<Vec<_>>()[..],
-                [Component::Normal(_)]
-            )
-        });
-        Some(match sandbox {
-            Some(id) => base.join("app").join(id),
-            None => base.join(NATIVE_DIRECTORY),
-        })
+    /// `$XDG_RUNTIME_DIR` without a trailing slash, when it is absolute, as
+    /// the XDG specification asks, and names no parent directory.
+    fn base(&self) -> Option<PathBuf> {
+        let base = self
+            .directory
+            .as_deref()
+            .filter(|base| base.is_absolute())?;
+        let parts = base.components();
+        (!parts.clone().any(|part| part == Component::ParentDir)).then(|| parts.collect())
     }
+
+    /// The Flatpak app ID, when it is one plain name.
+    fn sandbox(&self) -> Option<&OsStr> {
+        self.flatpak_id.as_deref().filter(|id| plain_name(id))
+    }
+
+    /// The directories from the runtime directory down to the one that
+    /// holds sockets, which is last.
+    fn steps(&self) -> Option<Vec<Step>> {
+        let base = self.base()?;
+        let mut steps = vec![Step::existing(base.clone(), OTHERS)];
+        match self.sandbox() {
+            Some(id) => {
+                let app = base.join("app");
+                // Bubblewrap makes `app` 0755 inside a sandbox, under the
+                // private runtime directory.
+                steps.push(Step::made(app.clone(), OTHERS_WRITE));
+                steps.push(Step::made(app.join(id), OTHERS));
+            }
+            None => steps.push(Step::made(base.join(NATIVE_DIRECTORY), OTHERS)),
+        }
+        Some(steps)
+    }
+}
+
+/// Whether `name` is a single path component: not empty, `.` or `..`, and
+/// without a slash, which could make the kernel follow a symlink at its end.
+fn plain_name(name: &OsStr) -> bool {
+    let bytes = name.as_bytes();
+    !matches!(bytes, b"" | b"." | b"..") && !bytes.contains(&b'/') && !bytes.contains(&0)
+}
+
+/// A directory on the way to a socket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Step {
+    path: PathBuf,
+    /// The permission bits no other user may hold on it.
+    forbidden: u32,
+    /// Whether to make it when it is missing.
+    make: bool,
+}
+
+impl Step {
+    fn existing(path: PathBuf, forbidden: u32) -> Self {
+        Self {
+            path,
+            forbidden,
+            make: false,
+        }
+    }
+
+    fn made(path: PathBuf, forbidden: u32) -> Self {
+        Self {
+            path,
+            forbidden,
+            make: true,
+        }
+    }
+
+    /// Makes the directory when it is missing and may be made, then checks
+    /// that it is one this user alone controls.
+    fn secure(&self) -> io::Result<()> {
+        if self.make
+            && let Err(error) = DirBuilder::new().mode(0o700).create(&self.path)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(at(&self.path)(error));
+        }
+        owned_directory(&self.path, self.forbidden)
+    }
+}
+
+/// Checks that `directory` is a real directory, not a symlink, that this user
+/// owns and that grants no other user the `forbidden` bits.
+fn owned_directory(directory: &Path, forbidden: u32) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(directory).map_err(at(directory))?;
+    if !metadata.file_type().is_dir() {
+        return Err(refused(directory, "is not a directory"));
+    }
+    if metadata.uid() != sys::euid() {
+        return Err(refused(directory, "belongs to another user"));
+    }
+    if metadata.mode() & forbidden != 0 {
+        return Err(refused(directory, "is open to other users"));
+    }
+    Ok(())
 }
 
 /// The socket a running program bound, removed when the program withdraws
@@ -142,94 +238,103 @@ fn refused(path: &Path, reason: &str) -> io::Error {
     )
 }
 
-/// Names what failed, keeping the system's kind of error.
-fn context(what: &'static str) -> impl FnOnce(io::Error) -> io::Error {
-    move |error| io::Error::new(error.kind(), format!("{what}: {error}"))
+/// Names the path an error happened at, keeping the kind of error.
+fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error + '_ {
+    move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
-/// Makes `directory` if it is missing, and refuses one that is a symlink,
-/// not a directory, or open to other users.
-fn private_directory(directory: &Path) -> io::Result<()> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-        .map_err(context("cannot create the runtime socket directory"))?;
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.file_type().is_dir() {
-        return Err(refused(directory, "is not a directory"));
+/// A socket that is not there has no program behind it.
+fn gone_if_missing(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::NotFound {
+        io::Error::new(io::ErrorKind::ConnectionRefused, error)
+    } else {
+        error
     }
-    if metadata.mode() & 0o077 != 0 {
-        return Err(refused(directory, "is open to other users"));
-    }
-    Ok(())
 }
 
-/// Connects to `path`, giving up after `timeout`: a listener whose queue is
-/// full holds a connect, and with it the instance guard, until it accepts.
-/// The standard library has no connect timeout for Unix sockets, so the
-/// connect runs on a thread of its own; one that gives up is left blocked
-/// until that listener accepts or closes, and its connection is then dropped.
+/// Connects to `path`, giving up after `timeout`. A listener whose queue is
+/// full holds a connect, and with it the instance guard, until it accepts;
+/// the kernel bounds that wait by the socket's send timeout.
 fn connect_within(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let (sender, receiver) = mpsc::channel();
-    let target = path.to_path_buf();
-    thread::Builder::new()
-        .name("lt-instance-connect".to_owned())
-        .spawn(move || sender.send(UnixStream::connect(target)))?;
-    receiver.recv_timeout(timeout).unwrap_or_else(|error| {
-        let reason = match error {
-            mpsc::RecvTimeoutError::Timeout => "did not accept a connection in time",
-            mpsc::RecvTimeoutError::Disconnected => "could not be connected to",
-        };
-        Err(io::Error::new(
+    let deadline = Instant::now() + timeout;
+    let timed_out = || {
+        io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("{} {reason}", path.display()),
-        ))
-    })
+            format!("{} did not accept a connection in time", path.display()),
+        )
+    };
+    let stream = UnixStream::from(sys::stream_socket()?);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(timed_out)?;
+        stream.set_write_timeout(Some(remaining))?;
+        match sys::connect_to(stream.as_fd(), path) {
+            Ok(()) => return Ok(stream),
+            // A signal is not the listener's answer: try again before the
+            // deadline.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(timed_out()),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Removes a socket left at `path` by a program that died. Only a socket that
 /// refuses connections is removed: anything else at the path is refused, and
 /// a socket that answers belongs to a program this profile's lock does not
-/// name.
+/// name. A socket that vanishes meanwhile is as good as removed.
 fn clear_stale(path: &Path) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other?,
+        other => other.map_err(at(path))?,
     };
     if !metadata.file_type().is_socket() {
         return Err(refused(path, "is not a socket"));
     }
-    match connect_within(path, TIMEOUT) {
+    match connect_within(path, TIMEOUT).map_err(gone_if_missing) {
         Ok(_) => Err(refused(path, "is held by a program the lock does not name")),
-        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(path),
+        Err(error) if is_gone(&error) => remove_if_present(path),
         Err(error) => Err(error),
     }
 }
 
-/// Binds a socket at `path`, first making `private` the private directory
-/// that holds it when the path is in the runtime directory.
-fn bind_at(path: &Path, private: Option<&Path>) -> io::Result<(UnixListener, SocketFile)> {
-    if let Some(directory) = private {
-        private_directory(directory)?;
+/// Where the socket for the canonical instance directory `instance` may go,
+/// best first, each with the directories to secure before binding there.
+fn candidates(instance: &Path, runtime: &Runtime) -> Vec<(PathBuf, Vec<Step>)> {
+    let in_runtime = runtime.steps().map(|steps| {
+        let directory = &steps.last().expect("the runtime directory is a step").path;
+        (directory.join(socket_name(instance)), steps)
+    });
+    let beside_lock = (
+        instance.join(FALLBACK_NAME),
+        vec![Step::existing(instance.to_path_buf(), OTHERS_WRITE)],
+    );
+    in_runtime
+        .into_iter()
+        .chain([beside_lock])
+        .filter(|(path, _)| fits(path))
+        .collect()
+}
+
+/// Binds a socket at `path` once every directory in `steps` is secure.
+fn bind_at(path: &Path, steps: &[Step]) -> io::Result<(UnixListener, SocketFile)> {
+    for step in steps {
+        step.secure()?;
     }
     clear_stale(path)?;
-    let listener = UnixListener::bind(path).map_err(context("cannot listen"))?;
+    let socket = sys::stream_socket()?;
+    // Set before the file exists, so it never appears with looser bits.
+    sys::set_mode(socket.as_fd(), 0o600)?;
+    sys::bind_to(socket.as_fd(), path).map_err(at(path))?;
     // Own the file at once, so a step below that fails removes it.
-    let mut socket = SocketFile {
+    let file = SocketFile {
         path: path.to_path_buf(),
         identity: identity(&fs::symlink_metadata(path)?),
     };
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let metadata = fs::symlink_metadata(path)?;
-    socket.identity = identity(&metadata);
-    // The socket was made by this process, so its owner is this user: a
-    // directory someone else owns could swap it after it is published.
-    let parent = path.parent().unwrap_or(Path::new("/"));
-    if fs::metadata(parent)?.uid() != metadata.uid() {
-        return Err(refused(parent, "belongs to another user"));
-    }
-    Ok((listener, socket))
+    sys::listen_on(socket.as_fd(), BACKLOG)?;
+    Ok((UnixListener::from(socket), file))
 }
 
 /// Binds the hand-off socket for the instance directory `instance`: in the
@@ -239,14 +344,8 @@ fn bind_at(path: &Path, private: Option<&Path>) -> io::Result<(UnixListener, Soc
 pub(super) fn bind(instance: &Path, runtime: &Runtime) -> Option<(UnixListener, SocketFile)> {
     // Two spellings of one profile reach one program.
     let instance = fs::canonicalize(instance).ok()?;
-    let in_runtime = runtime
-        .socket_directory()
-        .map(|directory| (directory.join(socket_name(&instance)), Some(directory)));
-    let candidates = in_runtime
-        .into_iter()
-        .chain([(instance.join(FALLBACK_NAME), None)]);
-    for (path, private) in candidates.filter(|(path, _)| fits(path)) {
-        match bind_at(&path, private.as_deref()) {
+    for (path, steps) in candidates(&instance, runtime) {
+        match bind_at(&path, &steps) {
             Ok(bound) => return Some(bound),
             Err(error) => eprintln!("Not handing off through {} — {error}", path.display()),
         }
@@ -254,41 +353,99 @@ pub(super) fn bind(instance: &Path, runtime: &Runtime) -> Option<(UnixListener, 
     None
 }
 
-/// Connects to the published socket at `path` once it is a socket that
-/// `owner`, the user who wrote the lock, owns. A socket that is gone reads as
-/// a refused connection: nothing is running behind the lock.
-pub(super) fn connect(path: &Path, owner: u32) -> io::Result<UnixStream> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            io::Error::new(io::ErrorKind::ConnectionRefused, error)
-        } else {
-            error
-        }
-    })?;
-    if !metadata.file_type().is_socket() || metadata.uid() != owner {
+/// Opens the lock at `path` for reading: never through a symlink, never
+/// waiting on a FIFO, and only when the descriptor it opened is a regular
+/// file this user owns.
+pub(super) fn open_lock(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() || metadata.uid() != sys::euid() {
+        return Err(refused(path, "is not this user's lock"));
+    }
+    Ok(file)
+}
+
+/// Whether `socket`, read from the lock in the instance directory
+/// `instance`, can be that profile's socket: the instance directory's own,
+/// or one named for the profile. Any other path may be another program's
+/// socket, which must never be sent a hand-off.
+pub(super) fn in_scope(socket: &Path, instance: &Path) -> bool {
+    let Ok(instance) = fs::canonicalize(instance) else {
+        return false;
+    };
+    // Spelled the one way that names it plainly: absolute, with no `.`,
+    // `..`, doubled or trailing slash, and no NUL.
+    let normal: PathBuf = socket.components().collect();
+    let plain = socket.is_absolute()
+        && normal.as_os_str() == socket.as_os_str()
+        && !socket.components().any(|part| part == Component::ParentDir)
+        && fits(socket)
+        && !socket.as_os_str().as_bytes().contains(&0);
+    plain
+        && (socket == instance.join(FALLBACK_NAME)
+            || socket.file_name() == Some(OsStr::new(&socket_name(&instance))))
+}
+
+/// Whether `metadata` describes a real socket, not a symlink to one, that
+/// `user` owns.
+fn is_users_socket(metadata: &fs::Metadata, user: u32) -> bool {
+    metadata.file_type().is_socket() && metadata.uid() == user
+}
+
+/// Connects to the socket at `path`, which a lock named and `in_scope`
+/// accepted, once its directory and the socket itself are this user's. A
+/// socket that is gone reads as a refused connection: nothing is running
+/// behind the lock.
+pub(super) fn connect(path: &Path) -> io::Result<UnixStream> {
+    // Others may read the instance directory; a directory that holds runtime
+    // sockets is closed to them.
+    let forbidden = if path.file_name() == Some(OsStr::new(FALLBACK_NAME)) {
+        OTHERS_WRITE
+    } else {
+        OTHERS
+    };
+    owned_directory(path.parent().unwrap_or(Path::new("/")), forbidden).map_err(gone_if_missing)?;
+    let metadata = fs::symlink_metadata(path).map_err(gone_if_missing)?;
+    if !is_users_socket(&metadata, sys::euid()) {
         return Err(refused(path, "is not this user's instance socket"));
     }
-    connect_within(path, TIMEOUT)
+    connect_within(path, TIMEOUT).map_err(gone_if_missing)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::{
+        os::unix::{
+            ffi::OsStringExt as _,
+            fs::{PermissionsExt as _, symlink},
+        },
+        sync::mpsc,
+        thread,
+    };
 
     use super::{
-        super::{Claim, Handoff, LOCK_NAME, Primary, claim_with},
+        super::{
+            Claim, GUARD_NAME, Handoff, InstanceError, LOCK_MAGIC, LOCK_NAME, Primary, TOKEN_BYTES,
+            claim_with, hex,
+        },
         *,
     };
 
     const APP_ID: &str = "io.github.poipoi300.Leafturn";
 
     /// A directory with a short path, so a socket inside it always fits in
-    /// `sun_path` however long `TMPDIR` is.
+    /// `sun_path` however long `TMPDIR` is. Like a runtime directory, only
+    /// this user may enter it.
     fn short() -> tempfile::TempDir {
-        tempfile::Builder::new()
+        let directory = tempfile::Builder::new()
             .prefix("lt-")
             .tempdir_in("/tmp")
-            .unwrap()
+            .unwrap();
+        chmod(directory.path(), 0o700);
+        directory
     }
 
     fn handoff(arguments: &[&str]) -> Handoff {
@@ -306,6 +463,13 @@ mod tests {
         }
     }
 
+    fn sandbox(directory: &Path, id: &str) -> Runtime {
+        Runtime {
+            flatpak_id: Some(id.into()),
+            ..runtime(directory)
+        }
+    }
+
     fn primary(instance: &Path, runtime: &Runtime) -> Primary {
         match claim_with(instance, &handoff(&[]), runtime).unwrap() {
             Claim::Primary(primary) => primary,
@@ -317,12 +481,15 @@ mod tests {
         primary.lock.socket.as_ref().unwrap().path().to_path_buf()
     }
 
-    /// Where the runtime directory puts the socket for `profile`.
+    /// Secures the runtime directories and returns where the socket for
+    /// `profile` goes in them.
     fn runtime_socket(runtime: &Runtime, profile: &Path) -> PathBuf {
-        runtime
-            .socket_directory()
-            .unwrap()
-            .join(socket_name(&fs::canonicalize(profile).unwrap()))
+        let steps = runtime.steps().unwrap();
+        for step in &steps {
+            step.secure().unwrap();
+        }
+        let canonical = fs::canonicalize(profile).unwrap();
+        steps.last().unwrap().path.join(socket_name(&canonical))
     }
 
     /// Where the socket for `profile` goes when the runtime directory fails.
@@ -332,6 +499,28 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o777
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn lock_naming(socket: &Path) -> String {
+        let endpoint = format!("unix:{}", hex(socket.as_os_str().as_bytes()));
+        format!("{LOCK_MAGIC}\n{endpoint}\n{}\n", hex(&[3; TOKEN_BYTES]))
+    }
+
+    /// A listener that never accepts, and whether anything connected to it.
+    fn bystander(path: &Path) -> UnixListener {
+        let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    }
+
+    fn untouched(listener: &UnixListener) -> bool {
+        listener
+            .accept()
+            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
     }
 
     /// Sends `sent` from a second launch and returns what the running
@@ -347,30 +536,57 @@ mod tests {
         })
     }
 
+    /// Claims on another thread, failing if the claim does not finish in
+    /// time instead of hanging the test.
+    fn claim_in_time(instance: &Path, runtime: &Runtime) -> Result<Claim, InstanceError> {
+        let (sender, receiver) = mpsc::channel();
+        let (instance, runtime) = (instance.to_path_buf(), runtime.clone());
+        thread::spawn(move || {
+            let _ = sender.send(claim_with(&instance, &handoff(&[]), &runtime));
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the claim waited")
+    }
+
     #[test]
-    fn the_session_decides_the_socket_directory() {
+    fn the_session_decides_the_socket_directories() {
         let base = PathBuf::from("/run/user/1000");
-        let with = |directory: Option<&str>, id: Option<&str>| {
+        let steps = |directory: Option<&str>, id: Option<&str>| {
             Runtime {
                 directory: directory.map(PathBuf::from),
                 flatpak_id: id.map(OsString::from),
             }
-            .socket_directory()
+            .steps()
         };
-        assert_eq!(with(None, None), None);
-        assert_eq!(with(Some("run/user"), Some(APP_ID)), None, "relative");
+        assert_eq!(steps(None, None), None);
+        assert_eq!(steps(Some("run/user"), Some(APP_ID)), None, "relative");
+        assert_eq!(steps(Some("/run/user/../1000"), None), None, "parent");
+        let native = vec![
+            Step::existing(base.clone(), OTHERS),
+            Step::made(base.join("leafturn"), OTHERS),
+        ];
+        assert_eq!(steps(Some("/run/user/1000"), None), Some(native.clone()));
         assert_eq!(
-            with(Some("/run/user/1000"), None),
-            Some(base.join("leafturn"))
+            steps(Some("/run/user/1000/"), None),
+            Some(native.clone()),
+            "a trailing slash is dropped"
         );
         assert_eq!(
-            with(Some("/run/user/1000"), Some(APP_ID)),
-            Some(base.join("app").join(APP_ID))
+            steps(Some("/run/user/1000"), Some(APP_ID)),
+            Some(vec![
+                Step::existing(base.clone(), OTHERS),
+                Step::made(base.join("app"), OTHERS_WRITE),
+                Step::made(base.join("app").join(APP_ID), OTHERS),
+            ])
         );
-        for odd in ["", "..", ".", "a/b", "/abs"] {
+        // An ID that is not one plain name is not a sandbox's; with a
+        // trailing slash the kernel would follow a symlinked app directory.
+        let trailing = format!("{APP_ID}/");
+        for odd in ["", "..", ".", "a/b", "/abs", trailing.as_str()] {
             assert_eq!(
-                with(Some("/run/user/1000"), Some(odd)),
-                Some(base.join("leafturn")),
+                steps(Some("/run/user/1000"), Some(odd)),
+                Some(native.clone()),
                 "{odd:?}"
             );
         }
@@ -418,12 +634,13 @@ mod tests {
     fn flatpak_instances_meet_in_the_shared_app_directory() {
         let session = short();
         let profile = short();
-        let sandbox = Runtime {
-            flatpak_id: Some(APP_ID.into()),
-            ..runtime(session.path())
-        };
+        // Bubblewrap leaves `app` readable inside the sandbox.
+        let app = session.path().join("app");
+        fs::create_dir(&app).unwrap();
+        chmod(&app, 0o755);
+        let sandbox = sandbox(session.path(), APP_ID);
         let running = primary(profile.path(), &sandbox);
-        let shared = session.path().join("app").join(APP_ID);
+        let shared = app.join(APP_ID);
         assert_eq!(socket_of(&running).parent(), Some(shared.as_path()));
         assert_eq!(mode(&shared), 0o700);
         // A second `flatpak run` sees the same runtime and profile.
@@ -459,6 +676,7 @@ mod tests {
         drop(alone);
         // Neither path fits: the hand-off uses loopback TCP.
         let long_session = session.path().join("r".repeat(100));
+        DirBuilder::new().mode(0o700).create(&long_session).unwrap();
         let tcp = primary(&deep, &runtime(&long_session));
         assert!(tcp.lock.socket.is_none());
         let lock = fs::read_to_string(deep.join(LOCK_NAME)).unwrap();
@@ -476,7 +694,6 @@ mod tests {
         let profile = short();
         let runtime = runtime(session.path());
         let path = runtime_socket(&runtime, profile.path());
-        private_directory(path.parent().unwrap()).unwrap();
         // A program that died leaves its socket file behind.
         drop(UnixListener::bind(&path).unwrap());
         let running = primary(profile.path(), &runtime);
@@ -492,9 +709,31 @@ mod tests {
         assert_eq!(socket_of(&again), path);
         drop(again);
         // A lock whose socket vanished, as `/run` empties at logout, is
-        // stale too.
+        // stale too, and so is one whose whole directory went.
         fs::write(&lock, &contents).unwrap();
         drop(primary(profile.path(), &runtime));
+        fs::write(&lock, &contents).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+        drop(primary(profile.path(), &runtime));
+    }
+
+    #[test]
+    fn a_socket_that_vanishes_while_it_is_cleared_counts_as_cleared() {
+        let session = short();
+        let path = session.path().join("stale.sock");
+        let missing = connect_within(&path, TIMEOUT).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(is_gone(&gone_if_missing(missing)));
+        remove_if_present(&path).unwrap();
+        // Another launch's cleanup races this one's at every step.
+        for _ in 0..100 {
+            drop(UnixListener::bind(&path).unwrap());
+            let rival = path.clone();
+            let remover = thread::spawn(move || remove_if_present(&rival));
+            clear_stale(&path).unwrap();
+            remover.join().unwrap().unwrap();
+            assert!(!path.exists());
+        }
     }
 
     #[test]
@@ -518,29 +757,88 @@ mod tests {
     }
 
     #[test]
-    fn an_unsafe_runtime_directory_is_passed_over() {
+    fn an_untrusted_runtime_directory_gets_no_socket_and_no_subdirectory() {
+        let profile = short();
+        let fallback = fallback_socket(profile.path());
+        // Missing: the runtime directory is the session's to make.
+        let gone = short().path().to_path_buf();
+        let running = primary(profile.path(), &runtime(&gone));
+        assert_eq!(socket_of(&running), fallback);
+        assert!(!gone.exists());
+        drop(running);
+        // Open to the group, as `XDG_RUNTIME_DIR=/tmp` would be.
+        let session = short();
+        chmod(session.path(), 0o770);
+        let running = primary(profile.path(), &runtime(session.path()));
+        assert_eq!(socket_of(&running), fallback);
+        assert!(!session.path().join(NATIVE_DIRECTORY).exists());
+        drop(running);
+        // A symlink to a private directory: whoever placed it chose where
+        // sockets go.
+        let elsewhere = short();
+        let link = session.path().join("link");
+        symlink(elsewhere.path(), &link).unwrap();
+        let running = primary(profile.path(), &runtime(&link));
+        assert_eq!(socket_of(&running), fallback);
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        drop(running);
+        // A directory another user owns, when this one is not root.
+        if sys::euid() != 0 {
+            let error = owned_directory(Path::new("/"), OTHERS_WRITE).unwrap_err();
+            assert!(error.to_string().contains("another user"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_unsafe_socket_directory_is_passed_over() {
         let session = short();
         let profile = short();
         let runtime = runtime(session.path());
         let directory = session.path().join(NATIVE_DIRECTORY);
         fs::create_dir(&directory).unwrap();
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o770)).unwrap();
-        let error = private_directory(&directory).unwrap_err();
+        chmod(&directory, 0o770);
+        let error = Step::made(directory.clone(), OTHERS).secure().unwrap_err();
         assert!(error.to_string().contains("open to other users"), "{error}");
         let running = primary(profile.path(), &runtime);
         assert_eq!(socket_of(&running), fallback_socket(profile.path()));
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         drop(running);
-        // A symlink to a private directory is passed over too: whoever
-        // placed it chose where the socket goes.
+        // A symlink to a private directory is passed over too.
         fs::remove_dir(&directory).unwrap();
         let elsewhere = short();
-        fs::set_permissions(elsewhere.path(), fs::Permissions::from_mode(0o700)).unwrap();
         symlink(elsewhere.path(), &directory).unwrap();
-        let error = private_directory(&directory).unwrap_err();
+        let error = Step::made(directory.clone(), OTHERS).secure().unwrap_err();
         assert!(error.to_string().contains("not a directory"), "{error}");
         let running = primary(profile.path(), &runtime);
         assert_eq!(socket_of(&running), fallback_socket(profile.path()));
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        drop(running);
+        // A directory that cannot be made is reported with its path.
+        let blocked = session.path().join("file");
+        fs::write(&blocked, "").unwrap();
+        let error = Step::made(blocked.join("sub"), OTHERS)
+            .secure()
+            .unwrap_err();
+        assert!(error.to_string().contains("file/sub"), "{error}");
+    }
+
+    #[test]
+    fn a_trailing_slash_app_id_cannot_reach_through_a_symlinked_app_directory() {
+        let session = short();
+        let profile = short();
+        let app = session.path().join("app");
+        DirBuilder::new().mode(0o700).create(&app).unwrap();
+        let elsewhere = short();
+        symlink(elsewhere.path(), app.join(APP_ID)).unwrap();
+        // The plain ID finds the symlink and passes it over.
+        let running = primary(profile.path(), &sandbox(session.path(), APP_ID));
+        assert_eq!(socket_of(&running), fallback_socket(profile.path()));
+        drop(running);
+        // With a trailing slash the ID is no sandbox's at all.
+        let slashed = format!("{APP_ID}/");
+        let running = primary(profile.path(), &sandbox(session.path(), &slashed));
+        let native = session.path().join(NATIVE_DIRECTORY);
+        assert_eq!(socket_of(&running).parent(), Some(native.as_path()));
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 
@@ -552,8 +850,8 @@ mod tests {
         let profile = short();
         let runtime = runtime(session.path());
         let directory = session.path().join(NATIVE_DIRECTORY);
-        private_directory(&directory).unwrap();
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+        Step::made(directory.clone(), OTHERS).secure().unwrap();
+        chmod(&directory, 0o500);
         if fs::write(directory.join("probe"), "").is_ok() {
             // Running as root, which may write anywhere: nothing to fall from.
             return;
@@ -564,7 +862,18 @@ mod tests {
         assert_eq!(hand_off(&running, profile.path(), &runtime, &sent), sent);
         // A profile directory that cannot be resolved falls back to TCP.
         assert!(bind(&session.path().join("missing"), &runtime).is_none());
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        chmod(&directory, 0o700);
+    }
+
+    #[test]
+    fn an_instance_directory_others_may_write_gets_no_socket() {
+        let profile = short();
+        chmod(profile.path(), 0o777);
+        let running = primary(profile.path(), &Runtime::default());
+        assert!(running.lock.socket.is_none());
+        assert!(!fallback_socket(profile.path()).exists());
+        drop(running);
+        chmod(profile.path(), 0o700);
     }
 
     #[test]
@@ -573,7 +882,6 @@ mod tests {
         let profile = short();
         let runtime = runtime(session.path());
         let path = runtime_socket(&runtime, profile.path());
-        private_directory(path.parent().unwrap()).unwrap();
         let target = session.path().join("target");
         fs::write(&target, "keep").unwrap();
         symlink(&target, &path).unwrap();
@@ -590,55 +898,175 @@ mod tests {
     }
 
     #[test]
-    fn a_published_socket_that_is_not_the_lock_owners_is_refused_not_replaced() {
+    fn only_this_users_socket_in_a_safe_directory_is_sent_a_handoff() {
         let session = short();
         let profile = short();
         let runtime = runtime(session.path());
         let running = primary(profile.path(), &runtime);
         let socket = socket_of(&running);
-        let owner = fs::metadata(&socket).unwrap().uid();
+        let metadata = fs::symlink_metadata(&socket).unwrap();
+        assert!(is_users_socket(&metadata, sys::euid()));
+        // A socket that another user owns is never sent the token.
+        assert!(!is_users_socket(&metadata, sys::euid().wrapping_add(1)));
         let lock = running.lock.path.clone();
         let contents = running.lock.contents.clone();
-        // A socket that another user owns is never sent the token.
-        let error = connect(&socket, owner.wrapping_add(1)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         std::mem::forget(running.lock);
         drop(running.server);
         // The published socket was swapped for a symlink to another one.
         fs::remove_file(&socket).unwrap();
         let other = session.path().join("other.sock");
-        let _listener = UnixListener::bind(&other).unwrap();
+        let listener = bystander(&other);
         symlink(&other, &socket).unwrap();
         let error = claim_with(profile.path(), &handoff(&["a.cbz"]), &runtime).unwrap_err();
         assert!(error.to_string().contains("not this user's"), "{error}");
         assert_eq!(fs::read_to_string(&lock).unwrap(), contents);
-        assert_eq!(
-            connect(&session.path().join("missing.sock"), owner)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::ConnectionRefused
+        assert!(untouched(&listener));
+        // The socket's directory opened to the group is refused as well.
+        fs::remove_file(&socket).unwrap();
+        let _rebound = UnixListener::bind(&socket).unwrap();
+        chmod(socket.parent().unwrap(), 0o770);
+        let error = claim_with(profile.path(), &handoff(&["a.cbz"]), &runtime).unwrap_err();
+        assert!(error.to_string().contains("open to other users"), "{error}");
+        chmod(socket.parent().unwrap(), 0o700);
+    }
+
+    #[test]
+    fn a_lock_that_names_another_programs_socket_is_replaced_without_sending() {
+        let session = short();
+        let profile = short();
+        let runtime = runtime(session.path());
+        let lock = profile.path().join(LOCK_NAME);
+        // This user's agent socket, which a crafted lock in an unpacked
+        // portable profile might name.
+        let agent = session.path().join("S.agent");
+        let listener = bystander(&agent);
+        fs::write(&lock, lock_naming(&agent)).unwrap();
+        let running = primary(profile.path(), &runtime);
+        assert!(untouched(&listener));
+        assert_ne!(fs::read_to_string(&lock).unwrap(), lock_naming(&agent));
+        drop(running);
+        // A path named for this profile but spelled to reach elsewhere.
+        let named = session
+            .path()
+            .join(socket_name(&fs::canonicalize(profile.path()).unwrap()));
+        let spelled = PathBuf::from(format!("{}/", named.display()));
+        fs::write(&lock, lock_naming(&spelled)).unwrap();
+        drop(primary(profile.path(), &runtime));
+    }
+
+    #[test]
+    fn only_this_profiles_socket_paths_are_in_scope() {
+        let profile = short();
+        let canonical = fs::canonicalize(profile.path()).unwrap();
+        let named = Path::new("/run/user/1000/leafturn").join(socket_name(&canonical));
+        assert!(in_scope(&canonical.join(FALLBACK_NAME), profile.path()));
+        assert!(in_scope(&named, profile.path()));
+        let spelled = |text: String| !in_scope(Path::new(&text), profile.path());
+        let named_text = named.display().to_string();
+        assert!(spelled(format!("{named_text}/")), "trailing slash");
+        assert!(
+            spelled(named_text.replace("/leafturn/", "//leafturn/")),
+            "double slash"
         );
+        assert!(spelled(named_text.replace("/leafturn/", "/./")), "dot");
+        assert!(
+            spelled(named_text.replace("/leafturn/", "/x/../")),
+            "parent"
+        );
+        assert!(
+            spelled(named_text.trim_start_matches('/').to_owned()),
+            "relative"
+        );
+        assert!(
+            spelled(format!("{}/S.gpg-agent", canonical.display())),
+            "other name"
+        );
+        assert!(
+            spelled(format!("/{}/{}", "d".repeat(100), socket_name(&canonical))),
+            "long"
+        );
+        let nul =
+            OsString::from_vec([b"/a\0/".as_slice(), socket_name(&canonical).as_bytes()].concat());
+        assert!(!in_scope(Path::new(&nul), profile.path()));
+        assert!(!in_scope(&named, &profile.path().join("missing")));
+    }
+
+    #[test]
+    fn a_planted_lock_is_never_followed_waited_on_or_read_whole() {
+        let session = short();
+        let profile = short();
+        let runtime = runtime(session.path());
+        let lock = profile.path().join(LOCK_NAME);
+        // A symlink to this user's file: the link goes, the file stays.
+        let target = session.path().join("target");
+        fs::write(&target, "keep").unwrap();
+        symlink(&target, &lock).unwrap();
+        assert!(matches!(
+            claim_in_time(profile.path(), &runtime),
+            Ok(Claim::Primary(_))
+        ));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        // A FIFO no one writes to.
+        sys::make_fifo(&lock);
+        assert!(matches!(
+            claim_in_time(profile.path(), &runtime),
+            Ok(Claim::Primary(_))
+        ));
+        // A live program's lock with a line too many, or padded far past
+        // any lock's size, is not that program's lock: nothing is handed
+        // to it, and the launch runs as a program of its own.
+        let live = primary(profile.path(), &runtime);
+        let real = live.lock.contents.clone();
+        for planted in [
+            format!("{real}extra\n"),
+            format!("{real}{}", "#".repeat(600)),
+        ] {
+            fs::write(&lock, &planted).unwrap();
+            assert!(matches!(
+                claim_in_time(profile.path(), &runtime),
+                Ok(Claim::Primary(_))
+            ));
+        }
+        drop(live);
+        // A file another user owns, when this one is not root.
+        if sys::euid() != 0 {
+            let error = open_lock(Path::new("/etc/passwd")).unwrap_err();
+            assert!(
+                error.to_string().contains("not this user's lock"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_symlinked_guard_is_refused_and_its_target_is_never_made() {
+        let session = short();
+        let profile = short();
+        let target = session.path().join("made-by-guard");
+        symlink(&target, profile.path().join(GUARD_NAME)).unwrap();
+        let error =
+            claim_with(profile.path(), &handoff(&[]), &runtime(session.path())).unwrap_err();
+        assert!(error.to_string().contains("instance guard"), "{error}");
+        assert!(!target.exists());
     }
 
     #[test]
     fn a_listener_with_a_full_queue_times_out_instead_of_holding_the_launch() {
         let session = short();
         let path = session.path().join("full.sock");
-        let _listener = UnixListener::bind(&path).unwrap();
-        // The listener never accepts, so its queue fills and the next
-        // connect would wait for ever. The standard library listens with the
-        // system's largest queue.
-        let queue: usize = fs::read_to_string("/proc/sys/net/core/somaxconn")
-            .ok()
-            .and_then(|text| text.trim().parse().ok())
-            .unwrap_or(4096);
-        let timed_out = (0..queue + 2).find_map(|_| {
-            connect_within(&path, Duration::from_millis(200))
-                .err()
-                .filter(|error| error.kind() == io::ErrorKind::TimedOut)
-        });
-        let error = timed_out.expect("the queue never filled");
+        let listener = UnixListener::bind(&path).unwrap();
+        // A queue of one that is never accepted from: the third connect
+        // would wait for ever.
+        sys::listen_on(listener.as_fd(), 1).unwrap();
+        let mut outcomes = (0..3).map(|_| connect_within(&path, Duration::from_millis(100)));
+        assert!(outcomes.next().unwrap().is_ok());
+        assert!(outcomes.next().unwrap().is_ok());
+        let error = outcomes.next().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("in time"), "{error}");
+        // A deadline already past gives up before connecting.
+        let error = connect_within(&path, Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
