@@ -110,6 +110,18 @@ const IO_BUFFER: usize = 64 << 10;
 /// Consecutive unreadable packets after which the stream is declared corrupt.
 const MAX_CONSECUTIVE_BAD_PACKETS: u32 = 64;
 
+/// Most pixels a decoded picture may have, 16384 × 16384, past 8K both
+/// ways. A decoder refuses a larger frame before allocating it, so a
+/// hostile size cannot run the worker out of its address-space cap.
+const MAX_PIXELS: i64 = 16_384 * 16_384;
+
+/// Applies [`MAX_PIXELS`] to a video decoder's context before it opens.
+fn limit_pixels(context: &mut codec::Context) {
+    // SAFETY: the context is allocated and not yet opened, which is when
+    // this field may be set.
+    unsafe { (*context.as_mut_ptr()).max_pixels = MAX_PIXELS };
+}
+
 /// How video decoding may use hardware.
 ///
 /// Only [`HwPolicy::Software`] exists. A hardware policy would attach a
@@ -784,6 +796,15 @@ impl Backend for Ffmpeg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_decoders_refuse_pictures_past_the_pixel_cap() {
+        init_library();
+        let mut context = codec::Context::new();
+        limit_pixels(&mut context);
+        // SAFETY: the context is this test's own.
+        assert_eq!(unsafe { (*context.as_ptr()).max_pixels }, 16_384 * 16_384);
+    }
 
     #[test]
     fn the_default_hardware_policy_is_software() {

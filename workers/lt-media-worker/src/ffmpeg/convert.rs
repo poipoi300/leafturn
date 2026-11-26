@@ -7,13 +7,14 @@ use std::ptr;
 
 use ffmpeg_next::ffi::{
     AV_PIX_FMT_FLAG_ALPHA, AV_PIX_FMT_FLAG_BAYER, AV_PIX_FMT_FLAG_PAL, AV_PIX_FMT_FLAG_RGB,
-    AVChannelLayout, AVColorRange, AVFrame, AVPixelFormat, AVSampleFormat, SWS_CS_BT2020,
-    SWS_CS_ITU601, SWS_CS_ITU709, SwrContext, SwsContext, av_channel_layout_copy,
-    av_channel_layout_default, av_channel_layout_uninit, av_pix_fmt_desc_get, swr_alloc_set_opts2,
-    swr_convert, swr_free, swr_get_out_samples, swr_init, sws_alloc_context, sws_free_context,
-    sws_getCoefficients, sws_init_context, sws_scale, sws_setColorspaceDetails, sws_test_format,
+    AVChannelLayout, AVFrame, AVPixelFormat, AVSampleFormat, SWS_CS_BT2020, SWS_CS_ITU601,
+    SWS_CS_ITU709, SwrContext, SwsContext, av_channel_layout_copy, av_channel_layout_default,
+    av_channel_layout_uninit, av_pix_fmt_desc_get, swr_alloc_set_opts2, swr_convert, swr_free,
+    swr_get_out_samples, swr_init, sws_alloc_context, sws_free_context, sws_getCoefficients,
+    sws_init_context, sws_scale, sws_setColorspaceDetails, sws_test_format,
 };
 use lt_format_api::ProviderError;
+use lt_format_api::stream::ColourInfo;
 
 /// `AVCOL_SPC_*` values that pick a coefficient set.
 const SPC_BT709: i32 = 1;
@@ -50,36 +51,58 @@ pub struct Source {
 }
 
 impl Source {
-    /// Reads the properties off a decoded frame.
+    /// Reads the size and format off a decoded frame, with the matrix and
+    /// range of `colour`, the frame's colour as the picture converter
+    /// resolved it, so libswscale and the colour map read the same picture.
     ///
     /// # Safety
     ///
     /// `frame` must point to a valid decoded video `AVFrame`.
     #[must_use]
-    pub unsafe fn of(frame: *const AVFrame) -> Self {
+    pub unsafe fn of(frame: *const AVFrame, colour: ColourInfo) -> Self {
         // SAFETY: the caller guarantees the frame is valid.
         unsafe {
             Self {
                 format: (*frame).format,
                 width: u32::try_from((*frame).width).unwrap_or(0),
                 height: u32::try_from((*frame).height).unwrap_or(0),
-                colour_space: (*frame).colorspace as i32,
-                full_range: (*frame).color_range == AVColorRange::AVCOL_RANGE_JPEG
-                    || pixel_flags(frame_format(frame)) & AV_PIX_FMT_FLAG_RGB != 0,
+                colour_space: i32::from(colour.matrix),
+                full_range: colour.full_range,
             }
         }
     }
 }
 
-fn frame_format(frame: *const AVFrame) -> AVPixelFormat {
-    // SAFETY: `AVPixelFormat` is a C enum; the decoder only reports values
-    // the library defines, and an unknown one has no descriptor and is
-    // refused by `Converter::new`.
-    unsafe { std::mem::transmute::<i32, AVPixelFormat>((*frame).format) }
+/// `raw` as an `AVPixelFormat`, or `None` for a value the enum does not
+/// hold. A decoder or container reports formats as plain integers, and a
+/// Rust enum may only ever hold one of its own values.
+#[must_use]
+pub fn pixel_format(raw: i32) -> Option<AVPixelFormat> {
+    (-1..AVPixelFormat::AV_PIX_FMT_NB as i32)
+        .contains(&raw)
+        // SAFETY: the enum's values run without gaps from NONE (-1) up to
+        // NB, so a value in that range is one of them.
+        .then(|| unsafe { std::mem::transmute::<i32, AVPixelFormat>(raw) })
 }
 
-/// The `AV_PIX_FMT_FLAG_*` bits of a pixel format, 0 for an unknown one.
-pub fn pixel_flags(format: AVPixelFormat) -> i32 {
+/// `raw` as an `AVSampleFormat`, or `None` for a value the enum does not
+/// hold.
+#[must_use]
+pub fn sample_format(raw: i32) -> Option<AVSampleFormat> {
+    (-1..AVSampleFormat::AV_SAMPLE_FMT_NB as i32)
+        .contains(&raw)
+        // SAFETY: the enum's values run without gaps from NONE (-1) up to
+        // NB, so a value in that range is one of them.
+        .then(|| unsafe { std::mem::transmute::<i32, AVSampleFormat>(raw) })
+}
+
+/// The `AV_PIX_FMT_FLAG_*` bits of the pixel format `raw`, 0 for an
+/// unknown one.
+#[must_use]
+pub fn pixel_flags(raw: i32) -> i32 {
+    let Some(format) = pixel_format(raw) else {
+        return 0;
+    };
     // SAFETY: the descriptor table is static; null means an unknown format.
     unsafe {
         let descriptor = av_pix_fmt_desc_get(format);
@@ -89,6 +112,13 @@ pub fn pixel_flags(format: AVPixelFormat) -> i32 {
             i32::try_from((*descriptor).flags).unwrap_or(0)
         }
     }
+}
+
+/// Whether the pixel format `raw` is an RGB layout, which is always full
+/// range.
+#[must_use]
+pub fn is_rgb(raw: i32) -> bool {
+    pixel_flags(raw) & AV_PIX_FMT_FLAG_RGB != 0
 }
 
 /// What a converter writes.
@@ -170,13 +200,11 @@ impl Converter {
     ) -> Result<Self, ProviderError> {
         let unsupported = || ProviderError::Unsupported;
         let to_int = |value: u32| i32::try_from(value).map_err(|_| unsupported());
+        let format = pixel_format(source.format).ok_or_else(unsupported)?;
         // libswscale asserts on a format it has no descriptor for, which a
         // decoder reports for hardware surfaces; refuse before it can.
-        // SAFETY: `AVPixelFormat` values are only compared by the library.
-        let readable = unsafe {
-            sws_test_format(std::mem::transmute::<i32, AVPixelFormat>(source.format), 0) > 0
-        };
-        if !readable {
+        // SAFETY: `sws_test_format` only looks the format up.
+        if unsafe { sws_test_format(format, 0) } <= 0 {
             return Err(unsupported());
         }
         // SAFETY: `sws_alloc_context` returns an uninitialised context whose
@@ -207,7 +235,7 @@ impl Converter {
                 sws_free_context(&raw mut context);
                 return Err(unsupported());
             }
-            let flags = pixel_flags(std::mem::transmute::<i32, AVPixelFormat>(source.format));
+            let flags = pixel_flags(source.format);
             let is_yuv =
                 flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BAYER) == 0;
             if is_yuv {
@@ -273,12 +301,16 @@ impl Converter {
         stride: usize,
     ) -> Result<(), ProviderError> {
         let rows = self.out_height as usize;
-        let row_bytes = self.out_width as usize * self.layout.bytes();
-        if stride < row_bytes || dst.len() < stride * rows {
+        let sizes = (self.out_width as usize)
+            .checked_mul(self.layout.bytes())
+            .zip(stride.checked_mul(rows));
+        let Some((row_bytes, _)) =
+            sizes.filter(|&(row_bytes, needed)| stride >= row_bytes && dst.len() >= needed)
+        else {
             return Err(ProviderError::OutputRejected(
                 "the slot is smaller than the converted picture".into(),
             ));
-        }
+        };
         let dst_data = [
             dst.as_mut_ptr(),
             ptr::null_mut(),
@@ -368,6 +400,8 @@ impl Resampler {
         out_channels: u16,
     ) -> Result<Self, ProviderError> {
         let unsupported = || ProviderError::Unsupported;
+        // SAFETY: the caller guarantees the frame.
+        let sample = sample_format(unsafe { (*frame).format }).ok_or_else(unsupported)?;
         // SAFETY: the caller guarantees the frame. The layouts are
         // initialised by FFmpeg before use and uninitialised after, on every
         // path; the context is freed on failure.
@@ -397,7 +431,7 @@ impl Resampler {
                 AVSampleFormat::AV_SAMPLE_FMT_S16,
                 i32::try_from(out_rate).map_err(|_| unsupported())?,
                 &raw const in_layout,
-                std::mem::transmute::<i32, AVSampleFormat>(in_format),
+                sample,
                 in_rate,
                 0,
                 ptr::null_mut(),
@@ -552,7 +586,70 @@ mod tests {
     /// `picture` must be a valid video frame.
     unsafe fn source_of(picture: &frame::Video) -> Source {
         // SAFETY: the caller guarantees the frame.
-        unsafe { Source::of(picture.as_ptr()) }
+        unsafe { Source::of(picture.as_ptr(), ColourInfo::SRGB) }
+    }
+
+    #[test]
+    fn formats_outside_their_enums_are_unknown_not_transmuted() {
+        let outside = [-2, i32::MIN, i32::MAX];
+        for raw in outside
+            .into_iter()
+            .chain([AVPixelFormat::AV_PIX_FMT_NB as i32])
+        {
+            assert_eq!(pixel_format(raw), None, "{raw}");
+            assert_eq!(pixel_flags(raw), 0, "{raw}");
+            assert!(!is_rgb(raw), "{raw}");
+            let source = Source {
+                format: raw,
+                width: 16,
+                height: 16,
+                colour_space: 1,
+                full_range: false,
+            };
+            assert!(
+                matches!(
+                    Converter::new(source, 16, 16, Layout::Bgra, Threads::One),
+                    Err(ProviderError::Unsupported)
+                ),
+                "{raw}"
+            );
+        }
+        for raw in outside
+            .into_iter()
+            .chain([AVSampleFormat::AV_SAMPLE_FMT_NB as i32])
+        {
+            assert_eq!(sample_format(raw), None, "{raw}");
+        }
+        assert_eq!(pixel_format(-1), Some(AVPixelFormat::AV_PIX_FMT_NONE));
+        assert_eq!(
+            pixel_format(AVPixelFormat::AV_PIX_FMT_BGRA as i32),
+            Some(AVPixelFormat::AV_PIX_FMT_BGRA)
+        );
+        assert_eq!(
+            sample_format(AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32),
+            Some(AVSampleFormat::AV_SAMPLE_FMT_FLTP)
+        );
+        // NONE is in the enum, but nothing converts from it.
+        let none = Source {
+            format: -1,
+            width: 16,
+            height: 16,
+            colour_space: 1,
+            full_range: false,
+        };
+        assert!(Converter::new(none, 16, 16, Layout::Bgra, Threads::One).is_err());
+    }
+
+    #[test]
+    fn a_slot_size_that_overflows_is_refused() {
+        let picture = grey_yuv(64, 32);
+        // SAFETY: `picture` is a frame this test just made.
+        let source = unsafe { source_of(&picture) };
+        let mut converter = Converter::new(source, 32, 16, Layout::Bgra, Threads::One).unwrap();
+        let mut out = vec![0_u8; 32];
+        // SAFETY: `picture` is the frame `converter` was made for.
+        let refused = unsafe { converter.convert(picture.as_ptr(), &mut out, usize::MAX / 4) };
+        assert!(matches!(refused, Err(ProviderError::OutputRejected(_))));
     }
 
     #[test]

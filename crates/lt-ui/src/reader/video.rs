@@ -278,8 +278,12 @@ impl<S: Streams, T: Ticks> VideoPage<S, T> {
         milli
     }
 
-    /// Sets the volume, clamped to 0.0 to 1.0.
+    /// Sets the volume, clamped to 0.0 to 1.0. A value that is not a number
+    /// changes nothing: NaN would clamp to NaN and play as silence.
     pub fn set_volume(&mut self, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
         let volume = volume.clamp(0.0, 1.0);
         self.choices.volume = volume;
         if let Some(stream) = &self.stream {

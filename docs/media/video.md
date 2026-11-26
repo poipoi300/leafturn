@@ -75,7 +75,7 @@ memory and starts decoding.
 | Rates | Audio passes through an `atempo` chain, each stage within 0.5× to 2×, so 0.25× to 4× keep their pitch; stretched PCM is labelled in media time so the clock follows the rate |
 | Volume and mute | Scaled in the host's audio pump, so a change applies within one chunk and needs no worker message |
 | Text subtitles | SubRip, ASS/SSA, WebVTT and MP4 text as plain-text cues |
-| Bitmap subtitles | DVD, DVB and PGS rectangles become straight-alpha BGRA on the video's canvas, halved until a cue fits 3 MiB; the host checks every cue and keeps at most 64 ahead |
+| Bitmap subtitles | DVD, DVB and PGS rectangles become straight-alpha BGRA on the video's canvas, halved until a cue fits 3 MiB; the host checks every cue and keeps at most 64 ahead. A cue whose rectangles would expand past 12 MiB (a 2160p PGS picture, or a hostile size) is sampled down while it expands, and a cue carries at most 64 rectangles |
 | Archive members | [`media::zip_member`](../../crates/lt-format-host/src/media.rs): a stored member is a span of the archive file the worker reads in place; a deflated one is spooled once into a sealed memfd, up to a cap the caller sets |
 
 ## Confinement
@@ -86,7 +86,11 @@ with no rules (and the scope restrictions), and a seccomp allow-list of IO on he
 threads, clocks and signals to itself. The stream worker also gets `fcntl(F_DUPFD_CLOEXEC)` and nothing
 else from `fcntl`, to hand its socket and shared memory to its threads. The host does not trust the report
 alone: a worker it started must also show `NoNewPrivs: 1` and `Seccomp: 2` in `/proc/<pid>/status`, or
-the start fails with `StreamError::Unconfined`. GStreamer and libmpv load plugins from disk and stay
+the start fails with `StreamError::Unconfined`. The host only hands a worker a source descriptor opened
+read-only, or a memfd sealed against writes and against dropping that seal
+(`StreamError::WritableSource` otherwise). Decoders refuse pictures over 16384 × 16384 before allocating
+them, and picture buffers are reserved fallibly, so a hostile size ends in a typed error rather than an
+abort under the address-space cap. GStreamer and libmpv load plugins from disk and stay
 unconfined; FFmpeg and the synthetic backend are confined by default.
 
 macOS and Windows have neither the transport nor the confinement yet (#175). The intended parity, per the

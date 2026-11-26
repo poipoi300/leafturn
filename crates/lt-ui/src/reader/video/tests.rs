@@ -358,6 +358,27 @@ fn rates_and_volumes_are_clamped() {
 }
 
 #[test]
+fn a_volume_that_is_not_a_number_changes_nothing() {
+    let (mut page, world) = fresh();
+    page.set_volume(0.5);
+    page.play();
+    world.borrow_mut().calls.clear();
+    for odd in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        page.set_volume(odd);
+        assert!((page.choices().volume - 0.5).abs() < f32::EPSILON, "{odd}");
+    }
+    assert!(
+        world
+            .borrow()
+            .calls
+            .iter()
+            .all(|call| !call.starts_with("volume")),
+        "{:?}",
+        world.borrow().calls
+    );
+}
+
+#[test]
 fn leaving_the_page_cancels_the_tick_before_stopping_the_stream() {
     let (mut page, world) = fresh();
     page.play();
@@ -419,7 +440,8 @@ mod sessions {
             let (ours, theirs) = UnixStream::pair().unwrap();
             kept.lock().unwrap().push(scripted_worker(theirs, script));
             let source =
-                StreamSource::from_span(tempfile::tempfile().unwrap(), 0, 0, None).unwrap();
+                StreamSource::from_span(std::fs::File::open("/dev/null").unwrap(), 0, 0, None)
+                    .unwrap();
             PreparedStream::attach_with_clock(&spec(), ours, &source, Arc::new(SystemClock::new()))
         });
         (MediaStreams::new(prepare, CAPS, Box::new(|| None)), workers)
@@ -492,7 +514,8 @@ mod sessions {
         assert!(reason.contains("scripted"), "{reason}");
         assert_eq!(live_ticks(&world), 0);
 
-        let source = StreamSource::from_span(tempfile::tempfile().unwrap(), 0, 0, None).unwrap();
+        let source =
+            StreamSource::from_span(std::fs::File::open("/dev/null").unwrap(), 0, 0, None).unwrap();
         let mut missing = spec();
         missing.program = PathBuf::from("/nonexistent/lt-media-worker");
         let streams = MediaStreams::of(missing, source, CAPS, Box::new(|| None));

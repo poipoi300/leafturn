@@ -8,6 +8,8 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{AUDIO, Under, clip, counter, ffmpeg, plays_tone, present};
@@ -276,6 +278,53 @@ fn a_long_video_shows_the_keyframe_before_its_fifth_second() {
     let shown = rgba_counter(&poster).expect("the poster carries its counter");
     // Five seconds in at 10 fps is frame 50; keyframes are at most 20 apart.
     assert!((30..=50).contains(&shown), "frame {shown}");
+}
+
+/// A file whose reads fail once `failing` is set, as a disk or share that
+/// goes away under an open page.
+struct Failing {
+    file: FileSource,
+    failing: Arc<AtomicBool>,
+}
+
+impl lt_format_api::ByteSource for Failing {
+    fn len(&self) -> Option<u64> {
+        lt_format_api::ByteSource::len(&self.file)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, lt_format_api::ReadError> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(lt_format_api::ReadError::Io("the disk went away".into()));
+        }
+        lt_format_api::ByteSource::read_at(&self.file, offset, buf)
+    }
+}
+
+#[test]
+fn a_source_that_fails_after_opening_fails_the_poster_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    // Long enough that the poster, a second in, lies past what opening read.
+    let path = clip(dir.path(), Container::Mkv, |clip| {
+        clip.seconds = 10;
+        clip.audio_tracks = 0;
+    });
+    let failing = Arc::new(AtomicBool::new(false));
+    let source = Failing {
+        file: FileSource::open(&path).unwrap(),
+        failing: Arc::clone(&failing),
+    };
+    let mut session = VideoProvider::default().open(Box::new(source)).unwrap();
+    failing.store(true, Ordering::SeqCst);
+    let failed = decode(&mut *session, DecodeTarget::Scaled(64));
+    assert!(
+        matches!(failed, Err(ProviderError::Corrupt(_))),
+        "{:?}",
+        failed.map(|frame| frame.shape)
+    );
+    // The page recovers once the source does: the next decode opens again.
+    failing.store(false, Ordering::SeqCst);
+    let poster = decode(&mut *session, DecodeTarget::Scaled(64)).unwrap();
+    assert_eq!(poster.shape.width, 64);
 }
 
 #[test]

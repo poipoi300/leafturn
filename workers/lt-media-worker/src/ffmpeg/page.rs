@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use ffmpeg_next::ffi::AVPixelFormat;
 use ffmpeg_next::frame;
 use lt_format_api::stream::{MediaDetails, VideoDetails};
 use lt_format_api::{
@@ -18,6 +17,7 @@ use lt_format_api::{
 };
 
 use super::colour::ColourMap;
+use super::convert::pixel_format;
 use super::units::fit_box;
 use super::{Opened, open_container, picture, poster};
 use crate::source::FormatSource;
@@ -44,37 +44,30 @@ fn frame_bytes(video: &VideoDetails, format: i32) -> u64 {
     let pixels = u64::from(width) * u64::from(height);
     let width = i32::try_from(width).unwrap_or(i32::MAX);
     let height = i32::try_from(height).unwrap_or(i32::MAX);
-    let known = (0..AVPixelFormat::AV_PIX_FMT_NB as i32).contains(&format);
-    let bytes = if known {
-        // SAFETY: the enum's values run without gaps from NONE to NB, so a
-        // value inside that range is one of them; the function returns a
-        // negative error for a size it cannot hold.
-        unsafe {
-            ffmpeg_next::ffi::av_image_get_buffer_size(
-                std::mem::transmute::<i32, AVPixelFormat>(format),
-                width,
-                height,
-                1,
-            )
-        }
-    } else {
-        -1
-    };
+    let bytes = pixel_format(format).map_or(-1, |format| {
+        // SAFETY: the function only computes; it returns a negative error
+        // for a format or size it cannot hold.
+        unsafe { ffmpeg_next::ffi::av_image_get_buffer_size(format, width, height, 1) }
+    });
     // An unknown format counts as 10-bit 4:2:0, three bytes a pixel.
-    u64::try_from(bytes).unwrap_or(pixels * 3)
+    u64::try_from(bytes).unwrap_or_else(|_| pixels.saturating_mul(3))
 }
 
 /// Peak bytes a poster decode needs besides its output: decoder frames at
 /// the coded size, and at the displayed size the packed RGBA it hands
 /// over, the 16-bit intermediate when the colour is mapped and the scratch
-/// a turned picture is converted into before it turns.
+/// a turned picture is converted into before it turns. Saturates, so a
+/// hostile size reads as too large rather than wrapping to a small one.
 fn working_set(video: &VideoDetails, format: i32) -> u64 {
     let shown = u64::from(video.display_width) * u64::from(video.display_height);
     let mapped =
         ColourMap::for_srgb(video.colour, video.hdr.as_ref(), Default::default()).is_some();
     let turned = video.orientation.quarter_turns != 0 || video.orientation.mirrored;
     let per_pixel = 4 + if mapped { 6 } else { 0 } + if turned { 4 } else { 0 };
-    frame_bytes(video, format) * DECODER_FRAMES + shown * per_pixel + STATE_BYTES
+    frame_bytes(video, format)
+        .saturating_mul(DECODER_FRAMES)
+        .saturating_add(shown.saturating_mul(per_pixel))
+        .saturating_add(STATE_BYTES)
 }
 
 /// The `lt:format` provider for video containers.
@@ -277,6 +270,29 @@ mod tests {
         // An unknown format counts three bytes a pixel.
         let unknown = working_set(&details(ColourInfo::SRGB, Orientation::UPRIGHT), -1);
         assert_eq!(unknown - plain, pixels * 3 / 2 * DECODER_FRAMES);
+        for raw in [
+            -2,
+            i32::MAX,
+            ffmpeg_next::ffi::AVPixelFormat::AV_PIX_FMT_NB as i32,
+        ] {
+            let outside = working_set(&details(ColourInfo::SRGB, Orientation::UPRIGHT), raw);
+            assert_eq!(outside, unknown, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_hostile_size_saturates_instead_of_wrapping() {
+        let mut huge = details(ColourInfo::SRGB, Orientation::UPRIGHT);
+        huge.coded_width = u32::MAX;
+        huge.coded_height = u32::MAX;
+        huge.display_width = u32::MAX;
+        huge.display_height = u32::MAX;
+        let yuv420p = ffmpeg_next::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32;
+        assert_eq!(working_set(&huge, yuv420p), u64::MAX);
+        assert_eq!(working_set(&huge, -1), u64::MAX);
+        huge.coded_width = 2_000_000_000;
+        huge.coded_height = 2_000_000_000;
+        assert_eq!(working_set(&huge, yuv420p), u64::MAX);
     }
 
     #[test]

@@ -276,7 +276,8 @@ mod tests {
             audio_lead_ms: 0,
             clock: ClockMaster::Host,
         };
-        let source = StreamSource::from_span(tempfile::tempfile().unwrap(), 0, 0, None).unwrap();
+        let source =
+            StreamSource::from_span(std::fs::File::open("/dev/null").unwrap(), 0, 0, None).unwrap();
         let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
         (
             MediaSession::attach(&spec, ours, &source, caps, None).unwrap(),

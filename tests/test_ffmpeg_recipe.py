@@ -1,8 +1,11 @@
 """The LGPL FFmpeg recipe in packaging/ffmpeg stays LGPL and in step with the worker."""
 
+import hashlib
 import json
 import re
 import shlex
+import shutil
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +49,7 @@ def test_the_source_is_pinned_by_version_and_checksum():
     text = SCRIPT.read_text()
     assert re.search(r'^readonly VERSION="\d+\.\d+(\.\d+)?"$', text, re.MULTILINE)
     assert re.search(r'^readonly SHA256="[0-9a-f]{64}"$', text, re.MULTILINE)
-    assert "sha256sum --check" in text
+    assert '[[ "$actual" == "$SHA256" ]]' in text
     assert text.startswith("#!/usr/bin/env bash\n")
     assert "set -euo pipefail" in text
 
@@ -90,3 +93,35 @@ def test_the_sbom_template_is_cyclonedx_once_filled():
     assert ffmpeg["licenses"] == [{"license": {"id": "LGPL-2.1-or-later"}}]
     assert ffmpeg["purl"] == "pkg:generic/ffmpeg@9.0.2"
     assert sbom["dependencies"][0]["dependsOn"] == [ffmpeg["bom-ref"]]
+
+
+def test_the_script_runs_on_macos_and_the_bsds_too():
+    """Nothing GNU-only: the prefix resolves without realpath, the hash comes
+    from sha256sum or shasum, and the SBOM serial has fallbacks."""
+    text = SCRIPT.read_text()
+    assert "realpath" not in text
+    assert "sha=(sha256sum)" in text and "sha=(shasum -a 256)" in text
+    # The tarball is hashed under its plain name from inside the cache, so
+    # a backslash in FFMPEG_CACHE never meets GNU's file name escaping.
+    assert re.search(r'\(cd "\$cache" && "\$\{sha\[@\]\}" "ffmpeg-\$\{VERSION\}\.tar\.xz"', text)
+    for source in ("/proc/sys/kernel/random/uuid", "uuidgen", "uuid.uuid4()"):
+        assert source in text, source
+
+
+def test_the_checksum_step_works_from_an_awkward_cache(tmp_path):
+    """Runs the hash step the script uses, from a cache path with a
+    backslash and a space, with whichever tool is installed."""
+    cache = tmp_path / "a\\b c"
+    cache.mkdir()
+    (cache / "ffmpeg-9.0.2.tar.xz").write_bytes(b"leafturn")
+    expected = hashlib.sha256(b"leafturn").hexdigest()
+    step = re.search(r'^actual="\$\((.*)\)"$', SCRIPT.read_text(), re.MULTILINE)
+    assert step, "the script hashes into $actual"
+    for tool in (["sha256sum"], ["shasum", "-a", "256"]):
+        if shutil.which(tool[0]) is None:
+            continue
+        script = f'sha=({" ".join(tool)}); cache="$1"; VERSION=9.0.2; printf %s "$({step.group(1)})"'
+        out = subprocess.run(
+            ["bash", "-c", script, "bash", str(cache)], capture_output=True, text=True, check=True
+        )
+        assert out.stdout == expected, tool

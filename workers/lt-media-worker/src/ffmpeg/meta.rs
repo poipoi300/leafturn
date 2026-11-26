@@ -4,15 +4,14 @@
 
 use ffmpeg_next::codec;
 use ffmpeg_next::ffi::{
-    AV_CODEC_PROP_BITMAP_SUB, AV_PIX_FMT_FLAG_RGB, AVCodecParameters, AVColorRange,
-    AVPacketSideDataType, AVPixelFormat, AVRational, av_packet_side_data_get,
-    avcodec_descriptor_get,
+    AV_CODEC_PROP_BITMAP_SUB, AVCodecParameters, AVColorRange, AVPacketSideDataType, AVRational,
+    av_packet_side_data_get, avcodec_descriptor_get,
 };
 use lt_format_api::stream::{
     ColourInfo, HdrMetadata, Orientation, SubtitleForm, UNSPECIFIED, VideoDetails,
 };
 
-use super::convert::pixel_flags;
+use super::convert::is_rgb;
 use super::orient::{from_display_matrix, reduced_aspect, square_size};
 
 /// `AVMasteringDisplayMetadata` from `libavutil/mastering_display_metadata.h`,
@@ -117,14 +116,6 @@ pub unsafe fn hdr(parameters: *const AVCodecParameters) -> Option<HdrMetadata> {
     (metadata != HdrMetadata::default()).then_some(metadata)
 }
 
-/// Whether `format` is an RGB layout, which is always full range.
-fn is_rgb(format: i32) -> bool {
-    // SAFETY: `AVPixelFormat` values are only looked up by the library; an
-    // unknown one has no descriptor and no flags.
-    let format = unsafe { std::mem::transmute::<i32, AVPixelFormat>(format) };
-    pixel_flags(format) & AV_PIX_FMT_FLAG_RGB != 0
-}
-
 /// The colour description of `parameters`.
 ///
 /// # Safety
@@ -200,11 +191,30 @@ pub fn subtitle_form(id: codec::Id) -> SubtitleForm {
 #[cfg(test)]
 mod tests {
     use ffmpeg_next::ffi::{
-        AVColorPrimaries, AVColorSpace, AVColorTransferCharacteristic, av_packet_side_data_new,
-        avcodec_parameters_alloc, avcodec_parameters_free,
+        AVColorPrimaries, AVColorSpace, AVColorTransferCharacteristic, AVPixelFormat,
+        av_packet_side_data_new, avcodec_parameters_alloc, avcodec_parameters_free,
     };
 
     use super::*;
+
+    #[test]
+    fn a_pixel_format_outside_the_enum_is_read_as_unknown() {
+        let parameters = Parameters::new(64, 32);
+        for raw in [-2, i32::MIN, i32::MAX, AVPixelFormat::AV_PIX_FMT_NB as i32] {
+            // SAFETY: the parameters are this test's own.
+            let colour = unsafe {
+                (*parameters.0).format = raw;
+                colour(parameters.0)
+            };
+            assert!(!colour.full_range, "{raw}");
+        }
+        // SAFETY: as above.
+        let rgb = unsafe {
+            (*parameters.0).format = AVPixelFormat::AV_PIX_FMT_RGB24 as i32;
+            colour(parameters.0)
+        };
+        assert!(rgb.full_range);
+    }
 
     /// Codec parameters this test owns, freed on drop.
     struct Parameters(*mut AVCodecParameters);

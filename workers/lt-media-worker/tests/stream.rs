@@ -23,9 +23,11 @@ fn spec() -> StreamSpec {
     )
 }
 
+/// `text` in a file the worker gets read-only, as every stream source is.
 fn source(text: &str) -> StreamSource {
-    let mut file = tempfile::tempfile().unwrap();
-    file.write_all(text.as_bytes()).unwrap();
+    let mut named = tempfile::NamedTempFile::new().unwrap();
+    named.write_all(text.as_bytes()).unwrap();
+    let file = std::fs::File::open(named.path()).unwrap();
     StreamSource::from_span(file, 0, text.len() as u64, None).unwrap()
 }
 
@@ -221,7 +223,11 @@ fn a_killed_worker_is_reported_instead_of_hanging_the_host() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(session.error(), Some(ProviderError::WorkerGone));
-    assert!(matches!(session.play(), Err(StreamError::Closed)));
+    // Later calls say why the stream ended, not just that it did.
+    assert!(matches!(
+        session.play(),
+        Err(StreamError::Worker(ProviderError::WorkerGone))
+    ));
 }
 
 #[test]

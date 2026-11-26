@@ -224,6 +224,27 @@ impl StreamSource {
     }
 }
 
+/// Refuses a source the worker could write through: the descriptor must
+/// be open read-only or, like a spooled archive member's memfd, sealed
+/// against writes and against changing its seals.
+fn check_read_only(file: &File) -> Result<(), StreamError> {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    let flags = fcntl_getfl(file).map_err(io::Error::from)?;
+    if flags & OFlags::ACCMODE == OFlags::RDONLY {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{SealFlags, fcntl_get_seals};
+        let sealed = fcntl_get_seals(file)
+            .is_ok_and(|seals| seals.contains(SealFlags::WRITE | SealFlags::SEAL));
+        if sealed {
+            return Ok(());
+        }
+    }
+    Err(StreamError::WritableSource)
+}
+
 /// Where decoded audio goes. Implemented per platform; the host paces
 /// decoding by how fast the sink accepts bytes.
 pub trait PcmSink: Send {
@@ -380,6 +401,10 @@ pub enum StreamError {
     /// Confinement was required and the worker did not achieve it.
     #[error("the media worker is not confined: {0:?}")]
     Unconfined(Confinement),
+    /// The source descriptor is open for writing; a worker is only ever
+    /// handed one it can read.
+    #[error("the media source is open for writing")]
+    WritableSource,
 }
 
 /// One cue of subtitle text.
@@ -970,6 +995,7 @@ impl PreparedStream {
         clock: Arc<dyn HostClock>,
     ) -> Result<Self, StreamError> {
         let mut child = ChildGuard(child);
+        check_read_only(&source.file)?;
         let mut last_event: Option<StreamWorker> = None;
         let recv = Channel::new(ours.try_clone()?);
         let send = Channel::new(ours.try_clone()?);
@@ -1361,7 +1387,8 @@ impl MediaSession {
     ///
     /// # Errors
     ///
-    /// [`StreamError::Closed`] when the worker is gone.
+    /// [`StreamError::Worker`] once the worker reported a failure,
+    /// [`StreamError::Closed`] when it is gone.
     pub fn play(&self) -> Result<(), StreamError> {
         self.check_alive()?;
         {
@@ -1382,7 +1409,8 @@ impl MediaSession {
     ///
     /// # Errors
     ///
-    /// [`StreamError::Closed`] when the worker is gone.
+    /// [`StreamError::Worker`] once the worker reported a failure,
+    /// [`StreamError::Closed`] when it is gone.
     pub fn pause(&self) -> Result<(), StreamError> {
         self.check_alive()?;
         {
@@ -1399,7 +1427,8 @@ impl MediaSession {
     ///
     /// # Errors
     ///
-    /// [`StreamError::Closed`] when the worker is gone.
+    /// [`StreamError::Worker`] once the worker reported a failure,
+    /// [`StreamError::Closed`] when it is gone.
     pub fn seek(&self, pts_us: i64, mode: SeekMode) -> Result<u32, StreamError> {
         self.restart(pts_us, mode, None, |generation| StreamHost::Seek {
             generation,
@@ -1413,7 +1442,8 @@ impl MediaSession {
     ///
     /// # Errors
     ///
-    /// [`StreamError::Closed`] when the worker is gone.
+    /// [`StreamError::Worker`] once the worker reported a failure,
+    /// [`StreamError::Closed`] when it is gone.
     pub fn select_track(&self, kind: TrackKind, id: Option<u32>) -> Result<u32, StreamError> {
         let pts_us = self.clock_us();
         // Only a stream the host plays audio for has audio to turn off or on.
@@ -1488,7 +1518,8 @@ impl MediaSession {
     ///
     /// # Errors
     ///
-    /// [`StreamError::Closed`] when the worker is gone.
+    /// [`StreamError::Worker`] once the worker reported a failure,
+    /// [`StreamError::Closed`] when it is gone.
     pub fn set_rate(&self, milli: u32) -> Result<(), StreamError> {
         self.check_alive()?;
         lock(&self.shared.state)
@@ -1504,7 +1535,8 @@ impl MediaSession {
     ///
     /// # Errors
     ///
-    /// [`StreamError::Closed`] when the worker is gone.
+    /// [`StreamError::Worker`] once the worker reported a failure,
+    /// [`StreamError::Closed`] when it is gone.
     pub fn set_playback_rate(&self, milli: u32) -> Result<u32, StreamError> {
         let milli = milli.clamp(MIN_RATE_MILLI, MAX_RATE_MILLI);
         self.check_alive()?;
@@ -1534,6 +1566,10 @@ impl MediaSession {
     /// Sets the volume, 0.0 to 1.0; the pump scales samples from the next
     /// chunk on.
     pub fn set_volume(&self, volume: f32) {
+        // NaN would clamp to NaN and convert to silence.
+        if !volume.is_finite() {
+            return;
+        }
         // Clamped to 0..=1, so the product fits 17 bits.
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let gain = (volume.clamp(0.0, 1.0) * UNITY_GAIN as f32).round() as u32;
@@ -1716,7 +1752,8 @@ impl MediaSession {
     ///
     /// # Errors
     ///
-    /// [`StreamError::Closed`] when the worker is gone.
+    /// [`StreamError::Worker`] once the worker reported a failure,
+    /// [`StreamError::Closed`] when it is gone.
     pub fn worker_stats(&self, timeout: Duration) -> Result<StreamStats, StreamError> {
         lock(&self.shared.state).worker_stats = None;
         self.shared.send(&StreamHost::StatsRequest)?;
@@ -1763,7 +1800,9 @@ impl MediaSession {
 
     fn check_alive(&self) -> Result<(), StreamError> {
         let state = lock(&self.shared.state);
-        if state.error.is_some() || self.shared.closing.load(Ordering::Acquire) {
+        if let Some(error) = &state.error {
+            Err(StreamError::Worker(error.clone()))
+        } else if self.shared.closing.load(Ordering::Acquire) {
             Err(StreamError::Closed)
         } else {
             Ok(())
@@ -1995,7 +2034,7 @@ mod tests {
     }
 
     fn source() -> StreamSource {
-        StreamSource::from_span(tempfile::tempfile().unwrap(), 0, 0, None).unwrap()
+        StreamSource::from_span(File::open("/dev/null").unwrap(), 0, 0, None).unwrap()
     }
 
     /// What a scripted worker sees: its end of the connection and the arena
@@ -2200,8 +2239,82 @@ mod tests {
             session.error(),
             Some(ProviderError::OutputRejected(text)) if text.contains("protocol")
         ));
-        assert!(matches!(session.play(), Err(StreamError::Closed)));
+        // The session keeps the worker's own error rather than a bare
+        // "closed".
+        assert!(matches!(
+            session.play(),
+            Err(StreamError::Worker(ProviderError::OutputRejected(text))) if text.contains("protocol")
+        ));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_volume_that_is_not_a_number_leaves_the_volume_alone() {
+        let (session, worker) = session_with(|_| {});
+        session.set_volume(0.5);
+        for odd in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            session.set_volume(odd);
+            assert!((session.volume() - 0.5).abs() < 1e-4, "{odd}");
+        }
+        session.set_volume(2.0);
+        assert!((session.volume() - 1.0).abs() < 1e-6);
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn only_a_read_only_or_sealed_source_reaches_a_worker() {
+        let writable = tempfile::tempfile().unwrap();
+        assert!(matches!(
+            check_read_only(&writable),
+            Err(StreamError::WritableSource)
+        ));
+        check_read_only(&File::open("/dev/null").unwrap()).unwrap();
+        // The handshake refuses before it says anything to the worker.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
+        let source = StreamSource::from_span(writable, 0, 0, None).unwrap();
+        let refused = MediaSession::attach(&spec, ours, &source, caps(), None);
+        assert!(matches!(refused, Err(StreamError::WritableSource)));
+        theirs.set_nonblocking(true).unwrap();
+        let mut byte = [0_u8];
+        assert_eq!(
+            std::io::Read::read(&mut &theirs, &mut byte).unwrap_or(0),
+            0,
+            "nothing was sent"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_memfd_reaches_a_worker_only_sealed_against_writes() {
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+        let memfd = || {
+            File::from(
+                memfd_create("source", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).unwrap(),
+            )
+        };
+        let open = memfd();
+        assert!(matches!(
+            check_read_only(&open),
+            Err(StreamError::WritableSource)
+        ));
+        // Sealed against writes but free to drop seals later is not enough.
+        let unsealed_seals = memfd();
+        fcntl_add_seals(&unsealed_seals, SealFlags::WRITE).unwrap();
+        assert!(matches!(
+            check_read_only(&unsealed_seals),
+            Err(StreamError::WritableSource)
+        ));
+        let sealed = memfd();
+        fcntl_add_seals(&sealed, SealFlags::WRITE | SealFlags::SEAL).unwrap();
+        check_read_only(&sealed).unwrap();
+        // What `media::spool` hands out passes.
+        let mut named = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut named, b"media").unwrap();
+        let file = lt_source::FileSource::open(named.path()).unwrap();
+        let spooled = crate::media::spool(&file, None, u64::MAX).unwrap();
+        check_read_only(&spooled.file).unwrap();
     }
 
     #[test]

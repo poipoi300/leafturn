@@ -7,14 +7,14 @@
 //! RGB and mapped to sRGB by [`ColourMap`]. A stream's pictures are scaled
 //! and mapped on several threads, a single picture on the calling thread.
 
-use ffmpeg_next::ffi::AVFrame;
-use lt_format_api::ProviderError;
+use ffmpeg_next::ffi::{AVColorRange, AVFrame};
 use lt_format_api::stream::{
     ColourInfo, ColourOutput, ColourTarget, HdrMetadata, MATRIX_IDENTITY, Orientation, UNSPECIFIED,
 };
+use lt_format_api::{Limit, ProviderError};
 
 use super::colour::ColourMap;
-use super::convert::{Converter, Layout, Source, Threads};
+use super::convert::{Converter, Layout, Source, Threads, is_rgb};
 use super::orient::{square_size, turn_bgra};
 use super::units::fit_box;
 
@@ -61,6 +61,8 @@ pub fn negotiate(
 }
 
 /// A frame's own colour, with unspecified fields taken from the stream.
+/// This one answer feeds both libswscale (matrix and range) and the colour
+/// map, so the two always read the picture the same way.
 ///
 /// # Safety
 ///
@@ -72,13 +74,44 @@ unsafe fn frame_colour(frame: *const AVFrame, stream: ColourInfo) -> ColourInfo 
     };
     // SAFETY: the caller guarantees the frame.
     unsafe {
+        let full_range = match (*frame).color_range {
+            AVColorRange::AVCOL_RANGE_JPEG => true,
+            AVColorRange::AVCOL_RANGE_MPEG => false,
+            _ => stream.full_range,
+        };
         ColourInfo {
             primaries: pick((*frame).color_primaries as i32, stream.primaries),
             transfer: pick((*frame).color_trc as i32, stream.transfer),
             matrix: pick((*frame).colorspace as i32, stream.matrix),
-            full_range: stream.full_range,
+            full_range: full_range || is_rgb((*frame).format),
         }
     }
+}
+
+/// `rows` rows of `stride` zero bytes, or [`Limit::Memory`] when that much
+/// cannot be had: a worker under an address-space cap reports the limit
+/// instead of aborting.
+///
+/// # Errors
+///
+/// [`ProviderError::LimitExceeded`] when the size overflows or the
+/// allocation fails.
+pub(super) fn zeroed(stride: usize, rows: usize) -> Result<Vec<u8>, ProviderError> {
+    let mut buffer = Vec::new();
+    grow_to(&mut buffer, stride.checked_mul(rows))?;
+    Ok(buffer)
+}
+
+/// Grows `buffer` to `len` bytes, if `len` is known, without aborting when
+/// the memory is not there.
+fn grow_to(buffer: &mut Vec<u8>, len: Option<usize>) -> Result<(), ProviderError> {
+    let memory = || ProviderError::LimitExceeded(Limit::Memory);
+    let len = len.ok_or_else(memory)?;
+    if let Some(more) = len.checked_sub(buffer.len()) {
+        buffer.try_reserve_exact(more).map_err(|_| memory())?;
+    }
+    buffer.resize(len, 0);
+    Ok(())
 }
 
 /// Converts the frames of one track.
@@ -172,14 +205,19 @@ impl Pictures {
         dst: &mut [u8],
         stride: usize,
     ) -> Result<(), ProviderError> {
-        if stride < width as usize * 4 || dst.len() < stride * height as usize {
+        let fits = (width as usize)
+            .checked_mul(4)
+            .zip(stride.checked_mul(height as usize))
+            .is_some_and(|(row, needed)| stride >= row && dst.len() >= needed);
+        if !fits {
             return Err(ProviderError::OutputRejected(
                 "the destination is smaller than the picture".into(),
             ));
         }
         // SAFETY: the caller guarantees the frame.
-        let (source, colour) =
-            unsafe { (Source::of(frame), frame_colour(frame, self.track.colour)) };
+        let colour = unsafe { frame_colour(frame, self.track.colour) };
+        // SAFETY: as above.
+        let source = unsafe { Source::of(frame, colour) };
         let orientation = self.track.orientation;
         // The size before the turn.
         let (coded_w, coded_h) = orientation.display_size(width, height);
@@ -196,13 +234,14 @@ impl Pictures {
         )?;
         let map = self.map.as_ref().and_then(|(_, map)| map.as_ref());
         let (w, h) = (coded_w as usize, coded_h as usize);
+        let pixels = w.checked_mul(h);
         match map {
             None if upright => {
                 // SAFETY: `frame` is the frame `converter` was made for.
                 unsafe { converter.convert(frame, dst, stride) }
             }
             None => {
-                self.scratch.resize(w * h * 4, 0);
+                grow_to(&mut self.scratch, pixels.and_then(|n| n.checked_mul(4)))?;
                 // SAFETY: as above.
                 unsafe { converter.convert(frame, &mut self.scratch, w * 4) }?;
                 turn_bgra(
@@ -217,13 +256,14 @@ impl Pictures {
                 Ok(())
             }
             Some(map) => {
-                self.wide.resize(w * h * Layout::Rgb48.bytes(), 0);
+                let wide = pixels.and_then(|n| n.checked_mul(Layout::Rgb48.bytes()));
+                grow_to(&mut self.wide, wide)?;
                 // SAFETY: as above.
                 unsafe { converter.convert(frame, &mut self.wide, w * Layout::Rgb48.bytes()) }?;
                 if upright {
                     map_rows(map, &self.wide, w, h, dst, stride, self.threads);
                 } else {
-                    self.scratch.resize(w * h * 4, 0);
+                    grow_to(&mut self.scratch, pixels.and_then(|n| n.checked_mul(4)))?;
                     map_rows(
                         map,
                         &self.wide,
@@ -506,5 +546,85 @@ mod tests {
             unsafe { pictures.fitted(picture.as_ptr(), (100, 100)) },
             (32, 16)
         );
+    }
+
+    #[test]
+    fn the_converter_and_the_colour_map_resolve_matrix_and_range_alike() {
+        // A frame that says nothing takes the container's matrix and range.
+        let full_hdr = ColourInfo {
+            full_range: true,
+            ..HDR
+        };
+        let picture = halves(16, 16);
+        // SAFETY: `picture` is a valid frame this test made.
+        let (colour, source) = unsafe {
+            let colour = frame_colour(picture.as_ptr(), full_hdr);
+            (colour, Source::of(picture.as_ptr(), colour))
+        };
+        assert_eq!(colour, full_hdr);
+        assert_eq!((source.colour_space, source.full_range), (9, true));
+        // A frame's own range wins over the container, either way.
+        let unknown = ColourInfo {
+            primaries: UNSPECIFIED,
+            transfer: UNSPECIFIED,
+            matrix: UNSPECIFIED,
+            full_range: false,
+        };
+        for (range, container, full) in [
+            (AVColorRange::AVCOL_RANGE_JPEG, unknown, true),
+            (AVColorRange::AVCOL_RANGE_MPEG, full_hdr, false),
+        ] {
+            let mut ranged = halves(16, 16);
+            // SAFETY: as above; the frame is this test's own.
+            let (colour, source) = unsafe {
+                (*ranged.as_mut_ptr()).color_range = range;
+                let colour = frame_colour(ranged.as_ptr(), container);
+                (colour, Source::of(ranged.as_ptr(), colour))
+            };
+            assert_eq!(colour.full_range, full, "{range:?}");
+            assert_eq!(source.full_range, full, "{range:?}");
+            assert_eq!(i32::from(colour.matrix), source.colour_space);
+        }
+        // RGB pictures are full range whatever the container says.
+        let rgb = frame::Video::new(Pixel::RGB24, 8, 8);
+        // SAFETY: as above.
+        assert!(unsafe { frame_colour(rgb.as_ptr(), SDR) }.full_range);
+    }
+
+    #[test]
+    fn sizes_that_overflow_are_refused_not_wrapped() {
+        let mut pictures = Pictures::new(track(Orientation::UPRIGHT, SDR), ColourTarget::default());
+        let picture = halves(16, 16);
+        let mut out = vec![0_u8; 64];
+        for (width, height, stride) in [
+            (u32::MAX, u32::MAX, usize::MAX),
+            (2_000_000_000, 2_000_000_000, 8_000_000_000),
+            (16, 16, usize::MAX / 8),
+        ] {
+            // SAFETY: `picture` is a valid frame this test made.
+            let refused =
+                unsafe { pictures.render(picture.as_ptr(), width, height, &mut out, stride) };
+            assert!(
+                matches!(refused, Err(ProviderError::OutputRejected(_))),
+                "{width}x{height} at {stride}"
+            );
+        }
+        let mut buffer = vec![1_u8; 4];
+        assert_eq!(
+            grow_to(&mut buffer, None),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        );
+        assert_eq!(
+            grow_to(&mut buffer, Some(usize::MAX)),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        );
+        assert_eq!(
+            zeroed(usize::MAX, 2),
+            Err(ProviderError::LimitExceeded(Limit::Memory))
+        );
+        grow_to(&mut buffer, Some(8)).unwrap();
+        assert_eq!(buffer, [1, 1, 1, 1, 0, 0, 0, 0]);
+        grow_to(&mut buffer, Some(2)).unwrap();
+        assert_eq!(buffer, [1, 1]);
     }
 }

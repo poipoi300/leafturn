@@ -8,7 +8,7 @@ use ffmpeg_next::{Error as FfError, Rational, Subtitle, codec};
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{BitmapCue, BitmapRect, SubtitleForm};
 
-use super::bitmap::{fit_to_wire, paletted_to_bgra};
+use super::bitmap::{MAX_RECTS, fit_to_wire, index_bytes, paletted_to_bgra, sampling_step};
 use super::meta::subtitle_form;
 use super::units::{plain_text, to_us};
 use super::{Flush, Item, Shared, Track};
@@ -138,8 +138,8 @@ fn cues(
                 .pts()
                 .and_then(|pts| to_us(pts, track.time_base.0, track.time_base.1))
         })
-        .map_or(0, |pts| pts - container_start_us);
-    let start_us = base + i64::from(decoded.start()) * 1000;
+        .map_or(0, |pts| pts.saturating_sub(container_start_us));
+    let start_us = cue_start(base, decoded.start());
     if track.form == SubtitleForm::Bitmap {
         bitmap_cue(shared, track, epoch, start_us, canvas, decoded);
         return;
@@ -157,11 +157,8 @@ fn cues(
     if text.is_empty() {
         return;
     }
-    let window_us = match decoded.end() {
-        0 | u32::MAX => to_us(packet.duration(), track.time_base.0, track.time_base.1).unwrap_or(0),
-        end => i64::from(end) * 1000 - i64::from(decoded.start()) * 1000,
-    };
-    let end_us = start_us + window_us.max(1);
+    let packet_us = to_us(packet.duration(), track.time_base.0, track.time_base.1).unwrap_or(0);
+    let end_us = text_end(start_us, decoded.start(), decoded.end(), packet_us);
     if epoch.exact && end_us <= epoch.target_us {
         return;
     }
@@ -180,20 +177,28 @@ fn bitmap_cue(
     canvas: (u32, u32),
     decoded: &Subtitle,
 ) {
-    let rects: Vec<BitmapRect> = decoded
+    let paletted: Vec<Paletted<'_>> = decoded
         .rects()
         .filter_map(|rect| match rect {
             // SAFETY: a bitmap rectangle's first plane holds `h` rows of
             // `linesize[0]` indices and its second the palette of
-            // `nb_colors` 32-bit entries, as `AVSubtitleRect` documents.
-            Rect::Bitmap(bitmap) => unsafe { bitmap_rect(bitmap.as_ptr()) },
+            // `nb_colors` 32-bit entries, as `AVSubtitleRect` documents;
+            // `decoded` outlives the views.
+            Rect::Bitmap(bitmap) => unsafe { Paletted::of(bitmap.as_ptr()) },
             _ => None,
         })
+        .take(MAX_RECTS)
         .collect();
-    let end_us = match decoded.end() {
-        0 | u32::MAX => i64::MAX,
-        end => start_us + (i64::from(end) - i64::from(decoded.start())).max(1) * 1000,
-    };
+    let sizes: Vec<_> = paletted
+        .iter()
+        .map(|rect| (rect.width, rect.height))
+        .collect();
+    let step = sampling_step(&sizes);
+    let rects: Vec<BitmapRect> = paletted
+        .iter()
+        .filter_map(|rect| rect.expand(step))
+        .collect();
+    let end_us = bitmap_end(start_us, decoded.start(), decoded.end());
     if epoch.exact && end_us <= epoch.target_us {
         return;
     }
@@ -206,6 +211,9 @@ fn bitmap_cue(
         )
     };
     let (mut width, mut height) = if own.0 > 0 && own.1 > 0 { own } else { canvas };
+    // Sampled rectangles sit on a canvas sampled alike.
+    let step = u32::try_from(step).unwrap_or(u32::MAX);
+    (width, height) = (width.div_ceil(step), height.div_ceil(step));
     for rect in &rects {
         width = width.max(rect.x.saturating_add(rect.width));
         height = height.max(rect.y.saturating_add(rect.height));
@@ -222,39 +230,125 @@ fn bitmap_cue(
     shared.output.bitmap_subtitle(cue);
 }
 
-/// One paletted rectangle as BGRA, or `None` for an empty or broken one.
-///
-/// # Safety
-///
-/// `rect` must point to a decoded bitmap `AVSubtitleRect`.
-unsafe fn bitmap_rect(rect: *const ffmpeg_next::ffi::AVSubtitleRect) -> Option<BitmapRect> {
-    // SAFETY: the caller guarantees the rectangle; every slice below covers
-    // memory the decoder allocated for it.
-    unsafe {
-        let r = &*rect;
-        let (x, y, w, h) = (
-            u32::try_from(r.x).ok()?,
-            u32::try_from(r.y).ok()?,
-            usize::try_from(r.w).ok().filter(|w| *w > 0)?,
-            usize::try_from(r.h).ok().filter(|h| *h > 0)?,
-        );
-        let stride = usize::try_from(r.linesize[0]).ok().filter(|s| *s >= w)?;
-        let colours = usize::try_from(r.nb_colors).ok()?.min(256);
-        if r.data[0].is_null() || (colours > 0 && r.data[1].is_null()) {
-            return None;
+/// A paletted rectangle as the decoder left it, before it is expanded.
+struct Paletted<'a> {
+    x: u32,
+    y: u32,
+    width: usize,
+    height: usize,
+    stride: usize,
+    indices: &'a [u8],
+    palette: &'a [u32],
+}
+
+impl Paletted<'_> {
+    /// A view of one decoded bitmap rectangle, or `None` for an empty or
+    /// broken one.
+    ///
+    /// # Safety
+    ///
+    /// `rect` must point to a decoded bitmap `AVSubtitleRect` that outlives
+    /// the view.
+    unsafe fn of<'a>(rect: *const ffmpeg_next::ffi::AVSubtitleRect) -> Option<Paletted<'a>> {
+        // SAFETY: the caller guarantees the rectangle; both slices cover
+        // memory the decoder allocated for it, and their lengths are
+        // checked not to overflow.
+        unsafe {
+            let r = &*rect;
+            let (x, y, width, height) = (
+                u32::try_from(r.x).ok()?,
+                u32::try_from(r.y).ok()?,
+                usize::try_from(r.w).ok().filter(|w| *w > 0)?,
+                usize::try_from(r.h).ok().filter(|h| *h > 0)?,
+            );
+            let stride = usize::try_from(r.linesize[0])
+                .ok()
+                .filter(|s| *s >= width)?;
+            let colours = usize::try_from(r.nb_colors).ok()?.min(256);
+            if r.data[0].is_null() || (colours > 0 && r.data[1].is_null()) {
+                return None;
+            }
+            let indices =
+                std::slice::from_raw_parts(r.data[0], index_bytes(stride, width, height)?);
+            let palette = if colours == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(r.data[1].cast::<u32>(), colours)
+            };
+            Some(Paletted {
+                x,
+                y,
+                width,
+                height,
+                stride,
+                indices,
+                palette,
+            })
         }
-        let indices = std::slice::from_raw_parts(r.data[0], stride * (h - 1) + w);
-        let palette = if colours == 0 {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(r.data[1].cast::<u32>(), colours)
-        };
+    }
+
+    /// The rectangle in BGRA, taking every `step`th pixel both ways, on a
+    /// canvas sampled alike.
+    fn expand(&self, step: usize) -> Option<BitmapRect> {
+        let sampled = |value: u32| value / u32::try_from(step).unwrap_or(u32::MAX);
         Some(BitmapRect {
-            x,
-            y,
-            width: u32::try_from(w).ok()?,
-            height: u32::try_from(h).ok()?,
-            bgra: paletted_to_bgra(indices, stride, w, h, palette),
+            x: sampled(self.x),
+            y: sampled(self.y),
+            width: u32::try_from(self.width.div_ceil(step)).ok()?,
+            height: u32::try_from(self.height.div_ceil(step)).ok()?,
+            bgra: paletted_to_bgra(
+                self.indices,
+                self.stride,
+                self.width,
+                self.height,
+                self.palette,
+                step,
+            ),
         })
+    }
+}
+
+/// Where a cue starts: `start_ms` after the packet time `base_us`.
+fn cue_start(base_us: i64, start_ms: u32) -> i64 {
+    base_us.saturating_add(i64::from(start_ms) * 1000)
+}
+
+/// Where a text cue ends: its own window, or the packet's duration
+/// `packet_us` when the decoder gives none, and never before it starts.
+fn text_end(start_us: i64, start_ms: u32, end_ms: u32, packet_us: i64) -> i64 {
+    let window_us = match end_ms {
+        0 | u32::MAX => packet_us,
+        end => (i64::from(end) - i64::from(start_ms)) * 1000,
+    };
+    start_us.saturating_add(window_us.max(1))
+}
+
+/// Where a bitmap cue ends: its own window, or never until the next cue
+/// replaces it.
+fn bitmap_end(start_us: i64, start_ms: u32, end_ms: u32) -> i64 {
+    match end_ms {
+        0 | u32::MAX => i64::MAX,
+        end => start_us.saturating_add((i64::from(end) - i64::from(start_ms)).max(1) * 1000),
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+
+    #[test]
+    fn cue_times_saturate_on_hostile_timestamps() {
+        assert_eq!(cue_start(1_000, 2), 3_000);
+        assert_eq!(cue_start(i64::MAX, u32::MAX), i64::MAX);
+        assert_eq!(text_end(1_000, 0, 2, 0), 3_000);
+        assert_eq!(text_end(1_000, 0, 0, 500), 1_500);
+        assert_eq!(text_end(1_000, 5, 2, 0), 1_001);
+        assert_eq!(text_end(i64::MAX, 0, 2, 0), i64::MAX);
+        assert_eq!(text_end(i64::MAX - 1, 0, u32::MAX, i64::MAX), i64::MAX);
+        assert_eq!(text_end(i64::MIN, 0, u32::MAX, i64::MIN), i64::MIN + 1);
+        assert_eq!(bitmap_end(1_000, 0, 0), i64::MAX);
+        assert_eq!(bitmap_end(1_000, 0, 2), 3_000);
+        assert_eq!(bitmap_end(i64::MAX - 5, 0, 2), i64::MAX);
+        assert_eq!(bitmap_end(i64::MIN, 9, 2), i64::MIN + 1000);
     }
 }

@@ -47,13 +47,34 @@ need() {
     command -v "$1" >/dev/null 2>&1 || die "$1 is required: $2"
 }
 
+# A random UUID for the SBOM's serial number: from the Linux kernel, else
+# uuidgen (macOS and most BSDs), else Python.
+uuid() {
+    if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        cat /proc/sys/kernel/random/uuid
+    elif command -v uuidgen >/dev/null 2>&1; then
+        uuidgen | tr '[:upper:]' '[:lower:]'
+    else
+        python3 -c 'import uuid; print(uuid.uuid4())'
+    fi
+}
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-prefix="$(realpath -m "${1:-build/ffmpeg-lgpl}")"
+# Made first, so `cd` can resolve it to an absolute path on any system.
+mkdir -p "${1:-build/ffmpeg-lgpl}"
+prefix="$(cd "${1:-build/ffmpeg-lgpl}" && pwd)"
 jobs="${FFMPEG_JOBS:-$(getconf _NPROCESSORS_ONLN)}"
 cache="${FFMPEG_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/leafturn/ffmpeg}"
 
 need curl "to fetch the source"
-need sha256sum "to verify the source"
+# GNU coreutils, or the shasum macOS and the BSDs ship.
+if command -v sha256sum >/dev/null 2>&1; then
+    sha=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+    sha=(shasum -a 256)
+else
+    die "sha256sum or shasum is required: to verify the source"
+fi
 need tar "to unpack the source"
 need make "to build"
 need cc "to build"
@@ -76,7 +97,10 @@ if [[ ! -f "$tarball" ]]; then
     curl --fail --location --silent --show-error --output "${tarball}.part" "$URL"
     mv "${tarball}.part" "$tarball"
 fi
-printf '%s  %s\n' "$SHA256" "$tarball" | sha256sum --check --quiet ||
+# Hashed from inside the cache under its plain name, so no unusual path
+# reaches the tool's escaping of file names.
+actual="$(cd "$cache" && "${sha[@]}" "ffmpeg-${VERSION}.tar.xz" | cut -d ' ' -f 1)"
+[[ "$actual" == "$SHA256" ]] ||
     die "ffmpeg-${VERSION}.tar.xz does not match its pinned checksum; delete ${tarball} to fetch it again"
 
 work="$(mktemp -d)"
@@ -135,7 +159,7 @@ sed \
     -e "s|@VERSION@|${VERSION}|g" \
     -e "s|@SHA256@|${SHA256}|g" \
     -e "s|@URL@|${URL}|g" \
-    -e "s|@SERIAL@|$(cat /proc/sys/kernel/random/uuid)|g" \
+    -e "s|@SERIAL@|$(uuid)|g" \
     -e "s|@TIMESTAMP@|$(date -u +%Y-%m-%dT%H:%M:%SZ)|g" \
     -e "s|@CONFIGURE@|$(printf '%s ' "${flags[@]:1}" | sed 's/ $//')|g" \
     "${here}/sbom.cdx.json" >"$sbom"

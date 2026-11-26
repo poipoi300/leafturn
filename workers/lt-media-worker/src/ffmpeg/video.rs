@@ -8,7 +8,7 @@ use lt_format_api::stream::FrameMeta;
 
 use super::picture::Pictures;
 use super::units::to_us;
-use super::{HwPolicy, Item, Shared, Track};
+use super::{HwPolicy, Item, Shared, Track, limit_pixels};
 use crate::backend::FpsCap;
 
 /// Everything the thread needs, gathered while binding.
@@ -34,6 +34,7 @@ pub(super) fn open(track: &Track, hw: HwPolicy) -> Result<decoder::Video, Provid
     let mut context =
         codec::Context::from_parameters(track.parameters.clone()).map_err(unsupported)?;
     hw.configure(&mut context);
+    limit_pixels(&mut context);
     let mut decoder = context.decoder();
     decoder.set_packet_time_base(Rational::new(track.time_base.0, track.time_base.1));
     decoder.video().map_err(unsupported)
@@ -184,18 +185,18 @@ impl Pipeline {
         // SAFETY: `raw` is the frame the decoder just filled.
         let raw = unsafe { self.decoded.as_ptr() };
         let (timestamp, duration) = unsafe { (self.decoded.timestamp(), (*raw).duration) };
-        let pts_us = timestamp
-            .and_then(|ts| to_us(ts, self.time_base.0, self.time_base.1))
-            .map_or(self.next_us, |us| us - self.start_us);
         let duration_us = to_us(duration, self.time_base.0, self.time_base.1)
             .filter(|us| *us > 0)
             .unwrap_or(self.period_us);
-        self.next_us = pts_us + duration_us;
+        let (pts_us, end_us) = picture_span(
+            timestamp.and_then(|ts| to_us(ts, self.time_base.0, self.time_base.1)),
+            self.start_us,
+            self.next_us,
+            duration_us,
+        );
+        self.next_us = end_us;
         output.count(1, 0);
-        if self.epoch.exact
-            && self.epoch.awaiting_first
-            && pts_us + duration_us <= self.epoch.target_us
-        {
+        if self.epoch.exact && self.epoch.awaiting_first && end_us <= self.epoch.target_us {
             output.count(0, 1);
             return Flow::Continue;
         }
@@ -236,5 +237,37 @@ impl Pipeline {
             self.epoch.awaiting_first = false;
         }
         Flow::Continue
+    }
+}
+
+/// Where a picture starts and ends in media time: from its timestamp `ts_us`
+/// less the container's start, or where the last picture ended, lasting
+/// `duration_us`. Saturates, so a hostile timestamp cannot wrap or panic.
+fn picture_span(ts_us: Option<i64>, start_us: i64, next_us: i64, duration_us: i64) -> (i64, i64) {
+    let pts_us = ts_us.map_or(next_us, |us| us.saturating_sub(start_us));
+    (pts_us, pts_us.saturating_add(duration_us))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_times_saturate_at_the_ends_of_the_range() {
+        assert_eq!(picture_span(Some(1_000), 400, 0, 40), (600, 640));
+        assert_eq!(picture_span(None, 400, 640, 40), (640, 680));
+        assert_eq!(
+            picture_span(Some(i64::MIN), 1, 0, 40),
+            (i64::MIN, i64::MIN + 40)
+        );
+        assert_eq!(
+            picture_span(Some(i64::MAX), -1, 0, 40),
+            (i64::MAX, i64::MAX)
+        );
+        assert_eq!(
+            picture_span(None, 0, i64::MAX, i64::MAX),
+            (i64::MAX, i64::MAX)
+        );
+        assert_eq!(picture_span(Some(0), i64::MIN, 0, 1), (i64::MAX, i64::MAX));
     }
 }

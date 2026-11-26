@@ -3,9 +3,53 @@
 
 use lt_format_api::stream::{BitmapCue, BitmapRect, MAX_BITMAP_CUE_BYTES};
 
+/// Rectangles one cue may carry. Real cues carry one or two; the cap keeps
+/// [`fit_to_wire`] finite, since halving never shrinks a rectangle below a
+/// pixel.
+pub const MAX_RECTS: usize = 64;
+
+/// Bytes a cue's rectangles may expand to before they are sampled down as
+/// they expand: four times the wire limit, which [`fit_to_wire`] then
+/// halves with averaging. A hostile rectangle size never reaches the
+/// allocator.
+pub const MAX_EXPANDED_BYTES: u64 = 4 * MAX_BITMAP_CUE_BYTES as u64;
+
+/// The power-of-two step at which rectangles of `sizes` (width, height in
+/// pixels) are sampled so that together they expand to at most
+/// [`MAX_EXPANDED_BYTES`]; 1 keeps every pixel.
+#[must_use]
+pub fn sampling_step(sizes: &[(usize, usize)]) -> usize {
+    let expanded = |step: usize| {
+        sizes.iter().fold(0_u64, |sum, &(width, height)| {
+            let pixels = (width.div_ceil(step) as u64).saturating_mul(height.div_ceil(step) as u64);
+            sum.saturating_add(pixels.saturating_mul(4))
+        })
+    };
+    let mut step: usize = 1;
+    while expanded(step) > MAX_EXPANDED_BYTES {
+        match step.checked_mul(2) {
+            Some(next) => step = next,
+            None => break,
+        }
+    }
+    step
+}
+
+/// Bytes of a paletted plane of `height` rows `stride` apart whose last row
+/// holds `width` indices, or `None` when that overflows.
+#[must_use]
+pub fn index_bytes(stride: usize, width: usize, height: usize) -> Option<usize> {
+    stride
+        .checked_mul(height.checked_sub(1)?)?
+        .checked_add(width)
+}
+
 /// Expands `width` by `height` palette indices, rows `stride` bytes apart,
 /// through `palette` (FFmpeg's 32-bit ARGB entries) into tightly packed
-/// straight-alpha BGRA. An index past the palette is transparent.
+/// straight-alpha BGRA, taking every `step`th pixel of every `step`th row:
+/// `width.div_ceil(step)` by `height.div_ceil(step)` pixels. An index past
+/// the palette is transparent. `step` comes from [`sampling_step`], which
+/// bounds the output.
 #[must_use]
 pub fn paletted_to_bgra(
     indices: &[u8],
@@ -13,10 +57,14 @@ pub fn paletted_to_bgra(
     width: usize,
     height: usize,
     palette: &[u32],
+    step: usize,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(width * height * 4);
-    for row in indices.chunks(stride.max(1)).take(height) {
-        for column in 0..width {
+    let step = step.max(1);
+    let (out_w, out_h) = (width.div_ceil(step), height.div_ceil(step));
+    let bytes = out_w.saturating_mul(out_h).saturating_mul(4);
+    let mut out = Vec::with_capacity(bytes);
+    for row in indices.chunks(stride.max(1)).step_by(step).take(out_h) {
+        for column in (0..width).step_by(step) {
             let argb = row
                 .get(column)
                 .and_then(|&index| palette.get(usize::from(index)))
@@ -26,7 +74,7 @@ pub fn paletted_to_bgra(
             out.extend_from_slice(&[b, g, r, a]);
         }
     }
-    out.resize(width * height * 4, 0);
+    out.resize(bytes, 0);
     out
 }
 
@@ -94,12 +142,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_rectangles_are_sampled_down_before_they_expand() {
+        assert_eq!(sampling_step(&[]), 1);
+        assert_eq!(sampling_step(&[(720, 576)]), 1);
+        assert_eq!(sampling_step(&[(1920, 1080)]), 1);
+        // A 2160p PGS picture expands to 33 MB: every other pixel fits.
+        assert_eq!(sampling_step(&[(3840, 2160)]), 2);
+        let hostile = [(2_000_000_000, 2_000_000_000), (usize::MAX, usize::MAX)];
+        for sizes in [&hostile[..1], &hostile[1..], &hostile[..]] {
+            let step = sampling_step(sizes);
+            let bytes: u64 = sizes
+                .iter()
+                .map(|&(w, h)| {
+                    (w.div_ceil(step) as u64 * h.div_ceil(step) as u64).saturating_mul(4)
+                })
+                .fold(0, u64::saturating_add);
+            assert!(bytes <= MAX_EXPANDED_BYTES, "{sizes:?} at {step}");
+        }
+        // Every other pixel of every other row, from a 3x3 plane.
+        let palette = [0x0000_0000, 0xFF00_0001, 0xFF00_0002];
+        let indices = [1, 0, 2, 0, 0, 0, 2, 0, 1];
+        let out = paletted_to_bgra(&indices, 3, 3, 3, &palette, 2);
+        assert_eq!(
+            out,
+            [
+                [1, 0, 0, 255],
+                [2, 0, 0, 255],
+                [2, 0, 0, 255],
+                [1, 0, 0, 255]
+            ]
+            .concat()
+        );
+        assert_eq!(index_bytes(4, 3, 2), Some(7));
+        assert_eq!(index_bytes(usize::MAX, 2, 3), None);
+        assert_eq!(index_bytes(2, usize::MAX, 2), None);
+        assert_eq!(index_bytes(2, 2, 0), None);
+    }
+
+    #[test]
     fn palette_entries_become_straight_alpha_bgra() {
         let palette = [0x0000_0000, 0xFF10_2030, 0x8040_5060];
         // Two rows of three, with a padded stride and an index past the
         // palette.
         let indices = [1, 2, 9, 0xAA, 0, 1, 2, 0xAA];
-        let out = paletted_to_bgra(&indices, 4, 3, 2, &palette);
+        let out = paletted_to_bgra(&indices, 4, 3, 2, &palette, 1);
         assert_eq!(
             out,
             [
@@ -108,7 +194,7 @@ mod tests {
             ]
         );
         // Fewer rows than promised are padded transparent.
-        assert_eq!(paletted_to_bgra(&[1], 1, 1, 2, &palette).len(), 8);
+        assert_eq!(paletted_to_bgra(&[1], 1, 1, 2, &palette, 1).len(), 8);
     }
 
     fn cue(width: u32, height: u32, pixel: [u8; 4]) -> BitmapCue {

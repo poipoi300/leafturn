@@ -17,7 +17,8 @@ packaging/ffmpeg/build-lgpl.sh /opt/leafturn/ffmpeg
 
 The script fetches the pinned release, checks its SHA-256, configures, builds and installs into the
 prefix, and writes a CycloneDX SBOM to `<prefix>/share/leafturn/ffmpeg.cdx.json`. It needs `curl`,
-`sha256sum`, `tar`, `make`, a C compiler and, on x86, `nasm`. `FFMPEG_JOBS` sets the parallelism and
+`sha256sum` or `shasum`, `tar`, `make`, a C compiler and, on x86, `nasm`, and uses nothing GNU-only, so it
+runs as written on macOS and the BSDs. `FFMPEG_JOBS` sets the parallelism and
 `FFMPEG_CACHE` where the verified tarball is kept. `FFMPEG_NO_ASM=1` builds without `nasm`, to check the
 recipe on a machine that lacks it; such a build decodes several times slower and must not ship.
 
@@ -105,8 +106,8 @@ LGPL 2.1 obligations that hold everywhere (assumed from the licence text; confir
 | macOS | Build once per architecture or `lipo` the results; give every dylib an `@rpath` install name and the worker an `@executable_path` run path; sign and notarise every dylib. `nasm` comes from Homebrew. VideoToolbox, behind `HwPolicy`, is the platform decoder |
 | Windows | Build under MSYS2 with the MinGW-w64 toolchain, or with `--toolchain=msvc` from a Visual Studio prompt; ship the DLLs beside the worker. Media Foundation is the platform decoder. Code signing covers the DLLs too |
 
-Windows and macOS builds of the recipe have not been run; the script is written for a POSIX shell and
-GNU tools, and MSYS2 provides both.
+Windows and macOS builds of the recipe have not been run. The script needs bash and POSIX tools only;
+MSYS2 provides them on Windows.
 
 ## Patent review checklist, per channel
 

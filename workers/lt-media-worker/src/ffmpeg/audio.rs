@@ -239,7 +239,7 @@ impl Pipeline {
             .decoded
             .timestamp()
             .and_then(|ts| to_us(ts, track.time_base.0, track.time_base.1))
-            .map(|us| us - self.start_us);
+            .map(|us| us.saturating_sub(self.start_us));
         let rate = self.format.sample_rate;
         // Where the previous output ended, or the frame's own time at the
         // start of a run.
@@ -247,12 +247,7 @@ impl Pipeline {
             .run
             .as_ref()
             .map(|run| frame_time_us(run.start_us, run.produced, rate));
-        let continues = match (pts_us, expected) {
-            (Some(pts), Some(expected)) => (pts - expected).abs() <= DISCONTINUITY_US,
-            (None, Some(_)) => true,
-            (_, None) => false,
-        };
-        if !continues {
+        if !continues(pts_us, expected) {
             self.run = Some(Run {
                 start_us: pts_us.unwrap_or(self.epoch.target_us),
                 produced: 0,
@@ -323,8 +318,12 @@ impl Pipeline {
                 self.epoch.trimming = false;
             }
         }
-        let first_us = frame_time_us(run.start_us, run.produced + offset as u64, rate);
-        run.produced += total as u64;
+        let first_us = frame_time_us(
+            run.start_us,
+            run.produced.saturating_add(offset as u64),
+            rate,
+        );
+        run.produced = run.produced.saturating_add(total as u64);
         if offset >= total {
             return Flow::Continue;
         }
@@ -431,9 +430,38 @@ fn media_span_us(frames: u64, rate: u32, milli: u32) -> i64 {
     i64::try_from(span).unwrap_or(i64::MAX)
 }
 
+/// Whether a frame at `pts_us` carries on the run that should be at
+/// `expected_us`: within [`DISCONTINUITY_US`] of it, or without a time of
+/// its own. Never overflows, whatever the timestamps.
+fn continues(pts_us: Option<i64>, expected_us: Option<i64>) -> bool {
+    match (pts_us, expected_us) {
+        (Some(pts), Some(expected)) => pts.abs_diff(expected) <= DISCONTINUITY_US.unsigned_abs(),
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_continue_within_the_gap_and_never_overflow() {
+        assert!(continues(
+            Some(1_000_000),
+            Some(1_000_000 + DISCONTINUITY_US)
+        ));
+        assert!(!continues(
+            Some(1_000_000),
+            Some(1_000_001 + DISCONTINUITY_US)
+        ));
+        assert!(continues(None, Some(5)));
+        assert!(!continues(Some(5), None) && !continues(None, None));
+        assert!(!continues(Some(i64::MIN), Some(i64::MAX)));
+        assert!(!continues(Some(i64::MAX), Some(i64::MIN)));
+        assert!(continues(Some(i64::MAX), Some(i64::MAX)));
+        assert!(continues(Some(i64::MIN), Some(i64::MIN + DISCONTINUITY_US)));
+    }
 
     #[test]
     fn stretched_frames_cover_media_in_proportion_to_the_rate() {
