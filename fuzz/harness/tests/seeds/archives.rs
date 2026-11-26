@@ -230,6 +230,37 @@ pub(crate) fn backups(seeds: &mut Seeds<'_>) {
         "bomb-user-setting-2mib-of-spaces",
         backup(&[("UserSetting.json".into(), padded)], Storage::Deflated),
     );
+    // History lists of bare numbers, two bytes a value, each one reported:
+    // a million fit the harness's limits and are listed only in part; five
+    // million expand past them.
+    for (name, values, verdict) in [
+        ("bomb-history-of-a-million-numbers", 1 << 20, true),
+        ("bomb-history-past-the-file-limit", 5 << 20, false),
+    ] {
+        let mut history = b"{\"Format\":\"NeeView.History/46.3.0\",\"Items\":[".to_vec();
+        history.extend(b"0,".repeat(values - 1));
+        history.extend(b"0]}");
+        let archive = backup(&[("History.json".into(), history)], Storage::Deflated);
+        if verdict {
+            seeds.accepted(name, archive);
+        } else {
+            seeds.rejected(name, archive);
+        }
+    }
+    // 250 directory entries share one deflated 2 MiB playlist, which each
+    // inflates again; the total limit stops them.
+    seeds.rejected(
+        "bomb-250-entries-share-one-playlist",
+        zip_with(
+            &[(
+                b"Playlists\\shared.nvpls",
+                Storage::Deflated,
+                &vec![b' '; 2 << 20],
+            )],
+            &[0; 250],
+            Zip64::Auto,
+        ),
+    );
     let mut shifted = b"junk before the archive".to_vec();
     shifted.extend(backup(&current, Storage::Stored));
     seeds.rejected("archive-shifted-by-a-prefix", shifted);

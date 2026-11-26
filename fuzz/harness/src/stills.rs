@@ -2,10 +2,11 @@
 //!
 //! The pipeline is the reader's: probe the head, open the source, describe
 //! it, then decode each mode the description offers into a [`FrameBuf`]
-//! whose contract the host derives from that description. A full decode is
-//! only attempted when the native frame fits the output budget, as the reader
-//! refuses larger ones before decoding; a decompression bomb therefore has to
-//! be stopped by the provider's own limits or by the contract at `reserve`.
+//! whose contract the host derives from that description. Like the reader,
+//! it starts a decode only when the provider's working set for it fits the
+//! host's workspace, and a full decode only when the native frame fits the
+//! output budget; a decompression bomb that passes both has to be stopped by
+//! the provider's own limits or by the contract at `reserve`.
 
 use lt_format_api::{
     DecodeRequest, DecodeTarget, Description, ExpectedSize, FormatProvider, FrameBuf,
@@ -17,6 +18,9 @@ use crate::input::MemorySource;
 
 /// Output one decode may produce: a 1024 × 1024 RGBA frame.
 pub(crate) const OUTPUT_BYTES: u64 = 4 << 20;
+/// The workspace the host allows one decode, `WORKING_BYTES` in
+/// `lt-format-host`'s `book::decode`.
+const WORKING_BYTES: u64 = 128 << 20;
 /// Bytes a session may read in total, like the host's metered sources.
 const READ_BUDGET: u64 = 64 << 20;
 /// The longest edge of a scaled decode: the reader's preview edge.
@@ -47,11 +51,7 @@ pub(crate) fn run(provider: &mut dyn FormatProvider, data: &[u8]) -> Verdict {
         description.clone().checked().is_ok(),
         "invalid description {description:?}"
     );
-    let mut decoded = false;
-    for target in targets(&description) {
-        let _ = session.working_set(target);
-        decoded |= decode(session.as_mut(), &description, target);
-    }
+    let mut decoded = decode_targets(session.as_mut(), &description);
     if let Some(limits) = session.sampled_region_limits() {
         decoded |= sample(session.as_mut(), &description, limits);
     }
@@ -84,6 +84,26 @@ fn targets(description: &Description) -> Vec<DecodeTarget> {
         }
     }
     targets
+}
+
+/// Decodes each target the host would start, and says whether one succeeded.
+fn decode_targets(session: &mut dyn Session, description: &Description) -> bool {
+    let mut decoded = false;
+    for target in targets(description) {
+        if fits_workspace(session, description, target) {
+            decoded |= decode(session, description, target);
+        }
+    }
+    decoded
+}
+
+/// Whether the host would start this decode: the provider's working set for
+/// the target, or else the description's peak, fits the workspace.
+fn fits_workspace(session: &dyn Session, description: &Description, target: DecodeTarget) -> bool {
+    session
+        .working_set(target)
+        .unwrap_or(description.peak_working_set)
+        <= WORKING_BYTES
 }
 
 fn decode(session: &mut dyn Session, description: &Description, target: DecodeTarget) -> bool {
@@ -240,6 +260,58 @@ mod tests {
         );
         assert!(Lazy.describe().is_err());
         finish(result.is_ok(), sink);
+    }
+
+    /// A session that may not decode, with an optional working-set estimate.
+    struct Bomb(Option<u64>);
+
+    impl Session for Bomb {
+        fn describe(&mut self) -> Result<Description, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn working_set(&self, _: DecodeTarget) -> Option<u64> {
+            self.0
+        }
+
+        fn decode(
+            &mut self,
+            _: &DecodeRequest,
+            _: &mut dyn FrameSink,
+        ) -> Result<(), ProviderError> {
+            panic!("a decode past the workspace started")
+        }
+    }
+
+    #[test]
+    fn a_region_of_a_canvas_past_the_workspace_is_not_decoded() {
+        // A HEIF grid's 32768 × 32768 canvas: libheif decodes it whole even
+        // for a 64 × 64 corner.
+        let regions = DecodeModes {
+            region: true,
+            ..DecodeModes::default()
+        };
+        let canvas = Description {
+            peak_working_set: 6 << 30,
+            ..description(32_768, 32_768, regions)
+        };
+        assert!(
+            targets(&canvas).len() == 2,
+            "two corner regions are asked for"
+        );
+        assert!(!decode_targets(&mut Bomb(None), &canvas));
+        assert!(!decode_targets(
+            &mut Bomb(Some(WORKING_BYTES + 1)),
+            &description(8, 8, regions)
+        ));
+        let corner = targets(&canvas)[0];
+        assert!(fits_workspace(&Bomb(Some(WORKING_BYTES)), &canvas, corner));
+        assert!(fits_workspace(
+            &Bomb(None),
+            &description(8, 8, regions),
+            corner
+        ));
+        assert!(Bomb(None).describe().is_err());
     }
 
     #[test]

@@ -15,22 +15,32 @@
 //!
 //! Either way the import is staged twice, which must give the same plan,
 //! and applied twice to an empty profile, where the second application must
-//! change nothing: an import is idempotent.
+//! change nothing: an import is idempotent. A backup is read within tighter
+//! limits than an import's, as `zip_archive` reads archives: a few kilobytes
+//! of deflated JSON still expand to megabytes, and parsing those takes many
+//! times their size again.
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 
 use lt_settings::neeview::paths::{Entry, PathMap, PathStyle, Probe};
 use lt_settings::neeview::schema::Schema;
-use lt_settings::neeview::source::Profile;
+use lt_settings::neeview::source::{Limits, Profile};
 use lt_settings::neeview::{StagedProfile, dry_run};
 
 use crate::Verdict;
 
 /// Marks the line that starts a file in the profile layout.
 const MARKER: &[u8] = b"@@ ";
+/// What a backup may expand to here.
+const LIMITS: Limits = Limits {
+    archive_bytes: 4 << 20,
+    file_bytes: 4 << 20,
+    total_bytes: 8 << 20,
+    entries: 1024,
+};
 
 pub(crate) fn backup(data: &[u8]) -> Verdict {
-    match Profile::from_zip(Cursor::new(data)) {
+    match Profile::from_zip_within(Cursor::new(data), LIMITS) {
         Ok(profile) => stage(&profile),
         Err(_) => Verdict::Rejected,
     }
@@ -96,9 +106,12 @@ fn stage(profile: &Profile) -> Verdict {
     let Ok(plan) = dry_run(profile, schema, &map, Some(&Shelf)) else {
         return Verdict::Rejected;
     };
-    let again = dry_run(profile, schema, &map, Some(&Shelf)).expect("a dry run repeats");
-    assert!(again == plan, "two dry runs of one profile differ");
-    let _ = plan.report.to_string();
+    let again = dry_run(profile, schema, &map, Some(&Shelf));
+    assert!(
+        again.is_ok_and(|again| again == plan),
+        "two dry runs of one profile differ"
+    );
+    write!(std::io::sink(), "{}", plan.report).expect("a report prints");
     let mut staged = StagedProfile::default();
     let _ = plan.apply(&mut staged);
     let second = plan.apply(&mut staged);

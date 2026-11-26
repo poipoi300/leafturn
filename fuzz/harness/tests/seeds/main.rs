@@ -91,10 +91,17 @@ fn seeds() -> Vec<Seed> {
 /// their harnesses must reach. `docs/fuzzing.md` records how each was made.
 /// AVIF decodes only where libheif has an AV1 decoder plugin, which the CI
 /// lanes do not install.
-const CHECKED_IN: [(&str, &str, Option<Verdict>); 7] = [
+const CHECKED_IN: [(&str, &str, Option<Verdict>); 8] = [
     ("probe_heif", "heic-16x12", Some(Verdict::Accepted)),
     ("probe_heif", "heic-16x12-alpha", Some(Verdict::Accepted)),
     ("probe_heif", "avif-16x12", None),
+    // Its canvas is too large for a full decode and its regions decode it
+    // whole, past the workspace.
+    (
+        "probe_heif",
+        "heic-grid-32768-square",
+        Some(Verdict::Rejected),
+    ),
     (
         "probe_image",
         "jpeg-progressive-16x12",

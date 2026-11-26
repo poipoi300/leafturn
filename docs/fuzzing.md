@@ -109,7 +109,17 @@ The corpus holds three kinds of input.
   cjpeg -progressive -quality 80 rgb.ppm > jpeg-progressive-16x12
   cjpeg -arithmetic -quality 80 rgb.ppm > jpeg-arithmetic-16x12
   magick rgb.png -colorspace CMYK -quality 80 jpg:jpeg-cmyk-16x12
+  mkdir tiles
+  for tile in 00-00 00-01 01-00 01-01; do
+    magick -size 16x16 gradient:'#d04020'-'#2040d0' "tiles/tile-$tile.png"
+  done
+  heif-enc -q 40 -T --tiled-image-width 32768 --tiled-image-height 32768 \
+    tiles/tile-00-00.png -o heic-grid-32768-square
   ```
+
+  `heic-grid-32768-square` is a 908-byte grid image with a 32768 × 32768
+  canvas. libheif decodes the whole canvas for any region of it, so only
+  the working-set check stops it.
 
   `avif-16x12` decodes only where libheif has an AV1 decoder plugin, so its
   verdict is not fixed.
@@ -196,9 +206,9 @@ OSS-Fuzz moves its pin.
 
 ## Findings
 
-Overflow checks in the fuzz build found the first three bugs. The fourth came
-up in review of the `pcm_ring` harness, which now checks for it. Each fix has
-a regression test.
+Overflow checks in the fuzz build found the first three bugs. The others came
+up in review of the harnesses, which now check for them. Each fix has a
+regression test.
 
 - **lt-raster.** `RegionSprites` sampled native coordinates in `u64`. Once a
   tile's extent and the native size both passed about 2^31.5, the product
@@ -223,3 +233,13 @@ a regression test.
   boundary or more than the ring's length ahead of the read cursor, and the
   media worker ends the stream. Test:
   `a_write_cursor_off_a_record_boundary_is_corruption`.
+- **lt-settings, NeeView import report.** Every value a dry run leaves out
+  became a record holding its path and JSON text. A history list of bare
+  numbers costs two bytes a value, so a 10 KiB backup expanding to 10 MiB
+  made five million records, over 900 MiB. The report now lists the first
+  10,000 values, each cut to 256 bytes of text, and counts the rest. Test:
+  `a_flood_of_unmapped_values_is_listed_in_part_and_counted_whole`.
+- **lt-heif.** The working-set estimate multiplied the canvas size by 6
+  without a check, which overflows for edges near `u32::MAX`. It now
+  saturates, and the host refuses such a decode. Test:
+  `the_working_set_of_any_canvas_is_counted_without_overflow`.
