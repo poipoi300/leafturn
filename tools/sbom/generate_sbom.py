@@ -320,7 +320,11 @@ def _canonical_fingerprint(
     artifact: ArtifactDigest | None,
 ) -> str:
     hasher = hashlib.sha256()
-    hasher.update(f"{inventory.root_name}@{inventory.root_version}|{timestamp}\n".encode("utf-8"))
+    hasher.update(
+        f"{inventory.root_name}@{inventory.root_version}|{inventory.root_license or ''}|{timestamp}\n".encode(
+            "utf-8"
+        )
+    )
     if artifact is not None:
         hasher.update(f"artifact:{artifact.name}:{artifact.sha256}\n".encode("utf-8"))
     for pkg in inventory.packages:
@@ -328,7 +332,8 @@ def _canonical_fingerprint(
         hasher.update(
             (
                 f"{pkg.name}|{pkg.version}|{pkg.source or ''}|{pkg.checksum or ''}|"
-                f"{pkg.license_expr or ''}|{pkg.description or ''}|{deps_repr}\n"
+                f"{pkg.license_expr or ''}|{pkg.description or ''}|"
+                f"{int(pkg.is_workspace_member)}|{int(pkg.is_application)}|{deps_repr}\n"
             ).encode("utf-8")
         )
     return hasher.hexdigest()

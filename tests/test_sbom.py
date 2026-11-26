@@ -327,6 +327,26 @@ checksum = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         "ext-cli": "library",
     }
 
+    # Changing workspace_members or binary target kind must change SPDX namespace and CycloneDX serialNumber.
+    base_meta = json.loads(metadata.read_text(encoding="utf-8"))
+    member_meta_data = json.loads(json.dumps(base_meta))
+    member_meta_data["workspace_members"].append("path+file:///other/local-path-dep#0.1.0")
+    member_meta = tmp_path / "metadata-member.json"
+    member_meta.write_text(json.dumps(member_meta_data), encoding="utf-8")
+    member_spdx, member_cdx = generate_sboms(
+        lockfile, metadata_path=member_meta, source_date_epoch=0
+    )
+    assert member_spdx["documentNamespace"] != spdx["documentNamespace"]
+    assert member_cdx["serialNumber"] != cdx["serialNumber"]
+
+    lib_meta_data = json.loads(json.dumps(base_meta))
+    lib_meta_data["packages"][1]["targets"] = [{"kind": ["lib"], "name": "lt_worker"}]
+    lib_meta = tmp_path / "metadata-lib.json"
+    lib_meta.write_text(json.dumps(lib_meta_data), encoding="utf-8")
+    lib_spdx, lib_cdx = generate_sboms(lockfile, metadata_path=lib_meta, source_date_epoch=0)
+    assert lib_spdx["documentNamespace"] != spdx["documentNamespace"]
+    assert lib_cdx["serialNumber"] != cdx["serialNumber"]
+
     # Without workspace_members or targets in metadata, fall back to source is None and lt-app name.
     fallback_meta = tmp_path / "fallback.json"
     fallback_meta.write_text(json.dumps({"packages": []}), encoding="utf-8")
