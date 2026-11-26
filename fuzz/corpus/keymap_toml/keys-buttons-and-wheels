@@ -1,0 +1,7 @@
+schema_version = 1
+
+[Shortcuts]
+"page.next" = ["Right", "Ctrl+LeftButton+WheelDown", "XButton2Click"]
+"page.previous" = ["Left", "RightButton+WheelUp", "XButton1Click"]
+"view.zoom.in" = ["Ctrl+WheelUp", "MiddleDoubleClick"]
+"app.palette" = ["Ctrl+Alt+Shift+Meta+p"]

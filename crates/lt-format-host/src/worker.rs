@@ -41,6 +41,8 @@ const STDERR_TAIL: usize = 4 << 10;
 pub struct WorkerSpec {
     /// The worker executable.
     pub program: PathBuf,
+    /// Arguments the executable starts with, such as a mode a pack serves.
+    pub args: Vec<std::ffi::OsString>,
     /// Per-call deadlines.
     pub deadlines: CallDeadlines,
     /// Bytes in the shared output arena; the largest frame it can return.
@@ -63,6 +65,7 @@ impl WorkerSpec {
     pub fn new(program: PathBuf) -> Self {
         Self {
             program,
+            args: Vec::new(),
             deadlines: CallDeadlines::default(),
             arena_bytes: 256 << 20,
             memory_bytes: Some(1 << 30),
@@ -172,6 +175,7 @@ impl ChildProcess {
     /// affinity mask.
     pub(crate) fn spawn(
         program: &std::path::Path,
+        args: &[std::ffi::OsString],
         connection: &UnixStream,
         memory: Option<u64>,
         cpus: &[usize],
@@ -179,6 +183,7 @@ impl ChildProcess {
         let child_fd = connection.as_raw_fd();
         let mut command = Command::new(program);
         command
+            .args(args)
             .env(WORKER_FD_ENV, WORKER_FD.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -394,7 +399,13 @@ impl Supervisor {
     fn spawn(&mut self) -> Result<(), StartError> {
         let (arena_file, arena_map) = arena(self.spec.arena_bytes)?;
         let (ours, theirs) = UnixStream::pair()?;
-        let child = ChildProcess::spawn(&self.spec.program, &theirs, self.spec.memory_bytes, &[])?;
+        let child = ChildProcess::spawn(
+            &self.spec.program,
+            &self.spec.args,
+            &theirs,
+            self.spec.memory_bytes,
+            &[],
+        )?;
         drop(theirs);
         let process = Process {
             process: child,

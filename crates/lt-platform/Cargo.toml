@@ -7,11 +7,20 @@ publish.workspace = true
 
 [dependencies]
 getrandom = "0.3"
+png = "0.18"
 thiserror = "2"
 url = "2"
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2.191"
+
+# The owned Wayland clipboard writer. Every crate here is already in the
+# lockfile through GPUI's Linux backend.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+rustix = { version = "1", features = ["event"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", default-features = false, features = ["Win32_UI_WindowsAndMessaging"] }
@@ -19,6 +28,9 @@ windows-sys = { version = "0.61", default-features = false, features = ["Win32_U
 [dev-dependencies]
 pollster.workspace = true
 tempfile = "3.27.0"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [lints]
 workspace = true

@@ -280,7 +280,7 @@ impl BookFiles {
         let zip = format!("zip/{}.zip", self.name);
         let path = dest.join(&zip);
         let bytes = self.zip().map_err(at(&path))?;
-        write_file(&path, &bytes)?;
+        crate::write_file(&path, &bytes).map_err(at(&path))?;
         let folder = if self.zip_only {
             None
         } else {
@@ -311,7 +311,7 @@ impl BookFiles {
                 omitted.push(member.entry.clone());
                 continue;
             }
-            write_file(&file, &member.bytes)?;
+            crate::write_file(&file, &member.bytes).map_err(at(&file))?;
             entries.push(format!("{}\0{}\n", member.entry, sha256(&member.bytes)));
         }
         entries.sort_unstable();
@@ -321,11 +321,6 @@ impl BookFiles {
             omitted,
         })
     }
-}
-
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    fs::create_dir_all(path.parent().unwrap()).map_err(at(path))?;
-    fs::write(path, bytes).map_err(at(path))
 }
 
 pub(crate) fn page_image(id: u16, width: u32, height: u32) -> RgbImage {
