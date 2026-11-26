@@ -31,6 +31,11 @@ session=$root/docs/atlas-budget/reader-session.sh
   exit 2
 }
 mkdir -p "$out/bin" "$out/runs"
+# OUT_DIR holds the program the OS-cold runs evict, so it needs a disk too.
+[[ $(stat -f -c %T "$out") != tmpfs ]] || {
+  echo "$out is on tmpfs, which cannot be OS-cold" >&2
+  exit 2
+}
 app=$out/bin/lt-app
 cp "${LT_APP:-$root/target/release/lt-app}" "$app"
 export MESA_SHADER_CACHE_DIR=$out/mesa-cache MEMWATCH=$here/treewatch.py MEMWATCH_INTERVAL=0.5

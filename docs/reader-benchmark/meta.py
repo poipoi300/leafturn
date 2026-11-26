@@ -8,6 +8,7 @@ import json
 import platform
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,6 +34,16 @@ def uevent(node: str) -> dict[str, str]:
     return {key: fields.get(key, "") for key in ("DRIVER", "PCI_ID")}
 
 
+# The Arch package of each kernel driver's Vulkan driver.
+VULKAN = {"amdgpu": "vulkan-radeon", "i915": "vulkan-intel", "xe": "vulkan-intel", "nvidia": "nvidia-utils"}
+
+
+def vulkan(driver: str) -> str:
+    """The installed Vulkan driver package for `driver`, or "" when unknown."""
+    package = VULKAN.get(driver)
+    return run("pacman", "-Q", package) if package else ""
+
+
 def cpu() -> str:
     for line in Path("/proc/cpuinfo").read_text().splitlines():
         if line.startswith("model name"):
@@ -40,8 +51,9 @@ def cpu() -> str:
     return platform.processor()
 
 
-def main() -> None:
-    node, mode, app, book, repo = sys.argv[1:6]
+def main(argv: Sequence[str]) -> None:
+    node, mode, app, book, repo = argv[1:6]
+    gpu = uevent(node)
     memory = Path("/proc/meminfo").read_text().splitlines()[0].split()[1]
     meta = {
         "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -55,9 +67,9 @@ def main() -> None:
         "cpu": cpu(),
         "threads": int(run("nproc") or 0),
         "memory_gib": round(int(memory) / 2**20, 1),
-        "gpu": {"render_node": node, **uevent(node)},
+        "gpu": {"render_node": node, **gpu},
         "mesa": run("pacman", "-Q", "mesa"),
-        "vulkan_driver": run("pacman", "-Q", "vulkan-radeon"),
+        "vulkan_driver": vulkan(gpu["DRIVER"]),
         "compositor": run("sway", "--version"),
         "viewport": mode,
         "backend": "GPUI wgpu over Vulkan, Wayland, headless sway with the gles2 renderer",
@@ -66,4 +78,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv)

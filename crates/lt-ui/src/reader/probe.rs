@@ -17,7 +17,7 @@ use lt_command::{Argument, CommandId, Invocation};
 use lt_core::pan_zoom::Direction;
 
 use super::ReaderView;
-use crate::page::{AtlasReport, FrameReport, Milestone};
+use crate::page::{AtlasReport, FrameReport, Milestone, SharedAtlas};
 use crate::probe::Summary;
 
 mod sampler;
@@ -111,11 +111,12 @@ impl ReaderProbeConfig {
     }
 
     /// The rest that ends the run, with no command and no record until it
-    /// is over, so idle activity can be measured from outside.
+    /// is over, so idle activity can be measured from outside. It is never
+    /// longer than the run.
     #[must_use]
     pub fn idle(&self) -> Duration {
         if self.scenario == ReaderScenario::Turns {
-            IDLE
+            IDLE.min(Duration::from_secs_f64(self.seconds))
         } else {
             Duration::ZERO
         }
@@ -447,21 +448,19 @@ impl Totals {
         let sampler = &self.sampler;
         format!(
             concat!(
-                "\"open\":{},\"spread_turns\":{},\"full_spread_turns\":{},",
+                "\"open\":{},\"turn_inputs\":{},\"spread_turns\":{},\"full_spread_turns\":{},",
                 "\"ready_spread_turns\":{},",
                 "\"spread_turn_readable_ms\":{},\"spread_turn_full_ms\":{},",
-                "\"single_turns\":{},\"single_turn_full_ms\":{},",
                 "\"attachments\":{},\"stale_attached\":{},\"superseded_frames\":{},",
                 "\"abandoned\":{},\"stale_paints\":{},\"idle_frames\":{}"
             ),
             open,
+            self.sampler.turns,
             turns(2).count(),
             turns(2).filter(|sample| sample.full.is_some()).count(),
             turns(2).filter(|sample| sample.ready).count(),
             times(2, |sample| Some(sample.readable)),
             times(2, |sample| sample.full),
-            turns(1).count(),
-            times(1, |sample| sample.full),
             sampler.attachments,
             sampler.stale_attached,
             sampler.superseded,
@@ -481,13 +480,14 @@ impl Totals {
                 Summary::of(self.presents.clone()).json()
             )
         };
-        let mut line = format!(
+        format!(
             concat!(
                 "{{\"summary\":true,\"window\":{},\"frames\":{},\"paint_ms\":{},",
                 "\"input_to_paint_ms\":{},\"refine_after_rest_ms\":{},\"exposure_ms\":{},",
                 "\"first_preview_ms\":{:?},\"first_complete_ms\":{:?},",
                 "\"max_upload_mib_per_frame\":{:.3},\"max_raster_mpx\":{:.3},",
-                "\"deferred\":{},\"uncovered_frames\":{},\"peak_atlas_mib\":{:.3}}}"
+                "\"deferred\":{},\"uncovered_frames\":{},\"peak_page_atlas_mib\":{:.3},",
+                "{}{}}}"
             ),
             window,
             self.frames,
@@ -502,13 +502,9 @@ impl Totals {
             self.deferred,
             self.uncovered,
             mib(self.peak_atlas),
-        );
-        line.pop();
-        line.push(',');
-        line.push_str(&self.samples_json(launched));
-        line.push_str(&trace);
-        line.push('}');
-        line
+            self.samples_json(launched),
+            trace,
+        )
     }
 }
 
@@ -537,6 +533,7 @@ fn second_json(
     report: &AtlasReport,
     latencies: &Latencies,
     previous_atlas: u64,
+    extra: &[String],
 ) -> String {
     let frames: &[FrameReport] = &report.frames;
     let exposures: Vec<f64> = report.latencies.iter().copied().map(millis).collect();
@@ -550,8 +547,8 @@ fn second_json(
             "\"uploads\":{},\"upload_mib\":{:.3},\"max_upload_mib_per_frame\":{:.3},",
             "\"max_raster_mpx\":{:.3},",
             "\"deferred\":{},\"evicted\":{},\"missing_frames\":{},\"uncovered_frames\":{},",
-            "\"level\":{},\"atlas_mib\":{:.3},\"exposure_ms\":{},\"exposure_raw_ms\":[{}],",
-            "\"milestones\":[{}]}}"
+            "\"level\":{},\"page_atlas_mib\":{:.3},\"exposure_ms\":{},\"exposure_raw_ms\":[{}],",
+            "\"milestones\":[{}]{}}}"
         ),
         second,
         window,
@@ -584,6 +581,10 @@ fn second_json(
             })
             .collect::<Vec<_>>()
             .join(","),
+        extra
+            .iter()
+            .map(|field| format!(",{field}"))
+            .collect::<String>(),
     )
 }
 
@@ -607,6 +608,8 @@ pub struct ReaderProbe {
     idle: bool,
     /// The most the shared decode service charged over the run, and its cap.
     charged: (u64, u64),
+    /// The most every window's atlas tracked at once, and the cap.
+    tracked: (u64, u64),
 }
 
 impl ReaderProbe {
@@ -653,6 +656,7 @@ impl ReaderProbe {
             launched_unix_ms: None,
             idle: false,
             charged: (0, 0),
+            tracked: (0, 0),
         }
     }
 
@@ -742,6 +746,13 @@ impl ReaderProbe {
         if let Some((peak, cap)) = charged {
             self.charged = (self.charged.0.max(peak), cap);
         }
+        // So is the atlas budget: its peak counts every window and page.
+        let tracked = cx
+            .try_global::<SharedAtlas>()
+            .map(|atlas| (atlas.take_tracked_peak(), atlas.limits().tracked_bytes));
+        if let Some((peak, cap)) = tracked {
+            self.tracked = (self.tracked.0.max(peak), cap);
+        }
         let events = self
             .collector
             .as_mut()
@@ -765,20 +776,26 @@ impl ReaderProbe {
             if self.idle {
                 totals.idle_frames += report.frames.len();
             }
-            let mut line = second_json(self.second, index, &report, &latencies, self.atlas[index]);
-            line.pop();
-            line.push_str(&format!(
-                ",\"charged_mib\":{:.3},\"viewport\":[{},{}],\"inputs\":{},\"samples\":[{}]}}",
-                mib(charged.map_or(0, |(peak, _)| peak)),
-                viewport.0,
-                viewport.1,
-                log.inputs.len(),
-                samples
-                    .iter()
-                    .map(sample_json)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ));
+            let mut extra = vec![
+                format!(
+                    "\"charged_mib\":{:.3}",
+                    mib(charged.map_or(0, |(peak, _)| peak))
+                ),
+                format!(
+                    "\"tracked_mib\":{:.3}",
+                    mib(tracked.map_or(0, |(peak, _)| peak))
+                ),
+                format!("\"viewport\":[{},{}]", viewport.0, viewport.1),
+                format!("\"inputs\":{}", log.inputs.len()),
+                format!(
+                    "\"samples\":[{}]",
+                    samples
+                        .iter()
+                        .map(sample_json)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            ];
             if let Some(events) = &events {
                 let id = window.window_id();
                 let (mut draws, mut presents) = (Vec::new(), Vec::new());
@@ -795,13 +812,17 @@ impl ReaderProbe {
                 }
                 self.totals[index].draws.extend_from_slice(&draws);
                 self.totals[index].presents.extend_from_slice(&presents);
-                line.pop();
-                line.push_str(&format!(
-                    ",\"draw_ms\":{},\"present_ms\":{}}}",
-                    Summary::of(draws).json(),
-                    Summary::of(presents).json()
-                ));
+                extra.push(format!("\"draw_ms\":{}", Summary::of(draws).json()));
+                extra.push(format!("\"present_ms\":{}", Summary::of(presents).json()));
             }
+            let line = second_json(
+                self.second,
+                index,
+                &report,
+                &latencies,
+                self.atlas[index],
+                &extra,
+            );
             if let Some(frame) = report.frames.last() {
                 self.atlas[index] = frame.atlas_bytes;
             }
@@ -831,9 +852,14 @@ impl ReaderProbe {
         }
         writeln!(
             self.sink,
-            "{{\"process\":true,\"peak_charged_mib\":{:.3},\"charged_cap_mib\":{:.3}}}",
+            concat!(
+                "{{\"process\":true,\"peak_charged_mib\":{:.3},\"charged_cap_mib\":{:.3},",
+                "\"peak_tracked_mib\":{:.3},\"tracked_cap_mib\":{:.3}}}"
+            ),
             mib(self.charged.0),
-            mib(self.charged.1)
+            mib(self.charged.1),
+            mib(self.tracked.0),
+            mib(self.tracked.1)
         )?;
         for (index, totals) in self.totals.iter().enumerate() {
             writeln!(self.sink, "{}", totals.summary_json(index, self.launched))?;
@@ -960,6 +986,8 @@ mod tests {
             ReaderProbeConfig::parse("churn").unwrap().idle(),
             Duration::ZERO
         );
+        let short = ReaderProbeConfig::parse("turns:4").unwrap();
+        assert_eq!(short.idle(), Duration::from_secs(4), "never past the run");
         assert!(turn_steps(ms(0), SETTLE - ms(1)).is_empty());
         assert_eq!(turn_steps(ms(0), SETTLE), [Step::Spread]);
         let start = SETTLE + TURN_LEAD;
@@ -1318,6 +1346,9 @@ mod tests {
             .unwrap();
         assert!(!process.contains("\"peak_charged_mib\":0.000"), "{process}");
         assert!(process.contains("\"charged_cap_mib\":416.000"), "{process}");
+        // And the atlas tracked the page, process-wide, inside its own cap.
+        assert!(!process.contains("\"peak_tracked_mib\":0.000"), "{process}");
+        assert!(process.contains("\"tracked_cap_mib\":256.000"), "{process}");
         let summary = lines.last().unwrap();
         for field in [
             "\"open\":{\"pages\":1,",

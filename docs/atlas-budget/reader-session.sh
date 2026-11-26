@@ -52,8 +52,10 @@ WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=$node WLR_HEADLES
   sway -c "$runtime/sway.conf" >"$out/sway.log" 2>&1 &
 sway_pid=$!
 app_pid=
+watch_pid=
 cleanup() {
   [[ -n $app_pid ]] && kill "$app_pid" 2>/dev/null || true
+  [[ -n $watch_pid ]] && kill "$watch_pid" 2>/dev/null || true
   kill "$sway_pid" 2>/dev/null || true
   wait "$sway_pid" 2>/dev/null || true
   rm -rf "$runtime"
@@ -77,6 +79,10 @@ printf '{"exec_unix_ms":%s}\n' "$(date +%s%3N)" >"$out/launch.json"
 env -i PATH="$PATH" HOME="$home" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$runtime" \
   WAYLAND_DISPLAY="$socket" ZED_DEVICE_ID="$device" "${shader[@]}" taskset -c "$pin" "$@" &
 app_pid=$!
+# Watch from the start, so an open's decode peaks are seen. A run that fails
+# its isolation checks below still aborts, and the watcher ends with it.
+"$memwatch" "$app_pid" "$out/memwatch.jsonl" "${MEMWATCH_INTERVAL:-5}" &
+watch_pid=$!
 sleep 1
 
 environ=$(tr '\0' '\n' <"/proc/$app_pid/environ")
@@ -118,9 +124,6 @@ print(sum(1 for v in walk(json.load(sys.stdin)) if v))' <"$out/tree.json")
 ((shown == windows)) || { echo "isolation: $shown of $windows windows visible" >&2; exit 1; }
 echo "isolated: pid $app_pid on $runtime ($mode, $windows window(s), $node)"
 
-"$memwatch" "$app_pid" "$out/memwatch.jsonl" "${MEMWATCH_INTERVAL:-5}" &
-watch_pid=$!
-
 # SHOT_AT=seconds takes one grim capture of each output, for a look at the run.
 if [[ -n ${SHOT_AT:-} ]]; then
   sleep "$SHOT_AT"
@@ -131,6 +134,7 @@ status=0
 wait "$app_pid" || status=$?
 app_pid=
 wait "$watch_pid" || { echo "memwatch failed" >&2; status=1; }
+watch_pid=
 swaymsg -t get_outputs >"$out/outputs.json" 2>/dev/null || true
 echo "command exited with $status"
 exit "$status"

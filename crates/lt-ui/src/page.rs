@@ -454,6 +454,9 @@ pub struct SharedAtlas {
     budget: Rc<RefCell<AtlasBudget>>,
     start: Instant,
     holders: Rc<Cell<u64>>,
+    /// The most bytes every window's atlas tracked at once since a probe
+    /// last took it.
+    tracked_peak: Rc<Cell<u64>>,
 }
 
 impl Global for SharedAtlas {}
@@ -469,6 +472,7 @@ impl SharedAtlas {
             budget: Rc::new(RefCell::new(AtlasBudget::new(limits))),
             start: Instant::now(),
             holders: Rc::new(Cell::new(1)),
+            tracked_peak: Rc::new(Cell::new(0)),
         };
         cx.set_global(shared.clone());
         shared
@@ -478,6 +482,13 @@ impl SharedAtlas {
     #[must_use]
     pub fn tracked_bytes(&self) -> u64 {
         self.budget.borrow().tracked_bytes()
+    }
+
+    /// The most bytes every window's atlas tracked at once since the last
+    /// call, counting what they track now.
+    pub fn take_tracked_peak(&self) -> u64 {
+        let now = self.tracked_bytes();
+        self.tracked_peak.replace(now).max(now)
     }
 
     /// The limits in force.
@@ -770,9 +781,10 @@ pub struct FrameReport {
     pub raster_pixels: u64,
     /// The frame and page the paint belongs to, if the reader tagged it.
     pub tag: Option<PageTag>,
-    /// The long edge of the pixels the page was drawn from.
+    /// The long edge of the coarsest pyramid level the paint drew from, or
+    /// 0 when it drew nothing.
     pub source_edge: u32,
-    /// Source pixels per device pixel: below 1, the source is magnified.
+    /// That level's pixels per device pixel: below 1, they are magnified.
     pub source_per_device: f64,
 }
 
@@ -1130,6 +1142,20 @@ impl Element for PageElement {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         // A sum of non-negative areas, far below 2^64.
         let raster_pixels = raster_pixels.round() as u64;
+        // A frame is only as sharp as its coarsest draw: a stand-in from a
+        // seed tile is not the preview, nor a clamped level the detail.
+        let (source_edge, source_per_device) = plan
+            .draws
+            .iter()
+            .map(|draw| draw.key.level)
+            .max()
+            .map_or((0, 0.0), |level| {
+                let size = pyramid.level(level);
+                (
+                    size.width.max(size.height),
+                    view.source_per_device() / pyramid.level_scale(level),
+                )
+            });
         let report = FrameReport {
             at: started,
             paint: started.elapsed(),
@@ -1145,8 +1171,8 @@ impl Element for PageElement {
             atlas_bytes: state.residency.used_bytes(),
             raster_pixels,
             tag: state.tag,
-            source_edge: pyramid.width().max(pyramid.height()),
-            source_per_device: view.source_per_device(),
+            source_edge,
+            source_per_device,
         };
         if let Some(recording) = &mut state.recording {
             recording.frames.push(report);
@@ -1157,6 +1183,8 @@ impl Element for PageElement {
             let mut budget = membership.shared.budget.borrow_mut();
             budget.report(membership.holder, state.residency.used_bytes());
             budget.spent_upload(upload_bytes);
+            let peak = &membership.shared.tracked_peak;
+            peak.set(peak.get().max(budget.tracked_bytes()));
         }
         drop(atlas);
         self.model.update(cx, |model, cx| {
@@ -1577,6 +1605,19 @@ mod scheduled_tests {
         window
             .read_with(&cx, |view, _| view.atlas().borrow_mut().record())
             .unwrap();
+        // The first paint has only the seed: it reports the seed's level, not
+        // level 0, so no probe takes a stand-in for the page.
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let seeded = window
+            .read_with(&cx, |view, _| {
+                view.atlas().borrow_mut().take_frames().pop().unwrap()
+            })
+            .unwrap();
+        let level = pyramid_top(24_000, 16_000);
+        assert!(seeded.missing_detail > 0);
+        assert_eq!(seeded.source_edge, level.width.max(level.height));
+        assert!(seeded.source_per_device < 0.1, "{seeded:?}");
 
         for index in 0..40 {
             let centre = Point::new(
@@ -1606,8 +1647,14 @@ mod scheduled_tests {
                 report.missing_detail, 0,
                 "view failed to refine after move {index}"
             );
+            assert!((report.source_per_device - 1.0).abs() < 1e-6, "{report:?}");
             assert!(report.atlas_bytes < 32 << 20);
         }
+    }
+
+    fn pyramid_top(width: u32, height: u32) -> lt_core::pyramid::Level {
+        let pyramid = Pyramid::new(width, height, TileGrid::DEFAULT);
+        pyramid.level(pyramid.top_level())
     }
 
     /// One budgeted page in one headless window; `draw` runs the frames.

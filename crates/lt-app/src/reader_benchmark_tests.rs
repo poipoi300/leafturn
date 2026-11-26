@@ -143,21 +143,42 @@ fn reader_benchmark_counts_only_the_current_visible_generation() {
         open.full.is_some_and(|full| open.readable <= full),
         "{open:?}"
     );
-    let opened = |bench: &Bench, generation| {
-        bench
-            .frames
-            .iter()
-            .filter(|frame| frame.tag.is_some_and(|tag| tag.generation == generation))
-            .map(|frame| frame.source_edge)
-            .collect::<Vec<_>>()
-    };
-    let edges = opened(&bench, 0);
+    // The paints of the open, in order. Each page shows its seed, its
+    // pyramid's top tile, before its finer tiles arrive: those paints are
+    // magnified far below the preview and must not count. Readable is the
+    // first paint drawn from at least the preview's 1024 px, and the detail
+    // is drawn at its full height by the time the open is full.
+    let edges: Vec<_> = bench
+        .frames
+        .iter()
+        .filter(|frame| frame.tag.is_some_and(|tag| tag.generation == 0))
+        .map(|frame| {
+            (
+                frame.at - open.input,
+                frame.source_edge,
+                frame.uncovered_detail,
+            )
+        })
+        .collect();
+    let readable = edges
+        .iter()
+        .find(|(_, edge, uncovered)| *edge >= READABLE_EDGE && *uncovered == 0)
+        .map(|(at, ..)| *at);
+    assert_eq!(readable, Some(open.readable), "{edges:?}");
+    let seeds: Vec<_> = edges
+        .iter()
+        .filter(|(_, edge, _)| *edge < READABLE_EDGE)
+        .collect();
     assert!(
-        edges.contains(&READABLE_EDGE),
-        "a preview was drawn first: {edges:?}"
+        seeds.iter().all(|(at, ..)| *at < open.readable),
+        "seed paints come first and are not readable: {edges:?}"
     );
-    assert!(edges.contains(&PAGE.1), "then the detail: {edges:?}");
-    assert!(!open.ready, "the preview was magnified at first");
+    assert!(
+        edges
+            .iter()
+            .any(|(at, edge, _)| *edge == PAGE.1 && Some(*at) <= open.full),
+        "the detail by the full time: {edges:?}"
+    );
 
     // Facing pages: both pages of the spread must be ready.
     bench.dispatch(&mut app, CommandId::SetFacingPages);
@@ -191,6 +212,23 @@ fn reader_benchmark_counts_only_the_current_visible_generation() {
         turn.full.is_some_and(|full| turn.readable <= full),
         "{turn:?}"
     );
+    // Both pages of the spread were drawn from their detail, with nothing
+    // missing, by the time the turn counted as full.
+    let full_at = turn.input + turn.full.unwrap();
+    for slot in [0, 1] {
+        assert!(
+            bench.frames.iter().any(|frame| {
+                frame
+                    .tag
+                    .is_some_and(|tag| tag.generation == shown && tag.slot == slot)
+                    && frame.source_edge == PAGE.1
+                    && frame.missing_detail == 0
+                    && frame.at <= full_at
+            }),
+            "page {slot} at full resolution by {:?}",
+            turn.full
+        );
+    }
     assert!(
         bench
             .log

@@ -27,10 +27,11 @@ pub const READABLE_EDGE: u32 = 1024;
 /// resolution, for rounding in the camera.
 const RESOLUTION_SLACK: f64 = 1e-3;
 
-/// A page was ready when it reached viewport resolution within this long of
-/// its first paint: one 60 Hz refresh, with slack. A page whose detail was
-/// already decoded waits only for the next frame's atlas uploads; one that
-/// was not waits for a decode.
+/// A page was ready when its first paint came within this long of the input
+/// and it reached viewport resolution within this long of that paint: one
+/// 60 Hz refresh, with slack, each. A page whose pixels were already decoded
+/// waits only for its frame to attach and the next frame's atlas uploads;
+/// one that was not waits for a decode first.
 pub const READY_WITHIN: Duration = Duration::from_millis(20);
 
 /// What started a generation.
@@ -121,9 +122,9 @@ pub struct Sample {
     /// Input to the paint by which every page was at viewport resolution;
     /// `None` if a later input or the end of sampling came first.
     pub full: Option<Duration>,
-    /// Whether every page reached viewport resolution within
-    /// [`READY_WITHIN`] of its first paint: the frame was decoded before it
-    /// was shown.
+    /// Whether every page was first painted within [`READY_WITHIN`] of the
+    /// input and reached viewport resolution within [`READY_WITHIN`] of that
+    /// paint: the frame was decoded before the input.
     pub ready: bool,
 }
 
@@ -171,9 +172,10 @@ impl Pending {
             full: full.then(|| latest(&self.full)).flatten(),
             ready: full
                 && self.full.iter().all(|(slot, at)| {
-                    self.first
-                        .get(slot)
-                        .is_some_and(|first| *at - *first <= READY_WITHIN)
+                    self.first.get(slot).is_some_and(|first| {
+                        first.saturating_duration_since(self.input.at) <= READY_WITHIN
+                            && at.saturating_duration_since(*first) <= READY_WITHIN
+                    })
                 }),
         })
     }
@@ -226,6 +228,9 @@ pub struct Sampler {
     /// Paints of a generation older than the newest, such as the pages a
     /// page move carries out.
     pub stale_paints: u64,
+    /// Turn inputs, sampled or not: a turn that never became readable has
+    /// no sample but still counts against the gate.
+    pub turns: u64,
 }
 
 impl Sampler {
@@ -265,6 +270,7 @@ impl Sampler {
     }
 
     fn input(&mut self, input: Input) {
+        self.turns += u64::from(input.kind == InputKind::Turn);
         if self
             .pending
             .as_ref()
@@ -472,6 +478,28 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_arrives_late_at_full_resolution_was_not_ready() {
+        let start = Instant::now();
+        let mut sampler = Sampler::starting(Input {
+            generation: 0,
+            at: start,
+            kind: InputKind::Open,
+        });
+        // Decoded on demand: the first paint is already full, but 100 ms in.
+        let log = FrameLog {
+            attached: vec![attach(start + ms(95), 0, 0, 2)],
+            ..FrameLog::default()
+        };
+        let frames = [
+            paint(start + ms(100), 0, 0, 3000, 0),
+            paint(start + ms(100), 0, 1, 3000, 0),
+        ];
+        let done = sampler.feed(&log, &frames);
+        assert_eq!(done[0].full, Some(ms(100)));
+        assert!(!done[0].ready, "{done:?}");
+    }
+
+    #[test]
     fn a_small_preview_is_neither_readable_nor_full_and_missing_tiles_are_not_full() {
         let start = Instant::now();
         let mut sampler = Sampler::starting(Input {
@@ -558,6 +586,7 @@ mod tests {
         assert_eq!(sampler.abandoned, 1);
         assert_eq!(sampler.stale_paints, 2);
         assert_eq!(sampler.attachments, 3);
+        assert_eq!(sampler.turns, 2);
     }
 
     #[test]
