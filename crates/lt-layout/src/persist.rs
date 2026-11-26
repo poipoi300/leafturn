@@ -19,9 +19,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bars::BarItem;
 use crate::monitors::WindowState;
 use crate::panel::PanelKind;
-use crate::window::{Layout, LayoutError, WindowLayout};
+use crate::window::{Layout, LayoutError, WindowContent, WindowLayout};
 use crate::workspace::{Preset, StateLayout};
 
 /// The layout file version this build reads and writes.
@@ -147,15 +148,29 @@ pub fn load_state(text: &str) -> Result<StateLayout, LoadError> {
     })
 }
 
-/// Parse a workspace's layout file: [`load_state`], and every panel is one
-/// this build knows, and the page view has a place, in a reader window or a
-/// floating one. [`Layout::validate`] already asks for a reader window.
+/// Parse a workspace's layout file: [`load_state`], and every panel, docked,
+/// floating or launched from a bar, is one this build knows, and the page
+/// view has a place, in a reader window or a floating one.
+/// [`Layout::validate`] already asks for a reader window.
 pub fn load_workspace(text: &str) -> Result<StateLayout, LoadError> {
     let state = load_state(text)?;
     let layout = &state.layout;
+    let launched = layout
+        .windows
+        .iter()
+        .filter_map(|window| match &window.content {
+            WindowContent::Reader(reader) => Some(reader),
+            WindowContent::Panel(_) => None,
+        })
+        .flat_map(|reader| reader.bars.items())
+        .filter_map(|item| match item {
+            BarItem::Panel(panel) => Some(panel),
+            BarItem::Workspaces => None,
+        });
     if let Some(panel) = layout
         .panels()
         .into_iter()
+        .chain(launched)
         .find(|panel| PanelKind::of(panel).is_none())
     {
         return Err(LoadError::Workspace(format!(

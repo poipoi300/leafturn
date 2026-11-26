@@ -166,14 +166,15 @@ The panel ids are `viewer` (the page view), `bookshelf`, `folder-tree`,
 
 ## Validation and recovery
 
-A file is usable when it parses as schema 1 with no unknown key, when the
-layout keeps every invariant (unique window and panel ids, valid identifiers,
-finite positive bounds and dock sizes, non-empty tab groups with the `active`
-tab in range, splits of two or more slots with positive weights, valid reveal
-timings, unique bars and bar items, and at least one reader window), and when
-it is a workspace: every panel is one this build knows, and the page view has
-a place. A floating panel whose home window is gone docks back into the first
-reader window.
+A file is usable when it parses as schema 1 with no unknown key in any
+table, when the layout keeps every invariant (unique window and panel ids,
+valid identifiers, finite positive bounds and dock sizes, non-empty tab
+groups with the `active` tab in range, splits of two or more slots with
+positive weights, valid reveal timings, unique bars and bar items, and at
+least one reader window), and when it is a workspace: every panel, docked,
+floating or launched from a bar, is one this build knows, and the page view
+has a place. A floating panel whose home window is gone docks back into the
+first reader window.
 
 A file that is not usable is renamed to `<name>.bak`, replacing an older
 backup, and the preset takes its place. A file that cannot be renamed is left
@@ -200,12 +201,21 @@ auto-hides every edge in every state.
 The host keeps the model as the only source of truth. Kit owns the live docks,
 so before any edit or save the host reads them back. An edit is a model edit
 followed by rebuilding the docks from it. Layout files are written on the
-background executor, one after another, half a second after the last change,
-and at once before the workspace or the window state changes. An unchanged
-layout is not written.
+background executor, one after another, half a second after the last change
+or the last move or resize of a window, and at once before the workspace or
+the window state changes. An unchanged layout is not written: once a layout's
+windows are open, where they opened is that layout, so a layout just loaded,
+reset or saved is written again only when something changes.
 
 - **Window states.** When the main window becomes maximized, fullscreen or
   normal, the host saves the layout in use and opens the state's own.
+- **Placement.** A window in the normal state is saved where it is and with
+  the monitor that shows it; a maximized or fullscreen window keeps the normal
+  placement it returns to. A torn-off tab's window goes on the monitor that
+  shows most of it.
+- **Closing.** Closing a reader window saves the layout first, floating
+  windows included. When it was the last reader window, its floating windows
+  close with it; they open again with the layout.
 - **Workspaces.** The menu bar's switcher saves the layout in use, remembers
   the new workspace in `workspace.toml` and opens its layout for the current
   state. A reset forgets the workspace's files and opens its preset; backups
@@ -217,20 +227,28 @@ layout is not written.
   its window tears off into a 420×360 window under the pointer, as browser
   tabs do, since Kit's dock has no drop target outside its window.
 - **The reveal layer.** An edge in overlay or auto-hide mode keeps its Kit
-  dock closed and draws its bars and the dock's shown panel over the content.
-  An auto-hide edge follows `AutoHideBehavior` (`lt_layout::reveal`): it shows
-  when the pointer enters its hit margin or the drawn edge, while the focus
-  lock holds, or once for a command or `F6`, and hides after the hide delay.
-  The top and bottom edges defer to a revealed side panel under the pointer
-  as their conflict modes say. When an edge hides around the keyboard, the
-  keyboard goes back to the page view.
+  dock closed and draws its bars and the whole dock over the content: the
+  slots of a split along its axis in proportion to their weights, each tab
+  group as its shown tab. The layer takes clicks and the wheel from the
+  content under it. An auto-hide edge follows `AutoHideBehavior`
+  (`lt_layout::reveal`): it shows when the pointer enters its hit margin or
+  the drawn edge, while the focus lock holds for any panel on it, or once for
+  a command or `F6`, and hides after the hide delay, which a key press starts
+  again when `key_down_delay` is on. Unlike NeeView, a lock or focus shows a
+  hovered edge at once rather than after the show delay. The top and bottom
+  edges defer to a revealed side panel under the pointer as their conflict
+  modes say. When an edge hides around the keyboard, the keyboard goes back
+  to the page view, if the window shows it.
 - **Bars.** A bar's grip drags it to any edge. A launcher shows its panel, or
-  hides it if it is shown; a panel on an auto-hide edge comes up once.
-- **`F6` and `Shift+F6`** cycle through the shown tab of the content area,
-  of each open dock and of each auto-hide dock, then each floating panel,
-  across windows, and raise the window that takes the keyboard. A page view
-  that runs its own `F6` ring, as the reader does, keeps the key while it has
-  the keyboard.
+  hides it if it is shown; a panel shown on an auto-hide edge that is down
+  comes up once instead.
+- **`F6` and `Shift+F6`** cycle through the shown tab of every tab group of
+  the content area, of each open dock and of each auto-hide dock, then each
+  floating panel, across windows, and raise the window that takes the
+  keyboard. A page view with regions of its own, as the reader has, cycles
+  through them first: `F6` past its last open region and `Shift+F6` past its
+  first go on to the next panel, and coming back in lands on its first region
+  going forward and its last going back.
 
 ## Commands and settings
 

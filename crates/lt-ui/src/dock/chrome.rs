@@ -138,6 +138,15 @@ impl EdgeChrome {
             .is_some_and(|reveal| reveal.focus(now, focus).is_some())
     }
 
+    /// A key went down: each edge waiting to hide waits afresh, so typing
+    /// keeps a revealed edge up (`IsAutoHideKeyDownDelay`).
+    pub(super) fn key_down(&mut self) {
+        let now = self.now();
+        for reveal in self.edges.values_mut() {
+            reveal.key_down(now);
+        }
+    }
+
     /// Shows, hides or flips `edge` once, as a command or `F6` asks.
     pub(super) fn request(&mut self, edge: Edge, request: StateRequest) -> bool {
         let now = self.now();

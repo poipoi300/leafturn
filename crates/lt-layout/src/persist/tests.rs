@@ -458,6 +458,18 @@ fn a_layout_that_cannot_be_a_workspace_is_kept_as_bak() {
     // A panel this build does not know and a page view with no place each
     // count as corrupt.
     let unknown = text.replace("\"bookshelf\"", "\"telescope\"");
+    let mut launcher = state(false);
+    launcher
+        .layout
+        .reader_mut(&WindowId::new("main").unwrap())
+        .unwrap()
+        .bars = Bars::new().with(
+        Edge::Left,
+        Bar::new(
+            BarId::new("side-left").unwrap(),
+            [BarItem::Panel(panel("periscope"))],
+        ),
+    );
     let mut no_viewer = state(false);
     no_viewer
         .layout
@@ -466,6 +478,7 @@ fn a_layout_that_cannot_be_a_workspace_is_kept_as_bak() {
         .center = Some(DockTree::tabs([panel("history")]));
     for (bad, fragment) in [
         (unknown, "telescope"),
+        (dump_state(&launcher).unwrap(), "periscope"),
         (dump_state(&no_viewer).unwrap(), "page view"),
     ] {
         write_file(&path, bad.as_bytes());
@@ -494,4 +507,77 @@ fn a_layout_that_cannot_be_a_workspace_is_kept_as_bak() {
     );
     // The generic loader still reads it.
     assert!(load_state(&unusable).is_ok());
+}
+
+#[test]
+fn an_unknown_key_anywhere_in_the_layout_is_kept_as_bak() {
+    let (_dir, store) = store();
+    let path = store.path(Preset::Reader, WindowState::Normal);
+    let text = dump_state(&state(false)).unwrap();
+    // Each table the file nests, from a window down to a point, refuses a
+    // key it does not know.
+    let tables = [
+        ("[[windows]]\n", "[[windows]]\ncolour = 1\n"),
+        ("[windows.placement]\n", "[windows.placement]\nscreen = 1\n"),
+        (
+            "[windows.placement.bounds.origin]\n",
+            "[windows.placement.bounds.origin]\nz = 1.0\n",
+        ),
+        (
+            "[windows.placement.bounds.size]\n",
+            "[windows.placement.bounds.size]\ndepth = 1.0\n",
+        ),
+        ("[windows.content]\n", "[windows.content]\ntheme = 1\n"),
+        (
+            "[windows.content.center]\n",
+            "[windows.content.center]\nlabel = 1\n",
+        ),
+        (
+            "[windows.content.docks.left]\n",
+            "[windows.content.docks.left]\npinned = 1\n",
+        ),
+        (
+            "[windows.content.edges.left]\n",
+            "[windows.content.edges.left]\nspeed = 1\n",
+        ),
+        (
+            "[windows.content.home]\n",
+            "[windows.content.home]\nedge = 1\n",
+        ),
+    ];
+    for (table, with_key) in tables {
+        assert!(text.contains(table), "{table:?} is not in\n{text}");
+        let bad = text.replacen(table, with_key, 1);
+        assert!(
+            matches!(load_state(&bad), Err(LoadError::Parse(_))),
+            "{with_key:?} loaded"
+        );
+        write_file(&path, bad.as_bytes());
+        let restored = store.load(Preset::Reader, WindowState::Normal, preset_layout);
+        assert!(
+            matches!(restored.origin, Origin::Recovered { .. }),
+            "{with_key:?}: {:?}",
+            restored.origin
+        );
+        assert_eq!(restored.value, preset_layout());
+    }
+    // A split's slots refuse unknown keys too.
+    let mut split = state(false);
+    split
+        .layout
+        .reader_mut(&WindowId::new("main").unwrap())
+        .unwrap()
+        .center = Some(DockTree::split(
+        crate::dock::Axis::Vertical,
+        [
+            DockTree::tabs([panel("viewer")]),
+            DockTree::tabs([panel("history")]),
+        ],
+    ));
+    let text = dump_state(&split).unwrap();
+    assert!(load_state(&text).is_ok());
+    let slot = "[[windows.content.center.slots]]\n";
+    assert!(text.contains(slot), "{text}");
+    let bad = text.replacen(slot, "[[windows.content.center.slots]]\nflex = 1\n", 1);
+    assert!(matches!(load_state(&bad), Err(LoadError::Parse(_))));
 }

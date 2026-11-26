@@ -121,6 +121,7 @@ impl Region {
 
 /// A side dock's panels and size.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Dock {
     /// The panels.
     pub tree: DockTree,
@@ -132,6 +133,7 @@ pub struct Dock {
 
 /// How one window edge takes part in layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EdgeSetting {
     /// Pinned, overlay or auto-hide.
     pub mode: RevealMode,
@@ -141,6 +143,7 @@ pub struct EdgeSetting {
 
 /// A window that shows the content area and docks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reader {
     /// The content area, or `None` while the page view floats in a window of
     /// its own.
@@ -159,6 +162,7 @@ pub struct Reader {
 
 /// Where a floating panel returns to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Home {
     /// The reader window it was detached from.
     pub window: WindowId,
@@ -168,6 +172,7 @@ pub struct Home {
 
 /// A window hosting one panel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FloatingPanel {
     /// The hosted panel.
     pub panel: PanelId,
@@ -177,7 +182,7 @@ pub struct FloatingPanel {
 
 /// What a window shows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
 pub enum WindowContent {
     /// The content area with its docks.
     Reader(Reader),
@@ -187,6 +192,7 @@ pub enum WindowContent {
 
 /// A window of the layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowLayout {
     /// The window's identity.
     pub id: WindowId,
@@ -198,6 +204,7 @@ pub struct WindowLayout {
 
 /// The windows of one workspace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Layout {
     /// All windows, reader and floating, in a stable order.
     pub windows: Vec<WindowLayout>,
@@ -835,9 +842,9 @@ impl Layout {
     }
 
     /// The stops of the `F6` cycle, in order: per reader window, the shown tab
-    /// of the content area and of each dock that can take focus (an open one,
-    /// or one on an auto-hide edge, which reveals as focus enters), then each
-    /// floating window's panel.
+    /// of every tab group of the content area and of each dock that can take
+    /// focus (an open one, or one on an auto-hide edge, which reveals as focus
+    /// enters), then each floating window's panel.
     pub fn focus_order(&self) -> Vec<FocusTarget> {
         let mut order = Vec::new();
         for window in &self.windows {
@@ -845,13 +852,11 @@ impl Layout {
                 continue;
             };
             let mut stop = |place: Place, tree: &DockTree| {
-                if let Some(panel) = tree.active_panel() {
-                    order.push(FocusTarget {
-                        window: window.id.clone(),
-                        place,
-                        panel: panel.clone(),
-                    });
-                }
+                order.extend(tree.active_panels().into_iter().map(|panel| FocusTarget {
+                    window: window.id.clone(),
+                    place,
+                    panel: panel.clone(),
+                }));
             };
             if let Some(center) = &reader.center {
                 stop(Place::Region(Region::Center), center);

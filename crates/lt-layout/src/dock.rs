@@ -77,6 +77,7 @@ pub enum Axis {
 
 /// One child of a split, with its share of the split's extent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Slot {
     /// The relative size; only the ratio between siblings matters.
     pub weight: f32,
@@ -86,7 +87,7 @@ pub struct Slot {
 
 /// A node of the dock tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
 pub enum DockTree {
     /// Children laid out along an axis.
     Split {
@@ -284,6 +285,18 @@ impl DockTree {
         match self {
             Self::Tabs { panels, active } => panels.get(*active),
             Self::Split { slots, .. } => slots.first().and_then(|slot| slot.node.active_panel()),
+        }
+    }
+
+    /// The shown panel of every tab group, in document order: what is on
+    /// screen while the tree is.
+    pub fn active_panels(&self) -> Vec<&PanelId> {
+        match self {
+            Self::Tabs { panels, active } => panels.get(*active).into_iter().collect(),
+            Self::Split { slots, .. } => slots
+                .iter()
+                .flat_map(|slot| slot.node.active_panels())
+                .collect(),
         }
     }
 
@@ -542,6 +555,7 @@ mod tests {
             ],
         );
         assert_eq!(tree.active_panel(), Some(&id("b")));
+        assert_eq!(tree.active_panels(), [&id("b"), &id("c")]);
         assert!(tree.is_shown(&id("b")) && tree.is_shown(&id("c")));
         assert!(!tree.is_shown(&id("a")) && !tree.is_shown(&id("z")));
         let past = DockTree::Tabs {
@@ -549,6 +563,7 @@ mod tests {
             active: 3,
         };
         assert_eq!(past.active_panel(), None);
+        assert!(past.active_panels().is_empty());
     }
 
     #[test]

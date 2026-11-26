@@ -1,4 +1,10 @@
-use std::{cell::RefCell, fs, path::Path, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    path::Path,
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
@@ -12,17 +18,24 @@ use lt_layout::{
 
 use super::{DockHost, bridge::reader_from_state};
 
-/// The page view: a focusable area.
+/// The page view: a focusable area that counts the clicks and wheel turns
+/// that reach it.
 struct Page {
     focus: FocusHandle,
+    pointer: Rc<Cell<usize>>,
 }
 
 impl Render for Page {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (clicked, wheeled) = (Rc::clone(&self.pointer), Rc::clone(&self.pointer));
         div()
             .id("page")
             .track_focus(&self.focus)
             .size_full()
+            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, _| {
+                clicked.set(clicked.get() + 1);
+            })
+            .on_scroll(move |_, _, _| wheeled.set(wheeled.get() + 1))
             .child("page")
     }
 }
@@ -35,10 +48,18 @@ fn main_window() -> WindowId {
 }
 
 fn host_in(cx: &mut TestAppContext, dir: &Path) -> Entity<DockHost> {
+    host_counting(cx, dir).0
+}
+
+/// A host, and how many clicks and wheel turns reached its page view.
+fn host_counting(cx: &mut TestAppContext, dir: &Path) -> (Entity<DockHost>, Rc<Cell<usize>>) {
+    let pointer = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&pointer);
     let host = cx.update(|cx| {
         gpui_kit::init(cx);
         let page = cx.new(|cx| Page {
             focus: cx.focus_handle(),
+            pointer: counted,
         });
         let focus = page.read(cx).focus.clone();
         let store = LayoutStore::new(dir.join("layouts"));
@@ -55,7 +76,7 @@ fn host_in(cx: &mut TestAppContext, dir: &Path) -> Entity<DockHost> {
         host
     });
     draw_all(cx, &host);
-    host
+    (host, pointer)
 }
 
 fn handle(cx: &TestAppContext, host: &Entity<DockHost>, window: &WindowId) -> AnyWindowHandle {
@@ -804,4 +825,434 @@ fn unreadable_files_unknown_panels_and_failed_saves_are_reported(cx: &mut TestAp
         fs::read_to_string(dir.path().join("layouts")).unwrap(),
         "not a directory"
     );
+}
+
+/// A reader made in the main window and hosted as the page view, handing
+/// `F6` on at its ends and entering at the matching end.
+fn host_reader(
+    cx: &mut TestAppContext,
+    host: &Entity<DockHost>,
+) -> Entity<crate::reader::ReaderView> {
+    let main = handle(cx, host, &main_window());
+    let reader = cx
+        .update_window(main, |_, window, cx| {
+            cx.new(|cx| {
+                crate::reader::ReaderView::new(
+                    "Hosted".into(),
+                    || {
+                        Ok((3.try_into().unwrap(), |index| {
+                            Ok(crate::reader::tests::picture(index, 400, 560))
+                        }))
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    update(cx, host, |host, cx| {
+        let focus = reader.read(cx).page_focus();
+        reader.update(cx, |reader, _| reader.set_hands_off_f6(true));
+        let entering = reader.clone();
+        host.on_enter_main_view(Rc::new(move |direction, window, cx| {
+            entering.update(cx, |reader, cx| reader.enter_regions(direction, window, cx));
+        }));
+        host.set_main_view(reader.clone().into(), focus, cx);
+    });
+    reader
+}
+
+#[gpui_kit::test]
+fn f6_leaves_a_hosted_reader_at_its_ends_and_enters_it_at_the_matching_end(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    let reader = host_reader(cx, &host);
+    let main = handle(cx, &host, &main_window());
+    let shelf = reader_tree_active(cx, &host, DockSide::Left);
+    let page = cx.read(|cx| reader.read(cx).page_focus());
+    let region = |cx: &mut TestAppContext| {
+        cx.update_window(main, |_, window, cx| {
+            reader.read(cx).focused_region_name(window)
+        })
+        .unwrap()
+    };
+    cx.update_window(main, |_, window, cx| page.focus(window, cx))
+        .unwrap();
+    draw_all(cx, &host);
+    // Inside the reader F6 moves through its regions; past the last one it
+    // goes on to the next panel instead of wrapping.
+    cx.simulate_keystrokes(main, "f6");
+    draw_all(cx, &host);
+    assert_eq!(region(cx), Some("slider"));
+    cx.simulate_keystrokes(main, "f6");
+    draw_all(cx, &host);
+    assert!(focused(cx, &host, &main_window(), &shelf));
+    // Shift+F6 comes back in at the reader's last region, and leaves past
+    // its first.
+    cx.simulate_keystrokes(main, "shift-f6");
+    draw_all(cx, &host);
+    assert_eq!(region(cx), Some("slider"));
+    cx.simulate_keystrokes(main, "shift-f6 shift-f6");
+    draw_all(cx, &host);
+    assert_eq!(region(cx), Some("toolbar"));
+    cx.simulate_keystrokes(main, "shift-f6");
+    draw_all(cx, &host);
+    assert!(focused(cx, &host, &main_window(), &shelf));
+    // F6 enters at the first region.
+    cx.simulate_keystrokes(main, "f6");
+    draw_all(cx, &host);
+    assert_eq!(region(cx), Some("toolbar"));
+    cx.simulate_keystrokes(main, "f6");
+    draw_all(cx, &host);
+    assert_eq!(region(cx), Some("page"));
+}
+
+fn reader_tree_active(cx: &TestAppContext, host: &Entity<DockHost>, side: DockSide) -> PanelId {
+    reader(cx, host).docks[&side]
+        .tree
+        .active_panel()
+        .unwrap()
+        .clone()
+}
+
+/// Whether `edge` of the main window is up.
+fn edge_up(cx: &TestAppContext, host: &Entity<DockHost>, edge: Edge) -> bool {
+    cx.read(|cx| {
+        host.read(cx)
+            .dock_window(&main_window())
+            .unwrap()
+            .read(cx)
+            .chrome()
+            .visible(edge)
+    })
+}
+
+/// Gives the page view the keyboard.
+fn focus_page(cx: &mut TestAppContext, host: &Entity<DockHost>) {
+    let main = handle(cx, host, &main_window());
+    let page = cx.read(|cx| host.read(cx).main_focus().clone());
+    cx.update_window(main, |_, window, cx| page.focus(window, cx))
+        .unwrap();
+    draw_all(cx, host);
+}
+
+#[gpui_kit::test]
+fn a_split_dock_on_a_revealed_edge_shows_every_slot_to_the_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    update(cx, &host, |host, cx| {
+        host.switch_workspace(Preset::Browser, cx)
+    });
+    let main = handle(cx, &host, &main_window());
+    cx.update_window(main, |_, window, _| window.toggle_fullscreen())
+        .unwrap();
+    draw_all(cx, &host);
+    draw_all(cx, &host);
+    assert_eq!(
+        cx.read(|cx| host.read(cx).window_state()),
+        WindowState::Fullscreen
+    );
+    // Both slots of the left split are stops, and both are drawn when the
+    // edge comes up: the keyboard reaches the bookshelf below the tree.
+    let (tree, shelf) = (PanelKind::FolderTree.id(), PanelKind::Bookshelf.id());
+    let order: Vec<PanelId> = cx.read(|cx| {
+        host.read(cx)
+            .layout()
+            .focus_order()
+            .into_iter()
+            .map(|target| target.panel)
+            .collect()
+    });
+    assert_eq!(
+        order[..3],
+        [PanelKind::Viewer.id(), tree.clone(), shelf.clone()]
+    );
+    focus_page(cx, &host);
+    cx.simulate_keystrokes(main, "f6");
+    draw_all(cx, &host);
+    assert!(edge_up(cx, &host, Edge::Left));
+    assert!(focused(cx, &host, &main_window(), &tree));
+    cx.simulate_keystrokes(main, "f6");
+    draw_all(cx, &host);
+    assert!(focused(cx, &host, &main_window(), &shelf));
+    // Once the edge hides around the keyboard, the keyboard goes back to the
+    // page.
+    cx.executor().advance_clock(HIDE_DELAY * 2);
+    draw_all(cx, &host);
+    assert!(!edge_up(cx, &host, Edge::Left));
+    assert!(focused(cx, &host, &main_window(), &PanelKind::Viewer.id()));
+
+    // In Organiser the playlists sit below the bookmarks on the right, and a
+    // filter focused there holds the edge up.
+    update(cx, &host, |host, cx| {
+        host.switch_workspace(Preset::Organiser, cx)
+    });
+    let (bookmarks, playlists) = (PanelKind::BookmarkList.id(), PanelKind::Playlists.id());
+    update(cx, &host, |host, cx| {
+        host.cycle_from_panel(&bookmarks, lt_input::Direction::Forward, cx);
+    });
+    assert!(edge_up(cx, &host, Edge::Right));
+    assert!(focused(cx, &host, &main_window(), &playlists));
+    let filter = cx.read(|cx| {
+        host.read(cx)
+            .panel(&playlists)
+            .unwrap()
+            .read(cx)
+            .filter()
+            .cloned()
+            .expect("the playlists panel was drawn")
+    });
+    cx.update_window(main, |_, window, cx| {
+        filter.update(cx, |filter, cx| filter.focus(window, cx));
+    })
+    .unwrap();
+    draw_all(cx, &host);
+    cx.executor().advance_clock(HIDE_DELAY * 3);
+    draw_all(cx, &host);
+    assert!(edge_up(cx, &host, Edge::Right));
+}
+
+#[gpui_kit::test]
+fn a_revealed_edge_takes_clicks_and_the_wheel_from_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, pointer) = host_counting(cx, dir.path());
+    update(cx, &host, |host, cx| {
+        host.switch_workspace(Preset::Reader, cx)
+    });
+    let page_list = PanelKind::PageList.id();
+    update(cx, &host, |host, cx| host.toggle_panel(&page_list, cx));
+    assert!(edge_up(cx, &host, Edge::Right));
+    let main = handle(cx, &host, &main_window());
+    let size = cx
+        .update_window(main, |_, window, _| window.viewport_size())
+        .unwrap();
+    let over_panel = point(size.width - px(60.0), size.height / 2.0);
+    let mut vcx = VisualTestContext::from_window(main, cx);
+    vcx.simulate_click(over_panel, Modifiers::default());
+    vcx.simulate_event(gpui_kit::ScrollEvent {
+        position: over_panel,
+        delta: gpui_kit::ScrollDelta::Lines(point(0.0, 1.0)),
+        ..Default::default()
+    });
+    draw_all(&mut vcx, &host);
+    assert!(edge_up(&vcx, &host, Edge::Right));
+    assert_eq!(pointer.get(), 0);
+    // The page itself still takes them.
+    let on_page = point(size.width / 3.0, size.height / 2.0);
+    vcx.simulate_click(on_page, Modifiers::default());
+    assert_eq!(pointer.get(), 1);
+}
+
+#[gpui_kit::test]
+fn toggling_a_panel_on_a_hidden_auto_hide_edge_brings_it_up(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    update(cx, &host, |host, cx| {
+        host.switch_workspace(Preset::Reader, cx)
+    });
+    let page_list = PanelKind::PageList.id();
+    update(cx, &host, |host, cx| host.toggle_panel(&page_list, cx));
+    assert!(edge_up(cx, &host, Edge::Right));
+    cx.executor().advance_clock(HIDE_DELAY * 2);
+    draw_all(cx, &host);
+    assert!(!edge_up(cx, &host, Edge::Right));
+    // Shown but out of sight, the panel comes up rather than going away.
+    update(cx, &host, |host, cx| host.toggle_panel(&page_list, cx));
+    assert!(edge_up(cx, &host, Edge::Right));
+    assert!(reader(cx, &host).docks[&DockSide::Right].open);
+    // In sight, the toggle puts it away.
+    update(cx, &host, |host, cx| host.toggle_panel(&page_list, cx));
+    assert!(!reader(cx, &host).docks[&DockSide::Right].open);
+}
+
+#[gpui_kit::test]
+fn a_key_press_keeps_a_revealed_edge_up(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    update(cx, &host, |host, cx| {
+        host.switch_workspace(Preset::Reader, cx)
+    });
+    focus_page(cx, &host);
+    let main = handle(cx, &host, &main_window());
+    let size = cx
+        .update_window(main, |_, window, _| window.viewport_size())
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(main, cx);
+    vcx.simulate_mouse_move(point(size.width / 2.0, px(1.0)), None, Modifiers::default());
+    vcx.simulate_mouse_move(
+        point(size.width / 2.0, size.height / 2.0),
+        None,
+        Modifiers::default(),
+    );
+    draw_all(&mut vcx, &host);
+    assert!(edge_up(&vcx, &host, Edge::Top));
+    // Typing just before the hide delay runs out starts it again.
+    vcx.executor().advance_clock(HIDE_DELAY * 4 / 5);
+    vcx.simulate_keystrokes("x");
+    vcx.executor().advance_clock(HIDE_DELAY / 2);
+    draw_all(&mut vcx, &host);
+    assert!(edge_up(&vcx, &host, Edge::Top));
+    vcx.executor().advance_clock(HIDE_DELAY);
+    draw_all(&mut vcx, &host);
+    assert!(!edge_up(&vcx, &host, Edge::Top));
+}
+
+#[gpui_kit::test]
+fn windows_remember_their_monitor_and_a_resize_is_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    let history = PanelKind::History.id();
+    let dropped = lt_layout::Rect::new(
+        lt_layout::Point::new(100.0, 120.0),
+        lt_layout::Size::new(420.0, 360.0),
+    );
+    update(cx, &host, |host, cx| {
+        host.detach_panel(&history, Some(dropped), cx)
+    });
+    // The host was told about a monitor named `test`; the window went to
+    // the display GPUI has, and both windows say so once read back.
+    let display =
+        cx.update(|cx| super::host::monitor_id(cx.primary_display().unwrap().as_ref()).unwrap());
+    let float = WindowId::new("float-1").unwrap();
+    update(cx, &host, |host, cx| host.sync(cx));
+    cx.read(|cx| {
+        let layout = host.read(cx).layout();
+        assert_eq!(layout.window(&float).unwrap().placement.monitor, display);
+        assert_eq!(
+            layout.window(&main_window()).unwrap().placement.monitor,
+            display
+        );
+    });
+    // A resize is saved a moment later, without any other change.
+    update(cx, &host, |host, cx| host.flush(cx));
+    let float_handle = handle(cx, &host, &float);
+    let mut vcx = VisualTestContext::from_window(float_handle, cx);
+    vcx.simulate_resize(gpui_kit::size(px(500.0), px(400.0)));
+    vcx.executor().advance_clock(super::windows::SAVE_DELAY * 2);
+    draw_all(&mut vcx, &host);
+    let store = LayoutStore::new(dir.path().join("layouts"));
+    let saved = store.load(Preset::NeeViewClassic, WindowState::Normal, || {
+        unreachable!("the layout was saved")
+    });
+    let size = saved
+        .value
+        .layout
+        .window(&float)
+        .unwrap()
+        .placement
+        .bounds
+        .size;
+    assert_eq!((size.width, size.height), (500.0, 400.0));
+}
+
+#[gpui_kit::test]
+fn closing_windows_saves_the_layout_and_the_last_reader_takes_its_floats(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    let history = PanelKind::History.id();
+    let float = WindowId::new("float-1").unwrap();
+    // Closing a floating window docks its panel back.
+    update(cx, &host, |host, cx| host.detach_panel(&history, None, cx));
+    let mut vcx = VisualTestContext::from_window(handle(cx, &host, &float), cx);
+    assert!(!vcx.simulate_close());
+    vcx.run_until_parked();
+    draw_all(&mut vcx, &host);
+    assert!(!vcx.read(|cx| host.read(cx).is_floating(&history)));
+    // Closing the reader window saves the layout, its floating window
+    // included, and closes both.
+    update(&mut vcx, &host, |host, cx| {
+        host.detach_panel(&history, None, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(handle(&vcx, &host, &main_window()), &vcx);
+    assert!(!vcx.simulate_close());
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| host.read(cx).window_ids().is_empty()));
+    let store = LayoutStore::new(dir.path().join("layouts"));
+    let saved = store.load(Preset::NeeViewClassic, WindowState::Normal, || {
+        unreachable!("the layout was saved")
+    });
+    assert!(
+        saved
+            .value
+            .layout
+            .window(&WindowId::new("float-2").unwrap())
+            .is_some()
+    );
+}
+
+#[gpui_kit::test]
+fn a_reset_is_not_undone_by_the_next_save(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    let navigator = PanelKind::Navigator.id();
+    update(cx, &host, |host, cx| host.toggle_panel(&navigator, cx));
+    update(cx, &host, |host, cx| host.flush(cx));
+    let path = LayoutStore::new(dir.path().join("layouts"))
+        .path(Preset::NeeViewClassic, WindowState::Normal);
+    assert!(path.exists());
+    update(cx, &host, |host, cx| host.reset_workspace(cx));
+    cx.executor().advance_clock(super::windows::SAVE_DELAY * 4);
+    draw_all(cx, &host);
+    update(cx, &host, |host, cx| host.flush(cx));
+    assert!(!path.exists());
+    assert!(!reader(cx, &host).docks[&DockSide::Right].open);
+}
+
+#[gpui_kit::test]
+fn unusable_bounds_missing_panels_and_unmovable_files_are_reported(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_in(cx, dir.path());
+    // A tab torn off to nowhere stays docked.
+    let history = PanelKind::History.id();
+    let nowhere = lt_layout::Rect::new(
+        lt_layout::Point::new(f32::NAN, 0.0),
+        lt_layout::Size::new(420.0, 360.0),
+    );
+    update(cx, &host, |host, cx| {
+        host.detach_panel(&history, Some(nowhere), cx)
+    });
+    cx.read(|cx| {
+        let host = host.read(cx);
+        assert!(!host.is_floating(&history));
+        assert!(
+            host.notice()
+                .unwrap()
+                .starts_with("Could not float history")
+        );
+    });
+    // A tree naming a panel the host lacks cannot be built.
+    let built = cx.read(|cx| {
+        super::bridge::layout_from_tree(
+            &DockTree::tabs([PanelKind::Viewer.id()]),
+            &std::collections::BTreeMap::new(),
+            cx,
+        )
+        .map(drop)
+    });
+    assert!(matches!(
+        built,
+        Err(super::bridge::BridgeError::MissingPanel(panel)) if panel == "viewer"
+    ));
+    // A file that could be neither used nor kept aside is named.
+    let unmoved = Origin::Unrecovered {
+        reason: lt_layout::persist::LoadError::Workspace("no page view".into()),
+        error: std::io::Error::other("read-only"),
+    };
+    let notice = super::host::describe(&unmoved, "the saved layout").unwrap();
+    assert!(notice.contains("no page view") && notice.contains("read-only"));
+    // A page view panel with no page view says so.
+    let window = cx.add_window(|_, cx| {
+        super::panels::DockPanel::new(
+            PanelKind::Viewer,
+            gpui_kit::WeakEntity::new_invalid(),
+            None,
+            cx,
+        )
+    });
+    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    let kind = window.read_with(cx, |panel, _| panel.kind()).unwrap();
+    assert_eq!(kind, PanelKind::Viewer);
 }

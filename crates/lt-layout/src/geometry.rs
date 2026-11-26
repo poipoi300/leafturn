@@ -24,6 +24,7 @@ impl Edge {
 
 /// A point in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Point {
     /// Horizontal position, growing rightwards.
     pub x: f32,
@@ -33,6 +34,7 @@ pub struct Point {
 
 /// A size in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Size {
     /// Horizontal extent.
     pub width: f32,
@@ -42,6 +44,7 @@ pub struct Size {
 
 /// An axis-aligned rectangle in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rect {
     /// The top-left corner.
     pub origin: Point,

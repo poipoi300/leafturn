@@ -16,7 +16,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DispatchPhase, DragMoveEvent, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseExitEvent, MouseMoveEvent,
     ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, WeakEntity, Window,
+    Styled as _, Subscription, TestSupportExt as _, WeakEntity, Window,
     base::Selectable as _,
     canvas,
     component::{
@@ -28,8 +28,10 @@ use gpui_kit::{
 };
 use lt_input::Direction;
 use lt_layout::{
-    Bar, BarId, BarItem, DockSide, Edge, PanelId, PanelKind, Preset, RevealMode, WindowId,
-    WindowState, drag, reveal::StateRequest, window::Reader,
+    Axis, Bar, BarId, BarItem, DockSide, DockTree, Edge, PanelId, PanelKind, Preset, RevealMode,
+    WindowId, WindowState, drag,
+    reveal::{FocusObservation, StateRequest},
+    window::Reader,
 };
 
 use super::{chrome::EdgeChrome, host::DockHost, panels::DockPanel};
@@ -76,7 +78,7 @@ pub struct Snapshot {
 }
 
 /// `F6` goes forward and `Shift+F6` back; other keys are not the host's.
-fn f6_direction(event: &KeyDownEvent) -> Option<Direction> {
+pub(super) fn f6_direction(event: &KeyDownEvent) -> Option<Direction> {
     let keystroke = &event.keystroke;
     let modifiers = keystroke.modifiers;
     let plain = !(modifiers.control || modifiers.alt || modifiers.platform || modifiers.function);
@@ -157,6 +159,19 @@ pub struct DockWindow {
     main_focus: FocusHandle,
     snapshot: Snapshot,
     pub(super) chrome: EdgeChrome,
+    _bounds: Option<Subscription>,
+}
+
+/// Saves the layout a moment after the window moved or was resized.
+fn save_on_move<V: 'static>(
+    host: &WeakEntity<DockHost>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Subscription {
+    let host = host.clone();
+    cx.observe_window_bounds(window, move |_, _, cx| {
+        defer_host(&host, cx, DockHost::schedule_save);
+    })
 }
 
 impl DockWindow {
@@ -176,7 +191,18 @@ impl DockWindow {
             main_focus,
             snapshot,
             chrome: EdgeChrome::new(),
+            _bounds: None,
         }
+    }
+
+    /// Saves the layout when the window moves or is resized.
+    pub(super) fn watch_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._bounds = Some(save_on_move(&self.host, window, cx));
+    }
+
+    /// The page view's keyboard handle changed.
+    pub(super) fn set_main_focus(&mut self, focus: FocusHandle) {
+        self.main_focus = focus;
     }
 
     /// The reveal layer.
@@ -302,28 +328,93 @@ impl DockWindow {
         });
     }
 
-    /// The panel the reveal layer draws on `edge`: the shown tab of an open
-    /// dock there, if the edge is not pinned.
-    fn overlaid_panel(&self, edge: Edge) -> Option<&Entity<DockPanel>> {
+    /// The dock the reveal layer draws on `edge`: an open dock there, if the
+    /// edge is not pinned.
+    fn overlaid_tree(&self, edge: Edge) -> Option<&DockTree> {
         let reader = &self.snapshot.reader;
         if reader.edge(edge).mode == RevealMode::Pinned {
             return None;
         }
-        let dock = reader
+        reader
             .docks
             .get(&edge_side(edge)?)
-            .filter(|dock| dock.open)?;
-        self.panels.get(dock.tree.active_panel()?)
+            .filter(|dock| dock.open)
+            .map(|dock| &dock.tree)
     }
 
-    /// Feeds the focus inside each overlaid panel to its edge, and gives the
-    /// keyboard back to the page when an edge hid around it.
-    fn follow_focus(&mut self, window: &mut Window, cx: &mut App) {
+    /// The panels the reveal layer draws on `edge`: the shown tab of every
+    /// tab group of its dock.
+    fn overlaid_panels(&self, edge: Edge) -> Vec<&Entity<DockPanel>> {
+        self.overlaid_tree(edge)
+            .map(|tree| {
+                tree.active_panels()
+                    .into_iter()
+                    .filter_map(|panel| self.panels.get(panel))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Lays a dock tree out as the reveal layer draws it: a split's slots
+    /// along its axis in proportion to their weights, each tab group as its
+    /// shown panel.
+    fn tree_element(&self, tree: &DockTree) -> AnyElement {
+        match tree {
+            DockTree::Tabs { .. } => {
+                let panel = tree.active_panel().and_then(|panel| self.panels.get(panel));
+                div()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .border_1()
+                    .children(panel.cloned())
+                    .into_any_element()
+            }
+            DockTree::Split { axis, slots } => {
+                let total: f32 = slots.iter().map(|slot| slot.weight).sum();
+                let split = div().size_full().flex();
+                let split = match axis {
+                    Axis::Horizontal => split.flex_row(),
+                    Axis::Vertical => split.flex_col(),
+                };
+                split
+                    .children(slots.iter().map(|slot| {
+                        let share = relative(slot.weight / total);
+                        let cell = div()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.tree_element(&slot.node));
+                        match axis {
+                            Axis::Horizontal => cell.h_full().w(share),
+                            Axis::Vertical => cell.w_full().h(share),
+                        }
+                    }))
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// Feeds the focus inside each overlaid dock to its edge. When an edge
+    /// hid around the keyboard, the keyboard goes back to the page, once the
+    /// frame is drawn, if this window shows it.
+    fn follow_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let observed: Vec<_> = Edge::ALL
             .into_iter()
-            .filter_map(|edge| {
-                let panel = self.overlaid_panel(edge)?;
-                Some((edge, panel.read(cx).focus_observation(window, cx)))
+            .map(|edge| {
+                let focus = self.overlaid_panels(edge).into_iter().fold(
+                    FocusObservation::default(),
+                    |seen, panel| {
+                        let focus = panel.read(cx).focus_observation(window, cx);
+                        FocusObservation {
+                            keyboard_within: seen.keyboard_within || focus.keyboard_within,
+                            keyboard_text_input: seen.keyboard_text_input
+                                || focus.keyboard_text_input,
+                            logical_within: seen.logical_within || focus.logical_within,
+                            logical_text_input: seen.logical_text_input || focus.logical_text_input,
+                        }
+                    },
+                );
+                (edge, focus)
             })
             .collect();
         let mut stranded = false;
@@ -331,8 +422,14 @@ impl DockWindow {
             self.chrome.focus(edge, focus);
             stranded |= focus.logical_within && !self.chrome.visible(edge);
         }
-        if stranded {
-            self.main_focus.focus(window, cx);
+        let shows_page = self
+            .snapshot
+            .reader
+            .center
+            .as_ref()
+            .is_some_and(|center| center.contains(&PanelKind::Viewer.id()));
+        if stranded && shows_page {
+            cx.defer_in(window, |this, window, cx| this.main_focus.focus(window, cx));
         }
     }
 
@@ -429,18 +526,20 @@ impl DockWindow {
             return None;
         }
         let bars = self.bars(edge);
-        let panel = self.overlaid_panel(edge).cloned();
-        if bars.is_none() && panel.is_none() {
+        let tree = self.overlaid_tree(edge);
+        if bars.is_none() && tree.is_none() {
             return None;
         }
         let dock_depth = edge_side(edge)
             .and_then(|side| reader.docks.get(&side))
-            .filter(|_| panel.is_some())
+            .filter(|_| tree.is_some())
             .map_or(0.0, |dock| dock.size);
         let depth = bars.as_ref().map_or(0.0, |_| BAR + 8.0) + dock_depth;
+        // The layer takes the pointer from the page under it.
         let layer = div()
             .id(SharedString::from(format!("edge-{edge:?}")))
             .absolute()
+            .occlude()
             .flex()
             .bg(cx.theme().background)
             .child(
@@ -470,14 +569,13 @@ impl DockWindow {
         Some(
             layer
                 .children(bars)
-                .children(panel.map(|panel| {
+                .children(tree.map(|tree| {
                     div()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .size_full()
-                        .border_1()
-                        .child(panel)
+                        .child(self.tree_element(tree))
                 }))
                 .into_any_element(),
         )
@@ -549,6 +647,10 @@ impl Render for DockWindow {
             .relative()
             .flex()
             .flex_col()
+            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, window, cx| {
+                this.chrome.key_down();
+                this.schedule_wake(window, cx);
+            }))
             .on_key_down(move |event: &KeyDownEvent, _, cx| {
                 if cycle_on_f6(&host, &id, event, cx) {
                     cx.stop_propagation();
@@ -576,11 +678,22 @@ pub struct FloatWindow {
     host: WeakEntity<DockHost>,
     id: WindowId,
     area: Entity<DockArea>,
+    _bounds: Option<Subscription>,
 }
 
 impl FloatWindow {
     pub(super) fn new(host: WeakEntity<DockHost>, id: WindowId, area: Entity<DockArea>) -> Self {
-        Self { host, id, area }
+        Self {
+            host,
+            id,
+            area,
+            _bounds: None,
+        }
+    }
+
+    /// Saves the layout when the window moves or is resized.
+    pub(super) fn watch_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._bounds = Some(save_on_move(&self.host, window, cx));
     }
 
     /// The window's dock area.

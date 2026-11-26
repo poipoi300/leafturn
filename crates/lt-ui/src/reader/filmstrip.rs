@@ -24,6 +24,7 @@ use gpui_kit::{
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::page_order::PageRequest;
+use lt_layout::ChromePlacement;
 use lt_theme::{ColorToken, ReaderTheme};
 
 use super::{
@@ -531,14 +532,20 @@ impl ReaderView {
         });
         let reader = cx.entity().downgrade();
         Some(
+            // The strip takes the pointer and the wheel from the page under
+            // it, and is as opaque as the slider it lies over the page with.
             div()
                 .id("filmstrip-bar")
+                .occlude()
                 .absolute()
                 .left_0()
                 .right(px(right))
                 .bottom(px(bottom))
                 .h(px(strip.cells.bar_height()))
-                .bg(surface)
+                .bg(match self.slider_placement(window) {
+                    ChromePlacement::Overlay { opacity } => surface.opacity(opacity),
+                    ChromePlacement::Hidden | ChromePlacement::Docked => surface,
+                })
                 .border_t_1()
                 .border_color(ink.opacity(alpha::RULE))
                 .on_hover(move |hovered, window, cx: &mut App| {

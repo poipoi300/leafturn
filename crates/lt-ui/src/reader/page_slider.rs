@@ -32,11 +32,11 @@
 use std::{cell::Cell, num::NonZeroUsize, rc::Rc, time::Duration};
 
 use gpui_kit::{
-    AccessibleAction, Bounds, Context, CursorStyle, Div, FocusHandle, Hsla,
-    InteractiveElement as _, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Orientation, ParentElement as _, Pixels, Point, Role, ScrollEvent, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, canvas, div, px, relative,
-    transparent_black,
+    AccessibleAction, Bounds, Context, CursorStyle, DispatchPhase, Div, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Orientation, ParentElement as _, Pixels, Point,
+    Role, ScrollEvent, Stateful, StatefulInteractiveElement as _, Styled as _, Task, Window,
+    canvas, div, px, relative, transparent_black,
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::{
@@ -218,6 +218,9 @@ pub(super) struct Overlay {
     /// The pointer's last position in the window, for checking the edge
     /// again when the bar's hover changes.
     pointer: Option<Point<Pixels>>,
+    /// Where the reader was last laid out: its bottom edge is the one the
+    /// bar reveals from, wherever the reader sits in its window.
+    pub(super) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The pending show or hide the wake-up is set for.
     due: Option<Duration>,
     /// Applies the pending show or hide when it comes due.
@@ -230,6 +233,7 @@ impl Overlay {
             reveal: EdgeReveal::new(Edge::Bottom, RevealConfig::default(), false),
             mode: None,
             pointer: None,
+            bounds: Rc::default(),
             due: None,
             wake: None,
         }
@@ -400,16 +404,10 @@ impl ReaderView {
     /// Sets whether the window is in auto-hide mode, NeeView's
     /// `MainWindowController.AutoHideMode`, for a host that keeps
     /// `Window.IsAutoHideIn*` for each window state. `None` follows
-    /// fullscreen again.
-    pub fn set_auto_hide_mode(
-        &mut self,
-        mode: Option<bool>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// fullscreen again. The bar follows when the reader next draws.
+    pub fn set_auto_hide_mode(&mut self, mode: Option<bool>, cx: &mut Context<Self>) {
         if self.page_slider.overlay.mode != mode {
             self.page_slider.overlay.mode = mode;
-            self.sync_slider_overlay(window, cx);
             cx.notify();
         }
     }
@@ -494,8 +492,28 @@ impl ReaderView {
             changed |= reveal.set_enabled(now, overlaid).is_some();
         }
         changed |= reveal.set_locked(now, held).is_some();
+        self.forget_hidden_hover();
         self.schedule_slider_wake(now, cx);
         changed
+    }
+
+    /// A bar that went away takes its hover with it: no pointer leaves it to
+    /// say so, and a stale hover would hold the edge up.
+    fn forget_hidden_hover(&mut self) {
+        if self.page_slider.overlay.revealed() {
+            return;
+        }
+        self.page_slider.hovered = false;
+        self.page_slider.hover = None;
+        self.filmstrip.hovered = false;
+    }
+
+    /// A key went down: a pending hide of the overlaid bar waits afresh, so
+    /// typing keeps it up (`IsAutoHideKeyDownDelay`).
+    pub(super) fn slider_edge_key_down(&mut self, cx: &mut Context<Self>) {
+        let now = self.transforms.now();
+        self.page_slider.overlay.reveal.key_down(now);
+        self.schedule_slider_wake(now, cx);
     }
 
     /// Follows the pointer for the overlaid bar: the bottom edge's hit
@@ -508,10 +526,23 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         self.page_slider.overlay.pointer = position;
-        let size = window.viewport_size();
+        let bounds = self
+            .page_slider
+            .overlay
+            .bounds
+            .get()
+            .unwrap_or_else(|| Bounds::new(Point::default(), window.viewport_size()));
+        // A pointer outside the reader, over a panel beside it, is not at
+        // its edge.
+        let inside = position.filter(|at| bounds.contains(at));
         let pointer = PointerState {
-            position: position.map(|at| lt_layout::Point::new(f32::from(at.x), f32::from(at.y))),
-            area: lt_layout::Size::new(f32::from(size.width), f32::from(size.height)),
+            position: inside.map(|at| {
+                lt_layout::Point::new(
+                    f32::from(at.x - bounds.origin.x),
+                    f32::from(at.y - bounds.origin.y),
+                )
+            }),
+            area: lt_layout::Size::new(f32::from(bounds.size.width), f32::from(bounds.size.height)),
             over_panel: self.page_slider.hovered || self.filmstrip.hovered,
             side_panel: None,
         };
@@ -523,19 +554,43 @@ impl ReaderView {
             .pointer(now, &pointer)
             .is_some()
         {
+            self.forget_hidden_hover();
             cx.notify();
         }
         self.schedule_slider_wake(now, cx);
     }
 
-    /// Follows the pointer anywhere in the window for the overlaid bar.
-    pub(super) fn slider_edge_moved(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.slider_edge_pointer(Some(event.position), window, cx);
+    /// Follows the pointer anywhere in the window, over whatever is drawn
+    /// there, for a drag on the track and for the overlaid bar: the bar and
+    /// the filmstrip take the pointer from the elements below them, so the
+    /// reader cannot wait for it to reach its own.
+    pub(super) fn slider_pointer_tracker(&self, cx: &Context<Self>) -> impl IntoElement {
+        let reader = cx.entity().downgrade();
+        let bounds = Rc::clone(&self.page_slider.overlay.bounds);
+        canvas(
+            move |laid_out, _, _| bounds.set(Some(laid_out)),
+            move |_, (), window, _| {
+                let moved = reader.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = moved.update(cx, |reader, cx| {
+                            reader.slider_dragged(event, window, cx);
+                            reader.slider_edge_pointer(Some(event.position), window, cx);
+                        });
+                    }
+                });
+                let left = reader.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = left.update(cx, |reader, cx| {
+                            reader.slider_edge_pointer(None, window, cx);
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 
     /// The bar's or the strip's hover changed: the edge looks again from the
@@ -563,6 +618,7 @@ impl ReaderView {
                     let now = reader.transforms.now().max(due);
                     reader.page_slider.overlay.due = None;
                     if reader.page_slider.overlay.reveal.tick(now).is_some() {
+                        reader.forget_hidden_hover();
                         cx.notify();
                     }
                     reader.schedule_slider_wake(now, cx);
@@ -605,6 +661,7 @@ impl ReaderView {
             self.filmstrip.reveal_selected();
         }
         self.set_slider_visible(settings.is_enabled, window, cx);
+        self.sync_slider_overlay(window, cx);
         cx.notify();
     }
 
@@ -1026,8 +1083,10 @@ impl ReaderView {
             }
         };
         let metrics = self.page_slider.metrics();
+        // The bar takes the pointer and the wheel from the page under it.
         let bar = div()
             .id("page-slider-bar")
+            .occlude()
             .on_scroll(cx.listener(Self::slider_scrolled))
             .on_hover(cx.listener(|reader, hovered: &bool, window, cx| {
                 if reader.page_slider.hovered != *hovered {

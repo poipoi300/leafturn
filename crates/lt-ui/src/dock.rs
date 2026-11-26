@@ -12,12 +12,13 @@
 //!   [`PanelKind`](lt_layout::PanelKind). The page view panel shows the
 //!   host's main view.
 //! - [`chrome`]: the reveal layer. An edge in overlay or auto-hide mode
-//!   keeps its Kit dock closed and draws its bars and shown panel over the
-//!   content instead, revealed as `lt_layout::reveal` decides.
+//!   keeps its Kit dock closed and draws its bars and dock over the content
+//!   instead, revealed as `lt_layout::reveal` decides.
 //! - [`windows`]: the window roots: bars, the dock area, the reveal layer,
 //!   `F6`, and tearing a dragged tab off into a floating window.
 //! - [`host`]: workspaces and window states, saving, moving panels between
-//!   windows, and the `F6` ring across windows.
+//!   windows, and the `F6` ring across windows, which a page view with
+//!   regions of its own (`ReaderView::set_hands_off_f6`) joins.
 
 mod bridge;
 pub mod chrome;

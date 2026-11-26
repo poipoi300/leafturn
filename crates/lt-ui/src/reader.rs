@@ -791,6 +791,9 @@ pub struct ReaderView {
     /// The keyboard came to the page from elsewhere and has not read with it
     /// since, so the page shows its focus ring.
     page_ring: bool,
+    /// `F6` past the last open region, or `Shift+F6` past the first, leaves
+    /// the reader for the panels around it instead of wrapping.
+    hands_off_f6: bool,
     frame_revision: u64,
     /// The frame the loader last published, even when its pixels failed to
     /// load or were replaced by a fallback, and the book's page count.
@@ -1114,6 +1117,7 @@ impl ReaderView {
             viewport_name: None,
             announcer: accessibility::Announcer::default(),
             page_ring: false,
+            hands_off_f6: false,
             frame_revision: 0,
             frame: None,
             frame_drawable: true,
@@ -1832,13 +1836,14 @@ impl ReaderView {
             return;
         }
         if key == "f6" {
-            if !event.is_held {
-                let direction = if modifiers.shift {
-                    lt_input::Direction::Backward
-                } else {
-                    lt_input::Direction::Forward
-                };
-                self.cycle_region(direction, window, cx);
+            let direction = if modifiers.shift {
+                lt_input::Direction::Backward
+            } else {
+                lt_input::Direction::Forward
+            };
+            // Past either end, a hosted reader lets the key go on to its host.
+            if !event.is_held && !self.cycle_region(direction, window, cx) {
+                return;
             }
             cx.stop_propagation();
             return;
@@ -2069,14 +2074,11 @@ impl Render for ReaderView {
             .overflow_hidden()
             .bg(rgba(u32::from_be_bytes(appearance.canvas())))
             .text_color(ink)
-            .on_key_down(cx.listener(Self::key_down))
-            .on_mouse_move(cx.listener(Self::slider_dragged))
-            .on_mouse_move(cx.listener(Self::slider_edge_moved))
-            .on_hover(cx.listener(|reader, hovered: &bool, window, cx| {
-                if !*hovered {
-                    reader.slider_edge_pointer(None, window, cx);
-                }
+            .capture_key_down(cx.listener(|reader, _: &KeyDownEvent, _, cx| {
+                reader.slider_edge_key_down(cx);
             }))
+            .on_key_down(cx.listener(Self::key_down))
+            .child(self.slider_pointer_tracker(cx))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::slider_released))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::slider_released))
             .on_drop(cx.listener(|_, dropped: &gpui_kit::ExternalPaths, _, cx| {
@@ -2429,4 +2431,4 @@ fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

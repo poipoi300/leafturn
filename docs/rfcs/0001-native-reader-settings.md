@@ -247,10 +247,13 @@ overlay keys, as NeeView's `MainWindowModel.CanHidePageSlider` and
 - The overlaid slider shows while the pointer is within the bottom edge's hit
   margin or over the slider or the filmstrip above it, while a drag holds it,
   and while the track or the filmstrip has the keyboard, so `F6` brings it
-  up. It hides once none of these holds for the hide delay. The timing is
-  `AutoHideConfig`'s, ported in `lt_layout::reveal`.
+  up. It hides once none of these holds for the hide delay, which a key
+  press starts again. The edge is the reader's own bottom edge, wherever the
+  reader sits in its window. The timing is `AutoHideConfig`'s, ported in
+  `lt_layout::reveal`.
 - The filmstrip follows an overlaid slider onto the layer, as
-  `UpdateFilmStripLayout` has it, and shows with it.
+  `UpdateFilmStripLayout` has it, shows with it and has its `Opacity`. Both
+  take clicks and the wheel from the page under them.
 - The window is in auto-hide mode while it is fullscreen, which is NeeView's
   default `Window.IsAutoHideInFullScreen`. A host that keeps a layout for each
   window state ([RFC 0164](0164-layout-files.md)) says so instead.

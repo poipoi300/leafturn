@@ -4,7 +4,7 @@
 //! the main window is in, and realises it: a reader window per reader in the
 //! layout, a floating window per floating panel. Kit owns the live docks, so
 //! before any edit or save the host reads them back into the model. Every
-//! edit is a model edit followed by [`DockHost::apply`], which rebuilds the
+//! edit is a model edit followed by `DockHost::apply`, which rebuilds the
 //! docks from the model; the model is the only source of truth.
 //!
 //! Layouts are kept per workspace and window state in a [`LayoutStore`],
@@ -15,8 +15,8 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use gpui_kit::{
     AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
-    Focusable as _, SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    Focusable as _, PlatformDisplay, SharedString, Subscription, Task, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
     component::dock::{DockArea, DockEvent, DockLayout, DockSkin, PanelId as KitPanelId},
     point, px, size,
 };
@@ -42,6 +42,11 @@ pub const APP_ID: &str = "leafturn";
 /// Told whether the window is in auto-hide mode (`Window.IsAutoHideIn*`),
 /// whenever the layout changes; a host hands it to the page view.
 pub type AutoHideHook = Rc<dyn Fn(bool, &mut App)>;
+
+/// Gives the page view the keyboard as `F6` or `Shift+F6` enters it from
+/// another panel, so a page view with regions of its own can start at the
+/// matching end of them.
+pub type EnterHook = Rc<dyn Fn(Direction, &mut Window, &mut App)>;
 
 enum Root {
     Reader(Entity<DockWindow>),
@@ -126,6 +131,15 @@ fn clear(open: &OpenWindow, cx: &mut App) {
     });
 }
 
+/// The name the model gives a display.
+pub(super) fn monitor_id(display: &dyn PlatformDisplay) -> Option<MonitorId> {
+    let name = display.uuid().map_or_else(
+        |_| format!("display-{:?}", display.id()),
+        |uuid| uuid.to_string(),
+    );
+    MonitorId::new(name).ok()
+}
+
 /// The monitors GPUI reports, in the model's terms.
 fn monitors(cx: &App) -> Vec<Monitor> {
     let primary = cx.primary_display().map(|display| display.id());
@@ -133,12 +147,8 @@ fn monitors(cx: &App) -> Vec<Monitor> {
         .iter()
         .filter_map(|display| {
             let bounds = display.bounds();
-            let name = display.uuid().map_or_else(
-                |_| format!("display-{:?}", display.id()),
-                |uuid| uuid.to_string(),
-            );
             Some(Monitor {
-                id: MonitorId::new(name).ok()?,
+                id: monitor_id(display.as_ref())?,
                 bounds: Rect::new(
                     lt_layout::Point::new(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
                     lt_layout::Size::new(
@@ -184,8 +194,14 @@ fn window_bounds(placement: &WindowPlacement, cx: &App) -> WindowBounds {
     }
 }
 
+/// Runs `close` once the platform has its answer to a close request: the
+/// host closes the window itself, after the request is over.
+fn close_later(cx: &mut App, close: impl FnOnce(&mut App) + 'static) {
+    cx.spawn(async move |cx| cx.update(close)).detach();
+}
+
 /// What the user should know about where a value came from, if anything.
-fn describe(origin: &Origin, what: &str) -> Option<String> {
+pub(super) fn describe(origin: &Origin, what: &str) -> Option<String> {
     match origin {
         Origin::Saved | Origin::Preset => None,
         Origin::Unreadable { error } => Some(format!(
@@ -221,6 +237,7 @@ pub struct DockHost {
     /// The store's writes, one after the other.
     writes: Option<Task<()>>,
     auto_hide_hook: Option<AutoHideHook>,
+    enter_hook: Option<EnterHook>,
     notice: Option<String>,
 }
 
@@ -267,6 +284,7 @@ impl DockHost {
             debounce: None,
             writes: None,
             auto_hide_hook: None,
+            enter_hook: None,
             notice: describe(&active.origin, "the workspace choice"),
         };
         this.load();
@@ -357,6 +375,29 @@ impl DockHost {
         self.auto_hide_hook = Some(hook);
     }
 
+    /// Puts `main` in the page view panel, with `focus` taking the keyboard
+    /// for it: for a page view that has to be made in the window that shows
+    /// it, once the host has opened that window.
+    pub fn set_main_view(&mut self, main: AnyView, focus: FocusHandle, cx: &mut Context<Self>) {
+        self.main_focus = focus.clone();
+        if let Some(viewer) = self.pool.get(&PanelKind::Viewer.id()) {
+            viewer.update(cx, |viewer, cx| viewer.set_main(main, focus.clone(), cx));
+        }
+        for open in self.windows.values() {
+            if let Root::Reader(root) = &open.root {
+                let focus = focus.clone();
+                root.update(cx, |root, _| root.set_main_focus(focus));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Lets `hook` give the page view the keyboard when `F6` or `Shift+F6`
+    /// enters it, instead of focusing its handle.
+    pub fn on_enter_main_view(&mut self, hook: EnterHook) {
+        self.enter_hook = Some(hook);
+    }
+
     /// Opens the layout's windows.
     pub fn open(&mut self, cx: &mut Context<Self>) {
         self.apply(cx);
@@ -380,6 +421,10 @@ impl DockHost {
     /// Makes the windows show the model: windows it lacks close, windows it
     /// adds open, and every dock area is rebuilt from it.
     fn apply(&mut self, cx: &mut Context<Self>) {
+        // A layout just loaded, reset or saved is what the store has: once
+        // its windows are up, where they actually opened is that layout too,
+        // and nothing about it needs writing until something changes.
+        let unchanged = self.saved.as_ref() == Some(&self.current);
         for open in self.windows.values() {
             clear(open, cx);
         }
@@ -412,6 +457,10 @@ impl DockHost {
             }
         }
         self.publish(cx);
+        if unchanged {
+            self.sync(cx);
+            self.saved = Some(self.current.clone());
+        }
         if let Some(hook) = self.auto_hide_hook.clone() {
             hook(self.current.auto_hide, cx);
         }
@@ -486,8 +535,21 @@ impl DockHost {
                 gpui_kit::open_window(options, cx, |window, cx| {
                     let (area, _) = DockSkin::dock_area(label, Some(1), window, cx);
                     area.update(cx, |area, cx| install(area, built, window, cx));
-                    cx.new(|_| {
-                        DockWindow::new(host, id.clone(), area, panels, main_focus, snapshot)
+                    // Closing a reader window saves the layout first; the
+                    // host closes it.
+                    let (closing, reader_window) = (host.clone(), id.clone());
+                    window.on_window_should_close(cx, move |_, cx| {
+                        let (host, window) = (closing.clone(), reader_window.clone());
+                        close_later(cx, move |cx| {
+                            let _ = host.update(cx, |host, cx| host.close_reader(&window, cx));
+                        });
+                        false
+                    });
+                    cx.new(|cx| {
+                        let mut root =
+                            DockWindow::new(host, id.clone(), area, panels, main_focus, snapshot);
+                        root.watch_bounds(window, cx);
+                        root
                     })
                 })
                 .map(|(handle, root)| {
@@ -502,14 +564,16 @@ impl DockHost {
                 let (closing, panel_window) = (host.clone(), id.clone());
                 window.on_window_should_close(cx, move |_, cx| {
                     let (host, window) = (closing.clone(), panel_window.clone());
-                    cx.defer(move |cx| {
-                        if let Some(host) = host.upgrade() {
-                            host.update(cx, |host, cx| host.attach_window(&window, cx));
-                        }
+                    close_later(cx, move |cx| {
+                        let _ = host.update(cx, |host, cx| host.attach_window(&window, cx));
                     });
                     false
                 });
-                cx.new(|_| FloatWindow::new(host, id.clone(), area))
+                cx.new(|cx| {
+                    let mut root = FloatWindow::new(host, id.clone(), area);
+                    root.watch_bounds(window, cx);
+                    root
+                })
             })
             .map(|(handle, root)| {
                 let area = root.read(cx).area().clone();
@@ -545,34 +609,39 @@ impl DockHost {
         Ok(())
     }
 
-    /// Reads Kit's live docks, and where each floating window is, back into
-    /// the model. A reader window's own placement is the application's.
+    /// Reads Kit's live docks, and where each normal window is and on which
+    /// monitor, back into the model. A maximized or fullscreen window keeps
+    /// the normal placement it returns to.
     pub fn sync(&mut self, cx: &mut Context<Self>) {
+        let monitors = monitors(cx);
         for layout in &mut self.current.layout.windows {
             let Some(open) = self.windows.get(&layout.id) else {
                 continue;
             };
-            let reader = match &mut layout.content {
-                WindowContent::Reader(reader) => reader,
-                WindowContent::Panel(_) => {
-                    let placement = &mut layout.placement;
-                    if let Ok((bounds, WindowState::Normal)) = open
-                        .handle
-                        .update(cx, |_, window, _| (window.bounds(), window_state(window)))
-                    {
-                        placement.bounds = Rect::new(
-                            lt_layout::Point::new(
-                                f32::from(bounds.origin.x),
-                                f32::from(bounds.origin.y),
-                            ),
-                            lt_layout::Size::new(
-                                f32::from(bounds.size.width).max(1.0),
-                                f32::from(bounds.size.height).max(1.0),
-                            ),
-                        );
-                    }
-                    continue;
+            let placed = open.handle.update(cx, |_, window, cx| {
+                let display = window
+                    .display(cx)
+                    .and_then(|display| monitor_id(display.as_ref()));
+                (window.bounds(), window_state(window), display)
+            });
+            if let Ok((bounds, WindowState::Normal, display)) = placed {
+                let bounds = Rect::new(
+                    lt_layout::Point::new(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                    lt_layout::Size::new(
+                        f32::from(bounds.size.width).max(1.0),
+                        f32::from(bounds.size.height).max(1.0),
+                    ),
+                );
+                let placement = &mut layout.placement;
+                placement.bounds = bounds;
+                if let Some(monitor) = display.or_else(|| {
+                    monitors::monitor_for(&bounds, &monitors).map(|monitor| monitor.id.clone())
+                }) {
+                    placement.monitor = monitor;
                 }
+            }
+            let WindowContent::Reader(reader) = &mut layout.content else {
+                continue;
             };
             match bridge::reader_from_state(&open.area.read(cx).dump(cx), reader) {
                 Ok(live) => *reader = live,
@@ -587,7 +656,7 @@ impl DockHost {
     }
 
     /// Saves a moment after the last change.
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn schedule_save(&mut self, cx: &mut Context<Self>) {
         let timer = cx.background_executor().timer(SAVE_DELAY);
         self.debounce = Some(cx.spawn(async move |host, cx| {
             timer.await;
@@ -711,8 +780,12 @@ impl DockHost {
                 drag::FLOATING_SIZE,
             )
         });
+        // The window goes where the tab was dropped, on whichever monitor
+        // that is.
+        let monitor = monitors::monitor_for(&bounds, &monitors(cx))
+            .map_or(home.monitor, |monitor| monitor.id.clone());
         let placement = WindowPlacement {
-            monitor: home.monitor,
+            monitor,
             bounds,
             state: WindowState::Normal,
         };
@@ -744,6 +817,30 @@ impl DockHost {
             Some(window) => self.attach_window(&window, cx),
             None => self.notice = Some(format!("{} is not floating", panel.as_str())),
         }
+    }
+
+    /// The reader window `window` was closed: the layout is saved with it
+    /// first, floating windows included, and the window closes. When it was
+    /// the last reader window, its floating windows close with it.
+    pub fn close_reader(&mut self, window: &WindowId, cx: &mut Context<Self>) {
+        self.flush(cx);
+        let others = self
+            .windows
+            .iter()
+            .any(|(id, open)| id != window && matches!(open.root, Root::Reader(_)));
+        let closing: Vec<WindowId> = if others {
+            vec![window.clone()]
+        } else {
+            self.windows.keys().cloned().collect()
+        };
+        for id in closing {
+            if let Some(open) = self.windows.remove(&id) {
+                let _ = open
+                    .handle
+                    .update(cx, |_, window, _| window.remove_window());
+            }
+        }
+        cx.notify();
     }
 
     /// Closes the floating window `window` and docks its panel back.
@@ -782,6 +879,12 @@ impl DockHost {
             return;
         }
         self.sync(cx);
+        // A panel shown on an auto-hide edge that is down comes up, rather
+        // than closing its dock unseen.
+        if self.current.layout.is_shown(panel) && self.hidden_on_its_edge(panel, cx) {
+            self.reveal(panel, cx);
+            return;
+        }
         let home = PanelKind::of(panel).map_or(Region::Left, PanelKind::home);
         match self.current.layout.toggle_panel(panel, home) {
             Ok(shown) => {
@@ -827,6 +930,20 @@ impl DockHost {
         }
     }
 
+    /// Whether `panel` is docked on an auto-hide edge that is down.
+    fn hidden_on_its_edge(&self, panel: &PanelId, cx: &App) -> bool {
+        let Some((window, Place::Region(region))) = self.current.layout.locate(panel) else {
+            return false;
+        };
+        let Some(edge) = region.side().map(DockSide::edge) else {
+            return false;
+        };
+        self.dock_window(window).is_some_and(|root| {
+            let chrome = root.read(cx).chrome();
+            chrome.auto_hides(edge) && !chrome.visible(edge)
+        })
+    }
+
     /// Brings the edge that docks `panel` up once, if it auto-hides.
     fn reveal(&self, panel: &PanelId, cx: &mut Context<Self>) {
         let Some((window, Place::Region(region))) = self.current.layout.locate(panel) else {
@@ -850,23 +967,12 @@ impl DockHost {
         });
     }
 
-    /// `F6` and `Shift+F6` in the window `from`: the keyboard goes to the
-    /// next or previous stop of the layout's focus order, in whichever
-    /// window it is, wrapping around.
+    /// `F6` and `Shift+F6` in the window `from`, outside its panels: the
+    /// keyboard goes to the next or previous stop of the layout's focus
+    /// order, in whichever window it is, wrapping around.
     pub fn cycle_focus(&mut self, from: &WindowId, direction: Direction, cx: &mut Context<Self>) {
         self.sync(cx);
         let order = self.current.layout.focus_order();
-        let Some(last) = order.len().checked_sub(1) else {
-            return;
-        };
-        let region = |target: &FocusTarget| {
-            RegionId::new(format!(
-                "{}/{}",
-                target.window.as_str(),
-                target.panel.as_str()
-            ))
-            .expect("a stop's name is never empty")
-        };
         let current = self.windows.get(from).and_then(|open| {
             let pool = &self.pool;
             open.handle
@@ -881,6 +987,43 @@ impl DockHost {
                 .ok()
                 .flatten()
         });
+        self.cycle(&order, current, direction, cx);
+    }
+
+    /// `F6` and `Shift+F6` that `panel` handed on: the keyboard goes to the
+    /// stop after or before it.
+    pub fn cycle_from_panel(
+        &mut self,
+        panel: &PanelId,
+        direction: Direction,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync(cx);
+        let order = self.current.layout.focus_order();
+        let current = order.iter().position(|target| &target.panel == panel);
+        self.cycle(&order, current, direction, cx);
+    }
+
+    /// Moves the keyboard from the stop `current` of `order`, or onto an end
+    /// of it when no stop has the keyboard.
+    fn cycle(
+        &mut self,
+        order: &[FocusTarget],
+        current: Option<usize>,
+        direction: Direction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(last) = order.len().checked_sub(1) else {
+            return;
+        };
+        let region = |target: &FocusTarget| {
+            RegionId::new(format!(
+                "{}/{}",
+                target.window.as_str(),
+                target.panel.as_str()
+            ))
+            .expect("a stop's name is never empty")
+        };
         let next = match current {
             Some(current) => {
                 let mut ring = FocusRing::new(
@@ -913,12 +1056,12 @@ impl DockHost {
                 Direction::Backward => last,
             },
         };
-        self.focus_target(&order[next], cx);
+        self.focus_target(&order[next], direction, cx);
     }
 
     /// Gives `target` the keyboard, raising its window and bringing an
     /// auto-hide edge up.
-    fn focus_target(&self, target: &FocusTarget, cx: &mut Context<Self>) {
+    fn focus_target(&self, target: &FocusTarget, direction: Direction, cx: &mut Context<Self>) {
         let (Some(open), Some(panel)) = (
             self.windows.get(&target.window),
             self.pool.get(&target.panel),
@@ -934,6 +1077,10 @@ impl DockHost {
             Root::Reader(root) => Some(root.clone()),
             Root::Float => None,
         };
+        let enter = self
+            .enter_hook
+            .clone()
+            .filter(|_| target.panel == PanelKind::Viewer.id());
         let _ = open.handle.update(cx, |_, window, cx| {
             if let (Some(edge), Some(root)) = (edge, root) {
                 root.update(cx, |root, cx| {
@@ -943,7 +1090,10 @@ impl DockHost {
                 });
             }
             window.activate_window();
-            focus.focus(window, cx);
+            match enter {
+                Some(enter) => enter(direction, window, cx),
+                None => focus.focus(window, cx),
+            }
         });
     }
 }

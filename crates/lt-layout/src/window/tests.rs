@@ -710,6 +710,25 @@ fn the_focus_order_visits_content_open_docks_auto_hide_docks_then_floats() {
         layout.focus_order()[1],
         target("main", Place::Region(Region::Left), "bookshelf")
     );
+    // Every tab group of a split is a stop, in document order.
+    main_reader_mut(&mut layout)
+        .docks
+        .get_mut(&DockSide::Left)
+        .unwrap()
+        .tree = DockTree::split(
+        Axis::Vertical,
+        [
+            DockTree::tabs([panel("bookshelf")]),
+            DockTree::tabs([panel("page-list")]),
+        ],
+    );
+    assert_eq!(
+        layout.focus_order()[1..3],
+        [
+            target("main", Place::Region(Region::Left), "bookshelf"),
+            target("main", Place::Region(Region::Left), "page-list"),
+        ]
+    );
 }
 
 #[test]

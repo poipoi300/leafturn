@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
-    Bounds, Element as _, IntoElement as _, Keystroke, Modifiers, MouseButton, Point, ScrollDelta,
-    ScrollEvent, TestApp, TestAppWindow, WindowBounds, WindowOptions, point, size,
+    Bounds, Element as _, Keystroke, Modifiers, MouseButton, Point, ScrollDelta, ScrollEvent,
+    TestApp, TestAppWindow, WindowBounds, WindowOptions, point, size,
 };
 use lt_command::{ReaderState, WindowState};
 use lt_core::{
@@ -1553,17 +1553,17 @@ fn the_slider_hides_in_auto_hide_mode_which_follows_fullscreen() {
     assert!(!shown(&mut window));
 
     // A host's word wins over fullscreen, until it gives it up.
-    window.update(|view, window, cx| view.set_auto_hide_mode(Some(false), window, cx));
+    window.update(|view, _, cx| view.set_auto_hide_mode(Some(false), cx));
     assert!(!overlaid(&mut window));
     window.draw();
     assert!(shown(&mut window));
-    window.update(|view, window, cx| view.set_auto_hide_mode(Some(false), window, cx));
-    window.update(|view, window, cx| view.set_auto_hide_mode(None, window, cx));
+    window.update(|view, _, cx| view.set_auto_hide_mode(Some(false), cx));
+    window.update(|view, _, cx| view.set_auto_hide_mode(None, cx));
     assert!(overlaid(&mut window));
     window.update(|_, window, _| window.toggle_fullscreen());
     app.run_until_parked();
     assert!(!overlaid(&mut window));
-    window.update(|view, window, cx| view.set_auto_hide_mode(Some(true), window, cx));
+    window.update(|view, _, cx| view.set_auto_hide_mode(Some(true), cx));
     assert!(overlaid(&mut window));
 
     // With the setting off, auto-hide mode leaves the slider docked; with
@@ -1650,4 +1650,83 @@ fn the_filmstrip_lies_over_the_page_with_an_overlaid_slider() {
         assert!(!view.slider_shown(window));
         assert!(!view.filmstrip_shown(window));
     });
+}
+
+#[test]
+fn the_overlaid_bar_keeps_clicks_and_the_wheel_from_the_page_under_it() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, PAGES, BookSetting::default(), false, hiding());
+    let height = bottom(&mut window);
+    window.update(|view, window, cx| view.page_slider.focus.focus(window, cx));
+    window.draw();
+    assert!(shown(&mut window));
+    // A click on the bar beside its track leaves the keyboard on the track:
+    // the page under the bar never sees it.
+    let width = window.update(|_, window, _| f32::from(window.viewport_size().width));
+    let beside = point(px(width - 4.0), px(height - HEIGHT / 2.0));
+    press(&mut window, beside);
+    window.update(|view, window, _| {
+        assert!(view.page_slider.focus.is_focused(window));
+        assert!(!view.focus.is_focused(window));
+    });
+    // A notch down over the bar turns one page.
+    wheel_over(&mut window, beside, -1.0);
+    window.read(|view, _| assert_eq!(indices(view), [1]));
+}
+
+#[test]
+fn a_key_press_keeps_the_overlaid_slider_up() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, PAGES, BookSetting::default(), false, hiding());
+    let height = bottom(&mut window);
+    let edge = at_height(&mut window, height - 1.0);
+    window.simulate_mouse_move(edge);
+    window.draw();
+    assert!(shown(&mut window));
+    let page = at_height(&mut window, height / 2.0);
+    window.simulate_mouse_move(page);
+    window.draw();
+    // Typing just before the hide delay runs out starts it again.
+    app.advance_clock(HIDE_DELAY * 4 / 5);
+    window.simulate_keystroke("x");
+    app.advance_clock(HIDE_DELAY / 2);
+    assert!(shown(&mut window));
+    app.advance_clock(HIDE_DELAY);
+    assert!(!shown(&mut window));
+}
+
+#[test]
+fn a_bar_that_hides_forgets_the_pointer_that_was_over_it() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, PAGES, BookSetting::default(), false, hiding());
+    let height = bottom(&mut window);
+    let edge = at_height(&mut window, height - 1.0);
+    window.simulate_mouse_move(edge);
+    window.draw();
+    let over_bar = at_height(&mut window, height - HEIGHT + 1.0);
+    window.simulate_mouse_move(over_bar);
+    window.draw();
+    window.read(|view, _| assert!(view.page_slider.hovered));
+    // The pointer leaves the window straight from the bar, and the bar goes.
+    window.simulate_event(gpui_kit::MouseExitEvent {
+        position: over_bar,
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    });
+    // Hovers the bar never got to clear, as when it goes from under a
+    // pointer that does not move.
+    window.update(|view, _, _| {
+        view.page_slider.hovered = true;
+        view.filmstrip.hovered = true;
+    });
+    app.advance_clock(HIDE_DELAY * 2);
+    window.draw();
+    assert!(!shown(&mut window));
+    window.read(|view, _| assert!(!view.page_slider.hovered && !view.filmstrip.hovered));
+    // Back over the page, nothing brings it up.
+    let page = at_height(&mut window, height / 2.0);
+    window.simulate_mouse_move(page);
+    window.draw();
+    app.advance_clock(HIDE_DELAY);
+    assert!(!shown(&mut window));
 }

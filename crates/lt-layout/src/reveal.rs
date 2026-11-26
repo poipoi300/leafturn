@@ -471,6 +471,10 @@ impl EdgeReveal {
     }
 
     /// `UpdateVisibility`: turn the three reasons to stay visible into a target.
+    ///
+    /// NeeView waits the show delay whenever the pointer is over the edge,
+    /// even when a lock or focus would show it at once; here a reason to show
+    /// now wins, so focus entering a hovered edge never waits for it.
     fn update(&mut self, now: Duration, immediately: bool, force: bool) {
         let overwrite = if force {
             Overwrite::Force
@@ -478,10 +482,10 @@ impl EdgeReveal {
             Overwrite::Shorten
         };
         if self.can_show() {
-            let delay = if self.can_show_after_delay() {
-                self.config.show_delay()
-            } else {
+            let delay = if self.can_show_now() {
                 Duration::ZERO
+            } else {
+                self.config.show_delay()
             };
             self.visibility.set(now, true, delay, overwrite);
         } else {
@@ -610,6 +614,28 @@ mod tests {
         assert_eq!(edge.tick(ms(349)), None);
         assert_eq!(edge.tick(ms(350)), Some(true));
         assert_eq!(edge.next_wakeup(), None);
+    }
+
+    #[test]
+    fn a_lock_or_focus_shows_a_hovered_edge_without_the_show_delay() {
+        let config = RevealConfig {
+            show_delay_secs: 0.25,
+            ..RevealConfig::default()
+        };
+        let mut edge = EdgeReveal::new(Edge::Left, config, true);
+        edge.pointer(ms(100), &at(5.0, 5.0));
+        assert!(!edge.is_visible());
+        let focused = FocusObservation {
+            logical_within: true,
+            logical_text_input: true,
+            ..FocusObservation::default()
+        };
+        assert_eq!(edge.focus(ms(110), focused), Some(true));
+        assert_eq!(edge.next_wakeup(), None);
+
+        let mut edge = EdgeReveal::new(Edge::Left, config, true);
+        edge.pointer(ms(100), &at(5.0, 5.0));
+        assert_eq!(edge.set_locked(ms(120), true), Some(true));
     }
 
     #[test]

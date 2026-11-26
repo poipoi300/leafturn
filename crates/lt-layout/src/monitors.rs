@@ -106,6 +106,7 @@ impl WindowState {
 
 /// Where a window was when the layout was saved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowPlacement {
     /// The monitor the window was on.
     pub monitor: MonitorId,
@@ -161,6 +162,23 @@ pub enum RestoreError {
     /// The saved window bounds are empty or not finite.
     #[error("the saved window bounds are unusable")]
     InvalidSavedBounds,
+}
+
+/// The connected monitor that shows most of a window at `bounds`, for
+/// remembering where the window is; `None` when no monitor shows any of it.
+/// Monitors showing as much of it as each other go by name.
+pub fn monitor_for<'a>(bounds: &Rect, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
+    monitors
+        .iter()
+        .filter_map(|monitor| {
+            let shared = bounds.intersection(&monitor.bounds)?;
+            Some((shared.size.width * shared.size.height, monitor))
+        })
+        .max_by(|(area, monitor), (other_area, other)| {
+            area.total_cmp(other_area)
+                .then_with(|| other.id.cmp(&monitor.id))
+        })
+        .map(|(_, monitor)| monitor)
 }
 
 /// Choose where to open a window saved at `saved`.
@@ -426,5 +444,26 @@ mod tests {
         assert_eq!(MonitorId::new(""), Err(EmptyMonitorId));
         assert!(EmptyMonitorId.to_string().contains("empty"));
         assert_eq!(MonitorId::new("HEADLESS-2").unwrap().as_str(), "HEADLESS-2");
+    }
+
+    #[test]
+    fn a_window_belongs_to_the_monitor_that_shows_most_of_it() {
+        let monitor = |name: &str, x: f32| Monitor {
+            id: MonitorId::new(name).unwrap(),
+            bounds: Rect::new(Point::new(x, 0.0), Size::new(1920.0, 1080.0)),
+            scale: 1.0,
+            primary: x == 0.0,
+        };
+        let monitors = [monitor("DP-2", 1920.0), monitor("DP-1", 0.0)];
+        let at = |x: f32| Rect::new(Point::new(x, 100.0), Size::new(400.0, 300.0));
+        let name = |bounds: Rect| monitor_for(&bounds, &monitors).map(|m| m.id.as_str().to_owned());
+        assert_eq!(name(at(2_000.0)).as_deref(), Some("DP-2"));
+        assert_eq!(name(at(100.0)).as_deref(), Some("DP-1"));
+        // Straddling the seam, the larger share wins, and an even split goes
+        // by name.
+        assert_eq!(name(at(1_800.0)).as_deref(), Some("DP-2"));
+        assert_eq!(name(at(1_600.0)).as_deref(), Some("DP-1"));
+        assert_eq!(name(at(1_720.0)).as_deref(), Some("DP-1"));
+        assert_eq!(name(at(9_000.0)), None);
     }
 }

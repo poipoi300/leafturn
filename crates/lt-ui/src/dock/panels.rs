@@ -8,8 +8,8 @@
 
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
     component::{
         button::Button,
         dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState},
@@ -61,6 +61,15 @@ impl DockPanel {
     /// Whether the panel is in a floating window.
     pub fn is_floating(&self) -> bool {
         self.floating
+    }
+
+    /// Shows `main` in the page view panel, with `focus` taking the keyboard
+    /// for it.
+    pub(super) fn set_main(&mut self, main: AnyView, focus: FocusHandle, cx: &mut Context<Self>) {
+        if self.kind == PanelKind::Viewer {
+            self.main = Some((main, focus));
+            cx.notify();
+        }
     }
 
     /// The host moved the panel into or out of a floating window: its
@@ -259,6 +268,22 @@ impl Render for DockPanel {
         } else {
             root.track_focus(&self.focus)
         };
-        root.child(body)
+        // `F6` from anywhere inside the panel, the page view's included once
+        // it hands the key on, moves to the next panel.
+        let (host, id) = (self.host.clone(), self.id.clone());
+        root.on_key_down(move |event: &KeyDownEvent, _, cx| {
+            let Some(direction) = super::windows::f6_direction(event) else {
+                return;
+            };
+            cx.stop_propagation();
+            if event.is_held {
+                return;
+            }
+            let panel = id.clone();
+            super::windows::defer_host(&host, cx, move |host, cx| {
+                host.cycle_from_panel(&panel, direction, cx);
+            });
+        })
+        .child(body)
     }
 }
