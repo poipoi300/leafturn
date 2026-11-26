@@ -12,6 +12,7 @@ png = "0.18.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 lt-codec-worker = { path = "../../workers/lt-codec-worker", version = "0.1.0" }
 lt-fault = { path = "../lt-fault", version = "0.1.0" }
+lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
 lt-png = { path = "../lt-png", version = "0.1.0" }
 
 [build-dependencies]

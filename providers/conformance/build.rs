@@ -1,11 +1,13 @@
-//! Builds the first-party guests for `wasm32-unknown-unknown` and wraps each
-//! core module as a component, the way Wasmtime's own test programs do.
+//! Builds the first-party guests and the SDK's starter plugin for
+//! `wasm32-unknown-unknown` and wraps each core module as a component, the
+//! way Wasmtime's own test programs do.
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const GUESTS: [&str; 2] = ["lt-png-guest", "lt-fault-guest"];
+const STARTER: &str = "sdk/starter-wasm-plugin";
 const TARGET: &str = "wasm32-unknown-unknown";
 
 /// Variables through which a coverage or lint run would leak host-only
@@ -31,6 +33,10 @@ fn main() {
         "providers/lt-png-guest",
         "providers/lt-fault",
         "providers/lt-fault-guest",
+        "sdk/wit",
+        "sdk/starter-wasm-plugin/Cargo.toml",
+        "sdk/starter-wasm-plugin/Cargo.lock",
+        "sdk/starter-wasm-plugin/src",
         "Cargo.lock",
     ] {
         println!(
@@ -43,9 +49,8 @@ fn main() {
     for guest in GUESTS {
         // The guests are rlibs so a native workspace build never links them;
         // only this wasm32 build asks for the cdylib a component needs.
-        let mut cargo = Command::new(env::var_os("CARGO").expect("set by cargo"));
+        let mut cargo = cargo(&workspace);
         cargo
-            .current_dir(&workspace)
             .args([
                 "rustc",
                 "--locked",
@@ -59,33 +64,60 @@ fn main() {
             ])
             .arg("--target-dir")
             .arg(&target_dir);
-        for name in HOST_ONLY {
-            cargo.env_remove(name);
-        }
-        for (name, _) in env::vars_os() {
-            if name.to_str().is_some_and(host_only) {
-                cargo.env_remove(name);
-            }
-        }
-        // cargo-llvm-cov instruments through its own rustc wrapper; a guest
-        // build must not run through it.
-        if env::var_os("__CARGO_LLVM_COV_RUSTC_WRAPPER").is_some() {
-            cargo.env_remove("RUSTC_WRAPPER");
-        }
-        let status = cargo.status().expect("cargo runs");
-        assert!(
-            status.success(),
-            "building {guest} failed; is the {TARGET} target installed?"
-        );
+        build(cargo, guest);
     }
-    for guest in GUESTS {
-        let name = guest.replace('-', "_");
+    // The SDK starter is a project of its own, as a third party's plugin
+    // is: it builds from its own manifest and lockfile, against the WIT the
+    // SDK ships, with nothing from this workspace.
+    let starter = workspace.join(STARTER);
+    let mut cargo = cargo(&starter);
+    cargo
+        .args(["build", "--locked", "--release", "--target", TARGET])
+        .arg("--manifest-path")
+        .arg(starter.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir);
+    build(cargo, STARTER);
+    for name in GUESTS
+        .iter()
+        .map(|guest| guest.replace('-', "_"))
+        .chain(["starter_wasm_plugin".to_owned()])
+    {
         let core = target_dir
             .join(TARGET)
             .join("release")
             .join(format!("{name}.wasm"));
         componentize(&core, &out.join(format!("{name}.component.wasm")));
     }
+}
+
+/// A nested cargo run in `dir` without the outer build's host-only
+/// settings.
+fn cargo(dir: &Path) -> Command {
+    let mut cargo = Command::new(env::var_os("CARGO").expect("set by cargo"));
+    cargo.current_dir(dir);
+    for name in HOST_ONLY {
+        cargo.env_remove(name);
+    }
+    for (name, _) in env::vars_os() {
+        if name.to_str().is_some_and(host_only) {
+            cargo.env_remove(name);
+        }
+    }
+    // cargo-llvm-cov instruments through its own rustc wrapper; a guest
+    // build must not run through it.
+    if env::var_os("__CARGO_LLVM_COV_RUSTC_WRAPPER").is_some() {
+        cargo.env_remove("RUSTC_WRAPPER");
+    }
+    cargo
+}
+
+fn build(mut cargo: Command, what: &str) {
+    let status = cargo.status().expect("cargo runs");
+    assert!(
+        status.success(),
+        "building {what} failed; is the {TARGET} target installed?"
+    );
 }
 
 /// Per-target rustflags and cargo-llvm-cov's wrapper settings.
