@@ -339,21 +339,26 @@ struct Resident<K, V> {
     background: bool,
     /// Its content changed. A lease may still read it; nothing new may.
     stale: bool,
-    /// The demand generations that asked for it, at most one per owner. Its
-    /// last reading distance beyond the view, with one of them current, makes
-    /// it a forecast: the next spread a reader expects. Once every one is
-    /// superseded, it is what a reader left behind, and goes before any
-    /// forecast, however speculative.
-    wanted: Vec<Subscriber>,
+    /// The demand generations that asked for it, at most one per owner, each
+    /// with the reading distance it asked at. A current one that asked from
+    /// beyond the view makes it a forecast: the next spread a reader expects.
+    /// Once every one is superseded, it is what a reader left behind, and
+    /// goes before any forecast, however speculative.
+    wanted: Vec<(Subscriber, u8)>,
 }
 
 impl<K, V> Resident<K, V> {
+    /// Eviction order among residents alike in staleness and forecast.
+    /// Speculative detail goes before speculative preview: a turn that finds
+    /// its preview missing shows nothing until it decodes again, and one that
+    /// finds only its detail missing shows the preview meanwhile.
     fn tier(&self) -> u8 {
         match (self.protected, self.speculative, self.detail) {
-            (true, _, _) => 3,
-            (_, true, _) => 0,
-            (_, _, true) => 1,
-            _ => 2,
+            (true, _, _) => 4,
+            (false, true, true) => 0,
+            (false, true, false) => 1,
+            (false, false, true) => 2,
+            (false, false, false) => 3,
         }
     }
 }
@@ -527,6 +532,8 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 let entry = &mut self.cache[row];
                 entry.stale = true;
                 entry.protected = false;
+                // Nobody may ask for it again, so nobody forecasts it.
+                entry.wanted.clear();
                 row += 1;
             }
         }
@@ -698,10 +705,10 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             let now = self.next_serial();
             let epochs = &self.epochs;
             let entry = &mut self.cache[row];
-            entry.wanted.retain(|id| {
+            entry.wanted.retain(|(id, _)| {
                 id.owner != subscriber.owner && epochs.get(&id.owner) == Some(&id.epoch)
             });
-            entry.wanted.push(subscriber);
+            entry.wanted.push((subscriber, demand.distance));
             if demand.group.foreground() && !entry.background {
                 if entry.speculative {
                     self.speculative_resident -= entry.bytes;
@@ -1068,8 +1075,12 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             return None;
         }
         let job = self.remove_job(row);
-        let subscribers: Vec<Subscriber> =
-            job.subscribers.iter().map(|interest| interest.id).collect();
+        let wanted: Vec<(Subscriber, u8)> = job
+            .subscribers
+            .iter()
+            .map(|interest| (interest.id, interest.demand.distance))
+            .collect();
+        let subscribers: Vec<Subscriber> = wanted.iter().map(|&(id, _)| id).collect();
         let demand = job
             .subscribers
             .iter()
@@ -1125,7 +1136,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     protected: false,
                     background,
                     stale: false,
-                    wanted: subscribers.clone(),
+                    wanted,
                 });
                 value
             });
@@ -1365,12 +1376,21 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         (total_short, output_short, prefetch_short)
     }
 
-    /// Whether a current demand generation forecasts it: asked for it ahead
-    /// of need, at a reading distance beyond the view. A page on screen is
-    /// kept by its lease instead, and a tile client never changes generation,
-    /// so neither marks what it once asked for as still to come.
-    fn is_forecast(&self, entry: &Resident<K, V>) -> bool {
-        entry.distance > 0 && entry.wanted.iter().any(|&id| self.is_current(id))
+    /// The nearest reading distance beyond the view at which a current demand
+    /// generation asked for it ahead of need, if one did: its forecast. A
+    /// page on screen is kept by its lease instead, a tile client never
+    /// changes generation and asks from distance 0, and a stale page cannot
+    /// be asked for again, so none of them is forecast.
+    fn forecast(&self, entry: &Resident<K, V>) -> Option<u8> {
+        if entry.stale {
+            return None;
+        }
+        entry
+            .wanted
+            .iter()
+            .filter(|&&(id, distance)| distance > 0 && self.is_current(id))
+            .map(|&(_, distance)| distance)
+            .min()
     }
 
     /// Whether eviction may take `entry` to admit work. `speculation` is the
@@ -1384,7 +1404,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             // Speculation never displaces a forecast at least as near as its
             // own: a farther spread must not evict the next one.
             && speculation.is_none_or(|distance| {
-                entry.distance > distance || !self.is_forecast(entry)
+                self.forecast(entry).is_none_or(|forecast| forecast > distance)
             })
     }
 
@@ -1430,17 +1450,17 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 .iter()
                 .enumerate()
                 .filter_map(|(row, entry)| {
-                    let forecast = self.is_forecast(entry);
+                    let forecast = self.forecast(entry);
                     (self.evictable(entry, speculation, keep)
                         && (reclaimed_prefetch >= prefetch_short || entry.speculative)
-                        && (short || !forecast))
-                        .then_some((row, entry, forecast))
+                        && (short || forecast.is_none()))
+                    .then_some((row, entry, forecast))
                 })
                 .min_by_key(|(_, entry, forecast)| {
                     (
                         !entry.stale,
-                        *forecast,
-                        forecast.then_some(Reverse(entry.distance)),
+                        forecast.is_some(),
+                        forecast.map(Reverse),
                         entry.tier(),
                         Reverse(entry.distance),
                         entry.touched,

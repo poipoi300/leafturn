@@ -14,15 +14,24 @@ use lt_core::{
     locator::{DecodeMember, FileStamp, RootLocator},
     read_guard::ReadGuard,
 };
-use lt_sched::still::{Bytes, Device, Limits, Work};
+use lt_sched::still::{Bytes, Device, Group, Limits, Work};
 
 use super::{
-    decode::{DecodeJob, DecodeKey, DecodeOutput, DetailHint},
+    decode::{DecodeCredit, DecodeJob, DecodeKey, DecodeOutput, DetailHint},
     tests::{indices, picture},
     *,
 };
 
 const MIB: u64 = 1 << 20;
+
+/// What a page's preview says of its full-resolution decode.
+const HINT: DetailHint = DetailHint {
+    input: 4 * MIB,
+    oriented_size: (48, 64),
+    frame_bytes: 24 * MIB,
+    peak_output: 32 * MIB,
+    scratch: 24 * MIB,
+};
 
 /// A read the test holds until it opens the gate, on a real thread of its
 /// own as a guarded read is, so a turn can arrive while it is in flight.
@@ -69,17 +78,22 @@ impl ReadGuard for Gate {
 }
 
 type Decodes = Arc<Mutex<Vec<(usize, Quality)>>>;
+type Jobs = Arc<Mutex<Vec<(usize, Quality, DecodeUrgency)>>>;
 
 #[derive(Default)]
 struct SpreadBook {
     decodes: Decodes,
-    /// A page whose detail read waits at the gate.
-    gate: Option<(usize, Arc<Gate>)>,
+    /// Every job the reader asked the book for.
+    jobs: Jobs,
+    /// A page raster whose read waits at the gate.
+    gate: Option<(usize, Quality, Arc<Gate>)>,
+    /// What finishing the listing moves the anchor to.
+    listing: Option<(NonZeroUsize, usize)>,
 }
 
 impl ScheduledBook for SpreadBook {
     fn finish_listing(&mut self, _: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
-        Ok(None)
+        Ok(self.listing.take())
     }
 
     fn job(
@@ -87,9 +101,10 @@ impl ScheduledBook for SpreadBook {
         index: usize,
         quality: Quality,
         _: Option<DetailHint>,
-        _: DecodeUrgency,
+        urgency: DecodeUrgency,
         _: Limits,
     ) -> Result<DecodeJob, String> {
+        self.jobs.lock().unwrap().push((index, quality, urgency));
         // A 1024-square preview, and a pyramid of about 30.9 MiB that peaks
         // near 32 MiB while the full decode builds it.
         let (bytes, kept, size) = match quality {
@@ -99,8 +114,8 @@ impl ScheduledBook for SpreadBook {
         let gate = self
             .gate
             .as_ref()
-            .filter(|(page, _)| *page == index && quality == Quality::Detail)
-            .map(|(_, gate)| Arc::clone(gate));
+            .filter(|(page, raster, _)| *page == index && *raster == quality)
+            .map(|(.., gate)| Arc::clone(gate));
         let decodes = Arc::clone(&self.decodes);
         Ok(DecodeJob {
             key: DecodeKey {
@@ -135,13 +150,7 @@ impl ScheduledBook for SpreadBook {
                         page: picture(index, size.0, size.1),
                         bytes: kept,
                         display_size: (24.0, 32.0),
-                        detail: (quality == Quality::Preview).then_some(DetailHint {
-                            input: 4 * MIB,
-                            oriented_size: (48, 64),
-                            frame_bytes: 24 * MIB,
-                            peak_output: 32 * MIB,
-                            scratch: 24 * MIB,
-                        }),
+                        detail: (quality == Quality::Preview).then_some(HINT),
                     })
                 }),
                 service: u32::from(quality == Quality::Detail),
@@ -195,6 +204,15 @@ fn count(decodes: &Decodes, entry: (usize, Quality)) -> usize {
         .count()
 }
 
+/// How often the reader asked for page detail with `urgency`.
+fn asked(jobs: &Jobs, index: usize, urgency: DecodeUrgency) -> usize {
+    jobs.lock()
+        .unwrap()
+        .iter()
+        .filter(|&&job| job == (index, Quality::Detail, urgency))
+        .count()
+}
+
 /// Whether page `index` is on screen with its detail pixels.
 fn sharp(window: &mut TestAppWindow<ReaderView>, index: usize) -> bool {
     window.read(|view, cx| {
@@ -209,13 +227,15 @@ fn sharp(window: &mut TestAppWindow<ReaderView>, index: usize) -> bool {
 fn sequential_spread_turns_decode_each_detail_once_under_the_default_budget() {
     const SPREADS: usize = 12;
     let decodes = Decodes::default();
+    let jobs = Jobs::default();
     let mut app = TestApp::new();
     let mut window = open(
         &mut app,
         SPREADS * 2,
         SpreadBook {
             decodes: Arc::clone(&decodes),
-            gate: None,
+            jobs: Arc::clone(&jobs),
+            ..SpreadBook::default()
         },
     );
     window.read(|view, _| assert_eq!(indices(view), [1, 0]));
@@ -236,19 +256,27 @@ fn sequential_spread_turns_decode_each_detail_once_under_the_default_budget() {
             "page {page} detail"
         );
     }
+    // Past the first spread, each turn's detail came with it: refinement
+    // took the pixels the turn carried instead of asking for them again.
+    for page in 2..SPREADS * 2 {
+        assert_eq!(asked(&jobs, page, DecodeUrgency::Visible), 0, "page {page}");
+    }
 }
 
 #[test]
 fn a_turn_promotes_the_next_spreads_running_detail_instead_of_restarting_it() {
     let gate = Gate::shut();
     let decodes = Decodes::default();
+    let jobs = Jobs::default();
     let mut app = TestApp::new();
     let mut window = open(
         &mut app,
         6,
         SpreadBook {
             decodes: Arc::clone(&decodes),
-            gate: Some((2, Arc::clone(&gate))),
+            jobs: Arc::clone(&jobs),
+            gate: Some((2, Quality::Detail, Arc::clone(&gate))),
+            ..SpreadBook::default()
         },
     );
     // The forecast decodes the next spread, and page 2's detail is mid-read
@@ -261,4 +289,141 @@ fn a_turn_promotes_the_next_spreads_running_detail_instead_of_restarting_it() {
     settle(&mut app, || sharp(&mut window, 2));
     assert_eq!(gate.starts(), 1, "the turn restarted the detail decode");
     assert_eq!(count(&decodes, (2, Quality::Detail)), 1);
+    // Refinement awaited the carried decode rather than asking again.
+    for page in [2, 3] {
+        assert_eq!(asked(&jobs, page, DecodeUrgency::Visible), 0, "page {page}");
+    }
+}
+
+#[test]
+fn turning_back_carries_only_the_detail_the_reader_prefetched() {
+    let jobs = Jobs::default();
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        8,
+        SpreadBook {
+            jobs: Arc::clone(&jobs),
+            ..SpreadBook::default()
+        },
+    );
+    window.simulate_keystrokes("pagedown pagedown");
+    window.read(|view, _| assert_eq!(indices(view), [5, 4]));
+    // The spread behind was forecast for its previews only. Turning back
+    // onto it carries no detail; refinement asks for the detail it shows.
+    jobs.lock().unwrap().clear();
+    window.simulate_keystroke("pageup");
+    window.read(|view, _| assert_eq!(indices(view), [3, 2]));
+    for page in [2, 3] {
+        assert!(sharp(&mut window, page), "page {page} has no detail");
+        assert_eq!(
+            asked(&jobs, page, DecodeUrgency::Prefetch),
+            0,
+            "page {page}"
+        );
+        assert_eq!(asked(&jobs, page, DecodeUrgency::Visible), 1, "page {page}");
+    }
+    // Reading on backwards, the spread ahead is the next one again, and a
+    // turn onto it carries the detail its forecast asked for.
+    settle(&mut app, || {
+        [0, 1]
+            .iter()
+            .all(|&page| asked(&jobs, page, DecodeUrgency::Prefetch) == 1)
+    });
+    jobs.lock().unwrap().clear();
+    window.simulate_keystroke("pageup");
+    window.read(|view, _| assert_eq!(indices(view), [1, 0]));
+    for page in [0, 1] {
+        assert!(sharp(&mut window, page), "page {page} has no detail");
+        assert_eq!(
+            asked(&jobs, page, DecodeUrgency::Prefetch),
+            1,
+            "page {page}"
+        );
+        assert_eq!(asked(&jobs, page, DecodeUrgency::Visible), 0, "page {page}");
+    }
+}
+
+#[test]
+fn a_listing_that_moves_ordinals_forgets_the_detail_it_prefetched() {
+    let gate = Gate::shut();
+    let decodes = Decodes::default();
+    let jobs = Jobs::default();
+    let mut app = TestApp::new();
+    let mut window = open(
+        &mut app,
+        6,
+        SpreadBook {
+            decodes: Arc::clone(&decodes),
+            jobs: Arc::clone(&jobs),
+            gate: Some((0, Quality::Preview, Arc::clone(&gate))),
+            listing: Some((6.try_into().unwrap(), 2)),
+        },
+    );
+    // The first frame waits on its preview while the forecast decodes the
+    // next spread's detail.
+    settle(&mut app, || {
+        [2, 3]
+            .iter()
+            .all(|&page| count(&decodes, (page, Quality::Detail)) == 1)
+    });
+    // The finished listing puts the anchor on what were those pages. Under
+    // the new order they are other pages, so nothing is carried onto them.
+    gate.open();
+    settle(&mut app, || sharp(&mut window, 2) && sharp(&mut window, 3));
+    window.read(|view, _| assert_eq!(indices(view), [3, 2]));
+    for page in [2, 3] {
+        assert_eq!(
+            asked(&jobs, page, DecodeUrgency::Prefetch),
+            1,
+            "page {page}"
+        );
+        assert_eq!(asked(&jobs, page, DecodeUrgency::Visible), 1, "page {page}");
+    }
+}
+
+#[test]
+fn a_carried_detail_waits_for_every_preview_of_its_frame() {
+    let book = SpreadBook::default();
+    let previews: Vec<DecodeKey> = [2, 3]
+        .iter()
+        .map(|&page| {
+            book.job(
+                page,
+                Quality::Preview,
+                None,
+                DecodeUrgency::Visible,
+                Limits::default(),
+            )
+            .unwrap()
+            .key
+        })
+        .collect();
+    let fetch =
+        scheduled::carried_detail(&book, Limits::default(), 2, HINT, &previews, Duration::ZERO)
+            .unwrap();
+    assert_eq!(fetch.job.key.quality, Quality::Detail);
+    assert_eq!(fetch.demand.group, Group::VisibleRefinement);
+    assert_eq!(fetch.demand.distance, 0);
+    assert_eq!(fetch.demand.after, previews);
+}
+
+#[test]
+fn a_prefetch_retry_keeps_the_distance_it_was_forecast_from() {
+    let fetch = scheduled::prefetch_retry(
+        &SpreadBook::default(),
+        Limits::default(),
+        scheduled::Predicted {
+            index: 4,
+            distance: 3,
+        },
+        DecodeCredit {
+            input: 8 * MIB,
+            scratch: None,
+        },
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(fetch.demand.group, Group::Imminent);
+    assert_eq!(fetch.demand.distance, 3);
 }

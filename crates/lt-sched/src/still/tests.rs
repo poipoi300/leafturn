@@ -1567,34 +1567,56 @@ fn sequential_spread_turns_stay_within_the_low_memory_budget() {
     }
 }
 
+/// Asks for `key`, whose decode keeps `bytes`, at a reading `distance`.
+fn ask_for(
+    table: &mut Table,
+    id: Subscriber,
+    (key, group, distance, bytes): (u32, Group, u8, u64),
+    after: Vec<u32>,
+) -> Subscription<u32> {
+    table.subscribe(
+        id,
+        key,
+        Demand {
+            group,
+            deadline: Duration::ZERO,
+            earliest: Duration::ZERO,
+            after,
+            distance,
+        },
+        Work {
+            data: key,
+            device: Device::Local(1),
+            service: 0,
+            cpu: 1,
+            bytes: Bytes {
+                input: 0,
+                scratch: 0,
+                output: bytes,
+            },
+        },
+    )
+}
+
+/// Asks for one result and makes it resident.
+fn make_resident(table: &mut Table, id: Subscriber, row: (u32, Group, u8, u64), after: Vec<u32>) {
+    ask_for(table, id, row, after);
+    let work = table.dispatch(Duration::ZERO).unwrap();
+    table.complete(work.attempt, Duration::ZERO, Some((row.0, row.3)));
+}
+
 /// Fills a table with resident results: `(key, group, distance, bytes)`.
 fn fill(table: &mut Table, id: Subscriber, rows: &[(u32, Group, u8, u64)]) {
-    for &(key, group, distance, bytes) in rows {
-        table.subscribe(
-            id,
-            key,
-            Demand {
-                group,
-                deadline: Duration::ZERO,
-                earliest: Duration::ZERO,
-                after: vec![],
-                distance,
-            },
-            Work {
-                data: key,
-                device: Device::Local(1),
-                service: 0,
-                cpu: 1,
-                bytes: Bytes {
-                    input: 0,
-                    scratch: 0,
-                    output: bytes,
-                },
-            },
-        );
-        let work = table.dispatch(Duration::ZERO).unwrap();
-        table.complete(work.attempt, Duration::ZERO, Some((key, bytes)));
+    for &row in rows {
+        make_resident(table, id, row, vec![]);
     }
+}
+
+/// Whether speculative work at `distance`, keeping `bytes`, finds room to
+/// start.
+fn speculation_starts(table: &mut Table, id: Subscriber, distance: u8, bytes: u64) -> bool {
+    ask_for(table, id, (99, Group::Imminent, distance, bytes), vec![]);
+    table.dispatch(Duration::ZERO).is_some()
 }
 
 #[test]
@@ -1682,4 +1704,96 @@ fn speculation_never_displaces_a_forecast_as_near_as_its_own() {
     assert!(table.is_resident(&1) && !table.is_resident(&2));
     table.complete(next.attempt, Duration::ZERO, Some((4, 30)));
     assert!(table.is_resident(&4));
+}
+
+fn tight() -> Table {
+    Table::new(Limits {
+        bytes: 100,
+        decoded: 60,
+        prefetch: 100,
+        ..Limits::default()
+    })
+}
+
+/// A table that two reader windows, `A` and `B`, ask of.
+const A: Subscriber = Subscriber { owner: 1, epoch: 0 };
+const B: Subscriber = Subscriber { owner: 2, epoch: 0 };
+
+fn shared() -> Table {
+    let mut table = tight();
+    table.advance(A);
+    table.advance(B);
+    table
+}
+
+#[test]
+fn a_window_showing_a_page_leaves_anothers_forecast_of_it_standing() {
+    let mut table = shared();
+    fill(&mut table, A, &[(1, Group::Imminent, 1, 30)]);
+    drop(ask_for(
+        &mut table,
+        B,
+        (1, Group::VisiblePreview, 0, 30),
+        vec![],
+    ));
+    assert!(!speculation_starts(&mut table, A, 1, 40));
+    assert!(table.is_resident(&1));
+}
+
+#[test]
+fn a_window_expecting_a_page_later_leaves_the_nearer_forecast_standing() {
+    let mut table = shared();
+    fill(&mut table, A, &[(1, Group::Imminent, 1, 30)]);
+    drop(ask_for(&mut table, B, (1, Group::Imminent, 4, 30), vec![]));
+    assert!(!speculation_starts(&mut table, B, 2, 40));
+    assert!(table.is_resident(&1));
+}
+
+#[test]
+fn a_superseded_forecast_leaves_only_the_farther_one() {
+    let mut table = shared();
+    fill(&mut table, B, &[(1, Group::Imminent, 5, 30)]);
+    drop(ask_for(&mut table, A, (1, Group::Imminent, 1, 30), vec![]));
+    table.advance(subscriber(1, 1));
+    assert!(speculation_starts(&mut table, B, 2, 40));
+    assert!(!table.is_resident(&1));
+}
+
+#[test]
+fn a_stale_forecast_goes_first_once_released() {
+    let mut table = tight();
+    let id = subscriber(1, 0);
+    table.advance(id);
+    fill(
+        &mut table,
+        id,
+        &[(1, Group::Imminent, 1, 30), (2, Group::Imminent, 1, 30)],
+    );
+    let Subscription::Resident(lease) =
+        ask_for(&mut table, id, (1, Group::Imminent, 1, 30), vec![])
+    else {
+        panic!("the forecast is resident");
+    };
+    table.invalidate(|key| *key == 1);
+    drop(lease);
+    // Nobody can ask for the changed page again, so speculation as near as
+    // its old forecast takes it before the forecast that still stands.
+    assert!(speculation_starts(&mut table, id, 1, 30));
+    assert!(!table.is_resident(&1));
+    assert!(table.is_resident(&2));
+}
+
+#[test]
+fn a_forecast_detail_yields_before_its_preview() {
+    let mut table = tight();
+    let id = subscriber(1, 0);
+    table.advance(id);
+    // The next spread's preview, then the detail that waited for it.
+    fill(&mut table, id, &[(1, Group::Imminent, 1, 10)]);
+    make_resident(&mut table, id, (2, Group::Imminent, 1, 40), vec![1]);
+    // A turn short of 10 takes the detail: without its preview, the next
+    // turn would show nothing until the preview decoded again.
+    make_resident(&mut table, id, (3, Group::VisiblePreview, 0, 20), vec![]);
+    assert!(!table.is_resident(&2));
+    assert!(table.is_resident(&1));
 }
