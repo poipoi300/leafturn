@@ -12,12 +12,13 @@
 //! cleaned up explicitly or on [`Drop`].
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Mutex, OnceLock, mpsc},
+    time::Duration,
 };
 
 use url::Url;
@@ -35,9 +36,9 @@ pub struct ExternalAppRule {
     /// Whether archive-backed pages may be extracted to a private read-only
     /// temp file before launch.
     pub allow_archive_extraction: bool,
-    /// When `true` (default), relative `{file}` paths beginning with `-` are
-    /// prefixed with `./` (or `.\` on Windows) so target programs never treat
-    /// them as CLI options.
+    /// When `true` (default), standalone or leading `{file}`, `{dir}`, `{page}`
+    /// and `{book}` values beginning with `-` are prefixed with `./` (or `.\`
+    /// on Windows) so target programs never treat them as CLI options.
     pub protect_leading_dash: bool,
 }
 
@@ -93,16 +94,21 @@ impl ExternalAppRule {
             return Err(ExternalAppError::NulByte("book or page token"));
         }
 
-        let file_text = format_file_arg(&ctx.file, self.protect_leading_dash);
+        let file_arg = format_path_arg(&ctx.file, self.protect_leading_dash);
         let dir_path = ctx
             .dir
             .clone()
-            .or_else(|| ctx.file.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                ctx.file
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })
             .unwrap_or_else(|| PathBuf::from("."));
         if contains_nul(dir_path.as_os_str()) {
             return Err(ExternalAppError::NulByte("target directory"));
         }
-        let dir_text = dir_path.to_string_lossy().into_owned();
+        let dir_arg = format_path_arg(&dir_path, self.protect_leading_dash);
 
         let needs_uri = self.args.iter().any(|arg| arg.contains("{uri}"));
         let uri_text = if needs_uri {
@@ -118,16 +124,17 @@ impl ExternalAppRule {
             }
             let substituted = substitute_tokens(
                 template,
-                &file_text,
-                &dir_text,
+                file_arg.as_os_str(),
+                dir_arg.as_os_str(),
                 uri_text.as_deref().unwrap_or(""),
                 &ctx.book,
                 &ctx.page,
+                self.protect_leading_dash,
             );
-            if substituted.contains('\0') {
+            if contains_nul(substituted.as_os_str()) {
                 return Err(ExternalAppError::NulByte("resolved argument"));
             }
-            resolved_args.push(OsString::from(substituted));
+            resolved_args.push(substituted);
         }
 
         Ok(ResolvedLaunch {
@@ -315,7 +322,47 @@ impl OsLaunchRunner {
 impl LaunchRunner for OsLaunchRunner {
     fn launch(&self, resolved: &ResolvedLaunch) -> Result<Option<u32>, ExternalAppError> {
         let child = Self::spawn_child(resolved)?;
-        Ok(Some(child.id()))
+        let pid = child.id();
+        reap_child_in_background(child);
+        Ok(Some(pid))
+    }
+}
+
+/// Reaps detached external child processes on a single background reaper thread
+/// so exited children never remain as zombies in the OS process table.
+fn reap_child_in_background(child: Child) {
+    static REAPER: OnceLock<mpsc::Sender<Child>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Child>();
+        let _ = std::thread::Builder::new()
+            .name("lt-ext-reaper".to_owned())
+            .spawn(move || reaper_loop(rx));
+        tx
+    });
+    if let Err(mpsc::SendError(mut orphan)) = tx.send(child) {
+        let _ = orphan.try_wait();
+    }
+}
+
+fn reaper_loop(rx: mpsc::Receiver<Child>) {
+    let mut active: Vec<Child> = Vec::new();
+    loop {
+        if active.is_empty() {
+            match rx.recv() {
+                Ok(child) => active.push(child),
+                Err(_) => return,
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(child) => active.push(child),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            }
+        }
+        while let Ok(child) = rx.try_recv() {
+            active.push(child);
+        }
+        active.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
 }
 
@@ -490,20 +537,37 @@ pub fn launch_archive_page(
     Ok((extracted, resolved, pid))
 }
 
-fn contains_nul(s: &std::ffi::OsStr) -> bool {
-    s.to_string_lossy().contains('\0')
+fn contains_nul(s: &OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        s.as_bytes().contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        s.encode_wide().any(|unit| unit == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        s.to_string_lossy().contains('\0')
+    }
 }
 
-fn format_file_arg(path: &Path, protect_leading_dash: bool) -> String {
-    let text = path.to_string_lossy();
-    if protect_leading_dash && path.is_relative() && text.starts_with('-') {
-        if cfg!(windows) {
-            format!(".\\{text}")
-        } else {
-            format!("./{text}")
-        }
+fn dash_prefix() -> &'static str {
+    if cfg!(windows) { ".\\" } else { "./" }
+}
+
+/// Preserves exact raw OS path bytes (including non-UTF-8 Unix paths) while
+/// prefixing relative leading-dash paths with `./` (or `.\` on Windows).
+fn format_path_arg(path: &Path, protect_leading_dash: bool) -> OsString {
+    let raw = path.as_os_str();
+    if protect_leading_dash && path.is_relative() && raw.as_encoded_bytes().starts_with(b"-") {
+        let mut out = OsString::from(dash_prefix());
+        out.push(raw);
+        out
     } else {
-        text.into_owned()
+        raw.to_os_string()
     }
 }
 
@@ -518,40 +582,55 @@ fn file_path_to_uri(path: &Path) -> Result<String, ExternalAppError> {
         .map_err(|()| ExternalAppError::InvalidUriPath(absolute))
 }
 
-/// Single-pass token substitution so substituted values are never re-scanned.
+/// Single-pass token substitution into a raw [`OsString`] so non-UTF-8 `{file}`
+/// and `{dir}` paths survive verbatim, substituted values are never re-scanned,
+/// and leading-dash `{book}` / `{page}` values at the start of an argument are
+/// prefixed when `protect_leading_dash` is enabled.
 fn substitute_tokens(
     template: &str,
-    file: &str,
-    dir: &str,
+    file: &OsStr,
+    dir: &OsStr,
     uri: &str,
     book: &str,
     page: &str,
-) -> String {
-    let mut out = String::with_capacity(template.len() + file.len());
+    protect_leading_dash: bool,
+) -> OsString {
+    let mut out = OsString::with_capacity(template.len() + file.len());
     let mut rest = template;
     while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
+        out.push(&rest[..open]);
         let after = &rest[open + 1..];
         let Some(close) = after.find('}') else {
-            out.push_str(&rest[open..]);
+            out.push(&rest[open..]);
             return out;
         };
+        let at_start = out.is_empty();
         let token = &after[..close];
         match token {
-            "file" => out.push_str(file),
-            "dir" => out.push_str(dir),
-            "uri" => out.push_str(uri),
-            "book" => out.push_str(book),
-            "page" => out.push_str(page),
+            "file" => out.push(file),
+            "dir" => out.push(dir),
+            "uri" => out.push(uri),
+            "book" => {
+                if protect_leading_dash && at_start && book.starts_with('-') {
+                    out.push(dash_prefix());
+                }
+                out.push(book);
+            }
+            "page" => {
+                if protect_leading_dash && at_start && page.starts_with('-') {
+                    out.push(dash_prefix());
+                }
+                out.push(page);
+            }
             _ => {
-                out.push('{');
-                out.push_str(token);
-                out.push('}');
+                out.push("{");
+                out.push(token);
+                out.push("}");
             }
         }
         rest = &after[close + 1..];
     }
-    out.push_str(rest);
+    out.push(rest);
     out
 }
 
@@ -867,5 +946,97 @@ mod tests {
         assert!(path.file_name().unwrap().to_string_lossy().len() <= 128);
         extracted.cleanup().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn leading_dash_protection_covers_dir_book_and_page_tokens() {
+        let rule = ExternalAppRule::new(
+            "Inspector",
+            "/usr/bin/inspector",
+            vec![
+                "{file}".to_owned(),
+                "{dir}".to_owned(),
+                "{book}".to_owned(),
+                "{page}".to_owned(),
+                "--title={book}".to_owned(),
+            ],
+        );
+        let ctx = LaunchContext {
+            file: PathBuf::from("-file.png"),
+            dir: Some(PathBuf::from("-dir")),
+            book: "-rf".to_owned(),
+            page: "--help".to_owned(),
+            working_dir: None,
+        };
+        let resolved = rule.resolve_argv(&ctx).unwrap();
+        let p = dash_prefix();
+        assert_eq!(
+            resolved.args,
+            vec![
+                OsString::from(format!("{p}-file.png")),
+                OsString::from(format!("{p}-dir")),
+                OsString::from(format!("{p}-rf")),
+                OsString::from(format!("{p}--help")),
+                OsString::from("--title=-rf"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_unix_file_and_dir_paths_are_preserved_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let raw_dir = OsStr::from_bytes(b"/tmp/books\xffdir");
+        let raw_file = OsStr::from_bytes(b"/tmp/books\xffdir/page\xfe.png");
+        let rule = ExternalAppRule::new(
+            "Viewer",
+            "/usr/bin/viewer",
+            vec!["--dir={dir}".to_owned(), "{file}".to_owned()],
+        );
+        let ctx = LaunchContext {
+            file: PathBuf::from(raw_file),
+            dir: None,
+            book: "book".to_owned(),
+            page: "page".to_owned(),
+            working_dir: None,
+        };
+        let resolved = rule.resolve_argv(&ctx).unwrap();
+        let mut expected_dir_arg = b"--dir=".to_vec();
+        expected_dir_arg.extend_from_slice(raw_dir.as_bytes());
+        assert_eq!(resolved.args[0].as_bytes(), expected_dir_arg.as_slice());
+        assert_eq!(resolved.args[1].as_bytes(), raw_file.as_bytes());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_launch_runner_reaps_exited_children_without_leaking_zombies() {
+        let runner = OsLaunchRunner;
+        let resolved = ResolvedLaunch {
+            program: OsString::from("/bin/true"),
+            args: Vec::new(),
+            working_dir: None,
+        };
+        let pid = runner.launch(&resolved).unwrap().expect("spawned pid");
+        let status_path = PathBuf::from(format!("/proc/{pid}/status"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut reaped = false;
+        while std::time::Instant::now() < deadline {
+            match fs::read_to_string(&status_path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    reaped = true;
+                    break;
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => {
+                    reaped = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            reaped,
+            "child pid {pid} remained as a zombie in /proc after exiting"
+        );
     }
 }
