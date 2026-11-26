@@ -1,11 +1,13 @@
 //! Leafturn's versioned native reader settings.
 
 pub mod catalog;
+mod effects;
 mod schema;
 pub(crate) mod store;
 
 use lt_core::{
     book_setting::{BookSetting, BookSettingPolicy},
+    effect::EffectProfiles,
     notice::ShowMessageStyle,
     reading::PageEndAction,
     slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction},
@@ -48,6 +50,10 @@ pub struct NativeSettings {
     pub film_strip: FilmStripSettings,
     /// Whether the page slider is shown and how it behaves.
     pub slider: SliderSettings,
+    /// `EffectProfiles`: every effect profile. The current book's
+    /// `EffectProfileId` selects the one whose effects show, and the
+    /// Effects panel edits that profile in place.
+    pub effect_profiles: EffectProfiles,
 }
 
 /// NeeView's `Config.Slider`, narrowed to what the reader honours.
@@ -136,6 +142,7 @@ impl Default for NativeSettings {
             history: HistorySettings::default(),
             film_strip: FilmStripSettings::default(),
             slider: SliderSettings::default(),
+            effect_profiles: EffectProfiles::default(),
         }
     }
 }

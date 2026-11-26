@@ -24,6 +24,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 | `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
+| `EffectProfiles` | Effect profiles and their layers ([RFC 0178](0178-image-effects.md)) | `neeview-46.3-effect-profile-collection-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -272,8 +273,8 @@ Another holds it to the NeeView 46.3 schema, so every NeeView path and
 spelling exists upstream except `Themed`. `AutoIntensity`, `BlackColor` and
 `WhiteColor` are Leafturn's and name no NeeView path; search finds them by
 label, description, path and key words. The window leaves out the current
-book values, which the reader's commands change, and `EffectProfileId`,
-because Leafturn has no effect profiles yet.
+book values, which the reader's commands change, and `EffectProfileId` and
+`EffectProfiles`, which the Effects panel edits (RFC 0178).
 
 Search ignores case and needs every term of the query to occur in the
 Leafturn label or description, the page, a choice's label or spelling, the
