@@ -112,6 +112,13 @@ impl Header {
             }
             None => return Err(Bad::Unsupported),
         };
+        // The magic number ends at whitespace, or at a comment: "P51 1 1" is
+        // not a P5 image of 1 by 1.
+        match bytes.get(2) {
+            None => return Err(Bad::Truncated),
+            Some(byte) if byte.is_ascii_whitespace() || *byte == b'#' => {}
+            Some(_) => return Err(Bad::Unsupported),
+        }
         let mut tokens = Tokens { bytes, at: 2 };
         let (width, height, maxval) = (tokens.number()?, tokens.number()?, tokens.number()?);
         if !(1..=MAX_EDGE).contains(&width) || !(1..=MAX_EDGE).contains(&height) {
@@ -269,3 +276,29 @@ impl GuestSession for Image {
 }
 
 export!(Netpbm);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_magic_number_must_end_before_the_size() {
+        for good in [
+            &b"P5 1 1 255\n\0"[..],
+            b"P6\n2 1\n255\n",
+            b"P5#note\n1 1\n255\n",
+        ] {
+            assert!(Header::parse(good).is_ok(), "{good:?}");
+        }
+        for run_on in [&b"P51 1 1\n\0"[..], b"P61 1 1\n\0", b"P5x 1 1 255\n"] {
+            assert!(
+                matches!(Header::parse(run_on), Err(Bad::Unsupported)),
+                "{run_on:?}"
+            );
+        }
+        for short in [&b"P5"[..], b"P6"] {
+            assert!(matches!(Header::parse(short), Err(Bad::Truncated)));
+        }
+        assert!(matches!(Header::parse(b"P4 1 1\n"), Err(Bad::Unsupported)));
+    }
+}
