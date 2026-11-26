@@ -333,7 +333,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 56);
+    assert_eq!(published.len(), 57);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -351,6 +351,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
         }),
         window: Some(WindowState {
             filmstrip_visible: true,
+            slider_visible: true,
             ..WindowState::default()
         }),
         ..ReaderState::default()
@@ -384,7 +385,10 @@ fn reading_command_roster_uses_unique_typed_ids() {
             spec.enabled(&empty),
             match spec.availability {
                 Availability::Always => Ok(()),
-                Availability::Window | Availability::Fullscreen | Availability::Filmstrip => {
+                Availability::Window
+                | Availability::Fullscreen
+                | Availability::Filmstrip
+                | Availability::Slider => {
                     Err(DisabledReason::NoWindow)
                 }
                 _ => Err(DisabledReason::NoBook),
@@ -481,7 +485,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 61);
+    assert_eq!(aliases.len(), 62);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -939,6 +943,44 @@ fn filmstrip_commands_report_the_strip_and_need_it_for_auto_hide() {
         hide.enabled(&ReaderState::default()),
         Err(DisabledReason::NoWindow)
     );
+}
+
+#[test]
+fn the_slider_auto_hide_toggle_needs_the_slider_and_reports_its_setting() {
+    let state = |visible, hidden| ReaderState {
+        window: Some(WindowState {
+            slider_visible: visible,
+            slider_hidden: hidden,
+            ..WindowState::default()
+        }),
+        ..ReaderState::default()
+    };
+    let hide = CommandId::ToggleHidePageSlider.spec();
+    assert_eq!(hide.id.as_str(), "panel.page-slider.hide-toggle");
+    assert_eq!(hide.availability, Availability::Slider);
+    assert_eq!(hide.parameters, ParameterSchema::None);
+    // NeeView's `CanExecute` is `Slider.IsEnabled`.
+    assert_eq!(
+        hide.enabled(&state(false, false)),
+        Err(DisabledReason::NoSlider)
+    );
+    assert_eq!(hide.enabled(&state(true, false)), Ok(()));
+    assert_eq!(hide.checked(&state(true, false)), Some(false));
+    assert_eq!(hide.checked(&state(true, true)), Some(true));
+    assert_eq!(
+        hide.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoWindow)
+    );
+    assert!(matches!(
+        resolve_neeview("ToggleHidePageSlider").unwrap(),
+        LegacyResolution::Command {
+            base: LegacyName::Registered {
+                id: CommandId::ToggleHidePageSlider,
+                ..
+            },
+            ..
+        }
+    ));
 }
 
 #[test]

@@ -1269,6 +1269,7 @@ impl ReaderView {
             page_list_visible: self.page_list.open,
             history_visible: self.history.open,
             slider_visible: self.page_slider.visible,
+            slider_hidden: self.page_slider.config.is_hide_page_slider,
             filmstrip_visible: self.filmstrip.visible,
             filmstrip_hidden: self.filmstrip.auto_hide,
             ..lt_command::WindowState::default()
@@ -2021,6 +2022,8 @@ impl gpui_kit::EventEmitter<PathsDropped> for ReaderView {}
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_maximize(window);
+        // Whether the overlaid slider is up decides what is drawn below.
+        self.sync_slider_overlay(window, cx);
         // Reduced motion, or a move set to take no time, ends a move at once.
         let reduced = self.transition(cx).is_zero();
         if self.transforms.preferences.page_move(reduced).1.is_zero() {
@@ -2050,8 +2053,15 @@ impl Render for ReaderView {
         let appearance = &self.appearance;
         let theme = &appearance.theme;
         let ink = appearance.foreground();
-        let slider_height = self.page_slider.height();
-        let chrome_bottom = slider_height + self.filmstrip.docked_height();
+        let slider_placement = self.slider_placement(window);
+        let slider_height = self.slider_drawn_height(window);
+        // An overlaid slider takes the filmstrip over the page with it.
+        let chrome_bottom = self.slider_docked_height(window)
+            + if self.slider_overlaid(window) {
+                0.0
+            } else {
+                self.filmstrip.docked_height()
+            };
         let root = div()
             .id("reader")
             .relative()
@@ -2061,6 +2071,12 @@ impl Render for ReaderView {
             .text_color(ink)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_move(cx.listener(Self::slider_dragged))
+            .on_mouse_move(cx.listener(Self::slider_edge_moved))
+            .on_hover(cx.listener(|reader, hovered: &bool, window, cx| {
+                if !*hovered {
+                    reader.slider_edge_pointer(None, window, cx);
+                }
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::slider_released))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::slider_released))
             .on_drop(cx.listener(|_, dropped: &gpui_kit::ExternalPaths, _, cx| {
@@ -2320,7 +2336,7 @@ impl Render for ReaderView {
                 ink,
                 appearance.surface(),
                 page_slider::SliderColors::new(&appearance.theme),
-                panel_width,
+                (slider_placement, panel_width),
                 cx,
             ))
             .children(self.filmstrip_bar(

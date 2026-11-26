@@ -200,6 +200,18 @@ NeeView's `ToggleHideFilmStrip.CanExecute` returns `IsEnabled`. Both report
 their checked state from the reader's `filmstrip_visible` and
 `filmstrip_hidden`, and the palette now runs both.
 
+[#164](https://github.com/poipoi300/leafturn/issues/164) adds
+`panel.page-slider.hide-toggle` for NeeView's `ToggleHidePageSlider`, with no
+parameter, no shortcut and no message, as upstream registers it. It flips and
+saves `Slider.IsHidePageSlider` ([RFC 0001](0001-native-reader-settings.md)),
+which moves the page slider onto the bottom edge's auto-hide layer. A new
+availability, `Slider`, asks for a window whose slider is shown and otherwise
+reports `NoSlider`, as upstream's `CanExecute` returns `Slider.IsEnabled`. The
+reader reports the setting as the command's checked state through a new
+`slider_hidden` window fact, and the palette runs it. The layout commands the
+workspace uses (switching presets, floating and docking panels) are not in the
+registry yet; [RFC 0164](0164-layout-files.md) says why.
+
 [#41](https://github.com/poipoi300/leafturn/issues/41) gives
 `panel.history.toggle` its behaviour and keeps its ID, its NeeView name
 `ToggleVisibleHistoryList`, its **H** shortcut and its toggle parameter. The
@@ -318,6 +330,7 @@ that flushes the library stays, for a window closed by its title bar.
 | `app.palette` | Leafturn |
 | `panel.page-list.toggle` | `ToggleVisiblePageList` |
 | `panel.page-slider.toggle` | `ToggleVisiblePageSlider` |
+| `panel.page-slider.hide-toggle` | `ToggleHidePageSlider` |
 | `panel.history.toggle` | `ToggleVisibleHistoryList` |
 | `panel.filmstrip.toggle` | `ToggleVisibleFilmStrip` |
 | `panel.filmstrip.hide-toggle` | `ToggleHideFilmStrip` |

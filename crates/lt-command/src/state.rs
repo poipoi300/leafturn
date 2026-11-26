@@ -81,6 +81,8 @@ pub struct WindowState {
     pub page_list_visible: bool,
     /// The page slider is shown.
     pub slider_visible: bool,
+    /// The page slider is configured to hide (`Slider.IsHidePageSlider`).
+    pub slider_hidden: bool,
     /// The recent-books view is shown.
     pub history_visible: bool,
     /// The filmstrip is enabled in the layout.
@@ -132,6 +134,8 @@ pub enum DisabledReason {
     AlreadyInFullscreenState,
     /// The window's filmstrip is not enabled.
     NoFilmstrip,
+    /// The window's page slider is not enabled.
+    NoSlider,
 }
 
 /// Requirement for a registered command to run.
@@ -146,6 +150,9 @@ pub enum Availability {
     /// The window's filmstrip must be enabled, as NeeView's
     /// `ToggleHideFilmStrip` asks before it runs.
     Filmstrip,
+    /// The window's page slider must be enabled, as NeeView's
+    /// `ToggleHidePageSlider` asks before it runs.
+    Slider,
     /// A book must be open and ready.
     Book,
     /// A book must be ready with pages.
@@ -186,6 +193,10 @@ impl Availability {
                     .filmstrip_visible
                     .then_some(())
                     .ok_or(Reason::NoFilmstrip);
+            }
+            Self::Slider => {
+                let window = state.window.ok_or(Reason::NoWindow)?;
+                return window.slider_visible.then_some(()).ok_or(Reason::NoSlider);
             }
             Self::Fullscreen => {
                 let window = state.window.ok_or(Reason::NoWindow)?;
@@ -298,6 +309,8 @@ pub enum Checked {
     Filmstrip,
     /// Filmstrip is configured to hide.
     HideFilmstrip,
+    /// Page slider is configured to hide.
+    HidePageSlider,
     /// Canvas color matches the argument supplied to the action.
     Background,
 }
@@ -332,6 +345,7 @@ impl Checked {
             Self::History => window?.history_visible,
             Self::Filmstrip => window?.filmstrip_visible,
             Self::HideFilmstrip => window?.filmstrip_hidden,
+            Self::HidePageSlider => window?.slider_hidden,
             Self::Background => {
                 let Some(Argument::Background(color)) = argument else {
                     return None;

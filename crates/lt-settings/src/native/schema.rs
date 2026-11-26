@@ -465,12 +465,16 @@ fn validate_film_strip(values: &FilmStripValues) -> Result<(), SettingIssue> {
 }
 
 fn validate_slider(values: &SliderValues) -> Result<(), SettingIssue> {
-    if (15.0..=50.0).contains(&values.thickness) {
+    let reason = if !(15.0..=50.0).contains(&values.thickness) {
+        "Thickness must be between 15 and 50"
+    } else if !(0.0..=1.0).contains(&values.opacity) {
+        "Opacity must be between 0 and 1"
+    } else {
         return Ok(());
-    }
+    };
     Err(SettingIssue::InvalidValue {
         table: SLIDER,
-        reason: "Thickness must be between 15 and 50".into(),
+        reason: reason.into(),
     })
 }
 
@@ -965,6 +969,12 @@ struct SliderValues {
     mouse_wheel_action: SliderMouseWheelAction,
     #[serde(rename = "IsSliderLinkedFilmStrip")]
     is_linked_film_strip: bool,
+    #[serde(rename = "IsHidePageSlider")]
+    is_hide_page_slider: bool,
+    #[serde(rename = "IsHidePageSliderInAutoHideMode")]
+    is_hide_page_slider_in_auto_hide_mode: bool,
+    #[serde(rename = "Opacity")]
+    opacity: f64,
 }
 
 impl SliderValues {
@@ -978,6 +988,9 @@ impl SliderValues {
             is_sync_page_mode: slider.is_sync_page_mode,
             mouse_wheel_action: slider.mouse_wheel_action,
             is_linked_film_strip: slider.is_linked_film_strip,
+            is_hide_page_slider: slider.is_hide_page_slider,
+            is_hide_page_slider_in_auto_hide_mode: slider.is_hide_page_slider_in_auto_hide_mode,
+            opacity: slider.opacity,
         }
     }
 
@@ -990,6 +1003,9 @@ impl SliderValues {
             is_sync_page_mode: self.is_sync_page_mode,
             mouse_wheel_action: self.mouse_wheel_action,
             is_linked_film_strip: self.is_linked_film_strip,
+            is_hide_page_slider: self.is_hide_page_slider,
+            is_hide_page_slider_in_auto_hide_mode: self.is_hide_page_slider_in_auto_hide_mode,
+            opacity: self.opacity,
         }
     }
 }

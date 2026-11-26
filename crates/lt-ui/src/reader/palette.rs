@@ -103,6 +103,7 @@ impl Unavailable {
                 DisabledReason::CannotBookmark => "Bookmarks need a library",
                 DisabledReason::AlreadyInFullscreenState => "Already that way",
                 DisabledReason::NoFilmstrip => "The filmstrip is hidden",
+                DisabledReason::NoSlider => "The page slider is hidden",
             },
             Self::NotHere => "Not available here",
             Self::NotYet => "Not available yet",

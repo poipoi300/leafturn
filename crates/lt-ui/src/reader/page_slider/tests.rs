@@ -1311,3 +1311,343 @@ fn a_linked_filmstrip_holds_the_page_until_the_pointer_is_let_go() {
         window.simulate_mouse_up(middle, MouseButton::Left);
     }
 }
+
+/// `AutoHideConfig`'s default hide delay.
+const HIDE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn hiding() -> SliderSettings {
+    configured(|slider| slider.is_hide_page_slider = true)
+}
+
+/// Whether the bar is on screen, docked or up over the page.
+fn shown(window: &mut TestAppWindow<ReaderView>) -> bool {
+    window.update(|view, window, _| view.slider_shown(window))
+}
+
+fn overlaid(window: &mut TestAppWindow<ReaderView>) -> bool {
+    window.update(|view, window, _| view.slider_overlaid(window))
+}
+
+/// The height of the area the page is fitted in, in device pixels.
+fn canvas_height(window: &mut TestAppWindow<ReaderView>) -> f64 {
+    window.draw();
+    window.read(|view, _| view.transforms.centres.unwrap().0.height())
+}
+
+/// A point at `y` across the middle of the window.
+fn at_height(window: &mut TestAppWindow<ReaderView>, y: f32) -> Point<Pixels> {
+    let width = window.update(|_, window, _| window.viewport_size().width);
+    point(width / 2.0, px(y))
+}
+
+fn bottom(window: &mut TestAppWindow<ReaderView>) -> f32 {
+    window.update(|_, window, _| f32::from(window.viewport_size().height))
+}
+
+#[test]
+fn a_hiding_slider_lies_over_the_page_and_shows_at_the_bottom_edge() {
+    let mut app = TestApp::new();
+    let mut docked = open(&mut app, PAGES, BookSetting::default(), false);
+    let docked_canvas = canvas_height(&mut docked);
+    let mut window = open_with(&mut app, PAGES, BookSetting::default(), false, hiding());
+    let scale = window.update(|_, window, _| f64::from(window.scale_factor()));
+    let height = bottom(&mut window);
+
+    // The page takes the bar's height back, and the bar waits at the edge.
+    assert!(overlaid(&mut window));
+    assert_eq!(
+        canvas_height(&mut window) - docked_canvas,
+        f64::from(HEIGHT) * scale
+    );
+    assert!(!shown(&mut window));
+    window.read(|view, _| assert_eq!(view.page_slider.height(), HEIGHT));
+
+    // In the bottom edge's hit margin it comes up at once, over the page.
+    let edge = at_height(&mut window, height - 1.0);
+    window.simulate_mouse_move(edge);
+    window.draw();
+    assert!(shown(&mut window));
+    assert_eq!(
+        canvas_height(&mut window) - docked_canvas,
+        f64::from(HEIGHT) * scale
+    );
+
+    // Over the bar, above the margin, it stays.
+    let over_bar = at_height(&mut window, height - HEIGHT + 1.0);
+    window.simulate_mouse_move(over_bar);
+    window.draw();
+    app.advance_clock(HIDE_DELAY * 3);
+    window.draw();
+    assert!(shown(&mut window));
+    window.read(|view, _| assert!(view.page_slider.hovered));
+
+    // Away from both, it goes once the hide delay has passed.
+    let page = at_height(&mut window, height / 2.0);
+    window.simulate_mouse_move(page);
+    window.draw();
+    app.advance_clock(HIDE_DELAY / 2);
+    assert!(shown(&mut window));
+    app.advance_clock(HIDE_DELAY);
+    assert!(!shown(&mut window));
+
+    // A pointer that leaves the window from the edge lets it go too.
+    window.simulate_mouse_move(edge);
+    window.draw();
+    assert!(shown(&mut window));
+    window.simulate_event(gpui_kit::MouseExitEvent {
+        position: edge,
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    });
+    window.draw();
+    app.advance_clock(HIDE_DELAY * 2);
+    assert!(!shown(&mut window));
+    window.read(|view, _| assert_eq!(view.page_slider.overlay.pointer, None));
+}
+
+#[test]
+fn the_keyboard_and_a_drag_hold_the_overlaid_slider_up() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, PAGES, BookSetting::default(), false, hiding());
+    let height = bottom(&mut window);
+
+    // The track takes the keyboard, as F6 gives it: the bar comes up and
+    // stays while it has it, and its keys work.
+    window.update(|view, window, cx| view.page_slider.focus.focus(window, cx));
+    window.draw();
+    assert!(shown(&mut window));
+    app.advance_clock(HIDE_DELAY * 3);
+    window.draw();
+    assert!(shown(&mut window));
+    window.simulate_keystrokes("end");
+    window.draw();
+    assert_eq!(thumb(&window), Some(PAGES - 1));
+    window.simulate_keystrokes("escape");
+    window.draw();
+    window.update(|view, window, _| assert!(view.focus.is_focused(window)));
+    assert!(shown(&mut window));
+    app.advance_clock(HIDE_DELAY * 2);
+    assert!(!shown(&mut window));
+
+    // A drag holds it wherever the pointer goes, and lets it go with the
+    // button.
+    let edge = at_height(&mut window, height - 1.0);
+    window.simulate_mouse_move(edge);
+    window.draw();
+    assert!(shown(&mut window));
+    let [start, middle, _] = track(&window);
+    let away = at_height(&mut window, height / 2.0);
+    window.simulate_mouse_move(middle);
+    window.simulate_mouse_down(middle, MouseButton::Left);
+    window.draw();
+    assert_eq!(thumb(&window), Some(PAGES / 2));
+    window.simulate_event(gpui_kit::MouseMoveEvent {
+        position: point(start.x, away.y),
+        modifiers: Modifiers::default(),
+        pressed_button: Some(MouseButton::Left),
+    });
+    window.draw();
+    app.advance_clock(HIDE_DELAY * 3);
+    window.draw();
+    assert!(shown(&mut window));
+    // The left end is the book's end in its default right-to-left order.
+    let left_end = if window.read(|view, _| view.slider_reversed()) {
+        PAGES - 1
+    } else {
+        0
+    };
+    assert_eq!(thumb(&window), Some(left_end));
+    window.simulate_mouse_up(away, MouseButton::Left);
+    window.draw();
+    assert!(shown(&mut window));
+    app.advance_clock(HIDE_DELAY * 2);
+    assert!(!shown(&mut window));
+}
+
+#[test]
+fn the_slider_toggle_shows_a_hiding_slider_once() {
+    let mut app = TestApp::new();
+    let mut window = open_with(&mut app, PAGES, BookSetting::default(), false, hiding());
+    let run = |window: &mut TestAppWindow<ReaderView>, mode| {
+        window.update(|view, window, cx| {
+            assert!(view.dispatch_registered(toggle_invocation(mode), window, cx));
+        });
+        window.draw();
+    };
+
+    // On shows it for the hide delay, then the edge's rules take over.
+    run(&mut window, ToggleMode::On);
+    assert!(shown(&mut window));
+    app.advance_clock(HIDE_DELAY * 2);
+    assert!(!shown(&mut window));
+    // Toggle flips it, and Off takes it away at once. The slider stays
+    // enabled throughout.
+    run(&mut window, ToggleMode::Toggle);
+    assert!(shown(&mut window));
+    run(&mut window, ToggleMode::Toggle);
+    assert!(!shown(&mut window));
+    run(&mut window, ToggleMode::On);
+    run(&mut window, ToggleMode::Off);
+    assert!(!shown(&mut window));
+    window.read(|view, _| assert!(view.page_slider.visible));
+
+    // A disabled slider that would hide comes back enabled, shown once.
+    window.update(|view, window, cx| {
+        view.apply_slider_settings(
+            configured(|slider| {
+                slider.is_hide_page_slider = true;
+                slider.is_enabled = false;
+            }),
+            window,
+            cx,
+        );
+    });
+    window.draw();
+    assert!(!shown(&mut window));
+    run(&mut window, ToggleMode::Toggle);
+    window.read(|view, _| assert!(view.page_slider.visible));
+    assert!(shown(&mut window));
+}
+
+#[test]
+fn the_hide_toggle_moves_the_slider_over_the_page_and_back() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, PAGES, BookSetting::default(), false);
+    let spec = CommandId::ToggleHidePageSlider.spec();
+    let invocation = spec.invocation(None).unwrap();
+    let docked = canvas_height(&mut window);
+    assert_eq!(spec.checked(&command_state(&window)), Some(false));
+    assert_eq!(spec.enabled(&command_state(&window)), Ok(()));
+
+    window.update(|view, window, cx| assert!(view.dispatch_registered(invocation, window, cx)));
+    assert_eq!(spec.checked(&command_state(&window)), Some(true));
+    assert!(overlaid(&mut window));
+    assert!(canvas_height(&mut window) > docked);
+    assert!(!shown(&mut window));
+
+    window.update(|view, window, cx| assert!(view.dispatch_page_slider(invocation, window, cx)));
+    assert_eq!(spec.checked(&command_state(&window)), Some(false));
+    assert_eq!(canvas_height(&mut window), docked);
+    assert!(shown(&mut window));
+
+    // Without the slider there is nothing to hide.
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_page_slider(toggle_invocation(ToggleMode::Off), window, cx));
+        assert!(!view.dispatch_page_slider(invocation, window, cx));
+    });
+    assert_eq!(
+        spec.enabled(&command_state(&window)),
+        Err(lt_command::DisabledReason::NoSlider)
+    );
+}
+
+#[test]
+fn the_slider_hides_in_auto_hide_mode_which_follows_fullscreen() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, PAGES, BookSetting::default(), false);
+    assert!(!overlaid(&mut window));
+    window.update(|_, window, _| window.toggle_fullscreen());
+    app.run_until_parked();
+    window.draw();
+    assert!(overlaid(&mut window));
+    assert!(!shown(&mut window));
+
+    // A host's word wins over fullscreen, until it gives it up.
+    window.update(|view, window, cx| view.set_auto_hide_mode(Some(false), window, cx));
+    assert!(!overlaid(&mut window));
+    window.draw();
+    assert!(shown(&mut window));
+    window.update(|view, window, cx| view.set_auto_hide_mode(Some(false), window, cx));
+    window.update(|view, window, cx| view.set_auto_hide_mode(None, window, cx));
+    assert!(overlaid(&mut window));
+    window.update(|_, window, _| window.toggle_fullscreen());
+    app.run_until_parked();
+    assert!(!overlaid(&mut window));
+    window.update(|view, window, cx| view.set_auto_hide_mode(Some(true), window, cx));
+    assert!(overlaid(&mut window));
+
+    // With the setting off, auto-hide mode leaves the slider docked; with
+    // `IsHidePageSlider` it lies over the page at `Slider.Opacity`.
+    window.update(|view, window, cx| {
+        view.apply_slider_settings(
+            configured(|slider| slider.is_hide_page_slider_in_auto_hide_mode = false),
+            window,
+            cx,
+        );
+        assert!(!view.slider_overlaid(window));
+        view.apply_slider_settings(
+            configured(|slider| {
+                slider.is_hide_page_slider = true;
+                slider.opacity = 0.4;
+            }),
+            window,
+            cx,
+        );
+        assert_eq!(
+            view.slider_placement(window),
+            ChromePlacement::Overlay { opacity: 0.4 }
+        );
+    });
+}
+
+#[test]
+fn the_filmstrip_lies_over_the_page_with_an_overlaid_slider() {
+    let mut app = TestApp::new();
+    let (mut window, _, _) = open_scheduled(&mut app);
+    let strip = CommandId::ToggleFilmstrip
+        .spec()
+        .invocation(Some(Argument::Toggle(ToggleMode::On)))
+        .unwrap();
+    window.update(|view, window, cx| assert!(view.dispatch_registered(strip, window, cx)));
+    let docked = canvas_height(&mut window);
+    window.update(|view, window, cx| {
+        assert!(view.filmstrip_shown(window));
+        view.apply_slider_settings(hiding(), window, cx);
+    });
+    // The page takes back the bar's and the strip's heights, and the strip
+    // waits with the bar.
+    let strip_height = window.read(|view, _| view.filmstrip.docked_height());
+    let scale = window.update(|_, window, _| f64::from(window.scale_factor()));
+    assert!(
+        (canvas_height(&mut window) - docked - f64::from(HEIGHT + strip_height) * scale).abs()
+            < 1e-6
+    );
+    window.update(|view, window, _| assert!(!view.filmstrip_shown(window)));
+
+    // The edge brings both up, the strip above the bar.
+    let height = bottom(&mut window);
+    let edge = at_height(&mut window, height - 1.0);
+    window.simulate_mouse_move(edge);
+    window.draw();
+    window.update(|view, window, _| {
+        assert!(view.slider_shown(window));
+        assert!(view.filmstrip_shown(window));
+        assert_eq!(view.slider_drawn_height(window), HEIGHT);
+        assert_eq!(view.slider_docked_height(window), 0.0);
+    });
+
+    // Over the strip, the bar stays up.
+    let over_strip = at_height(&mut window, height - HEIGHT - strip_height / 2.0);
+    window.simulate_mouse_move(over_strip);
+    window.draw();
+    window.read(|view, _| assert!(view.filmstrip.hovered));
+    app.advance_clock(HIDE_DELAY * 3);
+    window.draw();
+    assert!(shown(&mut window));
+
+    // The strip's keyboard holds the bar up too.
+    window.update(|view, window, cx| view.filmstrip.focus.focus(window, cx));
+    let page = at_height(&mut window, height / 3.0);
+    window.simulate_mouse_move(page);
+    window.draw();
+    app.advance_clock(HIDE_DELAY * 3);
+    window.draw();
+    assert!(shown(&mut window));
+    window.update(|view, window, cx| view.focus.focus(window, cx));
+    window.draw();
+    app.advance_clock(HIDE_DELAY * 2);
+    window.update(|view, window, _| {
+        assert!(!view.slider_shown(window));
+        assert!(!view.filmstrip_shown(window));
+    });
+}

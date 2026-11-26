@@ -58,9 +58,9 @@ impl Owner {
             OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage, PreviousPage,
             PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight, SetBackground,
             SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName,
-            ToggleDividePages, ToggleFilmstrip, ToggleHideFilmstrip, ToggleHistory, TogglePageList,
-            TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages,
-            ZoomIn, ZoomOut,
+            ToggleDividePages, ToggleFilmstrip, ToggleHideFilmstrip, ToggleHidePageSlider,
+            ToggleHistory, TogglePageList, TogglePageMode, TogglePageSlider, TogglePageSort,
+            ToggleReadOrder, ToggleWidePages, ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -75,7 +75,7 @@ impl Owner {
             TogglePageSort | SortPagesByEntry | SortPagesByName => Self::Sort,
             TogglePageList => Self::PageList,
             ToggleHistory => Self::History,
-            TogglePageSlider => Self::PageSlider,
+            TogglePageSlider | ToggleHidePageSlider => Self::PageSlider,
             ToggleFilmstrip | ToggleHideFilmstrip => Self::Filmstrip,
             JumpPage => Self::Jump,
             SetBackground => Self::Background,

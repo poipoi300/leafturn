@@ -71,6 +71,17 @@ pub struct SliderSettings {
     /// `Slider.IsSliderLinkedFilmStrip`: while the filmstrip is shown, a drag
     /// moves only the strip and the page changes when the pointer is let go.
     pub is_linked_film_strip: bool,
+    /// `Slider.IsHidePageSlider`: the slider lies over the page and shows
+    /// only while the pointer is at the bottom edge. The reader's
+    /// `panel.page-slider.hide-toggle` changes and saves it.
+    pub is_hide_page_slider: bool,
+    /// `Slider.IsHidePageSliderInAutoHideMode`: the slider lies over the page
+    /// in the same way while the window is in auto-hide mode, which a
+    /// fullscreen window is by default.
+    pub is_hide_page_slider_in_auto_hide_mode: bool,
+    /// `Slider.Opacity`: the opacity of the slider's background while it lies
+    /// over the page, from 0 to 1. A docked slider is always opaque.
+    pub opacity: f64,
 }
 
 impl Default for SliderSettings {
@@ -84,6 +95,9 @@ impl Default for SliderSettings {
             is_sync_page_mode: false,
             mouse_wheel_action: SliderMouseWheelAction::default(),
             is_linked_film_strip: true,
+            is_hide_page_slider: false,
+            is_hide_page_slider_in_auto_hide_mode: true,
+            opacity: 1.0,
         }
     }
 }

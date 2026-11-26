@@ -409,7 +409,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "ToggleFullDesktop"
         | "ToggleHideLeftPanel"
         | "ToggleHideMenu"
-        | "ToggleHidePageSlider"
         | "ToggleHidePanel"
         | "ToggleHideRightPanel"
         | "ToggleHoverScroll"

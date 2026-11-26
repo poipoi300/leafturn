@@ -157,9 +157,10 @@ impl StagedSettings {
     /// NeeView's setter takes it, clamped to 15 to 50 and rounded to five
     /// places. The enumerations arrive already read as upstream's fuzzy
     /// converter reads them, an unknown member as its zero member.
-    /// `IsHidePageSlider`, `IsHidePageSliderInAutoHideMode`, `Opacity` and
-    /// `IsVisiblePlaylistMark` have no native setting and stay staged under
-    /// their NeeView paths.
+    /// `Opacity` is rounded as NeeView's setter rounds it and clamped to 0 to
+    /// 1, the range its settings page offers and the native file accepts.
+    /// `IsVisiblePlaylistMark` has no native setting and stays staged under
+    /// its NeeView path.
     #[must_use]
     pub fn slider(&self) -> SliderSettings {
         let default = SliderSettings::default();
@@ -195,6 +196,18 @@ impl StagedSettings {
             },
             is_linked_film_strip: self
                 .flag(&at("IsSliderLinkedFilmStrip"), default.is_linked_film_strip),
+            is_hide_page_slider: self.flag(&at("IsHidePageSlider"), default.is_hide_page_slider),
+            is_hide_page_slider_in_auto_hide_mode: self.flag(
+                &at("IsHidePageSliderInAutoHideMode"),
+                default.is_hide_page_slider_in_auto_hide_mode,
+            ),
+            opacity: self
+                .values
+                .get(&at("Opacity"))
+                .and_then(Value::as_f64)
+                .map_or(default.opacity, |opacity| {
+                    (opacity.clamp(0.0, 1.0) * 1e5).round_ties_even() / 1e5
+                }),
         }
     }
 

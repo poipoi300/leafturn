@@ -724,6 +724,9 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         is_sync_page_mode: false,
         mouse_wheel_action: SliderMouseWheelAction::MovePage,
         is_linked_film_strip: true,
+        is_hide_page_slider: false,
+        is_hide_page_slider_in_auto_hide_mode: true,
+        opacity: 1.0,
     };
     assert_eq!(file.load().unwrap().settings().slider, defaults);
     assert_eq!(SliderSettings::default(), defaults);
@@ -750,7 +753,7 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         edit(&mut slider);
         slider
     };
-    let cases: [(SliderSettings, &str, Value); 7] = [
+    let cases: [(SliderSettings, &str, Value); 10] = [
         (
             changed(|s| s.is_enabled = false),
             "IsEnabled",
@@ -786,6 +789,17 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
             "IsSliderLinkedFilmStrip",
             Value::Boolean(false),
         ),
+        (
+            changed(|s| s.is_hide_page_slider = true),
+            "IsHidePageSlider",
+            Value::Boolean(true),
+        ),
+        (
+            changed(|s| s.is_hide_page_slider_in_auto_hide_mode = false),
+            "IsHidePageSliderInAutoHideMode",
+            Value::Boolean(false),
+        ),
+        (changed(|s| s.opacity = 0.5), "Opacity", Value::Float(0.5)),
     ];
     for (slider, key, written) in cases {
         let settings = NativeSettings {
@@ -837,6 +851,9 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
     };
     assert_eq!(load("Thickness = 15\n").unwrap().thickness, 15.0);
     assert_eq!(load("Thickness = 50.0\n").unwrap().thickness, 50.0);
+    // So does an integer opacity, at both ends of its range.
+    assert_eq!(load("Opacity = 0\n").unwrap().opacity, 0.0);
+    assert_eq!(load("Opacity = 1\n").unwrap().opacity, 1.0);
 
     // Without the previous copy, a file that fails to load reports why.
     fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
@@ -854,6 +871,19 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         };
         assert!(
             matches!(&issues[..], [SettingIssue::InvalidValue { table: "Slider", reason }] if reason.contains("between 15 and 50")),
+            "{table:?}: {issues:?}"
+        );
+    }
+    for table in ["Opacity = -0.1\n", "Opacity = 1.01\n", "Opacity = nan\n"] {
+        let Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) = load(table)
+        else {
+            panic!("{table:?} loaded");
+        };
+        assert!(
+            matches!(&issues[..], [SettingIssue::InvalidValue { table: "Slider", reason }] if reason.contains("between 0 and 1")),
             "{table:?}: {issues:?}"
         );
     }
@@ -882,26 +912,24 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         ..NativeSettings::default()
     };
     assert!(file.save(&invalid).is_err());
+    let translucent = NativeSettings {
+        slider: SliderSettings {
+            opacity: 1.5,
+            ..defaults
+        },
+        ..NativeSettings::default()
+    };
+    assert!(file.save(&translucent).is_err());
 
-    // Keys without a native behaviour are unknown, and the retired alias is
+    // The key without a native behaviour is unknown, and the retired alias is
     // reported as retired.
-    for key in [
-        "IsHidePageSlider",
-        "IsHidePageSliderInAutoHideMode",
-        "Opacity",
-        "IsVisiblePlaylistMark",
-    ] {
-        assert!(
-            matches!(
-                load(&format!("{key} = true\n")),
-                Err(LoadError::Primary(UnreadableSettings::Decode {
-                    source: DecodeError::Validation(issues),
-                    ..
-                })) if matches!(&issues[..], [SettingIssue::UnknownKey(path)] if *path == format!("Slider.{key}"))
-            ),
-            "{key}"
-        );
-    }
+    assert!(matches!(
+        load("IsVisiblePlaylistMark = true\n"),
+        Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) if matches!(&issues[..], [SettingIssue::UnknownKey(path)] if path == "Slider.IsVisiblePlaylistMark")
+    ));
     assert!(matches!(
         load("IsHidePageSliderInFullscreen = true\n"),
         Err(LoadError::Primary(UnreadableSettings::Decode {

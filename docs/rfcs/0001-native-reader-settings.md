@@ -188,9 +188,13 @@ baselines are NeeView 46.3's `SliderConfig` initialisers:
 | `IsSyncPageMode` | boolean | `false` | Whether a drag moves in whole spreads while two pages show |
 | `MouseWheelAction` | `MovePage`, `CommandDependent` | `MovePage` | What the wheel does over the slider |
 | `IsSliderLinkedFilmStrip` | boolean | `true` | Whether, while the filmstrip is shown, a drag moves only the strip and the page changes when the pointer is let go |
+| `IsHidePageSlider` | boolean | `false` | Whether the slider lies over the page and shows only when asked for |
+| `IsHidePageSliderInAutoHideMode` | boolean | `true` | Whether it does so while the window is in auto-hide mode |
+| `Opacity` | float, 0 to 1 | `1.0` | The opacity of the slider's background while it lies over the page |
 
 The spellings are case-sensitive. A `Thickness` outside 15 to 50 or not a
-number fails validation, where NeeView's setter clamps it. A `Slider` table
+number fails validation, where NeeView's setter clamps it. So does an
+`Opacity` outside 0 to 1. A `Slider` table
 written by the reader holds only the keys that differ, so a file that names
 nothing but its source reads as the defaults.
 
@@ -231,15 +235,38 @@ an edit at once:
   Without the filmstrip, or with the key off, each position asks for its page
   at once, as before. The keyboard always moves at once.
 
-Four upstream keys have no native setting. Each is unknown to the native
-schema, so a file that names one fails validation, and the importer stages the
-value under its NeeView path without applying it:
+[#164](https://github.com/poipoi300/leafturn/issues/164) adds the three
+overlay keys, as NeeView's `MainWindowModel.CanHidePageSlider` and
+`MainWindow.UpdatePageSliderLayout` use them:
+
+- An enabled slider hides when `IsHidePageSlider` is on, or when
+  `IsHidePageSliderInAutoHideMode` is on and the window is in auto-hide mode.
+  It then leaves the dock below the page, so the page takes its height back,
+  and lies over the page on the bottom edge's auto-hide layer with its
+  background at `Opacity`. Otherwise it docks, opaque, as before.
+- The overlaid slider shows while the pointer is within the bottom edge's hit
+  margin or over the slider or the filmstrip above it, while a drag holds it,
+  and while the track or the filmstrip has the keyboard, so `F6` brings it
+  up. It hides once none of these holds for the hide delay. The timing is
+  `AutoHideConfig`'s, ported in `lt_layout::reveal`.
+- The filmstrip follows an overlaid slider onto the layer, as
+  `UpdateFilmStripLayout` has it, and shows with it.
+- The window is in auto-hide mode while it is fullscreen, which is NeeView's
+  default `Window.IsAutoHideInFullScreen`. A host that keeps a layout for each
+  window state ([RFC 0164](0164-layout-files.md)) says so instead.
+- `panel.page-slider.hide-toggle` flips and saves `IsHidePageSlider`. While
+  the slider hides, `panel.page-slider.toggle` enables it and shows, hides or
+  flips it once, as `SetPageSliderVisible` does, instead of turning it off.
+
+The importer takes the three keys as written, with `Opacity` clamped to 0 to 1
+and rounded to five places.
+
+One upstream key has no native setting. It is unknown to the native schema,
+so a file that names it fails validation, and the importer stages the value
+under its NeeView path without applying it:
 
 | Key | Why |
 | --- | --- |
-| `IsHidePageSlider` | Backs `cmd.ToggleHidePageSlider`, the auto-hiding slider that lies over the page and shows when the pointer reaches the bottom edge. Tracked in [#164](https://github.com/poipoi300/leafturn/issues/164) |
-| `IsHidePageSliderInAutoHideMode` | Hides the slider when the window enters NeeView's auto-hide mode (`cfg.AutoHide.*`). Tracked in [#164](https://github.com/poipoi300/leafturn/issues/164) |
-| `Opacity` | NeeView applies it to the background of chrome that lies over the page, not to a docked slider. Tracked with overlay chrome in [#164](https://github.com/poipoi300/leafturn/issues/164) |
 | `IsVisiblePlaylistMark` | Draws the playlist's marks along the track. Tracked with playlists in [#165](https://github.com/poipoi300/leafturn/issues/165) |
 
 The retired `IsHidePageSliderInFullscreen` is a retired key in

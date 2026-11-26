@@ -344,8 +344,15 @@ impl ReaderView {
         true
     }
 
-    /// Whether the strip is on screen now.
+    /// Whether the strip is on screen now. While the page slider lies over
+    /// the page the strip lies there too, above it, and shows with it, as
+    /// NeeView's `MainWindow.UpdateFilmStripLayout` has it.
     pub(super) fn filmstrip_shown(&self, window: &Window) -> bool {
+        if self.slider_overlaid(window) {
+            return self.page_list.listing.is_some()
+                && self.filmstrip.visible
+                && self.page_slider.overlay.revealed();
+        }
         let in_use = self.page_slider.hovered
             || self.page_slider.dragging()
             || self.filmstrip.focus.is_focused(window)
@@ -534,10 +541,11 @@ impl ReaderView {
                 .bg(surface)
                 .border_t_1()
                 .border_color(ink.opacity(alpha::RULE))
-                .on_hover(move |hovered, _, cx: &mut App| {
+                .on_hover(move |hovered, window, cx: &mut App| {
                     let _ = reader.update(cx, |reader, cx| {
                         if reader.filmstrip.hovered != *hovered {
                             reader.filmstrip.hovered = *hovered;
+                            reader.slider_edge_hover_changed(window, cx);
                             cx.notify();
                         }
                     });
