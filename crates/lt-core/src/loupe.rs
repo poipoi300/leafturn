@@ -288,6 +288,7 @@ impl LoupeTransform {
 pub struct LoupeState {
     active: Option<LoupeActivation>,
     scale: f64,
+    entry_scale: f64,
     anchor: Point,
     cursor: Point,
 }
@@ -302,9 +303,11 @@ impl LoupeState {
     /// Creates an inactive loupe seeded with `config`'s default magnification.
     #[must_use]
     pub fn new(config: &LoupeConfig) -> Self {
+        let scale = config.clamped_default_scale();
         Self {
             active: None,
-            scale: config.clamped_default_scale(),
+            scale,
+            entry_scale: scale,
             anchor: Point::default(),
             cursor: Point::default(),
         }
@@ -357,6 +360,7 @@ impl LoupeState {
     ) {
         self.on_restart(config);
         self.scale = config.clamped_scale(self.scale);
+        self.entry_scale = self.scale;
 
         let centre = finite_point_or(viewport.center(), Point::default());
         let anchor = finite_point_or(cursor, centre);
@@ -446,6 +450,7 @@ impl LoupeState {
     /// Re-clamps the current scale after a live settings edit.
     pub fn on_config_changed(&mut self, config: &LoupeConfig) {
         self.scale = config.clamped_scale(self.scale);
+        self.entry_scale = config.clamped_scale(self.entry_scale);
     }
 
     /// Effective magnification multiplier relative to the current rendered view.
@@ -486,27 +491,31 @@ impl LoupeState {
         if !centre.x.is_finite() || !centre.y.is_finite() {
             return None;
         }
-        let logical = config.clamped_scale(self.scale);
-        let scale = if config.is_base_on_original {
-            if !is_positive_finite(base_display_scale) {
-                return None;
+        let resolve_effective = |logical: f64| -> Option<f64> {
+            if config.is_base_on_original {
+                if !is_positive_finite(base_display_scale) {
+                    return None;
+                }
+                let relative = logical / base_display_scale;
+                is_positive_finite(relative).then_some(relative)
+            } else {
+                Some(logical)
             }
-            let relative = logical / base_display_scale;
-            if !is_positive_finite(relative) {
-                return None;
-            }
-            relative
-        } else {
-            logical
         };
-        // Compute base offset against the live viewport centre and live scale
-        // so resizing the window, toggling side panels, or stepping magnification
-        // never shifts the anchored point under the cursor.
+        let scale = resolve_effective(config.clamped_scale(self.scale))?;
+        let entry_scale = resolve_effective(config.clamped_scale(self.entry_scale))?;
+        // Compute base offset against the live viewport centre and the latched
+        // entry magnification so resizing or toggling side panels holds the
+        // entry anchor stationary, while subsequent magnification steps scale
+        // about the viewport centre (matching NeeView and RFC 0150).
         let offset = Point::new(self.anchor.x - centre.x, self.anchor.y - centre.y);
         let base_point = if config.is_loupe_center {
             Point::new(-offset.x, -offset.y)
         } else {
-            Point::new(-offset.x + offset.x / scale, -offset.y + offset.y / scale)
+            Point::new(
+                -offset.x + offset.x / entry_scale,
+                -offset.y + offset.y / entry_scale,
+            )
         };
         let speed = config.effective_speed();
         let dx = (self.cursor.x - self.anchor.x) * speed;
@@ -892,6 +901,47 @@ mod tests {
         let mapped_center = after_centered.map.apply(anchor);
         assert!(close(mapped_center.x, resized.center().x));
         assert!(close(mapped_center.y, resized.center().y));
+    }
+
+    #[test]
+    fn magnification_step_scales_about_viewport_centre_from_entry_anchor() {
+        let centre = VIEWPORT.center();
+        let offset = Point::new(200.0, -75.0);
+        let anchor = Point::new(centre.x + offset.x, centre.y + offset.y);
+        let config = LoupeConfig {
+            default_scale: 2.0,
+            scale_step: 2.0,
+            maximum_scale: 10.0,
+            is_loupe_center: false,
+            ..LoupeConfig::default()
+        };
+        let mut loupe = LoupeState::new(&config);
+        loupe.enter(&config, LoupeActivation::Toggle, anchor, VIEWPORT);
+
+        // On entry at ×2, the anchor stays fixed under the cursor.
+        let at_entry = loupe.transform(&config, VIEWPORT, 1.0).unwrap();
+        let mapped_entry = at_entry.map.apply(anchor);
+        assert!(close(mapped_entry.x, anchor.x));
+        assert!(close(mapped_entry.y, anchor.y));
+
+        // Stepping to ×4 scales about the viewport centre: centre + (4 / 2) * offset.
+        assert!(loupe.scale_up(&config, 1));
+        assert_eq!(loupe.scale(), 4.0);
+        let at_four = loupe.transform(&config, VIEWPORT, 1.0).unwrap();
+        let mapped_four = at_four.map.apply(anchor);
+        assert!(close(mapped_four.x, centre.x + 2.0 * offset.x));
+        assert!(close(mapped_four.y, centre.y + 2.0 * offset.y));
+
+        // With is_base_on_original, refitting base_display_scale still preserves
+        // the centre-relative ratio (new / old) cleanly.
+        let orig = LoupeConfig {
+            is_base_on_original: true,
+            ..config
+        };
+        let at_refit = loupe.transform(&orig, VIEWPORT, 0.5).unwrap();
+        let mapped_refit = at_refit.map.apply(anchor);
+        assert!(close(mapped_refit.x, centre.x + 2.0 * offset.x));
+        assert!(close(mapped_refit.y, centre.y + 2.0 * offset.y));
     }
 
     #[test]
