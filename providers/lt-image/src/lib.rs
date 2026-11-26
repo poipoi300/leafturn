@@ -545,6 +545,13 @@ impl Session for ImageSession {
         if self.format == ImageFormat::Jpeg {
             let decoder = raster_decoder(&*self.source, self.format)?;
             check_dimensions(decoder.dimensions(), expected)?;
+            if decoder.total_bytes().saturating_add(full_jpeg_rows(width))
+                > self.jpeg_full_workspace
+            {
+                return Err(ProviderError::Corrupt(
+                    "JPEG coding changed after open".into(),
+                ));
+            }
             sink.reserve(shape)?;
             return decode_jpeg_rows(decoder, width, sink);
         }
@@ -586,9 +593,7 @@ fn decode_jpeg_rows(
     let color = decoder.color_type();
     let expand: fn(&[u8]) -> [u8; 4] = match color {
         ColorType::L8 => |luma| [luma[0], luma[0], luma[0], 255],
-        ColorType::La8 => |luma| [luma[0], luma[0], luma[0], luma[1]],
         ColorType::Rgb8 => |rgb| [rgb[0], rgb[1], rgb[2], 255],
-        ColorType::Rgba8 => |rgba| [rgba[0], rgba[1], rgba[2], rgba[3]],
         _ => return Err(ProviderError::Unsupported),
     };
     let channels = usize::from(color.channel_count());
@@ -746,5 +751,53 @@ mod tests {
         ));
         let image = decode_webp(webp_decoder(&record, MAX_METADATA_BYTES).unwrap()).unwrap();
         assert_eq!(image.dimensions(), (3, 2));
+    }
+
+    #[test]
+    fn full_jpeg_rejects_coding_growth_after_open() {
+        use oxiarc_jpeg::{EncodeOptions, InputColor, Subsampling, encode_to_vec_with_options};
+        use std::sync::{Arc, Mutex};
+
+        struct Swapping(Arc<Mutex<Vec<u8>>>);
+
+        impl ByteSource for Swapping {
+            fn len(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+                let guard = self.0.lock().unwrap();
+                let rest = guard
+                    .get(usize::try_from(offset).unwrap()..)
+                    .unwrap_or_default();
+                let read = buf.len().min(rest.len());
+                buf[..read].copy_from_slice(&rest[..read]);
+                Ok(read)
+            }
+        }
+
+        let options = EncodeOptions {
+            subsampling: Subsampling::S444,
+            ..EncodeOptions::default()
+        };
+        let luma =
+            encode_to_vec_with_options(&[64; 16 * 16], 16, 16, InputColor::Luma, &options).unwrap();
+        let rgb = encode_to_vec_with_options(&[64; 16 * 16 * 3], 16, 16, InputColor::Rgb, &options)
+            .unwrap();
+        let shared = Arc::new(Mutex::new(luma));
+        let mut session = ImageProvider::reader()
+            .open(Box::new(Swapping(Arc::clone(&shared))))
+            .unwrap();
+        let description = session.describe().unwrap();
+        let target = DecodeTarget::Full;
+        let contract = OutputContract::for_request(&description, 0, target, 16 * 16 * 4).unwrap();
+        let mut sink = FrameBuf::new(contract);
+        *shared.lock().unwrap() = rgb;
+        assert_eq!(
+            session.decode(&DecodeRequest { index: 0, target }, &mut sink),
+            Err(ProviderError::Corrupt(
+                "JPEG coding changed after open".into()
+            ))
+        );
     }
 }

@@ -5,9 +5,9 @@ use std::io::Read as _;
 use lt_format_api::{
     AlphaMode, ByteSource, FrameShape, FrameSink, Limit, PixelFormat, ProviderError, SourceReader,
 };
-use oxiarc_jpeg::CodingProcess;
 use oxiarc_jpeg::{
-    DecodeLimits, DecodeOptions, Decoder, ImageInfo, JpegError, PixelFormat as JpegPixels, Scale,
+    CodingProcess, DecodeLimits, DecodeOptions, Decoder, EntropyCoding, ImageInfo, JpegError,
+    PixelFormat as JpegPixels, Scale,
 };
 
 use super::{CHUNK, check_dimensions, io_error, rgba_bytes, tiled_tiff::scaled_size};
@@ -31,6 +31,16 @@ impl ScaledJpeg {
         let encoded = checked_input(source).ok()?;
         let mut decoder = decoder(&encoded, Scale::ONE_EIGHTH, MAX_WORKSPACE);
         let info = decoder.read_info().ok()?;
+        if info.entropy != EntropyCoding::Huffman
+            || !matches!(
+                info.process,
+                CodingProcess::Baseline
+                    | CodingProcess::ExtendedSequential
+                    | CodingProcess::Progressive
+            )
+        {
+            return None;
+        }
         let interleaved = first_scan_components(&encoded) == Some(info.num_components);
         (dimensions == (u32::from(info.width), u32::from(info.height)))
             .then_some(Self { info, interleaved })
@@ -38,12 +48,6 @@ impl ScaledJpeg {
 
     pub(super) fn supports_scaled(self) -> bool {
         matches!(self.info.pixel_format(), JpegPixels::L8 | JpegPixels::Rgb8)
-            && matches!(
-                self.info.process,
-                CodingProcess::Baseline
-                    | CodingProcess::ExtendedSequential
-                    | CodingProcess::Progressive
-            )
     }
 
     pub(super) fn is_progressive(self) -> bool {
@@ -227,14 +231,28 @@ fn checked_input(source: &dyn ByteSource) -> Result<Vec<u8>, ProviderError> {
 
 /// Components in the first scan, from the marker segments that precede it.
 fn first_scan_components(encoded: &[u8]) -> Option<u8> {
+    if encoded.get(..2) != Some(&[0xff, 0xd8]) {
+        return None;
+    }
     let mut at = 2;
     loop {
         match *encoded.get(at..at + 5)? {
             // Fill bytes may pad any marker.
             [0xff, 0xff, ..] => at += 1,
-            [0xff, 0xda, _, _, count] => return Some(count),
+            [0xff, 0xda, high, low, count]
+                if (1..=4).contains(&count)
+                    && u16::from_be_bytes([high, low]) == 6 + 2 * u16::from(count) =>
+            {
+                return Some(count);
+            }
+            // zune-jpeg 0.5.15 consumes one byte too many on a 6-byte APP0 segment.
+            [0xff, 0xe0, 0, 6, _] => return None,
             [0xff, marker, high, low, _] if !matches!(marker, 0 | 1 | 0xd0..=0xd9) => {
-                at += 2 + usize::from(u16::from_be_bytes([high, low]));
+                let length = u16::from_be_bytes([high, low]);
+                if length < 2 {
+                    return None;
+                }
+                at += 2 + usize::from(length);
             }
             _ => return None,
         }
@@ -268,7 +286,12 @@ fn error(cause: JpegError) -> ProviderError {
 
 #[cfg(test)]
 mod tests {
-    use super::first_scan_components;
+    use oxiarc_jpeg::{
+        EncodeOptions, EncodeProcess, InputColor, Subsampling, encode_to_vec_with_options,
+    };
+
+    use super::{ScaledJpeg, first_scan_components};
+    use crate::tests::Bytes;
 
     #[test]
     fn the_first_scan_header_names_its_components() {
@@ -279,13 +302,42 @@ mod tests {
         assert_eq!(first_scan_components(&interleaved), Some(3));
         let single = [0xff, 0xd8, 0xff, 0xda, 0, 8, 1];
         assert_eq!(first_scan_components(&single), Some(1));
-        // A restart marker before any scan, a missing marker and truncation.
+        // Restart marker before scan, missing marker, truncation, missing SOI,
+        // 6-byte APP0 (zune-jpeg desync), bad SOS length, zero components, short segment.
         for malformed in [
             &[0xff, 0xd8, 0xff, 0xd0, 0, 8, 1][..],
             &[0xff, 0xd8, 0, 0xda, 0, 8, 1],
             &[0xff, 0xd8, 0xff, 0xfe, 0, 9, 0, 0, 0],
+            &[0x00, 0xd8, 0xff, 0xda, 0, 8, 1],
+            &[
+                0xff, 0xd8, 0xff, 0xe0, 0, 6, 0, 0, 0, 0, 0xff, 0xda, 0, 12, 3,
+            ],
+            &[0xff, 0xd8, 0xff, 0xda, 0, 10, 3],
+            &[0xff, 0xd8, 0xff, 0xda, 0, 6, 0],
+            &[0xff, 0xd8, 0xff, 0xfe, 0, 1, 0],
         ] {
             assert_eq!(first_scan_components(malformed), None);
         }
+    }
+
+    #[test]
+    fn leading_lossless_frame_falls_back_from_scaled_probe() {
+        let rgb = vec![128_u8; 16 * 16 * 3];
+        let options = EncodeOptions {
+            process: EncodeProcess::Progressive,
+            subsampling: Subsampling::S420,
+            ..EncodeOptions::default()
+        };
+        let progressive =
+            encode_to_vec_with_options(&rgb, 16, 16, InputColor::Rgb, &options).unwrap();
+        // Prepend a 3-component SOF3 (lossless) segment right after SOI.
+        let sof3 = [
+            0xff, 0xc3, 0x00, 17, 8, 0, 16, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1,
+        ];
+        let mut crafted = Vec::with_capacity(progressive.len() + sof3.len());
+        crafted.extend_from_slice(&progressive[..2]);
+        crafted.extend_from_slice(&sof3);
+        crafted.extend_from_slice(&progressive[2..]);
+        assert!(ScaledJpeg::probe(&Bytes(crafted), (16, 16)).is_none());
     }
 }
