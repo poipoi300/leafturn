@@ -1,19 +1,24 @@
-//! Windows, floating panels, and detaching and re-attaching a panel.
+//! Windows, floating panels, and moving panels between them.
 //!
-//! A [`Layout`] holds reader windows (a dock area with a centre, up to three
-//! side docks and a reveal setting per edge) and floating panel windows (one
-//! panel and the place it came from). Detaching moves a panel from a reader
-//! window into a floating one; attaching moves it back.
+//! A [`Layout`] holds reader windows (a dock area with a content area, up to
+//! three side docks, a reveal setting per edge and the bars along the edges)
+//! and floating panel windows (one panel and the place it came from).
+//! Detaching moves a panel from a reader window into a floating one;
+//! attaching moves it back. The page view itself can float too
+//! ([`Layout::float_main_view`]), which leaves its reader window's content
+//! area empty, as NeeView's floating main view does.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bars::{BarError, BarId, BarItem, Bars};
 use crate::dock::{DockTree, InvalidIdent, InvalidTree, PanelId, check_ident};
 use crate::geometry::Edge;
 use crate::monitors::{
     Monitor, PlacementPolicy, RestoreError, RestoredPlacement, WindowPlacement, restore,
 };
+use crate::panel::PanelKind;
 use crate::reveal::{InvalidRevealConfig, RevealConfig, RevealMode};
 
 /// Size given to a dock that is created to receive an attached panel.
@@ -78,6 +83,20 @@ pub enum DockSide {
     Bottom,
 }
 
+impl DockSide {
+    /// Every side, in layout order.
+    pub const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Bottom];
+
+    /// The window edge the dock lies along, whose reveal setting it follows.
+    pub const fn edge(self) -> Edge {
+        match self {
+            Self::Left => Edge::Left,
+            Self::Right => Edge::Right,
+            Self::Bottom => Edge::Bottom,
+        }
+    }
+}
+
 impl From<DockSide> for Region {
     fn from(side: DockSide) -> Self {
         match side {
@@ -89,7 +108,8 @@ impl From<DockSide> for Region {
 }
 
 impl Region {
-    fn side(self) -> Option<DockSide> {
+    /// The dock side of a region, or `None` for the centre.
+    pub const fn side(self) -> Option<DockSide> {
         match self {
             Region::Center => None,
             Region::Left => Some(DockSide::Left),
@@ -122,14 +142,19 @@ pub struct EdgeSetting {
 /// A window that shows the content area and docks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reader {
-    /// The content area.
-    pub center: DockTree,
+    /// The content area, or `None` while the page view floats in a window of
+    /// its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<DockTree>,
     /// The side docks that exist.
     #[serde(default)]
     pub docks: BTreeMap<DockSide, Dock>,
     /// How each edge reveals; an edge not listed is pinned.
     #[serde(default)]
     pub edges: BTreeMap<Edge, EdgeSetting>,
+    /// The bars along the edges.
+    #[serde(default, skip_serializing_if = "Bars::is_empty")]
+    pub bars: Bars,
 }
 
 /// Where a floating panel returns to.
@@ -216,6 +241,15 @@ pub enum LayoutError {
         /// The offending field.
         source: InvalidRevealConfig,
     },
+    /// A window's bars repeat a bar or an item, or an edit named one that
+    /// is not there.
+    #[error("window {window:?} bars: {source}")]
+    BadBars {
+        /// The window.
+        window: String,
+        /// What is wrong.
+        source: BarError,
+    },
     /// An edit named a panel that no reader window shows.
     #[error("no reader window shows panel {0:?}")]
     UnknownPanel(String),
@@ -225,9 +259,15 @@ pub enum LayoutError {
     /// Attach was asked for a window that is not a floating panel.
     #[error("window {0:?} is not a floating panel")]
     NotFloating(String),
+    /// An edit that needs a reader window named a floating one.
+    #[error("window {0:?} is not a reader window")]
+    NotReader(String),
     /// The panel is the last one in the content area of its window.
     #[error("panel {0:?} is the last one in its window's content area")]
     LastCenterPanel(String),
+    /// The page view already floats.
+    #[error("the page view already floats in window {0:?}")]
+    MainViewFloating(String),
 }
 
 /// Where an edit put a panel back.
@@ -239,45 +279,142 @@ pub struct Attached {
     pub region: Region,
 }
 
+/// Where a panel sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Place {
+    /// A region of a reader window.
+    Region(Region),
+    /// A floating window of its own.
+    Floating,
+}
+
+/// A stop of the keyboard's `F6` cycle: the shown tab of one place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusTarget {
+    /// The window holding the panel.
+    pub window: WindowId,
+    /// Where the panel sits in that window.
+    pub place: Place,
+    /// The panel that takes focus.
+    pub panel: PanelId,
+}
+
 impl Reader {
-    fn tree(&self, region: Region) -> Option<&DockTree> {
+    /// A reader showing `center` with no docks, bars or edge settings.
+    pub fn new(center: DockTree) -> Self {
+        Self {
+            center: Some(center),
+            docks: BTreeMap::new(),
+            edges: BTreeMap::new(),
+            bars: Bars::new(),
+        }
+    }
+
+    /// The panels of a region, if it has any.
+    pub fn tree(&self, region: Region) -> Option<&DockTree> {
         match region.side() {
-            None => Some(&self.center),
+            None => self.center.as_ref(),
             Some(side) => self.docks.get(&side).map(|dock| &dock.tree),
         }
     }
 
-    fn regions(&self) -> impl Iterator<Item = Region> + '_ {
-        std::iter::once(Region::Center).chain(self.docks.keys().map(|side| Region::from(*side)))
+    fn tree_mut(&mut self, region: Region) -> Option<&mut DockTree> {
+        match region.side() {
+            None => self.center.as_mut(),
+            Some(side) => self.docks.get_mut(&side).map(|dock| &mut dock.tree),
+        }
     }
 
-    fn region_of(&self, panel: &PanelId) -> Option<Region> {
+    /// Every region that holds panels, the centre first.
+    pub fn regions(&self) -> impl Iterator<Item = Region> + '_ {
+        self.center
+            .iter()
+            .map(|_| Region::Center)
+            .chain(self.docks.keys().map(|side| Region::from(*side)))
+    }
+
+    /// The region holding `panel`.
+    pub fn region_of(&self, panel: &PanelId) -> Option<Region> {
         self.regions()
             .find(|region| self.tree(*region).is_some_and(|tree| tree.contains(panel)))
     }
 
-    fn insert(&mut self, region: Region, panel: PanelId) {
+    /// Every panel, the centre first.
+    pub fn panels(&self) -> Vec<&PanelId> {
+        let docks = self.docks.values().flat_map(|dock| dock.tree.panels());
+        self.center
+            .iter()
+            .flat_map(DockTree::panels)
+            .chain(docks)
+            .collect()
+    }
+
+    /// How `edge` reveals: its setting, or pinned when it has none.
+    pub fn edge(&self, edge: Edge) -> EdgeSetting {
+        self.edges.get(&edge).copied().unwrap_or_default()
+    }
+
+    /// Put `panel` into `region`, creating the dock (or the content area)
+    /// when there is none. A shown panel becomes its group's tab and opens a
+    /// closed dock; a hidden one leaves both alone.
+    fn insert(&mut self, region: Region, panel: PanelId, show: bool) {
         let Some(side) = region.side() else {
-            self.center.insert_into_first_tabs(panel);
+            match &mut self.center {
+                Some(center) => center.add_to_first_tabs(panel, show),
+                None => self.center = Some(DockTree::tabs([panel])),
+            }
             return;
         };
         match self.docks.get_mut(&side) {
             Some(dock) => {
-                dock.tree.insert_into_first_tabs(panel);
-                dock.open = true;
+                dock.tree.add_to_first_tabs(panel, show);
+                dock.open |= show;
             }
             None => {
-                let tree = DockTree::tabs([panel]);
                 self.docks.insert(
                     side,
                     Dock {
-                        tree,
+                        tree: DockTree::tabs([panel]),
                         size: DEFAULT_DOCK_SIZE,
-                        open: true,
+                        open: show,
                     },
                 );
             }
         }
+    }
+
+    /// Take `panel` out of `region`; an emptied dock disappears, and an
+    /// emptied content area only when `allow_empty_center` is set.
+    fn take(
+        &mut self,
+        panel: &PanelId,
+        region: Region,
+        allow_empty_center: bool,
+    ) -> Result<(), LayoutError> {
+        match region.side() {
+            None => {
+                let Some(center) = self.center.take() else {
+                    return Ok(());
+                };
+                let outcome = center.clone().without_panel(panel);
+                if outcome.tree.is_none() && !allow_empty_center {
+                    self.center = Some(center);
+                    return Err(LayoutError::LastCenterPanel(panel.as_str().to_owned()));
+                }
+                self.center = outcome.tree;
+            }
+            Some(side) => {
+                if let Some(dock) = self.docks.get_mut(&side) {
+                    match dock.tree.clone().without_panel(panel).tree {
+                        Some(tree) => dock.tree = tree,
+                        None => {
+                            self.docks.remove(&side);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -287,23 +424,82 @@ impl Layout {
         self.windows.iter().find(|window| &window.id == id)
     }
 
+    /// The reader window with `id`.
+    pub fn reader(&self, id: &WindowId) -> Option<&Reader> {
+        self.window(id).and_then(|window| match &window.content {
+            WindowContent::Reader(reader) => Some(reader),
+            WindowContent::Panel(_) => None,
+        })
+    }
+
+    /// The reader window with `id`, for editing.
+    pub fn reader_mut(&mut self, id: &WindowId) -> Option<&mut Reader> {
+        self.windows
+            .iter_mut()
+            .find_map(|window| match &mut window.content {
+                WindowContent::Reader(reader) if &window.id == id => Some(reader),
+                _ => None,
+            })
+    }
+
+    /// The first reader window, which takes panels that have no home left.
+    pub fn first_reader(&self) -> Option<&WindowId> {
+        self.windows
+            .iter()
+            .find(|window| matches!(window.content, WindowContent::Reader(_)))
+            .map(|window| &window.id)
+    }
+
     /// Every panel in every window, in a stable order.
     pub fn panels(&self) -> Vec<&PanelId> {
         self.windows
             .iter()
             .flat_map(|window| match &window.content {
-                WindowContent::Reader(reader) => {
-                    let docks = reader.docks.values().flat_map(|dock| dock.tree.panels());
-                    reader
-                        .center
-                        .panels()
-                        .into_iter()
-                        .chain(docks)
-                        .collect::<Vec<_>>()
-                }
+                WindowContent::Reader(reader) => reader.panels(),
                 WindowContent::Panel(floating) => vec![&floating.panel],
             })
             .collect()
+    }
+
+    /// The window and place holding `panel`.
+    pub fn locate(&self, panel: &PanelId) -> Option<(&WindowId, Place)> {
+        self.windows
+            .iter()
+            .find_map(|window| match &window.content {
+                WindowContent::Reader(reader) => reader
+                    .region_of(panel)
+                    .map(|region| (&window.id, Place::Region(region))),
+                WindowContent::Panel(floating) => {
+                    (&floating.panel == panel).then_some((&window.id, Place::Floating))
+                }
+            })
+    }
+
+    /// Whether `panel` is on screen: floating, the shown tab of a content
+    /// area, or the shown tab of an open dock.
+    pub fn is_shown(&self, panel: &PanelId) -> bool {
+        let Some((window, place)) = self.locate(panel) else {
+            return false;
+        };
+        let Place::Region(region) = place else {
+            return true;
+        };
+        let reader = self.reader(window).expect("located in a reader");
+        let open = region
+            .side()
+            .is_none_or(|side| reader.docks.get(&side).is_some_and(|dock| dock.open));
+        open && reader.tree(region).is_some_and(|tree| tree.is_shown(panel))
+    }
+
+    /// The floating window that hosts the page view, if it floats.
+    pub fn main_view_window(&self) -> Option<&WindowId> {
+        let viewer = PanelKind::Viewer.id();
+        self.windows
+            .iter()
+            .find_map(|window| match &window.content {
+                WindowContent::Panel(floating) if floating.panel == viewer => Some(&window.id),
+                _ => None,
+            })
     }
 
     /// Check the invariants the rest of the program relies on.
@@ -339,12 +535,36 @@ impl Layout {
     /// Move `panel` out of its reader window into a new floating window.
     ///
     /// An emptied dock is removed. The last panel in a window's content area
-    /// cannot be detached, so a reader window always has something to show.
+    /// cannot be detached, so a reader window always has something to show;
+    /// the page view floats with [`Self::float_main_view`] instead.
     pub fn detach_panel(
         &mut self,
         panel: &PanelId,
         window: WindowId,
         placement: WindowPlacement,
+    ) -> Result<(), LayoutError> {
+        self.detach(panel, window, placement, false)
+    }
+
+    /// Move the page view into a new floating window, leaving its reader
+    /// window's content area empty until it comes back.
+    pub fn float_main_view(
+        &mut self,
+        window: WindowId,
+        placement: WindowPlacement,
+    ) -> Result<(), LayoutError> {
+        if let Some(floating) = self.main_view_window() {
+            return Err(LayoutError::MainViewFloating(floating.as_str().to_owned()));
+        }
+        self.detach(&PanelKind::Viewer.id(), window, placement, true)
+    }
+
+    fn detach(
+        &mut self,
+        panel: &PanelId,
+        window: WindowId,
+        placement: WindowPlacement,
+        allow_empty_center: bool,
     ) -> Result<(), LayoutError> {
         if self.window(&window).is_some() {
             return Err(LayoutError::DuplicateWindow(window.as_str().to_owned()));
@@ -352,36 +572,15 @@ impl Layout {
         if !placement.bounds.is_valid() {
             return Err(LayoutError::BadBounds(window.as_str().to_owned()));
         }
-        let unknown = || LayoutError::UnknownPanel(panel.as_str().to_owned());
-        let (home, region) = self
-            .windows
-            .iter()
-            .find_map(|candidate| match &candidate.content {
-                WindowContent::Reader(reader) => reader
-                    .region_of(panel)
-                    .map(|region| (candidate.id.clone(), region)),
-                WindowContent::Panel(_) => None,
-            })
-            .ok_or_else(unknown)?;
-        let reader = self.reader_mut(&home).ok_or_else(unknown)?;
-        match region.side() {
-            None => {
-                let outcome = reader.center.clone().without_panel(panel);
-                reader.center = outcome
-                    .tree
-                    .ok_or_else(|| LayoutError::LastCenterPanel(panel.as_str().to_owned()))?;
-            }
-            Some(side) => {
-                if let Some(dock) = reader.docks.get_mut(&side) {
-                    match dock.tree.clone().without_panel(panel).tree {
-                        Some(tree) => dock.tree = tree,
-                        None => {
-                            reader.docks.remove(&side);
-                        }
-                    }
-                }
-            }
-        }
+        let (home, region) = match self.locate(panel) {
+            Some((home, Place::Region(region))) => (home.clone(), region),
+            _ => return Err(LayoutError::UnknownPanel(panel.as_str().to_owned())),
+        };
+        self.reader_mut(&home).expect("located in a reader").take(
+            panel,
+            region,
+            allow_empty_center,
+        )?;
         self.windows.push(WindowLayout {
             id: window,
             placement,
@@ -399,6 +598,10 @@ impl Layout {
     /// Close the floating window `window` and put its panel back where it came
     /// from. When that reader window is gone, the first reader window takes it.
     pub fn attach_panel(&mut self, window: &WindowId) -> Result<Attached, LayoutError> {
+        self.attach(window, true)
+    }
+
+    fn attach(&mut self, window: &WindowId, show: bool) -> Result<Attached, LayoutError> {
         let index = self
             .windows
             .iter()
@@ -408,25 +611,271 @@ impl Layout {
             return Err(LayoutError::NotFloating(window.as_str().to_owned()));
         };
         let FloatingPanel { panel, home } = floating.clone();
-        let target = if self.reader_mut(&home.window).is_some() {
+        let target = if self.reader(&home.window).is_some() {
             home.window
         } else {
-            self.windows
-                .iter()
-                .find_map(|candidate| {
-                    matches!(candidate.content, WindowContent::Reader(_))
-                        .then(|| candidate.id.clone())
-                })
+            self.first_reader()
+                .cloned()
                 .ok_or(LayoutError::NoReaderWindow)?
         };
         self.windows.remove(index);
-        if let Some(reader) = self.reader_mut(&target) {
-            reader.insert(home.region, panel);
-        }
+        self.reader_mut(&target)
+            .expect("the target is a reader")
+            .insert(home.region, panel, show);
         Ok(Attached {
             window: target,
             region: home.region,
         })
+    }
+
+    /// Move `panel` into `region` of the reader window `window` and show it,
+    /// closing the floating window it was in. Moving the last panel out of a
+    /// content area is refused.
+    pub fn dock_panel(
+        &mut self,
+        panel: &PanelId,
+        window: &WindowId,
+        region: Region,
+    ) -> Result<(), LayoutError> {
+        if self.reader(window).is_none() {
+            return Err(match self.window(window) {
+                Some(_) => LayoutError::NotReader(window.as_str().to_owned()),
+                None => LayoutError::UnknownWindow(window.as_str().to_owned()),
+            });
+        }
+        match self.locate(panel) {
+            Some((from, Place::Region(current))) => {
+                if from == window && current == region {
+                    let reader = self.reader_mut(window).expect("checked above");
+                    reader
+                        .tree_mut(region)
+                        .expect("holds the panel")
+                        .activate(panel);
+                    if let Some(dock) = region.side().and_then(|side| reader.docks.get_mut(&side)) {
+                        dock.open = true;
+                    }
+                    return Ok(());
+                }
+                let from = from.clone();
+                self.reader_mut(&from)
+                    .expect("located in a reader")
+                    .take(panel, current, false)?;
+            }
+            Some((floating, Place::Floating)) => {
+                let floating = floating.clone();
+                self.windows.retain(|candidate| candidate.id != floating);
+            }
+            None => return Err(LayoutError::UnknownPanel(panel.as_str().to_owned())),
+        }
+        self.reader_mut(window)
+            .expect("checked above")
+            .insert(region, panel.clone(), true);
+        Ok(())
+    }
+
+    /// Show `panel`: it becomes the shown tab of its group and a closed dock
+    /// opens. A panel no window holds joins `home` of the first reader
+    /// window. Returns the window and place that show it.
+    pub fn show_panel(
+        &mut self,
+        panel: &PanelId,
+        home: Region,
+    ) -> Result<(WindowId, Place), LayoutError> {
+        let (window, place) = match self.locate(panel) {
+            Some((window, place)) => (window.clone(), place),
+            None => {
+                let window = self
+                    .first_reader()
+                    .cloned()
+                    .ok_or(LayoutError::NoReaderWindow)?;
+                self.reader_mut(&window)
+                    .expect("first_reader is a reader")
+                    .insert(home, panel.clone(), true);
+                return Ok((window, Place::Region(home)));
+            }
+        };
+        if let Place::Region(region) = place {
+            let reader = self.reader_mut(&window).expect("located in a reader");
+            reader
+                .tree_mut(region)
+                .expect("holds the panel")
+                .activate(panel);
+            if let Some(dock) = region.side().and_then(|side| reader.docks.get_mut(&side)) {
+                dock.open = true;
+            }
+        }
+        Ok((window, place))
+    }
+
+    /// Hide `panel`: a dock that shows it closes, and a floating panel goes
+    /// back to its home without being shown. A panel in a content area or
+    /// already out of sight stays. Returns whether anything changed.
+    pub fn hide_panel(&mut self, panel: &PanelId) -> Result<bool, LayoutError> {
+        if !self.is_shown(panel) {
+            return Ok(false);
+        }
+        let (window, place) = self.locate(panel).expect("a shown panel is located");
+        let window = window.clone();
+        match place {
+            Place::Floating => {
+                self.attach(&window, false)?;
+                Ok(true)
+            }
+            Place::Region(Region::Center) => Ok(false),
+            Place::Region(region) => {
+                let side = region.side().expect("not the centre");
+                let reader = self.reader_mut(&window).expect("located in a reader");
+                reader.docks.get_mut(&side).expect("a shown dock").open = false;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Hide `panel` when it is shown and show it otherwise, as NeeView's
+    /// `ToggleVisible…` commands do. Returns whether it is shown afterwards.
+    pub fn toggle_panel(&mut self, panel: &PanelId, home: Region) -> Result<bool, LayoutError> {
+        if self.is_shown(panel) && self.hide_panel(panel)? {
+            return Ok(false);
+        }
+        self.show_panel(panel, home)?;
+        Ok(true)
+    }
+
+    /// Make `panel` the shown tab of its group, leaving docks as they are.
+    pub fn activate_panel(&mut self, panel: &PanelId) -> Result<(), LayoutError> {
+        self.edit_tree_of(panel, |tree| tree.activate(panel))
+    }
+
+    /// Move `panel` to `index` within its tab group.
+    pub fn move_tab(&mut self, panel: &PanelId, index: usize) -> Result<(), LayoutError> {
+        self.edit_tree_of(panel, |tree| tree.move_tab(panel, index))
+    }
+
+    fn edit_tree_of(
+        &mut self,
+        panel: &PanelId,
+        edit: impl FnOnce(&mut DockTree) -> bool,
+    ) -> Result<(), LayoutError> {
+        let unknown = || LayoutError::UnknownPanel(panel.as_str().to_owned());
+        let Some((window, Place::Region(region))) = self.locate(panel) else {
+            return Err(unknown());
+        };
+        let window = window.clone();
+        let tree = self
+            .reader_mut(&window)
+            .and_then(|reader| reader.tree_mut(region))
+            .ok_or_else(unknown)?;
+        edit(tree);
+        Ok(())
+    }
+
+    /// Pin, overlay or auto-hide `edge` of the reader window `window`,
+    /// keeping its timing parameters.
+    pub fn set_edge_mode(
+        &mut self,
+        window: &WindowId,
+        edge: Edge,
+        mode: RevealMode,
+    ) -> Result<(), LayoutError> {
+        let reader = self.reader_for_edit(window)?;
+        let mut setting = reader.edge(edge);
+        setting.mode = mode;
+        if setting == EdgeSetting::default() {
+            reader.edges.remove(&edge);
+        } else {
+            reader.edges.insert(edge, setting);
+        }
+        Ok(())
+    }
+
+    /// Move a bar of `window` to `edge`, at `index` from the outside.
+    pub fn move_bar(
+        &mut self,
+        window: &WindowId,
+        bar: &BarId,
+        edge: Edge,
+        index: usize,
+    ) -> Result<(), LayoutError> {
+        let name = window.as_str().to_owned();
+        self.reader_for_edit(window)?
+            .bars
+            .move_bar(bar, edge, index)
+            .map_err(|source| LayoutError::BadBars {
+                window: name,
+                source,
+            })
+    }
+
+    /// Move a bar item of `window` onto the bar `to`, at `index`.
+    pub fn move_bar_item(
+        &mut self,
+        window: &WindowId,
+        item: &BarItem,
+        to: &BarId,
+        index: usize,
+    ) -> Result<(), LayoutError> {
+        let name = window.as_str().to_owned();
+        self.reader_for_edit(window)?
+            .bars
+            .move_item(item, to, index)
+            .map_err(|source| LayoutError::BadBars {
+                window: name,
+                source,
+            })
+    }
+
+    fn reader_for_edit(&mut self, window: &WindowId) -> Result<&mut Reader, LayoutError> {
+        match self.window(window) {
+            None => Err(LayoutError::UnknownWindow(window.as_str().to_owned())),
+            Some(found) if !matches!(found.content, WindowContent::Reader(_)) => {
+                Err(LayoutError::NotReader(window.as_str().to_owned()))
+            }
+            Some(_) => Ok(self.reader_mut(window).expect("checked above")),
+        }
+    }
+
+    /// The stops of the `F6` cycle, in order: per reader window, the shown tab
+    /// of the content area and of each dock that can take focus (an open one,
+    /// or one on an auto-hide edge, which reveals as focus enters), then each
+    /// floating window's panel.
+    pub fn focus_order(&self) -> Vec<FocusTarget> {
+        let mut order = Vec::new();
+        for window in &self.windows {
+            let WindowContent::Reader(reader) = &window.content else {
+                continue;
+            };
+            let mut stop = |place: Place, tree: &DockTree| {
+                if let Some(panel) = tree.active_panel() {
+                    order.push(FocusTarget {
+                        window: window.id.clone(),
+                        place,
+                        panel: panel.clone(),
+                    });
+                }
+            };
+            if let Some(center) = &reader.center {
+                stop(Place::Region(Region::Center), center);
+            }
+            for (side, dock) in &reader.docks {
+                let auto_hide = reader.edge(side.edge()).mode == RevealMode::AutoHide;
+                if dock.open || auto_hide {
+                    stop(Place::Region(Region::from(*side)), &dock.tree);
+                }
+            }
+        }
+        order.extend(
+            self.windows
+                .iter()
+                .filter_map(|window| match &window.content {
+                    WindowContent::Panel(floating) => Some(FocusTarget {
+                        window: window.id.clone(),
+                        place: Place::Floating,
+                        panel: floating.panel.clone(),
+                    }),
+                    WindowContent::Reader(_) => None,
+                }),
+        );
+        order
     }
 
     /// Choose a placement for every window on the monitors that exist now.
@@ -443,15 +892,6 @@ impl Layout {
             })
             .collect()
     }
-
-    fn reader_mut(&mut self, id: &WindowId) -> Option<&mut Reader> {
-        self.windows
-            .iter_mut()
-            .find_map(|window| match &mut window.content {
-                WindowContent::Reader(reader) if &window.id == id => Some(reader),
-                _ => None,
-            })
-    }
 }
 
 fn validate_reader(window: &WindowId, reader: &Reader) -> Result<(), LayoutError> {
@@ -461,10 +901,11 @@ fn validate_reader(window: &WindowId, reader: &Reader) -> Result<(), LayoutError
         region,
         source,
     };
-    reader
-        .center
-        .validate()
-        .map_err(|source| bad_tree(Region::Center, source))?;
+    if let Some(center) = &reader.center {
+        center
+            .validate()
+            .map_err(|source| bad_tree(Region::Center, source))?;
+    }
     for (side, dock) in &reader.docks {
         dock.tree
             .validate()
@@ -483,451 +924,14 @@ fn validate_reader(window: &WindowId, reader: &Reader) -> Result<(), LayoutError
                 source,
             })?;
     }
-    Ok(())
+    reader
+        .bars
+        .validate()
+        .map_err(|source| LayoutError::BadBars {
+            window: name(),
+            source,
+        })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dock::Axis;
-    use crate::geometry::{Point, Rect, Size};
-    use crate::monitors::{Fallback, MonitorId, WindowState};
-
-    fn panel(text: &str) -> PanelId {
-        PanelId::new(text).unwrap()
-    }
-
-    fn window_id(text: &str) -> WindowId {
-        WindowId::new(text).unwrap()
-    }
-
-    fn placement(monitor: &str) -> WindowPlacement {
-        WindowPlacement {
-            monitor: MonitorId::new(monitor).unwrap(),
-            bounds: Rect::new(Point::new(100.0, 100.0), Size::new(800.0, 600.0)),
-            state: WindowState::Normal,
-        }
-    }
-
-    fn reader(center: DockTree, docks: &[(DockSide, DockTree)]) -> Reader {
-        Reader {
-            center,
-            docks: docks
-                .iter()
-                .map(|(side, tree)| {
-                    (
-                        *side,
-                        Dock {
-                            tree: tree.clone(),
-                            size: 240.0,
-                            open: true,
-                        },
-                    )
-                })
-                .collect(),
-            edges: BTreeMap::new(),
-        }
-    }
-
-    fn main_window(reader: Reader) -> WindowLayout {
-        WindowLayout {
-            id: window_id("main"),
-            placement: placement("DP-1"),
-            content: WindowContent::Reader(reader),
-        }
-    }
-
-    fn classic() -> Layout {
-        let center = DockTree::tabs([panel("viewer")]);
-        let left = DockTree::tabs([panel("bookshelf"), panel("page-list")]);
-        let bottom = DockTree::tabs([panel("info")]);
-        Layout {
-            windows: vec![main_window(reader(
-                center,
-                &[(DockSide::Left, left), (DockSide::Bottom, bottom)],
-            ))],
-        }
-    }
-
-    fn main_reader(layout: &Layout) -> &Reader {
-        match &layout.window(&window_id("main")).unwrap().content {
-            WindowContent::Reader(reader) => reader,
-            WindowContent::Panel(_) => panic!("main is a reader"),
-        }
-    }
-
-    #[test]
-    fn a_classic_layout_is_valid_and_lists_panels_in_a_stable_order() {
-        let layout = classic();
-        assert_eq!(layout.validate(), Ok(()));
-        let names: Vec<_> = layout.panels().iter().map(|p| p.as_str()).collect();
-        assert_eq!(names, ["viewer", "bookshelf", "page-list", "info"]);
-    }
-
-    #[test]
-    fn detaching_a_tab_opens_a_floating_window_that_remembers_its_home() {
-        let mut layout = classic();
-        layout
-            .detach_panel(&panel("page-list"), window_id("float-1"), placement("DP-1"))
-            .unwrap();
-        assert_eq!(layout.validate(), Ok(()));
-        let floating = layout.window(&window_id("float-1")).unwrap();
-        assert_eq!(
-            floating.content,
-            WindowContent::Panel(FloatingPanel {
-                panel: panel("page-list"),
-                home: Home {
-                    window: window_id("main"),
-                    region: Region::Left
-                },
-            })
-        );
-        let left = &main_reader(&layout).docks[&DockSide::Left].tree;
-        assert_eq!(left, &DockTree::tabs([panel("bookshelf")]));
-    }
-
-    #[test]
-    fn detaching_the_only_panel_of_a_dock_removes_the_dock() {
-        let mut layout = classic();
-        layout
-            .detach_panel(&panel("info"), window_id("float-1"), placement("DP-1"))
-            .unwrap();
-        assert!(!main_reader(&layout).docks.contains_key(&DockSide::Bottom));
-        assert_eq!(layout.validate(), Ok(()));
-    }
-
-    #[test]
-    fn the_last_content_panel_cannot_be_detached() {
-        let mut layout = classic();
-        let error = layout
-            .detach_panel(&panel("viewer"), window_id("float-1"), placement("DP-1"))
-            .unwrap_err();
-        assert_eq!(error, LayoutError::LastCenterPanel("viewer".into()));
-        assert_eq!(layout, classic());
-    }
-
-    #[test]
-    fn one_of_several_content_panels_can_be_detached() {
-        let mut layout = classic();
-        if let WindowContent::Reader(reader) = &mut layout.windows[0].content {
-            reader.center = DockTree::split(
-                Axis::Horizontal,
-                [
-                    DockTree::tabs([panel("viewer")]),
-                    DockTree::tabs([panel("compare")]),
-                ],
-            );
-        }
-        layout
-            .detach_panel(&panel("compare"), window_id("float-1"), placement("DP-1"))
-            .unwrap();
-        assert_eq!(
-            main_reader(&layout).center,
-            DockTree::tabs([panel("viewer")])
-        );
-    }
-
-    #[test]
-    fn detach_refuses_an_unknown_panel_and_a_taken_window_id() {
-        let mut layout = classic();
-        let unknown = layout.detach_panel(&panel("nope"), window_id("f"), placement("DP-1"));
-        assert_eq!(unknown, Err(LayoutError::UnknownPanel("nope".into())));
-        let taken = layout.detach_panel(&panel("info"), window_id("main"), placement("DP-1"));
-        assert_eq!(taken, Err(LayoutError::DuplicateWindow("main".into())));
-        assert_eq!(layout, classic());
-    }
-
-    #[test]
-    fn detach_refuses_unusable_bounds_without_touching_the_layout() {
-        let mut layout = classic();
-        let mut placement = placement("DP-1");
-        placement.bounds.size.height = f32::INFINITY;
-        let result = layout.detach_panel(&panel("info"), window_id("f"), placement);
-        assert_eq!(result, Err(LayoutError::BadBounds("f".into())));
-        assert_eq!(layout, classic());
-    }
-
-    #[test]
-    fn a_panel_already_floating_cannot_be_detached_again() {
-        let mut layout = classic();
-        layout
-            .detach_panel(&panel("info"), window_id("f1"), placement("DP-1"))
-            .unwrap();
-        let again = layout.detach_panel(&panel("info"), window_id("f2"), placement("DP-1"));
-        assert_eq!(again, Err(LayoutError::UnknownPanel("info".into())));
-    }
-
-    #[test]
-    fn attaching_returns_the_panel_to_its_dock_and_closes_the_window() {
-        let mut layout = classic();
-        layout
-            .detach_panel(&panel("page-list"), window_id("f1"), placement("DP-1"))
-            .unwrap();
-        let attached = layout.attach_panel(&window_id("f1")).unwrap();
-        assert_eq!(
-            attached,
-            Attached {
-                window: window_id("main"),
-                region: Region::Left
-            }
-        );
-        assert!(layout.window(&window_id("f1")).is_none());
-        assert_eq!(layout.validate(), Ok(()));
-        let left = &main_reader(&layout).docks[&DockSide::Left].tree;
-        assert_eq!(
-            left,
-            &DockTree::Tabs {
-                panels: vec![panel("bookshelf"), panel("page-list")],
-                active: 1
-            }
-        );
-    }
-
-    #[test]
-    fn attaching_recreates_a_dock_that_was_removed_and_opens_a_closed_one() {
-        let mut layout = classic();
-        layout
-            .detach_panel(&panel("info"), window_id("f1"), placement("DP-1"))
-            .unwrap();
-        layout.attach_panel(&window_id("f1")).unwrap();
-        let bottom = &main_reader(&layout).docks[&DockSide::Bottom];
-        assert_eq!((bottom.size, bottom.open), (DEFAULT_DOCK_SIZE, true));
-
-        layout
-            .detach_panel(&panel("page-list"), window_id("f2"), placement("DP-1"))
-            .unwrap();
-        if let WindowContent::Reader(reader) = &mut layout.windows[0].content {
-            reader.docks.get_mut(&DockSide::Left).unwrap().open = false;
-        }
-        layout.attach_panel(&window_id("f2")).unwrap();
-        assert!(main_reader(&layout).docks[&DockSide::Left].open);
-    }
-
-    #[test]
-    fn a_centre_panel_returns_to_the_content_area() {
-        let mut layout = classic();
-        if let WindowContent::Reader(reader) = &mut layout.windows[0].content {
-            reader.center = DockTree::split(
-                Axis::Horizontal,
-                [
-                    DockTree::tabs([panel("viewer")]),
-                    DockTree::tabs([panel("compare")]),
-                ],
-            );
-        }
-        layout
-            .detach_panel(&panel("compare"), window_id("f1"), placement("DP-1"))
-            .unwrap();
-        layout.attach_panel(&window_id("f1")).unwrap();
-        assert!(main_reader(&layout).center.contains(&panel("compare")));
-    }
-
-    #[test]
-    fn attaching_falls_back_to_the_first_reader_when_the_home_window_is_gone() {
-        let mut layout = classic();
-        layout.windows.push(WindowLayout {
-            id: window_id("f1"),
-            placement: placement("DP-1"),
-            content: WindowContent::Panel(FloatingPanel {
-                panel: panel("log"),
-                home: Home {
-                    window: window_id("closed"),
-                    region: Region::Right,
-                },
-            }),
-        });
-        let attached = layout.attach_panel(&window_id("f1")).unwrap();
-        assert_eq!(
-            attached,
-            Attached {
-                window: window_id("main"),
-                region: Region::Right
-            }
-        );
-        assert!(main_reader(&layout).docks.contains_key(&DockSide::Right));
-    }
-
-    #[test]
-    fn attach_refuses_unknown_and_non_floating_windows() {
-        let mut layout = classic();
-        assert_eq!(
-            layout.attach_panel(&window_id("zz")),
-            Err(LayoutError::UnknownWindow("zz".into()))
-        );
-        assert_eq!(
-            layout.attach_panel(&window_id("main")),
-            Err(LayoutError::NotFloating("main".into()))
-        );
-    }
-
-    #[test]
-    fn attaching_without_any_reader_window_is_an_error() {
-        let mut layout = Layout {
-            windows: vec![WindowLayout {
-                id: window_id("f1"),
-                placement: placement("DP-1"),
-                content: WindowContent::Panel(FloatingPanel {
-                    panel: panel("log"),
-                    home: Home {
-                        window: window_id("gone"),
-                        region: Region::Left,
-                    },
-                }),
-            }],
-        };
-        assert_eq!(
-            layout.attach_panel(&window_id("f1")),
-            Err(LayoutError::NoReaderWindow)
-        );
-    }
-
-    #[test]
-    fn detach_then_attach_is_the_identity_for_a_single_tab_dock_panel() {
-        let before = classic();
-        let mut layout = before.clone();
-        layout
-            .detach_panel(&panel("info"), window_id("f1"), placement("DP-1"))
-            .unwrap();
-        layout.attach_panel(&window_id("f1")).unwrap();
-        let mut expected = before;
-        if let WindowContent::Reader(reader) = &mut expected.windows[0].content {
-            reader.docks.get_mut(&DockSide::Bottom).unwrap().size = DEFAULT_DOCK_SIZE;
-        }
-        assert_eq!(layout, expected);
-    }
-
-    #[test]
-    fn validation_rejects_each_broken_invariant() {
-        let mut layout = classic();
-        layout.windows.push(layout.windows[0].clone());
-        assert_eq!(
-            layout.validate(),
-            Err(LayoutError::DuplicateWindow("main".into()))
-        );
-
-        let mut layout = classic();
-        let mut copy = layout.windows[0].clone();
-        copy.id = window_id("second");
-        layout.windows.push(copy);
-        assert_eq!(
-            layout.validate(),
-            Err(LayoutError::DuplicatePanel("viewer".into()))
-        );
-
-        let layout = Layout { windows: vec![] };
-        assert_eq!(layout.validate(), Err(LayoutError::NoReaderWindow));
-
-        let mut layout = classic();
-        layout.windows[0].placement.bounds.size.width = 0.0;
-        assert_eq!(
-            layout.validate(),
-            Err(LayoutError::BadBounds("main".into()))
-        );
-
-        let mut layout = classic();
-        if let WindowContent::Reader(reader) = &mut layout.windows[0].content {
-            reader.docks.get_mut(&DockSide::Left).unwrap().size = f32::NAN;
-        }
-        assert_eq!(
-            layout.validate(),
-            Err(LayoutError::BadDockSize("main".into()))
-        );
-
-        let mut layout = classic();
-        if let WindowContent::Reader(reader) = &mut layout.windows[0].content {
-            reader.center = DockTree::tabs([]);
-        }
-        let error = layout.validate().unwrap_err();
-        assert!(matches!(
-            error,
-            LayoutError::BadTree {
-                region: Region::Center,
-                ..
-            }
-        ));
-        assert!(error.to_string().contains("empty"));
-
-        let mut layout = classic();
-        if let WindowContent::Reader(reader) = &mut layout.windows[0].content {
-            let reveal = RevealConfig {
-                hide_delay_secs: -1.0,
-                ..RevealConfig::default()
-            };
-            reader.edges.insert(
-                Edge::Left,
-                EdgeSetting {
-                    mode: RevealMode::AutoHide,
-                    reveal,
-                },
-            );
-        }
-        let error = layout.validate().unwrap_err();
-        assert!(matches!(
-            error,
-            LayoutError::BadReveal {
-                edge: Edge::Left,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn a_broken_dock_tree_is_reported_with_its_window_and_region() {
-        let mut layout = classic();
-        if let WindowContent::Reader(reader) = &mut layout.windows[0].content {
-            reader.docks.get_mut(&DockSide::Bottom).unwrap().tree = DockTree::tabs([]);
-        }
-        match layout.validate().unwrap_err() {
-            LayoutError::BadTree {
-                window,
-                region,
-                source,
-            } => {
-                assert_eq!((window.as_str(), region), ("main", Region::Bottom));
-                assert_eq!(source, InvalidTree::EmptyTabs);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn placements_fall_back_per_window_when_a_monitor_disappears() {
-        let mut layout = classic();
-        layout
-            .detach_panel(&panel("info"), window_id("f1"), placement("DP-2"))
-            .unwrap();
-        let monitors = [Monitor {
-            id: MonitorId::new("DP-1").unwrap(),
-            bounds: Rect::new(Point::new(0.0, 0.0), Size::new(1920.0, 1080.0)),
-            scale: 1.0,
-            primary: true,
-        }];
-        let placed = layout
-            .restore_placements(&monitors, PlacementPolicy::Absolute)
-            .unwrap();
-        assert_eq!(placed[0].1.fallback, None);
-        assert_eq!(placed[1].0, window_id("f1"));
-        assert_eq!(
-            placed[1].1.fallback,
-            Some(Fallback::MonitorMissing(MonitorId::new("DP-2").unwrap()))
-        );
-        assert_eq!(
-            layout.restore_placements(&[], PlacementPolicy::Absolute),
-            Err(RestoreError::NoMonitors)
-        );
-    }
-
-    #[test]
-    fn window_ids_follow_the_identifier_rules() {
-        assert!(WindowId::new("float-1").is_ok());
-        assert!(WindowId::new("Float 1").is_err());
-        assert_eq!(String::from(window_id("a")), "a");
-    }
-
-    #[test]
-    fn dock_sides_map_onto_regions() {
-        assert_eq!(Region::from(DockSide::Left), Region::Left);
-        assert_eq!(Region::from(DockSide::Right), Region::Right);
-        assert_eq!(Region::from(DockSide::Bottom), Region::Bottom);
-    }
-}
+mod tests;

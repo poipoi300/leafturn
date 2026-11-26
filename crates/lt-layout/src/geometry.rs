@@ -17,6 +17,11 @@ pub enum Edge {
     Bottom,
 }
 
+impl Edge {
+    /// Every edge, in the order the reveal layer draws them.
+    pub const ALL: [Self; 4] = [Self::Top, Self::Left, Self::Right, Self::Bottom];
+}
+
 /// A point in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Point {

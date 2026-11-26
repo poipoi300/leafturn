@@ -69,7 +69,9 @@ pub struct Monitor {
 }
 
 /// How a window is shown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowState {
     /// An ordinary window at its saved size.
@@ -79,6 +81,27 @@ pub enum WindowState {
     Maximized,
     /// Filling its monitor with no chrome.
     Fullscreen,
+}
+
+impl WindowState {
+    /// Every state, in the order a workspace lists them.
+    pub const ALL: [Self; 3] = [Self::Normal, Self::Maximized, Self::Fullscreen];
+
+    /// The spelling in layout files and their names.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Maximized => "maximized",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+
+    /// Whether NeeView 46.3 treats this state as its auto-hide mode by
+    /// default: `Window.IsAutoHideInNormal` and `IsAutoHideInMaximized` are
+    /// off and `IsAutoHideInFullScreen` is on.
+    pub const fn default_auto_hide(self) -> bool {
+        matches!(self, Self::Fullscreen)
+    }
 }
 
 /// Where a window was when the layout was saved.
@@ -381,6 +404,21 @@ mod tests {
             PlacementPolicy::Absolute,
         );
         assert_eq!(result, Err(RestoreError::InvalidMonitor("DP-2".into())));
+    }
+
+    #[test]
+    fn window_states_spell_as_in_files_and_only_fullscreen_auto_hides_by_default() {
+        let spelled: Vec<_> = WindowState::ALL.map(WindowState::as_str).to_vec();
+        assert_eq!(spelled, ["normal", "maximized", "fullscreen"]);
+        for state in WindowState::ALL {
+            let text = toml::Value::try_from(state).unwrap();
+            assert_eq!(text.as_str(), Some(state.as_str()));
+            assert_eq!(
+                state.default_auto_hide(),
+                state == WindowState::Fullscreen,
+                "{state:?}"
+            );
+        }
     }
 
     #[test]
