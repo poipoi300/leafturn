@@ -71,7 +71,7 @@ pub fn run(
     }
 }
 
-/// `repro-env`: print the variables a release build must run under.
+/// `repro-env`: print raw `NAME=value` lines for `$GITHUB_ENV` (not shell `eval`).
 fn env_task(arguments: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Error> {
     let mut target_dir = root.join("target");
     let mut epoch = None;
@@ -108,7 +108,7 @@ fn env_task(arguments: &[String], root: &Path, out: &mut dyn Write) -> Result<()
 fn print_env(build: &BuildEnv, out: &mut dyn Write) -> Result<(), Error> {
     let rustflags = build.plain_rustflags().ok_or_else(|| {
         Error::Tool(
-            "a path holds whitespace, which RUSTFLAGS cannot carry; build from a path without it"
+            "a path holds whitespace or shell-special characters, which RUSTFLAGS cannot carry safely; build from a plain path"
                 .to_owned(),
         )
     })?;

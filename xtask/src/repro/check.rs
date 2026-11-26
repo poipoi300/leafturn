@@ -173,6 +173,27 @@ struct Setup<'a> {
     epoch: u64,
 }
 
+fn apply_build_env(
+    command: &mut Command,
+    build_env: &env::BuildEnv,
+    wrapper: Option<&OsStr>,
+    jobs: Option<&str>,
+) {
+    command.env("CARGO_ENCODED_RUSTFLAGS", build_env.encoded_rustflags());
+    for variable in &build_env.unset {
+        command.env_remove(variable);
+    }
+    for (variable, value) in &build_env.set {
+        command.env(variable, value);
+    }
+    if let Some(wrapper) = wrapper {
+        command.env("RUSTC_WRAPPER", wrapper);
+    }
+    if let Some(jobs) = jobs {
+        command.env("CARGO_BUILD_JOBS", jobs);
+    }
+}
+
 fn build(setup: &Setup<'_>, name: &str) -> Result<Built, Error> {
     let options = setup.options;
     let root = options.work_dir.join(name);
@@ -195,23 +216,16 @@ fn build(setup: &Setup<'_>, name: &str) -> Result<Built, Error> {
     cargo
         .current_dir(&root)
         .args(["build", "--locked", "--release", "--target-dir"])
-        .arg(&layout.target_dir)
-        .env("CARGO_ENCODED_RUSTFLAGS", build_env.encoded_rustflags());
+        .arg(&layout.target_dir);
     for bin in &options.bins {
         cargo.args(["--bin", bin]);
     }
-    for variable in &build_env.unset {
-        cargo.env_remove(variable);
-    }
-    for (variable, value) in &build_env.set {
-        cargo.env(variable, value);
-    }
-    if let Some(wrapper) = &options.wrapper {
-        cargo.env("RUSTC_WRAPPER", wrapper);
-    }
-    if let Some(jobs) = &options.jobs {
-        cargo.env("CARGO_BUILD_JOBS", jobs);
-    }
+    apply_build_env(
+        &mut cargo,
+        &build_env,
+        options.wrapper.as_deref(),
+        options.jobs.as_deref(),
+    );
     let started = Instant::now();
     let status = cargo
         .status()
@@ -264,11 +278,33 @@ fn diffoscope(tool: &OsStr, work_dir: &Path, a: &Artifact, b: &Artifact) -> Opti
     (status.code() == Some(1)).then(|| format!("diffoscope report: {}", report.display()))
 }
 
+fn push_needle(needles: &mut Vec<String>, path: &Path) {
+    let raw = path.display().to_string();
+    if !raw.is_empty() && !needles.contains(&raw) {
+        needles.push(raw);
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        let resolved = canonical.display().to_string();
+        if !resolved.is_empty() && !needles.contains(&resolved) {
+            needles.push(resolved);
+        }
+    }
+}
+
 /// The report for binaries that differ or embed a host path.
-fn diagnose_all(options: &Options, built: &[Built], cargo_home: &Path) -> Result<String, Error> {
+fn diagnose_all(
+    options: &Options,
+    built: &[Built],
+    cargo_home: &Path,
+    sysroot: &Path,
+) -> Result<String, Error> {
     let mut report = String::new();
-    let mut host_paths: Vec<String> = built.iter().map(|b| b.root.display().to_string()).collect();
-    host_paths.push(cargo_home.display().to_string());
+    let mut host_paths = Vec::new();
+    for one in built {
+        push_needle(&mut host_paths, &one.root);
+    }
+    push_needle(&mut host_paths, cargo_home);
+    push_needle(&mut host_paths, sysroot);
     for (a, b) in built[0].artifacts.iter().zip(&built[1].artifacts) {
         let bytes = [
             fs::read(&a.path).map_err(at(&a.path))?,
@@ -344,7 +380,7 @@ pub fn run(arguments: &[String], repo: &Path, out: &mut dyn Write) -> Result<(),
         .zip(&built[1].artifacts)
         .filter(|(a, b)| a.sha256 != b.sha256)
         .count();
-    let report = diagnose_all(&options, &built, &cargo_home)?;
+    let report = diagnose_all(&options, &built, &cargo_home, &sysroot)?;
     if differing == 0 && report.is_empty() {
         let count = built[0].artifacts.len();
         return say(
@@ -560,15 +596,30 @@ mod tests {
 
         #[test]
         fn a_seed_in_the_callers_environment_does_not_reach_the_build() {
-            let fixture = Fixture::new(&fake_cargo("printf 'seed=[%s]' \"$CONST_RANDOM_SEED\""));
-            // SAFETY: no other test in this binary reads or writes this variable.
-            unsafe { std::env::set_var("CONST_RANDOM_SEED", "leaked") };
-            let result = fixture.run(&[]);
-            unsafe { std::env::remove_var("CONST_RANDOM_SEED") };
-            result.unwrap();
-            let kept =
-                fs::read_to_string(fixture.dir.path().join("work/artifacts/short/lt-app")).unwrap();
-            assert_eq!(kept, "seed=[]");
+            let layout = Layout {
+                root: "/work/short".into(),
+                cargo_home: "/cargo".into(),
+                sysroot: "/fake/sysroot".into(),
+                target_dir: "/work/short/target".into(),
+            };
+            let build_env = env::build_env(&layout, Os::host(), 7);
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "printf 'seed=[%s]' \"$CONST_RANDOM_SEED\""])
+                .env("CONST_RANDOM_SEED", "leaked");
+            apply_build_env(&mut command, &build_env, None, None);
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), "seed=[]");
+        }
+
+        #[test]
+        fn an_embedded_sysroot_fails_even_when_both_builds_match() {
+            let fixture = Fixture::new(&fake_cargo(
+                "printf 'panic at /fake/sysroot/lib/rustlib/src/rust/library/core.rs'",
+            ));
+            let error = fixture.run(&[]).unwrap_err();
+            assert!(error.contains("lt-app embeds `/fake/sysroot`"), "{error}");
         }
 
         #[test]

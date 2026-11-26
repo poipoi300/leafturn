@@ -96,34 +96,36 @@ impl BuildEnv {
         self.rustflags.join("\u{1f}")
     }
 
-    /// The flags as `RUSTFLAGS` spells them, for a shell or `$GITHUB_ENV`.
-    /// `None` when a flag holds whitespace or a newline, which that spelling cannot carry.
+    /// The flags as `RUSTFLAGS` spells them, formatted for `$GITHUB_ENV` (not shell `eval`).
+    /// `None` when a flag holds whitespace or shell-special characters (`$`, `` ` ``, `'`, `"`).
     pub fn plain_rustflags(&self) -> Option<String> {
-        if self
-            .rustflags
-            .iter()
-            .any(|flag| flag.contains(char::is_whitespace))
-        {
+        if self.rustflags.iter().any(|flag| {
+            flag.contains(|c: char| c.is_whitespace() || matches!(c, '$' | '`' | '\'' | '"'))
+        }) {
             return None;
         }
         Some(self.rustflags.join(" "))
     }
 }
 
-fn remap(from: &Path, to: &str) -> String {
-    format!("--remap-path-prefix={}={to}", from.display())
+fn push_remap(rustflags: &mut Vec<String>, from: &Path, to: &str, os: Os) {
+    let raw = from.display().to_string();
+    rustflags.push(format!("--remap-path-prefix={raw}={to}"));
+    if os == Os::Windows && raw.contains('\\') {
+        let slashed = raw.replace('\\', "/");
+        rustflags.push(format!("--remap-path-prefix={slashed}={to}"));
+    }
 }
 
 /// The environment for building `layout` on `os` with timestamps pinned to `epoch`.
 pub fn build_env(layout: &Layout, os: Os, epoch: u64) -> BuildEnv {
-    let mut rustflags = vec![
-        remap(&layout.root, SOURCE_PREFIX),
-        remap(&layout.cargo_home, CARGO_PREFIX),
-        remap(&layout.sysroot, SYSROOT_PREFIX),
-    ];
+    let mut rustflags = Vec::new();
+    push_remap(&mut rustflags, &layout.root, SOURCE_PREFIX, os);
+    push_remap(&mut rustflags, &layout.cargo_home, CARGO_PREFIX, os);
+    push_remap(&mut rustflags, &layout.sysroot, SYSROOT_PREFIX, os);
     // Inside the checkout the first mapping already covers it.
     if !layout.target_dir.starts_with(&layout.root) {
-        rustflags.push(remap(&layout.target_dir, TARGET_PREFIX));
+        push_remap(&mut rustflags, &layout.target_dir, TARGET_PREFIX, os);
     }
     let mut set = vec![
         ("CARGO_INCREMENTAL", "0".to_owned()),
@@ -256,6 +258,36 @@ mod tests {
         );
         assert_eq!(spaced.plain_rustflags(), None);
         assert!(spaced.encoded_rustflags().contains("my checkout"));
+        for special in ["/work/$HOME", "/work/`id`", "/work/a'b", "/work/a\"b"] {
+            let env = build_env(&layout(special, &format!("{special}/t")), Os::Linux, 7);
+            assert_eq!(env.plain_rustflags(), None, "{special}");
+        }
+    }
+
+    #[test]
+    fn windows_remaps_both_backslash_and_slash_spellings() {
+        let win = Layout {
+            root: r"C:\work\a".into(),
+            cargo_home: r"C:\Users\dev\.cargo".into(),
+            sysroot: r"C:\Users\dev\.rustup\toolchains\1.100.0".into(),
+            target_dir: r"C:\work\a\target".into(),
+        };
+        let env = build_env(&win, Os::Windows, 7);
+        assert!(
+            env.rustflags
+                .contains(&r"--remap-path-prefix=C:\work\a=/leafturn".to_owned())
+        );
+        assert!(
+            env.rustflags
+                .contains(&"--remap-path-prefix=C:/work/a=/leafturn".to_owned())
+        );
+        assert!(
+            env.rustflags
+                .contains(&"--remap-path-prefix=C:/Users/dev/.cargo=/cargo".to_owned())
+        );
+        assert!(env.rustflags.contains(
+            &"--remap-path-prefix=C:/Users/dev/.rustup/toolchains/1.100.0=/rustup".to_owned()
+        ));
     }
 
     #[test]

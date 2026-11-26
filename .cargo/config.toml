@@ -6,4 +6,4 @@
 # hash keys from const-random while rustc compiles. Left alone, every build
 # embeds different keys, so no two builds could match byte for byte.
 # const-random takes its seed from this variable instead.
-CONST_RANDOM_SEED = "leafturn-reproducible-build"
+CONST_RANDOM_SEED = { value = "leafturn-reproducible-build", force = true }

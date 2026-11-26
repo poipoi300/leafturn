@@ -105,7 +105,11 @@ def test_release_profile_holds_codegen_to_one_deterministic_unit():
 def test_cargo_config_seeds_build_time_randomness_and_names_no_path_or_flag():
     config = tomllib.loads((ROOT / ".cargo/config.toml").read_text())
     # ahash's compile-time keys come from const-random, which reads this seed.
-    assert config["env"]["CONST_RANDOM_SEED"]
+    # force = true ensures an ambient CONST_RANDOM_SEED cannot override it.
+    seed = config["env"]["CONST_RANDOM_SEED"]
+    assert isinstance(seed, dict)
+    assert seed.get("value")
+    assert seed.get("force") is True
     # A wrapper or rustflags here would shadow or fight the ones `xtask repro-env` sets,
     # and a remap needs the absolute path of each checkout.
     assert set(config) == {"env"}
@@ -113,7 +117,11 @@ def test_cargo_config_seeds_build_time_randomness_and_names_no_path_or_flag():
 
 def test_workspace_has_one_build_script_and_it_builds_test_guests_only():
     # Audit pin: a new build.rs must be reviewed for paths, timestamps and iteration order.
-    scripts = sorted(str(path.relative_to(ROOT)) for path in ROOT.glob("*/*/build.rs"))
+    scripts = sorted(
+        str(path.relative_to(ROOT))
+        for path in ROOT.rglob("build.rs")
+        if not set(path.relative_to(ROOT).parts).intersection({"target", ".git"})
+    )
     assert scripts == ["providers/conformance/build.rs"]
     for package in ["crates/lt-app", "workers/lt-archive-worker", "workers/lt-media-worker"]:
         assert "conformance" not in (ROOT / package / "Cargo.toml").read_text()
