@@ -7,7 +7,7 @@ use std::{
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, CursorStyle, FocusHandle, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, NavigationDirection, ParentElement as _, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, rgba,
 };
 use lt_command::{Argument, CommandId, InputSettings, Invocation, ToggleMode, TurnDirection};
 use lt_core::{
@@ -35,6 +35,7 @@ mod canvas;
 mod composition;
 mod compositor;
 pub(crate) mod decode;
+mod effects;
 mod filmstrip;
 mod history;
 mod input;
@@ -299,6 +300,10 @@ enum Command {
     Jump(usize, Option<PageRequest>),
     Book(BookEdit),
     Sort(SortCommand),
+    /// The book uses the effect profile with this id. The frame stays as it
+    /// is, and the book hears of the change, so it remembers the profile
+    /// with its page.
+    Profile(i32),
 }
 
 /// A change to how the open book is laid out. The frame starts again at its
@@ -464,7 +469,7 @@ const NOTICE_MARGIN: f32 = 40.0;
 
 /// A short message over the page that clears itself.
 struct Notice {
-    text: &'static str,
+    text: SharedString,
     serial: u64,
 }
 
@@ -586,6 +591,10 @@ impl<F: PageLoader> FrameLoader<F> {
                 jump_anchor(self.count, self.listing.as_deref(), index, occurrence)
             }
             Command::Book(edit) => edit.apply(&mut self.options.book).then(|| frame.restart()),
+            Command::Profile(id) => {
+                self.options.book.effect_profile_id = id;
+                None
+            }
             Command::Sort(command) => {
                 if !self.sortable {
                     return None;
@@ -743,6 +752,9 @@ pub struct ReaderView {
     page_list: page_list::PageList,
     /// The recent-books panel, closed until `panel.history.toggle` opens it.
     history: history::HistoryPanel,
+    /// The book's effect profile, and the Effects panel, closed until
+    /// `panel.effects.toggle` opens it.
+    effects: effects::Effects,
     page_slider: page_slider::PageSlider,
     filmstrip: filmstrip::Filmstrip,
     /// The filmstrip's cells for the frame being drawn.
@@ -806,8 +818,9 @@ pub struct ReaderView {
     recording: bool,
     /// Reports of pages that left the screen since the last drain.
     retired: crate::page::AtlasReport,
-    /// Applies setting and shortcut edits from the shared settings model.
-    settings: Option<[gpui_kit::Subscription; 2]>,
+    /// Applies setting, shortcut and effect edits from the shared settings
+    /// model.
+    settings: Option<[gpui_kit::Subscription; 3]>,
     settings_focus: FocusHandle,
     /// What keys, clicks and the wheel mean.
     input: InputRouter,
@@ -930,9 +943,15 @@ impl ReaderView {
                     // decodes only where it lands.
                     let mut moved = false;
                     let mut edge = None;
-                    let mut answers = 0;
+                    let mut answers = None;
                     for Navigation { intent, command } in batch {
-                        answers = intent;
+                        if let Command::Profile(_) = command {
+                            // A setting the reader already shows: no frame
+                            // answers it.
+                            loader.command(frame, anchor, command);
+                            continue;
+                        }
+                        answers = Some(intent);
                         // Every step uses the result of the previous command. This
                         // matters when a shift or a direction change regroups a spread.
                         if moved && matches!(command, Command::Turn(..) | Command::Book(_)) {
@@ -950,6 +969,9 @@ impl ReaderView {
                             (None, _) => {}
                         }
                     }
+                    let Some(answers) = answers else {
+                        continue;
+                    };
                     // Nothing moved since the last frame: that frame answers,
                     // with the pages it already decoded.
                     let mut loaded = if moved {
@@ -1080,6 +1102,7 @@ impl ReaderView {
             sort_focus: cx.focus_handle().tab_stop(true),
             page_list: page_list::PageList::new(cx),
             history: history::HistoryPanel::new(cx),
+            effects: effects::Effects::new(options.book.effect_profile_id, cx),
             page_slider: page_slider::PageSlider::new(options.slider, cx),
             filmstrip: filmstrip::Filmstrip::new(options.film_strip.image_width, cx),
             filmstrip_layout: None,
@@ -1194,7 +1217,19 @@ impl ReaderView {
                 }
             },
         );
-        self.settings = Some([edits, keymap]);
+        let effects = cx.subscribe_in(
+            model,
+            window,
+            |view, model, settings::EffectsEdited, _, cx| {
+                let profiles = model.read(cx).settings().effect_profiles.clone();
+                view.follow_effects(profiles);
+                cx.notify();
+            },
+        );
+        // The book's profile is resolved against the profiles as they are.
+        let profiles = model.read(cx).settings().effect_profiles.clone();
+        self.follow_effects(profiles);
+        self.settings = Some([edits, keymap, effects]);
     }
 
     /// Rebuilds the keymap from the user's shortcut changes, keeping the
@@ -1271,6 +1306,8 @@ impl ReaderView {
             slider_visible: self.page_slider.visible,
             filmstrip_visible: self.filmstrip.visible,
             filmstrip_hidden: self.filmstrip.auto_hide,
+            effects_enabled: self.effects.enabled(),
+            effects_panel_visible: self.effects.open,
             ..lt_command::WindowState::default()
         }
     }
@@ -1512,6 +1549,8 @@ impl ReaderView {
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
             self.transforms.book.clone_from(&loaded.book);
+            // The reader decides the profile; the loader only records it.
+            self.transforms.book.effect_profile_id = self.effects.profile_id();
             let reordered = match (&self.page_list.listing, &loaded.listing) {
                 (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
                 (old, new) => old.is_some() != new.is_some(),
@@ -1985,10 +2024,13 @@ impl ReaderView {
     }
 
     /// Shows `text` for [`NOTICE_TIME`], or from now if one is already up.
-    fn post_notice(&mut self, text: &'static str, cx: &mut Context<Self>) {
+    fn post_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.notice_serial += 1;
         let serial = self.notice_serial;
-        self.notice = Some(Notice { text, serial });
+        self.notice = Some(Notice {
+            text: text.into(),
+            serial,
+        });
         let timer = cx.background_executor().timer(NOTICE_TIME);
         self.notice_timer = Some(cx.spawn(async move |reader, cx| {
             timer.await;
@@ -2037,9 +2079,10 @@ impl Render for ReaderView {
         } else {
             0.0
         };
-        // The history panel docks beside the page list, and the canvas
-        // gives way to both.
-        let panel_width = page_list_width + self.history.width();
+        // The history panel docks beside the page list and the Effects
+        // panel beside it, and the canvas gives way to all three.
+        let effects_right = page_list_width + self.history.width();
+        let panel_width = effects_right + self.effects.width();
         // The slider's preview and the filmstrip ask for thumbnails before
         // anything is drawn, and only for what they draw.
         let wanted = self.thumbnail_demand(
@@ -2108,6 +2151,7 @@ impl Render for ReaderView {
         });
         let (width, height) = FAILED_PAGE_SIZE;
         let failed = Rect::from_size(f64::from(width), f64::from(height));
+        let effects = self.effects.chain();
         let mut drawn = [false; 2];
         let policy = StretchPolicy {
             mode,
@@ -2174,8 +2218,10 @@ impl Render for ReaderView {
                 .place(centre, automatic, canvas, [Some(left_fit), right_fit]);
             // Without a rotation or flip a pan only moves the destinations,
             // and a zoom leaves no page at its native size.
-            let composited =
-                !map.has_identity_linear_part() || self.transforms.filter == Filter::Nearest;
+            // Effects run over the composite of the whole view.
+            let composited = !map.has_identity_linear_part()
+                || self.transforms.filter == Filter::Nearest
+                || !effects.is_empty();
             let pixel_exact = pixel_exact && self.transforms.manual.scale() == 1.0;
             let mut content = div().absolute().inset_0();
             let mut layers = Vec::new();
@@ -2217,7 +2263,13 @@ impl Render for ReaderView {
                     }
                 }
             }
-            if let Some(scene) = compositor::Scene::new(layers, canvas, self.transforms.filter) {
+            let effects = (!effects.is_empty()).then(|| compositor::Effects {
+                chain: effects,
+                device: window.scale_factor(),
+            });
+            if let Some(scene) =
+                compositor::Scene::new(layers, canvas, self.transforms.filter, effects)
+            {
                 self.transforms.compositor.request(scene, window, cx);
                 content = content.children(self.transforms.compositor.image(canvas));
             } else {
@@ -2304,7 +2356,7 @@ impl Render for ReaderView {
             );
         }
         if let Some(notice) = &self.notice {
-            reader = reader.child(notice_toast(notice.text, ink, appearance.surface()));
+            reader = reader.child(notice_toast(notice.text.clone(), ink, appearance.surface()));
         }
         let compact = theme::compact(size.width);
         root.child(reader)
@@ -2347,6 +2399,16 @@ impl Render for ReaderView {
                 window,
                 cx,
             ))
+            .children(self.effects_panel(
+                effects::Paint {
+                    ink,
+                    surface: appearance.surface(),
+                    rows: page_list::RowColors::new(&appearance.theme),
+                },
+                effects_right,
+                window,
+                cx,
+            ))
             .children(self.palette_overlay(window, cx))
             .child(accessibility::LiveRegion::new(self.announcer.spoken()))
     }
@@ -2367,11 +2429,11 @@ fn sort_invocation(id: CommandId) -> Invocation {
 
 /// The notice's pill: the OSD colours every theme checks for contrast, low in
 /// the view and beneath the pointer's reach, so the page stays visible.
-fn notice_toast(text: &'static str, ink: Hsla, surface: Hsla) -> impl IntoElement {
+fn notice_toast(text: SharedString, ink: Hsla, surface: Hsla) -> impl IntoElement {
     div()
         .id("reader-notice")
         .role(Role::Status)
-        .aria_label(text)
+        .aria_label(text.clone())
         .absolute()
         .left_0()
         .right_0()

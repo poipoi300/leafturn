@@ -427,4 +427,28 @@ roster! {
         parameters: ParameterSchema::Required(ArgumentKind::Background),
         checked_state: Checked::Background,
         osd: OsdPolicy::WhenChromeHidden;
+    ToggleEffects => "effect.toggle", "Toggle effects", Window, &[
+        nv!("ToggleEffect", shortcut: "Ctrl+E", show_message: true, parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::Effects,
+        osd: OsdPolicy::Always;
+    NextEffectProfile => "effect.profile.next", "Next effect profile", Window, &[
+        nv!("NextEffectProfile", show_message: true),
+    ],
+        osd: OsdPolicy::Always;
+    PreviousEffectProfile => "effect.profile.previous", "Previous effect profile", Window, &[
+        nv!("PrevEffectProfile", show_message: true),
+    ],
+        osd: OsdPolicy::Always;
+    SetEffectProfile => "effect.profile.set", "Set effect profile", Availability::EffectProfile, &[
+        nv!("SetEffectProfile", show_message: true, parameter_type: Some("SetEffectProfile")),
+    ],
+        parameters: ParameterSchema::Optional(Argument::EffectProfile(0)),
+        osd: OsdPolicy::Always;
+    ToggleEffectsPanel => "panel.effects.toggle", "Toggle effects panel", Window, &[
+        nv!("ToggleVisibleEffectInfo", shortcut: "E", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::EffectsPanel;
 }

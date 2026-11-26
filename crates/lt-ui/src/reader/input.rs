@@ -38,6 +38,7 @@ pub(super) enum Owner {
     Sort,
     PageList,
     History,
+    Effects,
     PageSlider,
     Filmstrip,
     Jump,
@@ -54,13 +55,14 @@ impl Owner {
         use CommandId::{
             ActualSize, CommandPalette, CycleStretch, FillWindow, FirstPage, FitToArea,
             FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical, FocusReader,
-            Fullscreen, JumpPage, LastPage, MaximizeWindow, NextOnePage, NextPage, NextScrollPage,
-            OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage, PreviousPage,
-            PreviousScrollPage, RefitView, ResetView, RotateLeft, RotateRight, SetBackground,
-            SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName,
-            ToggleDividePages, ToggleFilmstrip, ToggleHideFilmstrip, ToggleHistory, TogglePageList,
-            TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages,
-            ZoomIn, ZoomOut,
+            Fullscreen, JumpPage, LastPage, MaximizeWindow, NextEffectProfile, NextOnePage,
+            NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView,
+            PreviousEffectProfile, PreviousOnePage, PreviousPage, PreviousScrollPage, RefitView,
+            ResetView, RotateLeft, RotateRight, SetBackground, SetEffectProfile, SetFacingPages,
+            SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName, ToggleDividePages,
+            ToggleEffects, ToggleEffectsPanel, ToggleFilmstrip, ToggleHideFilmstrip, ToggleHistory,
+            TogglePageList, TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder,
+            ToggleWidePages, ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -75,6 +77,11 @@ impl Owner {
             TogglePageSort | SortPagesByEntry | SortPagesByName => Self::Sort,
             TogglePageList => Self::PageList,
             ToggleHistory => Self::History,
+            ToggleEffects
+            | NextEffectProfile
+            | PreviousEffectProfile
+            | SetEffectProfile
+            | ToggleEffectsPanel => Self::Effects,
             TogglePageSlider => Self::PageSlider,
             ToggleFilmstrip | ToggleHideFilmstrip => Self::Filmstrip,
             JumpPage => Self::Jump,
@@ -268,6 +275,7 @@ impl ReaderView {
             Owner::Sort => self.dispatch_sort(command, window, cx),
             Owner::PageList => self.dispatch_page_list(command, window, cx),
             Owner::History => self.dispatch_history(command, window, cx),
+            Owner::Effects => self.dispatch_effects(command, window, cx),
             Owner::PageSlider => self.dispatch_page_slider(command, window, cx),
             Owner::Filmstrip => self.dispatch_filmstrip(command, window, cx),
             Owner::Jump => self.dispatch_jump(command, window, cx),

@@ -516,7 +516,13 @@ fn reader_announces_each_completed_page_change_once() {
         ["Page 2 of 5, page 1", "Page 1 of 5, page 0"]
     );
     assert_eq!(
-        app.update(|cx| window.read(cx).unwrap().notice.as_ref().map(|n| n.text)),
+        app.update(|cx| window
+            .read(cx)
+            .unwrap()
+            .notice
+            .as_ref()
+            .map(|n| n.text.clone()))
+            .as_deref(),
         Some("First page")
     );
 

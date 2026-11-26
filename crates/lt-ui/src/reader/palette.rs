@@ -103,6 +103,7 @@ impl Unavailable {
                 DisabledReason::CannotBookmark => "Bookmarks need a library",
                 DisabledReason::AlreadyInFullscreenState => "Already that way",
                 DisabledReason::NoFilmstrip => "The filmstrip is hidden",
+                DisabledReason::NoEffectProfile => "No effect profile has that id",
             },
             Self::NotHere => "Not available here",
             Self::NotYet => "Not available yet",
@@ -352,6 +353,7 @@ impl ReaderView {
             }),
             loading: self.loading,
             retryable: false,
+            effect_profiles: self.effect_profile_ids(),
         };
         if let Some(Host(host)) = cx.try_global::<Host>() {
             host.describe(window.window_handle().window_id(), &mut state, cx);
