@@ -18,6 +18,7 @@
     "env": {
       "CARGO_HOME": "/run/build/leafturn/cargo",
       "CARGO_NET_OFFLINE": "true",
+      "CONST_RANDOM_SEED": "io.github.poipoi300.Leafturn",
       "RUSTC_WRAPPER": "",
       "RUSTFLAGS": ""
     }

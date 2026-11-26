@@ -27,8 +27,9 @@ checksums = "SHA256SUMS"
 # Every artifact and the checksum list carry a detached, ASCII-armoured
 # OpenPGP signature with this suffix.
 signature_suffix = ".asc"
-# The oldest system the tarball runs on, as measured on its build host.
-compatibility = "x86_64 Linux with glibc 2.39 or newer, a Vulkan 1.1 driver, libxkbcommon, libwayland-client or libxcb, fontconfig, freetype, libpulse and libarchive; see docs/packaging/linux.md"
+# The oldest system the tarball runs on. Its glibc floor is the build
+# host's, so a release must be built on the oldest supported base.
+compatibility = "x86_64 Linux with at least the build host's glibc (2.44 when built on Arch Linux in 2026-11), libxcb, libxkbcommon and libxkbcommon-x11, libarchive.so.13 for CBR, libvulkan.so.1 with a Vulkan driver, and libwayland-client.so.0 on Wayland; see docs/packaging/linux.md"
 
 [[tarball.files]]
 path = "bin/lt-app"

@@ -9,6 +9,8 @@ The [first reader build](docs/kill-test/README.md) opens CBZ and CBR comics on L
 - [GitHub issues](https://github.com/poipoi300/leafturn/issues) and the
   [Leafturn project board](https://github.com/users/poipoi300/projects/2): the roadmap, milestones
   and open work.
+- [`docs/packaging/linux.md`](docs/packaging/linux.md): the Flatpak, the signed tarball, the
+  locked-build recipe and what has been verified on which desktops.
 - `docs/rfcs/`: stable public contracts for command IDs, native settings, `library.sqlite`, theme
   tokens and `keymap.toml`.
 - `scripts/fetch-neeview-ref.sh` checks out the NeeView 46.3 behavioural source into

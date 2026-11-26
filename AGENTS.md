@@ -47,6 +47,8 @@ both lockfiles. See the README setup section for dependencies and hook installat
 | Check ledger rules | `cargo run -p xtask -- ledger validate` |
 | Check ledger tests against the harness | `bash tools/ledger_tests_gate.sh` |
 | Dry-run a NeeView import | `cargo run -p xtask -- import-dry-run <profile dir or backup> [--map 'D:\=/mnt/d']` |
+| Check Linux packaging metadata | `cargo run -p xtask -- linux-check` |
+| Smoke a signed Linux release | `scripts/check-linux-release.sh target/release <empty dir>` |
 | Run commit gates | `uv run --locked pre-commit run --all-files` |
 | Run push gates | `uv run --locked pre-commit run --hook-stage pre-push --all-files` |
 
