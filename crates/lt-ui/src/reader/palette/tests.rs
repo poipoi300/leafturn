@@ -770,9 +770,28 @@ fn book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists() {
         run(SetFacingPages, None),
         (true, WidePage, RightToLeft, true, false)
     );
+    // In facing mode, wide-page toggling runs and divide-page toggling is refused.
+    assert_eq!(
+        run(ToggleDividePages, None),
+        (false, WidePage, RightToLeft, true, false)
+    );
+    assert_eq!(
+        run(ToggleWidePages, None),
+        (true, WidePage, RightToLeft, false, false)
+    );
+    let on = Some(Argument::Toggle(ToggleMode::On));
+    assert_eq!(
+        run(ToggleWidePages, on),
+        (true, WidePage, RightToLeft, true, false)
+    );
     assert_eq!(
         run(SetSinglePage, None),
         (true, SinglePage, RightToLeft, true, false)
+    );
+    // In single-page mode, wide-page toggling is refused and divide-page toggling runs.
+    assert_eq!(
+        run(ToggleWidePages, None),
+        (false, SinglePage, RightToLeft, true, false)
     );
     assert_eq!(
         run(ToggleReadOrder, None),
@@ -784,15 +803,6 @@ fn book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists() {
         (true, SinglePage, RightToLeft, true, false)
     );
     assert_eq!(
-        run(ToggleWidePages, None),
-        (true, SinglePage, RightToLeft, false, false)
-    );
-    let on = Some(Argument::Toggle(ToggleMode::On));
-    assert_eq!(
-        run(ToggleWidePages, on),
-        (true, SinglePage, RightToLeft, true, false)
-    );
-    assert_eq!(
         run(ToggleDividePages, None),
         (true, SinglePage, RightToLeft, true, true)
     );
@@ -800,6 +810,26 @@ fn book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists() {
     assert_eq!(
         run(ToggleDividePages, off),
         (true, SinglePage, RightToLeft, true, false)
+    );
+    // A queued toggle behind a mode change that disables it is ignored on the loader side.
+    let facing = SetFacingPages.spec().invocation(None).unwrap();
+    let divide = ToggleDividePages.spec().invocation(None).unwrap();
+    let single = SetSinglePage.spec().invocation(None).unwrap();
+    let wide = ToggleWidePages.spec().invocation(None).unwrap();
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_registered(facing, window, cx));
+        assert!(view.dispatch_registered(divide, window, cx));
+        assert!(view.dispatch_registered(single, window, cx));
+        assert!(view.dispatch_registered(wide, window, cx));
+    });
+    settle(&mut app, &mut window);
+    assert_eq!(
+        window.read(|view, _| (
+            view.transforms.book.page_mode,
+            view.transforms.book.wide_page,
+            view.transforms.book.divide_page,
+        )),
+        (SinglePage, true, false)
     );
 
     // What the palette says the reader runs is what its dispatcher takes.
@@ -865,6 +895,8 @@ fn every_reason_reads_as_its_own_sentence() {
         CannotBookmark,
         AlreadyInFullscreenState,
         NoFilmstrip,
+        RequiresSinglePage,
+        RequiresFacingPages,
     ]
     .map(Unavailable::Disabled)
     .into_iter()
@@ -1453,4 +1485,256 @@ fn text_the_platform_delivers_as_a_keystroke_commits_the_preedit_once() {
         assert_eq!(field(&mut window), shown);
         assert_eq!((marked(&mut window), query(&window)), (None, shown.into()));
     }
+}
+
+#[test]
+fn page_setting_commands_change_spreads_direction_and_wide_handling_from_the_palette() {
+    use CommandId::{
+        SetFacingPages, SetReadOrder, SetSinglePage, ToggleDividePages, ToggleReadOrder,
+        ToggleWidePages,
+    };
+    use lt_core::spread::PagePortion;
+
+    let placements = |window: &TestAppWindow<ReaderView>| {
+        window.read(|view, _| {
+            view.visible
+                .iter()
+                .flatten()
+                .map(|p| (p.placement.index, p.placement.portion))
+                .collect::<Vec<_>>()
+        })
+    };
+    let book =
+        |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.transforms.book.clone());
+    let revision = |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.frame_revision);
+
+    let mut app = TestApp::new();
+    app.update(|cx| cx.set_reduce_motion(true));
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "PageSettings".into(),
+            ReaderOptions::default(),
+            || {
+                // Page 0 is landscape (wide); pages 1–3 are portrait.
+                Ok((4.try_into().unwrap(), |index| {
+                    Ok(if index == 0 {
+                        crate::reader::tests::picture(0, 800, 560)
+                    } else {
+                        page(index)
+                    })
+                }))
+            },
+            window,
+            cx,
+        )
+    });
+    settle(&mut app, &mut window);
+    assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
+
+    // `SetPageModeOne`: found by alias, checked while single-page, no-op if already active.
+    let single = find(&mut window, "SetPageModeOne");
+    assert_eq!(single.id, SetSinglePage);
+    assert_eq!(single.alias, Some("SetPageModeOne"));
+    assert_eq!(single.availability, Ok(()));
+    assert_eq!(single.checked, Some(true));
+    assert_eq!(single.shortcuts(), "Ctrl+1");
+    let before = revision(&window);
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(revision(&window), before);
+    assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
+
+    // `ToggleIsSupportedDividePage`: splits wide page 0 into RTL halves in single-page mode.
+    let divide = find(&mut window, "ToggleIsSupportedDividePage");
+    assert_eq!(divide.id, ToggleDividePages);
+    assert_eq!(divide.alias, Some("ToggleIsSupportedDividePage"));
+    assert_eq!(divide.availability, Ok(()));
+    assert_eq!(divide.checked, Some(false));
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert!(book(&window).divide_page);
+    assert_eq!(
+        placements(&window),
+        [(0, PagePortion::Right)],
+        "RTL starts on the right half of a divided wide page"
+    );
+    window.simulate_keystroke("pagedown");
+    settle(&mut app, &mut window);
+    assert_eq!(placements(&window), [(0, PagePortion::Left)]);
+    window.simulate_keystroke("pagedown");
+    settle(&mut app, &mut window);
+    assert_eq!(placements(&window), [(1, PagePortion::Whole)]);
+    window.simulate_keystroke("pageup");
+    settle(&mut app, &mut window);
+    window.simulate_keystroke("pageup");
+    settle(&mut app, &mut window);
+    assert_eq!(placements(&window), [(0, PagePortion::Right)]);
+    assert_eq!(
+        find(&mut window, "ToggleIsSupportedDividePage").checked,
+        Some(true)
+    );
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert!(!book(&window).divide_page);
+    assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
+
+    // `ToggleIsSupportedWidePage` is disabled in single-page mode, matching NeeView.
+    let wide_blocked = find(&mut window, "ToggleIsSupportedWidePage");
+    assert_eq!(wide_blocked.id, ToggleWidePages);
+    assert_eq!(
+        wide_blocked.availability,
+        Err(Unavailable::Disabled(DisabledReason::RequiresFacingPages))
+    );
+    window.simulate_keystroke("enter");
+    assert!(window.read(|view, _| view.palette_open()));
+    assert_eq!(
+        window.read(|view, _| view.palette_refusal().map(str::to_owned)),
+        Some("Toggle wide pages — Only in facing-page mode".into())
+    );
+    assert!(book(&window).wide_page);
+    window.simulate_keystroke("escape");
+
+    // `SetPageModeTwo` + `ToggleIsSupportedWidePage`: wide page 0 stands alone when wide_page
+    // is on, and pairs with page 1 once wide_page is toggled off.
+    let facing = find(&mut window, "SetPageModeTwo");
+    assert_eq!(facing.id, SetFacingPages);
+    assert_eq!(facing.checked, Some(false));
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).page_mode, PageMode::WidePage);
+    assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
+    assert_eq!(find(&mut window, "SetPageModeOne").checked, Some(false));
+    window.simulate_keystroke("escape");
+
+    // `ToggleIsSupportedDividePage` is disabled in facing mode, matching NeeView.
+    let divide_blocked = find(&mut window, "ToggleIsSupportedDividePage");
+    assert_eq!(divide_blocked.id, ToggleDividePages);
+    assert_eq!(
+        divide_blocked.availability,
+        Err(Unavailable::Disabled(DisabledReason::RequiresSinglePage))
+    );
+    window.simulate_keystroke("enter");
+    assert!(window.read(|view, _| view.palette_open()));
+    assert_eq!(
+        window.read(|view, _| view.palette_refusal().map(str::to_owned)),
+        Some("Toggle divided pages — Only in single-page mode".into())
+    );
+    assert!(!book(&window).divide_page);
+    window.simulate_keystroke("escape");
+
+    let wide = find(&mut window, "ToggleIsSupportedWidePage");
+    assert_eq!(wide.id, ToggleWidePages);
+    assert_eq!(wide.alias, Some("ToggleIsSupportedWidePage"));
+    assert_eq!(wide.availability, Ok(()));
+    assert_eq!(wide.checked, Some(true));
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert!(!book(&window).wide_page);
+    assert_eq!(
+        placements(&window),
+        [(1, PagePortion::Whole), (0, PagePortion::Whole)],
+        "wide page 0 pairs with page 1 in RTL physical order once wide-as-two is off"
+    );
+    assert_eq!(
+        find(&mut window, "ToggleIsSupportedWidePage").checked,
+        Some(false)
+    );
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert!(book(&window).wide_page);
+    assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
+
+    // Advance onto portrait spread (pages 1 and 2) to verify reading-order commands.
+    window.simulate_keystroke("pagedown");
+    settle(&mut app, &mut window);
+    assert_eq!(window.read(|view, _| indices(view)), [2, 1]);
+
+    // `ToggleBookReadOrder`: flips RTL -> LTR -> RTL and reverses physical spread sides.
+    let toggle_order = find(&mut window, "ToggleBookReadOrder");
+    assert_eq!(toggle_order.id, ToggleReadOrder);
+    assert_eq!(toggle_order.alias, Some("ToggleBookReadOrder"));
+    assert_eq!(toggle_order.availability, Ok(()));
+    assert_eq!(toggle_order.checked, None);
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).read_order, ReadOrder::LeftToRight);
+    assert_eq!(window.read(|view, _| indices(view)), [1, 2]);
+    find(&mut window, "ToggleBookReadOrder");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).read_order, ReadOrder::RightToLeft);
+    assert_eq!(window.read(|view, _| indices(view)), [2, 1]);
+
+    // `SetBookReadOrderLeft`: pre-fills "Left to right" prompt, switches to LTR, idempotent.
+    let set_ltr = find(&mut window, "SetBookReadOrderLeft");
+    assert_eq!(set_ltr.id, SetReadOrder);
+    assert_eq!(set_ltr.alias, Some("SetBookReadOrderLeft"));
+    assert!(set_ltr.asks);
+    assert_eq!(set_ltr.availability, Ok(()));
+    window.simulate_keystroke("enter");
+    assert_eq!(field(&mut window), "Left to right");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).read_order, ReadOrder::LeftToRight);
+    assert_eq!(window.read(|view, _| indices(view)), [1, 2]);
+    window.update(|view, window, cx| {
+        let state = view.command_state(window, cx);
+        let ltr = SetReadOrder
+            .spec()
+            .invocation(Some(Argument::ReadOrder(ReadOrder::LeftToRight)))
+            .unwrap();
+        let rtl = SetReadOrder
+            .spec()
+            .invocation(Some(Argument::ReadOrder(ReadOrder::RightToLeft)))
+            .unwrap();
+        assert_eq!(ltr.checked(&state), Some(true));
+        assert_eq!(rtl.checked(&state), Some(false));
+    });
+    let before = revision(&window);
+    find(&mut window, "SetBookReadOrderLeft");
+    window.simulate_keystroke("enter");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(revision(&window), before);
+
+    // `SetBookReadOrderRight`: pre-fills "Right to left" prompt, switches to RTL, idempotent.
+    let set_rtl = find(&mut window, "SetBookReadOrderRight");
+    assert_eq!(set_rtl.id, SetReadOrder);
+    assert_eq!(set_rtl.alias, Some("SetBookReadOrderRight"));
+    assert!(set_rtl.asks);
+    assert_eq!(set_rtl.availability, Ok(()));
+    window.simulate_keystroke("enter");
+    assert_eq!(field(&mut window), "Right to left");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).read_order, ReadOrder::RightToLeft);
+    assert_eq!(window.read(|view, _| indices(view)), [2, 1]);
+    window.update(|view, window, cx| {
+        let state = view.command_state(window, cx);
+        let rtl = SetReadOrder
+            .spec()
+            .invocation(Some(Argument::ReadOrder(ReadOrder::RightToLeft)))
+            .unwrap();
+        let ltr = SetReadOrder
+            .spec()
+            .invocation(Some(Argument::ReadOrder(ReadOrder::LeftToRight)))
+            .unwrap();
+        assert_eq!(rtl.checked(&state), Some(true));
+        assert_eq!(ltr.checked(&state), Some(false));
+    });
+    let before = revision(&window);
+    find(&mut window, "SetBookReadOrderRight");
+    window.simulate_keystroke("enter");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(revision(&window), before);
+
+    // `SetPageModeOne` from facing spread [2, 1] restarts at lowest visible ordinal [1].
+    find(&mut window, "SetPageModeOne");
+    window.simulate_keystroke("enter");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).page_mode, PageMode::SinglePage);
+    assert_eq!(window.read(|view, _| indices(view)), [1]);
+    assert_eq!(find(&mut window, "SetPageModeOne").checked, Some(true));
+    window.simulate_keystroke("escape");
 }

@@ -1,0 +1,5 @@
+schema_version = 1
+
+[FilmStrip]
+default_source = "neeview-46.3-film-strip-config"
+ImageWidth = nan

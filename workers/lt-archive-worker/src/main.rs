@@ -1,4 +1,7 @@
 //! Standalone archive pack executable, launched by the native format host.
+//!
+//! Without arguments it serves RAR. `--zip-recovery` serves the opt-in ZIP
+//! recovery reader instead, which a host starts only to recover a damaged book.
 
 use std::process::ExitCode;
 
@@ -6,6 +9,10 @@ use std::process::ExitCode;
 mod libarchive;
 #[cfg(target_os = "linux")]
 mod rar;
+#[cfg(target_os = "linux")]
+mod stream;
+#[cfg(target_os = "linux")]
+mod zip_recovery;
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
@@ -17,7 +24,17 @@ fn main() -> ExitCode {
         eprintln!("lt-archive-worker needs a UTF-8 locale");
         return ExitCode::FAILURE;
     }
-    lt_codec_worker::run(rar::RarProvider::default())
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => lt_codec_worker::run(rar::RarProvider::default()),
+        [mode] if mode == "--zip-recovery" => {
+            lt_codec_worker::run(zip_recovery::ZipRecoveryProvider::default())
+        }
+        _ => {
+            eprintln!("usage: lt-archive-worker [--zip-recovery]");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

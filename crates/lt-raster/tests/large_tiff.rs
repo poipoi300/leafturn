@@ -30,6 +30,7 @@ use allocation::{LIVE, PEAK};
 #[derive(Default)]
 struct Meter {
     read: AtomicU64,
+    calls: AtomicU64,
     largest: AtomicUsize,
 }
 
@@ -62,6 +63,7 @@ impl ByteSource for Source {
         }
         let count = self.fixture.read(offset, bytes);
         self.meter.read.fetch_add(count as u64, Ordering::Relaxed);
+        self.meter.calls.fetch_add(1, Ordering::Relaxed);
         self.meter.largest.fetch_max(bytes.len(), Ordering::Relaxed);
         Ok(count)
     }
@@ -93,10 +95,12 @@ fn large_tiff_preview_and_tiles_use_bounded_source_reads() {
         .decode(&DecodeRequest { index: 0, target }, &mut sink)
         .unwrap();
     let frame = sink.finish().unwrap();
-    assert_eq!((frame.shape.width, frame.shape.height), (1024, 683));
+    // A cold raw preview is bounded by its read count (#105): 1024 × 683
+    // would read 683 rows from each of 47 tile columns.
+    assert_eq!((frame.shape.width, frame.shape.height), (256, 171));
     assert_eq!(
         &frame.pixels[..4],
-        &[pixel_at(11, 11).as_slice(), &[255]].concat()
+        &[pixel_at(46, 46).as_slice(), &[255]].concat()
     );
     let preview = oriented_bgra(
         frame.shape.width,
@@ -104,10 +108,11 @@ fn large_tiff_preview_and_tiles_use_bounded_source_reads() {
         frame.pixels,
         description.orientation,
     );
-    assert_eq!((preview.width(), preview.height()), (683, 1024));
-    let [r, g, b] = pixel_at(11, 11);
-    assert_eq!(preview.pixel(682, 0), [b, g, r, 255]);
-    assert!(meter.read.load(Ordering::Relaxed) < 52 << 20);
+    assert_eq!((preview.width(), preview.height()), (171, 256));
+    let [r, g, b] = pixel_at(46, 46);
+    assert_eq!(preview.pixel(170, 0), [b, g, r, 255]);
+    assert!(meter.read.load(Ordering::Relaxed) < 12 << 20);
+    assert!(meter.calls.load(Ordering::Relaxed) <= 8200);
     assert!(PEAK.load(Ordering::Relaxed) - baseline < 24 << 20);
     let workspace = preview_session.sampled_region_limits().unwrap().workspace;
     drop(preview_session);

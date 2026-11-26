@@ -179,9 +179,75 @@ section. #103 did not touch OS-cold and did not repeat it.
 only filesystem here with room), `posix_fadvise(DONTNEED)` before each open, and
 `fincore` showed zero resident bytes every time. An earlier five opens left 666 MiB,
 56% of the file, resident afterwards: the preview sampler touches nearly every tile
-of a raw tiled TIFF. This was not repeated on a native Linux filesystem, which
-could not hold the file, so it is not separated into provider read pattern and
-filesystem. Tracked in #105.
+of a raw tiled TIFF. #33 did not repeat this on a native Linux filesystem, which
+could not hold the file then. The next section separates the provider's read pattern
+from the filesystem.
+
+### OS-cold first preview on a native filesystem (#105)
+
+**The change.** A scaled preview of an uncompressed tiled TIFF reads one span per
+sampled row of each tile column it crosses, and a cold span costs one storage round
+trip whatever its length. The preview now halves its size until it needs at most
+8,192 spans (`MAX_PREVIEW_READS` in `providers/lt-image/src/tiled_tiff.rs`).
+Compressed tiles keep their decode-work bound. On the fixture, 1024 × 683 crosses 47
+tile columns on 683 rows (32,101 spans) and 512 × 341 takes 16,027, so the preview is
+256 × 171 (8,037 spans). The same change refuses a planar tiled TIFF whose bottom tile
+row is partial, because `tiff` 0.11 panics reading it.
+
+**Setup.** The machine above, ext4 on the NVMe root (`/dev/nvme0n1p3`,
+`read_ahead_kb` 128), the fixture from `make-tiff.py` on that filesystem. Before each
+open, `posix_fadvise(DONTNEED)` and `fincore` showed 0 resident bytes. Each build was
+opened five times, alternating `dec028d` (before) and this change (after). Other
+builds shared the machine (load average 1–8), and alternating gave both sides the
+same noise. With five opens, p95 is the maximum, and every before/after pair below has
+non-overlapping ranges (Mann–Whitney p = 0.008).
+
+The provider alone, from a scratch program: `ImageProvider::reader()` on a counting
+source, one `Scaled(1024)` decode, one thread.
+
+| Measure | Before | After |
+| --- | --- | --- |
+| Preview | 1024 × 683 | 256 × 171 |
+| `read_at` calls | 32,104 | 8,040 |
+| Bytes returned | 44.9 MiB | 9.6 MiB |
+| 4 KiB pages touched | 44,231 (172.8 MiB) | 10,461 (40.9 MiB) |
+| Resident afterwards (`fincore`) | 172.9 MiB | 40.9 MiB |
+| Open + preview p50 / p95 (ms) | 3123 / 3432 | 788 / 805 |
+
+A cold read costs about 0.1 ms here whatever its size, so the read count sets the
+time. The reader, `lt-app` in private headless sway on the Radeon 610M, with the
+`open:10` probe:
+
+| Output | Build | Preview p50 / p95 (ms) | Complete p50 / p95 (ms) | Resident after 10 s |
+| --- | --- | --- | --- | --- |
+| 1440p, 1 window | before | 1048 / 1173 | 1129 / 1255 | 1096 MiB |
+| 1440p, 1 window | after | 801 / 817 | 9237 / 9940 | 426 MiB |
+| 4K, 2 windows, window 0 | before | 1065 / 1083 | 1194 / 1229 | 1107 MiB |
+| 4K, 2 windows, window 0 | after | 870 / 882 | 3033 / 3486 | 1107 MiB |
+| 4K, 2 windows, window 1 | before | 1037 / 1054 | 1181 / 1200 | (same opens) |
+| 4K, 2 windows, window 1 | after | 796 / 811 | 3015 / 3467 | (same opens) |
+
+- **First preview ≤ 1 s OS-cold passes on this NVMe**, in all 15 window samples
+  after the change (maximum 882 ms). Before, 10 of 15 missed.
+- **Detail completes later.** In the reader, the old preview did not read the file as
+  the counts above suggest. An `LD_PRELOAD` shim on `pread64` counted 138,698 reads
+  returning 195 MB, none over 64 KiB. Per-thread IO accounting showed the decoding
+  thread pulling all 1.1 GiB from storage in about 0.6 s, about 2 GB/s, and `fincore`
+  showed the file resident by the time the preview painted. Its 683 sampled rows land
+  about 36 KiB apart, inside the 128 KiB readahead window, and the kernel streamed
+  the file, so every detail sprite later read from the page cache. The same reads
+  replayed from a fresh descriptor (the scratch program, or Python `pread`) did not
+  stream, so the reader state that triggers it was not isolated.
+- The bounded preview's rows land about 140 KiB apart and do not stream. The 24
+  level-3 sprites of the 1440p fit view then each read cold, about 2.7 sprites/s.
+  At 4K the level-2 sprites sample densely enough to stream again: the whole file is
+  resident by the end, and detail completes in 2.6–3.5 s.
+- On this NVMe, then, the change buys a first preview about 250 ms sooner, but
+  coarser (256 px). At 1440p it also leaves 670 MiB less of the file in the page
+  cache. It costs slower detail. Cold detail reads (`decode_samples` on raw tiles)
+  are bound by read count the same way, and this change does not bound them.
+- **Not measured with this change:** the NTFS copy of #33, SATA or spinning disks,
+  an SMB share, and the macOS and Windows reference runs, which remain owed (#105).
 
 ### The cold 4K reveal (#103)
 
@@ -387,14 +453,16 @@ first section), so the cap is a bound with those two exceptions, not an invarian
 
 ## What still misses
 
-- **The OS-cold first preview** of a raw tiled TIFF: 8–10 s on NTFS (#105).
+- **The OS-cold first preview** of a raw tiled TIFF: 8–10 s on NTFS before #105.
+  #105 bounds the preview's reads (0.8–0.9 s on NVMe), but cold detail still takes
+  3–10 s, and NTFS, macOS and Windows were not re-measured.
 
 ## Not measured here
 
 - Metal and Windows capture, the reference M1 and 4-core iGPU machine, and the
   reference-machine checks of ≤ 8 ms p95 frame work, ≥ 99% of intervals within two
   refresh periods and ≤ 250 ms refinement. They are tracked in #104.
-- OS-cold on a native Linux filesystem or NVMe (#105), and a real SMB share.
+- A real SMB share, and OS-cold on NTFS, macOS or Windows after #105.
 - A compressed (LZW, deflate, JPEG) 24k × 16k TIFF.
 - ≥ 99% of present intervals within two refresh periods: the reader draws on
   demand, and its input-to-paint latency is reported instead.
@@ -451,6 +519,12 @@ The cold-open comparison of #103 repeats `--probe open:3` fifteen times per buil
 reads `first_complete_ms` and `exposure_ms` from the summary lines, with the unchanged
 build (`git worktree add` at `f84e6b0`) and the changed one alternating. Its attribution
 needs the instrumentation of [profiling.md](profiling.md).
+
+The OS-cold runs of #105 generate the fixture on the filesystem under test, never on
+tmpfs, which `posix_fadvise` cannot evict. Before each open they run
+`posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)` on the file, check that
+`fincore -b -n -o RES` prints 0, run `--probe open:10`, and read `fincore` again
+afterwards. The two builds alternate.
 
 `PIN` sets the cpu list. `--low-memory` selects the 96 MiB profile. Add `:trace` to
 the scenario for draw and present timings; leave it off for long runs. `SHOT_AT=3`

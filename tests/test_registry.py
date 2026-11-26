@@ -79,6 +79,10 @@ def check_ci(workflow):
     assert {"mesa-vulkan-drivers", "libvulkan1"} <= set(inputs["apt-packages"].split())
     # lt-app's X11 tests run the reader under a private headless sway with Xwayland.
     assert {"sway", "xwayland"} <= set(inputs["apt-packages"].split())
+    # The Wayland clipboard tests copy into a headless sway and read back with wl-paste.
+    assert {"sway", "wl-clipboard"} <= set(inputs["apt-packages"].split())
+    # Isolated audio tests in lt-format-host run against a private PipeWire and WirePlumber.
+    assert {"pipewire", "wireplumber"} <= set(inputs["apt-packages"].split())
     assert inputs["rust"] == "true"
     # Every gate runs in forge's workflow; this file adds no gate steps of its own.
     for name, job in workflow["jobs"].items():
@@ -131,6 +135,9 @@ def cancel_main(workflow):
         drop_vulkan,
         dropping("sway"),
         dropping("xwayland"),
+        dropping("wl-clipboard"),
+        dropping("pipewire"),
+        dropping("wireplumber"),
         pass_secret,
         cancel_main,
     ],
@@ -143,6 +150,9 @@ def cancel_main(workflow):
         "no-vulkan",
         "no-sway",
         "no-xwayland",
+        "no-wl-clipboard",
+        "no-pipewire",
+        "no-wireplumber",
         "pass-secret",
         "cancel-main",
     ],
