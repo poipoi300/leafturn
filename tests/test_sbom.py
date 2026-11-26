@@ -169,9 +169,176 @@ def test_resolve_timestamp_uses_explicit_env_or_epoch_zero_and_rejects_invalid()
     assert resolve_timestamp(1700000000) == "2023-11-14T22:13:20Z"
     assert resolve_timestamp(env={"SOURCE_DATE_EPOCH": "1735689600"}) == "2025-01-01T00:00:00Z"
     assert resolve_timestamp(env={}) == "1970-01-01T00:00:00Z"
-    for bad in (-1, "not-an-int", True):
+    for bad in (-1, "not-an-int", True, 999999999999999, 10**18):
         with pytest.raises(SBOMError):
             resolve_timestamp(bad)
+
+
+def test_cli_rejects_out_of_range_epoch_cleanly(tmp_path, capsys):
+    manifest, lockfile, metadata, _ = _write_sample_workspace(tmp_path)
+    rc = main(
+        [
+            "--lockfile", str(lockfile),
+            "--manifest", str(manifest),
+            "--metadata", str(metadata),
+            "--source-date-epoch", str(10**18),
+            "--out-dir", str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 2
+    assert "SOURCE_DATE_EPOCH out of range" in capsys.readouterr().err
+
+
+def test_fingerprint_changes_when_dependency_edges_or_descriptions_change(tmp_path):
+    manifest, lockfile, metadata, artifact = _write_sample_workspace(tmp_path)
+    base_spdx, base_cdx = generate_sboms(
+        lockfile,
+        manifest_path=manifest,
+        metadata_path=metadata,
+        artifact_path=artifact,
+        source_date_epoch=1764170000,
+    )
+
+    # Mutate one dependency edge while keeping the exact same package set.
+    mutated_lock = tmp_path / "Cargo.mutated.lock"
+    mutated_lock.write_text(
+        SAMPLE_LOCK.replace(' "shared_dep",\n', ""),
+        encoding="utf-8",
+    )
+    dep_spdx, dep_cdx = generate_sboms(
+        mutated_lock,
+        manifest_path=manifest,
+        metadata_path=metadata,
+        artifact_path=artifact,
+        source_date_epoch=1764170000,
+    )
+    assert dep_spdx["documentNamespace"] != base_spdx["documentNamespace"]
+    assert dep_cdx["serialNumber"] != base_cdx["serialNumber"]
+
+    # Mutate one package description while keeping lockfile identical.
+    mutated_meta_data = json.loads(json.dumps(SAMPLE_METADATA))
+    mutated_meta_data["packages"][1]["description"] = "Updated description text"
+    mutated_meta = tmp_path / "metadata.mutated.json"
+    mutated_meta.write_text(json.dumps(mutated_meta_data), encoding="utf-8")
+    desc_spdx, desc_cdx = generate_sboms(
+        lockfile,
+        manifest_path=manifest,
+        metadata_path=mutated_meta,
+        artifact_path=artifact,
+        source_date_epoch=1764170000,
+    )
+    assert desc_spdx["documentNamespace"] != base_spdx["documentNamespace"]
+    assert desc_cdx["serialNumber"] != base_cdx["serialNumber"]
+
+
+def test_workspace_membership_and_binary_application_classification(tmp_path):
+    lockfile = tmp_path / "Cargo.lock"
+    lockfile.write_text(
+        f"""
+version = 4
+
+[[package]]
+name = "lt-core"
+version = "0.1.0"
+
+[[package]]
+name = "lt-worker"
+version = "0.1.0"
+dependencies = ["lt-core", "local-path-dep", "ext-cli"]
+
+[[package]]
+name = "local-path-dep"
+version = "0.1.0"
+
+[[package]]
+name = "ext-cli"
+version = "1.0.0"
+source = "{CRATES_IO_SOURCE}"
+checksum = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+""",
+        encoding="utf-8",
+    )
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(
+        json.dumps(
+            {
+                "workspace_members": [
+                    "path+file:///ws/crates/lt-core#0.1.0",
+                    "path+file:///ws/workers/lt-worker#0.1.0",
+                ],
+                "packages": [
+                    {
+                        "id": "path+file:///ws/crates/lt-core#0.1.0",
+                        "name": "lt-core",
+                        "version": "0.1.0",
+                        "source": None,
+                        "license": "MIT OR Apache-2.0",
+                        "targets": [{"kind": ["lib"], "name": "lt_core"}],
+                    },
+                    {
+                        "id": "path+file:///ws/workers/lt-worker#0.1.0",
+                        "name": "lt-worker",
+                        "version": "0.1.0",
+                        "source": None,
+                        "license": "MIT OR Apache-2.0",
+                        "targets": [{"kind": ["bin"], "name": "lt-worker"}],
+                    },
+                    {
+                        "id": "path+file:///other/local-path-dep#0.1.0",
+                        "name": "local-path-dep",
+                        "version": "0.1.0",
+                        "source": None,
+                        "license": "MIT",
+                        "targets": [{"kind": ["bin"], "name": "local-path-dep"}],
+                    },
+                    {
+                        "id": f"{CRATES_IO_SOURCE}#ext-cli@1.0.0",
+                        "name": "ext-cli",
+                        "version": "1.0.0",
+                        "source": CRATES_IO_SOURCE,
+                        "license": "MIT",
+                        "targets": [{"kind": ["bin"], "name": "ext-cli"}],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    spdx, cdx = generate_sboms(lockfile, metadata_path=metadata, source_date_epoch=0)
+    # Non-workspace path dependency (source=None, not in workspace_members) is not a root workspace child.
+    root_contains = {
+        rel["relatedSpdxElement"]
+        for rel in spdx["relationships"]
+        if rel["spdxElementId"] == "SPDXRef-Root" and rel["relationshipType"] == "CONTAINS"
+    }
+    assert root_contains == {
+        "SPDXRef-Package-lt-core-0.1.0",
+        "SPDXRef-Package-lt-worker-0.1.0",
+    }
+    root_deps = next(d["dependsOn"] for d in cdx["dependencies"] if d["ref"] == "leafturn-root")
+    assert root_deps == ["pkg:cargo/lt-core@0.1.0", "pkg:cargo/lt-worker@0.1.0"]
+
+    types = {comp["name"]: comp["type"] for comp in cdx["components"]}
+    assert types == {
+        "lt-worker": "application",
+        "lt-core": "library",
+        "local-path-dep": "library",
+        "ext-cli": "library",
+    }
+
+    # Without workspace_members or targets in metadata, fall back to source is None and lt-app name.
+    fallback_meta = tmp_path / "fallback.json"
+    fallback_meta.write_text(json.dumps({"packages": []}), encoding="utf-8")
+    _, fallback_cdx = generate_sboms(lockfile, metadata_path=fallback_meta, source_date_epoch=0)
+    fallback_root_deps = next(
+        d["dependsOn"] for d in fallback_cdx["dependencies"] if d["ref"] == "leafturn-root"
+    )
+    assert fallback_root_deps == [
+        "pkg:cargo/local-path-dep@0.1.0",
+        "pkg:cargo/lt-core@0.1.0",
+        "pkg:cargo/lt-worker@0.1.0",
+    ]
 
 
 def test_offline_generation_conforms_to_spdx_2_3_and_cyclonedx_1_5(tmp_path):
@@ -299,6 +466,14 @@ def test_real_workspace_integration_covers_every_locked_crate(tmp_path):
         for lic in comp.get("licenses", []):
             assert "/" not in lic["expression"], (comp["name"], lic["expression"])
 
+    # Workspace binary crates are CycloneDX applications; libraries remain libraries.
+    cdx_types = {comp["name"]: comp["type"] for comp in cdx["components"]}
+    assert cdx_types["lt-app"] == "application"
+    assert cdx_types["xtask"] == "application"
+    assert cdx_types["lt-archive-worker"] == "application"
+    assert cdx_types["lt-core"] == "library"
+    assert cdx_types["serde"] == "library"
+
     # Repeat run matches byte-for-byte.
     spdx_2, cdx_2 = generate_sboms(
         ROOT / "Cargo.lock",
@@ -386,3 +561,17 @@ def test_invalid_inputs_are_rejected_cleanly(tmp_path, capsys):
     ok_meta.write_text(json.dumps({"packages": []}), encoding="utf-8")
     with pytest.raises(SBOMError, match="malformed Cargo.lock dependency specifier"):
         generate_sboms(bad_dep_lock, manifest_path=manifest, metadata_path=ok_meta)
+
+    # Unresolved dependency specifiers (name, name+version, name+version+source) raise SBOMError
+    for spec in (
+        "missing_crate",
+        "a 9.9.9",
+        f"a 1.0.0 ({CRATES_IO_SOURCE})",
+    ):
+        unresolved_lock = tmp_path / "unresolved.lock"
+        unresolved_lock.write_text(
+            f'version = 4\n[[package]]\nname = "a"\nversion = "1.0.0"\ndependencies = ["{spec}"]\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(SBOMError, match="unresolved Cargo.lock dependency specifier"):
+            generate_sboms(unresolved_lock, manifest_path=manifest, metadata_path=ok_meta)

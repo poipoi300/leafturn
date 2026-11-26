@@ -54,6 +54,7 @@ class LockedPackage:
     description: str | None
     is_workspace_member: bool
     dependencies: tuple[tuple[str, str, str], ...]
+    is_application: bool = False
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -116,7 +117,11 @@ def resolve_timestamp(
             raise SBOMError(f"invalid SOURCE_DATE_EPOCH value: {raw!r}") from exc
     if epoch < 0:
         raise SBOMError(f"SOURCE_DATE_EPOCH must be non-negative: {epoch}")
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise SBOMError(f"SOURCE_DATE_EPOCH out of range: {epoch}") from exc
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _read_toml_file(path: Path, label: str) -> dict[str, Any]:
@@ -193,18 +198,23 @@ def _resolve_lock_dependency(
     by_exact: Mapping[tuple[str, str, str], tuple[str, str, str]],
     by_name_version: Mapping[tuple[str, str], list[tuple[str, str, str]]],
     by_name: Mapping[str, list[tuple[str, str, str]]],
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, str]:
     match = _DEP_SPEC_RE.fullmatch(spec.strip())
     if match is None:
         raise SBOMError(f"malformed Cargo.lock dependency specifier: {spec!r}")
     dep_name, dep_version, dep_source = match.groups()
+    resolved: tuple[str, str, str] | None
     if dep_version is not None and dep_source is not None:
-        return by_exact.get((dep_name, dep_version, dep_source))
-    if dep_version is not None:
+        resolved = by_exact.get((dep_name, dep_version, dep_source))
+    elif dep_version is not None:
         matches = by_name_version.get((dep_name, dep_version), [])
-        return matches[0] if matches else None
-    matches = by_name.get(dep_name, [])
-    return matches[0] if matches else None
+        resolved = matches[0] if matches else None
+    else:
+        matches = by_name.get(dep_name, [])
+        resolved = matches[0] if matches else None
+    if resolved is None:
+        raise SBOMError(f"unresolved Cargo.lock dependency specifier: {spec!r}")
+    return resolved
 
 
 def _read_workspace_defaults(manifest_path: Path | None) -> tuple[str, str]:
@@ -234,7 +244,9 @@ def load_inventory(
     metadata = _load_cargo_metadata(resolved_manifest, metadata_path)
 
     ws_version, ws_license = _read_workspace_defaults(resolved_manifest)
-    workspace_member_ids = set(metadata.get("workspace_members", []))
+    raw_ws_members = metadata.get("workspace_members")
+    has_workspace_members = isinstance(raw_ws_members, list)
+    workspace_member_ids = set(raw_ws_members) if has_workspace_members else set()
 
     meta_by_exact: dict[tuple[str, str, str], dict[str, Any]] = {}
     meta_by_name_version: dict[tuple[str, str], dict[str, Any]] = {}
@@ -264,14 +276,22 @@ def load_inventory(
         meta = meta_by_exact.get(exact_key) or meta_by_name_version.get((name, version))
         resolved_deps = sorted(
             {
-                dep_key
+                _resolve_lock_dependency(spec, by_exact, by_name_version, by_name)
                 for spec in entry.get("dependencies", [])
-                if (dep_key := _resolve_lock_dependency(spec, by_exact, by_name_version, by_name)) is not None
             }
         )
         license_expr = normalize_spdx_license(meta.get("license")) if meta else None
         description = meta.get("description") if meta and isinstance(meta.get("description"), str) else None
-        is_member = bool(meta and meta.get("id") in workspace_member_ids) or source is None
+        if meta is not None and has_workspace_members:
+            is_member = meta.get("id") in workspace_member_ids
+        else:
+            is_member = source is None
+        targets = meta.get("targets") if meta is not None else None
+        if isinstance(targets, list):
+            has_bin = any("bin" in t.get("kind", []) for t in targets if isinstance(t, dict))
+            is_app = is_member and has_bin
+        else:
+            is_app = is_member and name == "lt-app"
         packages.append(
             LockedPackage(
                 name=name,
@@ -282,6 +302,7 @@ def load_inventory(
                 description=description.strip() if description and description.strip() else None,
                 is_workspace_member=is_member,
                 dependencies=tuple(resolved_deps),
+                is_application=is_app,
             )
         )
 
@@ -303,10 +324,12 @@ def _canonical_fingerprint(
     if artifact is not None:
         hasher.update(f"artifact:{artifact.name}:{artifact.sha256}\n".encode("utf-8"))
     for pkg in inventory.packages:
+        deps_repr = ",".join(f"{dep[0]}@{dep[1]}({dep[2]})" for dep in pkg.dependencies)
         hasher.update(
-            f"{pkg.name}|{pkg.version}|{pkg.source or ''}|{pkg.checksum or ''}|{pkg.license_expr or ''}\n".encode(
-                "utf-8"
-            )
+            (
+                f"{pkg.name}|{pkg.version}|{pkg.source or ''}|{pkg.checksum or ''}|"
+                f"{pkg.license_expr or ''}|{pkg.description or ''}|{deps_repr}\n"
+            ).encode("utf-8")
         )
     return hasher.hexdigest()
 
@@ -486,7 +509,7 @@ def build_cyclonedx(
     for pkg in inventory.packages:
         bom_ref = refs[pkg.key]
         component: dict[str, Any] = {
-            "type": "application" if pkg.name == "lt-app" else "library",
+            "type": "application" if pkg.is_application else "library",
             "bom-ref": bom_ref,
             "name": pkg.name,
             "version": pkg.version,
