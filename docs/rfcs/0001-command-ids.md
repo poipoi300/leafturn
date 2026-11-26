@@ -264,6 +264,18 @@ answered, so the library has the position when the wait ends. It then writes
 the reading memory to the library and quits. The quit hook
 that flushes the library stays, for a window closed by its title bar.
 
+[#168](https://github.com/poipoi300/leafturn/issues/168) adds `app.quick-open`
+and `app.binding-inspector`, which NeeView does not have, so their rows below
+name Leafturn. Quick-open is a switcher over recent books, bookmarks,
+playlists and the open book's pages. The binding inspector says what an input
+does, and why, without doing it. Both take the keyboard like the palette, so no
+viewer binding runs while one is open. Their defaults are `Ctrl+G` and
+`Ctrl+K O` for quick-open and `Ctrl+K I` for the inspector; the palette and
+settings also answer to `Ctrl+K P` and `Ctrl+K S`. Neither `Ctrl+P` (Print) nor
+`Ctrl+E` (ToggleEffect) is used, as NeeView binds both. The key sequences,
+the gestures and tap zones the inspector names, and the overlays are in
+[RFC 0168](0168-discoverability.md).
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -322,3 +334,5 @@ that flushes the library stays, for a window closed by its title bar.
 | `panel.filmstrip.toggle` | `ToggleVisibleFilmStrip` |
 | `panel.filmstrip.hide-toggle` | `ToggleHideFilmStrip` |
 | `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite`, `SetBackgroundAuto` |
+| `app.quick-open` | Leafturn |
+| `app.binding-inspector` | Leafturn |

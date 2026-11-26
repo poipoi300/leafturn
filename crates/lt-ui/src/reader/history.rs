@@ -63,6 +63,11 @@ pub fn install_history_host(host: impl HistoryHost, cx: &mut App) {
     cx.set_global(Library(Rc::new(host)));
 }
 
+/// The library the history panel lists, for quick-open's recent books.
+pub(super) fn library(cx: &App) -> Option<Rc<dyn HistoryHost>> {
+    cx.try_global::<Library>().map(|Library(host)| host.clone())
+}
+
 /// Why a remembered book cannot be opened now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unreachable {
@@ -128,7 +133,9 @@ impl RecentBook {
     }
 }
 
-fn clean(text: &str) -> String {
+/// Text with its control characters shown as replacement marks, so a name
+/// cannot move or hide what is drawn after it.
+pub(super) fn clean(text: &str) -> String {
     text.replace(char::is_control, "�")
 }
 

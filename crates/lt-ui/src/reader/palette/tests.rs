@@ -1454,3 +1454,35 @@ fn text_the_platform_delivers_as_a_keystroke_commits_the_preedit_once() {
         assert_eq!((marked(&mut window), query(&window)), (None, shown.into()));
     }
 }
+
+#[test]
+fn rows_list_the_key_sequences_that_run_a_command_unless_a_trigger_took_their_prefix() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, ReaderOptions::default(), false);
+    let quick = find(&mut window, "quick open");
+    assert_eq!(quick.id, CommandId::QuickOpen);
+    assert_eq!(quick.shortcuts(), "Ctrl+g, Ctrl+k o");
+    assert_eq!(quick.sequences.len(), 1);
+    window.simulate_keystroke("escape");
+    let settings = find(&mut window, "app.settings");
+    assert_eq!(settings.shortcuts(), "Ctrl+OemComma, Ctrl+k s");
+    window.simulate_keystroke("escape");
+
+    // A trigger on Ctrl+K means the sequences under it never start, so the
+    // palette stops advertising them.
+    let mut overrides = Overrides::new(lt_command::Preset::default());
+    overrides.set(
+        slot(CommandId::ZoomIn),
+        vec![Assignment {
+            trigger: "Ctrl+K".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    window.update(|view, _, _| view.use_shortcuts(&overrides));
+    let quick = find(&mut window, "quick open");
+    assert_eq!(quick.shortcuts(), "Ctrl+g");
+    assert!(quick.sequences.is_empty());
+    window.simulate_keystroke("escape");
+    let zoom = find(&mut window, "zoom in");
+    assert!(zoom.shortcuts().contains("Ctrl+k"), "{}", zoom.shortcuts());
+}

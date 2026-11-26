@@ -29,7 +29,7 @@ use lt_command::{
     ReaderState, WindowState,
 };
 use lt_core::{reading::Turn, view_transform::FlipAxis};
-use lt_input::{Chord, Keymap, Trigger};
+use lt_input::{Chord, KeySequence, Keymap, Trigger};
 use lt_theme::{BackgroundMode, ColorToken};
 
 use self::search::{Ask, Field, Hit};
@@ -124,6 +124,9 @@ pub struct PaletteRow {
     /// The triggers that run it in this reader's keymap, in roster order.
     /// A trigger another command took is left out.
     pub bindings: Vec<Trigger>,
+    /// The key sequences that run it, such as `Ctrl+K P`. A sequence whose
+    /// first chord a trigger took never starts, and is left out.
+    pub sequences: Vec<KeySequence>,
     /// It asks for a value before it runs.
     pub asks: bool,
 }
@@ -140,10 +143,15 @@ impl PaletteRow {
         }
     }
 
-    /// The bindings, comma-separated.
+    /// The triggers, then the key sequences, comma-separated.
     #[must_use]
     pub fn shortcuts(&self) -> String {
-        let shortcuts: Vec<String> = self.bindings.iter().map(ToString::to_string).collect();
+        let shortcuts: Vec<String> = self
+            .bindings
+            .iter()
+            .map(ToString::to_string)
+            .chain(self.sequences.iter().map(ToString::to_string))
+            .collect();
         shortcuts.join(", ")
     }
 
@@ -209,7 +217,7 @@ impl Palette {
         }
     }
 
-    fn field(&self) -> &Entity<InputState> {
+    pub(super) fn field(&self) -> &Entity<InputState> {
         &self.field.as_ref().expect("an open palette has a field").0
     }
 }
@@ -255,18 +263,24 @@ const fn background(mode: BackgroundMode) -> Background {
     }
 }
 
-/// The effective triggers of every command, in roster order: those the keymap
-/// lists for one of its slots and actually runs for that slot.
-fn bindings(keymap: &Keymap) -> Vec<Vec<Trigger>> {
-    let mut bindings = vec![Vec::new(); CommandId::all().len()];
+/// The effective shortcuts of every command, in roster order: the triggers
+/// the keymap lists for one of its slots and actually runs for that slot,
+/// and the key sequences whose first chord no trigger takes.
+fn bindings(keymap: &Keymap) -> Vec<(Vec<Trigger>, Vec<KeySequence>)> {
+    let mut bindings = vec![(Vec::new(), Vec::new()); CommandId::all().len()];
     for slot in keymap.slots() {
         for assignment in keymap.assignments(slot) {
             if keymap
                 .lookup(&assignment.trigger)
                 .is_some_and(|binding| binding.slot == slot)
             {
-                bindings[slot.command as usize].push(assignment.trigger);
+                bindings[slot.command as usize].0.push(assignment.trigger);
             }
+        }
+    }
+    for (sequence, binding) in keymap.sequences() {
+        if keymap.lookup(&Trigger::Key(sequence.first())).is_none() {
+            bindings[binding.slot.command as usize].1.push(*sequence);
         }
     }
     bindings
@@ -469,10 +483,13 @@ impl ReaderView {
             })
             .collect();
         let session = self.palette.session.as_mut().expect("checked above");
-        for (row, (availability, checked, bindings)) in session.rows.iter_mut().zip(updated) {
+        for (row, (availability, checked, (bindings, sequences))) in
+            session.rows.iter_mut().zip(updated)
+        {
             row.availability = availability;
             row.checked = checked;
             row.bindings = bindings;
+            row.sequences = sequences;
         }
         // A listing that finished while the jump was asked for has more pages.
         if let Some(prompt) = session.prompt.as_mut()
@@ -548,12 +565,14 @@ impl ReaderView {
                     Field::Alias(alias) => Some(alias),
                     Field::Title | Field::Id => None,
                 };
+                let (bindings, sequences) = std::mem::take(&mut bindings[id as usize]);
                 PaletteRow {
                     id,
                     alias,
                     availability: self.availability(spec, alias, &session.state, cx),
                     checked: checked(spec, alias, &session.state),
-                    bindings: std::mem::take(&mut bindings[id as usize]),
+                    bindings,
+                    sequences,
                     asks,
                 }
             })
@@ -1254,7 +1273,7 @@ fn command_row(
     if row.checked.is_some() {
         frame = frame.aria_toggled(toggled(row.checked));
     }
-    if !row.bindings.is_empty() {
+    if !row.bindings.is_empty() || !row.sequences.is_empty() {
         frame = frame.aria_keyshortcuts(row.shortcuts());
     }
     let mut title = div().flex_1().min_w_0().flex().gap_2().child(

@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use lt_command::{
     Argument, ArgumentError, ArgumentKind, Availability, Background, BookState, Checked, CommandId,
     DeferredPhase, Direction, DisabledReason, Disposition, InputScheme, LegacyName,
-    LegacyResolution, LineBreakStop, NameError, OsdPolicy, ParameterSchema, Preset, ReaderState,
-    RetiredAlias, ScriptEvent, ScrollPattern, Stretch, ToggleMode, TurnDirection, WindowState,
-    resolve_neeview,
+    LegacyResolution, LineBreakStop, NameError, OsdPolicy, PageReadOrder, ParameterSchema, Preset,
+    ReaderState, RetiredAlias, ScriptEvent, ScrollPattern, Stretch, ToggleMode, TurnDirection,
+    WindowState, resolve_neeview,
 };
 use lt_core::{
     book_setting::{PageMode, ReadOrder},
@@ -333,7 +333,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 56);
+    assert_eq!(published.len(), 58);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -496,6 +496,13 @@ fn reading_command_roster_uses_unique_typed_ids() {
         // Shortcut lists separate with commas, so the key keeps NeeView's name.
         ("Ctrl+OemComma", CommandId::OpenSettings),
         ("Ctrl+Shift+P", CommandId::CommandPalette),
+        // Quick open goes to a book or page; the Ctrl+K family of key
+        // sequences gathers the discoverability tools.
+        ("Ctrl+G", CommandId::QuickOpen),
+        ("Ctrl+K O", CommandId::QuickOpen),
+        ("Ctrl+K I", CommandId::BindingInspector),
+        ("Ctrl+K P", CommandId::CommandPalette),
+        ("Ctrl+K S", CommandId::OpenSettings),
         // Leafturn's book commands, which the reader runs from the keymap.
         ("Ctrl+O", CommandId::OpenBook),
         ("Ctrl+D", CommandId::BookmarkToggle),
@@ -986,4 +993,81 @@ fn view_and_transform_keys_bind_the_same_commands_in_all_six_presets() {
     ] {
         assert!(!id.repeats_when_held(), "{id}");
     }
+}
+
+#[test]
+fn gestures_and_tap_zones_follow_neeviews_presets() {
+    let gestures = |preset: Preset| -> BTreeMap<String, (CommandId, u8)> {
+        let mut gestures = BTreeMap::new();
+        for spec in CommandId::all() {
+            for gesture in spec.preset_gestures(preset) {
+                assert!(!gesture.native);
+                assert!(
+                    gestures
+                        .insert(gesture.trigger.clone(), (spec.id, gesture.variant))
+                        .is_none(),
+                    "{preset:?}: {} is bound twice",
+                    gesture.trigger
+                );
+            }
+        }
+        gestures
+    };
+    let base = Preset::default();
+    let swapped = Preset {
+        order: PageReadOrder::LeftToRight,
+        ..base
+    };
+    let right_to_left = gestures(base);
+    assert_eq!(right_to_left["UD"], (CommandId::ReloadBook, 0));
+    assert_eq!(right_to_left["L"], (CommandId::NextPage, 0));
+    assert_eq!(right_to_left["R"], (CommandId::PreviousPage, 0));
+    assert_eq!(right_to_left["UR"], (CommandId::FirstPage, 0));
+    assert_eq!(right_to_left["U"], (CommandId::Fullscreen, 0));
+    assert_eq!(
+        right_to_left.len(),
+        12,
+        "every NeeView gesture of the roster"
+    );
+    // The input scheme leaves gestures alone, and a left-to-right preset
+    // swaps those of the page pairs only.
+    for scheme in [InputScheme::TypeB, InputScheme::TypeC] {
+        assert_eq!(gestures(Preset { scheme, ..base }), right_to_left);
+    }
+    let left_to_right = gestures(swapped);
+    assert_eq!(left_to_right["L"], (CommandId::PreviousPage, 0));
+    assert_eq!(left_to_right["R"], (CommandId::NextPage, 0));
+    assert_eq!(left_to_right["UR"], (CommandId::LastPage, 0));
+    assert_eq!(left_to_right["UD"], (CommandId::ReloadBook, 0));
+    assert_eq!(left_to_right["RU"], (CommandId::SetSinglePage, 0));
+
+    // Touch stays with its command in every preset.
+    let mut zones = BTreeMap::new();
+    for spec in CommandId::all() {
+        for zone in spec.preset_touches() {
+            assert!(!zone.native);
+            assert!(zones.insert(zone.trigger.clone(), spec.id).is_none());
+        }
+    }
+    assert_eq!(
+        zones.into_iter().collect::<Vec<_>>(),
+        [
+            ("TouchL1".to_owned(), CommandId::NextPage),
+            ("TouchL2".to_owned(), CommandId::NextPage),
+            ("TouchR1".to_owned(), CommandId::PreviousPage),
+            ("TouchR2".to_owned(), CommandId::PreviousPage),
+        ]
+    );
+
+    // Native shortcuts say so, and come before the upstream ones.
+    let first = CommandId::FirstPage.spec().preset_shortcuts(base);
+    assert_eq!(
+        first
+            .iter()
+            .map(|shortcut| (shortcut.trigger.as_str(), shortcut.native))
+            .collect::<Vec<_>>(),
+        [("Home", true), ("Ctrl+Right", false)]
+    );
+    let palette = CommandId::CommandPalette.spec().preset_shortcuts(base);
+    assert!(palette.iter().all(|shortcut| shortcut.native));
 }

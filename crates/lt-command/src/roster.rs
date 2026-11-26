@@ -391,9 +391,9 @@ roster! {
         parameters: ParameterSchema::Optional(Argument::Focus { close_panels: false, toggle: true });
     CloseApplication => "app.close", "Close application", Always, &[nv!("CloseApplication")];
     OpenSettings => "app.settings", "Open settings", Always, &[nv!("OpenOptionsWindow")],
-        native_shortcut: Some("Ctrl+OemComma");
+        native_shortcut: Some("Ctrl+OemComma,Ctrl+K S");
     CommandPalette => "app.palette", "Command palette", Window, &[],
-        native_shortcut: Some("Ctrl+Shift+P");
+        native_shortcut: Some("Ctrl+Shift+P,Ctrl+K P");
     TogglePageList => "panel.page-list.toggle", "Toggle page list", Window, &[
         nv!("ToggleVisiblePageList", shortcut: "P", parameter_type: Some("Toggle")),
     ],
@@ -427,4 +427,8 @@ roster! {
         parameters: ParameterSchema::Required(ArgumentKind::Background),
         checked_state: Checked::Background,
         osd: OsdPolicy::WhenChromeHidden;
+    QuickOpen => "app.quick-open", "Quick open", Window, &[],
+        native_shortcut: Some("Ctrl+G,Ctrl+K O");
+    BindingInspector => "app.binding-inspector", "Binding inspector", Window, &[],
+        native_shortcut: Some("Ctrl+K I");
 }

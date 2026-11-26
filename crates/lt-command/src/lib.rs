@@ -118,6 +118,8 @@ pub struct CommandSpec {
     pub checked_state: Checked,
     /// Reader message policy.
     pub osd: OsdPolicy,
+    /// Leafturn's own bindings, comma-separated: triggers, and key sequences
+    /// whose chords are separated by spaces.
     native_shortcut: Option<&'static str>,
 }
 
