@@ -51,7 +51,8 @@ pub enum Problem {
     UnpinnedSignedPayload,
     /// It asks for a capability this host does not provide.
     Unprovided(Capability),
-    /// This build cannot run plugins of its kind.
+    /// The application does not run plugins of its kind. Native workers
+    /// stay off until it opts in with [`ManagerConfig::with_native`].
     NoExecutor(PluginKind),
 }
 
@@ -72,7 +73,7 @@ impl Problem {
                 capability.name()
             ),
             Self::NoExecutor(kind) => {
-                format!("This build of Leafturn cannot run {} plugins", kind.name())
+                format!("This Leafturn does not run {} plugins", kind.name())
             }
         }
     }
@@ -342,13 +343,15 @@ pub struct ManagerConfig {
     /// The built-in providers, which the manager lists and whose IDs no
     /// plugin may take over.
     pub builtins: Vec<ProviderInfo>,
-    /// The plugin kinds this application can run.
+    /// The plugin kinds this application runs.
     pub runnable: Vec<PluginKind>,
 }
 
 impl ManagerConfig {
-    /// A configuration with no state file, keys or built-ins, running what
-    /// this build's [`Loader`] can run.
+    /// A configuration with no state file, keys or built-ins, running Wasm
+    /// plugins where this build can. Native workers stay off: they confine
+    /// themselves, and the host cannot yet confine them before they run, so
+    /// an application opts in with [`Self::with_native`].
     #[must_use]
     pub fn new(roots: Roots, store: Store) -> Self {
         Self {
@@ -357,8 +360,20 @@ impl ManagerConfig {
             state_path: None,
             bundled_keys: TrustStore::default(),
             builtins: Vec::new(),
-            runnable: Loader::runnable_kinds(),
+            runnable: Loader::runnable_kinds()
+                .into_iter()
+                .filter(|kind| *kind == PluginKind::Wasm)
+                .collect(),
         }
+    }
+
+    /// Also runs native workers, where this build can. Such a worker is
+    /// held to its grant only by the confinement it applies to itself, so
+    /// an application calls this only for users who accept that.
+    #[must_use]
+    pub fn with_native(mut self) -> Self {
+        self.runnable = Loader::runnable_kinds();
+        self
     }
 }
 

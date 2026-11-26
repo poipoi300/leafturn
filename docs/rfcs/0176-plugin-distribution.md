@@ -163,6 +163,11 @@ plugin runs inside the approved grant:
   so the host checks that confinement is in place, not what it allows:
   native code is trusted code, which is why its exact hash needs approval
   and its page says so;
+- native workers are off by default. The host cannot yet confine a worker
+  before it runs, so until it can, `ManagerConfig::new` runs Wasm plugins
+  only: a native plugin is listed as blocked ("This Leafturn does not run
+  native plugins"), cannot be enabled, and an approval made earlier starts
+  nothing. An application opts in with `ManagerConfig::with_native`;
 - a provider whose `info` reports another ID or an ungranted media class is
   not registered, and a probe that claims an ungranted media class is
   refused as `output-rejected`.
@@ -226,7 +231,7 @@ needs no second review; forgetting it drops the approval. Payloads no
 approval names can be removed from the store.
 
 A plugin with problems (a broken signature, a reserved ID, an unprovided
-capability, or a kind this build cannot run) is listed as blocked and cannot
+capability, or a kind the application does not run) is listed as blocked and cannot
 be enabled or loaded. That includes an approved payload that gains a
 problem, such as a signature that no longer verifies: it stops running. An
 update with problems waits for review like any other change, and its
@@ -388,6 +393,8 @@ that leave the provider working.
 - Wiring the manager into `lt-app`: the `--plugin-dir` option, startup
   discovery, and sharing loaded providers across the registries a reader
   builds.
+- Confining a native worker from the host before it runs (in `worker.rs`),
+  which is what lets native workers be on by default.
 - An HTTPS index source and download staging.
 - Delivering setting values to providers (#174).
 - Confined Wasm workers (#174) and native workers on macOS and Windows

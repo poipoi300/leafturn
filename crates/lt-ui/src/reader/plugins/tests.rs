@@ -461,7 +461,7 @@ fn a_blocked_plugin_offers_no_way_on_and_built_ins_turn_off() {
     assert_eq!(tree.names(Role::Note), [NATIVE_NOTE]);
     assert_eq!(
         tree.names(Role::Alert),
-        ["This build of Leafturn cannot run native plugins"]
+        ["This Leafturn does not run native plugins"]
     );
 
     select(&mut app, window, "org.leafturn.fake");

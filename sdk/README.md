@@ -217,8 +217,12 @@ Any later change to the manifest or the payload needs a new signature.
 
 `kind = "native"` plugins are worker executables that serve `lt:format`
 over Leafturn's worker protocol; see `workers/lt-codec-worker` and
-`providers/conformance/src/bin/example-worker.rs`. They must request `fd` and
-stay off until the user approves their exact hash. The payload must be a
+`providers/conformance/src/bin/example-worker.rs`. **Native plugins are off
+by default.** Leafturn cannot yet confine a worker before it runs, so a host
+runs them only when it opts in with `ManagerConfig::with_native`; until then
+a native plugin is listed as blocked and cannot be enabled, and
+`xtask plugin validate` still checks the package itself. Native plugins
+must request `fd` and stay off until the user approves their exact hash. The payload must be a
 binary the kernel runs directly, not a `#!` script. Leafturn starts it from
 a sealed copy of the approved binary, under the granted memory ceiling, and
 refuses one that has not confined itself with Landlock and seccomp before

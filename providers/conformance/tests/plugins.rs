@@ -44,12 +44,21 @@ impl Env {
         self.dir.path().join("compiled")
     }
 
-    fn manager(&self) -> PluginManager {
-        PluginManager::open(ManagerConfig {
+    fn config(&self) -> ManagerConfig {
+        ManagerConfig {
             state_path: Some(self.dir.path().join("plugins.toml")),
             ..ManagerConfig::new(Roots::new([], None, Some(self.user()), None), self.store())
-        })
-        .unwrap()
+        }
+    }
+
+    /// The manager as an application opts in to native workers.
+    fn manager(&self) -> PluginManager {
+        PluginManager::open(self.config().with_native()).unwrap()
+    }
+
+    /// The manager as `ManagerConfig::new` leaves it.
+    fn default_manager(&self) -> PluginManager {
+        PluginManager::open(self.config()).unwrap()
     }
 
     /// The payload hashes Wasmtime compiled, by the names of its cache
@@ -235,7 +244,7 @@ fn an_unsigned_wasm_plugin_waits_disabled_and_its_approved_payload_outlasts_an_e
 
     // Dropped in: disabled, with its hash and request on show, and nothing
     // compiled or run.
-    let mut manager = env.manager();
+    let mut manager = env.default_manager();
     let plugin = status(&manager, STARTER_ID);
     assert_eq!(plugin.activation, Activation::Disabled);
     assert_eq!(plugin.trust, TrustLevel::UserWasm);
@@ -388,7 +397,7 @@ fn the_sdk_starter_passes_the_validator_and_conformance_and_decodes_book_pages()
     );
 
     // Enabled in Leafturn, it reads a folder of pages the built-ins cannot.
-    let mut manager = env.manager();
+    let mut manager = env.default_manager();
     manager.enable(&review(&manager, STARTER_ID)).unwrap();
     let book = env.dir.path().join("book");
     fs::create_dir(&book).unwrap();
@@ -456,6 +465,34 @@ fn an_unsigned_native_worker_runs_only_its_exact_approved_binary() {
     assert!(!env.store().contains(approved), "nothing to start from");
 
     manager.enable(&review(&manager, ExamplePng::ID)).unwrap();
+
+    // An application that has not opted in to native workers runs nothing
+    // native, however the plugin was reviewed and enabled.
+    let default = env.default_manager();
+    assert_eq!(
+        status(&default, ExamplePng::ID).activation,
+        Activation::Blocked
+    );
+    assert_eq!(
+        default.load(ExamplePng::ID, &Loader::new()).err(),
+        Some(PluginError::Blocked(ExamplePng::ID.into()))
+    );
+    let mut idle = Registry::default();
+    assert!(
+        default
+            .register_active(&mut idle, &Loader::new())
+            .is_empty()
+    );
+    assert!(
+        idle.open(Some("page.png"), || Box::new(MemorySource(
+            png.as_slice().into()
+        )))
+        .is_err(),
+        "nothing serves it"
+    );
+    assert!(sealed_workers().is_empty(), "no worker started");
+    drop(default);
+
     let mut registry = Registry::default();
     assert!(
         manager

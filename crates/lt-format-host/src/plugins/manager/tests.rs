@@ -1099,6 +1099,78 @@ fn only_loading_an_enabled_native_plugin_starts_it() {
     assert_eq!(failures[0].0, "org.example.native");
 }
 
+/// Native workers confine themselves, so a default configuration leaves
+/// them off however the plugin was approved, and an application opts in.
+#[cfg(all(target_os = "linux", feature = "wasm"))]
+#[test]
+fn native_workers_are_off_unless_the_application_opts_in() {
+    let setup = Setup::new();
+    let config = || ManagerConfig {
+        state_path: Some(setup.state_path()),
+        ..ManagerConfig::new(
+            Roots::new([], None, Some(setup.user()), None),
+            setup.store(),
+        )
+    };
+    assert_eq!(config().runnable, [PluginKind::Wasm]);
+    assert_eq!(config().with_native().runnable, Loader::runnable_kinds());
+
+    setup.drop_wasm("wasm", "org.example.wasm", b"w");
+    let native = wasm_manifest("org.example.native", "worker")
+        .replace("kind = \"wasm\"", "kind = \"native\"")
+        + "\n[capabilities]\nrequest = [\"fd\"]\n";
+    plugin(&setup.user().join("native"), &native, "worker", b"worker");
+    let ids = ["org.example.wasm", "org.example.native"];
+
+    // Without the opt-in the native plugin cannot even be approved.
+    let mut manager = PluginManager::open(config()).unwrap();
+    assert_eq!(
+        detail(&manager, ids[1]).problems,
+        [Problem::NoExecutor(PluginKind::Native)]
+    );
+    assert_eq!(manager.status(ids[1]).unwrap().review(), None);
+    let forced = Review {
+        id: ids[1].into(),
+        hash: PayloadHash::of(b"worker"),
+        grant: detail(&manager, ids[1]).requested.clone(),
+    };
+    assert!(matches!(
+        manager.enable(&forced),
+        Err(ManagerError::Blocked { .. })
+    ));
+    drop(manager);
+
+    // Approved by an application that opted in, both are enabled.
+    let mut manager = PluginManager::open(config().with_native()).unwrap();
+    for id in ids {
+        manager.enable(&review(&manager, id)).unwrap();
+        assert_eq!(manager.status(id).unwrap().activation, Activation::Enabled);
+    }
+    drop(manager);
+
+    // The same approvals, under a default configuration: Wasm still runs,
+    // and nothing native starts.
+    let manager = PluginManager::open(config()).unwrap();
+    assert_eq!(
+        manager.status(ids[0]).unwrap().activation,
+        Activation::Enabled
+    );
+    assert_eq!(
+        manager.status(ids[1]).unwrap().activation,
+        Activation::Blocked
+    );
+    assert_eq!(
+        manager.load(ids[1], &Loader::new()).err(),
+        Some(PluginError::Blocked(ids[1].into()))
+    );
+    let mut registry = Registry::default();
+    let failures = manager.register_active(&mut registry, &Loader::new());
+    assert!(
+        failures.iter().all(|(id, _)| id != ids[1]),
+        "nothing native was tried: {failures:?}"
+    );
+}
+
 #[cfg(feature = "wasm")]
 #[test]
 fn an_enabled_payload_that_is_not_a_component_fails_to_load() {
