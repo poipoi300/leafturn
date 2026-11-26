@@ -41,7 +41,8 @@ impl ScaledJpeg {
         {
             return None;
         }
-        let interleaved = first_scan_components(&encoded) == Some(info.num_components);
+        let scan_components = first_scan_components(&encoded)?;
+        let interleaved = scan_components == info.num_components;
         (dimensions == (u32::from(info.width), u32::from(info.height)))
             .then_some(Self { info, interleaved })
     }
@@ -247,7 +248,12 @@ fn first_scan_components(encoded: &[u8]) -> Option<u8> {
             }
             // zune-jpeg 0.5.15 consumes one byte too many on a 6-byte APP0 segment.
             [0xff, 0xe0, 0, 6, _] => return None,
-            [0xff, marker, high, low, _] if !matches!(marker, 0 | 1 | 0xd0..=0xd9) => {
+            [0xff, marker, high, low, _]
+                if !matches!(
+                    marker,
+                    0 | 1 | 0xc3 | 0xc5..=0xcb | 0xcd..=0xcf | 0xd0..=0xd9 | 0xde | 0xdf
+                ) =>
+            {
                 let length = u16::from_be_bytes([high, low]);
                 if length < 2 {
                     return None;
@@ -315,13 +321,17 @@ mod tests {
             &[0xff, 0xd8, 0xff, 0xda, 0, 10, 3],
             &[0xff, 0xd8, 0xff, 0xda, 0, 6, 0],
             &[0xff, 0xd8, 0xff, 0xfe, 0, 1, 0],
+            &[
+                0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 16, 0, 16, 1, 1, 0x11, 0, 0xff, 0xc3, 0, 11,
+                8, 0, 16, 0, 16, 1, 1, 0x11, 0, 0xff, 0xda, 0, 8, 1,
+            ],
         ] {
             assert_eq!(first_scan_components(malformed), None);
         }
     }
 
     #[test]
-    fn leading_lossless_frame_falls_back_from_scaled_probe() {
+    fn leading_lossless_or_desync_markers_fall_back_from_scaled_probe() {
         let rgb = vec![128_u8; 16 * 16 * 3];
         let options = EncodeOptions {
             process: EncodeProcess::Progressive,
@@ -330,14 +340,23 @@ mod tests {
         };
         let progressive =
             encode_to_vec_with_options(&rgb, 16, 16, InputColor::Rgb, &options).unwrap();
-        // Prepend a 3-component SOF3 (lossless) segment right after SOI.
+        // Leading 3-component SOF3 (lossless) segment right after SOI.
         let sof3 = [
             0xff, 0xc3, 0x00, 17, 8, 0, 16, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1,
         ];
-        let mut crafted = Vec::with_capacity(progressive.len() + sof3.len());
-        crafted.extend_from_slice(&progressive[..2]);
-        crafted.extend_from_slice(&sof3);
-        crafted.extend_from_slice(&progressive[2..]);
-        assert!(ScaledJpeg::probe(&Bytes(crafted), (16, 16)).is_none());
+        // Pre-SOF TEM (0xff 0x01) or 6-byte APP0 desync smuggling a 1-component SOF0
+        // ahead of a multi-component progressive frame.
+        let sof0_luma = [0xff, 0xc0, 0x00, 11, 8, 0, 16, 0, 16, 1, 1, 0x11, 0];
+        let mut tem_smuggle = vec![0xff, 0x01, 0x00, 0x0f];
+        tem_smuggle.extend_from_slice(&sof0_luma);
+        let mut app0_smuggle = vec![0xff, 0xe0, 0x00, 0x06, 0, 0, 0, 0];
+        app0_smuggle.extend_from_slice(&sof0_luma);
+        for prefix in [&sof3[..], &tem_smuggle[..], &app0_smuggle[..]] {
+            let mut crafted = Vec::with_capacity(progressive.len() + prefix.len());
+            crafted.extend_from_slice(&progressive[..2]);
+            crafted.extend_from_slice(prefix);
+            crafted.extend_from_slice(&progressive[2..]);
+            assert!(ScaledJpeg::probe(&Bytes(crafted), (16, 16)).is_none());
+        }
     }
 }
