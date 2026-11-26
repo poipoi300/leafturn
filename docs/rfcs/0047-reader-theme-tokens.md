@@ -23,6 +23,9 @@ Comments and whitespace are outside the data contract.
 | `motion.reduced` | integer milliseconds | 0, the only accepted value |
 
 [RFC 92](0092-list-row-state-tokens.md) adds the `list.*` row state tokens.
+[RFC 170](0170-canvases-look-packs-and-token-inspector.md) adds a variant's
+`palette` of primitive colours, which tokens name as `$palette.<name>`, Kit's
+`font.family`, and NeeView theme import.
 
 An omitted Kit field inherits its mode's built-in background or foreground.
 An absent mode means light, as in Kit. A reader explicitly set to NeeView
@@ -46,8 +49,8 @@ colour, length and duration arrays by typed IDs. Filenames, watcher events and
 OS preference notifications belong to the host.
 
 The OSD text must reach WCAG 2 contrast 4.5:1. Composite translucent surfaces
-and text in sRGB before measuring relative luminance. Check the themed canvas
-and both forced canvas modes. Gutter must be finite and nonnegative. Durations
+and text in sRGB before measuring relative luminance. Check the themed canvas,
+both forced canvas modes, and both squares of each checkerboard. Gutter must be finite and nonnegative. Durations
 fit unsigned 32-bit milliseconds. The OS reduced-motion preference selects
 the zero-duration token. Validation rejects the whole candidate set if any
 variant fails.

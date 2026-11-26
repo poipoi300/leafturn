@@ -423,8 +423,17 @@ roster! {
         nv!("SetBackgroundBlack", show_message: true, argument: Some(Argument::Background(Background::Black))),
         nv!("SetBackgroundWhite", show_message: true, argument: Some(Argument::Background(Background::White))),
         nv!("SetBackgroundAuto", show_message: true, argument: Some(Argument::Background(Background::Auto))),
+        nv!("SetBackgroundCheck", show_message: true, argument: Some(Argument::Background(Background::Check))),
+        nv!("SetBackgroundCheckDark", show_message: true, argument: Some(Argument::Background(Background::CheckDark))),
+        nv!("SetBackgroundCustom", show_message: true, argument: Some(Argument::Background(Background::Custom))),
     ],
         parameters: ParameterSchema::Required(ArgumentKind::Background),
         checked_state: Checked::Background,
         osd: OsdPolicy::WhenChromeHidden;
+    ToggleBackground => "view.background.toggle", "Next canvas background", Window, &[
+        nv!("ToggleBackground", show_message: true),
+    ],
+        osd: OsdPolicy::WhenChromeHidden;
+    TokenInspector => "app.token-inspector", "Toggle token inspector", Window, &[],
+        checked_state: Checked::TokenInspector;
 }

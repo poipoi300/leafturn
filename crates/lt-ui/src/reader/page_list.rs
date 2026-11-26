@@ -4,21 +4,23 @@ use std::sync::Arc;
 
 use gpui_kit::{
     AccessibleAction, App, ClickEvent, Context, CursorStyle, Div, ElementId, FocusHandle,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Pixels, Role, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
-    UniformListScrollHandle, Window, div, px, transparent_black, uniform_list,
+    FontWeight, Hsla, InteractiveElement as _, KeyDownEvent, ParentElement as _, Pixels, Role,
+    ScrollStrategy, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
+    div, px, transparent_black, uniform_list,
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::page_order::{PageListing, PageRequest};
-use lt_theme::{ColorToken, ReaderTheme};
+use lt_theme::{ColorToken, DensityMetrics, ReaderTheme};
 
 use super::{
-    ReaderView, TOOLBAR_HEIGHT,
+    ReaderView,
     theme::{alpha, paint},
 };
 
 pub(super) const WIDTH: f32 = 296.0;
-const ROW_HEIGHT: f32 = 32.0;
+/// A row at the default density, as the tests lay rows out.
+#[cfg(test)]
+const ROW_HEIGHT: f32 = lt_theme::Density::Comfortable.metrics().list_row;
 /// Width of the keyboard focus outline. Every row reserves it.
 const ROW_BORDER: f32 = 2.0;
 
@@ -114,12 +116,14 @@ impl PageList {
         ink: Hsla,
         surface: Hsla,
         colors: RowColors,
+        metrics: DensityMetrics,
         window: &Window,
         cx: &Context<ReaderView>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<gpui_kit::Stateful<Div>> {
         if !self.open {
             return None;
         }
+        let row_height = metrics.list_row;
         let listing = Arc::clone(self.listing.as_ref()?);
         let count = listing.order().len();
         let selected = self.selected;
@@ -158,7 +162,7 @@ impl PageList {
                         .aria_selected(selected)
                         .cursor(CursorStyle::PointingHand)
                         .relative()
-                        .h(px(ROW_HEIGHT))
+                        .h(px(row_height))
                         .w_full()
                         .px_3()
                         .gap_3()
@@ -212,8 +216,8 @@ impl PageList {
                             div()
                                 .absolute()
                                 .left(px(4.0 - ROW_BORDER))
-                                .top(px(8.0 - ROW_BORDER))
-                                .bottom(px(8.0 - ROW_BORDER))
+                                .top(px(row_height / 4.0 - ROW_BORDER))
+                                .bottom(px(row_height / 4.0 - ROW_BORDER))
                                 .w(px(3.0))
                                 .rounded_full()
                                 .bg(colors.indicator),
@@ -238,7 +242,7 @@ impl PageList {
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(ReaderView::page_list_key))
                 .absolute()
-                .top(px(TOOLBAR_HEIGHT))
+                .top(px(metrics.toolbar))
                 .right_0()
                 .bottom_0()
                 .w(px(WIDTH))
@@ -272,6 +276,7 @@ impl PageList {
         &self,
         ink: Hsla,
         compact: bool,
+        metrics: DensityMetrics,
         cx: &Context<ReaderView>,
     ) -> Option<gpui_kit::Stateful<Div>> {
         self.listing.as_ref()?;
@@ -287,7 +292,7 @@ impl PageList {
                 .cursor(CursorStyle::PointingHand)
                 .flex_shrink_0()
                 .px(super::theme::button_padding(compact))
-                .h_8()
+                .h(px(metrics.text_button))
                 .flex()
                 .items_center()
                 .rounded_md()
@@ -380,7 +385,8 @@ impl ReaderView {
             "home" => 0,
             "end" => last,
             "pageup" | "pagedown" => {
-                let rows = (list.viewport_height() / px(ROW_HEIGHT)).floor();
+                let rows =
+                    (list.viewport_height() / px(self.appearance.metrics().list_row)).floor();
                 // The list's height is bounded by the window and the row height is positive.
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let step = (rows as usize).max(1);

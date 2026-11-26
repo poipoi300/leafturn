@@ -233,6 +233,18 @@ const BACKGROUNDS: &[Choice] = &[
         label: "Auto",
         argument: Argument::Background(Background::Auto),
     },
+    Choice {
+        label: "Checkerboard",
+        argument: Argument::Background(Background::Check),
+    },
+    Choice {
+        label: "Dark checkerboard",
+        argument: Argument::Background(Background::CheckDark),
+    },
+    Choice {
+        label: "Custom",
+        argument: Argument::Background(Background::Custom),
+    },
 ];
 
 /// NeeView's `ViewScroll` defaults: a quarter of the view, crossing over.

@@ -223,7 +223,15 @@ impl Setting {
     #[must_use]
     pub fn value(&self, settings: &NativeSettings) -> SettingValue {
         let table = schema::full_table(settings, self.table()).expect("catalogued table");
-        SettingValue::from_toml(table.get(self.key()).expect("catalogued key"))
+        // A dotted key, such as `CustomBackground.Color`, is in a nested table.
+        let mut parts = self.key().split('.');
+        let first = table
+            .get(parts.next().expect("a key has a part"))
+            .expect("catalogued key");
+        let value = parts.fold(first, |value, part| {
+            value.get(part).expect("catalogued nested key")
+        });
+        SettingValue::from_toml(value)
     }
 
     /// The value a sparse file leaves out.
@@ -354,6 +362,14 @@ pub const HIDDEN: &[(&str, &str)] = &[
         "BookSettingPolicy.EffectProfileId",
         "Leafturn has no effect profiles yet.",
     ),
+    (
+        "Background.CustomBackground.ImageFileName",
+        "The settings window has no file field yet; settings.toml sets the image.",
+    ),
+    (
+        "Look.Pack",
+        "The settings window has no folder field yet; settings.toml names the look pack.",
+    ),
 ];
 
 const fn choice(value: &'static str, label: &'static str) -> Choice {
@@ -401,6 +417,27 @@ const CANVAS: &[Choice] = &[
     choice("Black", "Black"),
     choice("White", "White"),
     choice("Auto", "Match page"),
+    choice("Check", "Checkerboard"),
+    choice("CheckDark", "Dark checkerboard"),
+    choice("Custom", "Custom"),
+];
+const BRUSH: &[Choice] = &[
+    choice("SolidColor", "Colour"),
+    choice("ImageTile", "Tiled image"),
+    choice("ImageFill", "Stretched image"),
+    choice("ImageUniform", "Whole image"),
+    choice("ImageUniformToFill", "Filling image"),
+];
+const CUSTOM_CANVASES: &[Choice] = &[
+    choice("#D3D3D3", "Light grey"),
+    choice("#808080", "Grey"),
+    choice("#2B2B2B", "Dark grey"),
+    choice("#F4F1EA", "Paper"),
+];
+const DENSITY: &[Choice] = &[
+    choice("Compact", "Compact"),
+    choice("Comfortable", "Comfortable"),
+    choice("Touch", "Touch, 44 px targets"),
 ];
 const DARK_CANVASES: &[Choice] = &[
     choice("#000000", "Black"),
@@ -555,6 +592,45 @@ static SETTINGS: &[Setting] = &[
         "White canvas colour",
         "What the White canvas paints.",
         Control::Color(LIGHT_CANVASES),
+    ),
+    setting(
+        Page::Appearance,
+        "Background.CustomBackground.Type",
+        "Custom canvas",
+        "What the Custom canvas paints: its colour alone, or the image settings.toml names \
+         over it.",
+        Control::Choice(BRUSH),
+    ),
+    setting(
+        Page::Appearance,
+        "Background.CustomBackground.Color",
+        "Custom canvas colour",
+        "The Custom canvas's colour, under its image.",
+        Control::Color(CUSTOM_CANVASES),
+    ),
+    leafturn(
+        Page::Appearance,
+        "Look.Density",
+        "Density",
+        "How large the toolbar, lists and their targets are. Touch makes every target at \
+         least 44 pixels.",
+        Control::Choice(DENSITY),
+    ),
+    leafturn(
+        Page::Appearance,
+        "Look.ApplyLayout",
+        "Use the look pack's layout",
+        "A look pack's layout.toml chooses the panels a book opens with only while this is \
+         on.",
+        Control::Toggle,
+    ),
+    leafturn(
+        Page::Appearance,
+        "Look.ApplyKeymap",
+        "Use the look pack's shortcuts",
+        "A look pack's keymap.toml changes shortcuts only while this is on. Your own \
+         changes still apply over it.",
+        Control::Toggle,
     ),
     // Book defaults
     setting(
@@ -964,18 +1040,23 @@ mod tests {
     use super::*;
     use crate::neeview::schema::Schema;
 
+    /// Every leaf of a table, nested tables flattened into dotted keys.
+    fn leaves(prefix: &str, table: &toml::Table) -> Vec<String> {
+        table
+            .iter()
+            .flat_map(|(key, value)| match value {
+                Value::Table(nested) => leaves(&format!("{prefix}.{key}"), nested),
+                _ => vec![format!("{prefix}.{key}")],
+            })
+            .collect()
+    }
+
     #[test]
     fn the_catalogue_covers_every_native_setting_once() {
         let defaults = NativeSettings::default();
         let native: BTreeSet<String> = schema::TABLES
             .into_iter()
-            .flat_map(|table| {
-                schema::full_table(&defaults, table)
-                    .unwrap()
-                    .keys()
-                    .map(|key| format!("{table}.{key}"))
-                    .collect::<Vec<_>>()
-            })
+            .flat_map(|table| leaves(table, &schema::full_table(&defaults, table).unwrap()))
             .collect();
         let mut catalogued = BTreeSet::new();
         for setting in all() {
@@ -1050,10 +1131,13 @@ mod tests {
     }
 
     /// Catalogued settings with no NeeView 46.3 config path.
-    const LEAFTURN_ONLY: [&str; 3] = [
+    const LEAFTURN_ONLY: [&str; 6] = [
         "Background.AutoIntensity",
         "Background.BlackColor",
         "Background.WhiteColor",
+        "Look.Density",
+        "Look.ApplyLayout",
+        "Look.ApplyKeymap",
     ];
 
     #[test]

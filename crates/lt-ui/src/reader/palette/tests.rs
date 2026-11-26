@@ -439,7 +439,10 @@ fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
     let (_, _, error) = prompt(&window).unwrap();
     assert_eq!(
         error.as_deref(),
-        Some("“purple” is not one of: Themed, Black, White, Auto.")
+        Some(
+            "“purple” is not one of: Themed, Black, White, Auto, Checkerboard, \
+             Dark checkerboard, Custom."
+        )
     );
     retype(&mut window, "wh");
     assert_eq!(
@@ -508,11 +511,11 @@ fn prompts_parse_every_value_their_commands_name() {
         background.parse(".", SetBackground.spec()),
         Err(PromptError::Unknown {
             typed: ".".into(),
-            choices: "Themed, Black, White, Auto".into()
+            choices: "Themed, Black, White, Auto, Checkerboard, Dark checkerboard, Custom".into()
         }),
         "punctuation names no choice"
     );
-    // "SetBackground…" names three values, so it picks none.
+    // "SetBackground…" names six values, so it picks none.
     assert_eq!(
         background.parse("SetBackground", SetBackground.spec()),
         Err(PromptError::Ambiguous("SetBackground".into()))

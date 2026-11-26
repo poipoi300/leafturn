@@ -34,13 +34,12 @@ use lt_theme::{BackgroundMode, ColorToken};
 
 use self::search::{Ask, Field, Hit};
 use super::{
-    ReaderView, TOOLBAR_HEIGHT, composition,
+    ReaderView, composition,
     page_list::RowColors,
     theme::{alpha, paint},
 };
 
 const WIDTH: f32 = 600.0;
-const ROW_HEIGHT: f32 = 36.0;
 /// Rows the list shows before it scrolls.
 const VISIBLE_ROWS: usize = 10;
 /// Width of the keyboard cursor's outline. Every row reserves it.
@@ -252,6 +251,9 @@ const fn background(mode: BackgroundMode) -> Background {
         BackgroundMode::Black => Background::Black,
         BackgroundMode::White => Background::White,
         BackgroundMode::Auto => Background::Auto,
+        BackgroundMode::Check => Background::Check,
+        BackgroundMode::CheckDark => Background::CheckDark,
+        BackgroundMode::Custom => Background::Custom,
     }
 }
 
@@ -898,13 +900,15 @@ impl ReaderView {
         // The canvas choice is for pages, not chrome.
         let surface = paint(theme.osd_background(BackgroundMode::Themed));
         let colors = RowColors::new(theme);
+        let metrics = self.appearance.metrics();
+        let row = metrics.palette_row;
         let field = self.palette.field();
         let focused = field.read(cx).focus_handle(cx).is_focused(window);
         let reader = cx.entity().downgrade();
         let (heading, list, detail, alert) = match &session.prompt {
             Some(prompt) => (
                 prompt.id.spec().title,
-                choice_list(prompt, &session.state, reader, ink, colors).into_any_element(),
+                choice_list(prompt, &session.state, reader, ink, (colors, row)).into_any_element(),
                 prompt
                     .error
                     .clone()
@@ -913,7 +917,8 @@ impl ReaderView {
             ),
             None => (
                 "Command palette",
-                command_list(session, &self.palette.scroll, reader, ink, colors).into_any_element(),
+                command_list(session, &self.palette.scroll, reader, ink, (colors, row))
+                    .into_any_element(),
                 session
                     .refusal
                     .clone()
@@ -930,7 +935,7 @@ impl ReaderView {
                 .flex()
                 .justify_center()
                 .items_start()
-                .pt(px(TOOLBAR_HEIGHT + 16.0))
+                .pt(px(metrics.toolbar + 16.0))
                 .px_4()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1042,7 +1047,7 @@ fn command_list(
     scroll: &UniformListScrollHandle,
     reader: WeakEntity<ReaderView>,
     ink: Hsla,
-    colors: RowColors,
+    (colors, height): (RowColors, f32),
 ) -> impl IntoElement {
     let rows = session.rows.clone();
     let count = rows.len();
@@ -1051,14 +1056,20 @@ fn command_list(
     let list = uniform_list("command-palette-rows", count, move |range, _, _| {
         range
             .map(|index| {
-                let row = command_row(&rows[index], index, count, index == cursor, ink, colors);
+                let row = command_row(
+                    &rows[index],
+                    (index, count),
+                    index == cursor,
+                    ink,
+                    (colors, height),
+                );
                 activated(row, &reader, ReaderView::click_row, index)
             })
             .collect()
     })
     .track_scroll(scroll)
     .w_full()
-    .h(px(ROW_HEIGHT) * shown as f32);
+    .h(px(height) * shown as f32);
     div()
         .id("command-palette-list")
         .role(Role::ListBox)
@@ -1071,7 +1082,7 @@ fn choice_list(
     state: &ReaderState,
     reader: WeakEntity<ReaderView>,
     ink: Hsla,
-    colors: RowColors,
+    (colors, height): (RowColors, f32),
 ) -> impl IntoElement {
     let spec = prompt.id.spec();
     let choices = prompt.ask.choices();
@@ -1092,7 +1103,7 @@ fn choice_list(
             let mut row = row_frame(
                 ElementId::NamedInteger("command-palette-choice".into(), index as u64),
                 selected,
-                colors,
+                (colors, height),
             )
             .aria_label(if checked == Some(true) {
                 format!("{label}, current")
@@ -1190,14 +1201,14 @@ const fn toggled(checked: Option<bool>) -> Toggled {
 fn row_frame(
     id: ElementId,
     selected: bool,
-    colors: RowColors,
+    (colors, height): (RowColors, f32),
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let row = div()
         .id(id)
         .role(Role::ListBoxOption)
         .cursor(CursorStyle::PointingHand)
         .relative()
-        .h(px(ROW_HEIGHT))
+        .h(px(height))
         .w_full()
         .px_2()
         .gap_2()
@@ -1234,18 +1245,17 @@ fn check_mark(checked: Option<bool>, ink: Hsla) -> impl IntoElement {
 
 fn command_row(
     row: &PaletteRow,
-    index: usize,
-    count: usize,
+    (index, count): (usize, usize),
     selected: bool,
     ink: Hsla,
-    colors: RowColors,
+    rows: (RowColors, f32),
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let muted = ink.opacity(alpha::MUTED_TEXT);
     let available = row.availability.is_ok();
     let mut frame = row_frame(
         ElementId::NamedInteger("command-palette-row".into(), row.id as u64),
         selected,
-        colors,
+        rows,
     )
     .aria_label(row.spoken())
     .aria_position_in_set(index + 1)

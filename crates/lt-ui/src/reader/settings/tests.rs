@@ -50,8 +50,9 @@ fn open(
     let options = ReaderOptions {
         transforms: settings.view_transforms,
         background: settings.background,
-        canvas: settings.canvas,
+        canvas: settings.canvas.clone(),
         slider: settings.slider,
+        look: settings.look.clone(),
         ..ReaderOptions::default()
     };
     let theme = settings.theme;
@@ -224,7 +225,9 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
     window.simulate_keystroke("escape");
     window.read(|view, _| {
         assert_eq!(view.found(), None);
-        assert_eq!(view.visible(Page::Appearance).len(), 5);
+        // The theme, five canvas settings, the density and both look pack
+        // opt-ins.
+        assert_eq!(view.visible(Page::Appearance).len(), 10);
         assert_eq!(view.page(), Section::Settings(Page::Appearance));
     });
 
@@ -725,7 +728,7 @@ fn edits_are_written_in_order_and_a_failed_write_keeps_the_file() {
     // A refused value changes nothing and is never queued.
     let refused = app.update(|cx| {
         model.update(cx, |model, cx| {
-            model.edit(canvas, SettingValue::Text("Check".into()), cx)
+            model.edit(canvas, SettingValue::Text("Checker".into()), cx)
         })
     });
     assert!(refused.is_err());
