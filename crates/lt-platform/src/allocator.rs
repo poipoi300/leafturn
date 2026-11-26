@@ -22,8 +22,9 @@ pub const MMAP_THRESHOLD: usize = 1 << 20;
 /// start allocating.
 ///
 /// Returns whether the threshold was set: `false` when the environment sets
-/// it, where the C library is not glibc, or where glibc rejects the value
-/// (32-bit glibc caps the threshold at 512 KiB).
+/// it, when more than one thread already exists in the process, where the C
+/// library is not glibc, or where glibc rejects the value (32-bit glibc caps
+/// the threshold at 512 KiB).
 pub fn fix_mmap_threshold() -> bool {
     let chosen = user_chose_threshold(
         std::env::var_os("MALLOC_MMAP_THRESHOLD_").as_deref(),
@@ -45,10 +46,20 @@ fn user_chose_threshold(legacy: Option<&OsStr>, tunables: Option<&OsStr>) -> boo
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn is_single_threaded() -> bool {
+    std::fs::read_dir("/proc/self/task").is_ok_and(|tasks| tasks.take(2).count() == 1)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn set_threshold() -> bool {
+    if !is_single_threaded() {
+        return false;
+    }
     let threshold = libc::c_int::try_from(MMAP_THRESHOLD).expect("the threshold fits a C int");
-    // SAFETY: `mallopt` only updates allocator parameters under glibc's own
-    // lock; any thread may call it at any time.
+    // SAFETY: glibc marks `mallopt` MT-Unsafe (`init const:mallopt`) because it
+    // updates global `mp_.mmap_threshold` and `mp_.no_dyn_threshold` without
+    // synchronizing against concurrent `_int_free` or other arenas. The check
+    // above ensures only the calling thread exists in `/proc/self/task`.
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, threshold) == 1 }
 }
 
@@ -78,5 +89,18 @@ mod tests {
             None,
             tunable("glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=65536")
         ));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn multithreaded_calls_leave_the_threshold_alone() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = rx.recv();
+            });
+            assert!(!fix_mmap_threshold());
+            drop(tx);
+        });
     }
 }

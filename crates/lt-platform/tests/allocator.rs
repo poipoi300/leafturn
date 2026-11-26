@@ -1,11 +1,74 @@
-//! The fixed mmap threshold, observed through glibc's own counters. Its own
-//! test binary, because the threshold is process-wide.
+//! The fixed mmap threshold, observed through glibc's own counters. Uses a
+//! custom `harness = false` entry point so `fix_mmap_threshold` runs from a
+//! genuinely single-threaded `main` before any worker threads exist.
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-mod glibc {
+const TEST_NAME: &str = "freed_page_buffers_do_not_move_later_ones_into_the_heap";
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+const TEST_NAME: &str = "other_allocators_are_left_alone";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let ignored = args.iter().any(|arg| arg == "--ignored");
+    if args.iter().any(|arg| arg == "--list") {
+        if !ignored {
+            println!("{TEST_NAME}: test");
+        }
+        return;
+    }
+    if ignored {
+        return;
+    }
+    let exact = args.iter().any(|arg| arg == "--exact");
+    let mut filters = Vec::new();
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if matches!(
+            arg,
+            "--format" | "--color" | "--logfile" | "--test-threads" | "--skip" | "--report-time"
+        ) {
+            let _ = iter.next();
+        } else if !arg.starts_with('-') {
+            filters.push(arg);
+        }
+    }
+    if !filters.is_empty()
+        && !filters.iter().any(|filter| {
+            if exact {
+                *filter == TEST_NAME
+            } else {
+                TEST_NAME.contains(filter)
+            }
+        })
+    {
+        return;
+    }
+    run();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn run() {
     use std::hint::black_box;
+    use std::process::Command;
 
     use lt_platform::allocator::{MMAP_THRESHOLD, fix_mmap_threshold};
+
+    const MALLOC_ENV: [&str; 3] = [
+        "MALLOC_MMAP_THRESHOLD_",
+        "MALLOC_MMAP_MAX_",
+        "GLIBC_TUNABLES",
+    ];
+    if MALLOC_ENV.iter().any(|var| std::env::var_os(var).is_some()) {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut command = Command::new(exe);
+        command.args(std::env::args_os().skip(1));
+        for var in MALLOC_ENV {
+            command.env_remove(var);
+        }
+        let status = command.status().expect("re-exec allocator test");
+        assert!(status.success(), "scrubbed allocator test failed: {status}");
+        return;
+    }
 
     /// Bytes glibc currently holds in mapped blocks.
     fn mapped_bytes() -> usize {
@@ -22,23 +85,19 @@ mod glibc {
         mapped
     }
 
-    #[test]
-    fn freed_page_buffers_do_not_move_later_ones_into_the_heap() {
-        // glibc's default raises its threshold to the size of each mapped
-        // block the program frees, so the second buffer here would come from
-        // the heap and stay resident after it is dropped.
-        assert!(
-            fix_mmap_threshold(),
-            "the environment set its own threshold, or glibc rejected 1 MiB"
-        );
-        assert!(page_buffer_is_mapped());
-        assert!(page_buffer_is_mapped());
-        assert!(page_buffer_is_mapped());
-    }
+    // glibc's default raises its threshold to the size of each mapped block
+    // the program frees, so the second buffer here would come from the heap
+    // and stay resident after it is dropped.
+    assert!(
+        fix_mmap_threshold(),
+        "the environment set its own threshold, more than one thread exists, or glibc rejected 1 MiB"
+    );
+    assert!(page_buffer_is_mapped());
+    assert!(page_buffer_is_mapped());
+    assert!(page_buffer_is_mapped());
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-#[test]
-fn other_allocators_are_left_alone() {
+fn run() {
     assert!(!lt_platform::allocator::fix_mmap_threshold());
 }
