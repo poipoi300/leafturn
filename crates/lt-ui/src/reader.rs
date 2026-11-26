@@ -42,6 +42,7 @@ mod page_list;
 mod page_slider;
 mod palette;
 mod placeholder;
+pub mod plugins;
 pub mod probe;
 mod scheduled;
 pub mod settings;
