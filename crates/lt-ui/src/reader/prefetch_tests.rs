@@ -166,6 +166,15 @@ impl ScheduledBook for SpreadBook {
 }
 
 fn open(app: &mut TestApp, pages: usize, book: SpreadBook) -> TestAppWindow<ReaderView> {
+    open_with_limits(app, pages, book, Limits::default())
+}
+
+fn open_with_limits(
+    app: &mut TestApp,
+    pages: usize,
+    book: SpreadBook,
+    limits: Limits,
+) -> TestAppWindow<ReaderView> {
     app.open_window(move |window, cx| {
         ReaderView::with_scheduled_loader(
             "Facing".into(),
@@ -176,7 +185,7 @@ fn open(app: &mut TestApp, pages: usize, book: SpreadBook) -> TestAppWindow<Read
                 },
                 ..ReaderOptions::default()
             },
-            Limits::default(),
+            limits,
             move || Ok((pages.try_into().unwrap(), book)),
             window,
             cx,
@@ -426,4 +435,44 @@ fn a_prefetch_retry_keeps_the_distance_it_was_forecast_from() {
     .unwrap();
     assert_eq!(fetch.demand.group, Group::Imminent);
     assert_eq!(fetch.demand.distance, 3);
+}
+
+#[test]
+fn carried_detail_arriving_before_refinement_is_held_and_shown() {
+    let gate = Gate::shut();
+    let decodes = Decodes::default();
+    let jobs = Jobs::default();
+    let mut app = TestApp::new();
+    let mut window = open_with_limits(
+        &mut app,
+        6,
+        SpreadBook {
+            decodes: Arc::clone(&decodes),
+            jobs: Arc::clone(&jobs),
+            gate: Some((4, Quality::Preview, Arc::clone(&gate))),
+            ..SpreadBook::default()
+        },
+        Limits {
+            prefetch: 160 * MIB,
+            ..Limits::default()
+        },
+    );
+    // Spread 0 prefetches spread 1 ([2, 3]) including detail.
+    settle(&mut app, || count(&decodes, (3, Quality::Detail)) == 1);
+    // Jumping onto [3, 4] hits page 3's resident detail immediately while
+    // page 4's preview blocks at the gate, so accept() holds page 3's lease
+    // until refine() runs after page 4 completes.
+    window.update(|view, window, cx| {
+        assert!(view.queue_navigation(Command::Jump(3, None), window, cx));
+    });
+    settle(&mut app, || {
+        gate.starts() == 1 && asked(&jobs, 3, DecodeUrgency::Prefetch) == 2
+    });
+    thread::sleep(Duration::from_millis(20));
+    window.read(|view, _| assert_eq!(indices(view), [1, 0]));
+    gate.open();
+    settle(&mut app, || sharp(&mut window, 3) && sharp(&mut window, 4));
+    window.read(|view, _| assert_eq!(indices(view), [4, 3]));
+    assert_eq!(count(&decodes, (3, Quality::Detail)), 1);
+    assert_eq!(asked(&jobs, 3, DecodeUrgency::Visible), 0);
 }

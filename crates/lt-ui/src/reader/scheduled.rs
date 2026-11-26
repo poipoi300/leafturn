@@ -288,6 +288,9 @@ impl ReadState {
             .filter_map(|page| page.key.clone())
             .collect();
         for page in &self.current {
+            if page.key.is_none() {
+                continue;
+            }
             let Some(&hint) = hints.get(&page.index) else {
                 continue;
             };
@@ -565,7 +568,9 @@ impl ReadState {
             });
         }
         self.refined |= refined;
-        client.submit(self.epoch, false, jobs);
+        if !jobs.is_empty() {
+            client.submit(self.epoch, false, jobs);
+        }
         refined
     }
 
