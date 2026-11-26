@@ -261,6 +261,11 @@ impl Session for PdfSession {
     }
 
     fn outline(&mut self, cursor: u64, limit: u32) -> Result<OutlinePage, ProviderError> {
+        if limit == 0 {
+            return Err(ProviderError::OutputRejected(
+                "an outline page of 0 entries".into(),
+            ));
+        }
         let take = limit.min(MAX_OUTLINE_PAGE) as usize;
         let all = self.outline_entries()?;
         let start = usize::try_from(cursor).map_or(all.len(), |at| at.min(all.len()));

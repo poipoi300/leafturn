@@ -330,7 +330,16 @@ impl Document {
                 Err(ProviderError::Unsupported) => return Ok(found),
                 Err(error) => return Err(error),
             };
-            found.extend(page.entries);
+            for mut entry in page.entries {
+                // Depth alone rebuilds the tree, so a level may be at most
+                // one below the entry before it; titles are one line.
+                let deepest = found
+                    .last()
+                    .map_or(0, |last: &OutlineEntry| last.depth.saturating_add(1));
+                entry.depth = entry.depth.min(deepest);
+                entry.title = one_line(&entry.title);
+                found.push(entry);
+            }
             if found.len() >= MAX_BOOKMARKS {
                 found.truncate(MAX_BOOKMARKS);
                 break;
@@ -342,6 +351,14 @@ impl Document {
         }
         Ok(found)
     }
+}
+
+/// A title with control characters turned into spaces.
+fn one_line(title: &str) -> String {
+    title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 enum Call {

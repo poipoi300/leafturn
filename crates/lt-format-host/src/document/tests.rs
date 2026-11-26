@@ -341,6 +341,20 @@ fn outlines_are_read_in_pages_and_checked_against_the_page_count() {
 }
 
 #[test]
+fn a_hostile_outline_is_flattened_to_one_line_titles_and_connected_depths() {
+    let outline = vec![
+        bookmark("a\nb\u{7}c", 0, None),
+        bookmark("jump", 32, None),
+        bookmark("again", 32, None),
+        bookmark("up", 0, None),
+    ];
+    let (script, _) = pages(1, outline);
+    let found = open_document(script).outline().unwrap();
+    let shape: Vec<(&str, u8)> = found.iter().map(|e| (e.title.as_str(), e.depth)).collect();
+    assert_eq!(shape, [("a b c", 0), ("jump", 1), ("again", 2), ("up", 0)]);
+}
+
+#[test]
 fn documents_open_as_books_with_labels_and_bookmarks_tied_to_pages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sample.pdf");

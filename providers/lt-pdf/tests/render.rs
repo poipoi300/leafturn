@@ -281,7 +281,10 @@ fn the_outline_arrives_flattened_with_depth_titles_and_pages() {
         let rest = opened.session.outline(2, 100).unwrap();
         assert_eq!(rest.entries.len(), 3);
         assert_eq!(opened.session.outline(99, 10).unwrap().entries, []);
-        assert_eq!(opened.session.outline(0, 0).unwrap().next, None);
+        assert!(
+            opened.session.outline(0, 0).is_err(),
+            "{name}: no room for an entry"
+        );
         assert!(page.checked(0, 100, 3).is_ok());
     }
 }
