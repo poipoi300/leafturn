@@ -75,6 +75,7 @@ order the bookmarks were made.
 | `playlist_entry` | Allocated ID, a dense position, the location it shows, a user-given name and the unlinked flag. Entries may repeat a location. |
 | `page_mark` | One per entry: the catalog book and the exact page occurrence the entry resolved to, with its evidence. |
 | `import_batch`, `import_change` | One batch per import that changed something: its source fingerprint, its report, and every row it inserted or updated, before and after. |
+| `file_operation` | The file-operation journal: one row per operation, with how its target was verified, the evidence observed, its state and whether it failed leaving a partial copy. |
 
 ### Bookmark tree
 
@@ -241,6 +242,80 @@ title ignoring case and as written, then by row, so the same query over the
 same library lists the same results in the same order. A query with no words
 finds nothing, and a folder whose parents loop or are missing fails the
 search as corruption.
+
+### File operations
+
+Copying, moving, renaming, deleting and moving to the trash act only on a
+target the catalog names exactly: a native path with the stamp its caller
+observed there, a book a resolver confirmed with the stamp observed at its
+path, a native location with the evidence a resolver recorded, or an exactly
+remembered page that is a file of its own. A mapping hint, an unresolved or
+virtual place, a page remembered only by name, an archive member and a
+location no resolver verified are refused with a typed error, and so is a
+page path that would leave its book. The object at the path must still match
+that evidence in every field of its stamp, or nothing starts. Nothing
+replaces a destination, so a new name differing only in case on a
+case-insensitive volume counts as taken. A symbolic link is acted on itself,
+never on what it points to, so it can move into the folder it points to;
+one that leads out of its folder cannot be stamped and is refused.
+
+Each operation is a `file_operation` row written before the filesystem
+changes and settled after it: done, with where the object went, or failed,
+with the reason. A copy is built beside its destination as
+`.leafturn-copy-<id>`, a name it creates exclusively, as it does every name
+in it: a name already taken fails the operation and stays as it is, and two
+names one volume takes for the same name fail the copy. Each file of the
+copy keeps its modification time, each file and folder its permissions, and
+each is flushed to disk; a folder that cannot be, as on a filesystem that
+cannot flush folders, does not fail the copy, and the row's detail says so.
+The copy is then renamed into place without replacing anything.
+A move across volumes copies, checks the source against its evidence again
+and only then removes it. Once the object has its place, renamed or copied,
+the operation is done: the folders it left and entered are then flushed to
+disk, and what does not go as it should after that, a folder that cannot be
+flushed or a source that cannot be removed in full, stays as it is and the
+row's detail says so. A move or rename relinks the confirmed books at and
+below the path in the transaction that settles the row, as NeeView renames
+their history and bookmarks, and moves the native places there with them,
+so quick access, folder settings and playlist entries follow. A place
+Leafturn named itself at a path the move arrives at merges into a moved
+place Leafturn named itself, whose own folder settings win.
+
+Run through the reading journal, an operation is checked, journaled and
+settled on the journal's thread, which first writes the reports waiting
+there each time, so the memory of a book that moves follows it. Its
+filesystem work runs on a thread of its own, so reports are still written on
+time, and operations run one at a time in the order asked for. Work that
+ends is settled even when the reports cannot be written; they stay waiting,
+as after any failed write, and those for what a move or rename carried
+follow it. Work that panics is reported and leaves its row pending.
+Closing the journal waits for the operation in flight; those still waiting
+do not start.
+
+A failed operation removes its partial copy, and its row records one it
+cannot remove. On start, recovery settles the rows a crash left pending. A
+move or rename whose object already has its place, its destination there,
+its source gone and no partial copy staged, is done, and what it carried is
+relinked; something else may have taken a copy's destination, so a copy is
+never taken as done. Any other is interrupted, and the partial copy a copy
+or a move across volumes staged is removed. Recovery also removes the
+partial copies failed rows record, making writable first any folder a copy
+made read-only. A copy it cannot remove keeps its row as it is for the next
+start; recovery goes on with the others and then reports it.
+
+On Linux and other FreeDesktop.org systems the trash follows the Trash
+specification 1.0: the home trash under `$XDG_DATA_HOME/Trash` for an object
+on its volume, else the volume's `$topdir/.Trash/$uid` when `.Trash` is a
+sticky directory, or `$topdir/.Trash-$uid`, each a real directory the user
+owns. Nothing is copied across volumes. The `.trashinfo` record is created
+exclusively before the object moves, with its path percent-encoded and its
+deletion date in local time. A taken name gains `.2`, `.3` and so on
+before its first dot, as GIO numbers them, and a name too long for its
+record loses bytes from its front; the record keeps the full path. A
+platform without a trash implementation refuses with a typed error.
+Revealing a file builds the commands the app runs: the
+`org.freedesktop.FileManager1` D-Bus service, with `xdg-open` on the folder
+as fallback, `open -R` on macOS and `explorer.exe /select,` on Windows.
 
 ## Reading memory
 

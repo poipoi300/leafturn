@@ -15,6 +15,7 @@ mod trees;
 pub use folders::FolderConfigEntry;
 pub use import::{ImportBatchId, ImportError, ImportOutcome, RollbackReport};
 pub use locations::{LocationId, LocationState, Place};
+pub(crate) use playlists::page_place;
 pub use playlists::{
     DecodeIdentity, EntryId, MarkablePages, NewEntry, PageMark, PlaylistEntry, PlaylistId,
     PlaylistSummary,

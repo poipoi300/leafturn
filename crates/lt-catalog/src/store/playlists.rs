@@ -175,7 +175,7 @@ fn playlist_name(file_name: &str) -> Result<&str, StoreError> {
 /// continued by the member's name, in which `/` and `\\` both separate and
 /// empty parts are skipped. A name that would leave the book, by `..`, a
 /// root or a drive, or that names nothing, is refused.
-fn page_place(locator: &PageLocator) -> Result<PathBuf, StoreError> {
+pub(crate) fn page_place(locator: &PageLocator) -> Result<PathBuf, StoreError> {
     let parts: Vec<OsString> = match &locator.occurrence.selector {
         PageSelector::Loose => return Ok(locator.root.path.clone()),
         PageSelector::File(relative) => relative

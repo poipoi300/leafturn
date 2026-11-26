@@ -217,6 +217,54 @@ impl Writer<'_> {
         )?;
         Ok(())
     }
+
+    /// Moves the native places at `from` or below it to the same places
+    /// under `to`, once the files there have moved. A place Leafturn named
+    /// itself for a path under `to` already, where nothing was, merges into
+    /// a moved place Leafturn named itself: its quick-access entries and
+    /// playlist entries follow, and its folder settings do too unless the
+    /// moved place has its own. An imported place keeps its own row.
+    pub(crate) fn move_places(&mut self, from: &Path, to: &Path) -> Result<(), StoreError> {
+        let moved: Vec<(i64, bool, PathBuf)> = {
+            let mut statement = self.transaction.prepare(
+                "SELECT id, key IS NULL, native_path FROM location WHERE resolution = 'native'",
+            )?;
+            let mut rows = statement.query([])?;
+            let mut moved = Vec::new();
+            while let Some(row) = rows.next()? {
+                let path = decode_path(&row.get::<_, String>(2)?)?;
+                if path.starts_with(from) {
+                    moved.push((row.get(0)?, row.get(1)?, path));
+                }
+            }
+            moved
+        };
+        for (id, kept, path) in moved {
+            let below = path.strip_prefix(from).expect("selected below `from`");
+            // Joining nothing would add a separator.
+            let path = encode_path(&normalize(&to.join(below)))?;
+            let earlier = if kept {
+                find_native(&self.transaction, &path)?
+            } else {
+                None
+            };
+            if let Some(LocationId(earlier)) = earlier {
+                self.transaction.execute_batch(&format!(
+                    "UPDATE quick_access_node SET location_id = {id} WHERE location_id = {earlier};
+                     UPDATE playlist_entry SET location_id = {id} WHERE location_id = {earlier};
+                     UPDATE OR IGNORE folder_config SET location_id = {id}
+                         WHERE location_id = {earlier};
+                     DELETE FROM folder_config WHERE location_id = {earlier};
+                     DELETE FROM location WHERE id = {earlier};"
+                ))?;
+            }
+            self.transaction.execute(
+                "UPDATE location SET native_path = ?2 WHERE id = ?1",
+                params![id, path],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn find_key(

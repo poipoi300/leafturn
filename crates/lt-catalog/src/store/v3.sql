@@ -159,3 +159,25 @@ CREATE TABLE import_change (
     new_row TEXT NOT NULL CHECK (json_valid(new_row)),
     PRIMARY KEY (batch_id, seq)
 ) STRICT;
+
+CREATE TABLE file_operation (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('copy', 'move', 'rename', 'delete', 'trash')),
+    target TEXT NOT NULL CHECK (json_valid(target)),
+    source TEXT NOT NULL CHECK (json_valid(source)),
+    destination TEXT CHECK (destination IS NULL OR json_valid(destination)),
+    evidence TEXT NOT NULL CHECK (json_valid(evidence)),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'done', 'failed', 'interrupted')),
+    detail TEXT,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    -- A failed operation's partial copy that could not be removed.
+    left_copy INTEGER NOT NULL DEFAULT 0 CHECK (left_copy IN (0, 1)),
+    CHECK ((state = 'pending') = (finished_at IS NULL)),
+    CHECK (kind IN ('delete', 'trash') OR destination IS NOT NULL),
+    CHECK (kind <> 'delete' OR destination IS NULL),
+    CHECK (left_copy = 0 OR state = 'failed')
+) STRICT;
+
+CREATE INDEX file_operation_unsettled ON file_operation (id)
+    WHERE state = 'pending' OR left_copy = 1;
