@@ -77,6 +77,8 @@ def check_ci(workflow):
     assert "os" not in inputs
     # The pixel tests draw through Mesa's software Vulkan driver.
     assert {"mesa-vulkan-drivers", "libvulkan1"} <= set(inputs["apt-packages"].split())
+    # The Wayland clipboard tests copy into a headless sway and read back with wl-paste.
+    assert {"sway", "wl-clipboard"} <= set(inputs["apt-packages"].split())
     # Isolated audio tests in lt-format-host run against a private PipeWire and WirePlumber.
     assert {"pipewire", "wireplumber"} <= set(inputs["apt-packages"].split())
     assert inputs["rust"] == "true"

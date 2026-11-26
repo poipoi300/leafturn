@@ -1,6 +1,8 @@
 //! Trash, reveal, file associations, clipboard, display profiles, printing and portals.
 //! May use lt-core and native OS bindings.
 //!
+//! - [`clipboard`]: validated clipboard content and the owned Wayland image
+//!   copy that GPUI lacks.
 //! - [`activation`]: turning the strings a shell hands over (command-line
 //!   arguments, `open-urls` events, `%U` expansions) into one ordered queue of
 //!   paths.
@@ -15,6 +17,7 @@
 //!   private read-only temp extraction for archive-backed pages.
 
 pub mod activation;
+pub mod clipboard;
 pub mod external_app;
 pub mod grant;
 pub mod instance;

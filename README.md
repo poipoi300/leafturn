@@ -101,7 +101,9 @@ Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace
 requires the libarchive development package (`libarchive-dev` on Debian and Ubuntu) for the
 separate archive worker. The isolated audio tests in `lt-format-host` start a private
 PipeWire graph, so install `pipewire` and `wireplumber` as well (the same names on
-Debian and Ubuntu). Run these commands from the repository root.
+Debian and Ubuntu). The Wayland clipboard tests start a private headless sway and read the
+clipboard back with `wl-paste`, so they need `sway` and `wl-clipboard` installed. Run these
+commands from the repository root.
 
 ```sh
 rustup component add llvm-tools-preview
