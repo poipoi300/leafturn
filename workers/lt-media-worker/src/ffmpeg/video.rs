@@ -6,8 +6,8 @@ use ffmpeg_next::{Error as FfError, Rational, codec, frame};
 use lt_format_api::ProviderError;
 use lt_format_api::stream::FrameMeta;
 
-use super::convert::{Converter, Source};
-use super::units::{fit_box, to_us};
+use super::picture::Pictures;
+use super::units::to_us;
 use super::{HwPolicy, Item, Shared, Track};
 use crate::backend::FpsCap;
 
@@ -19,6 +19,8 @@ pub(super) struct Config {
     pub max_box: (u32, u32),
     pub max_fps: u32,
     pub frame_rate: (i32, i32),
+    /// Turns, square pixels and colour.
+    pub pictures: Pictures,
 }
 
 /// Opens the decoder for `track`.
@@ -56,7 +58,7 @@ struct Epoch {
 struct Pipeline {
     decoder: decoder::Video,
     decoded: frame::Video,
-    converter: Option<Converter>,
+    pictures: Pictures,
     epoch: Epoch,
     cap: FpsCap,
     time_base: (i32, i32),
@@ -97,7 +99,7 @@ impl Pipeline {
         Self {
             decoder: config.decoder,
             decoded: frame::Video::empty(),
-            converter: None,
+            pictures: config.pictures,
             epoch: Epoch {
                 serial: 0,
                 generation: 0,
@@ -181,8 +183,7 @@ impl Pipeline {
         let output = &shared.output;
         // SAFETY: `raw` is the frame the decoder just filled.
         let raw = unsafe { self.decoded.as_ptr() };
-        let (timestamp, duration, source) =
-            unsafe { (self.decoded.timestamp(), (*raw).duration, Source::of(raw)) };
+        let (timestamp, duration) = unsafe { (self.decoded.timestamp(), (*raw).duration) };
         let pts_us = timestamp
             .and_then(|ts| to_us(ts, self.time_base.0, self.time_base.1))
             .map_or(self.next_us, |us| us - self.start_us);
@@ -210,16 +211,14 @@ impl Pipeline {
                 Flow::Continue
             };
         };
-        let (out_w, out_h) = fit_box(source.width, source.height, self.max_box.0, self.max_box.1);
+        // SAFETY: `raw` is the frame the decoder just filled.
+        let (out_w, out_h) = unsafe { self.pictures.fitted(raw, self.max_box) };
         let stride = output.layout().row_stride() as usize;
-        let converted = self
-            .converter_for(source, out_w, out_h)
-            .and_then(|converter| {
-                output.write_slot(slot, |bytes| {
-                    // SAFETY: `raw` is the frame `source` was read from.
-                    unsafe { converter.convert(raw, bytes, stride) }
-                })
-            });
+        let pictures = &mut self.pictures;
+        let converted = output.write_slot(slot, |bytes| {
+            // SAFETY: `raw` is the frame the decoder just filled.
+            unsafe { pictures.render(raw, out_w, out_h, bytes, stride) }
+        });
         if let Err(error) = converted {
             output.abandon_slot(slot);
             output.fail(error);
@@ -237,25 +236,5 @@ impl Pipeline {
             self.epoch.awaiting_first = false;
         }
         Flow::Continue
-    }
-
-    /// The converter for these pictures, rebuilt when their shape changes.
-    fn converter_for(
-        &mut self,
-        source: Source,
-        out_w: u32,
-        out_h: u32,
-    ) -> Result<&mut Converter, ProviderError> {
-        let current = self
-            .converter
-            .as_ref()
-            .is_some_and(|converter| converter.fits(&source, out_w, out_h));
-        if !current {
-            self.converter = Some(Converter::new(source, out_w, out_h)?);
-        }
-        Ok(self
-            .converter
-            .as_mut()
-            .expect("a converter was just made or kept"))
     }
 }

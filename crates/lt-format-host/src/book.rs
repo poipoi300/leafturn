@@ -303,7 +303,7 @@ pub struct Book {
 }
 
 impl Book {
-    /// Opens a directory, supported loose image, or archive.
+    /// Opens a directory, a supported loose image or video, or an archive.
     ///
     /// # Errors
     ///
@@ -327,7 +327,7 @@ impl Book {
             .extension()
             .and_then(OsStr::to_str)
             .is_some_and(|ext| archives.supports_extension(MediaClass::Archive, ext));
-        if !archive_extension && is_still(&stills, &root.path) {
+        if !archive_extension && is_page(&stills, &root.path) {
             return Ok(Self::from_parts(
                 root.clone(),
                 Contents::Loose(source),
@@ -844,13 +844,13 @@ fn folder_pages(
         options.recursion,
         options.limits,
         |name| options.exclusions.is_match(&name.to_string_lossy()),
-        |path| is_still(stills, path),
+        |path| is_page(stills, path),
     )?;
     let pages = snapshot
         .files()
         .iter()
         .enumerate()
-        .filter(|(_, file)| is_still(stills, file.relative()))
+        .filter(|(_, file)| is_page(stills, file.relative()))
         .map(|(slot, file)| Page {
             member: slot as u64,
             name: file
@@ -868,12 +868,19 @@ fn folder_pages(
     Ok((snapshot, pages))
 }
 
-/// Whether an enabled still-image provider and the still policy accept the extension.
+/// Whether the file opens as a page: a still image an enabled provider and
+/// the still policy accept, or a video an enabled provider shows by its
+/// poster.
 #[must_use]
-pub fn is_still(stills: &Registry, path: &Path) -> bool {
+pub fn is_page(stills: &Registry, path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
-        .is_some_and(|ext| stills.supports_extension(MediaClass::Still, ext))
+        .is_some_and(|ext| page_extension(stills, ext))
+}
+
+fn page_extension(stills: &Registry, ext: &str) -> bool {
+    stills.supports_extension(MediaClass::Still, ext)
+        || stills.supports_extension(MediaClass::Video, ext)
 }
 
 fn handle(generation: PageGeneration, slot: usize) -> PageHandle {
@@ -981,7 +988,7 @@ fn list_pages(
                 .unwrap_or(encoding_rs::UTF_8);
             let name = encoding.decode_without_bom_handling(&raw_name).0;
             let name = name.trim_end();
-            if !archive_image(stills, exclusions, name) {
+            if !archive_page(stills, exclusions, name) {
                 continue;
             }
             names += name.len();
@@ -1010,7 +1017,7 @@ fn list_pages(
     }
 }
 
-fn archive_image(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {
+fn archive_page(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {
     !name
         .split(['/', '\\'])
         .any(|part| exclusions.is_match(part))
@@ -1018,7 +1025,7 @@ fn archive_image(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {
             .rsplit(['/', '\\'])
             .next()
             .and_then(|last| last.rsplit_once('.'))
-            .is_some_and(|(_, ext)| stills.supports_extension(MediaClass::Still, ext))
+            .is_some_and(|(_, ext)| page_extension(stills, ext))
 }
 
 /// One provider attempt's view of the file, which remembers the reads that

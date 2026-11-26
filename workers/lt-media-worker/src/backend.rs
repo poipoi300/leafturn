@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use lt_format_api::ProviderError;
-use lt_format_api::stream::{BackendKind, MediaInfo, SeekMode, StreamCaps, TrackKind};
+use lt_format_api::stream::{
+    BackendKind, ColourInfo, ColourOutput, ColourTarget, MediaDetails, MediaInfo, SeekMode,
+    StreamCaps, TrackKind,
+};
 use lt_source::ByteSource;
 
 use crate::output::Output;
@@ -53,12 +56,46 @@ pub trait Backend: Send {
     /// [`ProviderError::Unsupported`] when the source cannot seek.
     fn seek(&mut self, generation: u32, pts_us: i64, mode: SeekMode) -> Result<(), ProviderError>;
 
-    /// Changes speed; `milli` is in `500..=2000`.
+    /// Changes speed; `milli` is within
+    /// [`MIN_RATE_MILLI`](lt_format_api::stream::MIN_RATE_MILLI)`..=`[`MAX_RATE_MILLI`](lt_format_api::stream::MAX_RATE_MILLI).
+    /// Audio decoded after the next restart plays at the new rate.
     ///
     /// # Errors
     ///
     /// [`ProviderError::Unsupported`] when the backend cannot change speed.
     fn set_rate(&mut self, milli: u32) -> Result<(), ProviderError>;
+
+    /// Whether the backend still works once the process is confined: it
+    /// reads only descriptors it is given and loads nothing from disk after
+    /// the hello. Backends with plugin registries cannot promise that.
+    fn confinable(&self) -> bool {
+        false
+    }
+
+    /// What `Describe` reports about the open media.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] when the backend cannot say.
+    fn details(&self) -> Result<MediaDetails, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    /// Chooses what the pixels mean, before `bind`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] for a target the backend cannot
+    /// produce; without colour management of its own a backend makes sRGB.
+    fn set_colour(&mut self, target: ColourTarget) -> Result<ColourOutput, ProviderError> {
+        match target {
+            ColourTarget::Srgb(_) => Ok(ColourOutput {
+                colour: ColourInfo::SRGB,
+                tone_map: None,
+            }),
+            ColourTarget::Source => Err(ProviderError::Unsupported),
+        }
+    }
 
     /// Selects a track, or `None` to turn a kind off, then restarts at
     /// `pts_us` like a seek.
@@ -168,6 +205,74 @@ mod tests {
         assert!(cap.admit(500_000));
         cap.reset();
         assert!(cap.admit(500_001));
+    }
+
+    #[test]
+    fn a_backend_without_colour_management_makes_srgb_and_reports_no_details() {
+        let mut backend: Box<dyn Backend> = Box::new(Plain);
+        assert!(backend.library().is_empty());
+        assert!(backend.open(Arc::new(Vec::new()), None).is_err());
+        backend.play();
+        backend.pause();
+        assert!(backend.seek(1, 0, SeekMode::Exact).is_err());
+        assert!(backend.set_rate(1000).is_err());
+        assert!(backend.select_track(2, TrackKind::Audio, None, 0).is_err());
+        assert!(!backend.confinable());
+        assert_eq!(backend.details(), Err(ProviderError::Unsupported));
+        assert_eq!(
+            backend.set_colour(ColourTarget::default()),
+            Ok(ColourOutput {
+                colour: ColourInfo::SRGB,
+                tone_map: None,
+            })
+        );
+        assert_eq!(
+            backend.set_colour(ColourTarget::Source),
+            Err(ProviderError::Unsupported)
+        );
+    }
+
+    /// A backend that keeps every default.
+    struct Plain;
+
+    impl Backend for Plain {
+        fn library(&self) -> String {
+            String::new()
+        }
+
+        fn open(
+            &mut self,
+            _source: Arc<dyn ByteSource>,
+            _name_hint: Option<&str>,
+        ) -> Result<MediaInfo, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn bind(&mut self, _caps: &StreamCaps, _output: Output) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn play(&mut self) {}
+
+        fn pause(&mut self) {}
+
+        fn seek(&mut self, _: u32, _: i64, _: SeekMode) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn set_rate(&mut self, _milli: u32) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn select_track(
+            &mut self,
+            _: u32,
+            _: TrackKind,
+            _: Option<u32>,
+            _: i64,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
     }
 
     #[test]

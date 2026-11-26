@@ -54,6 +54,11 @@ pub struct WorkerSpec {
     /// The largest source copied into memory for a source without a
     /// descriptor.
     pub spool_bytes: u64,
+    /// Whether the worker reads sources of any size in place, so the host
+    /// need not stage one in memory first: a media pack reading video
+    /// through its descriptor does; an image codec that buffers its input
+    /// does not.
+    pub large_sources: bool,
 }
 
 impl WorkerSpec {
@@ -73,6 +78,7 @@ impl WorkerSpec {
                 Duration::from_millis(1600),
             ],
             spool_bytes: 512 << 20,
+            large_sources: false,
         }
     }
 }
@@ -98,13 +104,13 @@ pub enum StartError {
 /// show every mechanism, because `/proc` also shows filters a child merely
 /// inherited from an already-confined host; `/proc` must agree, because the
 /// report is the worker's word.
-const fn confinement_holds(report: &Confinement, kernel: bool) -> bool {
+pub(crate) const fn confinement_holds(report: &Confinement, kernel: bool) -> bool {
     report.no_new_privs && report.seccomp && report.landlock_abi >= 1 && kernel
 }
 
 /// Whether the kernel shows `child` with no-new-privs and a seccomp filter.
 /// The worker's own report covers Landlock, which `/proc` does not show.
-fn kernel_confined(child: &Child) -> bool {
+pub(crate) fn kernel_confined(child: &Child) -> bool {
     let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", child.id())) else {
         return false;
     };
@@ -654,10 +660,13 @@ impl Drop for Supervisor {
     }
 }
 
-/// A provider served by a supervised worker process.
+/// A provider served by a supervised worker process. A clone shares the
+/// process, so several registries can use one worker.
+#[derive(Clone)]
 pub struct WorkerProvider {
     shared: Arc<Mutex<Supervisor>>,
     info: ProviderInfo,
+    large_sources: bool,
 }
 
 impl std::fmt::Debug for WorkerProvider {
@@ -687,9 +696,11 @@ impl WorkerProvider {
         };
         supervisor.spawn()?;
         let info = supervisor.info.clone().expect("spawn records the identity");
+        let large_sources = supervisor.spec.large_sources;
         Ok(Self {
             shared: Arc::new(Mutex::new(supervisor)),
             info,
+            large_sources,
         })
     }
 
@@ -742,6 +753,10 @@ fn spool(source: &dyn ByteSource, limit: u64) -> Result<OwnedFd, ProviderError> 
 impl FormatProvider for WorkerProvider {
     fn info(&self) -> &ProviderInfo {
         &self.info
+    }
+
+    fn supports_large_source(&self, _head: &[u8]) -> bool {
+        self.large_sources
     }
 
     fn probe(

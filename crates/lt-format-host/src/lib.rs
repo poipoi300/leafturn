@@ -5,6 +5,8 @@ pub mod adjacent;
 pub mod book;
 pub mod conformance;
 mod deadline;
+#[cfg(target_os = "linux")]
+pub mod media;
 pub mod registry;
 pub mod source;
 pub mod still;

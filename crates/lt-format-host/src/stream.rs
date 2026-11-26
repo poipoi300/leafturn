@@ -12,6 +12,7 @@
 //! here, whatever the worker sent. A worker that breaks the protocol is
 //! killed. Linux only, like the worker executor.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
@@ -24,12 +25,13 @@ use std::time::{Duration, Instant};
 
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{
-    AudioFormat, BackendKind, ClockMaster, FrameArena, FrameLayout, FrameMeta, MediaInfo,
-    PcmReader, PcmRing, SLOTS, STREAM_PROTOCOL, SeekMode, StreamCaps, StreamHost, StreamStats,
-    StreamWorker, TrackKind,
+    AudioFormat, BackendKind, BitmapCue, ClockMaster, ColourOutput, ColourTarget, FrameArena,
+    FrameLayout, FrameMeta, MAX_RATE_MILLI, MIN_RATE_MILLI, MediaDetails, MediaInfo, PcmReader,
+    PcmRing, SLOTS, STREAM_PROTOCOL, SeekMode, StreamCaps, StreamHost, StreamStats, StreamWorker,
+    TrackKind,
 };
 use lt_format_api::transport::Channel;
-use lt_format_api::wire::WireError;
+use lt_format_api::wire::{Confinement, WireError};
 use lt_sched::media::{
     FrameScheduler, MediaClock, MonoUs, ReadyFrame, ReleaseReason, SchedulerStats,
 };
@@ -43,6 +45,13 @@ pub mod testing;
 
 /// The most subtitle cues the host holds ahead of the clock.
 const MAX_CUES_AHEAD: usize = 1024;
+
+/// The most bitmap cues the host holds ahead of the clock. Each replaces the
+/// one before, so a fair worker sends a handful per second.
+const MAX_BITMAP_CUES_AHEAD: usize = 64;
+
+/// Volume 1.0 in the 16.16 fixed point the audio pump scales samples by.
+const UNITY_GAIN: u32 = 1 << 16;
 
 /// Bytes of the shared PCM ring: five seconds of 48 kHz stereo.
 const RING_BYTES: usize = 1 << 20;
@@ -102,10 +111,18 @@ pub struct StreamSpec {
     /// How long a write to the worker may block once the stream runs. A
     /// worker that stops reading its socket is killed after this.
     pub send_timeout: Duration,
+    /// Whether a worker this crate starts must confine itself before it
+    /// reads any media (Landlock and seccomp on Linux). A worker that
+    /// reports less, or that `/proc` does not show filtered, fails the start.
+    pub confine: bool,
+    /// What the frames' pixels should mean.
+    pub colour: ColourTarget,
 }
 
 impl StreamSpec {
-    /// Defaults: 15 s to start, 30 s to open, no caps.
+    /// Defaults: 15 s to start, 30 s to open, no caps, sRGB frames, and
+    /// confinement for the backends that run confined (FFmpeg and the
+    /// synthetic one; GStreamer and libmpv load plugins from disk).
     #[must_use]
     pub fn new(program: PathBuf, backend: BackendKind) -> Self {
         Self {
@@ -116,6 +133,8 @@ impl StreamSpec {
             memory_bytes: None,
             cpus: Vec::new(),
             send_timeout: Duration::from_secs(5),
+            confine: matches!(backend, BackendKind::Ffmpeg | BackendKind::Synthetic),
+            colour: ColourTarget::default(),
         }
     }
 }
@@ -358,6 +377,9 @@ pub enum StreamError {
     /// The worker is gone or was killed.
     #[error("the stream is closed")]
     Closed,
+    /// Confinement was required and the worker did not achieve it.
+    #[error("the media worker is not confined: {0:?}")]
+    Unconfined(Confinement),
 }
 
 /// One cue of subtitle text.
@@ -446,6 +468,8 @@ struct State {
     /// A keyframe seek sets the clock from the first frame that arrives.
     anchor_on_first_frame: bool,
     cue: Vec<Cue>,
+    /// Bitmap cues of the current generation, oldest first.
+    bitmaps: VecDeque<Arc<BitmapCue>>,
     ended: bool,
     error: Option<ProviderError>,
     last_event: Option<StreamWorker>,
@@ -468,6 +492,10 @@ struct Shared {
     master: ClockMaster,
     /// Bumped by a seek; the audio pump flushes the device when it changes.
     audio_flush: AtomicU32,
+    /// Volume in 16.16 fixed point, applied by the audio pump.
+    gain: AtomicU32,
+    /// Silence is written instead of the PCM, so the clock keeps running.
+    muted: AtomicBool,
     /// Held across a seek or track change, from the generation it takes to
     /// the command it sends, so generations reach the worker in order.
     restart: Mutex<()>,
@@ -604,6 +632,31 @@ impl Shared {
         self.arrived.notify_all();
     }
 
+    /// Keeps a bitmap cue of the current generation. A later cue replaces
+    /// an earlier one, so every cue that started before the newest one that
+    /// has started is dropped.
+    fn on_bitmap(&self, cue: BitmapCue) {
+        if let Err(why) = cue.check() {
+            self.violation(why);
+            return;
+        }
+        let now = self.mono_us();
+        let mut state = lock(&self.state);
+        if cue.generation != state.generation {
+            return;
+        }
+        state.bitmaps.push_back(Arc::new(cue));
+        let clock = state.clock.now_us(now);
+        while state.bitmaps.len() > 1 && state.bitmaps[1].start_us <= clock {
+            state.bitmaps.pop_front();
+        }
+        let too_many = state.bitmaps.len() > MAX_BITMAP_CUES_AHEAD;
+        drop(state);
+        if too_many {
+            self.violation("more bitmap cues ahead of the clock than any queue holds");
+        }
+    }
+
     fn on_message(&self, message: StreamWorker) {
         let recorded = message.clone();
         lock(&self.state).last_event = Some(recorded);
@@ -701,7 +754,13 @@ impl Shared {
                 self.arrived.notify_all();
             }
             StreamWorker::Stats(stats) => lock(&self.state).worker_stats = Some(stats),
-            StreamWorker::HelloAck { .. } | StreamWorker::Opened(_) | StreamWorker::Bound(_) => {
+            StreamWorker::BitmapSubtitle(cue) => self.on_bitmap(cue),
+            StreamWorker::HelloAck { .. }
+            | StreamWorker::Opened(_)
+            | StreamWorker::Bound(_)
+            | StreamWorker::Confined(_)
+            | StreamWorker::Described(_)
+            | StreamWorker::ColourSet(_) => {
                 self.violation("a reply outside its exchange");
             }
         }
@@ -778,6 +837,9 @@ pub struct MediaSession {
     backend: BackendKind,
     shared: Arc<Shared>,
     info: MediaInfo,
+    details: Option<MediaDetails>,
+    colour: Option<ColourOutput>,
+    confinement: Confinement,
     library: String,
     threads: Vec<JoinHandle<()>>,
 }
@@ -822,60 +884,71 @@ fn expect_reply<T>(
     }
 }
 
-impl MediaSession {
-    /// Starts a worker, opens `source` and binds shared memory for `caps`.
-    /// With `sink` and an audio track the stream plays audio; without, it is
-    /// silent and the host's monotonic time drives the clock.
+/// Stops a worker this crate started when it is dropped while still held.
+struct ChildGuard(Option<ChildProcess>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            child.stop();
+        }
+    }
+}
+
+/// A worker that has opened and described its media without binding
+/// memory: nothing decodes and nothing plays. A video page holds one between
+/// showing its poster and the first `play`, so the press finds the container
+/// already open; dropping it stops the worker.
+pub struct PreparedStream {
+    spec: StreamSpec,
+    ours: UnixStream,
+    recv: Channel,
+    send: Channel,
+    child: ChildGuard,
+    last_event: Option<StreamWorker>,
+    clock: Arc<dyn HostClock>,
+    info: MediaInfo,
+    details: Option<MediaDetails>,
+    colour: Option<ColourOutput>,
+    confinement: Confinement,
+    library: String,
+}
+
+impl std::fmt::Debug for PreparedStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedStream")
+            .field("info", &self.info)
+            .field("details", &self.details)
+            .field("confinement", &self.confinement)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedStream {
+    /// Starts a worker for `spec`, confines it when the spec asks, and opens
+    /// and describes `source`.
     ///
     /// # Errors
     ///
-    /// Spawn, protocol and worker failures; the worker is stopped.
-    pub fn start(
-        spec: &StreamSpec,
-        source: &StreamSource,
-        caps: StreamCaps,
-        sink: Option<Box<dyn PcmSink>>,
-    ) -> Result<Self, StreamError> {
+    /// Spawn, protocol and worker failures, and
+    /// [`StreamError::Unconfined`] when confinement was required and is not
+    /// in force; the worker is stopped.
+    pub fn start(spec: &StreamSpec, source: &StreamSource) -> Result<Self, StreamError> {
         let (ours, theirs) = UnixStream::pair()?;
         let child = ChildProcess::spawn(&spec.program, &theirs, spec.memory_bytes, &spec.cpus)?;
         drop(theirs);
-        Self::attach_child(
+        Self::handshake(
             spec,
             ours,
             Some(child),
             source,
-            caps,
-            sink,
             Arc::new(SystemClock::new()),
         )
     }
 
-    /// Runs the handshake over an existing connection to a worker that the
-    /// caller supervises, such as one on another thread in a test.
-    ///
-    /// # Errors
-    ///
-    /// Protocol and worker failures.
-    pub fn attach(
-        spec: &StreamSpec,
-        ours: UnixStream,
-        source: &StreamSource,
-        caps: StreamCaps,
-        sink: Option<Box<dyn PcmSink>>,
-    ) -> Result<Self, StreamError> {
-        Self::attach_child(
-            spec,
-            ours,
-            None,
-            source,
-            caps,
-            sink,
-            Arc::new(SystemClock::new()),
-        )
-    }
-
-    /// Like [`MediaSession::attach`], driven by `clock` instead of the wall
-    /// clock. Handshake and socket timeouts still use wall-clock time.
+    /// The handshake over a connection to a worker the caller supervises,
+    /// such as one on another thread in a test. Confinement is never asked
+    /// of such a worker: it shares this process.
     ///
     /// # Errors
     ///
@@ -884,25 +957,19 @@ impl MediaSession {
         spec: &StreamSpec,
         ours: UnixStream,
         source: &StreamSource,
-        caps: StreamCaps,
-        sink: Option<Box<dyn PcmSink>>,
         clock: Arc<dyn HostClock>,
     ) -> Result<Self, StreamError> {
-        Self::attach_child(spec, ours, None, source, caps, sink, clock)
+        Self::handshake(spec, ours, None, source, clock)
     }
 
-    /// [`MediaSession::attach`] for a worker process this crate started;
-    /// `child` is stopped on any failure and when the session closes.
-    fn attach_child(
+    fn handshake(
         spec: &StreamSpec,
         ours: UnixStream,
         child: Option<ChildProcess>,
         source: &StreamSource,
-        mut caps: StreamCaps,
-        sink: Option<Box<dyn PcmSink>>,
         clock: Arc<dyn HostClock>,
     ) -> Result<Self, StreamError> {
-        let mut child = child;
+        let mut child = ChildGuard(child);
         let mut last_event: Option<StreamWorker> = None;
         let recv = Channel::new(ours.try_clone()?);
         let send = Channel::new(ours.try_clone()?);
@@ -920,7 +987,7 @@ impl MediaSession {
             },
             &[],
         )
-        .map_err(|error| wire(error, &last_event, &mut child))?;
+        .map_err(|error| wire(error, &last_event, &mut child.0))?;
         let library = expect_reply(
             &recv,
             Instant::now() + spec.start,
@@ -933,8 +1000,32 @@ impl MediaSession {
                 } if protocol == STREAM_PROTOCOL && backend == spec.backend => Some(library),
                 _ => None,
             },
-            &mut child,
+            &mut child.0,
         )?;
+        let confinement = if spec.confine && child.0.is_some() {
+            send.send(&StreamHost::Confine, &[])
+                .map_err(|error| wire(error, &last_event, &mut child.0))?;
+            let confinement = expect_reply(
+                &recv,
+                Instant::now() + spec.start,
+                &mut last_event,
+                |message| match message {
+                    StreamWorker::Confined(confinement) => Some(confinement),
+                    _ => None,
+                },
+                &mut child.0,
+            )?;
+            let kernel = child
+                .0
+                .as_ref()
+                .is_some_and(|child| crate::worker::kernel_confined(&child.child));
+            if !crate::worker::confinement_holds(&confinement, kernel) {
+                return Err(StreamError::Unconfined(confinement));
+            }
+            confinement
+        } else {
+            Confinement::default()
+        };
         send.send(
             &StreamHost::Open {
                 offset: source.offset,
@@ -943,7 +1034,7 @@ impl MediaSession {
             },
             &[source.file.as_fd()],
         )
-        .map_err(|error| wire(error, &last_event, &mut child))?;
+        .map_err(|error| wire(error, &last_event, &mut child.0))?;
         let info = expect_reply(
             &recv,
             Instant::now() + spec.open,
@@ -952,16 +1043,112 @@ impl MediaSession {
                 StreamWorker::Opened(opened) => Some(opened),
                 _ => None,
             },
-            &mut child,
-        )?;
-        let info = match info {
-            Ok(info) => info,
-            Err(error) => {
-                if let Some(child) = child.take() {
-                    child.stop();
-                }
-                return Err(error.into());
-            }
+            &mut child.0,
+        )??;
+        send.send(&StreamHost::Describe, &[])
+            .map_err(|error| wire(error, &last_event, &mut child.0))?;
+        let details = expect_reply(
+            &recv,
+            Instant::now() + spec.open,
+            &mut last_event,
+            |message| match message {
+                StreamWorker::Described(details) => Some(details),
+                _ => None,
+            },
+            &mut child.0,
+        )?
+        .ok();
+        send.send(&StreamHost::Colour(spec.colour), &[])
+            .map_err(|error| wire(error, &last_event, &mut child.0))?;
+        let colour = expect_reply(
+            &recv,
+            Instant::now() + spec.open,
+            &mut last_event,
+            |message| match message {
+                StreamWorker::ColourSet(colour) => Some(colour),
+                _ => None,
+            },
+            &mut child.0,
+        )?
+        .ok();
+        Ok(Self {
+            spec: spec.clone(),
+            ours,
+            recv,
+            send,
+            child,
+            last_event,
+            clock,
+            info,
+            details,
+            colour,
+            confinement,
+            library,
+        })
+    }
+
+    /// What the container holds.
+    #[must_use]
+    pub const fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    /// The worker's description of the video, if its backend gives one.
+    #[must_use]
+    pub const fn details(&self) -> Option<&MediaDetails> {
+        self.details.as_ref()
+    }
+
+    /// The colour the frames will arrive in; `None` is the backend's sRGB.
+    #[must_use]
+    pub const fn colour(&self) -> Option<ColourOutput> {
+        self.colour
+    }
+
+    /// The confinement the worker reported.
+    #[must_use]
+    pub const fn confinement(&self) -> Confinement {
+        self.confinement
+    }
+
+    /// The worker's process ID, when this crate started it.
+    #[must_use]
+    pub fn worker_id(&self) -> Option<u32> {
+        self.child.0.as_ref().map(|child| child.child.id())
+    }
+
+    /// Binds shared memory for `caps` and starts the stream's threads. With
+    /// `sink` and an audio track the stream plays audio; without, it is
+    /// silent and the host's monotonic time drives the clock.
+    ///
+    /// # Errors
+    ///
+    /// Protocol and worker failures; the worker is stopped.
+    pub fn bind(
+        self,
+        mut caps: StreamCaps,
+        sink: Option<Box<dyn PcmSink>>,
+    ) -> Result<MediaSession, StreamError> {
+        let Self {
+            spec,
+            ours,
+            recv,
+            send,
+            mut child,
+            mut last_event,
+            clock,
+            info,
+            details,
+            colour,
+            confinement,
+            library,
+        } = self;
+        let wire = |error: WireError,
+                    last_event: &Option<StreamWorker>,
+                    child: &mut Option<ChildProcess>| StreamError::Wire {
+            error,
+            last_event: last_event.clone().map(Box::new),
+            stderr: child.take().map(ChildProcess::stop).unwrap_or_default(),
         };
         let has_audio = info
             .tracks
@@ -970,12 +1157,7 @@ impl MediaSession {
         if !(has_audio && sink.is_some()) {
             caps.audio = None;
         }
-        let layout = FrameLayout::new(caps.max_width, caps.max_height, SLOTS).map_err(|error| {
-            if let Some(child) = child.take() {
-                child.stop();
-            }
-            StreamError::Worker(error)
-        })?;
+        let layout = FrameLayout::new(caps.max_width, caps.max_height, SLOTS)?;
         let (arena_fd, arena) = FrameArena::create(layout)?;
         let ring = match caps.audio {
             Some(format) => Some(PcmRing::create(format, RING_BYTES)?),
@@ -986,8 +1168,8 @@ impl MediaSession {
             fds.push(fd.as_fd());
         }
         send.send(&StreamHost::Bind(caps), &fds)
-            .map_err(|error| wire(error, &last_event, &mut child))?;
-        let bound = expect_reply(
+            .map_err(|error| wire(error, &last_event, &mut child.0))?;
+        expect_reply(
             &recv,
             Instant::now() + spec.open,
             &mut last_event,
@@ -995,19 +1177,13 @@ impl MediaSession {
                 StreamWorker::Bound(bound) => Some(bound),
                 _ => None,
             },
-            &mut child,
-        )?;
-        if let Err(error) = bound {
-            if let Some(child) = child.take() {
-                child.stop();
-            }
-            return Err(error.into());
-        }
+            &mut child.0,
+        )??;
         // From here on the worker owns the pace of its socket: a write that
         // cannot finish in time means it stopped reading, and kills it. The
         // option belongs to the socket, so every clone obeys it.
         ours.set_write_timeout(Some(spec.send_timeout))
-            .map_err(|error| wire(WireError::Io(error), &last_event, &mut child))?;
+            .map_err(|error| wire(WireError::Io(error), &last_event, &mut child.0))?;
         let audio_active = ring.is_some();
         let origin = clock.elapsed();
         let shared = Arc::new(Shared {
@@ -1026,6 +1202,7 @@ impl MediaSession {
                 audio_optional: false,
                 anchor_on_first_frame: false,
                 cue: Vec::new(),
+                bitmaps: VecDeque::new(),
                 ended: false,
                 error: None,
                 last_event,
@@ -1039,9 +1216,11 @@ impl MediaSession {
             has_audio: audio_active,
             master: caps.clock,
             audio_flush: AtomicU32::new(0),
+            gain: AtomicU32::new(UNITY_GAIN),
+            muted: AtomicBool::new(false),
             restart: Mutex::new(()),
             closing: AtomicBool::new(false),
-            child: Mutex::new(child),
+            child: Mutex::new(child.0.take()),
             connection: ours,
         });
         let mut threads = Vec::new();
@@ -1060,19 +1239,90 @@ impl MediaSession {
                     .spawn(move || audio_pump(&pump_shared, reader, sink, format))?,
             );
         }
-        Ok(Self {
+        Ok(MediaSession {
             backend: spec.backend,
             shared,
             info,
+            details,
+            colour,
+            confinement,
             library,
             threads,
         })
+    }
+}
+
+impl MediaSession {
+    /// Starts a worker, opens `source` and binds shared memory for `caps`:
+    /// [`PreparedStream::start`] and [`PreparedStream::bind`] in one call.
+    ///
+    /// # Errors
+    ///
+    /// Spawn, protocol and worker failures; the worker is stopped.
+    pub fn start(
+        spec: &StreamSpec,
+        source: &StreamSource,
+        caps: StreamCaps,
+        sink: Option<Box<dyn PcmSink>>,
+    ) -> Result<Self, StreamError> {
+        PreparedStream::start(spec, source)?.bind(caps, sink)
+    }
+
+    /// Runs the handshake over an existing connection to a worker that the
+    /// caller supervises, such as one on another thread in a test.
+    ///
+    /// # Errors
+    ///
+    /// Protocol and worker failures.
+    pub fn attach(
+        spec: &StreamSpec,
+        ours: UnixStream,
+        source: &StreamSource,
+        caps: StreamCaps,
+        sink: Option<Box<dyn PcmSink>>,
+    ) -> Result<Self, StreamError> {
+        Self::attach_with_clock(spec, ours, source, caps, sink, Arc::new(SystemClock::new()))
+    }
+
+    /// Like [`MediaSession::attach`], driven by `clock` instead of the wall
+    /// clock. Handshake and socket timeouts still use wall-clock time.
+    ///
+    /// # Errors
+    ///
+    /// Protocol and worker failures.
+    pub fn attach_with_clock(
+        spec: &StreamSpec,
+        ours: UnixStream,
+        source: &StreamSource,
+        caps: StreamCaps,
+        sink: Option<Box<dyn PcmSink>>,
+        clock: Arc<dyn HostClock>,
+    ) -> Result<Self, StreamError> {
+        PreparedStream::attach_with_clock(spec, ours, source, clock)?.bind(caps, sink)
     }
 
     /// What the container holds.
     #[must_use]
     pub const fn info(&self) -> &MediaInfo {
         &self.info
+    }
+
+    /// The worker's description of the video, if its backend gives one.
+    #[must_use]
+    pub const fn details(&self) -> Option<&MediaDetails> {
+        self.details.as_ref()
+    }
+
+    /// The colour the frames arrive in; `None` is the backend's sRGB.
+    #[must_use]
+    pub const fn colour(&self) -> Option<ColourOutput> {
+        self.colour
+    }
+
+    /// The confinement the worker reported when it started.
+    #[must_use]
+    pub const fn confinement(&self) -> Confinement {
+        self.confinement
     }
 
     /// The backend library's version string.
@@ -1197,6 +1447,7 @@ impl MediaSession {
             state.ended = false;
             state.audio_optional = false;
             state.cue.clear();
+            state.bitmaps.clear();
             state.anchor_on_first_frame = mode == SeekMode::Keyframe;
             state.clock.set(pts_us, mono);
             if let Some(on) = audio_on {
@@ -1230,7 +1481,10 @@ impl MediaSession {
         Ok(generation)
     }
 
-    /// Changes playback speed; the worker may refuse.
+    /// Changes the clock's speed and tells the worker, nothing more: audio
+    /// already queued keeps its old rate until the next restart, and the
+    /// worker refuses a rate outside its range. Measurements use it to hold
+    /// the clock (`0`); playback uses [`MediaSession::set_playback_rate`].
     ///
     /// # Errors
     ///
@@ -1241,6 +1495,70 @@ impl MediaSession {
             .clock
             .set_rate(milli, self.shared.mono_us());
         self.shared.send(&StreamHost::SetRate { milli })
+    }
+
+    /// Plays at `milli` thousandths of normal speed, clamped to 0.25× to 4×,
+    /// with audio time-stretched at its pitch: the worker adopts the rate
+    /// and the stream restarts at the current position, so no PCM at the old
+    /// rate stays queued. Returns the rate in force.
+    ///
+    /// # Errors
+    ///
+    /// [`StreamError::Closed`] when the worker is gone.
+    pub fn set_playback_rate(&self, milli: u32) -> Result<u32, StreamError> {
+        let milli = milli.clamp(MIN_RATE_MILLI, MAX_RATE_MILLI);
+        self.check_alive()?;
+        let pts_us = {
+            let mut state = lock(&self.shared.state);
+            let mono = self.shared.mono_us();
+            state.clock.set_rate(milli, mono);
+            state.clock.now_us(mono)
+        };
+        self.shared.send(&StreamHost::SetRate { milli })?;
+        self.restart(pts_us, SeekMode::Exact, None, |generation| {
+            StreamHost::Seek {
+                generation,
+                pts_us,
+                mode: SeekMode::Exact,
+            }
+        })?;
+        Ok(milli)
+    }
+
+    /// The playback rate times 1000.
+    #[must_use]
+    pub fn rate_milli(&self) -> u32 {
+        lock(&self.shared.state).clock.rate_milli()
+    }
+
+    /// Sets the volume, 0.0 to 1.0; the pump scales samples from the next
+    /// chunk on.
+    pub fn set_volume(&self, volume: f32) {
+        // Clamped to 0..=1, so the product fits 17 bits.
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let gain = (volume.clamp(0.0, 1.0) * UNITY_GAIN as f32).round() as u32;
+        self.shared.gain.store(gain, Ordering::Release);
+    }
+
+    /// The volume, 0.0 to 1.0.
+    #[must_use]
+    pub fn volume(&self) -> f32 {
+        // Both values fit f32 exactly.
+        #[expect(clippy::cast_precision_loss)]
+        let volume = self.shared.gain.load(Ordering::Acquire) as f32 / UNITY_GAIN as f32;
+        volume
+    }
+
+    /// Mutes or unmutes. Muted audio still reaches the device as silence,
+    /// so the clock keeps following it.
+    pub fn set_muted(&self, muted: bool) {
+        self.shared.muted.store(muted, Ordering::Release);
+    }
+
+    /// Whether the audio is muted.
+    #[must_use]
+    pub fn muted(&self) -> bool {
+        self.shared.muted.load(Ordering::Acquire)
     }
 
     /// Decides what to show now: the newest due frame, if a new one is due.
@@ -1352,6 +1670,20 @@ impl MediaSession {
             .rev()
             .find(|cue| cue.start_us <= now && now < cue.end_us)
             .map(|cue| cue.text.clone())
+    }
+
+    /// The bitmap cue covering the clock, if any.
+    #[must_use]
+    pub fn bitmap_subtitle(&self) -> Option<Arc<BitmapCue>> {
+        let state = lock(&self.shared.state);
+        let now = state.clock.now_us(self.shared.mono_us());
+        state
+            .bitmaps
+            .iter()
+            .rev()
+            .find(|cue| cue.start_us <= now)
+            .filter(|cue| now < cue.end_us && !cue.rects.is_empty())
+            .cloned()
     }
 
     /// Whether the generation in force has delivered its last frame.
@@ -1484,6 +1816,30 @@ fn read_loop(shared: &Arc<Shared>, recv: &Channel) {
     }
 }
 
+/// `wall_us` of playback at `rate_milli` thousandths of normal speed, in
+/// media microseconds.
+fn media_us(wall_us: u128, rate_milli: u32) -> i64 {
+    i64::try_from(wall_us.saturating_mul(u128::from(rate_milli)) / 1000).unwrap_or(i64::MAX)
+}
+
+/// Scales interleaved `s16le` samples by `gain` (16.16 fixed point), or
+/// silences them.
+fn apply_gain(pcm: &mut [u8], gain: u32, muted: bool) {
+    if muted || gain == 0 {
+        pcm.fill(0);
+        return;
+    }
+    if gain >= UNITY_GAIN {
+        return;
+    }
+    for sample in pcm.as_chunks_mut::<2>().0 {
+        let value = i64::from(i16::from_le_bytes(*sample));
+        let scaled = (value * i64::from(gain)) >> 16;
+        // A gain below one only shrinks a 16-bit value.
+        *sample = i16::try_from(scaled).unwrap_or_default().to_le_bytes();
+    }
+}
+
 fn audio_pump(
     shared: &Arc<Shared>,
     mut reader: PcmReader,
@@ -1519,11 +1875,19 @@ fn audio_pump(
             std::thread::sleep(Duration::from_millis(2));
             continue;
         };
-        let current = lock(&shared.state).generation;
+        let (current, rate) = {
+            let state = lock(&shared.state);
+            (state.generation, state.clock.rate_milli())
+        };
         if chunk.generation != current {
             lock(&shared.state).stats.stale_audio_chunks += 1;
             continue;
         }
+        apply_gain(
+            &mut pcm,
+            shared.gain.load(Ordering::Acquire),
+            shared.muted.load(Ordering::Acquire),
+        );
         if sink.write(&pcm).is_err() {
             lock(&shared.state)
                 .error
@@ -1534,9 +1898,15 @@ fn audio_pump(
             return;
         }
         let latency = sink.latency().unwrap_or_default();
-        let span_us =
-            i64::try_from(u64::from(chunk.frames) * 1_000_000 / per_second).unwrap_or(i64::MAX);
-        let latency_us = i64::try_from(latency.as_micros()).unwrap_or(i64::MAX);
+        // At a rate other than 1x a chunk of `frames` covers that many
+        // sample periods of media times the rate, and so does the device's
+        // queue: every chunk of a generation was stretched at the clock's
+        // rate, which changes only with a restart.
+        let span_us = media_us(
+            u128::from(chunk.frames) * 1_000_000 / u128::from(per_second),
+            rate,
+        );
+        let latency_us = media_us(latency.as_micros(), rate);
         // The chunk's time comes from the worker: no value may overflow.
         let audible = chunk
             .pts_us
@@ -1571,6 +1941,35 @@ mod tests {
     use super::*;
 
     const BOX: (u32, u32) = (64, 36);
+
+    #[test]
+    fn gain_scales_samples_and_mute_or_zero_silences_them() {
+        let pcm = |values: &[i16]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let mut half = pcm(&[1000, -1000, i16::MAX, i16::MIN]);
+        apply_gain(&mut half, UNITY_GAIN / 2, false);
+        assert_eq!(half, pcm(&[500, -500, 16383, -16384]));
+        let mut unity = pcm(&[7, -7]);
+        apply_gain(&mut unity, UNITY_GAIN, false);
+        assert_eq!(unity, pcm(&[7, -7]));
+        for (gain, muted) in [(UNITY_GAIN, true), (0, false)] {
+            let mut silenced = pcm(&[1, 2, 3]);
+            apply_gain(&mut silenced, gain, muted);
+            assert_eq!(silenced, pcm(&[0, 0, 0]));
+        }
+    }
+
+    #[test]
+    fn wall_time_becomes_media_time_at_the_rate() {
+        assert_eq!(media_us(1_000_000, 1000), 1_000_000);
+        assert_eq!(media_us(1_000_000, 250), 250_000);
+        assert_eq!(media_us(1_000_000, 4000), 4_000_000);
+        assert_eq!(media_us(u128::MAX / 1000, 4000), i64::MAX);
+    }
 
     fn info() -> MediaInfo {
         MediaInfo {
@@ -1675,6 +2074,7 @@ mod tests {
             channel
                 .send(&StreamWorker::Opened(Ok(worker_media)), &[])
                 .unwrap();
+            testing::answer_preparation(&channel, Err(ProviderError::Unsupported));
             let (bind, mut fds) = channel.recv::<StreamHost>(None).unwrap();
             let StreamHost::Bind(caps) = bind else {
                 panic!("expected bind");
@@ -1959,7 +2359,8 @@ mod tests {
         assert!(display.contains("GStreamer test"), "{display}");
         worker.join().unwrap();
 
-        // Answers HelloAck and Opened, then stalls on Bind: last event is Opened.
+        // Answers HelloAck and Opened, then stalls on Describe: last event is
+        // Opened.
         let (ours, theirs) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || {
             let channel = Channel::new(theirs);
@@ -2102,6 +2503,7 @@ mod tests {
             channel
                 .send(&StreamWorker::Opened(Ok(info())), &[])
                 .unwrap();
+            testing::answer_preparation(&channel, Err(ProviderError::Unsupported));
             let (bind, mut fds) = channel.recv::<StreamHost>(None).unwrap();
             let StreamHost::Bind(caps) = bind else {
                 panic!("expected bind");

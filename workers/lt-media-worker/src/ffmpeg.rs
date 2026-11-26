@@ -31,22 +31,42 @@
 //! at 30 fps and 21 ms audio packets cover ten seconds or more of
 //! interleave, against the tens to hundreds of milliseconds real muxers use.
 //!
+//! # Pictures, rates and subtitles
+//!
+//! Frames arrive with square pixels and the container's display matrix
+//! applied, so a turned phone clip is upright; HDR and BT.2020 pictures are
+//! tone- and gamut-mapped to sRGB unless the host asked for the source's own
+//! colour ([`picture`]). Playback rates from 0.25× to 4× time-stretch the
+//! audio with its pitch kept ([`tempo`]). Subtitle tracks deliver text cues
+//! or straight-alpha bitmap cues.
+//!
+//! # Pages
+//!
+//! [`VideoProvider`] serves the same containers over `lt:format`: a video
+//! opens as a page that shows its poster, one keyframe decoded and
+//! converted like the stream's pictures, and starts nothing else.
+//!
 //! # Not supported
 //!
-//! Playback speed ([`Backend::set_rate`] returns `Unsupported`; it needs a
-//! time-stretching filter), selecting another video track, hardware decoding
-//! (see [`HwPolicy`]), sample aspect ratios other than square, rotation
-//! metadata and bitmap subtitles.
+//! Selecting another video track and hardware decoding (see [`HwPolicy`]).
 
 mod audio;
+mod bitmap;
+mod colour;
 mod convert;
 mod demux;
+mod meta;
+mod orient;
+mod page;
+pub mod picture;
+mod poster;
 mod queue;
 mod subtitle;
+pub mod tempo;
 mod units;
 mod video;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
 use std::thread::JoinHandle;
 
@@ -54,11 +74,16 @@ use ffmpeg_next::format::context::StreamIo;
 use ffmpeg_next::format::stream::Disposition;
 use ffmpeg_next::{Dictionary, Error as FfError, Packet, codec, format, media};
 use lt_format_api::ProviderError;
-use lt_format_api::stream::{MediaInfo, SeekMode, StreamCaps, TrackInfo, TrackKind};
+use lt_format_api::stream::{
+    ColourInfo, ColourOutput, ColourTarget, MediaDetails, MediaInfo, SeekMode, StreamCaps,
+    SubtitleDetails, TrackInfo, TrackKind,
+};
 use lt_source::{ByteSource, ReadAtCursor};
 
 use crate::backend::Backend;
 use crate::output::Output;
+pub use page::{PROVIDER_ID, VideoProvider};
+use picture::Pictures;
 use queue::{BoundedQueue, Bounds};
 
 /// The video queue: ten seconds of 60 fps packets, or 32 MiB.
@@ -201,6 +226,8 @@ impl Gate {
 /// What the threads share.
 struct Shared {
     output: Output,
+    /// Playback rate times 1000; audio picks it up at each restart.
+    rate: AtomicU32,
     stop: AtomicBool,
     /// A request is waiting; blocked producers give up.
     pending: AtomicBool,
@@ -214,6 +241,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn rate_milli(&self) -> u32 {
+        self.rate.load(Ordering::Acquire)
+    }
+
     fn flushed(&self, serial: u64) {
         if let Some(generation) = self.flush_gate.done(serial) {
             self.output.flush_complete(generation);
@@ -281,14 +312,32 @@ struct Opened {
 struct VideoStream {
     track: Track,
     frame_rate: (i32, i32),
+    /// Turn, square pixels and colour of its pictures.
+    pictures: picture::Track,
 }
 
 /// The FFmpeg backend.
-#[derive(Default)]
 pub struct Ffmpeg {
     opened: Option<Opened>,
     running: Option<Running>,
     hw: HwPolicy,
+    details: Option<MediaDetails>,
+    /// Playback rate times 1000.
+    rate: u32,
+    colour: ColourTarget,
+}
+
+impl Default for Ffmpeg {
+    fn default() -> Self {
+        Self {
+            opened: None,
+            running: None,
+            hw: HwPolicy::default(),
+            details: None,
+            rate: 1000,
+            colour: ColourTarget::default(),
+        }
+    }
 }
 
 struct Running {
@@ -386,6 +435,153 @@ fn input_options() -> Dictionary<'static> {
     options
 }
 
+/// A container opened for decoding, and what it holds.
+struct Container {
+    opened: Opened,
+    info: MediaInfo,
+    details: MediaDetails,
+}
+
+/// Opens `source` through a custom IO context over its positional reads,
+/// so a file, a span of an archive or bytes in memory open alike, and
+/// describes its tracks.
+fn open_container(
+    source: Arc<dyn ByteSource>,
+    name_hint: Option<&str>,
+) -> Result<Container, ProviderError> {
+    init_library();
+    let length = source.len();
+    let io = StreamIo::from_read_seek_with_capacity(ReadAtCursor::new(source), IO_BUFFER)
+        .map_err(open_error)?;
+    let input =
+        format::input_from_stream(io, name_hint, Some(input_options())).map_err(open_error)?;
+    let mut tracks = Vec::new();
+    let mut infos = Vec::new();
+    let mut subtitles = Vec::new();
+    for stream in input.streams() {
+        let parameters = stream.parameters();
+        let Some(kind) = kind_of(parameters.medium()) else {
+            continue;
+        };
+        let disposition = stream.disposition();
+        if disposition.contains(Disposition::ATTACHED_PIC) {
+            continue;
+        }
+        let time_base = stream.time_base();
+        let track = Track {
+            index: stream.index(),
+            parameters: parameters.clone(),
+            time_base: (time_base.numerator(), time_base.denominator()),
+            end_us: units::stream_end_us(
+                stream.start_time(),
+                stream.duration(),
+                time_base.numerator(),
+                time_base.denominator(),
+            ),
+        };
+        let metadata = stream.metadata();
+        let id = u32::try_from(stream.index()).unwrap_or(u32::MAX);
+        if kind == TrackKind::Subtitle {
+            subtitles.push(SubtitleDetails {
+                track: id,
+                form: meta::subtitle_form(parameters.id()),
+            });
+        }
+        infos.push(TrackInfo {
+            kind,
+            id,
+            codec: parameters.id().name().to_owned(),
+            language: metadata.get("language").map(str::to_owned),
+            title: metadata.get("title").map(str::to_owned),
+            default: disposition.contains(Disposition::DEFAULT),
+        });
+        tracks.push((kind, track));
+    }
+    let best_video = input.streams().best(media::Type::Video);
+    let video = best_video.as_ref().and_then(|stream| {
+        tracks
+            .iter()
+            .find(|(kind, track)| *kind == TrackKind::Video && track.index == stream.index())
+            .map(|(_, track)| {
+                // SAFETY: the parameters are owned by `track`, valid here.
+                let (details, aspect) = unsafe {
+                    let raw = track.parameters.as_ptr();
+                    (
+                        meta::video_details(raw, u32::try_from(track.index).unwrap_or(u32::MAX)),
+                        (
+                            (*raw).sample_aspect_ratio.num,
+                            (*raw).sample_aspect_ratio.den,
+                        ),
+                    )
+                };
+                let rate = stream.avg_frame_rate();
+                (
+                    VideoStream {
+                        track: track.clone(),
+                        frame_rate: (rate.numerator(), rate.denominator()),
+                        pictures: picture::Track {
+                            orientation: details.orientation,
+                            sample_aspect: aspect,
+                            colour: details.colour,
+                            hdr: details.hdr,
+                        },
+                    },
+                    details,
+                )
+            })
+    });
+    let (video, video_details) = video.unzip();
+    let (width, height) = video_details.as_ref().map_or((0, 0), |details| {
+        (details.coded_width, details.coded_height)
+    });
+    let best_audio = input.streams().best(media::Type::Audio);
+    let default_audio = best_audio.as_ref().map(|stream| stream.index());
+    let default_audio =
+        default_audio.filter(|index| tracks.iter().any(|(_, track)| track.index == *index));
+    // SAFETY: the format context is valid for as long as `input` is.
+    let (start_us, container_duration, seekable) = unsafe {
+        let raw = input.as_ptr();
+        let start = (*raw).start_time;
+        let seekable = !(*raw).pb.is_null() && (*(*raw).pb).seekable != 0;
+        (
+            if start == units::NO_PTS { 0 } else { start },
+            (*raw).duration,
+            seekable,
+        )
+    };
+    if tracks.is_empty() {
+        return Err(ProviderError::Unsupported);
+    }
+    let info = MediaInfo {
+        container: input.format().name().to_owned(),
+        duration_us: (container_duration != units::NO_PTS && container_duration > 0)
+            .then_some(container_duration),
+        width,
+        height,
+        frame_rate_milli: video.as_ref().map_or(0, |video| {
+            units::rate_milli(video.frame_rate.0, video.frame_rate.1)
+        }),
+        seekable: seekable && length.is_some(),
+        tracks: infos,
+    };
+    let seekable = info.seekable;
+    Ok(Container {
+        opened: Opened {
+            input,
+            start_us,
+            video,
+            tracks,
+            default_audio,
+            seekable,
+        },
+        info,
+        details: MediaDetails {
+            video: video_details,
+            subtitles,
+        },
+    })
+}
+
 impl Backend for Ffmpeg {
     fn library(&self) -> String {
         // SAFETY: avformat_version has no preconditions.
@@ -403,108 +599,10 @@ impl Backend for Ffmpeg {
         source: Arc<dyn ByteSource>,
         name_hint: Option<&str>,
     ) -> Result<MediaInfo, ProviderError> {
-        init_library();
-        let length = source.len();
-        let io = StreamIo::from_read_seek_with_capacity(ReadAtCursor::new(source), IO_BUFFER)
-            .map_err(open_error)?;
-        let input =
-            format::input_from_stream(io, name_hint, Some(input_options())).map_err(open_error)?;
-        let mut tracks = Vec::new();
-        let mut infos = Vec::new();
-        for stream in input.streams() {
-            let parameters = stream.parameters();
-            let Some(kind) = kind_of(parameters.medium()) else {
-                continue;
-            };
-            let disposition = stream.disposition();
-            if disposition.contains(Disposition::ATTACHED_PIC) {
-                continue;
-            }
-            let time_base = stream.time_base();
-            let track = Track {
-                index: stream.index(),
-                parameters: parameters.clone(),
-                time_base: (time_base.numerator(), time_base.denominator()),
-                end_us: units::stream_end_us(
-                    stream.start_time(),
-                    stream.duration(),
-                    time_base.numerator(),
-                    time_base.denominator(),
-                ),
-            };
-            let metadata = stream.metadata();
-            infos.push(TrackInfo {
-                kind,
-                id: u32::try_from(stream.index()).unwrap_or(u32::MAX),
-                codec: parameters.id().name().to_owned(),
-                language: metadata.get("language").map(str::to_owned),
-                title: metadata.get("title").map(str::to_owned),
-                default: disposition.contains(Disposition::DEFAULT),
-            });
-            tracks.push((kind, track));
-        }
-        let best_video = input.streams().best(media::Type::Video);
-        let video = best_video.as_ref().and_then(|stream| {
-            tracks
-                .iter()
-                .find(|(kind, track)| *kind == TrackKind::Video && track.index == stream.index())
-                .map(|(_, track)| VideoStream {
-                    track: track.clone(),
-                    frame_rate: {
-                        let rate = stream.avg_frame_rate();
-                        (rate.numerator(), rate.denominator())
-                    },
-                })
-        });
-        let (width, height) = video.as_ref().map_or((0, 0), |video| {
-            // SAFETY: the parameters are owned by `video.track`, valid here.
-            unsafe {
-                let raw = video.track.parameters.as_ptr();
-                (
-                    u32::try_from((*raw).width).unwrap_or(0),
-                    u32::try_from((*raw).height).unwrap_or(0),
-                )
-            }
-        });
-        let best_audio = input.streams().best(media::Type::Audio);
-        let default_audio = best_audio.as_ref().map(|stream| stream.index());
-        let default_audio =
-            default_audio.filter(|index| tracks.iter().any(|(_, track)| track.index == *index));
-        // SAFETY: the format context is valid for as long as `input` is.
-        let (start_us, container_duration, seekable) = unsafe {
-            let raw = input.as_ptr();
-            let start = (*raw).start_time;
-            let seekable = !(*raw).pb.is_null() && (*(*raw).pb).seekable != 0;
-            (
-                if start == units::NO_PTS { 0 } else { start },
-                (*raw).duration,
-                seekable,
-            )
-        };
-        if tracks.is_empty() {
-            return Err(ProviderError::Unsupported);
-        }
-        let info = MediaInfo {
-            container: input.format().name().to_owned(),
-            duration_us: (container_duration != units::NO_PTS && container_duration > 0)
-                .then_some(container_duration),
-            width,
-            height,
-            frame_rate_milli: video.as_ref().map_or(0, |video| {
-                units::rate_milli(video.frame_rate.0, video.frame_rate.1)
-            }),
-            seekable: seekable && length.is_some(),
-            tracks: infos,
-        };
-        self.opened = Some(Opened {
-            input,
-            start_us,
-            video,
-            tracks,
-            default_audio,
-            seekable: info.seekable,
-        });
-        Ok(info)
+        let container = open_container(source, name_hint)?;
+        self.details = Some(container.details);
+        self.opened = Some(container.opened);
+        Ok(container.info)
     }
 
     fn bind(&mut self, caps: &StreamCaps, output: Output) -> Result<(), ProviderError> {
@@ -512,6 +610,7 @@ impl Backend for Ffmpeg {
         let audio_format = caps.audio;
         let shared = Arc::new(Shared {
             output,
+            rate: AtomicU32::new(self.rate),
             stop: AtomicBool::new(false),
             pending: AtomicBool::new(false),
             request: Mutex::new(None),
@@ -545,6 +644,7 @@ impl Backend for Ffmpeg {
                 max_box: (layout.max_width(), layout.max_height()),
                 max_fps: caps.max_fps,
                 frame_rate: stream.frame_rate,
+                pictures: Pictures::new(stream.pictures, self.colour),
             };
             let shared = Arc::clone(&shared);
             threads.push(spawn(
@@ -563,9 +663,14 @@ impl Backend for Ffmpeg {
         {
             let shared = Arc::clone(&shared);
             let start_us = opened.start_us;
+            let canvas = self
+                .details
+                .as_ref()
+                .and_then(|details| details.video)
+                .map_or((0, 0), |video| (video.coded_width, video.coded_height));
             threads.push(spawn(
                 "lt-ffmpeg-subtitle",
-                Box::new(move || subtitle::run(&shared, start_us)),
+                Box::new(move || subtitle::run(&shared, start_us, canvas)),
             )?);
         }
         let plan = demux::Plan {
@@ -612,8 +717,34 @@ impl Backend for Ffmpeg {
         self.restart(generation, pts_us, mode == SeekMode::Exact)
     }
 
-    fn set_rate(&mut self, _milli: u32) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported)
+    fn set_rate(&mut self, milli: u32) -> Result<(), ProviderError> {
+        // The audio thread adopts the rate at the restart the host sends
+        // next, so no PCM queued at the old rate is relabelled.
+        self.rate = milli;
+        if let Some(running) = &self.running {
+            running.shared.rate.store(milli, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn confinable(&self) -> bool {
+        true
+    }
+
+    fn details(&self) -> Result<MediaDetails, ProviderError> {
+        self.details.clone().ok_or(ProviderError::SessionExpired)
+    }
+
+    fn set_colour(&mut self, target: ColourTarget) -> Result<ColourOutput, ProviderError> {
+        let details = self.details.as_ref().ok_or(ProviderError::SessionExpired)?;
+        self.colour = target;
+        Ok(details.video.map_or(
+            ColourOutput {
+                colour: ColourInfo::SRGB,
+                tone_map: None,
+            },
+            |video| picture::negotiate(target, video.colour, video.hdr.as_ref()),
+        ))
     }
 
     fn select_track(

@@ -79,7 +79,7 @@ fn frame_format(frame: *const AVFrame) -> AVPixelFormat {
 }
 
 /// The `AV_PIX_FMT_FLAG_*` bits of a pixel format, 0 for an unknown one.
-fn pixel_flags(format: AVPixelFormat) -> i32 {
+pub fn pixel_flags(format: AVPixelFormat) -> i32 {
     // SAFETY: the descriptor table is static; null means an unknown format.
     unsafe {
         let descriptor = av_pix_fmt_desc_get(format);
@@ -91,12 +91,52 @@ fn pixel_flags(format: AVPixelFormat) -> i32 {
     }
 }
 
-/// libswscale from a decoded picture to BGRA at a fixed output size.
+/// What a converter writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// 8-bit BGRA with opaque alpha, the host's format.
+    Bgra,
+    /// 16-bit little-endian non-linear RGB, for colour the worker maps
+    /// itself (see `colour.rs`).
+    Rgb48,
+}
+
+impl Layout {
+    /// Bytes per pixel.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Bgra => 4,
+            Self::Rgb48 => 6,
+        }
+    }
+
+    const fn format(self) -> AVPixelFormat {
+        match self {
+            Self::Bgra => AVPixelFormat::AV_PIX_FMT_BGRA,
+            Self::Rgb48 => AVPixelFormat::AV_PIX_FMT_RGB48LE,
+        }
+    }
+}
+
+/// How many threads libswscale spreads one picture over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Threads {
+    /// A pool as large as the CPUs the process may run on, kept as long as
+    /// the converter: for a stream's pictures.
+    Cpus,
+    /// The calling thread only: for a single picture, where starting a pool
+    /// costs more than it saves.
+    One,
+}
+
+/// libswscale from a decoded picture to BGRA or RGB48 at a fixed output size.
 pub struct Converter {
     context: *mut SwsContext,
     source: Source,
     out_width: u32,
     out_height: u32,
+    layout: Layout,
     /// The source has an alpha channel, which the host does not want.
     opaque_pass: bool,
 }
@@ -115,13 +155,19 @@ impl Drop for Converter {
 
 impl Converter {
     /// A converter from `source` pictures to `out_width` by `out_height`
-    /// BGRA.
+    /// pixels of `layout`, on `threads`.
     ///
     /// # Errors
     ///
     /// [`ProviderError::Unsupported`] for a pixel format libswscale cannot
     /// read.
-    pub fn new(source: Source, out_width: u32, out_height: u32) -> Result<Self, ProviderError> {
+    pub fn new(
+        source: Source,
+        out_width: u32,
+        out_height: u32,
+        layout: Layout,
+        threads: Threads,
+    ) -> Result<Self, ProviderError> {
         let unsupported = || ProviderError::Unsupported;
         let to_int = |value: u32| i32::try_from(value).map_err(|_| unsupported());
         // libswscale asserts on a format it has no descriptor for, which a
@@ -144,13 +190,16 @@ impl Converter {
             (*context).flags = ffmpeg_next::ffi::SwsFlags::SWS_BILINEAR as u32;
             // Zero asks libswscale to pick the thread count from the CPUs
             // the process may run on.
-            (*context).threads = 0;
+            (*context).threads = match threads {
+                Threads::Cpus => 0,
+                Threads::One => 1,
+            };
             (*context).src_w = to_int(source.width)?;
             (*context).src_h = to_int(source.height)?;
             (*context).dst_w = to_int(out_width)?;
             (*context).dst_h = to_int(out_height)?;
             (*context).src_format = source.format;
-            (*context).dst_format = AVPixelFormat::AV_PIX_FMT_BGRA as i32;
+            (*context).dst_format = layout.format() as i32;
             (*context).src_range = i32::from(source.full_range);
             (*context).dst_range = 1;
             let mut context = context;
@@ -184,15 +233,26 @@ impl Converter {
                 source,
                 out_width,
                 out_height,
-                opaque_pass: flags & AV_PIX_FMT_FLAG_ALPHA != 0,
+                layout,
+                opaque_pass: layout == Layout::Bgra && flags & AV_PIX_FMT_FLAG_ALPHA != 0,
             })
         }
     }
 
-    /// Whether this converter fits `source` and the output size.
+    /// Whether this converter fits `source`, the output size and layout.
     #[must_use]
-    pub fn fits(&self, source: &Source, out_width: u32, out_height: u32) -> bool {
-        self.source == *source && self.out_width == out_width && self.out_height == out_height
+    pub fn fits(&self, source: &Source, out_width: u32, out_height: u32, layout: Layout) -> bool {
+        self.source == *source
+            && self.out_width == out_width
+            && self.out_height == out_height
+            && self.layout == layout
+    }
+
+    /// The threads libswscale converts on, as it reports them once set up.
+    #[cfg(test)]
+    pub(super) fn threads(&self) -> i32 {
+        // SAFETY: the context is initialised and owned by this converter.
+        unsafe { (*self.context).threads }
     }
 
     /// Converts `frame` into `dst` at `stride` bytes per row.
@@ -213,7 +273,7 @@ impl Converter {
         stride: usize,
     ) -> Result<(), ProviderError> {
         let rows = self.out_height as usize;
-        let row_bytes = self.out_width as usize * 4;
+        let row_bytes = self.out_width as usize * self.layout.bytes();
         if stride < row_bytes || dst.len() < stride * rows {
             return Err(ProviderError::OutputRejected(
                 "the slot is smaller than the converted picture".into(),
@@ -501,9 +561,10 @@ mod tests {
         // SAFETY: `picture` is a frame this test just made.
         let source = unsafe { source_of(&picture) };
         assert_eq!((source.width, source.height), (64, 32));
-        let mut converter = Converter::new(source, 32, 16).unwrap();
-        assert!(converter.fits(&source, 32, 16));
-        assert!(!converter.fits(&source, 64, 32));
+        let mut converter = Converter::new(source, 32, 16, Layout::Bgra, Threads::One).unwrap();
+        assert!(converter.fits(&source, 32, 16, Layout::Bgra));
+        assert!(!converter.fits(&source, 64, 32, Layout::Bgra));
+        assert!(!converter.fits(&source, 32, 16, Layout::Rgb48));
         let stride = 32 * 4 + 64;
         let mut out = vec![7_u8; stride * 16];
         // SAFETY: `picture` is the frame `converter` was made for.
@@ -534,7 +595,7 @@ mod tests {
         }
         // SAFETY: `picture` is a frame this test just made.
         let source = unsafe { source_of(&picture) };
-        let mut converter = Converter::new(source, 8, 4).unwrap();
+        let mut converter = Converter::new(source, 8, 4, Layout::Bgra, Threads::One).unwrap();
         let mut out = vec![0_u8; 8 * 4 * 4];
         // SAFETY: `picture` is the frame `converter` was made for.
         unsafe { converter.convert(picture.as_ptr(), &mut out, 32) }.unwrap();
@@ -547,7 +608,7 @@ mod tests {
         let picture = grey_yuv(16, 16);
         // SAFETY: `picture` is a frame this test just made.
         let source = unsafe { source_of(&picture) };
-        let mut converter = Converter::new(source, 16, 16).unwrap();
+        let mut converter = Converter::new(source, 16, 16, Layout::Bgra, Threads::One).unwrap();
         let mut small = vec![0_u8; 100];
         // SAFETY: `picture` is the frame `converter` was made for.
         let refused = unsafe { converter.convert(picture.as_ptr(), &mut small, 64) };
@@ -561,7 +622,7 @@ mod tests {
             ..source
         };
         assert!(matches!(
-            Converter::new(bogus, 16, 16),
+            Converter::new(bogus, 16, 16, Layout::Bgra, Threads::One),
             Err(ProviderError::Unsupported)
         ));
         let huge = Source {
@@ -569,9 +630,33 @@ mod tests {
             ..source
         };
         assert!(matches!(
-            Converter::new(huge, 16, 16),
+            Converter::new(huge, 16, 16, Layout::Bgra, Threads::One),
             Err(ProviderError::Unsupported)
         ));
+    }
+
+    #[test]
+    fn a_picture_converts_to_sixteen_bit_rgb_without_touching_padding() {
+        let picture = grey_yuv(8, 4);
+        // SAFETY: `picture` is a frame this test just made.
+        let source = unsafe { source_of(&picture) };
+        let mut converter = Converter::new(source, 8, 4, Layout::Rgb48, Threads::One).unwrap();
+        let stride = 8 * 6 + 4;
+        let mut out = vec![9_u8; stride * 4];
+        // SAFETY: `picture` is the frame `converter` was made for.
+        unsafe { converter.convert(picture.as_ptr(), &mut out, stride) }.unwrap();
+        for row in out.chunks(stride) {
+            let channels: Vec<u16> = row[..48]
+                .chunks(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            assert!(
+                channels
+                    .iter()
+                    .all(|value| (25_000..40_000).contains(value))
+            );
+            assert_eq!(&row[48..], &[9; 4]);
+        }
     }
 
     fn tone_frame(

@@ -246,13 +246,35 @@ fn a_backend_this_build_lacks_fails_the_start_naming_it() {
 }
 
 #[test]
-fn speed_changes_the_synthetic_backend_refuses_end_the_stream_loudly() {
+fn a_playback_rate_speeds_the_clock_and_a_rate_out_of_range_is_clamped() {
     let session = MediaSession::start(&spec(), &source(CLIP), caps(false), None).unwrap();
-    session.set_rate(1500).unwrap();
+    assert_eq!(session.set_playback_rate(2000).unwrap(), 2000);
+    assert_eq!(session.rate_milli(), 2000);
+    session.play().unwrap();
+    let (start, began) = (session.clock_us(), Instant::now());
+    std::thread::sleep(Duration::from_millis(300));
+    let advanced = session.clock_us() - start;
+    let wall = i64::try_from(began.elapsed().as_micros()).unwrap();
+    assert!(
+        (advanced - 2 * wall).abs() < 60_000,
+        "{advanced} us of media in {wall} us"
+    );
+    assert_eq!(session.set_playback_rate(10_000).unwrap(), 4000);
+    assert_eq!(session.set_playback_rate(1).unwrap(), 250);
+    assert!(session.error().is_none(), "{:?}", session.error());
+}
+
+#[test]
+fn a_raw_rate_outside_the_protocol_range_ends_the_worker() {
+    let session = MediaSession::start(&spec(), &source(CLIP), caps(false), None).unwrap();
+    session.set_rate(8000).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     while session.error().is_none() {
-        assert!(Instant::now() < until, "the refusal never arrived");
+        assert!(
+            Instant::now() < until,
+            "the violation never ended the stream"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(session.error(), Some(ProviderError::Unsupported));
+    assert_eq!(session.error(), Some(ProviderError::WorkerGone));
 }
