@@ -8,10 +8,13 @@
 use std::collections::BTreeMap;
 
 use lt_core::book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, SelectMode};
+use lt_core::reading::PageEndAction;
 use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
+use lt_core::slideshow::{MAX_INTERVAL_SECS, MIN_INTERVAL_SECS};
+use lt_core::strip::StripOrientation;
 use serde_json::{Map, Value};
 
-use crate::native::SliderSettings;
+use crate::native::{SlideShowSettings, SliderSettings, StripSettings};
 
 use super::props;
 use super::report::{Report, Why};
@@ -195,6 +198,68 @@ impl StagedSettings {
             },
             is_linked_film_strip: self
                 .flag(&at("IsSliderLinkedFilmStrip"), default.is_linked_film_strip),
+        }
+    }
+
+    /// Continuous strip / panorama settings mapped from NeeView's `Book` section.
+    ///
+    /// Maps `Book.IsPanorama`, `Book.Orientation`, and non-negative `Book.FrameSpace`
+    /// (clamped to `0..=256` px; negative sentinel values map to `0.0`).
+    #[must_use]
+    pub fn strip(&self) -> StripSettings {
+        let default = StripSettings::default();
+        let gap = self
+            .values
+            .get("Book.FrameSpace")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map_or(default.gap, |value| value.clamp(0.0, 256.0));
+        StripSettings {
+            is_panorama: self.flag("Book.IsPanorama", default.is_panorama),
+            orientation: match self.name("Book.Orientation") {
+                Some("Horizontal") => StripOrientation::Horizontal,
+                Some("Vertical") => StripOrientation::Vertical,
+                _ => default.orientation,
+            },
+            gap,
+        }
+    }
+
+    /// Slideshow settings mapped from NeeView's `SlideShow` section.
+    ///
+    /// `SlideShowInterval` is clamped to `[MIN_INTERVAL_SECS, MAX_INTERVAL_SECS]`
+    /// when finite; `PageEndAction` follows NeeView's spelling; `TimerResetGesture`
+    /// maps `None` to `pause_on_interaction = false` and `InputAction`/`MouseMove`
+    /// to `true`.
+    #[must_use]
+    pub fn slide_show(&self) -> SlideShowSettings {
+        let default = SlideShowSettings::default();
+        let interval_secs = self
+            .values
+            .get("SlideShow.SlideShowInterval")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map_or(default.interval_secs, |value| {
+                value.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS)
+            });
+        let page_end_action = match self.name("SlideShow.PageEndAction") {
+            Some("None") => PageEndAction::None,
+            Some("NextBook") => PageEndAction::NextBook,
+            Some("Loop") => PageEndAction::Loop,
+            Some("SeamlessLoop") => PageEndAction::SeamlessLoop,
+            Some("Dialog") => PageEndAction::Dialog,
+            _ => default.page_end_action,
+        };
+        let pause_on_interaction = match self.name("SlideShow.TimerResetGesture") {
+            Some("None") => false,
+            Some("InputAction" | "MouseMove") => true,
+            _ => default.pause_on_interaction,
+        };
+        SlideShowSettings {
+            interval_secs,
+            page_end_action,
+            direction: default.direction,
+            pause_on_interaction,
         }
     }
 

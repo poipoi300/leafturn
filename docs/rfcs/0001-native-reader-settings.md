@@ -24,6 +24,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 | `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
+| `SlideShow` | Slideshow interval, boundary action, direction and interaction pause | `neeview-46.3-slide-show-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -361,3 +362,13 @@ written to the library, and memory already saved still resumes books. A change
 in the settings window applies at once and drops reports still waiting. The
 settings window offers it under opening books. The file still never holds the
 page a book was left on; that belongs to the library.
+
+[#169](https://github.com/poipoi300/leafturn/issues/169) adds three optional
+setting groups specified in [RFC 0169](0169-strip-overlap-slideshow.md):
+continuous strip layout keys under `Book` (`IsPanorama`, `Orientation`,
+`StripGap`), the N-type scroll overlap cue toggle under `View`
+(`ShowScrollOverlapCue`, default `true`), and the `SlideShow` table
+(`SlideShowInterval` in `0.5..=3600.0`, `PageEndAction`, `Direction`,
+`PauseOnInteraction`). Per-book `spread.shift` overrides are not stored in
+`settings.toml`; they persist in the library database alongside each book's
+reading state.

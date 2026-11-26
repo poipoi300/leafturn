@@ -9,6 +9,8 @@ use lt_core::{
     notice::ShowMessageStyle,
     reading::PageEndAction,
     slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction},
+    slideshow::{DEFAULT_INTERVAL_SECS, SlideshowConfig, SlideshowDirection},
+    strip::{DEFAULT_GAP, StripOrientation},
     view_transform::TransformPreferences,
 };
 use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
@@ -48,6 +50,76 @@ pub struct NativeSettings {
     pub film_strip: FilmStripSettings,
     /// Whether the page slider is shown and how it behaves.
     pub slider: SliderSettings,
+    /// Continuous strip / panorama reading settings (`[Book]`).
+    pub strip: StripSettings,
+    /// `View.ShowScrollOverlapCue`: show a brief visual overlap band cue after
+    /// an N-type smart-scroll step.
+    pub scroll_overlap_cue: bool,
+    /// Slideshow playback settings (`[SlideShow]`).
+    pub slide_show: SlideShowSettings,
+}
+
+/// Continuous strip / panorama settings stored under `[Book]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StripSettings {
+    /// `Book.IsPanorama`: whether books open in continuous strip / panorama mode.
+    pub is_panorama: bool,
+    /// `Book.Orientation`: primary layout axis (`Horizontal` or `Vertical`).
+    pub orientation: StripOrientation,
+    /// `Book.StripGap`: inter-page gap in logical pixels, from 0 to 256.
+    pub gap: f64,
+}
+
+impl Default for StripSettings {
+    fn default() -> Self {
+        Self {
+            is_panorama: false,
+            orientation: StripOrientation::Horizontal,
+            gap: DEFAULT_GAP,
+        }
+    }
+}
+
+/// Slideshow playback settings stored under `[SlideShow]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlideShowSettings {
+    /// `SlideShow.SlideShowInterval`: seconds between automatic advances (`0.5..=3600.0`).
+    pub interval_secs: f64,
+    /// `SlideShow.PageEndAction`: boundary behaviour during slideshow playback.
+    pub page_end_action: PageEndAction,
+    /// `SlideShow.Direction`: forward or backward automatic advancement.
+    pub direction: SlideshowDirection,
+    /// `SlideShow.PauseOnInteraction`: pause playback on manual user navigation.
+    pub pause_on_interaction: bool,
+}
+
+impl Default for SlideShowSettings {
+    /// NeeView 46.3's `SlideShowConfig` defaults (`5.0` s, `Loop`) plus
+    /// Leafturn's forward direction and pause-on-interaction defaults.
+    fn default() -> Self {
+        Self {
+            interval_secs: DEFAULT_INTERVAL_SECS,
+            page_end_action: PageEndAction::Loop,
+            direction: SlideshowDirection::Forward,
+            pause_on_interaction: true,
+        }
+    }
+}
+
+impl SlideShowSettings {
+    /// Converts persisted settings into the pure [`SlideshowConfig`] model.
+    #[must_use]
+    pub const fn to_config(self) -> SlideshowConfig {
+        SlideshowConfig {
+            interval_secs: self.interval_secs,
+            loop_playback: matches!(
+                self.page_end_action,
+                PageEndAction::Loop | PageEndAction::SeamlessLoop
+            ),
+            direction: self.direction,
+            pause_on_interaction: self.pause_on_interaction,
+        }
+    }
 }
 
 /// NeeView's `Config.Slider`, narrowed to what the reader honours.
@@ -136,6 +208,9 @@ impl Default for NativeSettings {
             history: HistorySettings::default(),
             film_strip: FilmStripSettings::default(),
             slider: SliderSettings::default(),
+            strip: StripSettings::default(),
+            scroll_overlap_cue: true,
+            slide_show: SlideShowSettings::default(),
         }
     }
 }

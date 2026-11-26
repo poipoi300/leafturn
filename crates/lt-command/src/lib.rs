@@ -12,6 +12,7 @@ pub use legacy::{
     ScriptEvent, ScriptReference, resolve_neeview,
 };
 pub use lt_core::stretch::StretchMode as Stretch;
+pub use lt_core::strip::StripOrientation;
 pub use parameter::{
     Argument, ArgumentError, ArgumentKind, Background, Direction, LineBreakStop, ParameterSchema,
     ScrollPage, ScrollPattern, ToggleMode,

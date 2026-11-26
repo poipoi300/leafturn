@@ -264,6 +264,17 @@ answered, so the library has the position when the wait ends. It then writes
 the reading memory to the library and quits. The quit hook
 that flushes the library stays, for a window closed by its title bar.
 
+[#169](https://github.com/poipoi300/leafturn/issues/169) adds continuous strip
+(panorama) mode, per-book spread alignment shifting, and slideshow playback
+commands: `view.strip.toggle` (`ToggleIsPanorama`),
+`view.strip.orientation.toggle` (`TogglePageOrientation`),
+`view.strip.orientation.set` (`SetPageOrientationHorizontal`,
+`SetPageOrientationVertical`), `spread.shift`
+(`ToggleIsSupportedSingleFirstPage`), `slideshow.toggle` (`ToggleSlideShow`),
+`slideshow.play` and `slideshow.pause`. `ToggleSlideShow` keeps NeeView's `F5`
+metadata for replay but drops `F5` from Leafturn's presets because
+`book.reload` owns `F5`. See [RFC 0169](0169-strip-overlap-slideshow.md).
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -322,3 +333,10 @@ that flushes the library stays, for a window closed by its title bar.
 | `panel.filmstrip.toggle` | `ToggleVisibleFilmStrip` |
 | `panel.filmstrip.hide-toggle` | `ToggleHideFilmStrip` |
 | `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite`, `SetBackgroundAuto` |
+| `view.strip.toggle` | `ToggleIsPanorama` |
+| `view.strip.orientation.toggle` | `TogglePageOrientation` |
+| `view.strip.orientation.set` | `SetPageOrientationHorizontal`, `SetPageOrientationVertical` |
+| `spread.shift` | `ToggleIsSupportedSingleFirstPage` |
+| `slideshow.toggle` | `ToggleSlideShow` |
+| `slideshow.play` | Leafturn |
+| `slideshow.pause` | Leafturn |

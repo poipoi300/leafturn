@@ -6,12 +6,17 @@ use lt_core::notice::ShowMessageStyle;
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::reading::PageEndAction;
 use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
+use lt_core::slideshow::{MAX_INTERVAL_SECS, MIN_INTERVAL_SECS, SlideshowDirection};
+use lt_core::strip::StripOrientation;
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
 use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
-use super::{FilmStripSettings, HistorySettings, NativeSettings, SliderSettings};
+use super::{
+    FilmStripSettings, HistorySettings, NativeSettings, SlideShowSettings, SliderSettings,
+    StripSettings,
+};
 use crate::neeview::schema::Schema;
 
 const VERSION: i64 = 1;
@@ -41,8 +46,10 @@ const THUMBNAIL_SIZE: &str = "ThumbnailSize";
 const IMAGE_WIDTH: &str = "ImageWidth";
 const SLIDER: &str = "Slider";
 const SLIDER_SOURCE: &str = "neeview-46.3-slider-config";
+const SLIDE_SHOW: &str = "SlideShow";
+const SLIDE_SHOW_SOURCE: &str = "neeview-46.3-slide-show-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 12] = [
+pub(super) const TABLES: [&str; 13] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -55,6 +62,7 @@ pub(super) const TABLES: [&str; 12] = [
     HISTORY,
     FILM_STRIP,
     SLIDER,
+    SLIDE_SHOW,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
@@ -157,6 +165,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     );
     let slider: SliderValues =
         read_table(document.remove(SLIDER), SLIDER, SLIDER_SOURCE, &mut issues);
+    let slide_show: SlideShowValues = read_table(
+        document.remove(SLIDE_SHOW),
+        SLIDE_SHOW,
+        SLIDE_SHOW_SOURCE,
+        &mut issues,
+    );
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -165,7 +179,10 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
             issues.push(issue);
         }
     }
-    if let Err(issue) = validate_view(view.0) {
+    if let Err(issue) = validate_book_config(&book) {
+        issues.push(issue);
+    }
+    if let Err(issue) = validate_view(view.transforms.0) {
         issues.push(issue);
     }
     if let Err(issue) = validate_background(&background) {
@@ -177,6 +194,9 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     if let Err(issue) = validate_slider(&slider) {
         issues.push(issue);
     }
+    if let Err(issue) = validate_slide_show(&slide_show) {
+        issues.push(issue);
+    }
     if !issues.is_empty() {
         return Err(DecodeError::Validation(issues));
     }
@@ -185,7 +205,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         default_book: default.0,
         book_policy: policy.0,
         page_end_action: book.page_end_action,
-        view_transforms: view.0,
+        view_transforms: view.transforms.0,
         theme: theme.theme_type,
         background: background.background_type,
         canvas: background.canvas(),
@@ -198,12 +218,17 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
             image_width: film_strip.image_width,
         },
         slider: slider.settings(),
+        strip: book.strip(),
+        scroll_overlap_cue: view.show_scroll_overlap_cue,
+        slide_show: slide_show.settings(),
     })
 }
 
 pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_book(CURRENT, &settings.current_book)?;
     validate_book(DEFAULT, &settings.default_book)?;
+    let book_config = BookConfigValues::of(settings);
+    validate_book_config(&book_config)?;
     validate_view(settings.view_transforms)?;
     let background = BackgroundValues::of(settings);
     validate_background(&background)?;
@@ -213,6 +238,8 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_film_strip(&film_strip)?;
     let slider = SliderValues::of(settings);
     validate_slider(&slider)?;
+    let slide_show = SlideShowValues::of(settings);
+    validate_slide_show(&slide_show)?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
         (
@@ -238,19 +265,11 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
         ),
         (
             BOOK.into(),
-            Value::Table(write_table(
-                BookConfigValues {
-                    page_end_action: settings.page_end_action,
-                },
-                BOOK_CONFIG_SOURCE,
-            )?),
+            Value::Table(write_table(book_config, BOOK_CONFIG_SOURCE)?),
         ),
         (
             VIEW.into(),
-            Value::Table(write_table(
-                ViewValues(settings.view_transforms),
-                VIEW_SOURCE,
-            )?),
+            Value::Table(write_table(ViewValues::of(settings), VIEW_SOURCE)?),
         ),
         (
             THEME.into(),
@@ -300,6 +319,10 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             SLIDER.into(),
             Value::Table(write_table(slider, SLIDER_SOURCE)?),
         ),
+        (
+            SLIDE_SHOW.into(),
+            Value::Table(write_table(slide_show, SLIDE_SHOW_SOURCE)?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -311,10 +334,8 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         CURRENT => Table::try_from(BookValues(settings.current_book.clone())),
         DEFAULT => Table::try_from(BookValues(settings.default_book.clone())),
         POLICY => Table::try_from(PolicyValues(settings.book_policy.clone())),
-        BOOK => Table::try_from(BookConfigValues {
-            page_end_action: settings.page_end_action,
-        }),
-        VIEW => Table::try_from(ViewValues(settings.view_transforms)),
+        BOOK => Table::try_from(BookConfigValues::of(settings)),
+        VIEW => Table::try_from(ViewValues::of(settings)),
         THEME => Table::try_from(ThemeValues {
             theme_type: settings.theme,
         }),
@@ -332,6 +353,7 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
             image_width: settings.film_strip.image_width,
         }),
         SLIDER => Table::try_from(SliderValues::of(settings)),
+        SLIDE_SHOW => Table::try_from(SlideShowValues::of(settings)),
         _ => return None,
     };
     Some(full.expect("native settings serialize to a TOML table"))
@@ -372,12 +394,15 @@ pub(super) fn assign(
         }
         BOOK => {
             let book: BookConfigValues = full.try_into().map_err(invalid)?;
+            validate_book_config(&book)?;
             settings.page_end_action = book.page_end_action;
+            settings.strip = book.strip();
         }
         VIEW => {
-            let ViewValues(view) = full.try_into().map_err(invalid)?;
-            validate_view(view)?;
-            settings.view_transforms = view;
+            let view: ViewValues = full.try_into().map_err(invalid)?;
+            validate_view(view.transforms.0)?;
+            settings.view_transforms = view.transforms.0;
+            settings.scroll_overlap_cue = view.show_scroll_overlap_cue;
         }
         THEME => {
             let theme: ThemeValues = full.try_into().map_err(invalid)?;
@@ -406,6 +431,11 @@ pub(super) fn assign(
             let slider: SliderValues = full.try_into().map_err(invalid)?;
             validate_slider(&slider)?;
             settings.slider = slider.settings();
+        }
+        SLIDE_SHOW => {
+            let slide_show: SlideShowValues = full.try_into().map_err(invalid)?;
+            validate_slide_show(&slide_show)?;
+            settings.slide_show = slide_show.settings();
         }
         _ => {
             let history: HistoryValues = full.try_into().map_err(invalid)?;
@@ -471,6 +501,30 @@ fn validate_slider(values: &SliderValues) -> Result<(), SettingIssue> {
     Err(SettingIssue::InvalidValue {
         table: SLIDER,
         reason: "Thickness must be between 15 and 50".into(),
+    })
+}
+
+fn validate_book_config(values: &BookConfigValues) -> Result<(), SettingIssue> {
+    if values.strip_gap.is_finite() && (0.0..=256.0).contains(&values.strip_gap) {
+        return Ok(());
+    }
+    Err(SettingIssue::InvalidValue {
+        table: BOOK,
+        reason: "StripGap must be finite and between 0 and 256".into(),
+    })
+}
+
+fn validate_slide_show(values: &SlideShowValues) -> Result<(), SettingIssue> {
+    if values.interval_secs.is_finite()
+        && (MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&values.interval_secs)
+    {
+        return Ok(());
+    }
+    Err(SettingIssue::InvalidValue {
+        table: SLIDE_SHOW,
+        reason: format!(
+            "SlideShowInterval must be finite and between {MIN_INTERVAL_SECS} and {MAX_INTERVAL_SECS}"
+        ),
     })
 }
 
@@ -704,7 +758,30 @@ enum SelectModeDef {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
-struct ViewValues(#[serde(with = "TransformPreferencesDef")] TransformPreferences);
+struct TransformValues(#[serde(with = "TransformPreferencesDef")] TransformPreferences);
+
+#[derive(Serialize, Deserialize)]
+struct ViewValues {
+    #[serde(flatten)]
+    transforms: TransformValues,
+    #[serde(rename = "ShowScrollOverlapCue")]
+    show_scroll_overlap_cue: bool,
+}
+
+impl ViewValues {
+    fn of(settings: &NativeSettings) -> Self {
+        Self {
+            transforms: TransformValues(settings.view_transforms),
+            show_scroll_overlap_cue: settings.scroll_overlap_cue,
+        }
+    }
+}
+
+impl Default for ViewValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "TransformPreferences")]
@@ -813,10 +890,95 @@ enum AutoRotatePolicyDef {
 }
 
 /// The `BookConfig` values the reader acts on.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct BookConfigValues {
     #[serde(rename = "PageEndAction", with = "PageEndActionDef")]
     page_end_action: PageEndAction,
+    #[serde(rename = "IsPanorama")]
+    is_panorama: bool,
+    #[serde(rename = "Orientation", with = "StripOrientationDef")]
+    orientation: StripOrientation,
+    #[serde(rename = "StripGap")]
+    strip_gap: f64,
+}
+
+impl BookConfigValues {
+    fn of(settings: &NativeSettings) -> Self {
+        Self {
+            page_end_action: settings.page_end_action,
+            is_panorama: settings.strip.is_panorama,
+            orientation: settings.strip.orientation,
+            strip_gap: settings.strip.gap,
+        }
+    }
+
+    fn strip(&self) -> StripSettings {
+        StripSettings {
+            is_panorama: self.is_panorama,
+            orientation: self.orientation,
+            gap: self.strip_gap,
+        }
+    }
+}
+
+impl Default for BookConfigValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "StripOrientation")]
+enum StripOrientationDef {
+    Horizontal,
+    Vertical,
+}
+
+/// The `SlideShowConfig` values the reader acts on.
+#[derive(Serialize, Deserialize)]
+struct SlideShowValues {
+    #[serde(rename = "SlideShowInterval")]
+    interval_secs: f64,
+    #[serde(rename = "PageEndAction", with = "PageEndActionDef")]
+    page_end_action: PageEndAction,
+    #[serde(rename = "Direction", with = "SlideshowDirectionDef")]
+    direction: SlideshowDirection,
+    #[serde(rename = "PauseOnInteraction")]
+    pause_on_interaction: bool,
+}
+
+impl SlideShowValues {
+    fn of(settings: &NativeSettings) -> Self {
+        let slide = settings.slide_show;
+        Self {
+            interval_secs: slide.interval_secs,
+            page_end_action: slide.page_end_action,
+            direction: slide.direction,
+            pause_on_interaction: slide.pause_on_interaction,
+        }
+    }
+
+    fn settings(&self) -> SlideShowSettings {
+        SlideShowSettings {
+            interval_secs: self.interval_secs,
+            page_end_action: self.page_end_action,
+            direction: self.direction,
+            pause_on_interaction: self.pause_on_interaction,
+        }
+    }
+}
+
+impl Default for SlideShowValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SlideshowDirection")]
+enum SlideshowDirectionDef {
+    Forward,
+    Backward,
 }
 
 #[derive(Serialize, Deserialize)]

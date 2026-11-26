@@ -1,6 +1,9 @@
 //! A reader snapshot used by the registry's pure availability and checked queries.
 
-use lt_core::book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder};
+use lt_core::{
+    book_setting::{BookSetting, PageMode, PageSortMode, ReadOrder},
+    strip::StripOrientation,
+};
 
 use crate::{Argument, Background, Stretch, ToggleMode};
 
@@ -68,6 +71,12 @@ pub struct BookState {
     pub flipped_horizontal: bool,
     /// The page is flipped vertically.
     pub flipped_vertical: bool,
+    /// Continuous strip / panorama reading mode is active.
+    pub strip_mode: bool,
+    /// Primary layout axis for continuous strip mode.
+    pub strip_orientation: StripOrientation,
+    /// Slideshow playback is currently running.
+    pub slideshow_playing: bool,
 }
 
 /// State that is meaningful only while a reader window exists.
@@ -300,6 +309,14 @@ pub enum Checked {
     HideFilmstrip,
     /// Canvas color matches the argument supplied to the action.
     Background,
+    /// Continuous strip / panorama reading mode is active.
+    StripMode,
+    /// Strip orientation matches the argument supplied to the action.
+    StripOrientation,
+    /// Spread alignment is shifted (single first page).
+    SpreadShift,
+    /// Slideshow playback is currently active.
+    Slideshow,
 }
 
 impl Checked {
@@ -338,6 +355,15 @@ impl Checked {
                 };
                 window?.background == Some(color)
             }
+            Self::StripMode => book?.strip_mode,
+            Self::StripOrientation => {
+                let Some(Argument::StripOrientation(orientation)) = argument else {
+                    return None;
+                };
+                book?.strip_orientation == orientation
+            }
+            Self::SpreadShift => book?.settings.single_first_page,
+            Self::Slideshow => book?.slideshow_playing,
         })
     }
 }

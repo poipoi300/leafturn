@@ -498,6 +498,17 @@ const MOVEMENT: &[Choice] = &[
     choice("Snap", "Snap back"),
 ];
 const PAGE_MOVE: &[Choice] = &[choice("Scroll", "Slide"), choice("Fade", "Fade")];
+const STRIP_ORIENTATION: &[Choice] = &[
+    choice("Horizontal", "Horizontal panorama"),
+    choice("Vertical", "Vertical webtoon"),
+];
+const SLIDESHOW_END: &[Choice] = &[
+    choice("None", "Stop at end"),
+    choice("Loop", "Loop"),
+    choice("SeamlessLoop", "Seamless loop"),
+];
+const SLIDESHOW_DIRECTION: &[Choice] =
+    &[choice("Forward", "Forward"), choice("Backward", "Backward")];
 const LOADING_STYLE: &[Choice] = &[
     choice("None", "Never"),
     choice("Normal", "Message"),
@@ -902,6 +913,72 @@ static SETTINGS: &[Setting] = &[
         }),
     ),
     setting(
+        Page::View,
+        "Book.IsPanorama",
+        "Continuous strip mode",
+        "Lay pages out in one scrolling strip instead of separate frames.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "Book.Orientation",
+        "Strip orientation",
+        "Direction in which pages flow in continuous strip mode.",
+        Control::Choice(STRIP_ORIENTATION),
+    ),
+    leafturn(
+        Page::View,
+        "Book.StripGap",
+        "Strip page gap",
+        "Space placed between adjacent pages in continuous strip mode.",
+        Control::Number(Range {
+            min: 0.0,
+            max: 256.0,
+            step: 4.0,
+            unit: Unit::Pixels,
+        }),
+    ),
+    leafturn(
+        Page::View,
+        "View.ShowScrollOverlapCue",
+        "Smart-scroll overlap cue",
+        "Briefly highlight the retained overlap band after an N-type smart-scroll step.",
+        Control::Toggle,
+    ),
+    setting(
+        Page::View,
+        "SlideShow.SlideShowInterval",
+        "Slideshow interval",
+        "Time between automatic page advances during a slideshow.",
+        Control::Number(Range {
+            min: 0.5,
+            max: 3600.0,
+            step: 0.5,
+            unit: Unit::Seconds,
+        }),
+    ),
+    setting(
+        Page::View,
+        "SlideShow.PageEndAction",
+        "Slideshow at end of book",
+        "Whether slideshow playback loops or stops at the end of a book.",
+        Control::Choice(SLIDESHOW_END),
+    ),
+    leafturn(
+        Page::View,
+        "SlideShow.Direction",
+        "Slideshow direction",
+        "Direction in which automatic slideshow playback steps.",
+        Control::Choice(SLIDESHOW_DIRECTION),
+    ),
+    leafturn(
+        Page::View,
+        "SlideShow.PauseOnInteraction",
+        "Pause slideshow on input",
+        "Pause automatic playback when you manually navigate.",
+        Control::Toggle,
+    ),
+    setting(
         Page::Slider,
         "Slider.IsEnabled",
         "Show the page slider",
@@ -1050,10 +1127,14 @@ mod tests {
     }
 
     /// Catalogued settings with no NeeView 46.3 config path.
-    const LEAFTURN_ONLY: [&str; 3] = [
+    const LEAFTURN_ONLY: [&str; 7] = [
         "Background.AutoIntensity",
         "Background.BlackColor",
         "Background.WhiteColor",
+        "Book.StripGap",
+        "View.ShowScrollOverlapCue",
+        "SlideShow.Direction",
+        "SlideShow.PauseOnInteraction",
     ];
 
     #[test]

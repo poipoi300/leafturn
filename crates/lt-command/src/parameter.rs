@@ -1,7 +1,7 @@
 //! Typed parameters shared by bindings, replay and palette prompts.
 
 pub use lt_core::pan_zoom::{Direction, LineBreakStop, ScrollPattern};
-use lt_core::{book_setting::ReadOrder, stretch::StretchCycle};
+use lt_core::{book_setting::ReadOrder, stretch::StretchCycle, strip::StripOrientation};
 
 /// What a boolean command should do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +97,8 @@ pub enum Argument {
     },
     /// Canvas color.
     Background(Background),
+    /// Primary layout axis for continuous strip / panorama mode.
+    StripOrientation(StripOrientation),
 }
 
 macro_rules! argument_kinds {
@@ -145,6 +147,8 @@ argument_kinds! {
     Focus { .. },
     /// A canvas color.
     Background(_),
+    /// A strip orientation.
+    StripOrientation(_),
 }
 
 /// What an invocation accepts and supplies when a value is omitted.
