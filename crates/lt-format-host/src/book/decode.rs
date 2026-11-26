@@ -106,6 +106,8 @@ enum Input {
         source: Arc<FileSource>,
         session: Arc<Mutex<Box<dyn Session>>>,
         token: u64,
+        zip_fallback: Arc<OnceLock<Option<Arc<ZipIndex>>>>,
+        raw_name: Arc<[u8]>,
     },
     Folder {
         snapshot: Arc<FolderSnapshot>,
@@ -153,15 +155,21 @@ impl PageDecode {
                 session,
                 source,
                 provider,
+                zip_fallback,
             } => {
                 let PageEvidence::Member { size, .. } = page.locator.evidence else {
                     unreachable!("archive entry has member evidence");
+                };
+                let PageSelector::Member { ref raw_name, .. } = page.locator.selector else {
+                    unreachable!("archive entry has member selector");
                 };
                 (
                     Input::Archive {
                         source: Arc::clone(source),
                         session: Arc::clone(session),
                         token: page.member,
+                        zip_fallback: Arc::clone(zip_fallback),
+                        raw_name: Arc::clone(raw_name),
                     },
                     root.clone(),
                     Some(DecodeMember::Provider {
@@ -419,13 +427,28 @@ impl PageDecode {
                 }
                 result
             }
-            Input::Archive { session, token, .. } => {
+            Input::Archive {
+                source,
+                session,
+                token,
+                zip_fallback,
+                raw_name,
+            } => {
                 self.validate()?;
                 let mut session = session.lock().unwrap();
                 check_cancel(cancelled)?;
                 let cap = u32::try_from(self.size).expect("member size is bounded");
-                let bytes = session.read_member(*token, cap)?;
-                drop(session);
+                let bytes = match session.read_member(*token, cap) {
+                    Ok(bytes) => {
+                        drop(session);
+                        bytes
+                    }
+                    Err(ProviderError::Unsupported) => {
+                        drop(session);
+                        read_zip_fallback(source, zip_fallback, raw_name, cap, cancelled)?
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
             }
         })();
@@ -596,6 +619,82 @@ fn decode_image(
         scratch_bytes,
         regions,
     })
+}
+
+fn read_zip_fallback(
+    source: &FileSource,
+    zip_fallback: &OnceLock<Option<Arc<ZipIndex>>>,
+    raw_name: &[u8],
+    cap: u32,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, BookError> {
+    let target = std::str::from_utf8(raw_name).map_err(|_| ProviderError::Unsupported)?;
+    let Some(target) = normalize_member_path(target) else {
+        return Err(ProviderError::Unsupported.into());
+    };
+    let index = zip_fallback.get_or_init(|| {
+        ZipIndex::open(source.local(), lt_provider_zip::DEFAULT_INDEX_BUDGET)
+            .ok()
+            .map(Arc::new)
+    });
+    let Some(index) = index.as_ref() else {
+        return Err(ProviderError::Unsupported.into());
+    };
+    let ordinal = (0..index.len())
+        .find(|&ordinal| {
+            let Some(view) = index.get(ordinal) else {
+                return false;
+            };
+            std::str::from_utf8(view.entry.name)
+                .ok()
+                .and_then(normalize_member_path)
+                .is_some_and(|path| path == target)
+        })
+        .ok_or(ProviderError::Unsupported)?;
+    let size = index
+        .get(ordinal)
+        .expect("ordinal is within index")
+        .entry
+        .uncompressed_size;
+    if size > u64::from(cap) {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes).into());
+    }
+    let guarded = FlagSource {
+        inner: source.local(),
+        cancelled,
+    };
+    let mut reader = index.open_member(&guarded, ordinal)?;
+    let len = usize::try_from(size).expect("member size is bounded");
+    let mut bytes = vec![0; len];
+    for chunk in bytes.chunks_mut(ARCHIVE_CHUNK) {
+        check_cancel(cancelled)?;
+        reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
+    }
+    reader.read(&mut [0]).map_err(ZipError::from_member_io)?;
+    Ok(bytes)
+}
+
+fn normalize_member_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let replaced = raw.replace('\\', "/");
+    if replaced.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for segment in replaced.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => return None,
+            part => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
 }
 
 fn check_cancel(cancelled: &AtomicBool) -> Result<(), ProviderError> {
@@ -972,6 +1071,65 @@ mod tests {
         assert!(matches!(
             decode(),
             Err(BookError::Provider(ProviderError::Cancelled))
+        ));
+    }
+
+    #[test]
+    fn zip_fallback_normalizes_paths_and_rejects_non_zip_or_invalid_paths() {
+        assert_eq!(
+            normalize_member_path("./OEBPS\\img/page.png").as_deref(),
+            Some("OEBPS/img/page.png")
+        );
+        assert_eq!(normalize_member_path("../escape.png"), None);
+        assert_eq!(normalize_member_path("/abs.png"), None);
+        assert_eq!(normalize_member_path("a\0b.png"), None);
+        assert_eq!(normalize_member_path("./"), None);
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"not a zip").unwrap();
+        let source = FileSource::open_through(file.path(), None).unwrap();
+        let cache = OnceLock::new();
+        let flag = AtomicBool::new(false);
+        assert!(matches!(
+            read_zip_fallback(&source, &cache, b"page.png", 1024, &flag),
+            Err(BookError::Provider(ProviderError::Unsupported))
+        ));
+        assert!(matches!(
+            read_zip_fallback(&source, &cache, b"../bad.png", 1024, &flag),
+            Err(BookError::Provider(ProviderError::Unsupported))
+        ));
+        assert!(matches!(
+            read_zip_fallback(&source, &cache, &[0xff, 0xfe], 1024, &flag),
+            Err(BookError::Provider(ProviderError::Unsupported))
+        ));
+
+        // Real ZIP fallback: handles missing member, oversized cap, and valid member.
+        let zip_file = tempfile::NamedTempFile::new().unwrap();
+        let mut builder = lt_provider_zip::builder::ZipBuilder::new(zip_file.reopen().unwrap());
+        builder
+            .add(
+                lt_provider_zip::builder::MemberSpec::stored(b"OEBPS/img.png"),
+                b"0123456789",
+            )
+            .unwrap();
+        builder
+            .finish(b"", lt_provider_zip::builder::Zip64::Auto)
+            .unwrap();
+        let zip_source = FileSource::open_through(zip_file.path(), None).unwrap();
+        let zip_cache = OnceLock::new();
+        assert_eq!(
+            read_zip_fallback(&zip_source, &zip_cache, b"OEBPS/img.png", 64, &flag).unwrap(),
+            b"0123456789"
+        );
+        assert!(matches!(
+            read_zip_fallback(&zip_source, &zip_cache, b"OEBPS/img.png", 4, &flag),
+            Err(BookError::Provider(ProviderError::LimitExceeded(
+                Limit::OutputBytes
+            )))
+        ));
+        assert!(matches!(
+            read_zip_fallback(&zip_source, &zip_cache, b"OEBPS/missing.png", 64, &flag),
+            Err(BookError::Provider(ProviderError::Unsupported))
         ));
     }
 }

@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use encoding_rs::Encoding;
@@ -169,6 +169,17 @@ pub struct DecodedPage {
     pub regions: Option<RegionDecode>,
 }
 
+/// A chapter entry reported by a container's table of contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookChapter {
+    /// Display title of the chapter.
+    pub title: String,
+    /// Zero-based hierarchy depth (`0` for top-level chapters).
+    pub depth: u32,
+    /// Zero-based page index in entry order.
+    pub page_index: usize,
+}
+
 struct Page {
     member: u64,
     name: String,
@@ -181,6 +192,7 @@ enum Contents {
         session: Arc<Mutex<Box<dyn Session>>>,
         source: Arc<FileSource>,
         provider: Arc<str>,
+        zip_fallback: Arc<OnceLock<Option<Arc<ZipIndex>>>>,
     },
     Folder(Arc<FolderSnapshot>),
     Loose(Arc<FileSource>),
@@ -224,10 +236,12 @@ impl Contents {
                 session,
                 source,
                 provider,
+                zip_fallback,
             } => Self::Archive {
                 session: Arc::clone(session),
                 source: Arc::clone(source),
                 provider: Arc::clone(provider),
+                zip_fallback: Arc::clone(zip_fallback),
             },
             Self::Folder(snapshot) => Self::Folder(Arc::clone(snapshot)),
             Self::Loose(source) => Self::Loose(Arc::clone(source)),
@@ -299,6 +313,7 @@ pub struct Book {
     sorting: PageOrdering,
     order: PageOrder,
     direction: ReadOrder,
+    chapters: Vec<BookChapter>,
     anchor: Option<(PageLocator, Resolution<PageHandle>)>,
 }
 
@@ -388,6 +403,7 @@ impl Book {
                     session: Arc::new(Mutex::new(session)),
                     source: Arc::clone(&source),
                     provider: identity,
+                    zip_fallback: Arc::new(OnceLock::new()),
                 })
             },
         );
@@ -411,7 +427,7 @@ impl Book {
         else {
             return Self::from_zip(root, stills, contents);
         };
-        let pages = list_pages(
+        let listed = list_pages(
             &mut **session.lock().unwrap(),
             &stills,
             &FolderOptions::default().exclusions,
@@ -430,16 +446,15 @@ impl Book {
         if source.current_stamp()? != root.stamp {
             return Err(BookError::Changed);
         }
-        if pages.is_empty() {
+        if listed.pages.is_empty() {
             return Err(BookError::Empty);
         }
-        Ok(Self::from_parts(
-            root,
-            contents,
-            stills,
-            pages,
-            PageOrdering::Entry,
-        ))
+        let mut book = Self::from_parts(root, contents, stills, listed.pages, PageOrdering::Entry);
+        if let Some(direction) = listed.direction {
+            book.direction = direction;
+        }
+        book.chapters = listed.chapters;
+        Ok(book)
     }
 
     /// Opens a directory using the given scan and filtering policy.
@@ -548,6 +563,7 @@ impl Book {
             sorting,
             order,
             direction: ReadOrder::LeftToRight,
+            chapters: Vec::new(),
             anchor: None,
         }
     }
@@ -660,6 +676,18 @@ impl Book {
             sort_pages(&self.pages, &mut self.order, sorting);
         }
         self.sorting = sorting;
+    }
+
+    /// Current physical left/right reading direction.
+    #[must_use]
+    pub const fn direction(&self) -> ReadOrder {
+        self.direction
+    }
+
+    /// Chapter table-of-contents entries reported by the container, if any.
+    #[must_use]
+    pub fn chapters(&self) -> &[BookChapter] {
+        &self.chapters
     }
 
     /// Changes physical left/right navigation without reordering the book.
@@ -939,16 +967,28 @@ fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
     .then_with(|| compare_parts(left, right))
 }
 
+const EPUB_DIRECTION_HINT: &str = "lt:epub-direction";
+const EPUB_TOC_HINT: &str = "lt:epub-toc";
+
+struct ListedArchive {
+    pages: Vec<Page>,
+    direction: Option<ReadOrder>,
+    chapters: Vec<BookChapter>,
+}
+
 fn list_pages(
     archive: &mut dyn Session,
     stills: &Registry,
     exclusions: &RegexSet,
-) -> Result<Vec<Page>, ProviderError> {
+) -> Result<ListedArchive, ProviderError> {
     let mut cursor = 0;
     let mut entries = 0;
     let mut names = 0;
     let mut duplicates = HashMap::<Arc<[u8]>, u32>::new();
     let mut pages = Vec::new();
+    let mut file_to_page: Vec<Option<usize>> = Vec::new();
+    let mut direction = None;
+    let mut raw_chapters: Vec<(String, u32, usize)> = Vec::new();
     loop {
         let batch = archive
             .list(cursor, LIST_BATCH)?
@@ -972,6 +1012,25 @@ fn list_pages(
             let duplicate = *count;
             *count += 1;
             if entry.kind != EntryKind::File {
+                match entry.encoding_hint.as_deref() {
+                    Some(EPUB_DIRECTION_HINT) => match raw_name.as_ref() {
+                        b"rtl" => direction = Some(ReadOrder::RightToLeft),
+                        b"ltr" => direction = Some(ReadOrder::LeftToRight),
+                        _ => {}
+                    },
+                    Some(EPUB_TOC_HINT) => {
+                        if let Ok(title) = std::str::from_utf8(&raw_name)
+                            && let Some(target) = entry.size.and_then(|v| usize::try_from(v).ok())
+                        {
+                            let depth = entry
+                                .packed_size
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0);
+                            raw_chapters.push((title.to_owned(), depth, target));
+                        }
+                    }
+                    _ => {}
+                }
                 continue;
             }
             let encoding = entry
@@ -982,12 +1041,14 @@ fn list_pages(
             let name = encoding.decode_without_bom_handling(&raw_name).0;
             let name = name.trim_end();
             if !archive_image(stills, exclusions, name) {
+                file_to_page.push(None);
                 continue;
             }
             names += name.len();
             if names > NAME_BYTES {
                 return Err(ProviderError::LimitExceeded(Limit::Memory));
             }
+            file_to_page.push(Some(pages.len()));
             pages.push(Page {
                 member: entry.token,
                 name: name.into(),
@@ -1004,7 +1065,24 @@ fn list_pages(
             });
         }
         let Some(next) = batch.next else {
-            return Ok(pages);
+            let chapters = raw_chapters
+                .into_iter()
+                .filter_map(|(title, depth, target)| {
+                    let mapped = file_to_page
+                        .get(target..)
+                        .and_then(|tail| tail.iter().copied().flatten().next())?;
+                    Some(BookChapter {
+                        title,
+                        depth,
+                        page_index: mapped,
+                    })
+                })
+                .collect();
+            return Ok(ListedArchive {
+                pages,
+                direction,
+                chapters,
+            });
         };
         cursor = next;
     }
