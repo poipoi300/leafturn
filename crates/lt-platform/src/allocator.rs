@@ -99,6 +99,7 @@ mod tests {
             scope.spawn(move || {
                 let _ = rx.recv();
             });
+            assert!(!set_threshold());
             assert!(!fix_mmap_threshold());
             drop(tx);
         });

@@ -20,27 +20,33 @@ fn main() {
         return;
     }
     let exact = args.iter().any(|arg| arg == "--exact");
+    let matches_pattern = |pattern: &str| {
+        if exact {
+            pattern == TEST_NAME
+        } else {
+            TEST_NAME.contains(pattern)
+        }
+    };
     let mut filters = Vec::new();
+    let mut skipped = false;
     let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
-        if matches!(
+        if arg == "--skip" {
+            if let Some(pattern) = iter.next() {
+                skipped |= matches_pattern(pattern);
+            }
+        } else if let Some(pattern) = arg.strip_prefix("--skip=") {
+            skipped |= matches_pattern(pattern);
+        } else if matches!(
             arg,
-            "--format" | "--color" | "--logfile" | "--test-threads" | "--skip" | "--report-time"
+            "--format" | "--color" | "--logfile" | "--test-threads" | "--shuffle-seed" | "-Z"
         ) {
             let _ = iter.next();
         } else if !arg.starts_with('-') {
             filters.push(arg);
         }
     }
-    if !filters.is_empty()
-        && !filters.iter().any(|filter| {
-            if exact {
-                *filter == TEST_NAME
-            } else {
-                TEST_NAME.contains(filter)
-            }
-        })
-    {
+    if skipped || (!filters.is_empty() && !filters.into_iter().any(matches_pattern)) {
         return;
     }
     run();
