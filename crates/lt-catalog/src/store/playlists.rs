@@ -57,6 +57,10 @@ impl EntryId {
     pub const fn get(self) -> i64 {
         self.0
     }
+
+    pub(crate) const fn new(id: i64) -> Self {
+        Self(id)
+    }
 }
 
 /// A playlist and how many entries it holds.

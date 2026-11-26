@@ -224,6 +224,24 @@ been deleted since, and closes the gaps the deletions leave. A source counts
 as seen while a batch of it stands, so a source whose imports changed
 nothing is not seen.
 
+### Search
+
+One query searches history, bookmark places, bookmark folders, quick access,
+folder settings, playlists and playlist entries, or the kinds it names. Its
+text splits into words at white space, and a record matches when every word
+occurs in its title or its detail, ignoring case, with `\` and `/` matching
+each other. A title is the record's own name or its place's file name; a
+playlist's is its file name without the extension. A detail is the place's
+path, the folders that hold a folder, or a playlist's file name. Results
+rank by how well the title matches: it is the query, starts with it,
+contains it, contains every word, or some word occurs only in the detail.
+Equal matches rank by kind in the order above, then most recent first, by a
+history book's last access or the time a bookmark place was made, then by
+title ignoring case and as written, then by row, so the same query over the
+same library lists the same results in the same order. A query with no words
+finds nothing, and a folder whose parents loop or are missing fails the
+search as corruption.
+
 ## Reading memory
 
 The version 1 row payload stores book settings, optional shuffle state and

@@ -1,5 +1,6 @@
 //! Durable book locators, the library schema, its single writer and migrations,
-//! and NeeView playlists. May use lt-core, lt-json and database crates.
+//! NeeView playlists and library search. May use lt-core, lt-json and database
+//! crates.
 
 pub mod journal;
 pub mod library;

@@ -9,6 +9,7 @@ mod import;
 mod locations;
 mod playlists;
 mod schema;
+mod search;
 mod trees;
 
 pub use folders::FolderConfigEntry;
@@ -19,6 +20,7 @@ pub use playlists::{
     PlaylistSummary,
 };
 pub use schema::SCHEMA_VERSION;
+pub use search::{MatchQuality, SearchHit, SearchKind, SearchQuery, SearchResult};
 pub use trees::{
     BookmarkNode, BookmarkNodeId, BookmarkNodeKind, QuickAccessNode, QuickAccessNodeId,
     QuickAccessNodeKind,

@@ -20,6 +20,10 @@ impl BookmarkNodeId {
     pub const fn get(self) -> i64 {
         self.0
     }
+
+    pub(crate) const fn new(id: i64) -> Self {
+        Self(id)
+    }
 }
 
 /// A quick-access tree node's catalog identity.
@@ -31,6 +35,10 @@ impl QuickAccessNodeId {
     #[must_use]
     pub const fn get(self) -> i64 {
         self.0
+    }
+
+    pub(crate) const fn new(id: i64) -> Self {
+        Self(id)
     }
 }
 
