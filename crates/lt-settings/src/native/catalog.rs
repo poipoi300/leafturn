@@ -73,6 +73,12 @@ impl Page {
     pub fn settings(self) -> impl Iterator<Item = &'static Setting> {
         SETTINGS.iter().filter(move |setting| setting.page == self)
     }
+
+    /// The page's rows, in display order: its settings less those shown
+    /// with the choice they refine.
+    pub fn rows(self) -> impl Iterator<Item = &'static Setting> {
+        self.settings().filter(|setting| setting.refines.is_none())
+    }
 }
 
 /// One setting: where it lives, what it is called and how it is edited.
@@ -90,6 +96,18 @@ pub struct Setting {
     pub control: Control,
     /// NeeView 46.3's config path for the same setting, if it has one.
     pub neeview: Option<&'static str>,
+    /// The choice this setting refines, which shows and edits it.
+    pub refines: Option<Refines>,
+}
+
+/// A choice of another setting that a setting refines, as the Black canvas
+/// colour refines the Black canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refines {
+    /// The `settings.toml` path of the choice setting.
+    pub setting: &'static str,
+    /// The spelling of the choice.
+    pub choice: &'static str,
 }
 
 /// How a setting is edited.
@@ -288,6 +306,42 @@ impl Setting {
         terms.peek().is_some() && terms.all(|term| text.contains(&term.to_lowercase()))
     }
 
+    /// The setting whose row shows this one: the setting it refines, or
+    /// itself.
+    #[must_use]
+    pub fn row(&'static self) -> &'static Setting {
+        self.refines.map_or(self, |refines| {
+            find(refines.setting).expect("a refined setting is catalogued")
+        })
+    }
+
+    /// The settings that refine one of this setting's choices, in catalogue
+    /// order.
+    pub fn refinements(&self) -> impl Iterator<Item = &'static Setting> {
+        SETTINGS.iter().filter(move |setting| {
+            setting
+                .refines
+                .is_some_and(|refines| refines.setting == self.path)
+        })
+    }
+
+    /// The setting that refines `choice` of this one, if any.
+    #[must_use]
+    pub fn refinement(&self, choice: &str) -> Option<&'static Setting> {
+        self.refinements().find(|setting| {
+            setting
+                .refines
+                .is_some_and(|refines| refines.choice == choice)
+        })
+    }
+
+    /// Whether `query` matches this setting's row: the setting or one that
+    /// refines it.
+    #[must_use]
+    pub fn row_matches(&self, query: &str) -> bool {
+        self.matches(query) || self.refinements().any(|setting| setting.matches(query))
+    }
+
     /// Whether `query` names this setting exactly, by label or either path.
     #[must_use]
     pub fn named_by(&self, query: &str) -> bool {
@@ -374,6 +428,18 @@ const fn setting(
         description,
         control,
         neeview: Some(path),
+        refines: None,
+    }
+}
+
+impl Setting {
+    /// The same setting, shown and edited with `choice` of the setting at
+    /// `setting`.
+    const fn refining(self, setting: &'static str, choice: &'static str) -> Self {
+        Self {
+            refines: Some(Refines { setting, choice }),
+            ..self
+        }
     }
 }
 
@@ -525,8 +591,8 @@ static SETTINGS: &[Setting] = &[
         Page::Appearance,
         "Background.BackgroundType",
         "Canvas",
-        "The colour behind the pages. Match page takes it from the top-left pixel of the \
-         first page on screen.",
+        "The colour behind the pages. Black and White paint the shade picked from their \
+         menus, and Match page takes it from the top-left pixel of the first page on screen.",
         Control::Choice(CANVAS),
     ),
     leafturn(
@@ -548,14 +614,16 @@ static SETTINGS: &[Setting] = &[
         "Black canvas colour",
         "What the Black canvas paints.",
         Control::Color(DARK_CANVASES),
-    ),
+    )
+    .refining("Background.BackgroundType", "Black"),
     leafturn(
         Page::Appearance,
         "Background.WhiteColor",
         "White canvas colour",
         "What the White canvas paints.",
         Control::Color(LIGHT_CANVASES),
-    ),
+    )
+    .refining("Background.BackgroundType", "White"),
     // Book defaults
     setting(
         Page::Book,
@@ -1079,6 +1147,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn refinements_name_a_choice_on_their_page_and_show_in_its_row() {
+        let canvas = find("Background.BackgroundType").unwrap();
+        let shades: Vec<_> = canvas.refinements().map(|setting| setting.path).collect();
+        assert_eq!(shades, ["Background.BlackColor", "Background.WhiteColor"]);
+        assert_eq!(
+            canvas.refinement("White").map(|setting| setting.path),
+            Some("Background.WhiteColor")
+        );
+        assert_eq!(canvas.refinement("Auto"), None);
+        for setting in all() {
+            let Some(refines) = setting.refines else {
+                // The window shows a colour only beside the choice it refines.
+                assert!(
+                    !matches!(setting.control, Control::Color(_)),
+                    "{} refines no choice",
+                    setting.path
+                );
+                assert!(std::ptr::eq(setting.row(), setting));
+                assert_eq!(setting.refinements().count() > 0, *setting == *canvas);
+                continue;
+            };
+            let owner = setting.row();
+            assert_eq!(owner.path, refines.setting);
+            assert_eq!(owner.page, setting.page, "{}", setting.path);
+            assert!(
+                owner.refines.is_none(),
+                "{} refines a refinement",
+                setting.path
+            );
+            let Control::Choice(choices) = owner.control else {
+                panic!("{} refines a setting without choices", setting.path);
+            };
+            assert!(
+                choices.iter().any(|choice| choice.value == refines.choice),
+                "{} refines a choice {} lacks",
+                setting.path,
+                owner.path
+            );
+            assert!(matches!(setting.control, Control::Color(_)));
+        }
+        // The page lists the canvas row once, and its row answers for its shades.
+        let rows: Vec<_> = Page::Appearance
+            .rows()
+            .map(|setting| setting.path)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "Theme.ThemeType",
+                "Background.BackgroundType",
+                "Background.AutoIntensity"
+            ]
+        );
+        for query in [
+            "BlackColor",
+            "whitecolor",
+            "charcoal",
+            "night blue",
+            "shade",
+            "Paper",
+        ] {
+            assert!(canvas.row_matches(query), "{query}");
+        }
+        assert!(!canvas.row_matches("slider"));
+        // The catalogue's builders make the entries it lists.
+        let black = find("Background.BlackColor").unwrap();
+        let built = leafturn(
+            black.page,
+            black.path,
+            black.label,
+            black.description,
+            black.control,
+        )
+        .refining("Background.BackgroundType", "Black");
+        assert_eq!(&built, black);
+        assert!(!find("Theme.ThemeType").unwrap().row_matches("charcoal"));
     }
 
     #[test]

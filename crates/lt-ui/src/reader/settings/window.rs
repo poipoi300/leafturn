@@ -5,14 +5,15 @@
 mod shortcuts;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Div, Entity,
-    FocusHandle, Focusable as _, FontWeight, Global, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, Role, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Toggled,
-    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
+    Anchor, AnchoredPositionMode, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent,
+    Context, CursorStyle, Div, Entity, FocusHandle, Focusable as _, FontWeight, Global, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _, Render,
+    Role, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TitlebarOptions, Toggled, WeakEntity, Window, WindowBounds, WindowHandle,
+    WindowOptions, anchored,
     component::Theme as KitTheme,
     component::input::{Input, InputEvent, InputState},
-    div, px, size, transparent_black,
+    deferred, div, point, px, size, svg, transparent_black,
 };
 use lt_input::{Key, Modifiers, Trigger};
 use lt_settings::native::catalog::{self, Choice, Control, Page, Range, Setting, SettingValue};
@@ -26,8 +27,11 @@ use crate::reader::{
 };
 
 const NAV_WIDTH: f32 = 184.0;
+/// Width of the menu of shades beside a canvas choice.
+const SHADE_MENU_WIDTH: f32 = 248.0;
 /// Width of keyboard focus rings. Controls reserve it.
 const RING: f32 = 2.0;
+const CHEVRON: &[u8] = include_bytes!("../../../data/icons/chevron-down.svg");
 
 /// The pages of the window: the catalogue's, then Shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,8 +88,22 @@ pub struct SettingsWindow {
     found: Option<&'static Setting>,
     /// Why the last edit was refused.
     error: Option<String>,
+    /// The setting whose edit was refused, and why.
+    refused: Option<(&'static Setting, String)>,
+    /// The colour setting whose menu of shades is open beside the choice it
+    /// refines.
+    shade: Option<&'static Setting>,
+    /// The open shade menu. Focus leaving it closes it.
+    menu: FocusHandle,
+    /// The open shade menu's named shades.
+    presets: FocusHandle,
+    /// Where the chips of a choice with shades were laid out.
+    chips: ScrollHandle,
+    /// Where the open shade menu's named shades were laid out.
+    shade_rows: ScrollHandle,
     tabs: [FocusHandle; Section::ALL.len()],
-    /// One focus handle per catalogued setting, for its control.
+    /// One focus handle per catalogued setting, for its control: for a
+    /// colour that refines a choice, the button that opens its menu.
     controls: Vec<FocusHandle>,
     /// One focus handle per catalogued setting, for its reset button.
     resets: Vec<FocusHandle>,
@@ -206,6 +224,7 @@ impl SettingsWindow {
                 })
             })
             .collect();
+        let menu = cx.focus_handle();
         let mut subscriptions = vec![
             cx.subscribe_in(
                 &search,
@@ -251,6 +270,13 @@ impl SettingsWindow {
                     view.restyle(built_in_theme(theme, is_dark(window.appearance())), cx);
                 }
             }),
+            // The keyboard went elsewhere, such as to the search: the menu
+            // of shades closes behind it.
+            cx.on_focus_out(&menu, window, |view, _, _, cx| {
+                if view.shade.take().is_some() {
+                    cx.notify();
+                }
+            }),
         ];
         for (setting, field) in catalog::all().iter().zip(&hex) {
             let Some(field) = field else { continue };
@@ -258,10 +284,11 @@ impl SettingsWindow {
                 field,
                 window,
                 move |view, field, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let pressed = matches!(event, InputEvent::PressEnter { .. });
+                    if pressed || matches!(event, InputEvent::Blur) {
                         // A preedit is not part of the colour.
                         composition::cancel(field, window, cx);
-                        view.commit_colour(setting, field, window, cx);
+                        view.commit_colour(setting, field, pressed, window, cx);
                     }
                 },
             ));
@@ -286,6 +313,12 @@ impl SettingsWindow {
             section: Section::Settings(Page::Appearance),
             found: None,
             error: None,
+            refused: None,
+            shade: None,
+            menu,
+            presets: cx.focus_handle(),
+            chips: ScrollHandle::new(),
+            shade_rows: ScrollHandle::new(),
             // Arrows move between pages; Tab enters at the selected one.
             tabs: std::array::from_fn(|_| cx.focus_handle()),
             controls: (0..count).map(|_| focus(cx)).collect(),
@@ -369,7 +402,7 @@ impl SettingsWindow {
             self.scroll.scroll_to_item(0);
         } else if let Some(found) = self.found {
             self.section = Section::Settings(found.page);
-            self.reveal(found);
+            self.reveal(found.row());
         } else if shortcuts {
             self.section = Section::Shortcuts;
             self.scroll.scroll_to_item(0);
@@ -393,11 +426,20 @@ impl SettingsWindow {
         self.reveal_focus(window, cx);
     }
 
-    /// The settings a page shows: all of them, or those matching the search.
+    /// The rows a page shows: all of them, or those matching the search
+    /// by their setting or a shade it offers.
     fn visible(&self, page: Page) -> Vec<&'static Setting> {
-        page.settings()
-            .filter(|setting| self.query.is_empty() || setting.matches(&self.query))
+        page.rows()
+            .filter(|setting| self.query.is_empty() || setting.row_matches(&self.query))
             .collect()
+    }
+
+    /// The row the search highlights: the best match's own, or the row of
+    /// the choice it refines.
+    fn highlighted(&self) -> Option<&'static Setting> {
+        self.found
+            .filter(|_| !self.query.is_empty())
+            .map(Setting::row)
     }
 
     fn reveal(&self, setting: &'static Setting) {
@@ -414,20 +456,21 @@ impl SettingsWindow {
         }
     }
 
-    /// Scrolls the row whose control, colour field or reset button has focus
+    /// Scrolls the row whose control, shade button or reset button has focus
     /// into view.
     fn reveal_focus(&self, window: &Window, cx: &App) {
         let Section::Settings(page) = self.section else {
             self.reveal_shortcut_focus(window, cx);
             return;
         };
-        let focused = self.visible(page).into_iter().position(|setting| {
-            let position = index(setting);
-            self.controls[position].is_focused(window)
-                || self.resets[position].is_focused(window)
-                || self.hex[position]
-                    .as_ref()
-                    .is_some_and(|field| field.read(cx).focus_handle(cx).is_focused(window))
+        let focused = self.visible(page).into_iter().position(|row| {
+            std::iter::once(row)
+                .chain(row.refinements())
+                .any(|setting| {
+                    let position = index(setting);
+                    self.controls[position].is_focused(window)
+                        || self.resets[position].is_focused(window)
+                })
         });
         if let Some(row) = focused {
             self.scroll.scroll_to_item(row + 1);
@@ -442,7 +485,8 @@ impl SettingsWindow {
         }
         let Some(found) = self.found else { return };
         self.section = Section::Settings(found.page);
-        self.reveal(found);
+        self.reveal(found.row());
+        // A shade's control is the button that opens its menu.
         self.controls[index(found)].focus(window, cx);
         cx.notify();
     }
@@ -457,22 +501,118 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn edit(&mut self, setting: &'static Setting, value: SettingValue, cx: &mut Context<Self>) {
-        self.error = self
+    /// Changes a setting, or shows why it cannot. Returns whether it changed.
+    fn edit(
+        &mut self,
+        setting: &'static Setting,
+        value: SettingValue,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = self
             .model
-            .update(cx, |model, cx| model.edit(setting, value, cx))
+            .update(cx, |model, cx| model.edit(setting, value, cx));
+        self.error = result
+            .as_ref()
             .err()
             .map(|issue| format!("{}: {issue}", setting.label));
+        self.refused = result.err().map(|issue| (setting, issue.to_string()));
+        cx.notify();
+        self.error.is_none()
+    }
+
+    /// Chooses a shade from its menu: the colour, then the choice it refines,
+    /// so the canvas shows what was picked.
+    fn choose_shade(
+        &mut self,
+        shade: &'static Setting,
+        value: SettingValue,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edit(shade, value, cx) {
+            self.select_refined(shade, cx);
+        }
+    }
+
+    /// Selects the choice `shade` refines, unless it is selected already.
+    fn select_refined(&mut self, shade: &'static Setting, cx: &mut Context<Self>) {
+        let refines = shade.refines.expect("a shade refines a choice");
+        let owner = shade.row();
+        let choice = text(refines.choice);
+        if owner.value(self.model.read(cx).settings()) != choice {
+            self.edit(owner, choice, cx);
+        }
+    }
+
+    /// Opens the menu of shades beside the choice `shade` refines, with the
+    /// keyboard on its named shades.
+    fn open_shade(&mut self, shade: &'static Setting, window: &mut Window, cx: &mut Context<Self>) {
+        self.shade = Some(shade);
+        self.presets.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the menu of shades and gives the keyboard back to the button
+    /// that opened it.
+    fn close_shade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shade) = self.shade.take() else {
+            return;
+        };
+        self.controls[index(shade)].focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the menu of shades and drops what its field holds unapplied.
+    fn dismiss_shade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shade) = self.shade else { return };
+        if let (Some(field), SettingValue::Text(saved)) = (
+            &self.hex[index(shade)],
+            shade.value(self.model.read(cx).settings()),
+        ) {
+            field.update(cx, |field, cx| field.set_value(saved, window, cx));
+        }
+        self.close_shade(window, cx);
+    }
+
+    /// The open shade menu's parts in Tab order: the named shades, the
+    /// field and, for a shade that is not the default, Reset.
+    fn shade_menu_stops(&self, shade: &'static Setting, cx: &App) -> Vec<FocusHandle> {
+        let position = index(shade);
+        let field = self.hex[position]
+            .as_ref()
+            .expect("a shade has a field")
+            .read(cx)
+            .focus_handle(cx);
+        let mut stops = vec![self.presets.clone(), field];
+        if !shade.is_default(self.model.read(cx).settings()) {
+            stops.push(self.resets[position].clone());
+        }
+        stops
+    }
+
+    /// Moves the keyboard round the open shade menu's parts, which keep it
+    /// until Escape, a choice or a click elsewhere closes the menu.
+    fn cycle_shade_menu(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shade) = self.shade else { return };
+        let stops = self.shade_menu_stops(shade, cx);
+        let count = stops.len();
+        let next = match stops.iter().position(|stop| stop.is_focused(window)) {
+            Some(current) if backwards => (current + count - 1) % count,
+            Some(current) => (current + 1) % count,
+            None => 0,
+        };
+        stops[next].focus(window, cx);
         cx.notify();
     }
 
     /// Applies a colour field's text. A spelling of the colour already saved
     /// changes nothing but the field, which shows it as the file does, and
-    /// clears a refusal it corrects.
+    /// clears a refusal it corrects. Enter in a shade's field also selects
+    /// the choice it refines and closes its menu once the colour is valid.
     fn commit_colour(
         &mut self,
         setting: &'static Setting,
         field: &Entity<InputState>,
+        pressed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -483,15 +623,24 @@ impl SettingsWindow {
             format!("#{typed}")
         };
         let value = SettingValue::Text(value);
-        if value != setting.value(self.model.read(cx).settings()) {
-            self.edit(setting, value, cx);
+        let changed = value != setting.value(self.model.read(cx).settings());
+        if !changed {
+            self.error = None;
+            self.refused = None;
+            if let SettingValue::Text(saved) = value
+                && *field.read(cx).value() != *saved
+            {
+                field.update(cx, |field, cx| field.set_value(saved, window, cx));
+            }
+        } else if !self.edit(setting, value, cx) {
             return;
         }
-        self.error = None;
-        if let SettingValue::Text(saved) = value
-            && *field.read(cx).value() != *saved
-        {
-            field.update(cx, |field, cx| field.set_value(saved, window, cx));
+        // A new colour, or Enter on the saved one, picks the choice it refines.
+        if changed || pressed {
+            self.select_refined(setting, cx);
+        }
+        if pressed && self.shade == Some(setting) {
+            self.close_shade(window, cx);
         }
         cx.notify();
     }
@@ -519,7 +668,11 @@ impl SettingsWindow {
         let modifiers = event.keystroke.modifiers;
         let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
         let plain = !modifiers.modified();
+        let tab = !modifiers.control && !modifiers.alt && !modifiers.platform;
+        let in_menu = self.shade.is_some() && self.menu.contains_focused(window, cx);
         match event.keystroke.key.as_str() {
+            // Escape closes an open shade menu, not the window.
+            "escape" if plain && self.shade.is_some() => self.dismiss_shade(window, cx),
             "escape" if plain => {
                 if event.is_held {
                     // A held Escape that cleared the search does not also close.
@@ -533,7 +686,9 @@ impl SettingsWindow {
                 self.search
                     .update(cx, |search, cx| search.focus(window, cx));
             }
-            "tab" if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+            // Tab goes round an open shade menu, which keeps the keyboard.
+            "tab" if tab && in_menu => self.cycle_shade_menu(modifiers.shift, window, cx),
+            "tab" if tab => {
                 let selected = &self.tabs[self.section.index()];
                 let in_tabs = self.tabs.iter().any(|tab| tab.is_focused(window));
                 if modifiers.shift {
@@ -573,14 +728,18 @@ impl SettingsWindow {
         cx.stop_propagation();
     }
 
+    /// Arrows and Home and End move a radio group's choice. Keys typed in
+    /// a shade button or menu inside the group are theirs.
     fn choice_key(
         &mut self,
         setting: &'static Setting,
         choices: &'static [Choice],
         event: &KeyDownEvent,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.modifiers.modified() {
+        if event.keystroke.modifiers.modified() || !self.controls[index(setting)].is_focused(window)
+        {
             return;
         }
         let value = setting.value(self.model.read(cx).settings());
@@ -597,6 +756,63 @@ impl SettingsWindow {
             _ => return,
         };
         self.edit(setting, text(choices[next].value), cx);
+        cx.stop_propagation();
+    }
+
+    /// Down, Up and Alt-Down open a shade's menu from its button. Enter and
+    /// Space click it.
+    fn shade_button_key(
+        &mut self,
+        shade: &'static Setting,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        let alone = !modifiers.control && !modifiers.platform && !modifiers.shift;
+        if !self.controls[index(shade)].is_focused(window)
+            || !alone
+            || !matches!(event.keystroke.key.as_str(), "down" | "up")
+        {
+            return;
+        }
+        self.open_shade(shade, window, cx);
+        cx.stop_propagation();
+    }
+
+    /// The arrows and Home and End choose among the menu's named shades at
+    /// once; Enter and Space keep the shade, select its choice and close.
+    fn shade_key(
+        &mut self,
+        shade: &'static Setting,
+        presets: &'static [Choice],
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() || !self.presets.is_focused(window) {
+            return;
+        }
+        let value = shade.value(self.model.read(cx).settings());
+        let current = presets
+            .iter()
+            .position(|preset| value == text(preset.value));
+        let last = presets.len() - 1;
+        let next = match (event.keystroke.key.as_str(), current) {
+            ("enter" | "space", _) => {
+                self.select_refined(shade, cx);
+                self.close_shade(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            ("up" | "left", Some(0)) => last,
+            ("up" | "left", Some(index)) => index - 1,
+            ("down" | "right", Some(index)) if index < last => index + 1,
+            ("down" | "right", _) | ("home", _) => 0,
+            ("up" | "left", None) | ("end", _) => last,
+            _ => return,
+        };
+        self.choose_shade(shade, text(presets[next].value), cx);
         cx.stop_propagation();
     }
 
@@ -664,15 +880,7 @@ impl Render for SettingsWindow {
 impl SettingsWindow {
     fn search_bar(&self, palette: Palette, window: &Window, cx: &Context<Self>) -> Div {
         let focused = self.search.read(cx).focus_handle(cx).is_focused(window);
-        let status = if self.query.is_empty() {
-            String::new()
-        } else {
-            match catalog::search(&self.query).len() + self.visible_shortcuts(cx).len() {
-                0 => "No matches".into(),
-                1 => "1 match".into(),
-                count => format!("{count} matches"),
-            }
-        };
+        let status = self.status(cx);
         div()
             .flex()
             .items_center()
@@ -711,6 +919,19 @@ impl SettingsWindow {
                     .text_color(palette.muted())
                     .child(status),
             )
+    }
+
+    /// How many rows and shortcuts the search shows, or nothing without one.
+    fn status(&self, cx: &App) -> String {
+        if self.query.is_empty() {
+            return String::new();
+        }
+        let rows: usize = Page::ALL.iter().map(|page| self.visible(*page).len()).sum();
+        match rows + self.visible_shortcuts(cx).len() {
+            0 => "No matches".into(),
+            1 => "1 match".into(),
+            count => format!("{count} matches"),
+        }
     }
 
     fn navigation(&self, palette: Palette, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
@@ -863,8 +1084,9 @@ impl SettingsWindow {
         let position = index(setting);
         let value = setting.value(self.model.read(cx).settings());
         let default = setting.default_value();
-        let highlighted =
-            !self.query.is_empty() && self.found.is_some_and(|found| std::ptr::eq(found, setting));
+        let highlighted = self
+            .highlighted()
+            .is_some_and(|row| std::ptr::eq(row, setting));
         let mut description = setting.description.to_owned();
         if let Some(name) = setting.neeview {
             if !description.is_empty() {
@@ -914,9 +1136,7 @@ impl SettingsWindow {
             Control::Number(range) => self
                 .number(setting, range, &value, palette, window, cx)
                 .into_any_element(),
-            Control::Color(presets) => self
-                .color(setting, presets, &value, palette, window, cx)
-                .into_any_element(),
+            Control::Color(_) => unreachable!("a colour refines a choice, whose row shows it"),
         };
         let mut row = div()
             .id(("setting", position))
@@ -997,12 +1217,19 @@ impl SettingsWindow {
             .flex()
             .flex_wrap()
             .gap_1()
-            .on_key_down(cx.listener(move |view, event, _, cx| {
-                view.choice_key(setting, choices, event, cx);
+            .on_key_down(cx.listener(move |view, event, window, cx| {
+                view.choice_key(setting, choices, event, window, cx);
             }));
+        if setting.refinements().next().is_some() {
+            group = group.track_scroll(&self.chips);
+        }
         let known = choices.iter().any(|choice| *value == text(choice.value));
         let count = choices.len() + usize::from(!known);
         for (offset, choice) in choices.iter().enumerate() {
+            if let Some(shade) = setting.refinement(choice.value) {
+                group = group.child(self.shade_chip(shade, count, palette, window, cx));
+                continue;
+            }
             let checked = *value == text(choice.value);
             let chip = chip(
                 (position, offset),
@@ -1167,107 +1394,366 @@ impl SettingsWindow {
             .child(step("+", format!("Increase {}", setting.label), 1))
     }
 
-    /// Named swatches as a radio group, and a field for any `#RRGGBB`,
-    /// applied on Enter or when it loses focus.
-    fn color(
+    /// A choice that a colour refines, in one tile: the choice as a radio
+    /// button, and a button that shows the colour and opens its menu.
+    /// `count` is the size of the group the choice is in.
+    fn shade_chip(
         &self,
-        setting: &'static Setting,
-        presets: &'static [Choice],
-        value: &SettingValue,
+        shade: &'static Setting,
+        count: usize,
         palette: Palette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
-        let position = index(setting);
-        let focus = &self.controls[position];
-        let focused = focus.is_focused(window);
-        let known = presets.iter().any(|preset| *value == text(preset.value));
-        let mut swatches = div()
-            .id(("swatches", position))
-            .track_focus(focus)
-            .role(Role::RadioGroup)
-            .aria_label(setting.label)
+    ) -> Stateful<Div> {
+        let Palette { ink, surface, .. } = palette;
+        let setting = shade.row();
+        let (Control::Choice(choices), Some(refines)) = (setting.control, shade.refines) else {
+            unreachable!("a shade refines a choice");
+        };
+        let (offset, choice) = choices
+            .iter()
+            .enumerate()
+            .find(|(_, choice)| choice.value == refines.choice)
+            .expect("the refined choice is offered");
+        let group = index(setting);
+        let position = index(shade);
+        let settings = self.model.read(cx).settings();
+        let checked = setting.value(settings) == text(choice.value);
+        let ring = checked && self.controls[group].is_focused(window);
+        let open = self.shade == Some(shade);
+        // On the checked ink tile the button's marks are surface-coloured.
+        let mark = if checked { surface } else { ink };
+        let radio = div()
+            .id(("choice", group * 64 + offset))
+            .role(Role::RadioButton)
+            .aria_label(choice.label)
+            .aria_toggled(toggled(checked))
+            .aria_position_in_set(offset + 1)
+            .aria_size_of_set(count)
+            .cursor(CursorStyle::PointingHand)
+            .h_full()
+            .pl_3()
+            .pr_2()
             .flex()
-            .flex_wrap()
-            .gap_1()
+            .items_center()
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                view.controls[group].focus(window, cx);
+                view.edit(setting, text(choice.value), cx);
+            }))
+            .child(choice.label);
+        let radio = if ring {
+            radio.aria_active_descendant()
+        } else {
+            radio
+        };
+        let tile = div()
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(if checked { ink } else { palette.rule() })
+            .bg(if checked { ink } else { transparent_black() })
+            .text_color(mark)
+            .font_weight(if checked {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .child(radio)
+            .child(div().w(px(1.0)).h(px(16.0)).bg(mark.opacity(alpha::RULE)))
+            .child(self.shade_button(shade, checked, palette, window, cx));
+        let tile = if checked {
+            tile
+        } else {
+            tile.hover(move |style| style.border_color(ink.opacity(alpha::HOVER_BORDER)))
+        };
+        let chip = div()
+            .id(("shade-chip", position))
+            .relative()
+            .p(px(1.0))
             .rounded_lg()
-            // With no preset checked, no chip can show the group's focus.
+            .border(px(RING))
+            .border_color(if ring { ink } else { transparent_black() })
+            .child(tile);
+        if open {
+            chip.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .child(deferred(self.shade_backdrop(window, cx)).with_priority(1))
+                    .child(
+                        deferred(
+                            anchored()
+                                .position_mode(AnchoredPositionMode::Local)
+                                // Below the tile, or above it where the window ends.
+                                .attach(
+                                    Bounds::new(point(px(1.0), px(1.0)), size(px(0.0), px(28.0))),
+                                    Anchor::BottomLeft,
+                                )
+                                .offset(point(px(0.0), px(6.0)))
+                                .snap_to_window_with_margin(px(8.0))
+                                .child(self.shade_menu(shade, palette, window, cx)),
+                        )
+                        .with_priority(2),
+                    ),
+            )
+        } else {
+            chip
+        }
+    }
+
+    /// The button that shows a shade and opens its menu, at the end of the
+    /// tile of the choice it refines.
+    fn shade_button(
+        &self,
+        shade: &'static Setting,
+        checked: bool,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let Palette { ink, surface, .. } = palette;
+        let mark = if checked { surface } else { ink };
+        let position = index(shade);
+        let value = shade.value(self.model.read(cx).settings());
+        let SettingValue::Text(spelling) = &value else {
+            unreachable!("a colour is text");
+        };
+        let open = self.shade == Some(shade);
+        let button = &self.controls[position];
+        let trigger = div()
+            .id(("shade", position))
+            .track_focus(button)
+            .role(Role::Button)
+            .aria_label(shade.label)
+            .aria_description(describe(shade, &value))
+            .aria_expanded(open)
+            .cursor(CursorStyle::PointingHand)
+            .h(px(24.0))
+            .mr(px(1.0))
+            .px(px(5.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .rounded(px(5.0))
+            .border(px(RING))
+            // While the menu is open its backdrop takes the clicks.
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                view.open_shade(shade, window, cx);
+            }))
+            .on_key_down(cx.listener(move |view, event, window, cx| {
+                view.shade_button_key(shade, event, window, cx);
+            }))
+            .child(swatch(
+                paint(hex_color(spelling)),
+                if checked { surface } else { palette.boundary() },
+            ))
+            .child(svg().data(CHEVRON).size(px(12.0)).text_color(mark));
+        if button.is_focused(window) || open {
+            trigger.border_color(mark)
+        } else {
+            trigger
+                .border_color(transparent_black())
+                .hover(move |style| style.border_color(mark.opacity(alpha::HOVER_BORDER)))
+        }
+    }
+
+    /// Covers the window under an open shade menu, so a press anywhere else
+    /// closes it and does nothing more.
+    fn shade_backdrop(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        anchored().position(point(px(0.0), px(0.0))).child(
+            div()
+                .id("shade-backdrop")
+                .w(viewport.width)
+                .h(viewport.height)
+                .occlude()
+                .on_any_mouse_down(cx.listener(|view, _: &MouseDownEvent, window, cx| {
+                    view.close_shade(window, cx);
+                    cx.stop_propagation();
+                })),
+        )
+    }
+
+    /// The menu of a shade: its named shades, a field for any `#RRGGBB`
+    /// applied on Enter or when it loses focus, and Reset.
+    fn shade_menu(
+        &self,
+        shade: &'static Setting,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let Control::Color(presets) = shade.control else {
+            unreachable!("a shade is a colour");
+        };
+        let ink = palette.ink;
+        let position = index(shade);
+        let value = shade.value(self.model.read(cx).settings());
+        let focused = self.presets.is_focused(window);
+        let known = presets.iter().any(|preset| value == text(preset.value));
+        let mut list = div()
+            .id("shade-presets")
+            .track_focus(&self.presets)
+            .track_scroll(&self.shade_rows)
+            .role(Role::RadioGroup)
+            .aria_label(format!("{} presets", shade.label))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .rounded_lg()
+            // With no preset checked, no row can show the group's focus.
             .border(px(RING))
             .border_color(if focused && !known {
-                palette.ink
+                ink
             } else {
                 transparent_black()
             })
-            .on_key_down(cx.listener(move |view, event, _, cx| {
-                view.choice_key(setting, presets, event, cx);
+            .on_key_down(cx.listener(move |view, event, window, cx| {
+                view.shade_key(shade, presets, event, window, cx);
             }));
         for (offset, preset) in presets.iter().enumerate() {
-            let checked = *value == text(preset.value);
-            let chip = swatch_chip(
-                (position, offset),
-                preset.label,
-                Some(paint(hex_color(preset.value))),
-                checked,
-                focused && checked,
-                palette,
-            )
-            .aria_description(preset.value)
-            .aria_position_in_set(offset + 1)
-            .aria_size_of_set(presets.len())
-            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                view.controls[position].focus(window, cx);
-                view.edit(setting, text(preset.value), cx);
-            }));
-            swatches = swatches.child(chip);
+            let checked = value == text(preset.value);
+            list = list.child(
+                shade_row(preset, checked, focused && checked, palette)
+                    .aria_position_in_set(offset + 1)
+                    .aria_size_of_set(presets.len())
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        view.choose_shade(shade, text(preset.value), cx);
+                        view.close_shade(window, cx);
+                    })),
+            );
         }
-        let field = self.hex[position]
-            .as_ref()
-            .expect("a colour setting has a field");
+        let field = self.hex[position].as_ref().expect("a shade has a field");
         let editing = field.read(cx).focus_handle(cx).is_focused(window);
-        let current = match value {
-            SettingValue::Text(spelling) => hex_color(spelling),
-            _ => unreachable!("a colour is text"),
+        let SettingValue::Text(spelling) = &value else {
+            unreachable!("a colour is text");
         };
-        div()
+        let refused = self
+            .refused
+            .as_ref()
+            .filter(|(setting, _)| std::ptr::eq(*setting, shade))
+            .map(|(_, issue)| issue.clone());
+        let rule = || div().mx_1().h(px(1.0)).bg(palette.rule());
+        let mut menu = div()
+            .id(("shade-menu", position))
+            .track_focus(&self.menu)
+            .role(Role::Dialog)
+            .aria_label(shade.label)
+            .occlude()
+            .w(px(SHADE_MENU_WIDTH))
             .flex()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
             .gap_2()
-            .child(swatches)
+            .p_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.boundary())
+            .bg(palette.surface)
+            .shadow_lg()
+            .text_color(ink)
+            .text_size(px(13.0))
+            .font_weight(FontWeight::NORMAL)
+            .child(
+                div()
+                    .px(px(RING + 6.0))
+                    .pt_1()
+                    .text_size(px(12.0))
+                    .text_color(palette.muted())
+                    .child(shade.label),
+            )
+            .child(list)
+            .child(rule())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .px(px(RING))
                     .child(
                         div()
                             .size(px(28.0))
+                            .flex_shrink_0()
                             .rounded_md()
                             .border_1()
                             .border_color(palette.boundary())
-                            .bg(paint(current)),
+                            .bg(paint(hex_color(spelling))),
                     )
                     .child(
                         div()
-                            .w(px(112.0))
+                            .flex_1()
+                            .min_w_0()
                             .h(px(32.0))
                             .px_2()
                             .flex()
                             .items_center()
                             .rounded_md()
                             .border(px(RING))
-                            .border_color(if editing {
-                                palette.ink
+                            .border_color(if editing || refused.is_some() {
+                                ink
                             } else {
                                 palette.boundary()
                             })
                             .child(
                                 Input::new(field)
                                     .appearance(false)
-                                    .aria_label(format!("{} as #RRGGBB", setting.label)),
+                                    .aria_label(format!("{} as #RRGGBB", shade.label)),
                             ),
                     ),
-            )
+            );
+        if let Some(issue) = refused {
+            menu = menu.child(
+                div()
+                    .id("shade-refused")
+                    .px(px(RING))
+                    .text_size(px(12.0))
+                    .child(issue),
+            );
+        }
+        let default = shade.default_value();
+        if value != default {
+            menu = menu
+                .child(rule())
+                .child(self.shade_reset(shade, &default, palette, cx));
+        }
+        menu
+    }
+
+    /// Reset in a shade's menu: the default shade, chosen like a preset.
+    fn shade_reset(
+        &self,
+        shade: &'static Setting,
+        default: &SettingValue,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let ink = palette.ink;
+        let rows = palette.rows;
+        let value = default.clone();
+        let name = describe(shade, default);
+        div()
+            .id(("reset", index(shade)))
+            .track_focus(&self.resets[index(shade)])
+            .role(Role::Button)
+            .aria_label(format!("Reset {} to {name}", shade.label))
+            .cursor(CursorStyle::PointingHand)
+            .h(px(32.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .border(px(RING))
+            .border_color(transparent_black())
+            .hover(move |style| style.bg(rows.hover))
+            .active(move |style| style.bg(rows.pressed))
+            .focus_visible(move |style| style.border_color(ink))
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                view.choose_shade(shade, value.clone(), cx);
+                view.close_shade(window, cx);
+            }))
+            .child(format!("Reset to {name}"))
     }
 
     fn footer(&self, palette: Palette, cx: &Context<Self>) -> Div {
@@ -1322,19 +1808,6 @@ fn chip(
     ring: bool,
     palette: Palette,
 ) -> Stateful<Div> {
-    swatch_chip(id, label, None, checked, ring, palette)
-}
-
-/// A [`chip`] that leads with a square of `swatch`, outlined so that it
-/// shows on the surface and on the checked ink tile alike.
-fn swatch_chip(
-    id: (usize, usize),
-    label: impl Into<SharedString>,
-    swatch: Option<Hsla>,
-    checked: bool,
-    ring: bool,
-    palette: Palette,
-) -> Stateful<Div> {
     let Palette { ink, surface, .. } = palette;
     let label = label.into();
     let (group, offset) = id;
@@ -1342,11 +1815,7 @@ fn swatch_chip(
         .id(("choice", group * 64 + offset))
         .role(Role::RadioButton)
         .aria_label(label.clone())
-        .aria_toggled(if checked {
-            Toggled::True
-        } else {
-            Toggled::False
-        })
+        .aria_toggled(toggled(checked))
         .cursor(CursorStyle::PointingHand)
         .p(px(1.0))
         .rounded_lg()
@@ -1376,15 +1845,6 @@ fn swatch_chip(
                 } else {
                     FontWeight::NORMAL
                 })
-                .children(swatch.map(|color| {
-                    div()
-                        .size(px(14.0))
-                        .flex_shrink_0()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(if checked { surface } else { palette.boundary() })
-                        .bg(color)
-                }))
                 .child(label),
         );
     if ring {
@@ -1392,6 +1852,83 @@ fn swatch_chip(
         chip.aria_active_descendant()
     } else {
         chip
+    }
+}
+
+/// A named shade in a shade menu: a list row, filled and marked when it is
+/// the colour, with a ring while the menu's shades have keyboard focus.
+fn shade_row(
+    preset: &'static Choice,
+    checked: bool,
+    ring: bool,
+    palette: Palette,
+) -> Stateful<Div> {
+    let Palette { ink, rows, .. } = palette;
+    let row = div()
+        .id(preset.value)
+        .role(Role::RadioButton)
+        .aria_label(preset.label)
+        .aria_description(preset.value)
+        .aria_toggled(toggled(checked))
+        .cursor(CursorStyle::PointingHand)
+        .relative()
+        .h(px(32.0))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_md()
+        .border(px(RING))
+        .border_color(if ring { ink } else { transparent_black() })
+        .active(move |style| style.bg(rows.pressed))
+        .child(swatch(paint(hex_color(preset.value)), palette.boundary()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(if checked {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .child(preset.label),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .text_color(palette.muted())
+                .child(preset.value),
+        );
+    let row = if ring {
+        row.aria_active_descendant()
+    } else {
+        row
+    };
+    if checked {
+        row.bg(rows.current).child(indicator(rows.indicator))
+    } else {
+        row.hover(move |style| style.bg(rows.hover))
+    }
+}
+
+/// A square of `color`, outlined so that it shows on any fill.
+fn swatch(color: Hsla, outline: Hsla) -> Div {
+    div()
+        .size(px(14.0))
+        .flex_shrink_0()
+        .rounded_sm()
+        .border_1()
+        .border_color(outline)
+        .bg(color)
+}
+
+fn toggled(checked: bool) -> Toggled {
+    if checked {
+        Toggled::True
+    } else {
+        Toggled::False
     }
 }
 

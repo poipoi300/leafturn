@@ -102,6 +102,7 @@ struct Node {
     name: String,
     toggled: Option<Toggled>,
     selected: Option<bool>,
+    expanded: Option<bool>,
     value: Option<String>,
 }
 
@@ -114,6 +115,7 @@ fn node(element: impl gpui_kit::IntoElement) -> Node {
         name: info.label().unwrap_or_default().to_owned(),
         toggled: info.toggled(),
         selected: info.is_selected(),
+        expanded: info.is_expanded(),
         value: info.value().map(str::to_owned),
     }
 }
@@ -124,6 +126,7 @@ fn named(role: Role, name: &str) -> Node {
         name: name.into(),
         toggled: None,
         selected: None,
+        expanded: None,
         value: None,
     }
 }
@@ -224,7 +227,8 @@ fn settings_window_finds_settings_by_leafturn_and_neeview_names() {
     window.simulate_keystroke("escape");
     window.read(|view, _| {
         assert_eq!(view.found(), None);
-        assert_eq!(view.visible(Page::Appearance).len(), 5);
+        // The canvas shades show with their choices, not as rows.
+        assert_eq!(view.visible(Page::Appearance).len(), 3);
         assert_eq!(view.page(), Section::Settings(Page::Appearance));
     });
 
@@ -770,10 +774,103 @@ fn settings_window_colours_meet_wcag_on_every_surface() {
                 "{name}: checked tile on {background}"
             );
         }
-        // The surface-coloured label inside a checked tile.
+        // The surface-coloured label inside a checked tile, and the shade
+        // button's focus ring, hover ring and swatch outline beside it.
         let tile = over(ink, 1.0, surface);
         assert!(contrast(surface, tile) >= 4.5, "{name}: checked label");
+        for (pair, fraction) in [
+            ("ring and outline", 1.0),
+            ("hover ring", alpha::HOVER_BORDER),
+        ] {
+            let mark = over(theme.osd_background(BackgroundMode::Themed), fraction, tile);
+            let ratio = contrast(mark, tile);
+            assert!(
+                ratio >= 3.0,
+                "{name}: shade button {pair} on the checked tile is {ratio:.2}:1"
+            );
+        }
+        // The shade menu: its edge on the window, and its rows' text, values
+        // and focus ring on each fill a row takes.
+        let edge = contrast(over(ink, alpha::HOVER_BORDER, surface), surface);
+        assert!(edge >= 3.0, "{name}: shade menu edge is {edge:.2}:1");
+        for (fill, base) in [
+            ("menu", surface),
+            ("checked shade", fill(ColorToken::ListCurrentBackground)),
+            ("hovered shade", fill(ColorToken::ListHoverBackground)),
+            ("pressed shade", fill(ColorToken::ListPressedBackground)),
+        ] {
+            for (pair, fraction, minimum) in [
+                ("name and refusal", 1.0, 4.5),
+                ("value", alpha::MUTED_TEXT, 4.5),
+                ("focus ring", 1.0, 3.0),
+                ("swatch outline", alpha::HOVER_BORDER, 3.0),
+            ] {
+                let ratio = contrast(over(ink, fraction, base), base);
+                assert!(
+                    ratio >= minimum,
+                    "{name}: {pair} on the {fill} is {ratio:.2}:1, needs {minimum}:1"
+                );
+            }
+        }
+        let bar = fill(ColorToken::ListCurrentIndicator);
+        let ratio = contrast(bar, fill(ColorToken::ListCurrentBackground));
+        assert!(ratio >= 3.0, "{name}: checked shade bar is {ratio:.2}:1");
     }
+}
+
+#[test]
+fn searching_a_shade_highlights_the_canvas_that_offers_it() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    let highlighted = |window: &TestAppWindow<SettingsWindow>| {
+        window.read(|view, _| view.highlighted().map(|row| row.path))
+    };
+    // Labels, key paths, colour words and preset names find the shade and
+    // highlight the Canvas row, the only row that shows it.
+    for (query, shade) in [
+        ("BlackColor", BLACK),
+        ("background.whitecolor", WHITE),
+        ("black canvas colour", BLACK),
+        ("white color", WHITE),
+        ("charcoal", BLACK),
+        ("night blue", BLACK),
+        ("paper", WHITE),
+        ("cool white", WHITE),
+        ("#F4F1EA", WHITE),
+    ] {
+        search(&mut window, query);
+        assert_eq!(found(&window), Some(shade), "{query}");
+        assert_eq!(highlighted(&window), Some(CANVAS), "{query}");
+        window.read(|view, cx| {
+            assert_eq!(view.page(), Section::Settings(Page::Appearance), "{query}");
+            let rows: Vec<_> = view
+                .visible(Page::Appearance)
+                .iter()
+                .map(|row| row.path)
+                .collect();
+            assert_eq!(rows, [CANVAS], "{query}");
+            assert_eq!(view.status(cx), "1 match", "{query}");
+        });
+    }
+    // Enter goes to the shade's button in that row.
+    search(&mut window, "paper");
+    window.simulate_keystroke("enter");
+    assert!(editing(&mut window, WHITE));
+    window.draw();
+    // A term shared by the canvas and its shades shows the row once and
+    // counts it once.
+    search(&mut window, "canvas");
+    assert_eq!(found(&window), Some(CANVAS));
+    window.read(|view, cx| {
+        let rows: Vec<_> = view
+            .visible(Page::Appearance)
+            .iter()
+            .map(|row| row.path)
+            .collect();
+        assert_eq!(rows, [CANVAS, "Background.AutoIntensity"]);
+        let shortcuts = view.visible_shortcuts(cx).len();
+        assert_eq!(view.status(cx), format!("{} matches", 2 + shortcuts));
+    });
 }
 
 fn set_canvas(color: Background) -> lt_command::Invocation {
@@ -783,11 +880,34 @@ fn set_canvas(color: Background) -> lt_command::Invocation {
         .unwrap()
 }
 
-/// Types `text` into the `#RRGGBB` field of the colour setting at `path`,
+const BLACK: &str = "Background.BlackColor";
+const WHITE: &str = "Background.WhiteColor";
+const CANVAS: &str = "Background.BackgroundType";
+
+/// The colour setting whose shade menu is open, if any.
+fn shade_open(window: &TestAppWindow<SettingsWindow>) -> Option<&'static str> {
+    window.read(|view, _| view.shade.map(|shade| shade.path))
+}
+
+/// Focuses the button of the shade at `path` and opens its menu with Down,
 /// shown with every other setting of its page.
-fn type_colour(window: &mut TestAppWindow<SettingsWindow>, path: &str, text: &str) {
-    window.update(|view, window, cx| view.clear_search(window, cx));
+fn open_shades(window: &mut TestAppWindow<SettingsWindow>, path: &str) {
+    window.update(|view, window, cx| {
+        view.clear_search(window, cx);
+        view.controls[index(setting(path))].focus(window, cx);
+    });
     window.draw();
+    window.simulate_keystroke("down");
+    window.draw();
+    assert_eq!(shade_open(window), Some(setting(path).path));
+}
+
+/// Types `text` into the `#RRGGBB` field of the shade at `path`, opening its
+/// menu first if it is closed.
+fn type_colour(window: &mut TestAppWindow<SettingsWindow>, path: &str, text: &str) {
+    if shade_open(window) != Some(setting(path).path) {
+        open_shades(window, path);
+    }
     window.update(|view, window, cx| {
         let field = view.hex[index(setting(path))].clone().unwrap();
         field.update(cx, |field, cx| {
@@ -795,6 +915,7 @@ fn type_colour(window: &mut TestAppWindow<SettingsWindow>, path: &str, text: &st
             field.focus(window, cx);
         });
     });
+    window.draw();
     window.simulate_input(text);
     window.draw();
 }
@@ -810,6 +931,29 @@ fn field(window: &TestAppWindow<SettingsWindow>, path: &str) -> String {
     })
 }
 
+fn focused_on(
+    window: &mut TestAppWindow<SettingsWindow>,
+    handle: impl Fn(&SettingsWindow, &gpui_kit::App) -> gpui_kit::FocusHandle,
+) -> bool {
+    window.update(|view, window, cx| handle(view, cx).is_focused(window))
+}
+
+fn hex_focus(
+    path: &'static str,
+) -> impl Fn(&SettingsWindow, &gpui_kit::App) -> gpui_kit::FocusHandle {
+    move |view, cx| {
+        view.hex[index(setting(path))]
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .focus_handle(cx)
+    }
+}
+
+fn canvas_value(window: &TestAppWindow<SettingsWindow>) -> SettingValue {
+    window.read(|view, cx| setting(CANVAS).value(view.model.read(cx).settings()))
+}
+
 #[test]
 fn canvas_black_and_white_use_the_configured_colours() {
     let directory = tempfile::tempdir().unwrap();
@@ -817,8 +961,11 @@ fn canvas_black_and_white_use_the_configured_colours() {
     let file = SettingsFile::new(&path);
     let mut app = TestApp::new();
     let (mut reader, mut window) = open(&mut app, NativeSettings::default(), Some(&path));
+    window.update(|_, window, _| window.activate_window());
     let canvas =
         |reader: &TestAppWindow<ReaderView>| reader.read(|view, _| view.appearance.canvas());
+    let mode =
+        |reader: &TestAppWindow<ReaderView>| reader.read(|view, _| view.appearance.background);
     // By default they paint NeeView's black and white.
     reader.update(|view, _, cx| {
         for (color, painted) in [
@@ -828,16 +975,30 @@ fn canvas_black_and_white_use_the_configured_colours() {
             assert!(view.dispatch_background(set_canvas(color), cx));
             assert_eq!(view.appearance.canvas(), painted);
         }
+        assert!(view.dispatch_background(set_canvas(Background::Themed), cx));
     });
-    assert_eq!(field(&window, "Background.WhiteColor"), "#FFFFFF");
+    assert_eq!(field(&window, WHITE), "#FFFFFF");
 
-    // A swatch applies at once, chosen by name with the keyboard.
+    // The search goes to the White shade's button, beside its choice.
     search(&mut window, "white canvas colour");
     window.simulate_keystroke("enter");
-    assert!(editing(&mut window, "Background.WhiteColor"));
+    assert!(editing(&mut window, WHITE));
+    assert_eq!(shade_open(&window), None);
+    // Down opens its menu with the keyboard on the named shades, and a
+    // shade applies at once, selecting White as it goes.
+    window.simulate_keystroke("down");
+    window.draw();
+    assert_eq!(shade_open(&window), Some(WHITE));
+    assert!(focused_on(&mut window, |view, _| view.presets.clone()));
     window.simulate_keystroke("right");
+    assert_eq!(mode(&reader), BackgroundMode::White);
     assert_eq!(canvas(&reader), [0xF4, 0xF1, 0xEA, 255]);
-    assert_eq!(field(&window, "Background.WhiteColor"), "#F4F1EA");
+    assert_eq!(field(&window, WHITE), "#F4F1EA");
+    // Enter keeps it and gives the keyboard back to the button.
+    window.simulate_keystroke("enter");
+    window.draw();
+    assert_eq!(shade_open(&window), None);
+    assert!(editing(&mut window, WHITE));
     // The toolbar's surface is laid over the configured canvas.
     reader.read(|view, _| {
         let theme = &view.appearance.theme;
@@ -847,16 +1008,19 @@ fn canvas_black_and_white_use_the_configured_colours() {
         );
     });
 
-    // Any colour can be typed, with or without `#`, and applies on Enter.
-    reader
-        .update(|view, _, cx| assert!(view.dispatch_background(set_canvas(Background::Black), cx)));
-    type_colour(&mut window, "Background.BlackColor", "1c1814");
+    // Any colour can be typed, with or without `#`, and applies on Enter,
+    // which selects Black and closes the menu.
+    type_colour(&mut window, BLACK, "1c1814");
     window.simulate_keystroke("enter");
     window.draw();
+    assert_eq!(mode(&reader), BackgroundMode::Black);
     assert_eq!(canvas(&reader), [0x1C, 0x18, 0x14, 255]);
-    assert_eq!(field(&window, "Background.BlackColor"), "#1C1814");
-    // A value that is not a colour is refused and changes nothing.
-    type_colour(&mut window, "Background.BlackColor", "#12");
+    assert_eq!(field(&window, BLACK), "#1C1814");
+    assert_eq!(shade_open(&window), None);
+    assert!(editing(&mut window, BLACK));
+    // A value that is not a colour is refused, changes nothing and keeps
+    // the menu open with the reason beside the field.
+    type_colour(&mut window, BLACK, "#12");
     window.simulate_keystroke("enter");
     window.draw();
     window.read(|view, _| {
@@ -865,24 +1029,37 @@ fn canvas_black_and_white_use_the_configured_colours() {
             error.contains("Black canvas colour") && error.contains("#RRGGBB"),
             "{error}"
         );
+        let (refused, issue) = view.refused.as_ref().unwrap();
+        assert_eq!(refused.path, BLACK);
+        assert!(error.ends_with(issue.as_str()));
     });
+    assert_eq!(shade_open(&window), Some(BLACK));
     assert_eq!(canvas(&reader), [0x1C, 0x18, 0x14, 255]);
     // Typing the saved colour again clears the refusal and shows the field
     // as the file spells it.
-    type_colour(&mut window, "Background.BlackColor", "#1c1814");
+    type_colour(&mut window, BLACK, "#1c1814");
     window.simulate_keystroke("enter");
     window.draw();
-    window.read(|view, _| assert_eq!(view.error, None));
-    assert_eq!(field(&window, "Background.BlackColor"), "#1C1814");
-    // Leaving the field applies what it holds.
-    type_colour(&mut window, "Background.BlackColor", "#101820");
-    window.update(|_, window, _| window.activate_window());
-    window.draw();
+    window.read(|view, _| assert_eq!((&view.error, &view.refused), (&None, &None)));
+    assert_eq!(field(&window, BLACK), "#1C1814");
+    assert_eq!(shade_open(&window), None);
+    // Leaving the field for Reset applies what it holds; the menu stays.
+    type_colour(&mut window, BLACK, "#101820");
     window.simulate_keystroke("tab");
     window.draw();
     app.run_until_parked();
     assert_eq!(canvas(&reader), [0x10, 0x18, 0x20, 255]);
     window.read(|view, _| assert_eq!(view.error, None));
+    assert!(focused_on(&mut window, |view, _| view.resets
+        [index(setting(BLACK))]
+    .clone()));
+    assert_eq!(shade_open(&window), Some(BLACK));
+    // Escape closes the menu, not the window.
+    window.simulate_keystroke("escape");
+    window.draw();
+    assert_eq!(shade_open(&window), None);
+    assert!(editing(&mut window, BLACK));
+    assert!(app.windows().contains(&window.handle().into()));
 
     // Both are saved sparsely under Leafturn's keys and reach a new reader.
     app.run_until_parked();
@@ -906,13 +1083,17 @@ fn canvas_black_and_white_use_the_configured_colours() {
     );
     assert_eq!(canvas(&reopened), [0xF4, 0xF1, 0xEA, 255]);
 
-    // A reset returns to black, and the file drops the key.
-    window.update(|view, _, cx| {
-        let black = setting("Background.BlackColor");
-        view.edit(black, black.default_value(), cx);
-    });
+    // Reset, the menu's last part, returns to black and the file drops the key.
+    open_shades(&mut window, BLACK);
+    window.simulate_keystrokes("tab tab");
+    assert!(focused_on(&mut window, |view, _| view.resets
+        [index(setting(BLACK))]
+    .clone()));
+    activate_focused(&mut window);
     assert_eq!(canvas(&reader), [0, 0, 0, 255]);
-    assert_eq!(field(&window, "Background.BlackColor"), "#000000");
+    assert_eq!(field(&window, BLACK), "#000000");
+    assert_eq!(shade_open(&window), None);
+    assert!(editing(&mut window, BLACK));
     app.run_until_parked();
     let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
     assert!(
@@ -921,6 +1102,12 @@ fn canvas_black_and_white_use_the_configured_colours() {
             .unwrap()
             .contains_key("BlackColor")
     );
+    // At the default the menu has no Reset, so Tab goes round two parts.
+    open_shades(&mut window, BLACK);
+    window.simulate_keystrokes("tab tab");
+    assert!(focused_on(&mut window, |view, _| view.presets.clone()));
+    window.simulate_keystroke("shift-tab");
+    assert!(focused_on(&mut window, hex_focus(BLACK)));
 }
 
 fn reader_with(app: &mut TestApp, options: ReaderOptions) -> TestAppWindow<ReaderView> {
@@ -1536,6 +1723,8 @@ fn a_colour_field_commits_the_accepted_text_when_focus_leaves_mid_composition() 
     window.draw();
     window.read(|view, _| assert_eq!(view.error, None));
     assert_eq!(field(&window, path), "#1C1814");
+    // The keyboard left the menu, so it closed behind it.
+    assert_eq!(shade_open(&window), None);
 }
 
 #[test]
@@ -1570,6 +1759,13 @@ fn leaving_the_search_mid_composition_drops_the_preedit_and_a_colour_escape_canc
         window.simulate_keystroke(key);
         window.draw();
         window.read(|view, _| assert_eq!(view.error, None, "{key}"));
+        // The engine's key neither closes the menu nor applies the colour.
+        assert_eq!(shade_open(&window), Some(path), "{key}");
+        assert_eq!(
+            window.read(|view, cx| setting(path).value(view.model.read(cx).settings())),
+            SettingValue::Text("#000000".into()),
+            "{key}"
+        );
         if key == "escape" {
             assert_eq!(field(&window, path), "1c1814");
         } else {
@@ -1580,6 +1776,298 @@ fn leaving_the_search_mid_composition_drops_the_preedit_and_a_colour_escape_canc
             );
         }
     }
+    // The commit lands once; with nothing marked Escape closes the menu,
+    // drops the unapplied text and leaves the window open.
+    ime(&mut app, &mut window, hex, |field, window, cx| {
+        field.replace_text_in_range(None, "", window, cx);
+    });
+    assert_eq!(field(&window, path), "1c1814");
+    window.simulate_keystroke("escape");
+    window.draw();
+    assert_eq!(shade_open(&window), None);
+    assert_eq!(field(&window, path), "#000000");
+    assert!(editing(&mut window, path));
+    let handle = window.handle();
+    assert!(app.windows().contains(&handle.into()));
+}
+
+/// The centre of a chip of the canvas choices, or of its shade button.
+fn chip_point(
+    window: &mut TestAppWindow<SettingsWindow>,
+    chip: usize,
+    button: bool,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    window.draw();
+    let bounds = window.read(|view, _| view.chips.bounds_for_item(chip).unwrap());
+    let x = if button {
+        // The button closes the tile: its chevron sits by the right edge.
+        bounds.right() - px(14.0)
+    } else {
+        bounds.left() + px(20.0)
+    };
+    point(x, bounds.center().y)
+}
+
+/// The centre of a named shade in the open menu.
+fn shade_point(
+    window: &mut TestAppWindow<SettingsWindow>,
+    row: usize,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    window.draw();
+    window.read(|view, _| view.shade_rows.bounds_for_item(row).unwrap().center())
+}
+
+fn click(window: &mut TestAppWindow<SettingsWindow>, at: gpui_kit::Point<gpui_kit::Pixels>) {
+    window.simulate_mouse_move(at);
+    window.simulate_click(at, MouseButton::Left);
+    window.draw();
+}
+
+fn colour_of(window: &TestAppWindow<SettingsWindow>, path: &str) -> SettingValue {
+    window.read(|view, cx| setting(path).value(view.model.read(cx).settings()))
+}
+
+#[test]
+fn shade_menus_open_and_choose_by_pointer_for_every_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut app = TestApp::new();
+    let (first, mut window) = open(&mut app, NativeSettings::default(), Some(&path));
+    let second = reader(&mut app, ReaderOptions::default());
+    window.update(|_, window, _| window.activate_window());
+    let painted = |reader: &TestAppWindow<ReaderView>| {
+        reader.read(|view, _| (view.appearance.background, view.appearance.canvas()))
+    };
+    // The chips run Match theme, Black, White, Match page; Black and White
+    // each end in a button showing their shade.
+    let (black_chip, white_chip) = (1, 2);
+
+    // A click on the shade button opens the menu without changing the
+    // canvas; a click elsewhere closes it and does nothing more.
+    let button = chip_point(&mut window, white_chip, true);
+    click(&mut window, button);
+    assert_eq!(shade_open(&window), Some(WHITE));
+    assert_eq!(canvas_value(&window), SettingValue::Text("Themed".into()));
+    let outside = chip_point(&mut window, black_chip, false);
+    click(&mut window, outside);
+    assert_eq!(shade_open(&window), None);
+    assert_eq!(canvas_value(&window), SettingValue::Text("Themed".into()));
+    assert!(
+        editing(&mut window, WHITE),
+        "the keyboard returns to the button"
+    );
+    // Pressing the button again lands on the backdrop and closes the menu.
+    click(&mut window, button);
+    assert_eq!(shade_open(&window), Some(WHITE));
+    click(&mut window, button);
+    assert_eq!(shade_open(&window), None);
+
+    // A named shade, clicked while another canvas is selected, applies and
+    // selects White in every reader, closes the menu and is saved.
+    click(&mut window, button);
+    let paper = shade_point(&mut window, 1);
+    click(&mut window, paper);
+    assert_eq!(shade_open(&window), None);
+    assert_eq!(
+        colour_of(&window, WHITE),
+        SettingValue::Text("#F4F1EA".into())
+    );
+    for reader in [&first, &second] {
+        assert_eq!(
+            painted(reader),
+            (BackgroundMode::White, [0xF4, 0xF1, 0xEA, 255])
+        );
+    }
+    // While White is selected, another shade keeps it selected.
+    click(&mut window, button);
+    let grey = shade_point(&mut window, 2);
+    click(&mut window, grey);
+    for reader in [&first, &second] {
+        assert_eq!(
+            painted(reader),
+            (BackgroundMode::White, [0xE6, 0xE6, 0xE6, 255])
+        );
+    }
+    // The choice itself still selects without opening a menu, and Black
+    // paints its own default.
+    let black = chip_point(&mut window, black_chip, false);
+    click(&mut window, black);
+    assert_eq!(shade_open(&window), None);
+    assert!(editing(&mut window, CANVAS));
+    for reader in [&first, &second] {
+        assert_eq!(painted(reader), (BackgroundMode::Black, [0, 0, 0, 255]));
+    }
+    // Picking a White shade from the Black canvas switches back to White.
+    click(&mut window, button);
+    let white = shade_point(&mut window, 0);
+    click(&mut window, white);
+    for reader in [&first, &second] {
+        assert_eq!(painted(reader), (BackgroundMode::White, [255; 4]));
+    }
+    // Reset from the menu returns the shade to its default and closes it.
+    click(&mut window, button);
+    let grey = shade_point(&mut window, 2);
+    click(&mut window, grey);
+    click(&mut window, button);
+    window.update(|view, window, cx| {
+        view.resets[index(setting(WHITE))].focus(window, cx);
+    });
+    activate_focused(&mut window);
+    assert_eq!(
+        colour_of(&window, WHITE),
+        SettingValue::Text("#FFFFFF".into())
+    );
+    assert_eq!(shade_open(&window), None);
+    app.run_until_parked();
+    assert_eq!(
+        written(&path, "Background"),
+        [r#"BackgroundType = "White""#]
+    );
+}
+
+#[test]
+fn shade_buttons_follow_the_canvas_choices_in_tab_order_and_name_their_state() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    // Tab runs Canvas, its Black and White shades, then Page colour strength.
+    window.update(|view, window, cx| view.controls[index(setting(CANVAS))].focus(window, cx));
+    window.draw();
+    for path in [BLACK, WHITE, "Background.AutoIntensity"] {
+        window.simulate_keystroke("tab");
+        assert!(editing(&mut window, path), "{path}");
+    }
+    window.simulate_keystrokes("shift-tab shift-tab shift-tab");
+    assert!(editing(&mut window, CANVAS));
+    // The arrows move the choice from the group, not from a shade button,
+    // where Enter and Up open the menu.
+    window.simulate_keystroke("tab");
+    for key in [
+        "right",
+        "left",
+        "home",
+        "end",
+        "shift-down",
+        "secondary-down",
+    ] {
+        window.simulate_keystroke(key);
+        assert_eq!(
+            canvas_value(&window),
+            SettingValue::Text("Themed".into()),
+            "{key}"
+        );
+        assert_eq!(shade_open(&window), None, "{key}");
+    }
+    activate_focused(&mut window);
+    assert_eq!(shade_open(&window), Some(BLACK));
+    // The named shades take the arrows, and the canvas choice ignores them.
+    window.simulate_keystrokes("down down up");
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#141414".into())
+    );
+    assert_eq!(canvas_value(&window), SettingValue::Text("Black".into()));
+    window.simulate_keystrokes("end");
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#1C1814".into())
+    );
+    window.simulate_keystrokes("home");
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#000000".into())
+    );
+    window.simulate_keystrokes("up");
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#1C1814".into())
+    );
+    window.simulate_keystroke("space");
+    window.draw();
+    assert_eq!(shade_open(&window), None);
+    assert!(editing(&mut window, BLACK));
+    window.simulate_keystroke("up");
+    window.draw();
+    assert_eq!(shade_open(&window), Some(BLACK));
+    // A custom shade leaves no named shade checked; the arrows start over.
+    // From the field, Tab applies it and goes round Reset to the shades.
+    type_colour(&mut window, BLACK, "#123456");
+    window.simulate_keystrokes("tab tab");
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#123456".into())
+    );
+    assert!(focused_on(&mut window, |view, _| view.presets.clone()));
+    window.simulate_keystroke("down");
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#000000".into())
+    );
+    // Other keys are not the shades', and Tab from the menu's own surface,
+    // where a click on its padding leaves the keyboard, enters the shades.
+    window.simulate_keystroke("a");
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#000000".into())
+    );
+    window.update(|view, window, cx| view.menu.focus(window, cx));
+    window.simulate_keystroke("tab");
+    assert!(focused_on(&mut window, |view, _| view.presets.clone()));
+    window.simulate_keystroke("escape");
+    window.draw();
+
+    // Escape drops what the field holds, unapplied.
+    type_colour(&mut window, BLACK, "#654321");
+    window.simulate_keystroke("escape");
+    window.draw();
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#000000".into())
+    );
+    assert_eq!(field(&window, BLACK), "#000000");
+    // Ctrl+F takes the keyboard to the search, and the menu closes behind it.
+    open_shades(&mut window, BLACK);
+    window.simulate_keystroke("secondary-f");
+    window.draw();
+    assert_eq!(shade_open(&window), None);
+
+    // The button names the shade it shows and whether its menu is open,
+    // and the menu names itself and its named shades.
+    let black = setting(BLACK);
+    let names = |window: &mut TestAppWindow<SettingsWindow>| {
+        window.update(|view, window, cx| {
+            let palette = Palette::new(&view.theme);
+            let button = node(view.shade_button(black, false, palette, window, cx));
+            let menu = view
+                .shade
+                .map(|shade| node(view.shade_menu(shade, palette, window, cx)));
+            (button, menu)
+        })
+    };
+    let button = |expanded| Node {
+        expanded: Some(expanded),
+        ..named(Role::Button, "Black canvas colour")
+    };
+    assert_eq!(names(&mut window), (button(false), None));
+    open_shades(&mut window, BLACK);
+    assert_eq!(
+        names(&mut window),
+        (
+            button(true),
+            Some(named(Role::Dialog, "Black canvas colour"))
+        )
+    );
+    let catalog::Control::Color(presets) = black.control else {
+        unreachable!()
+    };
+    let palette = window.read(|view, _| Palette::new(&view.theme));
+    assert_eq!(
+        node(shade_row(&presets[1], true, false, palette)),
+        Node {
+            toggled: Some(Toggled::True),
+            ..named(Role::RadioButton, "Charcoal")
+        }
+    );
 }
 
 fn toggle_slider(reader: &mut TestAppWindow<ReaderView>) {
