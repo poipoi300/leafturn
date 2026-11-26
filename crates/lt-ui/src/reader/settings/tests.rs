@@ -2089,6 +2089,244 @@ fn written(path: &Path, table: &str) -> Vec<String> {
         .collect()
 }
 
+/// Saves `colour` as the Black shade through its menu, which closes.
+fn save_black(window: &mut TestAppWindow<SettingsWindow>, colour: &str) {
+    type_colour(window, BLACK, colour);
+    window.simulate_keystroke("enter");
+    window.draw();
+    assert_eq!(colour_of(window, BLACK), SettingValue::Text(colour.into()));
+    assert_eq!(shade_open(window), None);
+}
+
+/// Whether the window shows no refusal, in the footer or in a menu.
+fn unrefused(window: &TestAppWindow<SettingsWindow>) -> bool {
+    window.read(|view, _| view.error.is_none() && view.refused.is_none())
+}
+
+#[test]
+fn tab_from_a_shade_field_counts_reset_by_the_colour_it_applies() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    let in_menu = |window: &mut TestAppWindow<SettingsWindow>| {
+        window.update(|view, window, cx| view.menu.contains_focused(window, cx))
+    };
+    save_black(&mut window, "#1C1814");
+
+    // Typing the default over a custom shade and leaving with Tab applies
+    // it, and Reset, gone with it, is skipped: the keyboard stays inside.
+    type_colour(&mut window, BLACK, "000000");
+    window.simulate_keystroke("tab");
+    window.draw();
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#000000".into())
+    );
+    assert!(focused_on(&mut window, |view, _| view.presets.clone()));
+    assert!(in_menu(&mut window));
+    window.simulate_keystroke("tab");
+    assert!(focused_on(&mut window, hex_focus(BLACK)));
+    assert_eq!(shade_open(&window), Some(BLACK));
+
+    // Typing a custom shade over the default and leaving with Tab applies
+    // it and lands on the Reset that it brings.
+    type_colour(&mut window, BLACK, "#123456");
+    window.simulate_keystroke("tab");
+    window.draw();
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#123456".into())
+    );
+    assert!(focused_on(&mut window, |view, _| view.resets
+        [index(setting(BLACK))]
+    .clone()));
+    assert!(in_menu(&mut window));
+    // Ctrl+F still takes the keyboard to the search and closes the menu.
+    window.simulate_keystroke("secondary-f");
+    window.draw();
+    assert_eq!(shade_open(&window), None);
+    assert!(
+        window.update(|view, window, cx| {
+            view.search.read(cx).focus_handle(cx).is_focused(window)
+        })
+    );
+}
+
+/// The centre of the open shade menu's Reset, its last part.
+fn reset_point(window: &mut TestAppWindow<SettingsWindow>) -> gpui_kit::Point<gpui_kit::Pixels> {
+    window.draw();
+    window.read(|view, _| {
+        let last = view.shade_parts.children_count() - 1;
+        view.shade_parts.bounds_for_item(last).unwrap().center()
+    })
+}
+
+/// Presses, draws, then releases, as a slow click lets the window repaint
+/// between the two.
+fn press(window: &mut TestAppWindow<SettingsWindow>, at: gpui_kit::Point<gpui_kit::Pixels>) {
+    window.simulate_mouse_move(at);
+    window.simulate_mouse_down(at, MouseButton::Left);
+    window.draw();
+    window.simulate_mouse_up(at, MouseButton::Left);
+    window.draw();
+}
+
+#[test]
+fn reset_and_named_shades_take_a_slow_click_over_unapplied_field_text() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    let edits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    window.update(|view, _, cx| {
+        let edits = edits.clone();
+        cx.subscribe(&view.model, move |_, _, SettingEdited(setting), _| {
+            edits.borrow_mut().push(setting.path);
+        })
+        .detach();
+    });
+    let black_edits = |edits: &std::cell::RefCell<Vec<&str>>| {
+        edits.borrow().iter().filter(|path| **path == BLACK).count()
+    };
+    let catalog::Control::Color(presets) = setting(BLACK).control else {
+        unreachable!()
+    };
+
+    // Text that is not a colour neither refuses nor moves Reset on the press.
+    for typed in ["#12", "000000", "#123456"] {
+        save_black(&mut window, "#1C1814");
+        type_colour(&mut window, BLACK, typed);
+        let reset = reset_point(&mut window);
+        edits.borrow_mut().clear();
+        press(&mut window, reset);
+        assert_eq!(shade_open(&window), None, "{typed}");
+        assert_eq!(
+            colour_of(&window, BLACK),
+            SettingValue::Text("#000000".into()),
+            "{typed}"
+        );
+        assert_eq!(field(&window, BLACK), "#000000", "{typed}");
+        assert!(unrefused(&window), "{typed}");
+        assert!(editing(&mut window, BLACK), "{typed}");
+        assert_eq!(black_edits(&edits), 1, "{typed}: only Reset applies");
+    }
+    // A named shade, likewise, applies alone.
+    for typed in ["#12", "#123456"] {
+        type_colour(&mut window, BLACK, typed);
+        let row = shade_point(&mut window, 2);
+        edits.borrow_mut().clear();
+        press(&mut window, row);
+        assert_eq!(shade_open(&window), None, "{typed}");
+        assert_eq!(colour_of(&window, BLACK), text(presets[2].value), "{typed}");
+        assert_eq!(field(&window, BLACK), presets[2].value, "{typed}");
+        assert!(unrefused(&window), "{typed}");
+        assert_eq!(black_edits(&edits), 1, "{typed}: only the shade applies");
+        // Back to the default for the next round.
+        save_black(&mut window, "#000000");
+    }
+}
+
+#[test]
+fn closing_a_shade_menu_leaves_no_refusal_or_unapplied_text_behind() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    let settled = |window: &mut TestAppWindow<SettingsWindow>, path: &str| {
+        assert_eq!(shade_open(window), None, "{path}");
+        assert!(unrefused(window), "{path}");
+        assert_eq!(field(window, BLACK), "#000000", "{path}");
+        assert_eq!(
+            colour_of(window, BLACK),
+            SettingValue::Text("#000000".into()),
+            "{path}"
+        );
+    };
+    // A refusal shows beside the field while the menu is open.
+    let refuse = |window: &mut TestAppWindow<SettingsWindow>| {
+        type_colour(window, BLACK, "#12");
+        window.simulate_keystroke("tab");
+        window.draw();
+        let refused = window.read(|view, _| view.refused.clone());
+        assert_eq!(refused.map(|(setting, _)| setting.path), Some(BLACK));
+        assert!(focused_on(window, |view, _| view.presets.clone()));
+    };
+
+    // Escape, from outside the field.
+    refuse(&mut window);
+    window.simulate_keystroke("escape");
+    window.draw();
+    settled(&mut window, "escape");
+    // Enter on the named shades keeps the shade and drops the text.
+    refuse(&mut window);
+    window.simulate_keystroke("enter");
+    window.draw();
+    settled(&mut window, "enter");
+    // A click outside, with the text still in the field.
+    type_colour(&mut window, BLACK, "#12");
+    let outside = chip_point(&mut window, 0, false);
+    click(&mut window, outside);
+    app.run_until_parked();
+    settled(&mut window, "click outside");
+    // Ctrl+F, with the text still in the field.
+    type_colour(&mut window, BLACK, "#12");
+    window.simulate_keystroke("secondary-f");
+    window.draw();
+    app.run_until_parked();
+    settled(&mut window, "ctrl-f");
+    // Ctrl+F, or any other move of the keyboard out of the menu, from the
+    // named shades while the field's refusal shows.
+    refuse(&mut window);
+    window.simulate_keystroke("secondary-f");
+    window.draw();
+    settled(&mut window, "ctrl-f from the shades");
+    refuse(&mut window);
+    window.update(|view, window, cx| view.tabs[0].focus(window, cx));
+    window.draw();
+    settled(&mut window, "focus out");
+    // A colour left in the field is applied as the menu closes, so the
+    // field never holds what the canvas does not show.
+    type_colour(&mut window, BLACK, "#123456");
+    window.simulate_keystroke("secondary-f");
+    window.draw();
+    assert_eq!(shade_open(&window), None);
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#123456".into())
+    );
+    assert_eq!(field(&window, BLACK), "#123456");
+    save_black(&mut window, "#000000");
+
+    // Another page closes it, even before the menu was first drawn.
+    refuse(&mut window);
+    window.update(|view, window, cx| view.select_page(Section::Settings(Page::View), window, cx));
+    window.draw();
+    settled(&mut window, "page");
+    window.update(|view, window, cx| {
+        view.select_page(Section::Settings(Page::Appearance), window, cx);
+        view.open_shade(setting(BLACK), window, cx);
+        view.select_page(Section::Settings(Page::View), window, cx);
+    });
+    window.draw();
+    settled(&mut window, "page before paint");
+    // So does a search that hides its row, but not one that shows it.
+    window.update(|view, window, cx| {
+        view.select_page(Section::Settings(Page::Appearance), window, cx);
+        view.open_shade(setting(BLACK), window, cx);
+        view.set_query("canvas", cx);
+    });
+    assert_eq!(shade_open(&window), Some(BLACK));
+    window.update(|view, _, cx| view.set_query("zoom", cx));
+    window.draw();
+    settled(&mut window, "search");
+}
+
+#[test]
+fn a_shade_refusal_is_named_in_place_as_a_status() {
+    assert_eq!(
+        node(refusal("Use #RRGGBB".into())),
+        named(Role::Status, "Use #RRGGBB")
+    );
+}
+
 #[test]
 fn the_page_slider_toggle_is_saved_and_every_reader_follows_it() {
     let directory = tempfile::tempdir().unwrap();

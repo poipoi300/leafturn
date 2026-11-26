@@ -7,10 +7,10 @@ mod shortcuts;
 use gpui_kit::{
     Anchor, AnchoredPositionMode, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent,
     Context, CursorStyle, Div, Entity, FocusHandle, Focusable as _, FontWeight, Global, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _, Render,
-    Role, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TitlebarOptions, Toggled, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowOptions, anchored,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, Role, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Toggled,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, anchored,
     component::Theme as KitTheme,
     component::input::{Input, InputEvent, InputState},
     deferred, div, point, px, size, svg, transparent_black,
@@ -97,10 +97,17 @@ pub struct SettingsWindow {
     menu: FocusHandle,
     /// The open shade menu's named shades.
     presets: FocusHandle,
-    /// Where the chips of a choice with shades were laid out.
+    /// Where the chips of a choice with shades were laid out, for tests to
+    /// click them.
+    #[cfg(test)]
     chips: ScrollHandle,
-    /// Where the open shade menu's named shades were laid out.
+    /// Where the open shade menu's named shades were laid out, for tests to
+    /// click them.
+    #[cfg(test)]
     shade_rows: ScrollHandle,
+    /// Where the open shade menu's parts were laid out, Reset last.
+    #[cfg(test)]
+    shade_parts: ScrollHandle,
     tabs: [FocusHandle; Section::ALL.len()],
     /// One focus handle per catalogued setting, for its control: for a
     /// colour that refines a choice, the button that opens its menu.
@@ -272,8 +279,9 @@ impl SettingsWindow {
             }),
             // The keyboard went elsewhere, such as to the search: the menu
             // of shades closes behind it.
-            cx.on_focus_out(&menu, window, |view, _, _, cx| {
-                if view.shade.take().is_some() {
+            cx.on_focus_out(&menu, window, |view, _, window, cx| {
+                if let Some(shade) = view.shade.take() {
+                    view.settle_shade(shade, window, cx);
                     cx.notify();
                 }
             }),
@@ -317,8 +325,12 @@ impl SettingsWindow {
             shade: None,
             menu,
             presets: cx.focus_handle(),
+            #[cfg(test)]
             chips: ScrollHandle::new(),
+            #[cfg(test)]
             shade_rows: ScrollHandle::new(),
+            #[cfg(test)]
+            shade_parts: ScrollHandle::new(),
             // Arrows move between pages; Tab enters at the selected one.
             tabs: std::array::from_fn(|_| cx.focus_handle()),
             controls: (0..count).map(|_| focus(cx)).collect(),
@@ -492,6 +504,10 @@ impl SettingsWindow {
     }
 
     fn select_page(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        // The keyboard goes to the page tabs, so an open shade menu closes.
+        if let Some(shade) = self.shade.take() {
+            self.settle_shade(shade, window, cx);
+        }
         if section != Section::Shortcuts {
             self.shortcuts.drop_recording();
         }
@@ -522,15 +538,64 @@ impl SettingsWindow {
 
     /// Chooses a shade from its menu: the colour, then the choice it refines,
     /// so the canvas shows what was picked.
+    /// Its field shows the shade at once, so that the field leaving focus
+    /// as the menu closes does not apply what it held before.
     fn choose_shade(
         &mut self,
         shade: &'static Setting,
         value: SettingValue,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.edit(shade, value, cx) {
+            self.show_saved(shade, window, cx);
             self.select_refined(shade, cx);
         }
+    }
+
+    /// Shows the saved colour in `setting`'s field, as the file spells it.
+    fn show_saved(&self, setting: &'static Setting, window: &mut Window, cx: &mut App) {
+        if let (Some(field), SettingValue::Text(saved)) = (
+            &self.hex[index(setting)],
+            setting.value(self.model.read(cx).settings()),
+        ) && *field.read(cx).value() != *saved
+        {
+            field.update(cx, |field, cx| field.set_value(saved, window, cx));
+        }
+    }
+
+    /// Drops the refusal of an edit of `setting`, and its message.
+    fn forget_refusal(&mut self, setting: &'static Setting) {
+        let Some((refused, issue)) = self
+            .refused
+            .take_if(|(refused, _)| std::ptr::eq(*refused, setting))
+        else {
+            return;
+        };
+        if self.error.as_deref() == Some(format!("{}: {issue}", refused.label).as_str()) {
+            self.error = None;
+        }
+    }
+
+    /// Shows the saved colour in `setting`'s field again and drops a refusal
+    /// of what it held.
+    fn restore_colour(&mut self, setting: &'static Setting, window: &mut Window, cx: &mut App) {
+        self.show_saved(setting, window, cx);
+        self.forget_refusal(setting);
+    }
+
+    /// Settles the field of a shade whose menu just closed: a colour it
+    /// holds is applied, and anything else gives way to the saved colour, so
+    /// no unapplied text or refusal outlives the menu.
+    fn settle_shade(
+        &mut self,
+        shade: &'static Setting,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field = self.hex[index(shade)].clone().expect("a shade has a field");
+        composition::cancel(&field, window, cx);
+        self.commit_colour(shade, &field, false, window, cx);
     }
 
     /// Selects the choice `shade` refines, unless it is selected already.
@@ -551,12 +616,13 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Closes the menu of shades and gives the keyboard back to the button
-    /// that opened it.
+    /// Closes the menu of shades, settles its field and gives the keyboard
+    /// back to the button that opened it.
     fn close_shade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(shade) = self.shade.take() else {
             return;
         };
+        self.settle_shade(shade, window, cx);
         self.controls[index(shade)].focus(window, cx);
         cx.notify();
     }
@@ -564,12 +630,7 @@ impl SettingsWindow {
     /// Closes the menu of shades and drops what its field holds unapplied.
     fn dismiss_shade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(shade) = self.shade else { return };
-        if let (Some(field), SettingValue::Text(saved)) = (
-            &self.hex[index(shade)],
-            shade.value(self.model.read(cx).settings()),
-        ) {
-            field.update(cx, |field, cx| field.set_value(saved, window, cx));
-        }
+        self.restore_colour(shade, window, cx);
         self.close_shade(window, cx);
     }
 
@@ -593,6 +654,13 @@ impl SettingsWindow {
     /// until Escape, a choice or a click elsewhere closes the menu.
     fn cycle_shade_menu(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(shade) = self.shade else { return };
+        // Leaving the field applies it first, since a colour that is or is
+        // not the default changes whether Reset is one of the stops.
+        let field = self.hex[index(shade)].clone().expect("a shade has a field");
+        if field.read(cx).focus_handle(cx).is_focused(window) {
+            composition::cancel(&field, window, cx);
+            self.commit_colour(shade, &field, false, window, cx);
+        }
         let stops = self.shade_menu_stops(shade, cx);
         let count = stops.len();
         let next = match stops.iter().position(|stop| stop.is_focused(window)) {
@@ -608,6 +676,8 @@ impl SettingsWindow {
     /// changes nothing but the field, which shows it as the file does, and
     /// clears a refusal it corrects. Enter in a shade's field also selects
     /// the choice it refines and closes its menu once the colour is valid.
+    /// A refusal shows beside the open menu's field; with the menu closed
+    /// it has nowhere to show, so the field shows the saved colour again.
     fn commit_colour(
         &mut self,
         setting: &'static Setting,
@@ -625,14 +695,11 @@ impl SettingsWindow {
         let value = SettingValue::Text(value);
         let changed = value != setting.value(self.model.read(cx).settings());
         if !changed {
-            self.error = None;
-            self.refused = None;
-            if let SettingValue::Text(saved) = value
-                && *field.read(cx).value() != *saved
-            {
-                field.update(cx, |field, cx| field.set_value(saved, window, cx));
-            }
+            self.restore_colour(setting, window, cx);
         } else if !self.edit(setting, value, cx) {
+            if self.shade != Some(setting) {
+                self.restore_colour(setting, window, cx);
+            }
             return;
         }
         // A new colour, or Enter on the saved one, picks the choice it refines.
@@ -812,7 +879,7 @@ impl SettingsWindow {
             ("up" | "left", None) | ("end", _) => last,
             _ => return,
         };
-        self.choose_shade(shade, text(presets[next].value), cx);
+        self.choose_shade(shade, text(presets[next].value), window, cx);
         cx.stop_propagation();
     }
 
@@ -1220,6 +1287,7 @@ impl SettingsWindow {
             .on_key_down(cx.listener(move |view, event, window, cx| {
                 view.choice_key(setting, choices, event, window, cx);
             }));
+        #[cfg(test)]
         if setting.refinements().next().is_some() {
             group = group.track_scroll(&self.chips);
         }
@@ -1597,7 +1665,6 @@ impl SettingsWindow {
         let mut list = div()
             .id("shade-presets")
             .track_focus(&self.presets)
-            .track_scroll(&self.shade_rows)
             .role(Role::RadioGroup)
             .aria_label(format!("{} presets", shade.label))
             .flex()
@@ -1614,14 +1681,21 @@ impl SettingsWindow {
             .on_key_down(cx.listener(move |view, event, window, cx| {
                 view.shade_key(shade, presets, event, window, cx);
             }));
+        #[cfg(test)]
+        {
+            list = list.track_scroll(&self.shade_rows);
+        }
         for (offset, preset) in presets.iter().enumerate() {
             let checked = value == text(preset.value);
             list = list.child(
                 shade_row(preset, checked, focused && checked, palette)
                     .aria_position_in_set(offset + 1)
                     .aria_size_of_set(presets.len())
+                    // The keyboard stays put until the click, so the field
+                    // does not apply or refuse what it holds on the press.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                        view.choose_shade(shade, text(preset.value), cx);
+                        view.choose_shade(shade, text(preset.value), window, cx);
                         view.close_shade(window, cx);
                     })),
             );
@@ -1704,19 +1778,17 @@ impl SettingsWindow {
                     ),
             );
         if let Some(issue) = refused {
-            menu = menu.child(
-                div()
-                    .id("shade-refused")
-                    .px(px(RING))
-                    .text_size(px(12.0))
-                    .child(issue),
-            );
+            menu = menu.child(refusal(issue));
         }
         let default = shade.default_value();
         if value != default {
             menu = menu
                 .child(rule())
                 .child(self.shade_reset(shade, &default, palette, cx));
+        }
+        #[cfg(test)]
+        {
+            menu = menu.track_scroll(&self.shade_parts);
         }
         menu
     }
@@ -1749,8 +1821,10 @@ impl SettingsWindow {
             .hover(move |style| style.bg(rows.hover))
             .active(move |style| style.bg(rows.pressed))
             .focus_visible(move |style| style.border_color(ink))
+            // As for a named shade, the press leaves the keyboard where it is.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                view.choose_shade(shade, value.clone(), cx);
+                view.choose_shade(shade, value.clone(), window, cx);
                 view.close_shade(window, cx);
             }))
             .child(format!("Reset to {name}"))
@@ -1911,6 +1985,18 @@ fn shade_row(
     } else {
         row.hover(move |style| style.bg(rows.hover))
     }
+}
+
+/// Why a shade menu's field was refused, under the field. The footer's
+/// alert announces it; this names it in place.
+fn refusal(issue: String) -> Stateful<Div> {
+    div()
+        .id("shade-refused")
+        .role(Role::Status)
+        .aria_label(issue.clone())
+        .px(px(RING))
+        .text_size(px(12.0))
+        .child(issue)
 }
 
 /// A square of `color`, outlined so that it shows on any fill.
