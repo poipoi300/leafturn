@@ -5019,6 +5019,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "lt-fuzz"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "image",
+ "lt-core",
+ "lt-format-api",
+ "lt-heif",
+ "lt-image",
+ "lt-input",
+ "lt-png",
+ "lt-provider-zip",
+ "lt-raster",
+ "lt-settings",
+ "lt-source",
+ "lt-theme",
+ "png 0.18.1",
+ "serde",
+ "toml 1.2.1+spec-1.1.0",
+]
+
+[[package]]
 name = "lt-fx"
 version = "0.1.0"
 dependencies = [

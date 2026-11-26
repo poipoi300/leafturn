@@ -1,0 +1,164 @@
+name: Fuzz
+
+# Pull requests get a short libFuzzer smoke run of every target; the nightly
+# campaign gives each target its own runner for longer. docs/fuzzing.md
+# explains the targets, the corpus and how to reproduce a failure. The stable
+# corpus replay runs with the other tests in CI's gates.
+
+on:
+  pull_request:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds of fuzzing per target
+        default: "900"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  # Move these pins together with docs/fuzzing.md; tests/test_fuzz.py checks.
+  NIGHTLY: nightly-2026-11-26
+  CARGO_FUZZ: 0.13.2
+  # libheif for probe_heif, with the HEVC decoder its seeds use.
+  APT_PACKAGES: libheif-dev libheif-plugin-libde265 pkg-config libclang-dev
+
+jobs:
+  targets:
+    name: List fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: list
+        name: Read the binaries of fuzz/Cargo.toml
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+          import json
+          import tomllib
+
+          with open("fuzz/Cargo.toml", "rb") as manifest:
+              names = [binary["name"] for binary in tomllib.load(manifest)["bin"]]
+          print("targets=" + json.dumps(names))
+          EOF
+
+  smoke:
+    name: Smoke-fuzz every target
+    if: github.event_name == 'pull_request'
+    needs: targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FUZZ_SECONDS: 30
+      TARGETS: ${{ needs.targets.outputs.targets }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install libheif
+        run: |
+          read -ra packages <<<"$APT_PACKAGES"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      - name: Install the pinned nightly
+        run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz -> target
+          key: ${{ env.NIGHTLY }}
+      - name: Install cargo-fuzz
+        run: cargo +"$NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ" --locked
+      - name: Build every target with debug assertions and AddressSanitizer
+        run: |
+          cp Cargo.lock fuzz/Cargo.lock
+          cargo +"$NIGHTLY" fuzz build -O --debug-assertions --features heif
+      - name: Fuzz each target from its seeds
+        run: |
+          set -euo pipefail
+          failed=()
+          for target in $(jq -r '.[]' <<<"$TARGETS"); do
+            options=(-max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 -print_final_stats=1)
+            dictionary="$GITHUB_WORKSPACE/fuzz/dict/$target.dict"
+            if [[ -f $dictionary ]]; then options+=(-dict="$dictionary"); fi
+            echo "::group::$target"
+            if ! cargo +"$NIGHTLY" fuzz run -O --debug-assertions --features heif "$target" -- "${options[@]}"; then
+              failed+=("$target")
+            fi
+            echo "::endgroup::"
+          done
+          if ((${#failed[@]})); then
+            echo "::error::fuzzing failed in ${failed[*]}; the reproducers are in the fuzz-artifacts-smoke artifact"
+            exit 1
+          fi
+      - name: Keep the reproducers
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-smoke
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
+  campaign:
+    name: Fuzz ${{ matrix.target }}
+    # Scheduled runs wait for a public repository, where runner minutes are
+    # free; a manual dispatch always runs.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'schedule' && !github.event.repository.private)
+    needs: targets
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.targets) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      FUZZ_SECONDS: ${{ inputs.seconds || '900' }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Check the campaign length
+        run: |
+          if ! [[ $FUZZ_SECONDS =~ ^[0-9]+$ ]] || ((FUZZ_SECONDS < 1 || FUZZ_SECONDS > 5400)); then
+            echo "::error::seconds must be a whole number from 1 to 5400, not $FUZZ_SECONDS"
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install libheif
+        run: |
+          read -ra packages <<<"$APT_PACKAGES"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      - name: Install the pinned nightly
+        run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz -> target
+          key: ${{ env.NIGHTLY }}
+      - name: Install cargo-fuzz
+        run: cargo +"$NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ" --locked
+      - name: Fuzz from the seeds
+        run: |
+          set -euo pipefail
+          cp Cargo.lock fuzz/Cargo.lock
+          options=(-max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 -print_final_stats=1)
+          dictionary="$GITHUB_WORKSPACE/fuzz/dict/$TARGET.dict"
+          if [[ -f $dictionary ]]; then options+=(-dict="$dictionary"); fi
+          cargo +"$NIGHTLY" fuzz run -O --debug-assertions --features heif "$TARGET" -- "${options[@]}"
+      - name: Keep the reproducers
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
