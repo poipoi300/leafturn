@@ -9,10 +9,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-use super::report::{Report, Why};
-use super::schema::Schema;
+use super::report::{DeclineCategory, Report, Why};
+use super::schema::{Kind, Schema};
 use super::settings::{StagedSettings, check};
 use super::source::USER_SETTING;
 
@@ -510,28 +510,18 @@ fn section<'v>(
     }
 }
 
-/// Drag-action parameter types by the name `JsonDragActionParameterConverter`
-/// gives them, with their properties (`MouseInput/DragActionParameter.cs`).
-/// A property is a number where `false`, a boolean where `true`.
-const DRAG_PARAMETERS: [(&str, &[(&str, bool)]); 3] = [
-    (
-        "MoveScale",
-        &[("Sensitivity", false), ("IsInertiaEnabled", true)],
-    ),
-    ("Move", &[("IsInertiaEnabled", true)]),
-    ("Sensitive", &[("Sensitivity", false)]),
-];
-const DRAG_PARAMETER_SUFFIX: &str = "DragActionParameter";
-
 /// The first member of a drag-action memento that NeeView's deserialiser
 /// rejects, as a path below the action, the value and what was expected.
 /// `DragActionMemento` has a `MouseButton` read with `GetString` and a
 /// `Parameter` read by `JsonDragActionParameterConverter`: an object whose
-/// first member is `$type` with a known name, or the older `Type` with a
-/// class name or null, then a `Value` object, then nothing. Null means
-/// "not set" for the memento and for either member; other members of the
-/// memento are skipped.
-fn drag_action_fault(action: &Value) -> Option<(String, &Value, &'static str)> {
+/// first member is `$type` with a known name from the generated schema, or
+/// the older `Type` with a class name or null, then a `Value` object, then
+/// nothing. Null means "not set" for the memento and for either member;
+/// other members of the memento are skipped.
+fn drag_action_fault<'v>(
+    action: &'v Value,
+    schema: &Schema,
+) -> Option<(String, &'v Value, &'static str)> {
     let memento = match action {
         Value::Null => return None,
         Value::Object(memento) => memento,
@@ -552,10 +542,9 @@ fn drag_action_fault(action: &Value) -> Option<(String, &Value, &'static str)> {
         return Some((at, parameter, tagged));
     };
     let mut members = members.iter();
-    let (properties, class) = match members.next() {
+    let (properties, known) = match members.next() {
         Some((tag, Value::String(name))) if tag == "$type" => {
-            let class = DRAG_PARAMETERS.iter().find(|(known, _)| known == name);
-            let Some(class) = class else {
+            let Some(class) = schema.drag_parameters.get(name) else {
                 return Some((at, parameter, "a known drag-action parameter type"));
             };
             (members, Some(class))
@@ -572,22 +561,33 @@ fn drag_action_fault(action: &Value) -> Option<(String, &Value, &'static str)> {
             }
             // An unknown legacy class, null among them, is skipped upstream,
             // value and all.
-            let class = DRAG_PARAMETERS.iter().find(|(known, _)| {
-                name.as_str()
-                    .and_then(|name| name.strip_suffix(DRAG_PARAMETER_SUFFIX))
-                    == Some(known)
+            let class = name.as_str().and_then(|class_name| {
+                schema
+                    .drag_parameters
+                    .values()
+                    .find(|parameter| parameter.class == class_name)
             });
             (properties.iter(), class)
         }
         _ => return Some((at, parameter, tagged)),
     };
-    let (_, known) = class?;
+    let known = known?;
     properties.into_iter().find_map(|(name, value)| {
-        let &(_, boolean) = known.iter().find(|(property, _)| property == name)?;
-        let (fits, expected) = if boolean {
-            (value.is_boolean(), "a boolean")
-        } else {
-            (value.is_number(), "a number")
+        let property = known
+            .properties
+            .iter()
+            .find(|property| property.name == *name)?;
+        let (fits, expected) = match property.value.kind {
+            Kind::Bool => (value.is_boolean(), "a boolean"),
+            Kind::Int => (value.is_i64() || value.is_u64(), "an integer"),
+            Kind::Double => (value.is_number(), "a number"),
+            Kind::String => (value.is_string() || value.is_null(), "a string"),
+            Kind::Object => (value.is_object() || value.is_null(), "an object"),
+            Kind::Enum => (
+                value.is_string() || value.is_null(),
+                "an enumeration member name",
+            ),
+            Kind::Opaque => (true, "any value"),
         };
         (!fits).then(|| (format!("{at}.{name}"), value, expected))
     })
@@ -734,7 +734,7 @@ pub(crate) fn read_keymap(
         let at = format!("DragActions.{name}");
         // NeeView deserialises every entry before it looks any name up, so
         // a fault under an unknown name counts as much as under a known one.
-        if let Some((member, value, expected)) = drag_action_fault(action) {
+        if let Some((member, value, expected)) = drag_action_fault(action, schema) {
             let at = format!("{at}{member}");
             report.unmapped(USER_SETTING, at, value, Why::WrongType { expected });
         } else if !schema.drag_actions.contains(name) {
@@ -747,16 +747,24 @@ pub(crate) fn read_keymap(
         }
     }
     report.count("drag actions changed", keymap.drag_actions.len());
-    for (name, why) in [
-        ("ContextMenu", Why::NotStaged),
-        ("SusiePlugins", Why::NotStaged),
+    for (name, category, reason) in [
+        (
+            "ContextMenu",
+            DeclineCategory::UnsupportedFeature,
+            "custom NeeView context menu layout is not imported",
+        ),
+        (
+            "SusiePlugins",
+            DeclineCategory::Susie,
+            "Susie plugins are Windows-only native binaries and are not imported",
+        ),
     ] {
         if let Some(value) = document.get(name).filter(|value| !value.is_null()) {
-            report.unmapped(
+            report.decline(
                 USER_SETTING,
                 name,
-                &json!(format!("{} bytes of JSON", value.to_string().len())),
-                why,
+                category,
+                format!("{reason} ({} bytes of JSON)", value.to_string().len()),
             );
         }
     }
@@ -813,6 +821,7 @@ fn report_gesture_conflicts(
 mod tests {
     use super::*;
     use crate::neeview::schema::testing::mini;
+    use serde_json::json;
 
     fn read(
         document: Value,
@@ -917,6 +926,7 @@ mod tests {
 
     #[test]
     fn a_drag_action_is_checked_as_its_deserialiser_reads_it() {
+        let schema = mini();
         for accepted in [
             json!(null),
             json!({}),
@@ -929,7 +939,7 @@ mod tests {
             json!({ "Parameter": { "Type": "GoneDragActionParameter", "Value": { "IsInertiaEnabled": 7 } } }),
             json!({ "Parameter": { "Type": null, "Value": { "IsInertiaEnabled": 7 } } }),
         ] {
-            assert_eq!(drag_action_fault(&accepted), None, "{accepted}");
+            assert_eq!(drag_action_fault(&accepted, &schema), None, "{accepted}");
         }
         let tagged = "an object that starts with `$type` or `Type`";
         let value = "only a `Value` object after `Type`";
@@ -995,7 +1005,8 @@ mod tests {
                 "a number",
             ),
         ] {
-            let fault = drag_action_fault(&refused).map(|(at, _, expected)| (at, expected));
+            let fault =
+                drag_action_fault(&refused, &schema).map(|(at, _, expected)| (at, expected));
             assert_eq!(fault, Some((at.to_owned(), expected)), "{refused}");
         }
     }
@@ -1298,12 +1309,12 @@ mod tests {
     }
 
     #[test]
-    fn drag_actions_and_untranslated_tables_are_accounted_for() {
+    fn drag_actions_and_declined_tables_are_accounted_for() {
         let (keymap, report) = read(
             json!({
                 "DragActions": { "Move": { "MouseButton": "MiddleButton" }, "Teleport": {} },
                 "ContextMenu": { "Children": [] },
-                "SusiePlugins": null
+                "SusiePlugins": { "ifjpeg.spi": { "IsEnabled": true } }
             }),
             &[],
             &[],
@@ -1317,11 +1328,17 @@ mod tests {
             .iter()
             .map(|unmapped| (unmapped.at.as_str(), unmapped.why.clone()))
             .collect();
+        assert_eq!(found, [("DragActions.Teleport", Why::UnknownKey)]);
+        let declined: Vec<_> = report
+            .declined
+            .iter()
+            .map(|item| (item.at.as_str(), item.category))
+            .collect();
         assert_eq!(
-            found,
+            declined,
             [
-                ("DragActions.Teleport", Why::UnknownKey),
-                ("ContextMenu", Why::NotStaged)
+                ("ContextMenu", DeclineCategory::UnsupportedFeature),
+                ("SusiePlugins", DeclineCategory::Susie),
             ]
         );
     }

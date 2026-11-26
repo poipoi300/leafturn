@@ -168,6 +168,7 @@ struct Raw {
     input_schemes: BTreeMap<String, BTreeMap<String, String>>,
     command_aliases: Vec<CommandAlias>,
     drag_actions: Vec<DragAction>,
+    drag_parameters: BTreeMap<String, Parameter>,
 }
 
 /// The whole schema, indexed for lookup.
@@ -187,6 +188,8 @@ pub struct Schema {
     pub command_aliases: BTreeMap<String, Option<String>>,
     /// Drag action names.
     pub drag_actions: Vec<String>,
+    /// Drag-action parameter types by discriminator.
+    pub drag_parameters: BTreeMap<String, Parameter>,
 }
 
 static NEEVIEW_46_3: LazyLock<Schema> = LazyLock::new(|| {
@@ -228,6 +231,7 @@ impl Schema {
                 .into_iter()
                 .map(|action| action.name)
                 .collect(),
+            drag_parameters: raw.drag_parameters,
         })
     }
 
@@ -289,6 +293,20 @@ mod tests {
         assert_eq!(schema.command_aliases["ToggleVisibleTitleBar"], None);
         assert_eq!(schema.input_schemes["TypeB"]["NextPage"], "Left,WheelDown");
         assert!(schema.drag_actions.contains(&"Move".to_owned()));
+        assert_eq!(
+            schema.drag_parameters["MoveScale"].class,
+            "MoveScaleDragActionParameter"
+        );
+        let generated = Schema::neeview_46_3();
+        assert_eq!(generated.drag_parameters.len(), 3);
+        assert_eq!(
+            generated.drag_parameters["Move"].class,
+            "MoveDragActionParameter"
+        );
+        assert_eq!(
+            generated.drag_parameters["Sensitive"].class,
+            "SensitiveDragActionParameter"
+        );
     }
 
     #[test]

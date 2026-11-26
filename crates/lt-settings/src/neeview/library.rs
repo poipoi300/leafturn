@@ -36,6 +36,7 @@ const PLAYLIST_EXTENSION: &str = ".nvpls";
 /// Records being staged, with the report and the mapping they are checked against.
 pub(crate) struct Stage<'a> {
     pub records: Records,
+    pub search_histories: BTreeMap<String, Vec<String>>,
     pub report: Report,
     map: &'a PathMap,
 }
@@ -44,6 +45,7 @@ impl<'a> Stage<'a> {
     pub fn new(map: &'a PathMap) -> Self {
         Self {
             records: Records::default(),
+            search_histories: BTreeMap::new(),
             report: Report::default(),
             map,
         }
@@ -272,8 +274,37 @@ pub(crate) fn read_history(
         "PageListSearchHistory",
         "SearchHistory",
     ] {
-        if let Some(words) = root.get(name).filter(|words| !words.is_null()) {
-            stage.report.unmapped(HISTORY, name, words, Why::NotStaged);
+        match root.get(name) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(entries)) => {
+                let mut words = Vec::new();
+                for (index, entry) in entries.iter().enumerate() {
+                    match entry.as_str() {
+                        Some(word) => {
+                            if !word.is_empty() && !words.iter().any(|seen| seen == word) {
+                                words.push(word.to_owned());
+                            }
+                        }
+                        None => stage.report.unmapped(
+                            HISTORY,
+                            format!("{name}[{index}]"),
+                            entry,
+                            Why::WrongType {
+                                expected: "a string",
+                            },
+                        ),
+                    }
+                }
+                if !words.is_empty() {
+                    stage.report.count("search history entries", words.len());
+                    stage.search_histories.insert(name.to_owned(), words);
+                }
+            }
+            Some(other) => {
+                stage
+                    .report
+                    .unmapped(HISTORY, name, other, Why::WrongType { expected: "a list" })
+            }
         }
     }
     Ok(root.get("Folders").and_then(Value::as_object).cloned())

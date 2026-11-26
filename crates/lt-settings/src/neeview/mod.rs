@@ -31,7 +31,7 @@ use format::{FormatError, FormatVersion};
 use json::Dialect;
 use library::Stage;
 use paths::{Found, PathMap, Probe};
-use report::{FileSummary, Report, Why};
+use report::{DeclineCategory, FileSummary, Report, Why};
 use schema::Schema;
 use settings::StagedSettings;
 use source::{BOOKMARK, FOLDERS, HISTORY, PAGEMARK, Profile, QUICK_ACCESS, USER_SETTING};
@@ -81,6 +81,8 @@ pub struct ImportPlan {
     pub keymap: StagedKeymap,
     /// Library records: books, bookmarks, folders, quick access, playlists.
     pub records: Records,
+    /// Staged search-box histories by NeeView list name.
+    pub search_histories: BTreeMap<String, Vec<String>>,
     /// File names of the profile's custom themes.
     pub themes: BTreeSet<String>,
     /// Counts, losses, conflicts and unresolved locations.
@@ -114,6 +116,8 @@ pub struct StagedProfile {
     pub settings: BTreeMap<String, Value>,
     /// Imported command bindings, drag actions and scripts.
     pub keymap: StagedKeymap,
+    /// Imported search histories by NeeView list name.
+    pub search_histories: BTreeMap<String, Vec<String>>,
     /// Imported theme file names.
     pub themes: BTreeSet<String>,
 }
@@ -128,13 +132,18 @@ pub struct ApplyReport {
     /// Command bindings, drag actions, scripts and themes added, changed or
     /// returned to their default.
     pub bindings_changed: usize,
+    /// Search history terms added.
+    pub search_histories_changed: usize,
 }
 
 impl ApplyReport {
     /// Whether applying left the staged profile exactly as it was.
     #[must_use]
     pub fn is_noop(&self) -> bool {
-        self.library.is_noop() && self.settings_changed == 0 && self.bindings_changed == 0
+        self.library.is_noop()
+            && self.settings_changed == 0
+            && self.bindings_changed == 0
+            && self.search_histories_changed == 0
     }
 }
 
@@ -230,10 +239,21 @@ impl ImportPlan {
         for theme in &self.themes {
             bindings_changed += usize::from(profile.themes.insert(theme.clone()));
         }
+        let mut search_histories_changed = 0;
+        for (kind, terms) in &self.search_histories {
+            let bucket = profile.search_histories.entry(kind.clone()).or_default();
+            for term in terms {
+                if !bucket.iter().any(|existing| existing == term) {
+                    bucket.push(term.clone());
+                    search_histories_changed += 1;
+                }
+            }
+        }
         ApplyReport {
             library,
             settings_changed,
             bindings_changed,
+            search_histories_changed,
         }
     }
 
@@ -466,9 +486,18 @@ pub fn dry_run(
         .collect();
     let Stage {
         records,
+        search_histories,
         mut report,
         ..
     } = stage;
+    for artifact in profile.skipped_artifacts() {
+        report.decline(
+            artifact,
+            artifact,
+            DeclineCategory::CacheOrBinary,
+            "disposable cache database or plugin binary is never read or imported",
+        );
+    }
     report.count("themes", themes.len());
     report.count("locations", records.locations.len());
     if let Some(probe) = probe {
@@ -487,6 +516,7 @@ pub fn dry_run(
         settings,
         keymap,
         records,
+        search_histories,
         themes,
         report,
     })

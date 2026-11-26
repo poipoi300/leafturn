@@ -1730,5 +1730,58 @@
       "name": "Gesture",
       "default_key": "RightButton"
     }
-  ]
+  ],
+  "drag_parameters": {
+    "MoveScale": {
+      "class": "MoveScaleDragActionParameter",
+      "properties": [
+        {
+          "name": "Sensitivity",
+          "type": "double",
+          "kind": "double",
+          "enum": null,
+          "nullable": false,
+          "default": 1.0,
+          "default_expr": "1.0"
+        },
+        {
+          "name": "IsInertiaEnabled",
+          "type": "bool",
+          "kind": "bool",
+          "enum": null,
+          "nullable": false,
+          "default": true,
+          "default_expr": "true"
+        }
+      ]
+    },
+    "Move": {
+      "class": "MoveDragActionParameter",
+      "properties": [
+        {
+          "name": "IsInertiaEnabled",
+          "type": "bool",
+          "kind": "bool",
+          "enum": null,
+          "nullable": false,
+          "default": true,
+          "default_expr": "true"
+        }
+      ]
+    },
+    "Sensitive": {
+      "class": "SensitiveDragActionParameter",
+      "properties": [
+        {
+          "name": "Sensitivity",
+          "type": "double",
+          "kind": "double",
+          "enum": null,
+          "nullable": false,
+          "default": 1.0,
+          "default_expr": "1.0"
+        }
+      ]
+    }
+  }
 }

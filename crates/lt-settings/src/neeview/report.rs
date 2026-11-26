@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::Serialize;
+
 /// Why a value from a save file is not carried into the staged import.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Why {
     /// NeeView 46.3 has no property of this name here.
     UnknownKey,
@@ -38,8 +40,6 @@ pub enum Why {
     NoUtcOffset,
     /// A tree node or list entry without a target.
     EmptyTarget,
-    /// Understood, but this importer stages no record for it yet.
-    NotStaged,
 }
 
 impl fmt::Display for Why {
@@ -67,13 +67,52 @@ impl fmt::Display for Why {
             }
             Self::NoUtcOffset => formatter.write_str("date has no UTC offset"),
             Self::EmptyTarget => formatter.write_str("entry has no target"),
-            Self::NotStaged => formatter.write_str("recognised, not staged by this importer yet"),
         }
     }
 }
 
+/// Category of a recognized item the importer explicitly declined to import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum DeclineCategory {
+    /// Windows-only integration or platform setting (task tray, ClearType, Aero snap, 7-Zip DLL paths).
+    WindowsOnly,
+    /// Susie image or archive plugin configuration or binary.
+    Susie,
+    /// Windows Imaging Component (WIC) setting.
+    Wic,
+    /// Disposable thumbnail cache database or executable plugin binary.
+    CacheOrBinary,
+    /// Recognized NeeView feature that Leafturn intentionally does not import.
+    UnsupportedFeature,
+}
+
+impl fmt::Display for DeclineCategory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WindowsOnly => formatter.write_str("Windows-only"),
+            Self::Susie => formatter.write_str("Susie plugin"),
+            Self::Wic => formatter.write_str("WIC"),
+            Self::CacheOrBinary => formatter.write_str("cache/binary"),
+            Self::UnsupportedFeature => formatter.write_str("unsupported feature"),
+        }
+    }
+}
+
+/// A recognized setting, section or artifact explicitly declined during import.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Declined {
+    /// Save file or profile path where the item appeared.
+    pub file: String,
+    /// Property path, top-level section name, or artifact path.
+    pub at: String,
+    /// Why this category is declined.
+    pub category: DeclineCategory,
+    /// Human-readable explanation.
+    pub reason: String,
+}
+
 /// A value left out of the staged import.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Unmapped {
     /// Save file the value came from.
     pub file: String,
@@ -86,7 +125,7 @@ pub struct Unmapped {
 }
 
 /// Two sources that disagree about one thing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Conflict {
     /// Save file, or files, involved.
     pub file: String,
@@ -97,7 +136,7 @@ pub struct Conflict {
 }
 
 /// One save file that was read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FileSummary {
     /// Name inside the profile.
     pub name: String,
@@ -108,12 +147,14 @@ pub struct FileSummary {
 }
 
 /// The result of a dry run.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Report {
     /// Files read, in reading order.
     pub files: Vec<FileSummary>,
     /// Staged records per kind.
     pub counts: BTreeMap<&'static str, usize>,
+    /// Recognized settings, sections and artifacts explicitly declined.
+    pub declined: Vec<Declined>,
     /// Values left out.
     pub unmapped: Vec<Unmapped>,
     /// Disagreements inside the source.
@@ -131,6 +172,21 @@ pub struct Report {
 impl Report {
     pub(crate) fn count(&mut self, kind: &'static str, amount: usize) {
         *self.counts.entry(kind).or_default() += amount;
+    }
+
+    pub(crate) fn decline(
+        &mut self,
+        file: &str,
+        at: impl Into<String>,
+        category: DeclineCategory,
+        reason: impl Into<String>,
+    ) {
+        self.declined.push(Declined {
+            file: file.to_owned(),
+            at: at.into(),
+            category,
+            reason: reason.into(),
+        });
     }
 
     pub(crate) fn unmapped(
@@ -176,6 +232,14 @@ impl fmt::Display for Report {
         writeln!(formatter, "Staged records:")?;
         for (kind, amount) in &self.counts {
             writeln!(formatter, "  {kind}: {amount}")?;
+        }
+        writeln!(formatter, "Explicitly declined: {}", self.declined.len())?;
+        for declined in &self.declined {
+            writeln!(
+                formatter,
+                "  [{}] {} {}: {}",
+                declined.category, declined.file, declined.at, declined.reason
+            )?;
         }
         writeln!(formatter, "Unmapped values: {}", self.unmapped.len())?;
         for unmapped in &self.unmapped {
@@ -243,6 +307,7 @@ mod tests {
                 },
                 "expected a number",
             ),
+            (Why::NullReference, "null where NeeView declares none"),
             (Why::IgnoredByUpstream, "obsolete; NeeView 46.3 ignores it"),
             (
                 Why::LegacyNotMigrated,
@@ -262,13 +327,35 @@ mod tests {
             ),
             (Why::NoUtcOffset, "date has no UTC offset"),
             (Why::EmptyTarget, "entry has no target"),
-            (
-                Why::NotStaged,
-                "recognised, not staged by this importer yet",
-            ),
         ];
         for (why, text) in reasons {
             assert_eq!(why.to_string(), text);
         }
+    }
+
+    #[test]
+    fn decline_categories_and_report_display_are_readable() {
+        let categories = [
+            (DeclineCategory::WindowsOnly, "Windows-only"),
+            (DeclineCategory::Susie, "Susie plugin"),
+            (DeclineCategory::Wic, "WIC"),
+            (DeclineCategory::CacheOrBinary, "cache/binary"),
+            (DeclineCategory::UnsupportedFeature, "unsupported feature"),
+        ];
+        for (category, label) in categories {
+            assert_eq!(category.to_string(), label);
+        }
+        let mut report = Report::default();
+        report.decline(
+            "UserSetting.json",
+            "SusiePlugins",
+            DeclineCategory::Susie,
+            "Windows-only plugin",
+        );
+        let rendered = report.to_string();
+        assert!(rendered.contains("Explicitly declined: 1"));
+        assert!(
+            rendered.contains("[Susie plugin] UserSetting.json SusiePlugins: Windows-only plugin")
+        );
     }
 }

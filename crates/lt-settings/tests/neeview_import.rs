@@ -3,16 +3,17 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use lt_catalog::library::{Located, LocatorKey, RecordKind, Resolution, Timestamp, TreeLeafId};
 use lt_core::book_setting::{
     AutoRotate, BookSetting, PageMode, PageSelectMode, PageSortMode, ReadOrder, SelectMode,
 };
+use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
 use lt_settings::neeview::commands::{Origin, Script};
 use lt_settings::neeview::paths::{Entry, PathMap, PathStyle, Probe};
-use lt_settings::neeview::report::Why;
+use lt_settings::neeview::report::{DeclineCategory, Why};
 use lt_settings::neeview::schema::Schema;
 use lt_settings::neeview::source::Profile;
 use lt_settings::neeview::{ImportError, ImportPlan, StagedProfile, Whole, dry_run};
@@ -64,14 +65,13 @@ fn backup_entries(directory: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 fn backup_zip(entries: &[(String, Vec<u8>)]) -> Cursor<Vec<u8>> {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut builder = ZipBuilder::new(Cursor::new(Vec::new()));
     for (name, bytes) in entries {
-        writer
-            .start_file(name.as_str(), zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(bytes).unwrap();
+        let mut spec = MemberSpec::stored(name.as_bytes());
+        spec.storage = Storage::Deflated;
+        builder.add(spec, bytes).unwrap();
     }
-    let mut cursor = writer.finish().unwrap();
+    let mut cursor = builder.finish(&[], Zip64::Auto).unwrap();
     cursor.set_position(0);
     cursor
 }
@@ -96,6 +96,7 @@ fn current_plan(map: &PathMap) -> ImportPlan {
     .unwrap()
 }
 
+// Name kept to match the ledger reference; search histories are now staged too.
 #[test]
 fn current_profile_stages_every_file_with_nothing_lost_but_the_search_history() {
     let plan = current_plan(&no_map());
@@ -139,16 +140,17 @@ fn current_profile_stages_every_file_with_nothing_lost_but_the_search_history() 
             ("quick access entries", 3),
             ("quick access folders", 1),
             ("scripts (disabled until reviewed)", 2),
+            ("search history entries", 1),
             ("settings changed from default", 16),
             ("themes", 1),
         ]
     );
-    let unmapped: Vec<_> = report
-        .unmapped
-        .iter()
-        .map(|unmapped| (unmapped.at.as_str(), unmapped.why.clone()))
-        .collect();
-    assert_eq!(unmapped, [("BookshelfSearchHistory", Why::NotStaged)]);
+    assert!(report.unmapped.is_empty());
+    assert!(report.declined.is_empty());
+    assert_eq!(
+        plan.search_histories.get("BookshelfSearchHistory"),
+        Some(&vec!["vol".to_owned()])
+    );
     assert_eq!(report.conflicts, []);
     assert_eq!(plan.themes.iter().collect::<Vec<_>>(), ["Paper.json"]);
 }
@@ -1052,8 +1054,11 @@ fn legacy_profile_is_brought_up_to_46_3() {
             ("Config.Pagemark", Why::IgnoredByUpstream),
             ("Config.Mystery", Why::UnknownKey),
             ("Commands.ToggleVisibleTitleBar", Why::UnknownCommand),
-            ("SearchHistory", Why::NotStaged),
         ]
+    );
+    assert_eq!(
+        plan.search_histories.get("SearchHistory"),
+        Some(&vec!["vol".to_owned()])
     );
 
     let commands = &plan.keymap.commands;
@@ -1633,4 +1638,92 @@ fn the_slider_section_is_staged_and_read_as_native_slider_settings() {
         plan.settings.values["Slider.IsHidePageSliderInAutoHideMode"],
         json!(false)
     );
+}
+
+#[test]
+fn cache_binaries_and_windows_features_are_explicitly_declined_never_dropped_silently() {
+    let entries = vec![
+        (
+            "UserSetting.json".to_owned(),
+            br#"{
+                "Format": "NeeView/46.3.0",
+                "Config": {
+                    "Susie": { "IsEnabled": true },
+                    "Image": { "Standard": { "UseWicInformation": true } },
+                    "Archive": { "SevenZip": { "X64DllPath": "C:\\Tools\\7z.dll" } },
+                    "Thumbnail": { "ThumbnailCacheFilePath": "C:\\NeeView\\Cache.db" }
+                },
+                "DragActions": {
+                    "Move": { "Parameter": { "$type": "Move", "IsInertiaEnabled": true } },
+                    "Scale": { "Parameter": { "$type": "Sensitive", "Sensitivity": 1.25 } },
+                    "MoveScale": { "Parameter": { "$type": "MoveScale", "Sensitivity": 0.9, "IsInertiaEnabled": false } }
+                },
+                "ContextMenu": { "Children": [] },
+                "SusiePlugins": { "ifjpeg.spi": { "IsEnabled": true } }
+            }"#
+            .to_vec(),
+        ),
+        (
+            "History.json".to_owned(),
+            br#"{
+                "Format": "NeeView.History/46.3.0",
+                "Items": [],
+                "BookshelfSearchHistory": ["alpha", "beta", "alpha"],
+                "BookmarkSearchHistory": ["fav"]
+            }"#
+            .to_vec(),
+        ),
+        ("Cache.db".to_owned(), b"NOT_READ_BINARY_CACHE".to_vec()),
+        (
+            r"Plugins\ifjpeg.spi".to_owned(),
+            b"MZ_FAKE_SUSIE_BINARY".to_vec(),
+        ),
+    ];
+    let profile = Profile::from_zip(backup_zip(&entries)).unwrap();
+    assert!(profile.file("Cache.db").is_none());
+    assert!(profile.file("Plugins/ifjpeg.spi").is_none());
+
+    let plan = dry_run(&profile, schema(), &no_map(), None).unwrap();
+    assert!(plan.report.unmapped.is_empty());
+    assert_eq!(plan.keymap.drag_actions.len(), 3);
+    assert_eq!(
+        plan.search_histories["BookshelfSearchHistory"],
+        vec!["alpha", "beta"]
+    );
+    assert_eq!(plan.search_histories["BookmarkSearchHistory"], vec!["fav"]);
+
+    let declined: Vec<_> = plan
+        .report
+        .declined
+        .iter()
+        .map(|item| (item.at.as_str(), item.category))
+        .collect();
+    assert_eq!(
+        declined,
+        [
+            ("Config.Susie.IsEnabled", DeclineCategory::Susie),
+            (
+                "Config.Image.Standard.UseWicInformation",
+                DeclineCategory::Wic
+            ),
+            (
+                "Config.Archive.SevenZip.X64DllPath",
+                DeclineCategory::WindowsOnly
+            ),
+            (
+                "Config.Thumbnail.ThumbnailCacheFilePath",
+                DeclineCategory::CacheOrBinary
+            ),
+            ("ContextMenu", DeclineCategory::UnsupportedFeature),
+            ("SusiePlugins", DeclineCategory::Susie),
+            ("Cache.db", DeclineCategory::CacheOrBinary),
+            ("Plugins/ifjpeg.spi", DeclineCategory::CacheOrBinary),
+        ]
+    );
+
+    let mut staged = StagedProfile::default();
+    let first = plan.apply(&mut staged);
+    assert_eq!(first.search_histories_changed, 3);
+    let second = plan.apply(&mut staged);
+    assert!(second.is_noop());
 }

@@ -6,17 +6,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# zip's `deflate-flate2` reads deflate through flate2 without choosing a
-# backend; its `deflate` feature would switch every flate2 user in the
-# workspace to zlib-rs. This selects flate2's default backend, the one
-# `lt-provider-zip` uses.
-flate2 = "1.1"
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }
 lt-json = { version = "0.1.0", path = "../lt-json" }
 lt-catalog = { version = "0.1.0", path = "../lt-catalog" }
 lt-command = { version = "0.1.0", path = "../lt-command" }
 lt-core = { version = "0.1.0", path = "../lt-core" }
 lt-input = { version = "0.1.0", path = "../lt-input" }
+lt-provider-zip.workspace = true
+lt-source.workspace = true
 lt-theme = { version = "0.1.0", path = "../lt-theme" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
@@ -24,7 +21,9 @@ sha2 = "0.11.1"
 tempfile = "3"
 thiserror = "2"
 toml = "1.1.2"
-zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+lt-provider-zip = { workspace = true, features = ["builder"] }
 
 [lints]
 workspace = true

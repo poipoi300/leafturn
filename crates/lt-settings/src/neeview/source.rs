@@ -5,17 +5,22 @@
 //! layout is the one `NeeView/SaveData/Exporter.cs` writes, where folder
 //! entries are joined with a backslash (`Playlists\Default.nvpls`).
 //!
-//! Only these files are read. Thumbnail databases and plugin binaries are
-//! never opened, and nothing in the source is written.
+//! Backup `.nvzip` / `.zip` archives are read through [`lt_provider_zip`] with
+//! bounded archive, entry, file and total-decompression caps. Only known save
+//! files are opened; thumbnail databases and plugin binaries are never read,
+//! and nothing in the source is written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use lt_catalog::library::SourceFingerprint;
+use lt_provider_zip::{
+    DEFAULT_INDEX_BUDGET, NameEncoding, ZipError, ZipIndex, decode_name, locate_directory,
+};
+use lt_source::{ByteSource, FileSource, MAX_READ_AT};
 use sha2::{Digest, Sha256};
-use zip::unstable::read::ZipIterable;
 
 /// `Config` and the command, menu, plugin and drag-action tables.
 pub const USER_SETTING: &str = "UserSetting.json";
@@ -44,20 +49,29 @@ const FOLDERS_READ: [(&str, &str); 3] = [
     ("Themes", ".json"),
     ("Scripts", ".nvjs"),
 ];
+/// Additional folders scanned only by name so skipped plugin binaries can be
+/// explicitly declined without ever opening them.
+const SKIPPED_SCAN_FOLDERS: [&str; 2] = ["Plugins", "Susie"];
+/// Extensions of disposable caches or executable plugin binaries that are
+/// explicitly declined and never opened.
+const DECLINED_EXTENSIONS: [&str; 8] = [
+    ".db", ".db-wal", ".db-shm", ".spi", ".dll", ".exe", ".so", ".dylib",
+];
+
 /// What one profile may hold in memory. A backup is compressed, so its size
 /// on disk says nothing about what its save files expand to.
 #[derive(Clone, Copy, Debug)]
 struct Limits {
-    /// A backup archive as stored. The ZIP reader keeps the ZIP64 end
-    /// record's extensible data in memory, and that record lies inside the
-    /// archive, so this bounds what opening one allocates.
+    /// A backup archive as stored, checked before parsing.
     archive_bytes: u64,
-    /// Largest single save file.
+    /// Largest single save file after decompression.
     file_bytes: u64,
-    /// All save files together.
+    /// All save files together after decompression.
     total_bytes: u64,
     /// Entries of a backup, or files of a profile folder, looked at.
     entries: usize,
+    /// Memory budget for the ZIP central-directory index.
+    index_budget: usize,
 }
 
 const LIMITS: Limits = Limits {
@@ -65,6 +79,7 @@ const LIMITS: Limits = Limits {
     file_bytes: 256 * 1024 * 1024,
     total_bytes: 512 * 1024 * 1024,
     entries: 100_000,
+    index_budget: DEFAULT_INDEX_BUDGET,
 };
 
 /// A profile that cannot be read.
@@ -80,7 +95,7 @@ pub enum SourceError {
     },
     /// The backup is not a readable ZIP.
     #[error("cannot read backup archive: {0}")]
-    Zip(#[from] zip::result::ZipError),
+    Zip(#[from] ZipError),
     /// The backup archive itself exceeds the limit on what is opened.
     #[error("the backup archive is larger than {} bytes", LIMITS.archive_bytes)]
     ArchiveTooLarge,
@@ -105,9 +120,40 @@ pub enum SourceError {
 }
 
 /// The save files of one profile, keyed by `/`-separated name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct Profile {
     files: BTreeMap<String, Vec<u8>>,
+    /// Cache databases and plugin binaries noticed by name only (never opened),
+    /// so dry-run reports can explicitly decline them.
+    skipped_artifacts: BTreeSet<String>,
+}
+
+impl PartialEq for Profile {
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files
+    }
+}
+
+/// Positional view over an in-memory buffer for [`Profile::from_zip`].
+struct SliceSource<'a>(&'a [u8]);
+
+impl ByteSource for SliceSource<'_> {
+    fn len(&self) -> Option<u64> {
+        Some(self.0.len() as u64)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if start >= self.0.len() {
+            return Ok(0);
+        }
+        let available = self.0.len() - start;
+        let count = buf.len().min(available).min(MAX_READ_AT);
+        buf[..count].copy_from_slice(&self.0[start..start + count]);
+        Ok(count)
+    }
 }
 
 fn wanted(name: &str) -> bool {
@@ -120,6 +166,11 @@ fn wanted(name: &str) -> bool {
                 folder == wanted_folder && file.len() > extension.len() && file.ends_with(extension)
             })
     })
+}
+
+fn is_declined_artifact(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    DECLINED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
 /// Reads one save file within the per-file limit and what is left of the
@@ -156,7 +207,8 @@ impl Profile {
         let profile = if fs::metadata(path).map_err(io_error)?.is_dir() {
             Self::from_directory(path)?
         } else {
-            Self::from_zip(fs::File::open(path).map_err(io_error)?)?
+            let source = FileSource::open(path).map_err(io_error)?;
+            Self::from_zip_source(&source)?
         };
         if profile.files.is_empty() {
             return Err(SourceError::Empty {
@@ -166,7 +218,8 @@ impl Profile {
         Ok(profile)
     }
 
-    /// Reads the known files of a profile directory.
+    /// Reads the known files of a profile directory without mutating it or
+    /// opening thumbnail caches / plugin binaries.
     pub fn from_directory(directory: &Path) -> Result<Self, SourceError> {
         Self::from_directory_within(directory, LIMITS)
     }
@@ -176,9 +229,25 @@ impl Profile {
             .iter()
             .map(|&name| (name.to_owned(), directory.join(name)))
             .collect();
+        let mut skipped_artifacts = BTreeSet::new();
+        // Inspect top-level names only to note declined caches/binaries without opening them.
+        if let Ok(root_entries) = fs::read_dir(directory) {
+            for entry in root_entries.flatten() {
+                if let Some(file_name) = entry.file_name().to_str()
+                    && !wanted(file_name)
+                    && is_declined_artifact(file_name)
+                {
+                    skipped_artifacts.insert(file_name.to_owned());
+                }
+            }
+        }
         // Every directory entry counts, including names that are skipped.
         let mut seen = 0;
-        for (folder, _) in FOLDERS_READ {
+        for folder in FOLDERS_READ
+            .iter()
+            .map(|&(folder, _)| folder)
+            .chain(SKIPPED_SCAN_FOLDERS)
+        {
             let folder_path = directory.join(folder);
             let entries = match fs::read_dir(&folder_path) {
                 Ok(entries) => entries,
@@ -200,7 +269,12 @@ impl Profile {
                     return Err(SourceError::TooManyEntries);
                 }
                 if let Some(file_name) = entry.file_name().to_str() {
-                    candidates.push((format!("{folder}/{file_name}"), entry.path()));
+                    let logical = format!("{folder}/{file_name}");
+                    if wanted(&logical) {
+                        candidates.push((logical, entry.path()));
+                    } else if is_declined_artifact(&logical) {
+                        skipped_artifacts.insert(logical);
+                    }
                 }
             }
         }
@@ -217,63 +291,106 @@ impl Profile {
                 .map_err(|source| SourceError::Io { path, source })??;
             files.insert(name, bytes);
         }
-        Ok(Self { files })
+        Ok(Self {
+            files,
+            skipped_artifacts,
+        })
     }
 
-    /// Reads the known entries of a backup ZIP. Entry names are data: they
-    /// select which bytes to read and are never used as paths.
+    /// Reads the known entries of a backup ZIP from a positional [`ByteSource`]
+    /// through [`lt_provider_zip`]. Entry names are data: they select which
+    /// bytes to read and are never used as filesystem paths.
+    pub fn from_zip_source<S: ByteSource + ?Sized>(source: &S) -> Result<Self, SourceError> {
+        Self::from_zip_source_within(source, LIMITS)
+    }
+
+    /// Reads the known entries of a backup ZIP from a `Read + Seek` stream
+    /// through [`lt_provider_zip`].
     pub fn from_zip(reader: impl Read + Seek) -> Result<Self, SourceError> {
         Self::from_zip_within(reader, LIMITS)
     }
 
     fn from_zip_within(mut reader: impl Read + Seek, limits: Limits) -> Result<Self, SourceError> {
-        // Checked before the archive is parsed: locating the central
-        // directory allocates the ZIP64 extensible data sector whole.
-        let length = reader
-            .seek(SeekFrom::End(0))
-            .map_err(zip::result::ZipError::Io)?;
+        let length = reader.seek(SeekFrom::End(0)).map_err(ZipError::Io)?;
         if length > limits.archive_bytes {
             return Err(SourceError::ArchiveTooLarge);
         }
-        // The iterable reader takes the entry count from the end record and
-        // parses one central-directory header at a time, so the cap applies
-        // before anything is indexed and repeated names each count. NeeView
-        // writes a backup whose offsets count from its first byte; saying so
-        // keeps the reader from searching the archive for a shifted origin,
-        // a search that remembers every signature it passes.
-        let at_start = zip::read::Config {
-            archive_offset: zip::read::ArchiveOffset::Known(0),
+        reader.seek(SeekFrom::Start(0)).map_err(ZipError::Io)?;
+        let mut buffer = Vec::new();
+        reader
+            .take(limits.archive_bytes + 1)
+            .read_to_end(&mut buffer)
+            .map_err(ZipError::Io)?;
+        if buffer.len() as u64 > limits.archive_bytes {
+            return Err(SourceError::ArchiveTooLarge);
+        }
+        Self::from_zip_source_within(&SliceSource(&buffer), limits)
+    }
+
+    fn from_zip_source_within<S: ByteSource + ?Sized>(
+        source: &S,
+        limits: Limits,
+    ) -> Result<Self, SourceError> {
+        let Some(length) = source.len() else {
+            return Err(SourceError::Zip(ZipError::Unsupported(
+                "backup archive needs a source of known length".into(),
+            )));
         };
-        let mut archive = ZipIterable::try_new(reader, at_start)?;
-        if archive.len() > limits.entries {
+        if length > limits.archive_bytes {
+            return Err(SourceError::ArchiveTooLarge);
+        }
+        let location = locate_directory(source)?;
+        if location.entry_count > limits.entries as u64 {
             return Err(SourceError::TooManyEntries);
         }
-        let entries = archive.files()?;
+        let index = ZipIndex::open(source, limits.index_budget)?;
         let mut files = BTreeMap::new();
-        let mut used = 0;
-        while let Some(entry) = entries.next() {
-            let entry = entry?;
-            let name = entry.name()?.replace('\\', "/");
+        let mut skipped_artifacts = BTreeSet::new();
+        let mut used = 0_u64;
+        for view in index.iter() {
+            let name = decode_name(view.entry.name, view.name_is_utf8(), NameEncoding::Utf8)
+                .replace('\\', "/");
             if !wanted(&name) {
+                if is_declined_artifact(&name) {
+                    skipped_artifacts.insert(name);
+                }
                 continue;
             }
-            let body = entry.with_reader(entries.reader_mut(), zip::ZipReadOptions::default())?;
-            let bytes = read_limited(&name, body, limits, &mut used)
-                .map_err(zip::result::ZipError::Io)??;
+            // Reject declared sizes above the cap before allocating/decompressing,
+            // then still enforce `read_limited` against lying headers.
+            if view.entry.uncompressed_size > limits.file_bytes {
+                return Err(SourceError::TooLarge { name });
+            }
+            if used.saturating_add(view.entry.uncompressed_size) > limits.total_bytes {
+                return Err(SourceError::TotalTooLarge);
+            }
+            let member = index.open_member(source, view.ordinal)?;
+            let bytes = read_limited(&name, member, limits, &mut used)
+                .map_err(ZipError::from_member_io)??;
             files.insert(name, bytes);
         }
-        Ok(Self { files })
+        Ok(Self {
+            files,
+            skipped_artifacts,
+        })
     }
 
     /// A profile from in-memory files, named as in a backup.
     #[must_use]
     pub fn from_files(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
+        let mut kept = BTreeMap::new();
+        let mut skipped_artifacts = BTreeSet::new();
+        for (raw_name, bytes) in files {
+            let name = raw_name.replace('\\', "/");
+            if wanted(&name) {
+                kept.insert(name, bytes);
+            } else if is_declined_artifact(&name) {
+                skipped_artifacts.insert(name);
+            }
+        }
         Self {
-            files: files
-                .into_iter()
-                .map(|(name, bytes)| (name.replace('\\', "/"), bytes))
-                .filter(|(name, _)| wanted(name))
-                .collect(),
+            files: kept,
+            skipped_artifacts,
         }
     }
 
@@ -289,6 +406,13 @@ impl Profile {
             let file = name.strip_prefix(folder)?.strip_prefix('/')?;
             Some((file, bytes.as_slice()))
         })
+    }
+
+    /// Disposable cache databases and plugin binaries noticed in the source
+    /// and skipped without ever reading their bytes.
+    #[must_use]
+    pub fn skipped_artifacts(&self) -> &BTreeSet<String> {
+        &self.skipped_artifacts
     }
 
     /// Identifies this exact set of file contents.
@@ -314,17 +438,18 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Write};
+    use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
+    use std::io::Cursor;
 
     fn backup(entries: &[(&str, &[u8])]) -> Cursor<Vec<u8>> {
-        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut builder = ZipBuilder::new(Cursor::new(Vec::new()));
         for (name, bytes) in entries {
-            writer
-                .start_file(*name, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            writer.write_all(bytes).unwrap();
+            let mut spec = MemberSpec::stored(name.as_bytes());
+            spec.utf8_flag = true;
+            spec.storage = Storage::Deflated;
+            builder.add(spec, bytes).unwrap();
         }
-        let mut cursor = writer.finish().unwrap();
+        let mut cursor = builder.finish(b"", Zip64::Auto).unwrap();
         cursor.set_position(0);
         cursor
     }
@@ -338,6 +463,7 @@ mod tests {
             ("Themes\\Dark.json", b"t"),
             ("Cache.db", b"thumbnails"),
             ("Scripts\\evil.dll", b"binary"),
+            ("Plugins\\ifjpeg.spi", b"susie"),
             ("Playlists\\nested\\x.nvpls", b"deep"),
             ("Playlists\\.nvpls", b"nameless"),
         ]))
@@ -353,6 +479,14 @@ mod tests {
             [("OnBookLoaded.nvjs", &b"s"[..])]
         );
         assert_eq!(profile.folder("Themes").count(), 1);
+        assert_eq!(
+            profile
+                .skipped_artifacts()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["Cache.db", "Plugins/ifjpeg.spi", "Scripts/evil.dll"]
+        );
     }
 
     #[test]
@@ -377,6 +511,7 @@ mod tests {
         assert_eq!(from_directory, from_backup);
         assert_eq!(from_directory.fingerprint(), from_backup.fingerprint());
         assert_eq!(from_directory.fingerprint().0.len(), 64);
+        assert!(from_directory.skipped_artifacts().contains("Cache.db"));
 
         let changed = Profile::from_files([("History.json".to_owned(), b"{\"h\":2}".to_vec())]);
         assert_ne!(changed.fingerprint(), from_directory.fingerprint());
@@ -385,7 +520,7 @@ mod tests {
     #[test]
     fn open_reads_a_backup_file_and_rejects_empty_or_missing_sources() {
         let directory = tempfile::tempdir().unwrap();
-        let archive = directory.path().join("backup.zip");
+        let archive = directory.path().join("backup.nvzip");
         fs::write(&archive, backup(&[("Bookmark.json", b"{}")]).into_inner()).unwrap();
         assert!(Profile::open(&archive).unwrap().file(BOOKMARK).is_some());
 
@@ -410,6 +545,7 @@ mod tests {
         file_bytes: 4,
         total_bytes: 6,
         entries: 3,
+        index_budget: DEFAULT_INDEX_BUDGET,
     };
 
     #[test]
@@ -419,6 +555,12 @@ mod tests {
         assert!(matches!(large, Err(SourceError::TooLarge { name }) if name == "History.json"));
         let fits = read_limited("History.json", &b"1234"[..], SMALL, &mut used).unwrap();
         assert_eq!((fits.unwrap(), used), (b"1234".to_vec(), 4));
+
+        let big_entry = backup(&[("History.json", b"12345")]);
+        assert!(matches!(
+            Profile::from_zip_within(big_entry, SMALL),
+            Err(SourceError::TooLarge { name }) if name == "History.json"
+        ));
     }
 
     #[test]
@@ -453,16 +595,16 @@ mod tests {
 
     #[test]
     fn an_archive_over_its_size_limit_is_refused_before_it_is_parsed() {
-        let with_sector = |length: usize| {
-            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            writer
-                .start_file("History.json", zip::write::SimpleFileOptions::default())
+        let with_comment = |length: usize| {
+            let mut builder = ZipBuilder::new(Cursor::new(Vec::new()));
+            builder
+                .add(MemberSpec::stored(b"History.json"), b"12")
                 .unwrap();
-            writer.write_all(b"12").unwrap();
-            writer.set_raw_zip64_extensible_data_sector(vec![0; length].into_boxed_slice());
-            writer.finish().unwrap()
+            let mut cursor = builder.finish(&vec![b'x'; length], Zip64::Auto).unwrap();
+            cursor.set_position(0);
+            cursor
         };
-        let small = with_sector(64);
+        let small = with_comment(64);
         assert!(small.get_ref().len() <= 1024);
         assert_eq!(
             Profile::from_zip_within(small, SMALL)
@@ -471,7 +613,7 @@ mod tests {
             Some(&b"12"[..])
         );
 
-        let padded = with_sector(1024);
+        let padded = with_comment(1024);
         assert!(matches!(
             Profile::from_zip_within(padded, SMALL),
             Err(SourceError::ArchiveTooLarge)
