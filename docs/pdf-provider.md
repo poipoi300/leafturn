@@ -126,6 +126,27 @@ count that lies, 2 000 pages, page trees 2 000 deep and circular, looping and
 500-deep and 3 000-wide outlines, a form that draws itself, JavaScript, launch
 and URI actions, an image that claims 100 000² pixels, and the inflate bomb.
 
+### What the backends do not bound
+
+An adversarial run of about 80 crafted files against both backends, in
+process, found content whose cost neither backend caps. A page in one of these
+classes can abort the process, exhaust memory or run for minutes, so the
+worker's confinement, address-space cap and decode deadline are the only
+defence, and the host sees a typed error or `worker-gone` and a fresh worker:
+
+* hayro aborts on an allocation it cannot make (a fax image whose row is a
+  terabyte), overflows its stack on a PostScript function nested 100 000
+  deep, and allocates 3–6 GB for images whose declared size overflows or a
+  500 000-element fill. Paths with millions of dashes, a form that
+  exponentially reuses itself and 600 000 curves run past a minute.
+* PDFium aborts ("Rust cannot catch foreign exceptions") on the exponential
+  form and takes more than a minute on 500 000 fills.
+
+`ccitt_bomb`, `deep_function` and `inflate_bomb` run through the confined worker
+under a 512 MiB cap and a 3 s deadline in
+`content_that_exhausts_or_aborts_a_backend_costs_the_worker_not_the_host`. Do
+not run a PDF backend in the host process.
+
 ## Verifying
 
 ```sh

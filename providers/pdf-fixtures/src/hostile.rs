@@ -333,6 +333,74 @@ pub fn image_bomb(side: u32) -> Vec<u8> {
     writer.finish(&format!("/Root {catalog} 0 R"))
 }
 
+/// A one-page document whose page draws `content` with `resources`, after
+/// `parts` has added the objects they name, numbered from 3.
+fn page_using(
+    resources: &str,
+    content: &[u8],
+    parts: impl FnOnce(&mut Writer) -> usize,
+) -> Vec<u8> {
+    let mut writer = Writer::new();
+    let catalog = writer.reserve();
+    let tree = writer.reserve();
+    let part = parts(&mut writer);
+    let content = writer.stream("", content);
+    let page = writer.object(
+        format!(
+            "<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 100 100] \
+             /Resources << {} >> /Contents {content} 0 R >>",
+            resources.replace("PART", &part.to_string())
+        )
+        .as_bytes(),
+    );
+    writer.fill(
+        tree,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>").as_bytes(),
+    );
+    writer.fill(
+        catalog,
+        format!("<< /Type /Catalog /Pages {tree} 0 R >>").as_bytes(),
+    );
+    writer.finish(&format!("/Root {catalog} 0 R"))
+}
+
+/// A fax-coded image whose row length asks for a terabyte, from 1 KB of data.
+#[must_use]
+pub fn ccitt_bomb() -> Vec<u8> {
+    page_using(
+        "/XObject << /Im PART 0 R >>",
+        b"q 100 0 0 100 0 0 cm /Im Do Q",
+        |writer| {
+            writer.stream(
+                "/Type /XObject /Subtype /Image /Width 1000000 /Height 1000000 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode \
+                 /DecodeParms << /K -1 /Columns 1000000 /Rows 1000000 >>",
+                &[0x5a; 1000],
+            )
+        },
+    )
+}
+
+/// A shading whose PostScript calculator function nests `depth` braces deep.
+#[must_use]
+pub fn deep_function(depth: usize) -> Vec<u8> {
+    let mut program = vec![b'{'; depth];
+    program.extend(vec![b'}'; depth]);
+    page_using("/Shading << /Sh PART 0 R >>", b"/Sh sh", |writer| {
+        let function = writer.stream(
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]",
+            &program,
+        );
+        writer.object(
+            format!(
+                "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+                 /Function {function} 0 R /Extend [true true] >>"
+            )
+            .as_bytes(),
+        )
+    })
+}
+
 /// An LSB-first bit writer, as deflate packs its output.
 #[derive(Default)]
 struct Bits {

@@ -183,7 +183,6 @@ struct PdfiumDocument {
     pages: u32,
 }
 
-
 impl PdfiumDocument {
     fn open(&self) -> Result<&PdfDocument<'static>, ProviderError> {
         self.document.as_ref().ok_or(ProviderError::SessionExpired)

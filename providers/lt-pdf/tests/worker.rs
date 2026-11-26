@@ -360,54 +360,69 @@ fn hostile_files_never_take_down_the_host_and_the_worker_recovers() {
 }
 
 #[test]
-fn an_image_that_inflates_past_the_memory_cap_costs_the_worker_not_the_host() {
+fn content_that_exhausts_or_aborts_a_backend_costs_the_worker_not_the_host() {
     // 16 000 x 16 000 RGB is 768 MB of zeros in 0.7 MB of file. hayro decodes
-    // it into memory and PDFium streams it; under a 512 MiB address-space cap
-    // and a 3 s decode deadline each ends in a typed error or a dead worker.
-    let bomb = hostile::inflate_bomb(16_000);
-    assert!(bomb.len() < 2 << 20, "{} bytes", bomb.len());
-    for (name, _) in workers() {
-        let env: Vec<(&str, String)> = if name == "pdfium" {
-            vec![
-                ("LT_PDF_BACKEND", "pdfium".into()),
-                (
-                    "LT_PDFIUM_LIBRARY",
-                    pdfium_library().unwrap().to_str().unwrap().into(),
-                ),
-            ]
-        } else {
-            vec![("LT_PDF_BACKEND", "hayro".into())]
-        };
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let mut capped = spec(&env);
-        capped.memory_bytes = Some(512 << 20);
-        capped.arena_bytes = 32 << 20;
-        capped.deadlines.decode = Duration::from_secs(3);
-        let mut remote = WorkerProvider::start(capped).unwrap();
-        let outcome = Document::open(
-            &mut remote,
-            memory(bomb.clone()),
-            DocumentOptions::default(),
-        );
-        if let Ok(mut document) = outcome {
-            let result = document.render(0, PageTarget::Fit(100));
-            assert!(
-                result.is_ok()
-                    || matches!(
-                        result,
-                        Err(ProviderError::WorkerGone
-                            | ProviderError::Corrupt(_)
-                            | ProviderError::LimitExceeded(_))
+    // it into memory and PDFium streams it. A fax image asks hayro for a
+    // terabyte row, which aborts the process, and a function nested 100 000
+    // deep overflows hayro's stack. Under a 512 MiB address-space cap and a
+    // 3 s decode deadline each ends in a typed error or a dead worker.
+    let bombs = [
+        hostile::inflate_bomb(16_000),
+        hostile::ccitt_bomb(),
+        hostile::deep_function(100_000),
+    ];
+    for bomb in &bombs {
+        assert!(bomb.len() < 2 << 20, "{} bytes", bomb.len());
+        host_survives(bomb);
+    }
+}
+
+fn host_survives(bomb: &[u8]) {
+    {
+        for (name, _) in workers() {
+            let env: Vec<(&str, String)> = if name == "pdfium" {
+                vec![
+                    ("LT_PDF_BACKEND", "pdfium".into()),
+                    (
+                        "LT_PDFIUM_LIBRARY",
+                        pdfium_library().unwrap().to_str().unwrap().into(),
                     ),
-                "{name}: {result:?}"
+                ]
+            } else {
+                vec![("LT_PDF_BACKEND", "hayro".into())]
+            };
+            let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let mut capped = spec(&env);
+            capped.memory_bytes = Some(512 << 20);
+            capped.arena_bytes = 32 << 20;
+            capped.deadlines.decode = Duration::from_secs(3);
+            let mut remote = WorkerProvider::start(capped).unwrap();
+            let outcome = Document::open(
+                &mut remote,
+                memory(bomb.to_vec()),
+                DocumentOptions::default(),
             );
+            if let Ok(mut document) = outcome {
+                let result = document.render(0, PageTarget::Fit(100));
+                assert!(
+                    result.is_ok()
+                        || matches!(
+                            result,
+                            Err(ProviderError::WorkerGone
+                                | ProviderError::Corrupt(_)
+                                | ProviderError::LimitExceeded(_))
+                        ),
+                    "{name}: {result:?}"
+                );
+            }
+            wait_out_backoff();
+            // Whatever happened, the host is whole: the worker, or its
+            // replacement, renders a good page.
+            let (_file, source) = file(&sample());
+            let mut document =
+                Document::open(&mut remote, source, DocumentOptions::default()).unwrap();
+            assert!(document.render(0, PageTarget::Source).is_ok(), "{name}");
         }
-        wait_out_backoff();
-        // Whatever happened, the host is whole: the worker, or its
-        // replacement, renders a good page.
-        let (_file, source) = file(&sample());
-        let mut document = Document::open(&mut remote, source, DocumentOptions::default()).unwrap();
-        assert!(document.render(0, PageTarget::Source).is_ok(), "{name}");
     }
 }
 
