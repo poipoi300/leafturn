@@ -76,8 +76,13 @@ impl Config {
                 other => return Err(format!("unknown argument {other}")),
             }
         }
-        if config.samples == 0 || config.edge == 0 || config.entries.contains(&0) {
-            return Err("--samples, --edge and every --entries value must be at least 1".into());
+        if config.samples == 0 || config.edge == 0 {
+            return Err("--samples and --edge must be at least 1".into());
+        }
+        if config.entries.iter().any(|&n| n < 2) || config.gate_entries == 1 {
+            return Err(
+                "every --entries value must be at least 2 and --gate-entries cannot be 1".into(),
+            );
         }
         Ok(config)
     }
@@ -619,8 +624,8 @@ pub fn run(config: &Config) -> Result<String, String> {
     let dir = workdir(config).map_err(|error| error.to_string())?;
     let chunks = [64 << 10, 128 << 10, 256 << 10, 512 << 10];
     let mut cancels = cancel_rows(dir.path(), profile, &chunks, config.edge, false)?;
-    // A deflated member is read through the decoder's own buffer, so the
-    // chunk does not apply: one row, at the shipped read size.
+    // Deflated members also follow the configured read size; sample one row
+    // at the shipped remote read size.
     cancels.extend(cancel_rows(
         dir.path(),
         profile,
@@ -704,10 +709,24 @@ mod tests {
                 .unwrap_err()
                 .contains("needs a value")
         );
-        for zero in ["--samples", "--edge", "--entries"] {
+        for zero in ["--samples", "--edge"] {
             let error = Config::parse(args(&[zero, "0"])).unwrap_err();
             assert!(error.contains("at least 1"), "{zero}: {error}");
         }
+        for small in [
+            ["--entries", "0"],
+            ["--entries", "1"],
+            ["--gate-entries", "1"],
+        ] {
+            let error = Config::parse(args(&small)).unwrap_err();
+            assert!(error.contains("at least 2"), "{small:?}: {error}");
+        }
+        assert_eq!(distant_ordinals(2, 1, 7), [1]);
+        assert!(
+            distant_ordinals(3, 1, 7)
+                .into_iter()
+                .all(|ordinal| ordinal > 0)
+        );
     }
 
     #[test]

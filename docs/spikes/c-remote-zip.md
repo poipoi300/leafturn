@@ -342,7 +342,7 @@ seek, and a first page that must be the book's first by name, wait for the whole
 reference share they cost about
 
     3 + ⌈directory ÷ 1 MiB⌉ + ⌈(page + 1 KiB) ÷ 512 KiB⌉ round trips of 40 ms
-    + (directory + page + 192 KiB) ÷ 20 MiB/s + listing CPU
+    + (directory + page + 128 KiB) ÷ 20 MiB/s + listing CPU
 
 which is 5.7 s (distant seek) and 5.9 s (first page by name) at a million entries. Each MiB of directory
 adds about 91 ms (a 40 ms round trip and 51 ms of transfer), so the formula crosses 1.5 s near 12 MiB of

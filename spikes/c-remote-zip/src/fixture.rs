@@ -234,7 +234,7 @@ pub fn build(path: &Path, spec: &ArchiveSpec) -> io::Result<Archive> {
 /// screen, which is what a seek jumps away from.
 #[must_use]
 pub fn distant_ordinals(entries: usize, count: usize, seed: u64) -> Vec<usize> {
-    let floor = entries / 4;
+    let floor = (entries / 4).max(1).min(entries);
     let room = entries - floor;
     let mut state = seed | 1;
     let mut chosen = Vec::new();
