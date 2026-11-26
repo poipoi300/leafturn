@@ -8204,7 +8204,9 @@ dependencies = [
  "lt-core",
  "lt-fx",
  "lt-raster",
+ "pollster 0.4.0",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]
