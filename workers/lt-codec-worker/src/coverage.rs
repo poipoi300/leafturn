@@ -46,7 +46,7 @@ fn hand_over() {
     // The profiler runtime linked into every instrumented binary.
     unsafe extern "C" {
         fn __llvm_profile_set_filename(name: *const c_char);
-        fn __llvm_profile_set_file_object(file: *mut libc::FILE, enable_merge: c_int);
+        fn __llvm_profile_set_file_object(file: *mut libc::FILE, enable_merge: c_int) -> c_int;
     }
 
     let Some(pattern) = std::env::var_os("LLVM_PROFILE_FILE") else {
@@ -59,15 +59,18 @@ fn hand_over() {
     let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
         return;
     };
-    // SAFETY: both pointers are valid C strings for the calls. A plain
-    // file name drops the pattern's merge pool, whose file the runtime
-    // would open and lock at exit; the file object is then the one it
-    // writes through, so nothing is opened after confinement.
+    // SAFETY: both pointers are valid C strings for the calls. Opening with
+    // `e` sets `O_CLOEXEC` (supported by glibc and musl on Linux). Only after
+    // `fopen` succeeds do we replace the runtime's filename (dropping any
+    // merge-pool pattern it would otherwise open and lock at exit) and hand
+    // over the file object; if the runtime rejects it, we close it ourselves.
     unsafe {
-        __llvm_profile_set_filename(path.as_ptr());
-        let file = libc::fopen(path.as_ptr(), c"wb".as_ptr());
+        let file = libc::fopen(path.as_ptr(), c"wbe".as_ptr());
         if !file.is_null() {
-            __llvm_profile_set_file_object(file, 0);
+            __llvm_profile_set_filename(path.as_ptr());
+            if __llvm_profile_set_file_object(file, 0) != 0 {
+                let _ = libc::fclose(file);
+            }
         }
     }
 }

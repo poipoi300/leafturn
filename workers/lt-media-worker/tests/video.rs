@@ -733,8 +733,11 @@ fn the_stream_worker_runs_confined_and_describes_before_it_binds() {
     assert_eq!(session.confinement(), reported);
     assert_eq!(session.details().unwrap().video, Some(video));
     session.play().unwrap();
-    // Any picture will do: a slow host drops the early ones as late.
-    present(&session, |_| true);
+    // Any decoded fixture frame will do: a slow host drops the early ones as late.
+    present(&session, |lease| {
+        let _ = counter(lease);
+        true
+    });
     let pid = session.worker_id().unwrap();
     drop(session);
     assert!(
