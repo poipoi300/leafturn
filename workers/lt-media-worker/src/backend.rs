@@ -166,7 +166,7 @@ impl FpsCap {
     pub fn admit(&mut self, pts_us: i64) -> bool {
         if self
             .last_us
-            .is_some_and(|last| pts_us >= last && pts_us - last < self.min_gap_us)
+            .is_some_and(|last| pts_us >= last && pts_us.saturating_sub(last) < self.min_gap_us)
         {
             return false;
         }
@@ -178,6 +178,17 @@ impl FpsCap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cap_admits_timestamps_far_apart_without_overflowing() {
+        for (first, second) in [(-10, i64::MAX), (i64::MIN, i64::MAX)] {
+            let mut cap = FpsCap::new(30);
+            assert!(cap.admit(first));
+            assert!(cap.admit(second), "{first} then {second}");
+            // A frame just after the far one is still held back.
+            assert!(!cap.admit(i64::MAX), "{second} again");
+        }
+    }
 
     #[test]
     fn a_60_fps_source_under_a_30_fps_cap_keeps_every_other_frame() {

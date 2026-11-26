@@ -11,7 +11,7 @@ use lt_format_api::stream::{
     ColourInfo, HdrMetadata, Orientation, SubtitleForm, UNSPECIFIED, VideoDetails,
 };
 
-use super::convert::is_rgb;
+use super::convert::{is_rgb, raw_code};
 use super::orient::{from_display_matrix, reduced_aspect, square_size};
 
 /// `AVMasteringDisplayMetadata` from `libavutil/mastering_display_metadata.h`,
@@ -125,15 +125,18 @@ pub unsafe fn hdr(parameters: *const AVCodecParameters) -> Option<HdrMetadata> {
 pub unsafe fn colour(parameters: *const AVCodecParameters) -> ColourInfo {
     // SAFETY: the caller guarantees the parameters.
     unsafe {
-        let full_range = match (*parameters).color_range {
-            AVColorRange::AVCOL_RANGE_JPEG => true,
-            AVColorRange::AVCOL_RANGE_MPEG => false,
-            _ => is_rgb((*parameters).format),
+        let range = raw_code(&raw const (*parameters).color_range);
+        let full_range = if range == AVColorRange::AVCOL_RANGE_JPEG as i32 {
+            true
+        } else if range == AVColorRange::AVCOL_RANGE_MPEG as i32 {
+            false
+        } else {
+            is_rgb((*parameters).format)
         };
         ColourInfo {
-            primaries: code_point((*parameters).color_primaries as i32),
-            transfer: code_point((*parameters).color_trc as i32),
-            matrix: code_point((*parameters).color_space as i32),
+            primaries: code_point(raw_code(&raw const (*parameters).color_primaries)),
+            transfer: code_point(raw_code(&raw const (*parameters).color_trc)),
+            matrix: code_point(raw_code(&raw const (*parameters).color_space)),
             full_range,
         }
     }
@@ -354,6 +357,44 @@ mod tests {
         );
         // SAFETY: valid parameters.
         assert_eq!(unsafe { hdr(rgb.0) }, None);
+    }
+
+    #[test]
+    fn reserved_and_out_of_range_colour_codes_are_read_without_the_enums() {
+        let parameters = Parameters::new(64, 32);
+        // SAFETY: the parameters are this test's own; each field is a
+        // 32-bit C enum, written as the integer a hostile stream could set.
+        let read = |primaries: i32, transfer: i32, matrix: i32, range: i32| unsafe {
+            (&raw mut (*parameters.0).color_primaries)
+                .cast::<i32>()
+                .write(primaries);
+            (&raw mut (*parameters.0).color_trc)
+                .cast::<i32>()
+                .write(transfer);
+            (&raw mut (*parameters.0).color_space)
+                .cast::<i32>()
+                .write(matrix);
+            (&raw mut (*parameters.0).color_range)
+                .cast::<i32>()
+                .write(range);
+            colour(parameters.0)
+        };
+        // Reserved code points inside the table's range pass through as
+        // code points; ones past it are unspecified, and an unknown range
+        // falls back to what the pixel format implies.
+        let reserved = read(15, 21, 15, 3);
+        assert_eq!(
+            (reserved.primaries, reserved.transfer, reserved.matrix),
+            (15, 21, 15)
+        );
+        assert!(!reserved.full_range);
+        let outside = read(999, 999, -7, 999);
+        assert_eq!(
+            (outside.primaries, outside.transfer, outside.matrix),
+            (UNSPECIFIED, UNSPECIFIED, UNSPECIFIED)
+        );
+        assert!(!outside.full_range);
+        assert!(read(1, 1, 1, AVColorRange::AVCOL_RANGE_JPEG as i32).full_range);
     }
 
     #[test]

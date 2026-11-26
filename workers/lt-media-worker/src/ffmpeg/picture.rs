@@ -14,7 +14,7 @@ use lt_format_api::stream::{
 use lt_format_api::{Limit, ProviderError};
 
 use super::colour::ColourMap;
-use super::convert::{Converter, Layout, Source, Threads, is_rgb};
+use super::convert::{Converter, Layout, Source, Threads, is_rgb, raw_code};
 use super::orient::{square_size, turn_bgra};
 use super::units::fit_box;
 
@@ -74,15 +74,21 @@ unsafe fn frame_colour(frame: *const AVFrame, stream: ColourInfo) -> ColourInfo 
     };
     // SAFETY: the caller guarantees the frame.
     unsafe {
-        let full_range = match (*frame).color_range {
-            AVColorRange::AVCOL_RANGE_JPEG => true,
-            AVColorRange::AVCOL_RANGE_MPEG => false,
-            _ => stream.full_range,
+        let range = raw_code(&raw const (*frame).color_range);
+        let full_range = if range == AVColorRange::AVCOL_RANGE_JPEG as i32 {
+            true
+        } else if range == AVColorRange::AVCOL_RANGE_MPEG as i32 {
+            false
+        } else {
+            stream.full_range
         };
         ColourInfo {
-            primaries: pick((*frame).color_primaries as i32, stream.primaries),
-            transfer: pick((*frame).color_trc as i32, stream.transfer),
-            matrix: pick((*frame).colorspace as i32, stream.matrix),
+            primaries: pick(
+                raw_code(&raw const (*frame).color_primaries),
+                stream.primaries,
+            ),
+            transfer: pick(raw_code(&raw const (*frame).color_trc), stream.transfer),
+            matrix: pick(raw_code(&raw const (*frame).colorspace), stream.matrix),
             full_range: full_range || is_rgb((*frame).format),
         }
     }
@@ -589,6 +595,37 @@ mod tests {
         let rgb = frame::Video::new(Pixel::RGB24, 8, 8);
         // SAFETY: as above.
         assert!(unsafe { frame_colour(rgb.as_ptr(), SDR) }.full_range);
+    }
+
+    #[test]
+    fn reserved_frame_colour_codes_fall_back_without_loading_the_enums() {
+        let mut picture = halves(16, 16);
+        let full_hdr = ColourInfo {
+            full_range: true,
+            ..HDR
+        };
+        // SAFETY: the frame is this test's own; each field is a 32-bit C
+        // enum, written as the integer a hostile stream could set.
+        let mut read = |primaries: i32, transfer: i32, matrix: i32, range: i32| unsafe {
+            let frame = picture.as_mut_ptr();
+            (&raw mut (*frame).color_primaries)
+                .cast::<i32>()
+                .write(primaries);
+            (&raw mut (*frame).color_trc).cast::<i32>().write(transfer);
+            (&raw mut (*frame).colorspace).cast::<i32>().write(matrix);
+            (&raw mut (*frame).color_range).cast::<i32>().write(range);
+            frame_colour(frame, full_hdr)
+        };
+        // Past the table: the stream's colour and range.
+        assert_eq!(read(999, 999, -7, 999), full_hdr);
+        // Reserved but in range: kept as code points; the range falls back.
+        let reserved = read(15, 21, 15, 3);
+        assert_eq!(
+            (reserved.primaries, reserved.transfer, reserved.matrix),
+            (15, 21, 15)
+        );
+        assert!(reserved.full_range);
+        assert!(!read(1, 1, 1, AVColorRange::AVCOL_RANGE_MPEG as i32).full_range);
     }
 
     #[test]

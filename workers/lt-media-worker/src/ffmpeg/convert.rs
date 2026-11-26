@@ -73,6 +73,22 @@ impl Source {
     }
 }
 
+/// A C enum field as the 32-bit integer FFmpeg stored, read without ever
+/// loading it as the Rust enum. The bindings' colour enums have gaps
+/// (reserved H.273 code points), and a hostile stream can put any value in
+/// those fields; loading one the enum lacks is undefined behaviour.
+///
+/// # Safety
+///
+/// `field` must point to a readable, initialised C enum field.
+#[must_use]
+pub unsafe fn raw_code<T>(field: *const T) -> i32 {
+    const { assert!(size_of::<T>() == size_of::<i32>()) };
+    // SAFETY: the caller guarantees the field; a C enum is stored as a
+    // 32-bit integer, which the assertion above checks.
+    unsafe { field.cast::<i32>().read() }
+}
+
 /// `raw` as an `AVPixelFormat`, or `None` for a value the enum does not
 /// hold. A decoder or container reports formats as plain integers, and a
 /// Rust enum may only ever hold one of its own values.
