@@ -125,8 +125,14 @@ pub fn socket_path(
     }
     let runtime_dir = runtime_dir
         .filter(|dir| !dir.is_empty())
+        .map(Path::new)
         .ok_or(ClipboardError::NoDisplay("XDG_RUNTIME_DIR is not set"))?;
-    Ok(Path::new(runtime_dir).join(display))
+    if !runtime_dir.is_absolute() {
+        return Err(ClipboardError::NoDisplay(
+            "XDG_RUNTIME_DIR is not an absolute path",
+        ));
+    }
+    Ok(runtime_dir.join(display))
 }
 
 /// A connection that owns the clipboard for image copies.
@@ -278,9 +284,12 @@ impl Reply {
 
     fn finish(&mut self, result: Result<(), ClipboardError>) {
         let Some(slot) = self.0.take() else { return };
-        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.result = Some(result);
-        if let Some(waker) = slot.waker.take() {
+        let waker = {
+            let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.result = Some(result);
+            slot.waker.take()
+        };
+        if let Some(waker) = waker {
             waker.wake();
         }
     }
@@ -338,6 +347,15 @@ mod tests {
                 "no Wayland display to copy to: XDG_RUNTIME_DIR is not set"
             );
         }
+        let error = socket_path(
+            Some(OsStr::new("wayland-0")),
+            Some(OsStr::new("relative/runtime")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "no Wayland display to copy to: XDG_RUNTIME_DIR is not an absolute path"
+        );
     }
 
     #[test]
@@ -362,6 +380,42 @@ mod tests {
         resolver.join().unwrap();
         let (_reply, pending) = completion();
         assert_eq!(format!("{pending:?}"), "PendingCopy { .. }");
+    }
+
+    #[test]
+    fn an_inline_waker_can_repoll_without_deadlocking() {
+        use std::task::Wake;
+
+        struct InlineRepoll {
+            pending: Mutex<Option<PendingCopy>>,
+            outcome: Mutex<Option<Result<(), ClipboardError>>>,
+        }
+
+        impl Wake for InlineRepoll {
+            fn wake(self: Arc<Self>) {
+                let mut pending = self.pending.lock().unwrap().take().unwrap();
+                let noop = Waker::noop();
+                let mut cx = Context::from_waker(noop);
+                if let Poll::Ready(result) = Pin::new(&mut pending).poll(&mut cx) {
+                    *self.outcome.lock().unwrap() = Some(result);
+                }
+            }
+        }
+
+        let (reply, mut pending) = completion();
+        let state = Arc::new(InlineRepoll {
+            pending: Mutex::new(None),
+            outcome: Mutex::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&state));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut pending).poll(&mut cx),
+            Poll::Pending
+        ));
+        *state.pending.lock().unwrap() = Some(pending);
+        reply.resolve(Ok(()));
+        assert!(matches!(state.outcome.lock().unwrap().take(), Some(Ok(()))));
     }
 
     #[test]

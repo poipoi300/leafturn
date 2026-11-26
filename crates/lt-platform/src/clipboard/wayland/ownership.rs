@@ -8,13 +8,21 @@
 //! the copy succeeds when a `selection` event lists that marker. Anything
 //! else ends in an error the caller sees.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use super::{ClipboardError, Reply};
 use crate::clipboard::{ImagePng, PNG_MIME};
 
 /// The prefix of the private MIME type that identifies one of our sources.
 const MARKER_PREFIX: &str = "application/x-leafturn-copy.";
+
+static NEXT_COPY: AtomicU64 = AtomicU64::new(1);
 
 /// The types one copy offers and the bytes each one serves.
 #[derive(Debug)]
@@ -24,11 +32,18 @@ pub(super) struct Offer {
 }
 
 impl Offer {
-    /// An offer of `image` whose marker is unique to this process and copy.
-    pub(super) fn new(image: &ImagePng, copy: u64) -> Self {
+    /// An offer of `image` whose marker carries a fresh random nonce and
+    /// process-wide counter so separate handles, reconnects, and PID-namespace
+    /// sandboxes never collide.
+    pub(super) fn new(image: &ImagePng) -> Self {
+        let copy = NEXT_COPY.fetch_add(1, Ordering::Relaxed);
+        let mut nonce = [0u8; 16];
+        let _ = getrandom::fill(&mut nonce);
+        let hi = u64::from_le_bytes(nonce[..8].try_into().expect("8-byte slice"));
+        let lo = u64::from_le_bytes(nonce[8..].try_into().expect("8-byte slice"));
         Self {
             image: image.shared(),
-            marker: format!("{MARKER_PREFIX}{}.{copy}", std::process::id()),
+            marker: format!("{MARKER_PREFIX}{hi:016x}{lo:016x}.{copy}"),
         }
     }
 
@@ -177,10 +192,9 @@ mod tests {
     fn claimed(
         ownership: &mut Ownership<u32, &'static str>,
         id: u32,
-        copy: u64,
         deadline: Instant,
     ) -> (PendingCopy, Vec<String>) {
-        let offer = Offer::new(&image(), copy);
+        let offer = Offer::new(&image());
         let types = offer.mime_types().map(str::to_owned).to_vec();
         let (reply, pending) = completion();
         ownership.begin(id, "source", offer, reply, deadline);
@@ -189,19 +203,24 @@ mod tests {
 
     #[test]
     fn the_offer_announces_png_then_a_marker_unique_to_the_copy() {
-        let first = Offer::new(&image(), 1);
-        let second = Offer::new(&image(), 2);
+        let first = Offer::new(&image());
+        let second = Offer::new(&image());
         let [png, marker] = first.mime_types();
         assert_eq!(png, "image/png");
-        assert!(marker.starts_with(MARKER_PREFIX));
-        assert!(marker.ends_with(&format!("{}.1", std::process::id())));
+        let suffix = marker
+            .strip_prefix(MARKER_PREFIX)
+            .expect("marker keeps prefix");
+        let (nonce, seq) = suffix.split_once('.').expect("marker has nonce.seq");
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(seq.parse::<u64>().is_ok());
         assert_ne!(first.mime_types(), second.mime_types());
     }
 
     #[test]
     fn png_requests_negotiate_without_case_or_parameters() {
         let image = image();
-        let offer = Offer::new(&image, 7);
+        let offer = Offer::new(&image);
         for requested in [
             "image/png",
             "IMAGE/PNG",
@@ -233,7 +252,7 @@ mod tests {
     fn the_echo_of_our_marker_confirms_the_copy() {
         let mut ownership = Ownership::new();
         let deadline = Instant::now() + Duration::from_secs(1);
-        let (pending, types) = claimed(&mut ownership, 1, 1, deadline);
+        let (pending, types) = claimed(&mut ownership, 1, deadline);
         assert_eq!(ownership.deadline(), Some(deadline));
         ownership.selection(&types);
         assert!(outcome(pending).is_ok());
@@ -250,7 +269,7 @@ mod tests {
         let mut ownership = Ownership::new();
         let start = Instant::now();
         let deadline = start + Duration::from_secs(1);
-        let (pending, _) = claimed(&mut ownership, 1, 1, deadline);
+        let (pending, _) = claimed(&mut ownership, 1, deadline);
         ownership.selection(&["text/plain".to_owned()]);
         ownership.selection(&[]);
         assert_eq!(ownership.expire(start), None);
@@ -267,8 +286,8 @@ mod tests {
     fn a_newer_copy_supersedes_one_still_waiting() {
         let mut ownership = Ownership::new();
         let deadline = Instant::now() + Duration::from_secs(1);
-        let (first, first_types) = claimed(&mut ownership, 1, 1, deadline);
-        let offer = Offer::new(&image(), 2);
+        let (first, first_types) = claimed(&mut ownership, 1, deadline);
+        let offer = Offer::new(&image());
         let (reply, second) = completion();
         assert_eq!(
             ownership.begin(2, "newer", offer, reply, deadline),
@@ -292,12 +311,7 @@ mod tests {
     #[test]
     fn cancellation_before_the_echo_reports_the_replacement() {
         let mut ownership = Ownership::new();
-        let (pending, _) = claimed(
-            &mut ownership,
-            1,
-            1,
-            Instant::now() + Duration::from_secs(1),
-        );
+        let (pending, _) = claimed(&mut ownership, 1, Instant::now() + Duration::from_secs(1));
         ownership.cancelled(&9);
         assert!(
             ownership.payload(&1, PNG_MIME).is_some(),
@@ -312,12 +326,7 @@ mod tests {
     #[test]
     fn cancellation_after_the_echo_stops_serving_quietly() {
         let mut ownership = Ownership::new();
-        let (pending, types) = claimed(
-            &mut ownership,
-            1,
-            1,
-            Instant::now() + Duration::from_secs(1),
-        );
+        let (pending, types) = claimed(&mut ownership, 1, Instant::now() + Duration::from_secs(1));
         ownership.selection(&types);
         ownership.cancelled(&1);
         assert!(outcome(pending).is_ok());

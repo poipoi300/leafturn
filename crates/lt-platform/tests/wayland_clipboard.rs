@@ -187,14 +187,19 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if !matches!(self.shell.try_wait(), Ok(None)) {
+            return;
+        }
         let group = Pid::from_child(&self.shell);
         let _ = kill_process_group(group, Signal::TERM);
         let deadline = Instant::now() + Duration::from_secs(5);
         while matches!(self.shell.try_wait(), Ok(None)) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        let _ = kill_process_group(group, Signal::KILL);
-        let _ = self.shell.wait();
+        if matches!(self.shell.try_wait(), Ok(None)) {
+            let _ = kill_process_group(group, Signal::KILL);
+            let _ = self.shell.wait();
+        }
     }
 }
 

@@ -154,7 +154,6 @@ struct State {
     ownership: Ownership<ObjectId, Source>,
     transfers: Vec<Transfer>,
     confirm_timeout: Duration,
-    copies: u64,
     /// Set when the compositor withdrew the device.
     finished: bool,
 }
@@ -218,13 +217,17 @@ pub(super) fn connect(
         ownership: Ownership::new(),
         transfers: Vec::new(),
         confirm_timeout,
-        copies: 0,
         finished: false,
     };
     // Settles the initial selection, so no echo predates the first copy.
     queue
         .roundtrip(&mut state)
         .map_err(|error| ClipboardError::Connect(error.to_string()))?;
+    if state.finished {
+        device.destroy();
+        let _ = queue.flush();
+        return Err(ClipboardError::Unsupported);
+    }
     let worker = Worker {
         queue,
         state,
@@ -260,6 +263,15 @@ impl Worker {
     fn serve(&mut self, commands: &Receiver<Command>, wake: &PipeReader) -> Result<(), String> {
         let mut closing = None;
         loop {
+            // Dispatch any events already buffered by the previous `guard.read()`
+            // before handling commands, expiration, or shutdown, so a ready
+            // selection echo or paste request is not lost to a concurrent wakeup.
+            self.queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|error| error.to_string())?;
+            if self.state.finished {
+                return Err("the compositor withdrew the clipboard device".into());
+            }
             let now = Instant::now();
             if closing.is_none() && !self.take_commands(commands, now) {
                 // Destroying the source clears the selection: a copy never
@@ -280,12 +292,6 @@ impl Worker {
             self.state.advance_transfers(now);
             if closing.is_some_and(|limit| self.state.transfers.is_empty() || now >= limit) {
                 return self.queue.flush().map_err(|error| error.to_string());
-            }
-            self.queue
-                .dispatch_pending(&mut self.state)
-                .map_err(|error| error.to_string())?;
-            if self.state.finished {
-                return Err("the compositor withdrew the clipboard device".into());
             }
             let flushed = match self.queue.flush() {
                 Ok(()) => true,
@@ -348,8 +354,7 @@ impl Worker {
         loop {
             match commands.try_recv() {
                 Ok(Command::Copy(image, reply)) => {
-                    self.state.copies += 1;
-                    let offer = Offer::new(&image, self.state.copies);
+                    let offer = Offer::new(&image);
                     let (id, source) = self.device.select(&offer, &self.qh);
                     let deadline = now + self.state.confirm_timeout;
                     if let Some(previous) = self
