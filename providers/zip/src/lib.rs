@@ -26,7 +26,7 @@ pub use directory::{EntryIter, RawEntry};
 pub use error::ZipError;
 pub use index::{DEFAULT_INDEX_BUDGET, EntryView, ZipIndex};
 pub use location::{DirectoryLocation, locate_directory};
-pub use member::{MemberLocation, MemberReader, Method, REMOTE_READ};
+pub use member::{LOCAL_EXTRA_SLACK, MemberLocation, MemberReader, Method, REMOTE_READ};
 pub use name::{NameEncoding, NamePolicy, decode_name};
 
 pub use encoding_rs::Encoding;

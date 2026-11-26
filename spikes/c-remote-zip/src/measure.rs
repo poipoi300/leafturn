@@ -436,7 +436,9 @@ mod tests {
         // A 300-entry directory fits the windows the opening already fetched.
         assert!(seek.open.reads > 0 && seek.member.reads > 0);
         assert_eq!(seek.directory.reads, 0);
-        assert!(seek.member.bytes > 0 && seek.member.bytes <= seek.target.member_span);
+        // A member smaller than one read may take a little of the next record with it.
+        assert!(seek.member.bytes > 0);
+        assert!(seek.member.bytes <= seek.target.member_span + lt_provider_zip::LOCAL_EXTRA_SLACK);
         assert!(seek.link_time() >= Duration::from_millis(40) * 3);
         assert!(seek.first_preview() >= seek.link_time());
         assert!(seek.prefetched() < seek.first_preview());

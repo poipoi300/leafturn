@@ -1112,4 +1112,181 @@ mod remote {
             );
         }
     }
+
+    /// Bytes deflate cannot shrink, so a deflated member spans as many blocks as a stored one.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    /// Reads every byte of member `ordinal` in the host's chunks and returns
+    /// the reads the link saw.
+    fn fetch(
+        index: &ZipIndex,
+        source: &ShapedSource<Vec<u8>>,
+        link: &Link,
+        ordinal: usize,
+    ) -> (Vec<u8>, Vec<lt_source::ReadRecord>) {
+        fetch_in(index, source, link, ordinal, REMOTE_READ)
+    }
+
+    fn fetch_in(
+        index: &ZipIndex,
+        source: &ShapedSource<Vec<u8>>,
+        link: &Link,
+        ordinal: usize,
+        block: usize,
+    ) -> (Vec<u8>, Vec<lt_source::ReadRecord>) {
+        link.reset();
+        let len = usize::try_from(index.get(ordinal).unwrap().entry.uncompressed_size).unwrap();
+        let mut reader = index.open_member_in_blocks(source, ordinal, block).unwrap();
+        let mut out = vec![0; len];
+        for chunk in out.chunks_mut(block) {
+            reader.read_exact(chunk).unwrap();
+        }
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        (out, link.reads())
+    }
+
+    #[test]
+    fn a_remote_member_reads_its_local_header_with_its_first_block() {
+        let page = noise(3 * REMOTE_READ + 1000);
+        let bytes = build(&[
+            (spec(b"before"), b"x"),
+            (spec(b"stored"), &page),
+            (deflated(b"deflated"), &page),
+        ]);
+        let (source, link) = shaped(bytes.clone());
+        let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).unwrap();
+        for (ordinal, block) in [1, 2]
+            .into_iter()
+            .flat_map(|o| [(o, REMOTE_READ), (o, 64 << 10)])
+        {
+            let header = index.get(ordinal).unwrap().entry.header_offset;
+            let location = index.locate_member(&bytes, ordinal).unwrap();
+            let end = location.data_offset + location.compressed_size;
+            let (out, reads) = fetch_in(&index, &source, &link, ordinal, block);
+            assert_eq!(out, page);
+            // Blocks tile the member from its header to its last byte: no read
+            // of the header alone, none past the member, none twice.
+            let span = usize::try_from(end - header).unwrap();
+            assert_eq!(reads.len(), span.div_ceil(block), "ordinal {ordinal}");
+            let mut at = header;
+            for read in &reads {
+                assert_eq!(read.offset, at);
+                assert!(read.bytes <= block);
+                at += read.bytes as u64;
+            }
+            assert_eq!(at, end);
+        }
+    }
+
+    #[test]
+    fn a_small_remote_member_is_one_read_that_ends_near_it() {
+        let bytes = build(&[(spec(b"small.png"), b"tiny page"), (spec(b"next"), b"y")]);
+        let (source, link) = shaped(bytes.clone());
+        let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).unwrap();
+        let (out, reads) = fetch(&index, &source, &link, 0);
+        assert_eq!(out, b"tiny page");
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].offset, 0);
+        // The slack reads into the next record without returning it.
+        let span = first_data(9) + 9;
+        assert!(reads[0].bytes > span && reads[0].bytes <= span + 1024);
+        let (out, _) = fetch(&index, &source, &link, 1);
+        assert_eq!(out, b"y");
+    }
+
+    #[test]
+    fn a_local_extra_field_longer_than_the_slack_is_skipped_unread() {
+        // Grow member 0's local extra field over the first 3000 bytes of its
+        // data, and shrink its directory entry to the rest.
+        let data: Vec<u8> = (0..4000_u32).map(|n| (n % 241) as u8).collect();
+        let mut bytes = build(&[(spec(b"a.bin"), &data)]);
+        bytes[28..30].copy_from_slice(&3000_u16.to_le_bytes());
+        let tail = &data[3000..];
+        let directory =
+            usize::try_from(locate_directory(bytes.as_slice()).unwrap().offset).unwrap();
+        let crc = crc32fast::hash(tail).to_le_bytes();
+        bytes[directory + 16..directory + 20].copy_from_slice(&crc);
+        for field in [20, 24] {
+            bytes[directory + field..directory + field + 4]
+                .copy_from_slice(&u32::try_from(tail.len()).unwrap().to_le_bytes());
+        }
+        let (source, link) = shaped(bytes);
+        let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).unwrap();
+        let (out, reads) = fetch(&index, &source, &link, 0);
+        assert_eq!(out, tail);
+        let data_offset = (first_data(5) + 3000) as u64;
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        assert!(reads[0].offset == 0 && (reads[0].bytes as u64) < data_offset);
+        assert_eq!(reads[1].offset, data_offset);
+        assert_eq!(reads[1].bytes, tail.len());
+    }
+
+    /// A [`Flaky`] source that reads as a network mount does.
+    struct Remote(Flaky);
+
+    impl ByteSource for Remote {
+        fn len(&self) -> Option<u64> {
+            self.0.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read_at(offset, buf)
+        }
+
+        fn seek_class(&self) -> lt_source::SeekClass {
+            lt_source::SeekClass::Sequential
+        }
+    }
+
+    #[test]
+    fn a_failed_remote_block_is_read_again_by_the_next_read() {
+        let data = noise(2 * REMOTE_READ);
+        for member in [spec(b"a.bin"), deflated(b"a.bin")] {
+            let bytes = build(&[(member, &data)]);
+            let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+            let failures = vec![
+                std::io::Error::from_raw_os_error(5),
+                std::io::ErrorKind::Interrupted.into(),
+            ];
+            let source = Remote(Flaky {
+                bytes: bytes.clone(),
+                // Past the first block, so the header has arrived.
+                from: REMOTE_READ as u64,
+                failures: std::sync::Mutex::new(failures),
+            });
+            let mut reader = index.open_member(&source, 0).unwrap();
+            let mut out = Vec::new();
+            // The interruption is retried; the I/O error is the caller's.
+            let error = reader.read_to_end(&mut out).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(5), "{member:?}");
+            reader.read_to_end(&mut out).unwrap();
+            assert_eq!(out, data, "{member:?}");
+        }
+    }
+
+    #[test]
+    fn a_remote_header_that_fails_to_arrive_is_a_header_error() {
+        let bytes = build(&[(spec(b"a.bin"), b"data")]);
+        let index = ZipIndex::open(&bytes, DEFAULT_INDEX_BUDGET).unwrap();
+        let source = Remote(Flaky {
+            bytes,
+            from: 0,
+            failures: std::sync::Mutex::new(vec![std::io::Error::from_raw_os_error(5)]),
+        });
+        let error = index.open_member(&source, 0).unwrap_err();
+        assert!(
+            matches!(&error, ZipError::Io(cause) if cause.raw_os_error() == Some(5)),
+            "{error}"
+        );
+    }
 }

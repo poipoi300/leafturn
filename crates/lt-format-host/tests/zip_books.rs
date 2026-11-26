@@ -671,8 +671,11 @@ fn read_a_long_directory_once(entries: usize, name_len: usize, min_directory: u6
     assert_eq!(book.decode(entries - 1).unwrap().frame.shape.width, 41);
     let read = link.bytes();
     // The registry's 64 KiB head probe, the end record, the directory and
-    // the member's header and data: each once.
-    let once = 65_536 + 65_557 + location.size + 30 + PNG.len() as u64;
+    // the member's header, name and data: each once. The member's first read
+    // may reach a little past it, into the directory.
+    let name = names[entries - 1].len() as u64;
+    let member = 30 + name + PNG.len() as u64 + lt_provider_zip::LOCAL_EXTRA_SLACK;
+    let once = 65_536 + 65_557 + location.size + member;
     assert!(read <= once, "{read} > {once}");
     assert!(read <= PNG.len() as u64 + location.size + (512 << 10));
 }
