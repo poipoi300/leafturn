@@ -30,7 +30,7 @@ use std::{
     error::Error,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
@@ -41,7 +41,7 @@ use lt_source::{ByteSource, FileSource, read_exact_at};
 
 use crate::{
     DEFAULT_INDEX_BUDGET, ZipError, ZipIndex,
-    location::{le16, locate_directory},
+    location::{le16, le32, locate_directory},
 };
 
 const ZIP32_LIMIT: u64 = u32::MAX as u64;
@@ -49,6 +49,51 @@ const COPY_CHUNK: usize = 64 * 1024;
 const STAGE_PREFIX: &str = ".lt-stage-";
 const STAGE_SUFFIX: &str = ".tmp";
 const RECOVERY_SUFFIX: &str = ".lt-recovery";
+const EXTRA_ZIP64_ID: u16 = 0x0001;
+const EXTRA_INFOZIP_UNICODE_PATH_ID: u16 = 0x7075;
+
+/// Maximum uncompressed bytes verified for one member during staging/recovery (256 MiB).
+pub const MAX_VERIFY_MEMBER_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum total uncompressed bytes verified across one archive (1 GiB).
+pub const MAX_VERIFY_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum allowed deflate expansion ratio once inflated output exceeds 1 MiB.
+pub const MAX_VERIFY_EXPANSION_RATIO: u64 = 100;
+const VERIFY_RATIO_MIN_BYTES: u64 = 1024 * 1024;
+
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+        )
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "arm", target_arch = "aarch64", target_arch = "m68k")
+    ))]
+    {
+        0x10000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        0x0100
+    }
+};
 
 static STAGE_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -300,15 +345,12 @@ struct SourceRevision {
 }
 
 impl SourceRevision {
-    fn capture(path: &Path) -> Result<(Self, fs::Permissions), ZipWriteError> {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
-        }
+    fn from_file(file: &mut File) -> Result<(Self, fs::Permissions), ZipWriteError> {
+        let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(ZipWriteError::NotRegularFile(path.to_path_buf()));
+            return Err(ZipWriteError::NotRegularFile(PathBuf::new()));
         }
-        let content_crc32 = crc32_file(path)?;
+        let content_crc32 = crc32_open_file(file)?;
         #[cfg(unix)]
         let unix_dev_ino = {
             use std::os::unix::fs::MetadataExt as _;
@@ -322,6 +364,96 @@ impl SourceRevision {
             content_crc32,
         };
         Ok((revision, meta.permissions()))
+    }
+}
+
+/// Opens `path` without following symlinks on Unix (`O_NOFOLLOW`) and requires
+/// that the resulting file descriptor refers to a regular file.
+fn open_nofollow_regular(path: &Path) -> Result<File, ZipWriteError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
+            }
+            return Err(ZipWriteError::Io(err));
+        }
+    };
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
+    }
+    if !file.metadata()?.is_file() {
+        return Err(ZipWriteError::NotRegularFile(path.to_path_buf()));
+    }
+    Ok(file)
+}
+
+/// Opens `path` without following symlinks for exclusive locking during the
+/// final revision check and recovery-backup copy.
+fn open_nofollow_for_lock(path: &Path) -> Result<File, ZipWriteError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    match options.open(path) {
+        Ok(file) => {
+            #[cfg(not(unix))]
+            if fs::symlink_metadata(path)?.file_type().is_symlink() {
+                return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
+            }
+            if !file.metadata()?.is_file() {
+                return Err(ZipWriteError::NotRegularFile(path.to_path_buf()));
+            }
+            Ok(file)
+        }
+        Err(err) => {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(ZipWriteError::SymlinkNotAllowed(path.to_path_buf()));
+            }
+            // On Unix, flock(LOCK_EX) works on read-only descriptors too.
+            #[cfg(unix)]
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                return open_nofollow_regular(path);
+            }
+            Err(ZipWriteError::Io(err))
+        }
+    }
+}
+
+/// Verifies that `path` still names the exact same non-symlink regular file as
+/// `file` (same device/inode on Unix, same length/mtime everywhere).
+fn path_matches_open_file(path: &Path, file: &File) -> Result<bool, ZipWriteError> {
+    let path_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(ZipWriteError::Io(err)),
+    };
+    if path_meta.file_type().is_symlink() || !path_meta.is_file() {
+        return Ok(false);
+    }
+    let fd_meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(
+            path_meta.len() == fd_meta.len()
+                && path_meta.modified().ok() == fd_meta.modified().ok(),
+        )
     }
 }
 
@@ -482,14 +614,29 @@ pub fn recover_zip_write(archive_path: &Path) -> Result<RecoveryOutcome, ZipWrit
     let stale_staging_removed = clean_stale_staging_files(&parent, &file_name)?;
     let recovery_path = recovery_backup_path(&parent, &file_name);
 
-    if recovery_path.symlink_metadata().is_err() {
-        return Ok(if stale_staging_removed > 0 {
-            RecoveryOutcome::CleanedStaleStaging {
-                removed: stale_staging_removed,
-            }
-        } else {
-            RecoveryOutcome::NothingToRecover
-        });
+    match fs::symlink_metadata(&recovery_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(if stale_staging_removed > 0 {
+                RecoveryOutcome::CleanedStaleStaging {
+                    removed: stale_staging_removed,
+                }
+            } else {
+                RecoveryOutcome::NothingToRecover
+            });
+        }
+        Err(err) => return Err(ZipWriteError::Io(err)),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ZipWriteError::SymlinkNotAllowed(recovery_path));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(ZipWriteError::NotRegularFile(recovery_path));
+        }
+        Ok(_) => {}
+    }
+
+    // Refuse if the target path itself was turned into a symlink.
+    if fs::symlink_metadata(archive_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(ZipWriteError::SymlinkNotAllowed(archive_path.to_path_buf()));
     }
 
     let target_valid = is_valid_regular_zip(archive_path);
@@ -501,8 +648,15 @@ pub fn recover_zip_write(archive_path: &Path) -> Result<RecoveryOutcome, ZipWrit
         });
     }
 
-    // Target is missing or damaged: verify the recovery backup before restoring it.
-    verify_archive_file(&recovery_path, None)?;
+    // Target is missing or damaged: open the recovery backup with O_NOFOLLOW,
+    // verify directly through the fd, and ensure it still names the same file
+    // before restoring it.
+    let recovery_file = open_nofollow_regular(&recovery_path)?;
+    verify_archive_fd(&recovery_file, None, VerifyLimits::DEFAULT)?;
+    if !path_matches_open_file(&recovery_path, &recovery_file)? {
+        return Err(ZipWriteError::SymlinkNotAllowed(recovery_path));
+    }
+    drop(recovery_file);
     fs::rename(&recovery_path, archive_path)?;
     sync_dir(&parent);
     Ok(RecoveryOutcome::RestoredFromBackup {
@@ -521,8 +675,8 @@ fn require_write_access(policy: ZipWritePolicy) -> Result<(), ZipWriteError> {
 }
 
 fn resolve_unique_ordinal(archive_path: &Path, member_name: &str) -> Result<usize, ZipWriteError> {
-    let _ = SourceRevision::capture(archive_path)?;
-    let source = FileSource::open(archive_path)?;
+    let file = open_nofollow_regular(archive_path)?;
+    let source = FileSource::from_file(file)?;
     let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET)?;
     let target = member_name.as_bytes();
     let matches: Vec<usize> = index
@@ -537,13 +691,23 @@ fn resolve_unique_ordinal(archive_path: &Path, member_name: &str) -> Result<usiz
     }
 }
 
-/// Core atomic rewrite pipeline with a deterministic test hook invoked between
-/// staged verification and the source revision re-check.
+/// Core atomic rewrite pipeline with deterministic test hooks invoked after
+/// staged verification and after creating the recovery backup.
 fn apply_edits_with_hook(
     archive_path: &Path,
     edits: &[ZipEdit],
     policy: ZipWritePolicy,
     after_stage_verified: impl FnOnce(),
+) -> Result<ZipWriteSummary, ZipWriteError> {
+    apply_edits_with_hooks(archive_path, edits, policy, after_stage_verified, || {})
+}
+
+fn apply_edits_with_hooks(
+    archive_path: &Path,
+    edits: &[ZipEdit],
+    policy: ZipWritePolicy,
+    after_stage_verified: impl FnOnce(),
+    after_backup_created: impl FnOnce(),
 ) -> Result<ZipWriteSummary, ZipWriteError> {
     require_write_access(policy)?;
     let (parent, file_name) = split_archive_path(archive_path)?;
@@ -552,38 +716,79 @@ fn apply_edits_with_hook(
         return Err(ZipWriteError::RecoveryPending(recovery_path));
     }
 
-    // Step 1: Capture source archive identity and revision (also rejects symlinks).
-    let (initial_revision, source_perms) = SourceRevision::capture(archive_path)?;
-    let source = FileSource::open(archive_path)?;
+    // Step 1: Open the source archive once with O_NOFOLLOW, capture its
+    // revision directly from the open fd, and read its central directory.
+    let mut initial_file = open_nofollow_regular(archive_path)?;
+    let (initial_revision, source_perms) = SourceRevision::from_file(&mut initial_file)?;
+    let source = FileSource::from_file(initial_file)?;
     let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET)?;
+    let central_meta = read_central_metadata(&source, index.len())?;
     let comment = read_archive_comment(&source)?;
 
     let plan = build_edit_plan(&index, edits)?;
 
-    // Step 2: Stage sibling archive in the same directory with raw compressed stream copies.
-    let staged = StageGuard::create(&parent, &file_name)?;
-    let expected = write_staged_archive(&source, &index, &plan, &comment, staged.path())?;
-    fs::set_permissions(staged.path(), source_perms)?;
+    // Step 2: Create a sibling staging file (`create_new`), keep its fd open
+    // through writing, `sync_all`, permission matching, and full verification.
+    let mut staged = StageGuard::create(&parent, &file_name)?;
+    let expected = write_staged_archive(
+        &source,
+        &index,
+        &central_meta,
+        &plan,
+        &comment,
+        staged.file_mut()?,
+        &source_perms,
+    )?;
 
-    // Verify staged archive directory and every member's decompression + CRC-32.
-    verify_archive_file(staged.path(), Some(&expected))?;
+    verify_archive_fd(staged.file()?, Some(&expected), VerifyLimits::DEFAULT)?;
 
     after_stage_verified();
 
-    // Step 3: Re-check source revision before touching the original.
-    let (current_revision, _) = SourceRevision::capture(archive_path)?;
+    // Step 3: Open the current source archive with O_NOFOLLOW, take an
+    // exclusive file lock, verify its revision directly on the locked fd, and
+    // confirm the path still points to that same inode.
+    let mut locked_source = open_nofollow_for_lock(archive_path)?;
+    locked_source.lock()?;
+    if !path_matches_open_file(archive_path, &locked_source)? {
+        drop(locked_source);
+        drop(staged);
+        return Err(ZipWriteError::RevisionConflict);
+    }
+    let (current_revision, _) = SourceRevision::from_file(&mut locked_source)?;
     if current_revision != initial_revision {
+        drop(locked_source);
         drop(staged);
         return Err(ZipWriteError::RevisionConflict);
     }
 
-    // Step 4: Write durable sibling recovery backup, atomically swap staged archive,
-    // fsync parent dir, and clean up recovery backup.
-    create_recovery_backup(archive_path, &recovery_path)?;
+    // Step 4: Copy `.lt-recovery` directly from the locked source fd, fsync
+    // backup + parent dir, re-verify both source and staged path identity, and
+    // atomically swap the staged archive into place.
+    create_recovery_backup_from_fd(&mut locked_source, &recovery_path)?;
     sync_dir(&parent);
 
+    after_backup_created();
+
+    if !path_matches_open_file(archive_path, &locked_source)? {
+        let _ = fs::remove_file(&recovery_path);
+        drop(locked_source);
+        drop(staged);
+        return Err(ZipWriteError::RevisionConflict);
+    }
+    if !staged.verify_same_inode()? {
+        let bad_path = staged.path().to_path_buf();
+        let _ = fs::remove_file(&recovery_path);
+        drop(locked_source);
+        // Do not unlink a path that no longer refers to our staging inode.
+        staged.disarm();
+        return Err(ZipWriteError::SymlinkNotAllowed(bad_path));
+    }
+
+    // Close the staged fd right before rename (required on Windows) while
+    // keeping `locked_source` held until after the atomic swap.
+    staged.close_handle();
     if let Err(err) = fs::rename(staged.path(), archive_path) {
-        // Swap failed: original is still in place if valid, clean up staged + backup.
+        drop(locked_source);
         drop(staged);
         if is_valid_regular_zip(archive_path) {
             let _ = fs::remove_file(&recovery_path);
@@ -591,10 +796,15 @@ fn apply_edits_with_hook(
         return Err(ZipWriteError::Io(err));
     }
     staged.disarm();
+    drop(locked_source);
     sync_dir(&parent);
 
-    fs::remove_file(&recovery_path)?;
-    sync_dir(&parent);
+    // Swap is now durable; best-effort remove `.lt-recovery`. If removal fails,
+    // return Ok so callers do not treat a completed swap as failed — the next
+    // `recover_zip_write` call will clean up the obsolete backup cleanly.
+    if fs::remove_file(&recovery_path).is_ok() {
+        sync_dir(&parent);
+    }
 
     Ok(ZipWriteSummary {
         entries_before: index.len(),
@@ -695,6 +905,92 @@ fn build_edit_plan(index: &ZipIndex, edits: &[ZipEdit]) -> Result<EditPlan, ZipW
     })
 }
 
+#[derive(Clone, Debug, Default)]
+struct CentralMeta {
+    version_made_by: u16,
+    internal_attrs: u16,
+    external_attrs: u32,
+    extra: Vec<u8>,
+    comment: Vec<u8>,
+}
+
+/// Reads per-entry central-directory metadata (`version_made_by`, attributes,
+/// extra fields, and entry comments) in archive order so rewrites preserve
+/// metadata on unaffected entries and strip stale Unicode Path extra fields
+/// (`0x7075`) on renamed entries.
+fn read_central_metadata(
+    source: &FileSource,
+    entry_count: usize,
+) -> Result<Vec<CentralMeta>, ZipWriteError> {
+    let location = locate_directory(source)?;
+    if entry_count == 0 {
+        return Ok(Vec::new());
+    }
+    let dir_size = usize::try_from(location.size).map_err(|_| {
+        ZipWriteError::Zip(ZipError::LimitExceeded(
+            "central directory too large".into(),
+        ))
+    })?;
+    let mut dir = vec![0u8; dir_size];
+    read_exact_at(source, location.offset, &mut dir)
+        .map_err(|err| ZipWriteError::Zip(ZipError::from_io(err, "central directory metadata")))?;
+
+    let mut metas = Vec::with_capacity(entry_count);
+    let mut pos = 0usize;
+    for _ in 0..entry_count {
+        if pos + 46 > dir.len() || &dir[pos..pos + 4] != b"PK\x01\x02" {
+            return Err(ZipWriteError::Zip(ZipError::Corrupt(
+                "central directory entry truncated while reading metadata",
+            )));
+        }
+        let version_made_by = le16(&dir, pos + 4);
+        let name_len = usize::from(le16(&dir, pos + 28));
+        let extra_len = usize::from(le16(&dir, pos + 30));
+        let comment_len = usize::from(le16(&dir, pos + 32));
+        let internal_attrs = le16(&dir, pos + 36);
+        let external_attrs = le32(&dir, pos + 38);
+        let extra_start = pos + 46 + name_len;
+        let comment_start = extra_start + extra_len;
+        let next = comment_start + comment_len;
+        if next > dir.len() {
+            return Err(ZipWriteError::Zip(ZipError::Corrupt(
+                "central directory variable fields overrun directory",
+            )));
+        }
+        metas.push(CentralMeta {
+            version_made_by,
+            internal_attrs,
+            external_attrs,
+            extra: dir[extra_start..comment_start].to_vec(),
+            comment: dir[comment_start..next].to_vec(),
+        });
+        pos = next;
+    }
+    Ok(metas)
+}
+
+/// Filters central-directory extra blocks: always strips old ZIP64 (`0x0001`,
+/// which is recomputed from new offsets/sizes) and strips Info-ZIP Unicode Path
+/// (`0x7075`) on renamed entries so it never contradicts the new name.
+fn filter_extra_fields(raw: &[u8], strip_unicode_path: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut rest = raw;
+    while rest.len() >= 4 {
+        let id = le16(rest, 0);
+        let len = usize::from(le16(rest, 2));
+        let Some(block) = rest.get(..4 + len) else {
+            break;
+        };
+        let drop_block =
+            id == EXTRA_ZIP64_ID || (strip_unicode_path && id == EXTRA_INFOZIP_UNICODE_PATH_ID);
+        if !drop_block {
+            out.extend_from_slice(block);
+        }
+        rest = &rest[4 + len..];
+    }
+    out
+}
+
 struct ExpectedEntry {
     name: Vec<u8>,
     method: u16,
@@ -705,6 +1001,7 @@ struct ExpectedEntry {
 
 struct StagedRecord {
     name: Vec<u8>,
+    version_made_by: u16,
     flags: u16,
     method: u16,
     dos_datetime: u32,
@@ -712,16 +1009,22 @@ struct StagedRecord {
     compressed: u64,
     uncompressed: u64,
     offset: u64,
+    internal_attrs: u16,
+    external_attrs: u32,
+    preserved_extra: Vec<u8>,
+    comment: Vec<u8>,
 }
 
 fn write_staged_archive(
     source: &FileSource,
     index: &ZipIndex,
+    central_meta: &[CentralMeta],
     plan: &EditPlan,
     comment: &[u8],
-    staged_path: &Path,
+    out: &mut File,
+    source_perms: &fs::Permissions,
 ) -> Result<Vec<ExpectedEntry>, ZipWriteError> {
-    let mut out = OpenOptions::new().write(true).open(staged_path)?;
+    out.seek(SeekFrom::Start(0))?;
     let mut records = Vec::with_capacity(plan.members.len());
     let mut expected = Vec::with_capacity(plan.members.len());
     let mut copy_buf = vec![0u8; COPY_CHUNK];
@@ -731,6 +1034,10 @@ fn write_staged_archive(
             .get(member.source_ordinal)
             .expect("validated ordinal exists in index");
         let entry = view.entry;
+        let meta = central_meta
+            .get(member.source_ordinal)
+            .cloned()
+            .unwrap_or_default();
         // Validates local header, compression method, encryption and span bounds.
         let loc = index.locate_member(source, member.source_ordinal)?;
 
@@ -771,7 +1078,7 @@ fn write_staged_archive(
         header.extend_from_slice(&extra_len.to_le_bytes());
         header.extend_from_slice(&member.output_name);
         if zip64 {
-            header.extend_from_slice(&1_u16.to_le_bytes());
+            header.extend_from_slice(&EXTRA_ZIP64_ID.to_le_bytes());
             header.extend_from_slice(&16_u16.to_le_bytes());
             header.extend_from_slice(&entry.uncompressed_size.to_le_bytes());
             header.extend_from_slice(&entry.compressed_size.to_le_bytes());
@@ -790,8 +1097,15 @@ fn write_staged_archive(
             remaining -= take as u64;
         }
 
+        let preserved_extra = filter_extra_fields(&meta.extra, member.force_utf8_flag);
+        let version_made_by = if meta.version_made_by == 0 {
+            45
+        } else {
+            meta.version_made_by
+        };
         records.push(StagedRecord {
             name: member.output_name.clone(),
+            version_made_by,
             flags,
             method: entry.method,
             dos_datetime: entry.dos_datetime,
@@ -799,6 +1113,10 @@ fn write_staged_archive(
             compressed: entry.compressed_size,
             uncompressed: entry.uncompressed_size,
             offset,
+            internal_attrs: meta.internal_attrs,
+            external_attrs: meta.external_attrs,
+            preserved_extra,
+            comment: meta.comment,
         });
         expected.push(ExpectedEntry {
             name: member.output_name.clone(),
@@ -809,7 +1127,8 @@ fn write_staged_archive(
         });
     }
 
-    write_directory_and_eocd(&mut out, &records, comment)?;
+    write_directory_and_eocd(out, &records, comment)?;
+    out.set_permissions(source_perms.clone())?;
     out.sync_all()?;
     Ok(expected)
 }
@@ -879,7 +1198,7 @@ fn write_directory_and_eocd(
 fn write_central_entry(out: &mut Vec<u8>, record: &StagedRecord) -> Result<(), ZipWriteError> {
     let sizes_wide = record.compressed >= ZIP32_LIMIT || record.uncompressed >= ZIP32_LIMIT;
     let offset_wide = record.offset >= ZIP32_LIMIT;
-    let mut extra = Vec::new();
+    let mut extra = Vec::with_capacity(record.preserved_extra.len() + 28);
     if sizes_wide || offset_wide {
         let mut data = Vec::new();
         if sizes_wide {
@@ -889,16 +1208,19 @@ fn write_central_entry(out: &mut Vec<u8>, record: &StagedRecord) -> Result<(), Z
         if offset_wide {
             data.extend_from_slice(&record.offset.to_le_bytes());
         }
-        extra.extend_from_slice(&1_u16.to_le_bytes());
+        extra.extend_from_slice(&EXTRA_ZIP64_ID.to_le_bytes());
         let data_len = u16::try_from(data.len())
             .map_err(|_| ZipWriteError::VerificationFailed("ZIP64 extra field too long".into()))?;
         extra.extend_from_slice(&data_len.to_le_bytes());
         extra.extend_from_slice(&data);
     }
+    extra.extend_from_slice(&record.preserved_extra);
     let name_len = u16::try_from(record.name.len())
         .map_err(|_| ZipWriteError::VerificationFailed("member name too long".into()))?;
     let extra_len = u16::try_from(extra.len())
         .map_err(|_| ZipWriteError::VerificationFailed("extra field too long".into()))?;
+    let comment_len = u16::try_from(record.comment.len())
+        .map_err(|_| ZipWriteError::VerificationFailed("entry comment too long".into()))?;
     let (comp, uncomp) = if sizes_wide {
         (u32::MAX, u32::MAX)
     } else {
@@ -914,7 +1236,7 @@ fn write_central_entry(out: &mut Vec<u8>, record: &StagedRecord) -> Result<(), Z
     };
 
     out.extend_from_slice(b"PK\x01\x02");
-    out.extend_from_slice(&45_u16.to_le_bytes());
+    out.extend_from_slice(&record.version_made_by.to_le_bytes());
     out.extend_from_slice(
         &(if sizes_wide || offset_wide {
             45_u16
@@ -932,23 +1254,43 @@ fn write_central_entry(out: &mut Vec<u8>, record: &StagedRecord) -> Result<(), Z
     out.extend_from_slice(&uncomp.to_le_bytes());
     out.extend_from_slice(&name_len.to_le_bytes());
     out.extend_from_slice(&extra_len.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes()); // comment len
+    out.extend_from_slice(&comment_len.to_le_bytes());
     out.extend_from_slice(&0_u16.to_le_bytes()); // disk start
-    out.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
-    out.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
+    out.extend_from_slice(&record.internal_attrs.to_le_bytes());
+    out.extend_from_slice(&record.external_attrs.to_le_bytes());
     out.extend_from_slice(&offset.to_le_bytes());
     out.extend_from_slice(&record.name);
     out.extend_from_slice(&extra);
+    out.extend_from_slice(&record.comment);
     Ok(())
 }
 
-/// Verifies a ZIP archive's central directory and reads every member to EOF to
-/// confirm decompression, exact uncompressed size, and CRC-32.
-fn verify_archive_file(
-    path: &Path,
+#[derive(Clone, Copy, Debug)]
+struct VerifyLimits {
+    max_member_bytes: u64,
+    max_total_bytes: u64,
+    max_expansion_ratio: u64,
+    ratio_min_bytes: u64,
+}
+
+impl VerifyLimits {
+    const DEFAULT: Self = Self {
+        max_member_bytes: MAX_VERIFY_MEMBER_BYTES,
+        max_total_bytes: MAX_VERIFY_TOTAL_BYTES,
+        max_expansion_ratio: MAX_VERIFY_EXPANSION_RATIO,
+        ratio_min_bytes: VERIFY_RATIO_MIN_BYTES,
+    };
+}
+
+/// Verifies an already-open ZIP archive fd's central directory and reads every
+/// member to EOF under bounded output and expansion-ratio limits to confirm
+/// decompression, exact uncompressed size, and CRC-32 without opening by path.
+fn verify_archive_fd(
+    file: &File,
     expected: Option<&[ExpectedEntry]>,
+    limits: VerifyLimits,
 ) -> Result<(), ZipWriteError> {
-    let source = FileSource::open(path)?;
+    let source = FileSource::from_file(file.try_clone()?)?;
     let _ = locate_directory(&source)?;
     let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET)?;
 
@@ -979,8 +1321,21 @@ fn verify_archive_file(
     }
 
     let mut scratch = vec![0u8; COPY_CHUNK];
+    let mut total_read = 0u64;
     for ordinal in 0..index.len() {
+        let entry = index
+            .get(ordinal)
+            .expect("ordinal within index bounds")
+            .entry;
+        check_member_verify_limits(
+            ordinal,
+            entry.uncompressed_size,
+            entry.compressed_size,
+            total_read.saturating_add(entry.uncompressed_size),
+            limits,
+        )?;
         let mut reader = index.open_member(&source, ordinal)?;
+        let mut member_read = 0u64;
         loop {
             let n = reader
                 .read(&mut scratch)
@@ -988,18 +1343,59 @@ fn verify_archive_file(
             if n == 0 {
                 break;
             }
+            member_read = member_read.saturating_add(n as u64);
+            total_read = total_read.saturating_add(n as u64);
+            check_member_verify_limits(
+                ordinal,
+                member_read,
+                entry.compressed_size,
+                total_read,
+                limits,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_member_verify_limits(
+    ordinal: usize,
+    member_bytes: u64,
+    compressed_bytes: u64,
+    total_bytes: u64,
+    limits: VerifyLimits,
+) -> Result<(), ZipWriteError> {
+    if member_bytes > limits.max_member_bytes {
+        return Err(ZipWriteError::VerificationFailed(format!(
+            "entry {ordinal} inflated size {member_bytes} exceeds {}-byte verification cap",
+            limits.max_member_bytes
+        )));
+    }
+    if total_bytes > limits.max_total_bytes {
+        return Err(ZipWriteError::VerificationFailed(format!(
+            "archive inflated size {total_bytes} exceeds {}-byte verification cap",
+            limits.max_total_bytes
+        )));
+    }
+    if member_bytes > limits.ratio_min_bytes {
+        let allowed = compressed_bytes
+            .max(1)
+            .saturating_mul(limits.max_expansion_ratio);
+        if member_bytes > allowed {
+            return Err(ZipWriteError::VerificationFailed(format!(
+                "entry {ordinal} expansion ratio ({member_bytes} / {}) exceeds {}x verification cap",
+                compressed_bytes.max(1),
+                limits.max_expansion_ratio
+            )));
         }
     }
     Ok(())
 }
 
 fn is_valid_regular_zip(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-            verify_archive_file(path, None).is_ok()
-        }
-        _ => false,
-    }
+    let Ok(file) = open_nofollow_regular(path) else {
+        return false;
+    };
+    verify_archive_fd(&file, None, VerifyLimits::DEFAULT).is_ok()
 }
 
 fn read_archive_comment(source: &FileSource) -> Result<Vec<u8>, ZipWriteError> {
@@ -1028,8 +1424,8 @@ fn read_archive_comment(source: &FileSource) -> Result<Vec<u8>, ZipWriteError> {
     Ok(window[at + eocd_usize..at + eocd_usize + comment_len].to_vec())
 }
 
-fn create_recovery_backup(source_path: &Path, backup_path: &Path) -> Result<(), ZipWriteError> {
-    let mut src = File::open(source_path)?;
+fn create_recovery_backup_from_fd(src: &mut File, backup_path: &Path) -> Result<(), ZipWriteError> {
+    src.seek(SeekFrom::Start(0))?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1038,7 +1434,7 @@ fn create_recovery_backup(source_path: &Path, backup_path: &Path) -> Result<(), 
         options.mode(0o600);
     }
     let mut dst = options.open(backup_path)?;
-    if let Err(err) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+    if let Err(err) = io::copy(src, &mut dst).and_then(|_| dst.sync_all()) {
         drop(dst);
         let _ = fs::remove_file(backup_path);
         return Err(ZipWriteError::Io(err));
@@ -1046,8 +1442,8 @@ fn create_recovery_backup(source_path: &Path, backup_path: &Path) -> Result<(), 
     Ok(())
 }
 
-fn crc32_file(path: &Path) -> io::Result<u32> {
-    let mut file = File::open(path)?;
+fn crc32_open_file(file: &mut File) -> io::Result<u32> {
+    file.seek(SeekFrom::Start(0))?;
     let mut hasher = Hasher::new();
     let mut buf = vec![0u8; COPY_CHUNK];
     loop {
@@ -1057,6 +1453,7 @@ fn crc32_file(path: &Path) -> io::Result<u32> {
         }
         hasher.update(&buf[..n]);
     }
+    file.seek(SeekFrom::Start(0))?;
     Ok(hasher.finalize())
 }
 
@@ -1105,6 +1502,10 @@ fn clean_stale_staging_files(parent: &Path, file_name: &str) -> Result<usize, Zi
 
 struct StageGuard {
     path: PathBuf,
+    // Keep the `create_new` file descriptor open through writing, fsync,
+    // permission matching, and full verification so the staged path is never
+    // reopened by path.
+    file: Option<File>,
     armed: bool,
 }
 
@@ -1116,14 +1517,20 @@ impl StageGuard {
             let serial = STAGE_SERIAL.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!("{prefix}{pid}-{serial:016x}{STAGE_SUFFIX}"));
             let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
+            options.read(true).write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 options.mode(0o600);
             }
             match options.open(&path) {
-                Ok(_) => return Ok(Self { path, armed: true }),
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file: Some(file),
+                        armed: true,
+                    });
+                }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(ZipWriteError::Io(err)),
             }
@@ -1138,13 +1545,36 @@ impl StageGuard {
         &self.path
     }
 
+    fn file(&self) -> Result<&File, ZipWriteError> {
+        self.file
+            .as_ref()
+            .ok_or_else(|| ZipWriteError::VerificationFailed("staging handle closed".into()))
+    }
+
+    fn file_mut(&mut self) -> Result<&mut File, ZipWriteError> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| ZipWriteError::VerificationFailed("staging handle closed".into()))
+    }
+
+    fn verify_same_inode(&self) -> Result<bool, ZipWriteError> {
+        let file = self.file()?;
+        path_matches_open_file(&self.path, file)
+    }
+
+    fn close_handle(&mut self) {
+        self.file.take();
+    }
+
     fn disarm(mut self) {
+        self.file.take();
         self.armed = false;
     }
 }
 
 impl Drop for StageGuard {
     fn drop(&mut self) {
+        self.file.take();
         if self.armed {
             let _ = fs::remove_file(&self.path);
         }
@@ -1653,5 +2083,293 @@ mod tests {
         assert!(Error::source(&errors[12]).is_some());
         assert!(Error::source(&errors[14]).is_some());
         assert!(Error::source(&errors[0]).is_none());
+    }
+
+    #[test]
+    fn concurrent_replacement_during_backup_window_aborts_with_revision_conflict() {
+        let dir = TempDir::new("backup-window");
+        let archive = dir.path().join("book.cbz");
+        make_archive(
+            &archive,
+            &[
+                (b"1.png", Storage::Stored, b"orig-1"),
+                (b"2.png", Storage::Stored, b"orig-2"),
+            ],
+            b"",
+        );
+        let replacement = dir.path().join("replacement.cbz");
+        make_archive(
+            &replacement,
+            &[(b"fresh.png", Storage::Stored, b"concurrent-winner")],
+            b"",
+        );
+        let replacement_bytes = fs::read(&replacement).unwrap();
+
+        let err = apply_edits_with_hooks(
+            &archive,
+            &[ZipEdit::Delete { ordinal: 0 }],
+            ZipWritePolicy::enabled(),
+            || {},
+            || {
+                // Atomically swap a brand-new inode into `archive` after the
+                // backup was created and before our final rename.
+                fs::rename(&replacement, &archive).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZipWriteError::RevisionConflict));
+        assert_eq!(fs::read(&archive).unwrap(), replacement_bytes);
+        // Recovery backup and staging files were cleaned up cleanly.
+        assert!(!recovery_backup_path(dir.path(), "book.cbz").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_zip_write_refuses_symlinked_recovery_backup() {
+        let dir = TempDir::new("symlink-recovery");
+        let archive = dir.path().join("target.cbz");
+        let victim = dir.path().join("victim.cbz");
+        make_archive(&victim, &[(b"v.png", Storage::Stored, b"victim")], b"");
+        let victim_bytes = fs::read(&victim).unwrap();
+
+        let backup = recovery_backup_path(dir.path(), "target.cbz");
+        std::os::unix::fs::symlink(&victim, &backup).unwrap();
+
+        let err = recover_zip_write(&archive).unwrap_err();
+        assert!(matches!(err, ZipWriteError::SymlinkNotAllowed(_)));
+        assert!(!archive.exists());
+        assert_eq!(fs::read(&victim).unwrap(), victim_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_guard_detects_symlink_swap_on_open_stage_handle() {
+        let dir = TempDir::new("stage-swap");
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+
+        let guard = StageGuard::create(dir.path(), "book.cbz").unwrap();
+        assert!(guard.verify_same_inode().unwrap());
+        let stage_path = guard.path().to_path_buf();
+        fs::remove_file(&stage_path).unwrap();
+        std::os::unix::fs::symlink(&victim, &stage_path).unwrap();
+        assert!(!guard.verify_same_inode().unwrap());
+        drop(guard);
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn deflate_bomb_and_verify_caps_are_rejected() {
+        let dir = TempDir::new("deflate-bomb");
+        let bomb = dir.path().join("bomb.cbz");
+        // 2 MiB of zeros deflates to ~2 KiB -> >1000x expansion ratio (> 100x cap).
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+        make_archive(
+            &bomb,
+            &[
+                (b"keep.png", Storage::Stored, b"ok"),
+                (b"bomb.bin", Storage::Deflated, &zeros),
+            ],
+            b"",
+        );
+        assert!(!is_valid_regular_zip(&bomb));
+        let err = delete_members(&bomb, &[0], ZipWritePolicy::enabled()).unwrap_err();
+        assert!(
+            matches!(err, ZipWriteError::VerificationFailed(_)),
+            "expected VerificationFailed, got {err:?}"
+        );
+
+        // Also test tight member/total caps directly on a normal archive.
+        let small = dir.path().join("small.cbz");
+        make_archive(&small, &[(b"a.bin", Storage::Stored, &[1u8; 256])], b"");
+        let file = open_nofollow_regular(&small).unwrap();
+        let member_err = verify_archive_fd(
+            &file,
+            None,
+            VerifyLimits {
+                max_member_bytes: 128,
+                max_total_bytes: 1024,
+                max_expansion_ratio: 100,
+                ratio_min_bytes: 1024,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(member_err, ZipWriteError::VerificationFailed(_)));
+        let total_err = verify_archive_fd(
+            &file,
+            None,
+            VerifyLimits {
+                max_member_bytes: 1024,
+                max_total_bytes: 128,
+                max_expansion_ratio: 100,
+                ratio_min_bytes: 1024,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(total_err, ZipWriteError::VerificationFailed(_)));
+    }
+
+    #[test]
+    fn central_metadata_extra_fields_and_zip64_are_handled_correctly() {
+        let dir = TempDir::new("central-meta");
+        let archive = dir.path().join("meta.cbz");
+
+        // Build a valid two-entry ZIP manually with custom external_attrs,
+        // 0x5455 timestamp extra field, and 0x7075 Info-ZIP Unicode Path extra field.
+        let build_extra = |unicode_name: &[u8]| {
+            let mut extra = Vec::new();
+            // 0x5455 extended timestamp (5 bytes payload)
+            extra.extend_from_slice(&0x5455_u16.to_le_bytes());
+            extra.extend_from_slice(&5_u16.to_le_bytes());
+            extra.extend_from_slice(&[1, 0x10, 0x20, 0x30, 0x40]);
+            // 0x7075 Info-ZIP Unicode Path (1 byte version + 4 byte crc + utf8 name)
+            let payload_len = u16::try_from(5 + unicode_name.len()).unwrap();
+            extra.extend_from_slice(&EXTRA_INFOZIP_UNICODE_PATH_ID.to_le_bytes());
+            extra.extend_from_slice(&payload_len.to_le_bytes());
+            extra.push(1);
+            extra.extend_from_slice(&0x1234_5678_u32.to_le_bytes());
+            extra.extend_from_slice(unicode_name);
+            extra
+        };
+
+        struct MetaSpec<'a> {
+            name: &'a [u8],
+            data: &'a [u8],
+            ext_attrs: u32,
+            entry_comment: &'a [u8],
+        }
+
+        let mut bytes = Vec::new();
+        let entries_spec = [
+            MetaSpec {
+                name: b"keep.png",
+                data: b"KEEP",
+                ext_attrs: 0x81A4_0000,
+                entry_comment: b"keep-comment",
+            },
+            MetaSpec {
+                name: b"old.png",
+                data: b"RENAME",
+                ext_attrs: 0x81ED_0000,
+                entry_comment: b"rename-comment",
+            },
+        ];
+        let mut records = Vec::new();
+        for MetaSpec {
+            name,
+            data,
+            ext_attrs,
+            entry_comment,
+        } in entries_spec
+        {
+            let offset = bytes.len() as u64;
+            let mut h = Hasher::new();
+            h.update(data);
+            let crc = h.finalize();
+            bytes.extend_from_slice(b"PK\x03\x04");
+            bytes.extend_from_slice(&20_u16.to_le_bytes());
+            bytes.extend_from_slice(&0_u16.to_le_bytes());
+            bytes.extend_from_slice(&0_u16.to_le_bytes());
+            bytes.extend_from_slice(&0_u32.to_le_bytes());
+            bytes.extend_from_slice(&crc.to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(&0_u16.to_le_bytes());
+            bytes.extend_from_slice(name);
+            bytes.extend_from_slice(data);
+            records.push(StagedRecord {
+                name: name.to_vec(),
+                version_made_by: (3 << 8) | 45,
+                flags: 0,
+                method: 0,
+                dos_datetime: 0,
+                crc32: crc,
+                compressed: data.len() as u64,
+                uncompressed: data.len() as u64,
+                offset,
+                internal_attrs: 1,
+                external_attrs: ext_attrs,
+                preserved_extra: build_extra(name),
+                comment: entry_comment.to_vec(),
+            });
+        }
+        let mut file = File::create(&archive).unwrap();
+        file.write_all(&bytes).unwrap();
+        write_directory_and_eocd(&mut file, &records, b"").unwrap();
+        drop(file);
+
+        // Rename entry 1; leave entry 0 untouched.
+        rename_member(&archive, 1, "new.png", ZipWritePolicy::enabled()).unwrap();
+
+        let src = FileSource::open(&archive).unwrap();
+        let idx = ZipIndex::open(&src, DEFAULT_INDEX_BUDGET).unwrap();
+        let metas = read_central_metadata(&src, idx.len()).unwrap();
+        assert_eq!(metas.len(), 2);
+
+        // Entry 0 (unaffected) preserved external_attrs, comment, 0x5455 AND 0x7075.
+        assert_eq!(metas[0].external_attrs, 0x81A4_0000);
+        assert_eq!(metas[0].comment, b"keep-comment");
+        assert!(
+            metas[0]
+                .extra
+                .windows(2)
+                .any(|w| w == 0x5455_u16.to_le_bytes())
+        );
+        assert!(
+            metas[0]
+                .extra
+                .windows(2)
+                .any(|w| w == EXTRA_INFOZIP_UNICODE_PATH_ID.to_le_bytes())
+        );
+
+        // Entry 1 (renamed) preserved external_attrs, comment and 0x5455, and stripped stale 0x7075.
+        assert_eq!(metas[1].external_attrs, 0x81ED_0000);
+        assert_eq!(metas[1].comment, b"rename-comment");
+        assert!(
+            metas[1]
+                .extra
+                .windows(2)
+                .any(|w| w == 0x5455_u16.to_le_bytes())
+        );
+        assert!(
+            !metas[1]
+                .extra
+                .windows(2)
+                .any(|w| w == EXTRA_INFOZIP_UNICODE_PATH_ID.to_le_bytes())
+        );
+
+        // Forced ZIP64 input rewrites cleanly and drops redundant ZIP64 extra on narrow rewrite.
+        let z64_path = dir.path().join("z64.cbz");
+        {
+            let file = File::create(&z64_path).unwrap();
+            let mut builder = ZipBuilder::new(file);
+            builder
+                .add(
+                    MemberSpec {
+                        zip64: Zip64::Always,
+                        utf8_flag: true,
+                        ..MemberSpec::stored(b"p1.png")
+                    },
+                    b"z64-one",
+                )
+                .unwrap();
+            builder
+                .add(
+                    MemberSpec {
+                        zip64: Zip64::Always,
+                        utf8_flag: true,
+                        ..MemberSpec::stored(b"p2.png")
+                    },
+                    b"z64-two",
+                )
+                .unwrap();
+            builder.finish(b"", Zip64::Always).unwrap();
+        }
+        delete_members(&z64_path, &[0], ZipWritePolicy::enabled()).unwrap();
+        assert_eq!(
+            read_all_members(&z64_path),
+            vec![("p2.png".to_owned(), b"z64-two".to_vec())]
+        );
     }
 }
