@@ -324,3 +324,157 @@ pub fn cicp_label(cicp: Cicp) -> String {
         cicp.matrix
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_and_warnings_format_all_variants_and_cicp_tables() {
+        assert!(
+            PresentationSurface::CompositorManagedSrgb
+                .label()
+                .contains("SDR sRGB")
+        );
+        assert_eq!(PresentationSurface::LinearSrgb.label(), "Linear sRGB");
+
+        assert_eq!(SourceTagKind::Untagged.label(), "Untagged");
+        assert_eq!(SourceTagKind::Icc.label(), "ICC profile");
+        assert_eq!(SourceTagKind::Cicp.label(), "CICP");
+        assert_eq!(SourceTagKind::IccAndCicp.label(), "ICC + CICP");
+
+        assert_eq!(ConflictResolution::Cicp.label(), "CICP");
+        assert_eq!(ConflictResolution::Icc.label(), "ICC profile");
+        assert_eq!(ConflictResolution::Fallback.label(), "Fallback");
+
+        assert_eq!(color_model_label(ColorModel::Rgb), "RGB");
+        assert_eq!(color_model_label(ColorModel::Gray), "Grayscale");
+        assert_eq!(color_model_label(ColorModel::Cmyk), "CMYK");
+
+        assert_eq!(alpha_mode_label(AlphaMode::Opaque), "Opaque");
+        assert_eq!(alpha_mode_label(AlphaMode::Straight), "Straight alpha");
+        assert_eq!(
+            alpha_mode_label(AlphaMode::Premultiplied),
+            "Premultiplied alpha"
+        );
+
+        let warnings = [
+            ColorWarning::UntaggedCmykFallback,
+            ColorWarning::ConflictingIccAndCicp {
+                icc_summary: "sRGB".into(),
+                cicp_summary: "Display P3".into(),
+                chosen: ConflictResolution::Cicp,
+            },
+            ColorWarning::CorruptIccProfile {
+                reason: "bad tag".into(),
+            },
+            ColorWarning::OversizedIccProfile {
+                bytes: Some(3_000_000),
+                max_bytes: 2_097_152,
+            },
+            ColorWarning::OversizedIccProfile {
+                bytes: None,
+                max_bytes: 1_048_576,
+            },
+            ColorWarning::IncompatibleIccColorSpace {
+                profile_space: "Gray".into(),
+                source_model: ColorModel::Rgb,
+            },
+            ColorWarning::UnsupportedCicp {
+                cicp: Cicp {
+                    primaries: 2,
+                    transfer: 2,
+                    matrix: 2,
+                    full_range: false,
+                },
+                reason: "unspecified".into(),
+            },
+            ColorWarning::HdrToneMappedToSdr { transfer: 16 },
+        ];
+        for warning in &warnings {
+            assert!(!warning.message().is_empty());
+        }
+        assert!(warnings[3].message().contains("3000000"));
+        assert!(warnings[4].message().contains("1048576"));
+        assert!(warnings[7].message().contains("PQ"));
+
+        for (code, expected) in [
+            (1, "BT.709"),
+            (2, "Unspecified"),
+            (4, "BT.470M"),
+            (5, "BT.470BG"),
+            (6, "BT.601"),
+            (7, "SMPTE 240M"),
+            (8, "Generic Film"),
+            (9, "BT.2020"),
+            (10, "XYZ"),
+            (11, "DCI-P3"),
+            (12, "Display P3"),
+            (22, "EBU 3213"),
+            (99, "Unknown"),
+        ] {
+            assert!(cicp_primaries_name(code).contains(expected), "{code}");
+        }
+        for (code, expected) in [
+            (1, "BT.709"),
+            (2, "Unspecified"),
+            (4, "Gamma 2.2"),
+            (5, "Gamma 2.8"),
+            (6, "BT.601"),
+            (7, "SMPTE 240M"),
+            (8, "Linear"),
+            (13, "sRGB"),
+            (14, "BT.2020 10-bit"),
+            (15, "BT.2020 12-bit"),
+            (16, "PQ"),
+            (18, "HLG"),
+            (99, "Unknown"),
+        ] {
+            assert!(cicp_transfer_name(code).contains(expected), "{code}");
+        }
+        for (code, expected) in [
+            (0, "Identity"),
+            (1, "BT.709"),
+            (2, "Unspecified"),
+            (4, "FCC"),
+            (5, "BT.470BG"),
+            (6, "SMPTE 170M"),
+            (8, "YCgCo"),
+            (9, "BT.2020 NCL"),
+            (10, "BT.2020 CL"),
+            (99, "Other"),
+        ] {
+            assert!(cicp_matrix_name(code).contains(expected), "{code}");
+        }
+
+        let narrow_label = cicp_label(Cicp {
+            primaries: 9,
+            transfer: 16,
+            matrix: 9,
+            full_range: false,
+        });
+        assert!(narrow_label.contains("Narrow") && narrow_label.contains("BT.2020"));
+
+        let diag = ColorDiagnostics {
+            source_model: ColorModel::Gray,
+            bit_depth: 0,
+            alpha_mode: AlphaMode::Premultiplied,
+            source_tag: SourceTagKind::Icc,
+            icc_description: None,
+            icc_bytes: Some(512),
+            cicp: None,
+            active_transform: "Gray".into(),
+            presentation_surface: PresentationSurface::LinearSrgb,
+            warnings: Vec::new(),
+        };
+        let rows = diag.summary_rows();
+        assert!(
+            rows.iter()
+                .any(|(k, v)| *k == "Colour format" && v.contains("Unknown"))
+        );
+        assert!(
+            rows.iter()
+                .any(|(k, v)| *k == "ICC profile" && v.contains("Unnamed"))
+        );
+    }
+}

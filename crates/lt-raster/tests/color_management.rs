@@ -446,6 +446,33 @@ fn tagged_and_untagged_cmyk_tiff_end_to_end_follow_icc_and_fallback_policies() {
         1,
         "Untagged CMYK 50% K",
     );
+
+    // 3. CMYK ICC + CICP prefers ICC over CICP and rejects non-Cmyk8 buffers cleanly.
+    let cmyk_with_cicp = ColorPipeline::sdr_srgb(ColorMetadata {
+        info: ColorInfo {
+            model: ColorModel::Cmyk,
+            bit_depth: 8,
+            cicp: Some(Cicp::DISPLAY_P3),
+            icc_oversized: false,
+            icc_cap_bytes: None,
+        },
+        alpha: AlphaMode::Opaque,
+        icc_profile: Some(&cmyk_icc),
+    });
+    assert!(cmyk_with_cicp.diagnostics().warnings.iter().any(|w| {
+        matches!(
+            w,
+            ColorWarning::ConflictingIccAndCicp {
+                chosen: ConflictResolution::Icc,
+                ..
+            }
+        )
+    }));
+    assert!(
+        cmyk_with_cicp
+            .to_linear(1, 1, PixelFormat::Rgba8, &[0, 0, 0, 255])
+            .is_err()
+    );
 }
 
 #[test]

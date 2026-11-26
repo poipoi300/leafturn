@@ -399,3 +399,36 @@ fn excessive_container_box_count_fails_closed_before_libheif_open() {
         Some(ProviderError::LimitExceeded(Limit::Memory))
     );
 }
+
+#[test]
+fn bounded_ricc_profile_is_preserved_in_description() {
+    let original = std::fs::read(FIXTURE).unwrap();
+    let icc_payload = vec![0x42u8; 256];
+    let new_colr_size = 8 + 4 + icc_payload.len();
+    let delta = u32::try_from(new_colr_size - 19).unwrap();
+
+    let mut with_icc = Vec::with_capacity(original.len() + delta as usize);
+    with_icc.extend_from_slice(&original[..331]);
+    with_icc.extend_from_slice(&u32::try_from(new_colr_size).unwrap().to_be_bytes());
+    with_icc.extend_from_slice(b"colrrICC");
+    with_icc.extend_from_slice(&icc_payload);
+    with_icc.extend_from_slice(&original[350..]);
+
+    let bump_be_u32 = |buf: &mut [u8], at: usize| {
+        let cur = u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+        buf[at..at + 4].copy_from_slice(&(cur + delta).to_be_bytes());
+    };
+    bump_be_u32(&mut with_icc, 28); // meta
+    bump_be_u32(&mut with_icc, 195); // iprp
+    bump_be_u32(&mut with_icc, 203); // ipco
+    bump_be_u32(&mut with_icc, 93); // iloc item 1
+    bump_be_u32(&mut with_icc, 111); // iloc item 2
+
+    let mut provider = HeifProvider::default();
+    let mut session = provider
+        .open(Box::new(MemorySource(with_icc.into())))
+        .unwrap();
+    let desc = session.describe().unwrap();
+    assert_eq!(desc.icc_profile.as_deref(), Some(icc_payload.as_slice()));
+    assert!(!desc.color.icc_oversized);
+}

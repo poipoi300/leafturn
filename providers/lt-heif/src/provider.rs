@@ -370,15 +370,12 @@ fn scan_oversized_icc_boxes(
 ///
 /// `libheif` (`v1_17`–`v1_23`) decodes YCbCr into full-range RGB using the
 /// source NCLX `matrix_coefficients` and `full_range_flag`, while leaving
-/// `color_primaries` and `transfer_characteristics` unconverted. When the
-/// encoded image is already RGB (`source_is_rgb`), libheif's decode is a
-/// no-op on narrow-range codes, so the source `full_range_flag` is preserved.
-fn cicp_from_nclx_fields(
-    primaries: ColorPrimaries,
-    transfer: TransferCharacteristics,
-    full_range_flag: u8,
-    source_is_rgb: bool,
-) -> Cicp {
+/// `color_primaries` and `transfer_characteristics` unconverted. On `v1_17`,
+/// `preferred_decoding_colorspace()` also reports `ColorSpace::Rgb(_)` for
+/// identity-matrix (`matrix_coefficients == 0`) YCbCr where `Op_YCbCr_to_RGB`
+/// still expands limited range, so decoded `Rgba8` output always reports
+/// `matrix = 0` and `full_range = true` to avoid double range expansion.
+fn cicp_from_nclx_fields(primaries: ColorPrimaries, transfer: TransferCharacteristics) -> Cicp {
     let primaries = match primaries {
         ColorPrimaries::Unknown => 2,
         other => u8::try_from(other as u32).unwrap_or(2),
@@ -391,21 +388,12 @@ fn cicp_from_nclx_fields(
         primaries,
         transfer,
         matrix: 0,
-        full_range: if source_is_rgb {
-            full_range_flag != 0
-        } else {
-            true
-        },
+        full_range: true,
     }
 }
 
-fn nclx_to_decoded_rgb_cicp(nclx: &ColorProfileNCLX, source_is_rgb: bool) -> Cicp {
-    cicp_from_nclx_fields(
-        nclx.color_primaries(),
-        nclx.transfer_characteristics(),
-        nclx.full_range_flag(),
-        source_is_rgb,
-    )
+fn nclx_to_decoded_rgb_cicp(nclx: &ColorProfileNCLX) -> Cicp {
+    cicp_from_nclx_fields(nclx.color_primaries(), nclx.transfer_characteristics())
 }
 
 fn map_error(error: &HeifError) -> ProviderError {
@@ -471,13 +459,9 @@ impl FormatProvider for HeifProvider {
                 None => (None, false),
             }
         };
-        let source_is_rgb = matches!(
-            handle.preferred_decoding_colorspace(),
-            Ok(ColorSpace::Rgb(_))
-        );
         let cicp = handle
             .color_profile_nclx()
-            .map(|nclx| nclx_to_decoded_rgb_cicp(&nclx, source_is_rgb));
+            .map(|nclx| nclx_to_decoded_rgb_cicp(&nclx));
         let bit_depth = handle.luma_bits_per_pixel();
         let description = Description {
             width,
@@ -696,39 +680,25 @@ mod tests {
     }
 
     #[test]
-    fn nclx_preserves_narrow_range_only_when_source_is_already_rgb() {
-        let narrow_rgb = cicp_from_nclx_fields(
+    fn nclx_maps_primaries_and_transfer_to_full_range_decoded_rgb() {
+        let p3 = cicp_from_nclx_fields(
             ColorPrimaries::SMPTE_EG_432_1,
             TransferCharacteristics::IEC_61966_2_1,
-            0,
-            true,
         );
         assert_eq!(
-            narrow_rgb,
+            p3,
             Cicp {
                 primaries: 12,
                 transfer: 13,
                 matrix: 0,
-                full_range: false,
+                full_range: true,
             }
         );
 
-        let full_rgb = cicp_from_nclx_fields(
-            ColorPrimaries::SMPTE_EG_432_1,
-            TransferCharacteristics::IEC_61966_2_1,
-            1,
-            true,
-        );
-        assert!(full_rgb.full_range);
-
-        let narrow_ycbcr = cicp_from_nclx_fields(
-            ColorPrimaries::Unknown,
-            TransferCharacteristics::Unknown,
-            0,
-            false,
-        );
+        let unknown =
+            cicp_from_nclx_fields(ColorPrimaries::Unknown, TransferCharacteristics::Unknown);
         assert_eq!(
-            narrow_ycbcr,
+            unknown,
             Cicp {
                 primaries: 2,
                 transfer: 2,
@@ -736,6 +706,135 @@ mod tests {
                 full_range: true,
             }
         );
+    }
+
+    #[test]
+    fn icc_box_scanner_handles_box_sizes_pitm_v1_ipma_v1_and_truncations() {
+        fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let size = u32::try_from(8 + payload.len()).unwrap();
+            let mut out = Vec::with_capacity(size as usize);
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn make_large_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let size = u64::try_from(16 + payload.len()).unwrap();
+            let mut out = Vec::with_capacity(usize::try_from(size).unwrap());
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // 1. Version-1 pitm (4-byte item_id=42), largesize-1 colr (prof, oversized),
+        //    and version-1 ipma with long_prop (flags=1, 2-byte property index=1).
+        let mut colr_payload = b"prof".to_vec();
+        colr_payload.extend_from_slice(&[1u8; 64]);
+        let colr = make_large_box(b"colr", &colr_payload);
+        let ipco = make_box(b"ipco", &colr);
+        let mut ipma_payload = vec![1, 0, 0, 1]; // version=1, flags=1 (long_prop)
+        ipma_payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+        ipma_payload.extend_from_slice(&42u32.to_be_bytes()); // item_id = 42
+        ipma_payload.push(1); // assoc_count = 1
+        ipma_payload.extend_from_slice(&(0x8000u16 | 1).to_be_bytes()); // essential + prop 1
+        let ipma = make_box(b"ipma", &ipma_payload);
+        let mut iprp_payload = ipco;
+        iprp_payload.extend_from_slice(&ipma);
+        let iprp = make_box(b"iprp", &iprp_payload);
+
+        let mut pitm_payload = vec![1, 0, 0, 0]; // version=1
+        pitm_payload.extend_from_slice(&42u32.to_be_bytes());
+        let pitm = make_box(b"pitm", &pitm_payload);
+
+        // Size-0 to-EOF meta box!
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&0u32.to_be_bytes());
+        meta.extend_from_slice(b"meta\0\0\0\0");
+        meta.extend_from_slice(&pitm);
+        meta.extend_from_slice(&iprp);
+
+        let source = Bytes(meta);
+        let scan = scan_oversized_icc_boxes(&source, source.len().unwrap(), 32).unwrap();
+        assert_eq!(scan.oversized_colr_type_offsets.len(), 1);
+        assert!(scan.primary_icc_oversized);
+
+        // 2. Oversized colr with NO pitm/ipma falls back conservatively to oversized=true.
+        let small_colr = make_box(b"colr", &[b'r', b'I', b'C', b'C', 0, 1, 2, 3, 4]);
+        let ipco_only = make_box(b"ipco", &small_colr);
+        let iprp_only = make_box(b"iprp", &ipco_only);
+        let mut meta_no_pitm = vec![0, 0, 0, 0];
+        meta_no_pitm.extend_from_slice(&iprp_only);
+        let box_no_pitm = make_box(b"meta", &meta_no_pitm);
+        let scan2 =
+            scan_oversized_icc_boxes(&Bytes(box_no_pitm.clone()), box_no_pitm.len() as u64, 2)
+                .unwrap();
+        assert!(scan2.primary_icc_oversized);
+
+        // 3. Oversized colr with ipma that does NOT list the primary item -> saw_primary=false.
+        let mut ipma_other = vec![0, 0, 0, 0]; // version=0, short prop
+        ipma_other.extend_from_slice(&1u32.to_be_bytes());
+        ipma_other.extend_from_slice(&99u16.to_be_bytes()); // different item_id
+        ipma_other.push(1);
+        ipma_other.push(1);
+        let mut iprp_other_p = make_box(b"ipco", &small_colr);
+        iprp_other_p.extend_from_slice(&make_box(b"ipma", &ipma_other));
+        let mut meta_other = vec![0, 0, 0, 0];
+        meta_other.extend_from_slice(&make_box(b"pitm", &[0, 0, 0, 0, 0, 1])); // primary = 1
+        meta_other.extend_from_slice(&make_box(b"iprp", &iprp_other_p));
+        let box_other = make_box(b"meta", &meta_other);
+        let scan3 =
+            scan_oversized_icc_boxes(&Bytes(box_other.clone()), box_other.len() as u64, 2).unwrap();
+        assert!(scan3.primary_icc_oversized);
+
+        // 4. Truncated / malformed headers (size < 8, largesize < 16, truncated pitm/ipma, EOF).
+        assert!(read_exact_at(&Bytes(vec![1, 2]), 0, &mut [0u8; 4]).is_none());
+        for malformed in [
+            vec![0, 0, 0, 4, b'f', b'r', b'e', b'e'], // size < 8
+            vec![0, 0, 0, 1, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 12], // largesize < 16
+            vec![0, 0, 0, 1, b'f', b'r', b'e', b'e', 0, 0], // truncated largesize
+            vec![0, 0, 0, 1],                         // truncated header < 8
+        ] {
+            let s = scan_oversized_icc_boxes(&Bytes(malformed.clone()), malformed.len() as u64, 16)
+                .unwrap();
+            assert!(!s.primary_icc_oversized);
+        }
+
+        // Truncated pitm v1 (only 6 bytes instead of 8) + truncated ipma variants.
+        for ipma_bad in [
+            vec![0, 0, 0, 0],                         // < 8 bytes
+            vec![0, 0, 0, 0, 0, 0, 0, 1, 0],          // v0 truncated item_id
+            vec![1, 0, 0, 0, 0, 0, 0, 1, 0, 0],       // v1 truncated item_id
+            vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 1],       // missing assoc_count
+            vec![0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0], // long_prop truncated
+            vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1],    // short_prop truncated
+        ] {
+            let mut r = make_box(b"ipco", &small_colr);
+            r.extend_from_slice(&make_box(b"ipma", &ipma_bad));
+            let mut m = vec![0, 0, 0, 0];
+            m.extend_from_slice(&make_box(b"pitm", &[0, 0, 0, 0, 0, 1]));
+            m.extend_from_slice(&make_box(b"iprp", &r));
+            let b = make_box(b"meta", &m);
+            let _ = scan_oversized_icc_boxes(&Bytes(b.clone()), b.len() as u64, 2).unwrap();
+        }
+        // Truncated child inside meta/iprp/ipco and pitm v1 short payload.
+        let mut m_trunc = vec![0, 0, 0, 0];
+        m_trunc.extend_from_slice(&make_box(b"pitm", &[1, 0, 0, 0, 0, 1])); // v1 with only 6 bytes
+        m_trunc.extend_from_slice(&make_box(b"iprp", &[0, 0, 0, 4, b'x', b'x', b'x', b'x']));
+        let mut ipco_bad = vec![0, 0, 0, 4, b'x', b'x', b'x', b'x'];
+        ipco_bad.insert(0, 0);
+        let mut m2 = vec![0, 0, 0, 0];
+        m2.extend_from_slice(&make_box(
+            b"iprp",
+            &make_box(b"ipco", &[0, 0, 0, 4, b'a', b'b', b'c', b'd']),
+        ));
+        m2.extend_from_slice(&[0, 0, 0, 4, b'b', b'a', b'd', b'!']);
+        for payload in [make_box(b"meta", &m_trunc), make_box(b"meta", &m2)] {
+            let _ =
+                scan_oversized_icc_boxes(&Bytes(payload.clone()), payload.len() as u64, 2).unwrap();
+        }
     }
 
     #[test]

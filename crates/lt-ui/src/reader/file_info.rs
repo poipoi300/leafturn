@@ -548,4 +548,130 @@ mod tests {
         vcx.run_until_parked();
         vcx.refresh().unwrap();
     }
+
+    #[test]
+    fn scheduled_loader_forwards_color_diagnostics_through_pinned_sprites() {
+        use crate::reader::{
+            DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint, Quality, ReaderOptions,
+            ScheduledBook,
+        };
+        use gpui_kit::TestApp;
+        use lt_core::locator::{DecodeMember, FileStamp, RootLocator};
+        use lt_core::pyramid::TileGrid;
+        use lt_sched::still::{Bytes, Device, Limits, Work};
+        use std::time::{Duration, Instant};
+
+        struct DiagnosticBook {
+            page: LoadedPage,
+        }
+        impl ScheduledBook for DiagnosticBook {
+            fn finish_listing(
+                &mut self,
+                _: usize,
+            ) -> Result<Option<(NonZeroUsize, usize)>, String> {
+                Ok(None)
+            }
+
+            fn job(
+                &self,
+                index: usize,
+                quality: Quality,
+                _: Option<DetailHint>,
+                _: DecodeUrgency,
+                _: Limits,
+            ) -> Result<DecodeJob, String> {
+                let page = self.page.clone();
+                Ok(DecodeJob {
+                    guard: None,
+                    key: DecodeKey {
+                        source: RootLocator {
+                            path: "diagnostic-book".into(),
+                            stamp: FileStamp {
+                                id: None,
+                                links: None,
+                                size: 1,
+                                modified: None,
+                                changed: None,
+                            },
+                        },
+                        member: Some(DecodeMember::ZipSlot(index as u64)),
+                        provider: "test@1".into(),
+                        name: page.name.clone().into(),
+                        quality,
+                    },
+                    work: Work {
+                        data: Arc::new(move |_| {
+                            Ok(DecodeOutput {
+                                page: page.clone(),
+                                bytes: 0,
+                                display_size: (2.0, 2.0),
+                                detail: None,
+                            })
+                        }),
+                        device: Device::Local(0),
+                        service: 0,
+                        cpu: 1,
+                        bytes: Bytes {
+                            input: 1,
+                            scratch: 1,
+                            output: TileGrid::DEFAULT.sprite_bytes(),
+                        },
+                    },
+                })
+            }
+        }
+
+        let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Rgb,
+                bit_depth: 10,
+                cicp: Some(Cicp::DISPLAY_P3),
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Opaque,
+            icc_profile: None,
+        });
+        let sprites = Arc::new(
+            pipeline
+                .build_level_sprites(2, 2, PixelFormat::Rgba8, [180, 90, 70, 255].repeat(4), 0)
+                .unwrap(),
+        );
+        let page = LoadedPage {
+            name: "scheduled-p3.avif".into(),
+            pixel_aspect: 1.0,
+            sprites,
+        };
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::with_scheduled_loader(
+                "Scheduled".into(),
+                ReaderOptions::default(),
+                lt_sched::still::Limits::default(),
+                move || Ok((NonZeroUsize::MIN, DiagnosticBook { page: page.clone() })),
+                window,
+                cx,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let info = loop {
+            app.run_until_parked();
+            window.draw();
+            let info = window.update(|view, _, cx| view.file_info(cx));
+            if !info.is_empty() {
+                break info;
+            }
+            assert!(Instant::now() < deadline, "scheduled page did not arrive");
+            app.advance_clock(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].name, "scheduled-p3.avif");
+        let diag = info[0]
+            .color
+            .as_ref()
+            .expect("PinnedSprites forwarded color_diagnostics");
+        assert_eq!(diag.cicp, Some(Cicp::DISPLAY_P3));
+        assert_eq!(diag.bit_depth, 10);
+    }
 }

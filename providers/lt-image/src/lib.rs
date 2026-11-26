@@ -944,4 +944,183 @@ mod tests {
         let result = ImageProvider::default().open(Box::new(Bytes(tiff)));
         assert_eq!(result.err(), Some(ProviderError::Unsupported));
     }
+
+    /// Builds a minimal valid 8x8 4-component baseline CMYK JPEG (Adobe APP14 transform=0).
+    fn minimal_cmyk_jpeg() -> Vec<u8> {
+        let mut out = Vec::new();
+        // SOI
+        out.extend_from_slice(&[0xff, 0xd8]);
+        // APP14 Adobe (length=14, "Adobe", ver=100, flags0=0, flags1=0, transform=0 CMYK)
+        out.extend_from_slice(&[
+            0xff, 0xee, 0x00, 0x0e, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ]);
+        // DQT table 0: all 1s
+        out.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8-bit, 8x8, 4 components (1..=4), 1x1 sampling, qt 0
+        out.extend_from_slice(&[
+            0xff, 0xc0, 0x00, 0x14, 0x08, 0x00, 0x08, 0x00, 0x08, 0x04, 1, 0x11, 0, 2, 0x11, 0, 3,
+            0x11, 0, 4, 0x11, 0,
+        ]);
+        // DHT DC table 0: 1 symbol of length 1 -> symbol 0 (zero DC diff)
+        out.extend_from_slice(&[
+            0xff, 0xc4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        // DHT AC table 0: 1 symbol of length 1 -> symbol 0x00 (EOB)
+        out.extend_from_slice(&[
+            0xff, 0xc4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        // SOS: 4 components, DC=0/AC=0, Ss=0, Se=63, Ah/Al=0
+        out.extend_from_slice(&[
+            0xff, 0xda, 0x00, 0x0e, 0x04, 1, 0x00, 2, 0x00, 3, 0x00, 4, 0x00, 0x00, 0x3f, 0x00,
+        ]);
+        // 4 blocks x (DC=0 bit 0, AC=EOB bit 0) = 8 zero bits -> 0x00
+        out.push(0x00);
+        // EOI
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn cmyk_jpeg_decodes_full_and_scaled_as_cmyk8() {
+        let jpeg = minimal_cmyk_jpeg();
+        let mut session = ImageProvider::default()
+            .open(Box::new(Bytes(jpeg)))
+            .unwrap();
+        let desc = session.describe().unwrap();
+        assert_eq!((desc.width, desc.height), (8, 8));
+        assert_eq!(desc.format, PixelFormat::Cmyk8);
+        assert_eq!(desc.alpha, AlphaMode::Opaque);
+        assert_eq!(desc.color.model, ColorModel::Cmyk);
+        assert!(desc.modes.full && desc.modes.scaled);
+
+        // Full CMYK8 decode path (`scaled_jpeg::decode_full_cmyk`).
+        let full_contract =
+            OutputContract::for_request(&desc, 0, DecodeTarget::Full, 8 * 8 * 4).unwrap();
+        let mut full_sink = FrameBuf::new(full_contract);
+        session
+            .decode(
+                &DecodeRequest {
+                    index: 0,
+                    target: DecodeTarget::Full,
+                },
+                &mut full_sink,
+            )
+            .unwrap();
+        let full = full_sink.finish().unwrap();
+        assert_eq!(full.shape.format, PixelFormat::Cmyk8);
+        assert_eq!(full.pixels.len(), 8 * 8 * 4);
+
+        // Scaled CMYK8 decode path (`scaled_jpeg::decode`).
+        let scaled_contract =
+            OutputContract::for_request(&desc, 0, DecodeTarget::Scaled(4), 4 * 4 * 4).unwrap();
+        let mut scaled_sink = FrameBuf::new(scaled_contract);
+        session
+            .decode(
+                &DecodeRequest {
+                    index: 0,
+                    target: DecodeTarget::Scaled(4),
+                },
+                &mut scaled_sink,
+            )
+            .unwrap();
+        let scaled = scaled_sink.finish().unwrap();
+        assert_eq!(scaled.shape.format, PixelFormat::Cmyk8);
+        assert_eq!((scaled.shape.width, scaled.shape.height), (4, 4));
+    }
+
+    #[test]
+    fn tiff_color_models_cmyk16_and_oversized_icc_are_preserved_and_bounded() {
+        // 1. Grayscale, GrayA, and RGBA TIFF metadata preservation.
+        let mut gray_buf = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut gray_buf).unwrap();
+            enc.write_image::<tiff::encoder::colortype::Gray8>(2, 1, &[10, 200])
+                .unwrap();
+        }
+        let gray_desc = ImageProvider::default()
+            .open(Box::new(Bytes(gray_buf.into_inner())))
+            .unwrap()
+            .describe()
+            .unwrap();
+        assert_eq!(gray_desc.color.model, ColorModel::Gray);
+        assert_eq!(gray_desc.alpha, AlphaMode::Opaque);
+
+        let mut rgba_buf = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut rgba_buf).unwrap();
+            enc.write_image::<tiff::encoder::colortype::RGBA8>(1, 1, &[1, 2, 3, 128])
+                .unwrap();
+        }
+        let rgba_desc = ImageProvider::default()
+            .open(Box::new(Bytes(rgba_buf.into_inner())))
+            .unwrap()
+            .describe()
+            .unwrap();
+        assert_eq!(rgba_desc.color.model, ColorModel::Rgb);
+        assert_eq!(rgba_desc.alpha, AlphaMode::Straight);
+
+        // 2. 16-bit CMYK TIFF decodes down to 8-bit Cmyk8 (`DecodingResult::U16`).
+        let mut cmyk16_buf = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut cmyk16_buf).unwrap();
+            enc.write_image::<tiff::encoder::colortype::CMYK16>(
+                1,
+                1,
+                &[0xffff, 0x8000, 0x0000, 0x4000],
+            )
+            .unwrap();
+        }
+        let mut cmyk16_session = ImageProvider::default()
+            .open(Box::new(Bytes(cmyk16_buf.into_inner())))
+            .unwrap();
+        let cmyk16_desc = cmyk16_session.describe().unwrap();
+        assert_eq!(cmyk16_desc.format, PixelFormat::Cmyk8);
+        assert_eq!(cmyk16_desc.color.model, ColorModel::Cmyk);
+        assert_eq!(cmyk16_desc.color.bit_depth, 16);
+        let contract = OutputContract::for_request(&cmyk16_desc, 0, DecodeTarget::Full, 4).unwrap();
+        let mut sink = FrameBuf::new(contract);
+        cmyk16_session
+            .decode(
+                &DecodeRequest {
+                    index: 0,
+                    target: DecodeTarget::Full,
+                },
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().pixels, [255, 128, 0, 64]);
+
+        // 3. Oversized (> 4 MiB TIFF decoder buffer limit) ICC tag sets icc_oversized = true
+        //    without failing open (`tiled_tiff::profile` LimitExceeded(Memory) branch).
+        let mut huge_icc_tiff = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut huge_icc_tiff).unwrap();
+            let mut img = enc
+                .new_image::<tiff::encoder::colortype::RGB8>(1, 1)
+                .unwrap();
+            img.encoder()
+                .write_tag(tiff::tags::Tag::IccProfile, &vec![5u8; (4 << 20) + 16][..])
+                .unwrap();
+            img.write_data(&[10, 20, 30]).unwrap();
+        }
+        let huge_desc = ImageProvider::reader()
+            .open(Box::new(Bytes(huge_icc_tiff.into_inner())))
+            .unwrap()
+            .describe()
+            .unwrap();
+        assert!(huge_desc.icc_profile.is_none());
+        assert!(huge_desc.color.icc_oversized);
+
+        // 4. Direct check of `color_from_extended` for CMYK and Gray types.
+        assert_eq!(
+            color_from_extended(ExtendedColorType::Cmyk8),
+            (ColorModel::Cmyk, 8)
+        );
+        assert_eq!(
+            color_from_extended(ExtendedColorType::La16),
+            (ColorModel::Gray, 16)
+        );
+    }
 }

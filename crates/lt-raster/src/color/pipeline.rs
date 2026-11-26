@@ -1249,3 +1249,427 @@ fn quantize_unit(v: f32) -> u8 {
     let code = scaled as u8;
     code
 }
+
+#[cfg(test)]
+mod tests {
+    use moxcms::{DescriptionString, LocalizableString};
+
+    use super::*;
+
+    #[test]
+    fn linear_image_from_raw_orientations_and_linear_surface_encode() {
+        let pixels = vec![
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [0.5, 0.5, 0.5, 0.5],
+            [0.2, 0.4, 0.6, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        let img = LinearRgbaImage::from_raw(3, 2, pixels.clone());
+        for orientation in 1u8..=9 {
+            let oriented = img.clone().orient(orientation);
+            if matches!(orientation, 5..=8) {
+                assert_eq!((oriented.width(), oriented.height()), (2, 3));
+            } else {
+                assert_eq!((oriented.width(), oriented.height()), (3, 2));
+            }
+        }
+        // Encode directly to LinearSrgb surface (no sRGB OETF) and verify straight unpremul.
+        let linear_bgra = img.encode_to_presentation(PresentationSurface::LinearSrgb);
+        assert_eq!(linear_bgra.pixel(0, 0), [0, 0, 255, 255]); // red in BGRA
+        assert_eq!(linear_bgra.pixel(0, 1), [255, 255, 255, 128]); // 0.5 premul -> 1.0 straight @ 50% alpha
+        assert_eq!(linear_bgra.pixel(2, 1), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn cicp_hdr_narrow_range_cmyk_conflicts_and_error_branches() {
+        // 1. CICP-only canonical sRGB fast path + Debug formatting.
+        let srgb_cicp = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Rgb,
+                bit_depth: 8,
+                cicp: Some(Cicp::SRGB),
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Opaque,
+            icc_profile: None,
+        });
+        assert!(format!("{srgb_cicp:?}").contains("ColorPipeline"));
+        assert_eq!(srgb_cicp.diagnostics().source_tag, SourceTagKind::Cicp);
+        assert!(srgb_cicp.is_srgb_passthrough(PixelFormat::Rgba8));
+        assert_eq!(
+            srgb_cicp
+                .convert_to_rgba8(1, 1, PixelFormat::Rgba8, vec![10, 20, 30, 255])
+                .unwrap(),
+            vec![10, 20, 30, 255]
+        );
+
+        // 2. Non-passthrough convert_to_rgba8 + empty 0x0 + length error.
+        let p3_cicp = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Rgb,
+                bit_depth: 8,
+                cicp: Some(Cicp::DISPLAY_P3),
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Opaque,
+            icc_profile: None,
+        });
+        let converted = p3_cicp
+            .convert_to_rgba8(1, 1, PixelFormat::Rgba8, vec![180, 90, 70, 255])
+            .unwrap();
+        assert!(converted[0] > 180);
+        assert!(
+            p3_cicp
+                .to_linear(0, 0, PixelFormat::Rgba8, &[])
+                .unwrap()
+                .pixels()
+                .is_empty()
+        );
+        assert!(
+            p3_cicp
+                .to_linear(2, 2, PixelFormat::Rgba8, &[0; 4])
+                .is_err()
+        );
+
+        // 3. CICP-only HDR (PQ = 16 and HLG = 18) with narrow range triggers HdrToneMappedToSdr.
+        for transfer in [16u8, 18u8] {
+            let hdr_cicp = Cicp {
+                primaries: 9,
+                transfer,
+                matrix: 0,
+                full_range: false,
+            };
+            let hdr = ColorPipeline::sdr_srgb(ColorMetadata {
+                info: ColorInfo {
+                    model: ColorModel::Rgb,
+                    bit_depth: 10,
+                    cicp: Some(hdr_cicp),
+                    icc_oversized: false,
+                    icc_cap_bytes: None,
+                },
+                alpha: AlphaMode::Straight,
+                icc_profile: None,
+            });
+            assert!(
+                hdr.diagnostics()
+                    .warnings
+                    .contains(&ColorWarning::HdrToneMappedToSdr { transfer })
+            );
+            let out = hdr
+                .convert_to_oriented_bgra(
+                    2,
+                    1,
+                    PixelFormat::Rgba8,
+                    vec![16, 16, 16, 255, 235, 235, 235, 255],
+                    0,
+                )
+                .unwrap();
+            assert!(out.pixel(1, 0)[2] > out.pixel(0, 0)[2]);
+        }
+
+        // 4. ICC + HDR CICP triggers both ConflictingIccAndCicp and HdrToneMappedToSdr.
+        let srgb_icc = ColorProfile::new_srgb().encode().unwrap();
+        let icc_plus_pq = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Rgb,
+                bit_depth: 10,
+                cicp: Some(Cicp {
+                    primaries: 9,
+                    transfer: 16,
+                    matrix: 0,
+                    full_range: true,
+                }),
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Opaque,
+            icc_profile: Some(&srgb_icc),
+        });
+        assert!(
+            icc_plus_pq
+                .diagnostics()
+                .warnings
+                .iter()
+                .any(|w| matches!(w, ColorWarning::HdrToneMappedToSdr { transfer: 16 }))
+        );
+
+        // 5. Unsupported / unknown / unspecified CICP code points emit UnsupportedCicp.
+        for bad_cicp in [
+            Cicp {
+                primaries: 2,
+                transfer: 13,
+                matrix: 0,
+                full_range: true,
+            },
+            Cicp {
+                primaries: 99,
+                transfer: 13,
+                matrix: 0,
+                full_range: true,
+            },
+            Cicp {
+                primaries: 1,
+                transfer: 2,
+                matrix: 0,
+                full_range: true,
+            },
+            Cicp {
+                primaries: 1,
+                transfer: 99,
+                matrix: 0,
+                full_range: true,
+            },
+            Cicp {
+                primaries: 1,
+                transfer: 7,
+                matrix: 0,
+                full_range: true,
+            },
+        ] {
+            let p = ColorPipeline::sdr_srgb(ColorMetadata {
+                info: ColorInfo {
+                    model: ColorModel::Rgb,
+                    bit_depth: 8,
+                    cicp: Some(bad_cicp),
+                    icc_oversized: false,
+                    icc_cap_bytes: None,
+                },
+                alpha: AlphaMode::Opaque,
+                icc_profile: None,
+            });
+            assert!(
+                p.diagnostics()
+                    .warnings
+                    .iter()
+                    .any(|w| matches!(w, ColorWarning::UnsupportedCicp { .. })),
+                "{bad_cicp:?}"
+            );
+        }
+
+        // 6. CMYK source with CICP-only falls back to UntaggedCmykFallback;
+        //    format mismatch errors on Cmyk8-only transforms.
+        let cmyk_with_cicp = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Cmyk,
+                bit_depth: 8,
+                cicp: Some(Cicp::DISPLAY_P3),
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Opaque,
+            icc_profile: None,
+        });
+        assert!(
+            cmyk_with_cicp
+                .diagnostics()
+                .warnings
+                .contains(&ColorWarning::UntaggedCmykFallback)
+        );
+        assert!(
+            cmyk_with_cicp
+                .to_linear(1, 1, PixelFormat::Rgba8, &[0, 0, 0, 255])
+                .is_err()
+        );
+
+        // 7. Gray ICC + CICP agreement & disagreement (transforms_agree Gray branch).
+        let gray_srgb_icc = ColorProfile::new_gray_with_gamma(2.2).encode().unwrap();
+        let gray_agree = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Gray,
+                bit_depth: 8,
+                cicp: Some(Cicp::SRGB),
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Opaque,
+            icc_profile: Some(&gray_srgb_icc),
+        });
+        assert!(!gray_agree.diagnostics().has_warnings());
+
+        let gray_lin_icc = ColorProfile::new_gray_with_gamma(1.0).encode().unwrap();
+        let gray_conflict = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Gray,
+                bit_depth: 8,
+                cicp: Some(Cicp::SRGB),
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Opaque,
+            icc_profile: Some(&gray_lin_icc),
+        });
+        assert!(
+            gray_conflict
+                .diagnostics()
+                .warnings
+                .iter()
+                .any(|w| matches!(w, ColorWarning::ConflictingIccAndCicp { .. }))
+        );
+    }
+
+    #[test]
+    fn pixel_extractors_cover_all_formats_alpha_modes_and_helpers() {
+        // SrgbIdentity decode_to_srgb_linear across all 5 PixelFormats & alpha modes.
+        let srgb_premul =
+            ColorPipeline::sdr_srgb(ColorMetadata::untagged_srgb(AlphaMode::Premultiplied));
+        let srgb_opaque = ColorPipeline::sdr_srgb(ColorMetadata::untagged_srgb(AlphaMode::Opaque));
+        let rgba16_px: Vec<u8> = [32768u16, 16384, 8192, 32768]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for (pipe, fmt, px) in [
+            (
+                &srgb_premul,
+                PixelFormat::Rgba8,
+                vec![64, 32, 16, 128, 0, 0, 0, 0],
+            ),
+            (
+                &srgb_premul,
+                PixelFormat::Bgra8,
+                vec![16, 32, 64, 128, 0, 0, 0, 0],
+            ),
+            (&srgb_opaque, PixelFormat::Gray8, vec![128, 255]),
+            (
+                &srgb_premul,
+                PixelFormat::Rgba16,
+                [rgba16_px.clone(), vec![0; 8]].concat(),
+            ),
+            (
+                &srgb_opaque,
+                PixelFormat::Rgba16,
+                [rgba16_px.clone(), rgba16_px.clone()].concat(),
+            ),
+            (
+                &srgb_opaque,
+                PixelFormat::Cmyk8,
+                vec![255, 0, 0, 0, 0, 0, 0, 255],
+            ),
+        ] {
+            let lin = pipe.to_linear(2, 1, fmt, &px).unwrap();
+            assert_eq!(lin.pixels().len(), 2);
+        }
+
+        // extract_rgb_and_alpha across Bgra8, Gray8, Rgba16, Cmyk8 with narrow_range=true.
+        let p3_narrow = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Rgb,
+                bit_depth: 8,
+                cicp: Some(Cicp {
+                    primaries: 12,
+                    transfer: 13,
+                    matrix: 0,
+                    full_range: false,
+                }),
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Premultiplied,
+            icc_profile: None,
+        });
+        let p3_opaque = ColorPipeline::sdr_srgb(ColorMetadata {
+            info: ColorInfo {
+                model: ColorModel::Rgb,
+                bit_depth: 8,
+                cicp: Some(Cicp::DISPLAY_P3),
+                icc_oversized: false,
+                icc_cap_bytes: None,
+            },
+            alpha: AlphaMode::Opaque,
+            icc_profile: None,
+        });
+        for (pipe, fmt, px) in [
+            (&p3_narrow, PixelFormat::Bgra8, vec![70, 90, 180, 255]),
+            (&p3_narrow, PixelFormat::Gray8, vec![128]),
+            (&p3_narrow, PixelFormat::Rgba16, rgba16_px.clone()),
+            (&p3_opaque, PixelFormat::Rgba16, rgba16_px.clone()),
+            (&p3_opaque, PixelFormat::Cmyk8, vec![0, 255, 0, 0]),
+        ] {
+            let lin = pipe.to_linear(1, 1, fmt, &px).unwrap();
+            assert_eq!(lin.pixels().len(), 1);
+        }
+
+        // extract_gray_and_alpha across Gray8, Rgba8 (premul alpha==0 & >0), Rgba16, Cmyk8.
+        let gray_icc = ColorProfile::new_gray_with_gamma(1.0).encode().unwrap();
+        for alpha in [AlphaMode::Opaque, AlphaMode::Premultiplied] {
+            let gray_pipe = ColorPipeline::sdr_srgb(ColorMetadata {
+                info: ColorInfo {
+                    model: ColorModel::Gray,
+                    bit_depth: 8,
+                    cicp: None,
+                    icc_oversized: false,
+                    icc_cap_bytes: None,
+                },
+                alpha,
+                icc_profile: Some(&gray_icc),
+            });
+            for (fmt, px) in [
+                (PixelFormat::Gray8, vec![128]),
+                (PixelFormat::Rgba8, vec![64, 64, 64, 128]),
+                (PixelFormat::Rgba8, vec![0, 0, 0, 0]),
+                (PixelFormat::Rgba16, rgba16_px.clone()),
+                (PixelFormat::Rgba16, vec![0; 8]),
+                (PixelFormat::Cmyk8, vec![0, 0, 0, 128]),
+            ] {
+                let lin = gray_pipe.to_linear(1, 1, fmt, &px).unwrap();
+                assert_eq!(lin.pixels().len(), 1);
+            }
+        }
+
+        // extract_description across PlainString, Localizable, and Description variants.
+        let mut p = ColorProfile::new_srgb();
+        p.description = Some(ProfileText::PlainString("Plain\x07Test".into()));
+        assert_eq!(extract_description(&p).as_deref(), Some("PlainTest"));
+        p.description = Some(ProfileText::Localizable(vec![LocalizableString::new(
+            "fr".into(),
+            "FR".into(),
+            "Profil".into(),
+        )]));
+        assert_eq!(extract_description(&p).as_deref(), Some("Profil"));
+        p.description = Some(ProfileText::Description(DescriptionString {
+            ascii_string: "AsciiName".into(),
+            unicode_string: String::new(),
+            mac_string: String::new(),
+            unicode_language_code: 0,
+            script_code_code: 0,
+        }));
+        assert_eq!(extract_description(&p).as_deref(), Some("AsciiName"));
+        p.description = Some(ProfileText::Description(DescriptionString {
+            ascii_string: String::new(),
+            unicode_string: "UnicodeName".into(),
+            mac_string: String::new(),
+            unicode_language_code: 0,
+            script_code_code: 0,
+        }));
+        assert_eq!(extract_description(&p).as_deref(), Some("UnicodeName"));
+        p.description = Some(ProfileText::Description(DescriptionString {
+            ascii_string: String::new(),
+            unicode_string: String::new(),
+            mac_string: "MacName".into(),
+            unicode_language_code: 0,
+            script_code_code: 0,
+        }));
+        assert_eq!(extract_description(&p).as_deref(), Some("MacName"));
+
+        // sanitize_linear & tone_map_hdr_to_sdr edge cases (<=1, >1, non-finite).
+        assert_eq!(sanitize_linear(f32::NAN), 0.0);
+        assert_eq!(tone_map_hdr_to_sdr(0.5, 0.25, 0.1), (0.5, 0.25, 0.1));
+        assert_eq!(
+            tone_map_hdr_to_sdr(f32::NAN, f32::INFINITY, -1.0),
+            (0.0, 0.0, 0.0)
+        );
+        let (tr, tg, tb) = tone_map_hdr_to_sdr(4.0, 2.0, 1.0);
+        assert!(tr <= 1.0 && tr > tg && tg > tb);
+
+        // build_icc_transform rejects unsupported ICC space (e.g. Lab) or incomplete RGB profile.
+        let mut incomplete = ColorProfile::default();
+        incomplete.color_space = DataColorSpace::Rgb;
+        assert!(build_icc_transform(&incomplete, ColorModel::Rgb).is_err());
+        let mut lab = ColorProfile::default();
+        lab.color_space = DataColorSpace::Lab;
+        assert!(build_icc_transform(&lab, ColorModel::Rgb).is_err());
+    }
+}

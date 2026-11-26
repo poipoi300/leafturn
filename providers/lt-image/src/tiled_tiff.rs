@@ -605,4 +605,41 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn grayscale_tiled_tiff_reports_gray_color_model() {
+        // Minimal 16x16 uncompressed 8-bit tiled grayscale TIFF (tile 16x16).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD @ 8
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 16),  // ImageWidth
+            (257, 4, 1, 16),  // ImageLength
+            (258, 3, 1, 8),   // BitsPerSample = 8
+            (259, 3, 1, 1),   // Compression = None
+            (262, 3, 1, 1),   // PhotometricInterpretation = BlackIsZero
+            (277, 3, 1, 1),   // SamplesPerPixel = 1
+            (322, 4, 1, 16),  // TileWidth
+            (323, 4, 1, 16),  // TileLength
+            (324, 4, 1, 134), // TileOffsets
+            (325, 4, 1, 256), // TileByteCounts
+        ];
+        tiff.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
+        for &(tag, ty, count, val) in entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        assert_eq!(tiff.len(), 134);
+        tiff.resize(134 + 256, 0x80);
+
+        let mut session = ImageProvider::default()
+            .open(Box::new(crate::tests::Bytes(tiff)))
+            .unwrap();
+        let desc = session.describe().unwrap();
+        assert_eq!(desc.color.model, ColorModel::Gray);
+        assert!(desc.modes.region && desc.modes.scaled);
+    }
 }
