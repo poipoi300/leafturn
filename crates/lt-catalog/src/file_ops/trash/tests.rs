@@ -97,12 +97,24 @@ fn an_object_on_another_volume_is_recorded_below_its_mount_point() {
         trash.trash_for(&object, device).unwrap(),
         (data.join("Trash"), object.clone())
     );
-    // No directory is on this device, so the search for the mount point
-    // stops at the object's own folder, which stands in for the volume.
-    let (directory, recorded) = trash.trash_for(&object, u64::MAX).unwrap();
+}
+
+#[test]
+fn an_object_on_another_device_than_its_parent_has_no_trash() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir_all(root.path().join("volume/books")).unwrap();
+    let object = root.path().join("volume/books/a.jpg");
+    fs::write(&object, "a").unwrap();
+    let trash = FreedesktopTrash::new(&data, uid(), TimeZone::UTC);
     let books = fs::canonicalize(root.path().join("volume/books")).unwrap();
-    assert_eq!(directory, books.join(format!(".Trash-{}", uid())));
-    assert_eq!(recorded, Path::new("a.jpg"));
+
+    // The object's device is not its parent's, as when the object is a
+    // mount point. A trash must not be created on the parent's volume.
+    let error = trash.trash_for(&object, u64::MAX).unwrap_err();
+    assert!(matches!(error, FileError::NoTrash(_)), "{error}");
+    assert!(!books.join(format!(".Trash-{}", uid())).exists());
+    assert!(!books.join(".Trash").exists());
 }
 
 #[test]

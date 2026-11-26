@@ -5,6 +5,8 @@ use super::*;
 thread_local! {
     /// Makes flushing a directory fail, as filesystems that cannot do.
     pub(super) static DIRECTORY_SYNC_FAILS: Cell<bool> = const { Cell::new(false) };
+    /// Makes unlinking a renamed file's old name fail once the new one exists.
+    pub(super) static SOURCE_UNLINK_FAILS: Cell<bool> = const { Cell::new(false) };
 }
 
 #[test]
@@ -73,6 +75,92 @@ fn the_checked_rename_replaces_nothing() {
         rename_checked(&path("a"), &path("c")).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_checked_rename_moves_a_symlink_without_following_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    fs::write(path("target"), "data").unwrap();
+    std::os::unix::fs::symlink("target", path("link")).unwrap();
+    fs::create_dir(path("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", path("dirlink")).unwrap();
+
+    rename_checked(&path("link"), &path("moved")).unwrap();
+    rename_checked(&path("dirlink"), &path("moveddir")).unwrap();
+
+    assert!(
+        fs::symlink_metadata(path("moved"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(path("moved")).unwrap(), Path::new("target"));
+    assert_eq!(fs::read_to_string(path("target")).unwrap(), "data");
+    assert!(!path("link").exists());
+    assert!(
+        fs::symlink_metadata(path("moveddir"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(path("dir").is_dir());
+    assert!(!path("dirlink").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_checked_rename_removes_the_new_name_when_the_old_one_stays() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    fs::write(path("a"), "a").unwrap();
+    SOURCE_UNLINK_FAILS.set(true);
+    let error = rename_checked(&path("a"), &path("b")).unwrap_err();
+    SOURCE_UNLINK_FAILS.set(false);
+
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read_to_string(path("a")).unwrap(), "a");
+    assert!(!path("b").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn a_no_replace_rename_falls_back_only_when_the_filesystem_cannot() {
+    use rustix::io::Errno;
+
+    for errno in [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP] {
+        assert!(rename_falls_back(errno), "{errno}");
+    }
+    for errno in [
+        Errno::EXIST,
+        Errno::XDEV,
+        Errno::ACCESS,
+        Errno::PERM,
+        Errno::NOENT,
+    ] {
+        assert!(!rename_falls_back(errno), "{errno}");
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    fs::write(path("a"), "a").unwrap();
+    fs::write(path("taken"), "taken").unwrap();
+    std::os::unix::fs::symlink("a", path("link")).unwrap();
+
+    let refused = rename_no_replace(&path("a"), &path("taken")).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(path("taken")).unwrap(), "taken");
+    assert_eq!(fs::read_to_string(path("a")).unwrap(), "a");
+    rename_no_replace(&path("link"), &path("moved")).unwrap();
+    assert!(
+        fs::symlink_metadata(path("moved"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(path("a")).unwrap(), "a");
+    assert!(!path("link").exists());
 }
 
 #[test]

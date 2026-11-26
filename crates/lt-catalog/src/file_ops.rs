@@ -1140,10 +1140,22 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
 
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-        // The filesystem cannot rename without replacing.
-        Err(rustix::io::Errno::INVAL) => rename_checked(from, to),
+        // The filesystem cannot rename without replacing. `NOTSUP` and
+        // `OPNOTSUPP` are one value on Linux and two elsewhere, so this
+        // compares them instead of matching both.
+        Err(errno) if rename_falls_back(errno) => rename_checked(from, to),
         result => result.map_err(io::Error::from),
     }
+}
+
+/// Whether `renameat2` refused because this filesystem has no
+/// no-replace rename, rather than because the name is taken.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_falls_back(errno: rustix::io::Errno) -> bool {
+    errno == rustix::io::Errno::INVAL
+        || errno == rustix::io::Errno::NOSYS
+        || errno == rustix::io::Errno::NOTSUP
+        || errno == rustix::io::Errno::OPNOTSUPP
 }
 
 #[cfg(windows)]
@@ -1193,8 +1205,43 @@ fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
         }
         return fs::rename(from, to);
     }
+    // `AT_SYMLINK_FOLLOW` is not set, so a symbolic link is linked as
+    // itself. `hard_link` is not used: on some platforms it follows one.
+    #[cfg(unix)]
+    rustix::fs::linkat(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::AtFlags::empty(),
+    )?;
+    #[cfg(not(unix))]
     fs::hard_link(from, to)?;
-    fs::remove_file(from)
+    if let Err(error) = unlink_file(from) {
+        // The new name was created. Drop it unless it is already gone, so
+        // a failed rename does not leave a second link.
+        match fs::remove_file(to) {
+            Ok(()) => {}
+            Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => {}
+            Err(cleanup) => return Err(cleanup),
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Removes `path`. A unit test can make removing the source fail after
+/// the new name exists.
+#[cfg(not(windows))]
+fn unlink_file(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::SOURCE_UNLINK_FAILS.with(|fails| fails.get()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the source could not be unlinked",
+        ));
+    }
+    fs::remove_file(path)
 }
 
 fn parent(path: &Path) -> &Path {

@@ -105,6 +105,16 @@ impl FreedesktopTrash {
         }
         let parent = path.parent().unwrap_or(path);
         let real = fs::canonicalize(parent).map_err(io_at(parent))?;
+        // The object can be a mount point. Its parent is then another
+        // volume, and a trash created there would not be on the object's
+        // filesystem. Nothing is copied across volumes.
+        if fs::metadata(&real).map_err(io_at(&real))?.dev() != device {
+            return Err(FileError::NoTrash(format!(
+                "{} is on another volume from {}, so there is no trash for it",
+                path.display(),
+                real.display()
+            )));
+        }
         let top = mount_point(&real, device).map_err(io_at(&real))?;
         let below = real
             .strip_prefix(&top)
@@ -205,7 +215,14 @@ impl Trash for FreedesktopTrash {
                 .and_then(|()| file.sync_all())
                 .and_then(|()| rename_no_replace(path, &trashed));
             match moved {
-                Ok(()) => return Ok(trashed),
+                Ok(()) => {
+                    // The record, the renamed object and the name it left
+                    // are durable only once their directories are.
+                    for directory in [&info, &files, super::parent(path)] {
+                        let _ = super::sync_directory(directory);
+                    }
+                    return Ok(trashed);
+                }
                 Err(error) => {
                     // A record of nothing is removed; the move's failure is
                     // the one to report.

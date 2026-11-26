@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -1200,6 +1201,41 @@ fn finder_and_explorer_select_the_file_themselves() {
             )],
         }]
     );
+}
+
+#[test]
+fn explorer_does_not_let_a_path_escape_its_quotes() {
+    let verbatim = |path: &str| {
+        let commands = reveal_commands(Path::new(path), Desktop::Windows);
+        match commands.as_slice() {
+            [] => None,
+            [command] => match &command.arguments[..] {
+                [RevealArgument::Verbatim(text)] => Some(text.clone()),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        verbatim(r"C:\Books\").as_deref(),
+        Some(OsStr::new(r#"/select,"C:\Books""#))
+    );
+    assert_eq!(
+        verbatim("C:\\").as_deref(),
+        Some(OsStr::new(r#"/select,"C:\.""#))
+    );
+    assert_eq!(
+        verbatim("C:\\\\").as_deref(),
+        Some(OsStr::new(r#"/select,"C:\.""#))
+    );
+    for path in [
+        "C:\\Books\\a\".zip",
+        "C:\\Books\\a\nb.zip",
+        "C:\\Books\\a\rb.zip",
+        "C:\\Books\\a\0b.zip",
+    ] {
+        assert_eq!(verbatim(path), None, "{path:?}");
+    }
 }
 
 #[test]

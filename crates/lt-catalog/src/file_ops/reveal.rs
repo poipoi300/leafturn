@@ -93,7 +93,9 @@ fn plain(text: impl Into<OsString>) -> RevealArgument {
 /// Explorer exits with 1 even when it shows the file, so its exit status
 /// says nothing; it is the only command Windows has.
 /// `path` is absolute, as every path the catalog keeps is: a relative one
-/// could begin with `-` and be read as an option.
+/// could begin with `-` and be read as an option. On Windows a path with
+/// a quote or an ASCII control character yields no command, and a trailing
+/// backslash is not left in front of the closing quote.
 #[must_use]
 pub fn reveal_commands(path: &Path, desktop: Desktop) -> Vec<RevealCommand> {
     match desktop {
@@ -119,16 +121,38 @@ pub fn reveal_commands(path: &Path, desktop: Desktop) -> Vec<RevealCommand> {
             ]
         }
         Desktop::MacOs => vec![RevealCommand::new("open", [plain("-R"), plain(path)])],
-        Desktop::Windows => {
-            let mut select = OsString::from("/select,\"");
-            select.push(path);
-            select.push("\"");
-            vec![RevealCommand::new(
-                "explorer.exe",
-                [RevealArgument::Verbatim(select)],
-            )]
-        }
+        Desktop::Windows => windows_reveal(path).into_iter().collect(),
     }
+}
+
+/// Explorer's `/select,"<path>"` argument, or nothing when `path` could
+/// break out of the quotes. A trailing backslash would escape the closing
+/// quote. One that is not a drive root is removed; a drive root is written
+/// `C:\.` so the quote stays a quote.
+fn windows_reveal(path: &Path) -> Option<RevealCommand> {
+    let text = path.to_str()?;
+    if text
+        .chars()
+        .any(|character| character == '"' || character.is_ascii_control())
+    {
+        return None;
+    }
+    let bare = text.trim_end_matches('\\');
+    let shown = if bare.len() == 2
+        && bare.as_bytes()[0].is_ascii_alphabetic()
+        && bare.as_bytes()[1] == b':'
+    {
+        format!("{bare}\\.")
+    } else {
+        bare.to_owned()
+    };
+    let mut select = OsString::from("/select,\"");
+    select.push(&shown);
+    select.push("\"");
+    Some(RevealCommand::new(
+        "explorer.exe",
+        [RevealArgument::Verbatim(select)],
+    ))
 }
 
 #[cfg(unix)]
