@@ -9,6 +9,10 @@ pub const PNG_GUEST: &[u8] =
 pub const FAULT_GUEST: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/lt_fault_guest.component.wasm"));
 
+/// The image-only EPUB provider as a component.
+pub const EPUB_GUEST: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/lt_epub_guest.component.wasm"));
+
 pub mod fixtures {
     //! Deterministic inputs shared by the conformance suite and spike D.
 

@@ -1140,10 +1140,13 @@ name = "conformance"
 version = "0.1.0"
 dependencies = [
  "lt-codec-worker",
+ "lt-core",
+ "lt-epub",
  "lt-fault",
  "lt-format-api",
  "lt-format-host",
  "lt-png",
+ "lt-provider-zip",
  "png 0.18.1",
  "tempfile",
  "wasmtime",
@@ -4951,6 +4954,25 @@ dependencies = [
 [[package]]
 name = "lt-core"
 version = "0.1.0"
+
+[[package]]
+name = "lt-epub"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "lt-format-api",
+ "png 0.18.1",
+ "roxmltree 0.21.2",
+]
+
+[[package]]
+name = "lt-epub-guest"
+version = "0.1.0"
+dependencies = [
+ "lt-epub",
+ "lt-format-guest",
+]
 
 [[package]]
 name = "lt-fault"
