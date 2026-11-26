@@ -206,3 +206,43 @@ fn hostile_documents_leave_the_worker_alive() {
     }
     assert_eq!(remote.stats().failures, 0, "{}", remote.stats().stderr_tail);
 }
+
+#[test]
+fn a_pdf_file_opens_as_a_book_through_the_registered_worker() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("book.pdf");
+    std::fs::write(&path, sample()).unwrap();
+    let mut documents = lt_format_host::registry::Registry::default();
+    lt_format_host::document::register_pdf_worker(
+        &mut documents,
+        env!("CARGO_BIN_EXE_pdf-worker").into(),
+        None,
+    )
+    .unwrap();
+    let mut book = lt_format_host::document::DocumentBook::open(
+        &path,
+        &mut documents,
+        DocumentOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(book.provider(), lt_pdf::PROVIDER_ID);
+    assert_eq!(book.order().len(), 3);
+    assert_eq!(book.bookmarks().len(), 5);
+    let part_two = &book.bookmarks()[3];
+    assert_eq!(part_two.title, "Part two");
+    assert_eq!(
+        part_two.page.and_then(|page| book.page_index(page)),
+        Some(2)
+    );
+    let frame = book
+        .document()
+        .render_for_display(1, Some((2000, 1250)))
+        .unwrap();
+    assert_eq!((frame.shape.width, frame.shape.height), (2000, 1250));
+    let missing = lt_format_host::document::register_pdf_worker(
+        &mut documents,
+        directory.path().join("no-such-worker"),
+        None,
+    );
+    assert!(missing.unwrap_err().contains("no-such-worker"));
+}

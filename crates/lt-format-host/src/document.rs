@@ -370,6 +370,42 @@ impl ByteSource for SharedFile {
     }
 }
 
+/// Starts the PDF worker at `program` and registers it as the document
+/// provider in `documents`. `library` names the `libpdfium` it should bind;
+/// without one it looks beside itself and falls back to its pure-Rust renderer.
+///
+/// # Errors
+///
+/// A message naming the worker and why it did not start or register.
+#[cfg(target_os = "linux")]
+pub fn register_pdf_worker(
+    documents: &mut Registry,
+    program: std::path::PathBuf,
+    library: Option<&Path>,
+) -> Result<(), String> {
+    use crate::registry::{Executor, Registration};
+    use crate::worker::{WorkerProvider, WorkerSpec};
+
+    let mut spec = WorkerSpec::new(program.clone());
+    spec.arena_bytes = FRAME_BYTES;
+    if let Some(library) = library {
+        spec.env.push(("LT_PDFIUM_LIBRARY".into(), library.into()));
+    }
+    let worker = WorkerProvider::start(spec).map_err(|error| {
+        format!(
+            "Could not start the PDF pack at {} — {error}",
+            program.display()
+        )
+    })?;
+    documents
+        .register(Registration {
+            provider: Box::new(worker),
+            executor: Executor::Worker,
+            priority: 0,
+        })
+        .map_err(|error| error.to_string())
+}
+
 /// A PDF, or another paged document, as a book.
 pub struct DocumentBook {
     document: Document,
