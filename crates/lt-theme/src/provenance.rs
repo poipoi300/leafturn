@@ -65,7 +65,8 @@ pub fn key_lines(text: &str) -> HashMap<Vec<Segment>, usize> {
                 {
                     let mut at = path.clone();
                     at.push(Segment::Key(text.clone()));
-                    lines.entry(at).or_insert(*line);
+                    // A repeated key is parsed last-wins, so it points there.
+                    lines.insert(at, *line);
                     *key = Some(text.clone());
                     *awaiting = false;
                 }
@@ -384,6 +385,13 @@ c", foreground: "x"}}
         assert!(key_lines("]} 3, x").is_empty());
         assert!(key_lines("").is_empty());
         assert_eq!(key_lines("{a:1,'b':2}").len(), 2);
+    }
+
+    #[test]
+    fn a_repeated_key_points_at_the_value_that_wins() {
+        // JSON5 keeps the last of a repeated key, so its line is the one shown.
+        let lines = key_lines("{\n  name: 'first',\n  name: 'second'\n}");
+        assert_eq!(at(&[Segment::key("name")], &lines), Some(3));
     }
 
     #[test]

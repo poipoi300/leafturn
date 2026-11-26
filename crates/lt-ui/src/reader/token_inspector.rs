@@ -530,12 +530,14 @@ impl ReaderView {
         true
     }
 
-    /// Closes the inspector and gives the keyboard back to what had it.
+    /// Closes the inspector and gives the keyboard back to what had it, or to
+    /// the page when that panel has closed meanwhile.
     fn close_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.inspector.open = false;
         self.inspector
             .previous
             .take()
+            .filter(|handle| self.on_screen(handle))
             .unwrap_or_else(|| self.focus.clone())
             .focus(window, cx);
         cx.notify();

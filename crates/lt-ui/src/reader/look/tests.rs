@@ -362,6 +362,87 @@ fn the_layout_and_keymap_apply_only_while_opted_in_and_save_nothing() {
 }
 
 #[test]
+fn a_trigger_the_user_bound_leaves_every_pack_slot() {
+    let slot = |command| Slot {
+        command,
+        variant: 0,
+    };
+    let w = Assignment {
+        trigger: "W".parse().unwrap(),
+        argument: None,
+    };
+    let mut app = TestApp::new();
+    let mut window = open(&mut app, LookSettings::default());
+    // The pack's command comes first in the roster, so without layering it
+    // would keep the trigger the user gave a later command.
+    for (pack_command, user_command) in [
+        (CommandId::OpenBook, CommandId::FlipVertical),
+        (CommandId::FlipHorizontal, CommandId::FlipVertical),
+    ] {
+        assert!(pack_command < user_command);
+        let mut pack = Overrides::new(Preset::default());
+        pack.set(slot(pack_command), vec![q(), w]);
+        let mut user = Overrides::new(Preset::default());
+        user.set(slot(user_command), vec![q()]);
+        let both = layered(&pack, &user);
+        assert_eq!(both.get(slot(pack_command)), Some(&[w][..]));
+        assert_eq!(both.get(slot(user_command)), Some(&[q()][..]));
+        window.update(|view, _, _| {
+            view.look.pack_shortcuts = Some(pack);
+            view.look.user_shortcuts = user;
+            view.apply_shortcuts();
+            assert_eq!(view.look.keymap_note, None);
+        });
+        assert_eq!(q_runs(&window), Some(user_command));
+        let w_runs = window.read(|view, _| {
+            view.input()
+                .keymap()
+                .lookup(&w.trigger)
+                .map(|binding| binding.slot.command)
+        });
+        assert_eq!(w_runs, Some(pack_command));
+    }
+}
+
+#[test]
+fn an_open_palette_shows_the_pack_keymap_once_opted_in() {
+    let folder = tempfile::tempdir().unwrap();
+    pack(folder.path());
+    let mut app = TestApp::new();
+    let look = LookSettings {
+        pack: Some(folder.path().to_path_buf()),
+        ..LookSettings::default()
+    };
+    let mut window = open(&mut app, look.clone());
+    window.simulate_keystroke("ctrl-shift-p");
+    window.simulate_input("Flip horizontally");
+    window.draw();
+    let flip_bindings = |window: &TestAppWindow<ReaderView>| {
+        window.read(|view, _| {
+            let (rows, _) = view.palette_rows();
+            rows.iter()
+                .find(|row| row.id == CommandId::FlipHorizontal)
+                .expect("the palette lists the command")
+                .bindings
+                .clone()
+        })
+    };
+    assert!(!flip_bindings(&window).contains(&q().trigger));
+    window.update(|view, window, cx| {
+        let opted = LookSettings {
+            opt_in: OptIn {
+                layout: false,
+                keymap: true,
+            },
+            ..look
+        };
+        view.set_look(&opted, window, cx);
+    });
+    assert!(window.read(|view, _| view.palette_open()));
+    assert!(flip_bindings(&window).contains(&q().trigger));
+}
+
+#[test]
 fn a_keymap_the_reader_cannot_read_is_reported_and_the_users_stays() {
     let folder = tempfile::tempdir().unwrap();
     pack(folder.path());

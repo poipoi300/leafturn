@@ -378,10 +378,61 @@ fn look_pack_files_cannot_leave_the_pack() {
         assert!(
             look.diagnostics()
                 .join("\n")
-                .contains("icons/out/secret.svg: resolves outside the look pack"),
+                .contains("icons/out/secret.svg: icons/out is a link"),
             "{:?}",
             look.diagnostics()
         );
+        assert!(look.icons().icon(Icon::Loading).is_none());
+    }
+
+    // A folder linked to another folder of the same pack is refused too, so
+    // no path is ever followed through a link.
+    #[cfg(unix)]
+    {
+        let linked = tempfile::tempdir().unwrap();
+        let root = linked.path();
+        write(root, "theme.json", THEME.as_bytes());
+        write(root, "art/ok.svg", SVG.as_bytes());
+        fs::create_dir_all(root.join("icons")).unwrap();
+        std::os::unix::fs::symlink(root.join("art"), root.join("icons/art")).unwrap();
+        write(
+            root,
+            "icons/icons.json",
+            br#"{"icons": {"loading": "art/ok.svg"}}"#,
+        );
+        let look = LookPack::open(root).unwrap();
+        assert!(
+            look.diagnostics()
+                .join("\n")
+                .contains("icons/art/ok.svg: icons/art is a link"),
+            "{:?}",
+            look.diagnostics()
+        );
+        assert!(look.icons().icon(Icon::Loading).is_none());
+    }
+
+    // A dangling link in place of the manifest is reported, not taken for a
+    // pack without one that falls back to icons by name.
+    #[cfg(unix)]
+    {
+        let dangling = tempfile::tempdir().unwrap();
+        let root = dangling.path();
+        write(root, "theme.json", THEME.as_bytes());
+        write(root, "icons/loading.svg", SVG.as_bytes());
+        std::os::unix::fs::symlink(
+            outside.path().join("gone.json"),
+            root.join("icons/icons.json"),
+        )
+        .unwrap();
+        let look = LookPack::open(root).unwrap();
+        assert!(
+            look.diagnostics()
+                .join("\n")
+                .contains("icons/icons.json: is a link"),
+            "{:?}",
+            look.diagnostics()
+        );
+        assert!(look.icons().icon(Icon::Loading).is_none());
     }
 }
 

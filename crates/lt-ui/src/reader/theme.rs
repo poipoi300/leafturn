@@ -495,10 +495,11 @@ impl Appearance {
 
     /// The opaque canvas behind the pages: for a checkerboard the colour of
     /// its even squares, and for the custom canvas the colour beneath its
-    /// image.
+    /// image, or the light grey painted over it when the image failed.
     pub fn canvas(&self) -> [u8; 4] {
         match self.background {
             BackgroundMode::Auto => self.auto.paint(&self.theme, self.colors.auto_intensity),
+            BackgroundMode::Custom if self.canvas_note.is_some() => lt_theme::LIGHT_GRAY,
             mode => self.theme.canvas(mode, &self.colors),
         }
     }

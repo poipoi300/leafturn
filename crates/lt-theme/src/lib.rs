@@ -82,9 +82,10 @@ impl ThemeSet {
     ///
     /// # Errors
     ///
-    /// A file that cannot be read, or that is not a valid theme.
+    /// A file that cannot be read, is larger than [`MAX_THEME_BYTES`], or
+    /// that is not a valid theme.
     pub fn read(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let bytes = files::read_limited(path, MAX_THEME_BYTES)?;
         let folder = path
             .parent()
             .filter(|folder| !folder.as_os_str().is_empty())

@@ -110,7 +110,7 @@ impl ReaderView {
     }
 
     /// Whether `handle` is a panel that is on screen, or not a panel at all.
-    fn on_screen(&self, handle: &FocusHandle) -> bool {
+    pub(super) fn on_screen(&self, handle: &FocusHandle) -> bool {
         if *handle == self.page_list.focus {
             self.page_list.open
         } else if *handle == self.history.focus {

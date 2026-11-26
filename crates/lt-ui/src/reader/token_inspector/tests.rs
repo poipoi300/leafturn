@@ -98,6 +98,33 @@ fn the_inspector_opens_from_its_command_and_escape_gives_the_keyboard_back() {
 }
 
 #[test]
+fn closing_the_inspector_after_its_panel_closed_gives_the_keyboard_to_the_page() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    window.simulate_keystroke("p");
+    window.draw();
+    window.update(|view, window, _| {
+        assert!(view.page_list.open);
+        assert!(view.page_list.focus.is_focused(window));
+    });
+    toggle(&mut window);
+    window.draw();
+    // `P` closes the page list the inspector would give the keyboard back to.
+    window.simulate_keystroke("p");
+    window.draw();
+    window.read(|view, _| {
+        assert!(view.inspector.is_open());
+        assert!(!view.page_list.open);
+    });
+    toggle(&mut window);
+    window.update(|view, window, _| {
+        assert!(!view.inspector.is_open());
+        assert!(!view.page_list.focus.is_focused(window));
+        assert!(view.focus.is_focused(window));
+    });
+}
+
+#[test]
 fn pointing_at_a_part_describes_it_and_the_arrows_step_through_the_rest() {
     let mut app = TestApp::new();
     let mut window = open(&mut app);

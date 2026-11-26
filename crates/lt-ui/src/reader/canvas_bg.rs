@@ -57,7 +57,7 @@ impl TileCache {
     }
 
     /// Takes a tile the canvas no longer paints out of the atlas.
-    fn release(&mut self, window: &mut Window) {
+    pub(in crate::reader) fn release(&mut self, window: &mut Window) {
         if let Some((source, tile)) = self.tile.take()
             && source != tile.id
         {
@@ -66,23 +66,47 @@ impl TileCache {
     }
 }
 
-/// `image` repeated across and down to at least [`MIN_TILE`] pixels a side,
-/// or `None` when it is that large already.
-fn repeated(image: &RenderImage) -> Option<RenderImage> {
-    let pixels = image.size(0);
-    let width = u32::try_from(pixels.width.0)
-        .ok()
-        .filter(|width| *width > 0)?;
-    let height = u32::try_from(pixels.height.0)
-        .ok()
-        .filter(|height| *height > 0)?;
+/// The longest side, in pixels, of a tile made by repeating an image.
+const MAX_REPEAT_SIDE: u32 = 2048;
+
+/// The most bytes a tile made by repeating an image holds.
+const MAX_REPEAT_BYTES: usize = 1024 * 1024;
+
+/// How often an image `width` × `height` pixels repeats across and down to
+/// make a tile at least [`MIN_TILE`] pixels a side, or `None` when it is that
+/// large already or the tile would pass [`MAX_REPEAT_SIDE`] or
+/// [`MAX_REPEAT_BYTES`]. The image is then painted as it is.
+fn repeat_counts(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let (across, down) = (MIN_TILE.div_ceil(width), MIN_TILE.div_ceil(height));
     if across == 1 && down == 1 {
         return None;
     }
+    let (tile_width, tile_height) = (width.checked_mul(across)?, height.checked_mul(down)?);
+    let bytes = usize::try_from(tile_width)
+        .ok()?
+        .checked_mul(usize::try_from(tile_height).ok()?)?
+        .checked_mul(4)?;
+    (tile_width <= MAX_REPEAT_SIDE && tile_height <= MAX_REPEAT_SIDE && bytes <= MAX_REPEAT_BYTES)
+        .then_some((across, down))
+}
+
+/// `image` repeated across and down to at least [`MIN_TILE`] pixels a side,
+/// or `None` when [`repeat_counts`] leaves it as it is.
+fn repeated(image: &RenderImage) -> Option<RenderImage> {
+    let pixels = image.size(0);
+    let width = u32::try_from(pixels.width.0).ok()?;
+    let height = u32::try_from(pixels.height.0).ok()?;
+    let (across, down) = repeat_counts(width, height)?;
     let bytes = image.as_bytes(0)?;
-    let row = usize::try_from(width).ok()? * 4;
-    let mut tiled = Vec::with_capacity(bytes.len() * usize::try_from(across * down).ok()?);
+    let row = usize::try_from(width).ok()?.checked_mul(4)?;
+    let mut tiled = Vec::with_capacity(
+        bytes
+            .len()
+            .checked_mul(usize::try_from(across.checked_mul(down)?).ok()?)?,
+    );
     for _ in 0..down {
         for line in bytes.chunks_exact(row) {
             for _ in 0..across {

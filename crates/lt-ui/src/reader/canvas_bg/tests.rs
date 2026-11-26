@@ -6,10 +6,13 @@ use std::{num::NonZeroUsize, path::PathBuf};
 use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, WindowHandle};
 use lt_command::CommandId;
 use lt_raster::source::LevelSprites;
-use lt_theme::{CHECK, CHECK_DARK, CustomBackground};
+use lt_theme::{CHECK, CHECK_DARK, ColorToken, CustomBackground};
 
 use super::*;
-use crate::reader::{LoadedPage, ReaderOptions, ReaderView};
+use crate::reader::{
+    LoadedPage, ReaderOptions, ReaderView,
+    token_inspector::{Inputs, Region, describe},
+};
 
 fn canvas(width: f32, height: f32) -> Bounds<Pixels> {
     Bounds::new(point(px(10.0), px(20.0)), size(px(width), px(height)))
@@ -279,6 +282,21 @@ fn an_image_tile_repeats_one_image_pixel_per_device_pixel_from_the_top_left() {
             .unwrap();
         draw(&mut app, window);
         assert_eq!(tile(&app), None);
+        // Closing the book lets the tile go with its pages.
+        window
+            .update(&mut app, |view, _, cx| {
+                view.appearance.colors.custom.brush = BrushType::ImageTile;
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut app, window);
+        assert!(tile(&app).is_some());
+        window
+            .update(&mut app, |view, window, cx| {
+                let _ = view.release_book(window, cx);
+            })
+            .unwrap();
+        assert_eq!(tile(&app), None);
     }
 }
 
@@ -301,6 +319,36 @@ fn a_small_tile_is_repeated_into_a_large_one_pixel_for_pixel() {
     assert!(repeated(&large).is_none());
     let empty = RenderImage::new([image::Frame::new(image::RgbaImage::new(0, 0))]);
     assert!(repeated(&empty).is_none());
+}
+
+#[test]
+fn a_long_thin_strip_is_painted_as_it_is() {
+    // Repeated down to 256 rows, a 16384 × 1 strip would make a 16 MiB tile
+    // wider than any tile the reader builds.
+    let strip = RenderImage::new([image::Frame::new(image::RgbaImage::new(16_384, 1))]);
+    assert!(repeated(&strip).is_none());
+    assert_eq!(repeat_counts(16_384, 1), None);
+    // A strip whose tile fits in 1 MiB is still repeated; one pixel wider
+    // and it is not.
+    assert_eq!(repeat_counts(1024, 1), Some((1, 256)));
+    assert_eq!(repeat_counts(1025, 1), None);
+    assert_eq!(repeat_counts(1, 1024), Some((256, 1)));
+    assert_eq!(repeat_counts(1, 1025), None);
+    assert_eq!(repeat_counts(1, 1), Some((256, 256)));
+}
+
+#[test]
+fn huge_sizes_never_overflow_the_repeat_arithmetic() {
+    for (width, height) in [
+        (u32::MAX, 1),
+        (1, u32::MAX),
+        (u32::MAX, u32::MAX),
+        (u32::MAX / 2 + 1, 2),
+        (0, u32::MAX),
+        (u32::MAX, 0),
+    ] {
+        assert_eq!(repeat_counts(width, height), None, "{width} × {height}");
+    }
 }
 
 #[test]
@@ -342,6 +390,29 @@ fn an_image_that_cannot_load_paints_light_grey_and_says_why() {
         .read_with(&app, |view, _| {
             let note = view.appearance.canvas_note.as_deref().unwrap();
             assert!(note.contains("missing.png"), "{note}");
+            // The inspector measures the chrome against the grey it paints,
+            // not the custom colour the image covers.
+            let inputs = Inputs::of(&view.appearance);
+            assert_eq!(inputs.canvas, LIGHT_GRAY);
+            let canvas = describe(Region::Canvas, &inputs);
+            assert_eq!(
+                (canvas[0].role, canvas[0].color),
+                ("Custom colour", [10, 20, 160, 255])
+            );
+            assert_eq!(
+                (canvas[1].role, canvas[1].color),
+                ("Custom image", LIGHT_GRAY)
+            );
+            assert!(canvas[1].line().contains("#D3D3D3"), "{}", canvas[1].line());
+            let theme = inputs.origin.theme();
+            let surface = describe(Region::Toolbar, &inputs).remove(0);
+            let painted = lt_theme::over(theme.color(ColorToken::OsdBackground), LIGHT_GRAY);
+            assert_eq!(surface.painted, painted);
+            let ink = lt_theme::over(theme.color(ColorToken::OsdForeground), painted);
+            assert_eq!(
+                surface.contrast,
+                Some((lt_theme::contrast(ink, painted), 4.5))
+            );
         })
         .unwrap();
     // A brush without an image, or the colour alone, paints the colour.

@@ -7,6 +7,7 @@
 
 use std::{
     fs,
+    io::Read as _,
     path::{Path, PathBuf},
 };
 
@@ -37,6 +38,10 @@ pub fn unsafe_relative(relative: &str) -> Option<&'static str> {
 
 /// Reads `relative` under `root`, a regular file of at most `limit` bytes.
 ///
+/// Every part of the path is looked at before the reader descends into it,
+/// and none may be a link, so the reader neither follows a link out of the
+/// pack nor reports anything about where one points.
+///
 /// # Errors
 ///
 /// Names the path and why it was refused: an unsafe path, a link, a path that
@@ -47,19 +52,52 @@ pub fn read(root: &Path, relative: &str, limit: u64) -> Result<Vec<u8>, String> 
     if let Some(reason) = unsafe_relative(relative) {
         return Err(fail(reason.into()));
     }
-    let path = root.join(relative);
-    let metadata = fs::symlink_metadata(&path).map_err(|error| fail(error.to_string()))?;
-    if metadata.file_type().is_symlink() {
-        return Err(fail("is a link; look packs hold regular files".into()));
-    }
-    if !metadata.is_file() {
-        return Err(fail("is not a file".into()));
+    let parts: Vec<&str> = relative.split('/').collect();
+    let mut path = root.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        path.push(part);
+        let metadata = fs::symlink_metadata(&path).map_err(|error| fail(error.to_string()))?;
+        let last = index + 1 == parts.len();
+        if metadata.file_type().is_symlink() {
+            let linked = parts[..=index].join("/");
+            return Err(if last {
+                fail("is a link; look packs hold regular files".into())
+            } else {
+                fail(format!("{linked} is a link; look packs hold regular files"))
+            });
+        }
+        if !last && !metadata.is_dir() {
+            return Err(fail(format!(
+                "{} is not a folder",
+                parts[..=index].join("/")
+            )));
+        }
+        if last && !metadata.is_file() {
+            return Err(fail("is not a file".into()));
+        }
+        if last && metadata.len() > limit {
+            return Err(fail(format!("is larger than {limit} bytes")));
+        }
     }
     inside(root, &path).map_err(fail)?;
-    if metadata.len() > limit {
-        return Err(fail(format!("is larger than {limit} bytes")));
+    read_limited(&path, limit).map_err(fail)
+}
+
+/// Reads the file at `path`, refusing it once it holds more than `limit`
+/// bytes, however much the file grows while it is read.
+///
+/// # Errors
+///
+/// Why the file could not be read, or that it is larger than `limit`.
+pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(limit.saturating_add(1)).read_to_end(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("is larger than {limit} bytes"));
     }
-    fs::read(&path).map_err(|error| fail(error.to_string()))
+    Ok(bytes)
 }
 
 /// Whether `path` resolves inside `root`, through any linked folder.
@@ -119,6 +157,19 @@ pub fn display(root: &Path, relative: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_stops_past_its_limit() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("big.json");
+        fs::write(&path, [b'x'; 9]).unwrap();
+        assert_eq!(read_limited(&path, 9).unwrap().len(), 9);
+        assert_eq!(
+            read_limited(&path, 8).unwrap_err(),
+            "is larger than 8 bytes"
+        );
+        assert!(read_limited(&folder.path().join("missing"), 8).is_err());
+    }
 
     #[test]
     fn only_plain_relative_paths_are_safe() {

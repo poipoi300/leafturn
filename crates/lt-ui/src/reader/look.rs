@@ -82,9 +82,23 @@ pub(super) fn user_overrides(keymap: &Keymap) -> Overrides {
     overrides
 }
 
-/// A pack's keymap with the user's own changes on top.
-fn layered(pack: &Overrides, user: &Overrides) -> Overrides {
-    let mut layered = pack.clone();
+/// A pack's keymap with the user's own changes on top. A trigger the user
+/// bound leaves every slot of the pack's, so the user's binding runs whichever
+/// command comes first in the roster.
+pub(super) fn layered(pack: &Overrides, user: &Overrides) -> Overrides {
+    let taken: Vec<_> = user
+        .iter()
+        .flat_map(|(_, assignments)| assignments.iter().map(|assignment| assignment.trigger))
+        .collect();
+    let mut layered = Overrides::new(pack.base);
+    for (slot, assignments) in pack.iter() {
+        let kept = assignments
+            .iter()
+            .filter(|assignment| !taken.contains(&assignment.trigger))
+            .copied()
+            .collect();
+        layered.set(slot, kept);
+    }
     for (slot, assignments) in user.iter() {
         layered.set(slot, assignments.to_vec());
     }
@@ -181,6 +195,8 @@ impl ReaderView {
             }
         });
         self.apply_shortcuts();
+        // An open palette shows the shortcuts as they are now.
+        self.restate_palette(window, cx);
         if let Some(layout) = layout {
             self.apply_layout(layout, window, cx);
         }

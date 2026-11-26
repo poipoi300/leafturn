@@ -374,4 +374,15 @@ fn a_theme_file_reads_its_based_on_from_its_own_folder_only() {
     let kit = folder.path().join("kit.json");
     std::fs::write(&kit, r#"{"themes": [{"name": "Kit"}]}"#).unwrap();
     assert_eq!(ThemeSet::read(&kit).unwrap().variants().len(), 1);
+
+    // A theme file past the size limit is refused before it is parsed.
+    let huge = folder.path().join("huge.json");
+    let padding = " ".repeat(usize::try_from(lt_theme::MAX_THEME_BYTES).unwrap());
+    std::fs::write(
+        &huge,
+        format!(r#"{{"themes": [{{"name": "Kit"}}]}}{padding}"#),
+    )
+    .unwrap();
+    let error = ThemeSet::read(&huge).unwrap_err();
+    assert!(error.contains("larger than"), "{error}");
 }

@@ -160,13 +160,17 @@ impl IconPack {
         let chosen: Vec<(Icon, String, ColorToken)> =
             match files::read(root, &manifest, MAX_MANIFEST_BYTES) {
                 Ok(bytes) => pack.manifest(&manifest, &bytes, folder),
-                Err(_) if !files::display(root, &manifest).exists() => Icon::ALL
-                    .into_iter()
-                    .map(|icon| (icon, format!("{folder}/{}.svg", icon.name()), icon.tint()))
-                    .filter(|(_, path, _)| {
-                        std::fs::symlink_metadata(files::display(root, path)).is_ok()
-                    })
-                    .collect(),
+                // Only a manifest that is not there at all, not even as a
+                // dangling link, leaves the icons to their default names.
+                Err(_) if std::fs::symlink_metadata(files::display(root, &manifest)).is_err() => {
+                    Icon::ALL
+                        .into_iter()
+                        .map(|icon| (icon, format!("{folder}/{}.svg", icon.name()), icon.tint()))
+                        .filter(|(_, path, _)| {
+                            std::fs::symlink_metadata(files::display(root, path)).is_ok()
+                        })
+                        .collect()
+                }
                 Err(error) => {
                     pack.diagnostics.push(error);
                     Vec::new()
