@@ -167,6 +167,41 @@ pub enum SelectMode {
     RestoreOrDefaultReset,
 }
 
+impl SelectMode {
+    /// Every selection mode in NeeView 46.3's enum declaration order.
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Continue,
+        Self::RestoreOrDefault,
+        Self::RestoreOrContinue,
+        Self::RestoreOrDefaultReset,
+    ];
+
+    /// Resolves one setting value from `default`, `current` and an optional
+    /// remembered `restore` value according to this mode.
+    #[must_use]
+    pub fn resolve<T: Clone>(self, default: &T, current: &T, restore: Option<&T>) -> T {
+        match self {
+            Self::Default => default,
+            Self::Continue => current,
+            Self::RestoreOrDefault | Self::RestoreOrDefaultReset => restore.unwrap_or(default),
+            Self::RestoreOrContinue => restore.unwrap_or(current),
+        }
+        .clone()
+    }
+
+    /// Narrows a general selection mode to the page-position subset, matching
+    /// upstream `BookSettingSelectorForPageExtensions.ToPageSelectMode`.
+    #[must_use]
+    pub const fn to_page_mode(self) -> PageSelectMode {
+        match self {
+            Self::RestoreOrDefaultReset => PageSelectMode::RestoreOrDefaultReset,
+            Self::RestoreOrDefault | Self::RestoreOrContinue => PageSelectMode::RestoreOrDefault,
+            Self::Default | Self::Continue => PageSelectMode::Default,
+        }
+    }
+}
+
 /// The page field accepts only the modes that make sense for a position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageSelectMode {
@@ -178,6 +213,15 @@ pub enum PageSelectMode {
     RestoreOrDefaultReset,
 }
 
+impl PageSelectMode {
+    /// Every page selection mode in NeeView 46.3's enum declaration order.
+    pub const ALL: [Self; 3] = [
+        Self::Default,
+        Self::RestoreOrDefault,
+        Self::RestoreOrDefaultReset,
+    ];
+}
+
 impl From<PageSelectMode> for SelectMode {
     fn from(mode: PageSelectMode) -> Self {
         match mode {
@@ -186,6 +230,54 @@ impl From<PageSelectMode> for SelectMode {
             PageSelectMode::RestoreOrDefaultReset => Self::RestoreOrDefaultReset,
         }
     }
+}
+
+/// Identifies one independently resolved field of [`BookSetting`], matching
+/// upstream `BookSettingKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BookSettingKey {
+    /// [`BookSetting::page`].
+    Page,
+    /// [`BookSetting::page_mode`].
+    PageMode,
+    /// [`BookSetting::read_order`].
+    ReadOrder,
+    /// [`BookSetting::divide_page`].
+    DividePage,
+    /// [`BookSetting::single_first_page`].
+    SingleFirstPage,
+    /// [`BookSetting::single_last_page`].
+    SingleLastPage,
+    /// [`BookSetting::wide_page`].
+    WidePage,
+    /// [`BookSetting::recursive_folder`].
+    RecursiveFolder,
+    /// [`BookSetting::sort_mode`].
+    SortMode,
+    /// [`BookSetting::auto_rotate`].
+    AutoRotate,
+    /// [`BookSetting::base_scale`].
+    BaseScale,
+    /// [`BookSetting::effect_profile_id`].
+    EffectProfileId,
+}
+
+impl BookSettingKey {
+    /// Every field governed by [`BookSettingPolicy`], in upstream order.
+    pub const ALL: [Self; 12] = [
+        Self::Page,
+        Self::PageMode,
+        Self::ReadOrder,
+        Self::DividePage,
+        Self::SingleFirstPage,
+        Self::SingleLastPage,
+        Self::WidePage,
+        Self::RecursiveFolder,
+        Self::SortMode,
+        Self::AutoRotate,
+        Self::BaseScale,
+        Self::EffectProfileId,
+    ];
 }
 
 /// One [`SelectMode`] per [`BookSetting`] field.
@@ -237,19 +329,45 @@ impl Default for BookSettingPolicy {
     }
 }
 
-fn select<T: Clone>(mode: SelectMode, default: &T, current: &T, restore: Option<&T>) -> T {
-    match mode {
-        SelectMode::Default => default,
-        SelectMode::Continue => current,
-        SelectMode::RestoreOrDefault | SelectMode::RestoreOrDefaultReset => {
-            restore.unwrap_or(default)
-        }
-        SelectMode::RestoreOrContinue => restore.unwrap_or(current),
-    }
-    .clone()
-}
-
 impl BookSettingPolicy {
+    /// Returns the selection mode governing `key`.
+    #[must_use]
+    pub fn mode_for(&self, key: BookSettingKey) -> SelectMode {
+        match key {
+            BookSettingKey::Page => self.page.into(),
+            BookSettingKey::PageMode => self.page_mode,
+            BookSettingKey::ReadOrder => self.read_order,
+            BookSettingKey::DividePage => self.divide_page,
+            BookSettingKey::SingleFirstPage => self.single_first_page,
+            BookSettingKey::SingleLastPage => self.single_last_page,
+            BookSettingKey::WidePage => self.wide_page,
+            BookSettingKey::RecursiveFolder => self.recursive_folder,
+            BookSettingKey::SortMode => self.sort_mode,
+            BookSettingKey::AutoRotate => self.auto_rotate,
+            BookSettingKey::BaseScale => self.base_scale,
+            BookSettingKey::EffectProfileId => self.effect_profile_id,
+        }
+    }
+
+    /// Sets the selection mode governing `key`. For [`BookSettingKey::Page`],
+    /// `mode` is narrowed via [`SelectMode::to_page_mode`].
+    pub fn set_mode(&mut self, key: BookSettingKey, mode: SelectMode) {
+        match key {
+            BookSettingKey::Page => self.page = mode.to_page_mode(),
+            BookSettingKey::PageMode => self.page_mode = mode,
+            BookSettingKey::ReadOrder => self.read_order = mode,
+            BookSettingKey::DividePage => self.divide_page = mode,
+            BookSettingKey::SingleFirstPage => self.single_first_page = mode,
+            BookSettingKey::SingleLastPage => self.single_last_page = mode,
+            BookSettingKey::WidePage => self.wide_page = mode,
+            BookSettingKey::RecursiveFolder => self.recursive_folder = mode,
+            BookSettingKey::SortMode => self.sort_mode = mode,
+            BookSettingKey::AutoRotate => self.auto_rotate = mode,
+            BookSettingKey::BaseScale => self.base_scale = mode,
+            BookSettingKey::EffectProfileId => self.effect_profile_id = mode,
+        }
+    }
+
     /// Settings for a book being opened.
     ///
     /// `default` is the configured template, `current` the settings of the
@@ -265,74 +383,62 @@ impl BookSettingPolicy {
         default_recursive: bool,
     ) -> BookSetting {
         let mut setting = BookSetting {
-            page: select(
-                self.page.into(),
+            page: SelectMode::from(self.page).resolve(
                 &default.page,
                 &current.page,
                 restore.map(|r| &r.page),
             ),
-            page_mode: select(
-                self.page_mode,
+            page_mode: self.page_mode.resolve(
                 &default.page_mode,
                 &current.page_mode,
                 restore.map(|r| &r.page_mode),
             ),
-            read_order: select(
-                self.read_order,
+            read_order: self.read_order.resolve(
                 &default.read_order,
                 &current.read_order,
                 restore.map(|r| &r.read_order),
             ),
-            divide_page: select(
-                self.divide_page,
+            divide_page: self.divide_page.resolve(
                 &default.divide_page,
                 &current.divide_page,
                 restore.map(|r| &r.divide_page),
             ),
-            single_first_page: select(
-                self.single_first_page,
+            single_first_page: self.single_first_page.resolve(
                 &default.single_first_page,
                 &current.single_first_page,
                 restore.map(|r| &r.single_first_page),
             ),
-            single_last_page: select(
-                self.single_last_page,
+            single_last_page: self.single_last_page.resolve(
                 &default.single_last_page,
                 &current.single_last_page,
                 restore.map(|r| &r.single_last_page),
             ),
-            wide_page: select(
-                self.wide_page,
+            wide_page: self.wide_page.resolve(
                 &default.wide_page,
                 &current.wide_page,
                 restore.map(|r| &r.wide_page),
             ),
-            recursive_folder: select(
-                self.recursive_folder,
+            recursive_folder: self.recursive_folder.resolve(
                 &default.recursive_folder,
                 &current.recursive_folder,
                 restore.map(|r| &r.recursive_folder),
             ),
-            sort_mode: select(
-                self.sort_mode,
+            sort_mode: self.sort_mode.resolve(
                 &default.sort_mode,
                 &current.sort_mode,
                 restore.map(|r| &r.sort_mode),
             ),
-            auto_rotate: select(
-                self.auto_rotate,
+            auto_rotate: self.auto_rotate.resolve(
                 &default.auto_rotate,
                 &current.auto_rotate,
                 restore.map(|r| &r.auto_rotate),
             ),
-            base_scale: select(
-                self.base_scale,
+            base_scale: self.base_scale.resolve(
                 &default.base_scale,
                 &current.base_scale,
                 restore.map(|r| &r.base_scale),
             ),
-            effect_profile_id: select(
-                self.effect_profile_id,
+            effect_profile_id: self.effect_profile_id.resolve(
                 &default.effect_profile_id,
                 &current.effect_profile_id,
                 restore.map(|r| &r.effect_profile_id),
@@ -342,6 +448,24 @@ impl BookSettingPolicy {
             setting.recursive_folder = true;
         }
         setting
+    }
+
+    /// Resolves settings for opening a book, allowing resume-style opens (such
+    /// as reopening the last session or reloading) to bypass per-field policy
+    /// when a remembered setting exists.
+    #[must_use]
+    pub fn resolve_open(
+        &self,
+        default: &BookSetting,
+        current: &BookSetting,
+        restore: Option<&BookSetting>,
+        default_recursive: bool,
+        bypass_policy: bool,
+    ) -> BookSetting {
+        if bypass_policy && let Some(remembered) = restore {
+            return remembered.clone();
+        }
+        self.mix(default, current, restore, default_recursive)
     }
 
     /// Index of the page to open on, given where the remembered page sits.
@@ -532,5 +656,221 @@ mod tests {
         assert_eq!(reset.start_index(Some(8), 10, &facing), 0);
         assert_eq!(reset.start_index(Some(8), 10, &facing_single_last), 8);
         assert_eq!(reset.start_index(Some(9), 10, &facing_single_last), 0);
+    }
+
+    #[test]
+    fn all_five_select_modes_cover_every_default_current_restore_combination() {
+        let def = "default";
+        let cur = "current";
+        let res = "restore";
+
+        let expected: [(SelectMode, Option<&str>, &str); 10] = [
+            (SelectMode::Default, None, def),
+            (SelectMode::Default, Some(res), def),
+            (SelectMode::Continue, None, cur),
+            (SelectMode::Continue, Some(res), cur),
+            (SelectMode::RestoreOrDefault, None, def),
+            (SelectMode::RestoreOrDefault, Some(res), res),
+            (SelectMode::RestoreOrContinue, None, cur),
+            (SelectMode::RestoreOrContinue, Some(res), res),
+            (SelectMode::RestoreOrDefaultReset, None, def),
+            (SelectMode::RestoreOrDefaultReset, Some(res), res),
+        ];
+        assert_eq!(SelectMode::ALL.len(), 5);
+        assert_eq!(PageSelectMode::ALL.len(), 3);
+        for (mode, restore, want) in expected {
+            assert_eq!(mode.resolve(&def, &cur, restore.as_ref()), want);
+        }
+        assert_eq!(SelectMode::Default.to_page_mode(), PageSelectMode::Default);
+        assert_eq!(SelectMode::Continue.to_page_mode(), PageSelectMode::Default);
+        assert_eq!(
+            SelectMode::RestoreOrDefault.to_page_mode(),
+            PageSelectMode::RestoreOrDefault
+        );
+        assert_eq!(
+            SelectMode::RestoreOrContinue.to_page_mode(),
+            PageSelectMode::RestoreOrDefault
+        );
+        assert_eq!(
+            SelectMode::RestoreOrDefaultReset.to_page_mode(),
+            PageSelectMode::RestoreOrDefaultReset
+        );
+    }
+
+    #[test]
+    fn every_field_resolves_independently_for_all_five_modes_with_and_without_restore() {
+        let default = BookSetting {
+            page: "default.jpg".into(),
+            page_mode: PageMode::SinglePage,
+            read_order: ReadOrder::RightToLeft,
+            divide_page: false,
+            single_first_page: false,
+            single_last_page: false,
+            wide_page: true,
+            recursive_folder: false,
+            sort_mode: PageSortMode::Entry,
+            auto_rotate: AutoRotate::None,
+            base_scale: 1.0,
+            effect_profile_id: 1,
+        };
+        let current = BookSetting {
+            page: "current.jpg".into(),
+            page_mode: PageMode::WidePage,
+            read_order: ReadOrder::LeftToRight,
+            divide_page: true,
+            single_first_page: true,
+            single_last_page: true,
+            wide_page: false,
+            recursive_folder: true,
+            sort_mode: PageSortMode::Size,
+            auto_rotate: AutoRotate::ForcedRight,
+            base_scale: 2.0,
+            effect_profile_id: 2,
+        };
+        let restore = BookSetting {
+            page: "restore.jpg".into(),
+            page_mode: PageMode::WidePage,
+            read_order: ReadOrder::LeftToRight,
+            divide_page: true,
+            single_first_page: true,
+            single_last_page: false,
+            wide_page: false,
+            recursive_folder: true,
+            sort_mode: PageSortMode::TimeStamp,
+            auto_rotate: AutoRotate::Left,
+            base_scale: 1.5,
+            effect_profile_id: 3,
+        };
+
+        for mode in SelectMode::ALL {
+            let mut policy = BookSettingPolicy::default();
+            for key in BookSettingKey::ALL {
+                policy.set_mode(key, mode);
+                let expected_mode = if key == BookSettingKey::Page {
+                    mode.to_page_mode().into()
+                } else {
+                    mode
+                };
+                assert_eq!(policy.mode_for(key), expected_mode);
+            }
+
+            let with_restore = policy.mix(&default, &current, Some(&restore), false);
+            let without_restore = policy.mix(&default, &current, None, false);
+
+            let want_with = match mode {
+                SelectMode::Default => default.clone(),
+                SelectMode::Continue => BookSetting {
+                    // Page narrows Continue -> Default.
+                    page: default.page.clone(),
+                    ..current.clone()
+                },
+                SelectMode::RestoreOrDefault
+                | SelectMode::RestoreOrContinue
+                | SelectMode::RestoreOrDefaultReset => restore.clone(),
+            };
+            let want_without = match mode {
+                SelectMode::Default
+                | SelectMode::RestoreOrDefault
+                | SelectMode::RestoreOrDefaultReset => default.clone(),
+                SelectMode::Continue | SelectMode::RestoreOrContinue => BookSetting {
+                    page: default.page.clone(),
+                    ..current.clone()
+                },
+            };
+            assert_eq!(with_restore, want_with, "mode={mode:?} with restore");
+            assert_eq!(
+                without_restore, want_without,
+                "mode={mode:?} without restore"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_per_field_policies_hold_across_multi_book_transitions_and_reopen() {
+        let default = BookSetting {
+            page: String::new(),
+            page_mode: PageMode::SinglePage,
+            read_order: ReadOrder::RightToLeft,
+            divide_page: false,
+            single_first_page: false,
+            single_last_page: false,
+            wide_page: true,
+            recursive_folder: false,
+            sort_mode: PageSortMode::Entry,
+            auto_rotate: AutoRotate::None,
+            base_scale: 1.0,
+            effect_profile_id: 0,
+        };
+        let policy = BookSettingPolicy {
+            page: PageSelectMode::RestoreOrDefaultReset,
+            page_mode: SelectMode::Continue,
+            read_order: SelectMode::RestoreOrContinue,
+            divide_page: SelectMode::Default,
+            single_first_page: SelectMode::RestoreOrDefault,
+            single_last_page: SelectMode::RestoreOrDefaultReset,
+            wide_page: SelectMode::Continue,
+            recursive_folder: SelectMode::RestoreOrDefault,
+            sort_mode: SelectMode::RestoreOrContinue,
+            auto_rotate: SelectMode::Default,
+            base_scale: SelectMode::Continue,
+            effect_profile_id: SelectMode::RestoreOrDefault,
+        };
+
+        // Start in Book A and adjust reading settings mid-session.
+        let mut book_a = policy.mix(&default, &default, None, false);
+        book_a.page = "010.jpg".into();
+        book_a.page_mode = PageMode::WidePage;
+        book_a.read_order = ReadOrder::LeftToRight;
+        book_a.divide_page = true;
+        book_a.single_first_page = true;
+        book_a.single_last_page = true;
+        book_a.wide_page = false;
+        book_a.sort_mode = PageSortMode::FileName;
+        book_a.auto_rotate = AutoRotate::Left;
+        book_a.base_scale = 1.25;
+        book_a.effect_profile_id = 4;
+
+        // Transition Book A -> unremembered Book B (with folder-of-folders recursion hint).
+        let mut book_b = policy.mix(&default, &book_a, None, true);
+        assert_eq!(book_b.page, "");
+        assert_eq!(book_b.page_mode, PageMode::WidePage); // Continue from A
+        assert_eq!(book_b.read_order, ReadOrder::LeftToRight); // RestoreOrContinue -> A
+        assert!(!book_b.divide_page); // Default
+        assert!(!book_b.single_first_page); // RestoreOrDefault -> default
+        assert!(!book_b.single_last_page); // RestoreOrDefaultReset -> default
+        assert!(!book_b.wide_page); // Continue from A
+        assert!(book_b.recursive_folder); // default_recursive on unremembered book
+        assert_eq!(book_b.sort_mode, PageSortMode::FileName); // RestoreOrContinue -> A
+        assert_eq!(book_b.auto_rotate, AutoRotate::None); // Default
+        assert_eq!(book_b.base_scale, 1.25); // Continue from A
+        assert_eq!(book_b.effect_profile_id, 0); // RestoreOrDefault -> default
+
+        // User changes page_mode & base_scale in Book B, then reopens Book A.
+        book_b.page_mode = PageMode::SinglePage;
+        book_b.base_scale = 0.8;
+        let reopened_a = policy.mix(&default, &book_b, Some(&book_a), true);
+        assert_eq!(reopened_a.page, "010.jpg"); // Restored from A
+        assert_eq!(reopened_a.page_mode, PageMode::SinglePage); // Continue from B
+        assert_eq!(reopened_a.read_order, ReadOrder::LeftToRight); // Restored from A
+        assert!(!reopened_a.divide_page); // Default (ignores A's true)
+        assert!(reopened_a.single_first_page); // Restored from A
+        assert!(reopened_a.single_last_page); // Restored from A
+        assert!(!reopened_a.wide_page); // Continue from B
+        assert!(!reopened_a.recursive_folder); // Restored from A (ignores default_recursive)
+        assert_eq!(reopened_a.sort_mode, PageSortMode::FileName); // Restored from A
+        assert_eq!(reopened_a.auto_rotate, AutoRotate::None); // Default
+        assert_eq!(reopened_a.base_scale, 0.8); // Continue from B
+        assert_eq!(reopened_a.effect_profile_id, 4); // Restored from A
+
+        // Book A remembered on its last page restarts to page 0 under RestoreOrDefaultReset.
+        assert_eq!(policy.start_index(Some(9), 10, &reopened_a), 0);
+        // Resume-style open bypasses per-field policy and keeps A's remembered state whole.
+        let resumed_a = policy.resolve_open(&default, &book_b, Some(&book_a), false, true);
+        assert_eq!(resumed_a, book_a);
+        // Without memory, bypass falls back to normal mix.
+        assert_eq!(
+            policy.resolve_open(&default, &book_b, None, false, true),
+            policy.mix(&default, &book_b, None, false)
+        );
     }
 }
