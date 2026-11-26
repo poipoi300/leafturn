@@ -73,6 +73,8 @@ interface types {
         cicp: option<cicp>,
         /// True when an embedded ICC profile exceeded the byte cap and was dropped.
         icc-oversized: bool,
+        /// Active ICC profile byte cap enforced by the provider, when non-default.
+        icc-cap-bytes: option<u32>,
     }
 
     enum alpha-mode {

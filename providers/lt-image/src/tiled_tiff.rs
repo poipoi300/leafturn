@@ -67,6 +67,7 @@ impl TiledTiff {
             bit_depth: 8,
             cicp: None,
             icc_oversized,
+            icc_cap_bytes: Some(u32::try_from(cap).expect("ICC cap fits u32")),
         };
         let mut description = describe(
             layout.size,

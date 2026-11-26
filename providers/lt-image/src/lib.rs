@@ -193,6 +193,7 @@ impl FormatProvider for ImageProvider {
                     bit_depth,
                     cicp: None,
                     icc_oversized,
+                    icc_cap_bytes: Some(u32::try_from(icc_cap).expect("ICC cap fits u32")),
                 };
                 let mut description = describe(
                     size,
@@ -233,6 +234,7 @@ impl FormatProvider for ImageProvider {
                         bit_depth: 8,
                         cicp: None,
                         icc_oversized,
+                        icc_cap_bytes: Some(u32::try_from(icc_cap).expect("ICC cap fits u32")),
                     },
                 )
             }
@@ -256,8 +258,8 @@ impl FormatProvider for ImageProvider {
                         Some(tiff::ColorType::CMYK(depth @ (8 | 16))) => {
                             (PixelFormat::Cmyk8, ColorModel::Cmyk, depth, false)
                         }
-                        Some(tiff::ColorType::CMYKA(depth)) => {
-                            (PixelFormat::Rgba8, ColorModel::Cmyk, depth, true)
+                        Some(tiff::ColorType::CMYK(_) | tiff::ColorType::CMYKA(_)) => {
+                            return Err(ProviderError::Unsupported);
                         }
                         Some(tiff::ColorType::Gray(depth)) => {
                             (PixelFormat::Rgba8, ColorModel::Gray, depth, false)
@@ -273,6 +275,9 @@ impl FormatProvider for ImageProvider {
                         }
                         _ => {
                             let (model, depth) = color_from_extended(decoder.original_color_type());
+                            if model == ColorModel::Cmyk {
+                                return Err(ProviderError::Unsupported);
+                            }
                             (
                                 PixelFormat::Rgba8,
                                 model,
@@ -294,6 +299,9 @@ impl FormatProvider for ImageProvider {
                     let (profile, icc_oversized) =
                         bound_icc(decoder.icc_profile().map_err(image_error)?, icc_cap);
                     let (model, bit_depth) = color_from_extended(decoder.original_color_type());
+                    if model == ColorModel::Cmyk {
+                        return Err(ProviderError::Unsupported);
+                    }
                     (
                         orientation(decoder.exif_metadata().map_err(image_error)?),
                         profile,
@@ -328,6 +336,7 @@ impl FormatProvider for ImageProvider {
                         bit_depth,
                         cicp: None,
                         icc_oversized,
+                        icc_cap_bytes: Some(u32::try_from(icc_cap).expect("ICC cap fits u32")),
                     },
                 )
             }
@@ -896,5 +905,43 @@ mod tests {
             sink.finish().unwrap().pixels,
             [255, 0, 0, 0, 0, 255, 255, 64]
         );
+    }
+
+    #[test]
+    fn cmyka_tiff_is_rejected_without_mismatched_pixel_format() {
+        // Minimal 1x1 8-bit CMYKA little-endian TIFF: PhotometricInterpretation=5 (CMYK),
+        // SamplesPerPixel=5, BitsPerSample=[8,8,8,8,8], ExtraSamples=2 (unassociated alpha).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD offset = 8
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 1),   // ImageWidth = 1
+            (257, 4, 1, 1),   // ImageLength = 1
+            (258, 3, 5, 134), // BitsPerSample = 5 x SHORT @ 134
+            (259, 3, 1, 1),   // Compression = None
+            (262, 3, 1, 5),   // PhotometricInterpretation = Separated (CMYK)
+            (273, 4, 1, 144), // StripOffsets = 144
+            (277, 3, 1, 5),   // SamplesPerPixel = 5
+            (278, 4, 1, 1),   // RowsPerStrip = 1
+            (279, 4, 1, 5),   // StripByteCounts = 5
+            (338, 3, 1, 2),   // ExtraSamples = UnassociatedAlpha
+        ];
+        tiff.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
+        for &(tag, ty, count, val) in entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        assert_eq!(tiff.len(), 134);
+        for _ in 0..5 {
+            tiff.extend_from_slice(&8u16.to_le_bytes());
+        }
+        assert_eq!(tiff.len(), 144);
+        tiff.extend_from_slice(&[255, 0, 0, 0, 128]); // 1 CMYKA pixel
+
+        let result = ImageProvider::default().open(Box::new(Bytes(tiff)));
+        assert_eq!(result.err(), Some(ProviderError::Unsupported));
     }
 }

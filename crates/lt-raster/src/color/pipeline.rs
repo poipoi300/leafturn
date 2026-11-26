@@ -68,6 +68,7 @@ impl<'a> ColorMetadata<'a> {
                 bit_depth: 8,
                 cicp: None,
                 icc_oversized: false,
+                icc_cap_bytes: None,
             },
             alpha,
             icc_profile: None,
@@ -300,17 +301,23 @@ impl ColorPipeline {
         let mut icc_description = None;
 
         // 1. Validate & parse embedded ICC profile under strict resource bounds.
+        let active_icc_cap = metadata
+            .info
+            .icc_cap_bytes
+            .and_then(|cap| usize::try_from(cap).ok())
+            .filter(|&cap| cap > 0)
+            .map_or(MAX_ICC_PROFILE_BYTES, |cap| cap.min(MAX_ICC_PROFILE_BYTES));
         let mut parsed_icc: Option<(ColorProfile, String)> = None;
         if metadata.info.icc_oversized {
             warnings.push(ColorWarning::OversizedIccProfile {
                 bytes: icc_bytes,
-                max_bytes: MAX_ICC_PROFILE_BYTES,
+                max_bytes: active_icc_cap,
             });
         } else if let Some(bytes) = metadata.icc_profile {
-            if bytes.len() > MAX_ICC_PROFILE_BYTES {
+            if bytes.len() > active_icc_cap {
                 warnings.push(ColorWarning::OversizedIccProfile {
                     bytes: Some(bytes.len()),
-                    max_bytes: MAX_ICC_PROFILE_BYTES,
+                    max_bytes: active_icc_cap,
                 });
             } else {
                 let options = ParsingOptions {

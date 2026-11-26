@@ -159,6 +159,8 @@ pub struct ColorInfo {
     pub cicp: Option<Cicp>,
     /// True when an embedded ICC profile exceeded the cap and was dropped.
     pub icc_oversized: bool,
+    /// Active ICC profile byte cap enforced by the provider, when explicitly reported.
+    pub icc_cap_bytes: Option<u32>,
 }
 
 impl Default for ColorInfo {
@@ -168,6 +170,7 @@ impl Default for ColorInfo {
             bit_depth: 8,
             cicp: None,
             icc_oversized: false,
+            icc_cap_bytes: None,
         }
     }
 }

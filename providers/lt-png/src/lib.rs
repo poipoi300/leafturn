@@ -86,16 +86,17 @@ impl FormatProvider for PngProvider {
             return Err(ProviderError::Unsupported);
         }
         let (description, pixel_aspect) = {
-            let (reader, skipped_iccp) = if self.reader {
-                match bounded_reader(&*source, None, true, false) {
-                    Ok(reader) => (reader, false),
-                    Err(ProviderError::LimitExceeded(Limit::Memory)) => {
-                        (bounded_reader(&*source, None, true, true)?, true)
-                    }
-                    Err(error) => return Err(error),
-                }
+            let icc_cap = if self.reader {
+                READER_MAX_ICC_PROFILE_BYTES
             } else {
-                (bounded_reader(&*source, None, false, false)?, false)
+                MAX_ICC_PROFILE_BYTES
+            };
+            let (reader, skipped_iccp) = match bounded_reader(&*source, None, self.reader, false) {
+                Ok(reader) => (reader, false),
+                Err(ProviderError::LimitExceeded(Limit::Memory)) => {
+                    (bounded_reader(&*source, None, self.reader, true)?, true)
+                }
+                Err(error) => return Err(error),
             };
             let info = reader.info();
             let alpha = if info.color_type.samples() == 4
@@ -110,11 +111,6 @@ impl FormatProvider for PngProvider {
                 // Density is pixels per unit, the reciprocal of pixel size.
                 Some((density.yppu.try_into().ok()?, density.xppu.try_into().ok()?))
             });
-            let icc_cap = if self.reader {
-                READER_MAX_ICC_PROFILE_BYTES
-            } else {
-                MAX_ICC_PROFILE_BYTES
-            };
             let (icc_profile, icc_oversized) = if skipped_iccp {
                 (None, true)
             } else if let Some(profile) = info.icc_profile.as_ref() {
@@ -123,7 +119,7 @@ impl FormatProvider for PngProvider {
                 } else {
                     (Some(profile.to_vec()), false)
                 }
-            } else if self.reader && has_iccp_chunk_before_idat(&*source) {
+            } else if has_iccp_chunk_before_idat(&*source) {
                 // `png` silently drops an `iCCP` chunk when bounded inflation
                 // exceeds `Limits::bytes`; record the cap hit for diagnostics.
                 (None, true)
@@ -151,6 +147,7 @@ impl FormatProvider for PngProvider {
                 bit_depth: info.bit_depth as u8,
                 cicp,
                 icc_oversized,
+                icc_cap_bytes: Some(u32::try_from(icc_cap).expect("ICC cap fits u32")),
             };
             (
                 Description {
@@ -243,12 +240,20 @@ fn bounded_reader(
     ignore_iccp: bool,
 ) -> Result<png::Reader<SourceReader<'_>>, ProviderError> {
     let mut decoder = decoder(source);
+    // Bound parser metadata inflation before reading chunks on BOTH reader and
+    // default paths; headroom covers palette/chunk scratch so profiles right at
+    // the exact byte cap still fit.
+    const PARSER_HEADROOM: usize = 64 << 10;
+    let icc_cap = if reader {
+        READER_MAX_ICC_PROFILE_BYTES
+    } else {
+        MAX_ICC_PROFILE_BYTES
+    };
+    decoder.set_limits(png::Limits {
+        bytes: icc_cap + PARSER_HEADROOM,
+    });
+    decoder.set_ignore_iccp_chunk(ignore_iccp);
     if reader {
-        // Enforce the reader's parser allowance before reading metadata.
-        decoder.set_limits(png::Limits {
-            bytes: READER_MAX_ICC_PROFILE_BYTES,
-        });
-        decoder.set_ignore_iccp_chunk(ignore_iccp);
         decoder.set_ignore_text_chunk(true);
     }
     let header = decoder.read_header_info().map_err(map_error)?;
@@ -327,12 +332,7 @@ impl Session for PngSession {
             request.target,
             MAX_RGBA_PIXELS * 4,
         )?;
-        let mut reader = bounded_reader(
-            &*self.source,
-            Some((width, height)),
-            self.reader,
-            self.reader,
-        )?;
+        let mut reader = bounded_reader(&*self.source, Some((width, height)), self.reader, true)?;
         let (color, depth) = reader.output_color_type();
         let samples = match (color, depth) {
             (ColorType::Rgba, BitDepth::Eight) => 4,

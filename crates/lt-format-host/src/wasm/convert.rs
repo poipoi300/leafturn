@@ -94,12 +94,14 @@ fn color_info(value: wit::ColorInfo) -> api::ColorInfo {
         bit_depth,
         cicp: tag,
         icc_oversized,
+        icc_cap_bytes,
     } = value;
     api::ColorInfo {
         model: color_model(model),
         bit_depth,
         cicp: tag.map(cicp),
         icc_oversized,
+        icc_cap_bytes,
     }
 }
 
@@ -430,6 +432,7 @@ mod tests {
                     full_range: true,
                 }),
                 icc_oversized: true,
+                icc_cap_bytes: Some(1 << 20),
             },
             modes: wit::DecodeModes::SCALED,
             peak_working_set: 8,
@@ -466,6 +469,7 @@ mod tests {
                 bit_depth: 10,
                 cicp: Some(api::Cicp::DISPLAY_P3),
                 icc_oversized: true,
+                icc_cap_bytes: Some(1 << 20),
             }
         );
         let info = info(wit::ProviderInfo {

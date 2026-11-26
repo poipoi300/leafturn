@@ -6,7 +6,8 @@ use std::io::Cursor;
 
 use lt_format_api::{
     AlphaMode, ByteSource, Cicp, ColorInfo, ColorModel, DecodeRequest, DecodeTarget,
-    FormatProvider, FrameBuf, MAX_ICC_PROFILE_BYTES, OutputContract, PixelFormat, ReadError,
+    FormatProvider, FrameBuf, MAX_ICC_PROFILE_BYTES, OutputContract, PixelFormat,
+    READER_MAX_ICC_PROFILE_BYTES, ReadError,
 };
 use lt_image::ImageProvider;
 use lt_png::PngProvider;
@@ -318,6 +319,7 @@ fn srgb_and_grayscale_icc_profiles_convert_accurately() {
             bit_depth: 8,
             cicp: None,
             icc_oversized: false,
+            icc_cap_bytes: None,
         },
         alpha: AlphaMode::Opaque,
         icc_profile: Some(&linear_gray_icc),
@@ -580,6 +582,49 @@ fn hostile_corrupt_oversized_and_mismatched_icc_profiles_fail_safe_with_diagnost
     let rows = oversized.diagnostics().summary_rows();
     assert!(rows.iter().any(|(k, _)| *k == "Presentation"));
     assert!(rows.iter().any(|(k, _)| *k == "Transform"));
+
+    // 5. Oversized ICC warning reports the active cap (1 MiB reader vs 2 MiB default)
+    let reader_png = encode_png_with_tags(
+        1,
+        1,
+        png::ColorType::Rgba,
+        &[10, 20, 30, 255],
+        Some(vec![0u8; READER_MAX_ICC_PROFILE_BYTES + 1024]),
+        None,
+    );
+    let mut reader_session = PngProvider::reader()
+        .open(Box::new(MemorySource(reader_png)))
+        .unwrap();
+    let reader_desc = reader_session.describe().unwrap();
+    let reader_pipeline = ColorPipeline::sdr_srgb(ColorMetadata::from_description(&reader_desc));
+    assert_eq!(
+        reader_pipeline.diagnostics().warnings,
+        vec![ColorWarning::OversizedIccProfile {
+            bytes: None,
+            max_bytes: READER_MAX_ICC_PROFILE_BYTES,
+        }]
+    );
+
+    let default_png = encode_png_with_tags(
+        1,
+        1,
+        png::ColorType::Rgba,
+        &[10, 20, 30, 255],
+        Some(vec![0u8; MAX_ICC_PROFILE_BYTES + 1024]),
+        None,
+    );
+    let mut default_session = PngProvider::default()
+        .open(Box::new(MemorySource(default_png)))
+        .unwrap();
+    let default_desc = default_session.describe().unwrap();
+    let default_pipeline = ColorPipeline::sdr_srgb(ColorMetadata::from_description(&default_desc));
+    assert_eq!(
+        default_pipeline.diagnostics().warnings,
+        vec![ColorWarning::OversizedIccProfile {
+            bytes: None,
+            max_bytes: MAX_ICC_PROFILE_BYTES,
+        }]
+    );
 }
 
 #[test]

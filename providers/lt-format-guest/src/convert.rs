@@ -94,12 +94,14 @@ fn color_info_into(value: api::ColorInfo) -> wit::ColorInfo {
         bit_depth,
         cicp,
         icc_oversized,
+        icc_cap_bytes,
     } = value;
     wit::ColorInfo {
         model: color_model_into(model),
         bit_depth,
         cicp: cicp.map(cicp_into),
         icc_oversized,
+        icc_cap_bytes,
     }
 }
 
@@ -388,6 +390,7 @@ mod tests {
                 bit_depth: 16,
                 cicp: Some(api::Cicp::SRGB),
                 icc_oversized: false,
+                icc_cap_bytes: Some(1 << 20),
             },
             modes: api::DecodeModes {
                 full: true,

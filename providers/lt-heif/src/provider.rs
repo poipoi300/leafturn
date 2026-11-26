@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use libheif_rs::{
     ColorPrimaries, ColorProfileNCLX, ColorSpace, FileTypeResult, HeifContext, HeifError,
-    HeifErrorCode, LibHeif, MatrixCoefficients, Reader, ReaderGrowStatus, RgbChroma,
-    TransferCharacteristics, check_file_type,
+    HeifErrorCode, LibHeif, Reader, ReaderGrowStatus, RgbChroma, TransferCharacteristics,
+    check_file_type,
 };
 use lt_format_api::{
     AccessClass, AlphaMode, ByteSource, Cicp, ColorInfo, ColorModel, DecodeModes, DecodeRequest,
@@ -52,10 +52,15 @@ impl Default for HeifProvider {
 }
 
 /// libheif's reader callbacks over bounded `read_at` calls.
+///
+/// Any oversized `colr` box (`rICC`/`prof`) found during the pre-scan has its
+/// 4-byte box type masked to `free` on the fly so libheif skips its payload
+/// via `seek` without allocating multi-megabyte C++ or Rust buffers.
 struct SourceReader {
     source: Box<dyn ByteSource>,
     position: u64,
     len: u64,
+    masked_colr_offsets: Vec<u64>,
 }
 
 impl Reader for SourceReader {
@@ -64,6 +69,7 @@ impl Reader for SourceReader {
     }
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let start = self.position;
         let mut filled = 0;
         while filled < buf.len() {
             let end = buf.len().min(filled + MAX_READ_BYTES as usize);
@@ -76,6 +82,19 @@ impl Reader for SourceReader {
             }
             filled += read;
             self.position += read as u64;
+        }
+        let read_end = start.saturating_add(filled as u64);
+        for &offset in &self.masked_colr_offsets {
+            let mask_end = offset.saturating_add(4);
+            let overlap_start = start.max(offset);
+            let overlap_end = read_end.min(mask_end);
+            if overlap_start < overlap_end {
+                for pos in overlap_start..overlap_end {
+                    let buf_idx = usize::try_from(pos - start).expect("bounded read buffer");
+                    let mask_idx = usize::try_from(pos - offset).expect("4-byte mask");
+                    buf[buf_idx] = b"free"[mask_idx];
+                }
+            }
         }
         Ok(filled)
     }
@@ -94,7 +113,243 @@ impl Reader for SourceReader {
     }
 }
 
-fn nclx_to_cicp(nclx: &ColorProfileNCLX) -> Cicp {
+struct IccScan {
+    /// Offsets of the 4-byte `colr` box type for every `rICC`/`prof` box whose
+    /// payload exceeds the cap.
+    oversized_colr_type_offsets: Vec<u64>,
+    /// True when the primary item's ICC profile exceeded the cap (or when an
+    /// oversized `rICC`/`prof` box exists and primary-item mapping is absent).
+    primary_icc_oversized: bool,
+}
+
+fn read_exact_at(source: &dyn ByteSource, mut offset: u64, buf: &mut [u8]) -> Option<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let read = source.read_at(offset, &mut buf[filled..]).ok()?;
+        if read == 0 {
+            return None;
+        }
+        filled += read;
+        offset = offset.checked_add(read as u64)?;
+    }
+    Some(())
+}
+
+/// Bounded ISOBMFF box header walk (`meta -> iprp -> ipco/ipma` + `pitm`) that
+/// inspects `colr` (`rICC`/`prof`) payload lengths before libheif allocates
+/// them. Reads only box headers and tiny property-association tables.
+fn scan_oversized_icc_boxes(source: &dyn ByteSource, len: u64, cap: usize) -> IccScan {
+    const MAX_BOXES: usize = 256;
+    const MAX_IPMA_BYTES: usize = 64 << 10;
+
+    let mut scan = IccScan {
+        oversized_colr_type_offsets: Vec::new(),
+        primary_icc_oversized: false,
+    };
+    let cap_u64 = cap as u64;
+    let mut visited = 0usize;
+
+    let read_box_header = |pos: u64, end: u64| -> Option<([u8; 4], u64, u64)> {
+        if pos.checked_add(8)? > end {
+            return None;
+        }
+        let mut hdr = [0u8; 8];
+        read_exact_at(source, pos, &mut hdr)?;
+        let size32 = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (hdr_len, box_end) = match size32 {
+            0 => (8u64, end),
+            1 => {
+                if pos.checked_add(16)? > end {
+                    return None;
+                }
+                let mut ext = [0u8; 8];
+                read_exact_at(source, pos + 8, &mut ext)?;
+                let size64 = u64::from_be_bytes(ext);
+                if size64 < 16 {
+                    return None;
+                }
+                (16u64, pos.checked_add(size64)?)
+            }
+            n if n >= 8 => (8u64, pos.checked_add(n)?),
+            _ => return None,
+        };
+        (box_end <= end && box_end >= pos + hdr_len).then_some((kind, hdr_len, box_end))
+    };
+
+    let mut primary_item: Option<u32> = None;
+    let mut oversized_props: Vec<u16> = Vec::new();
+    let mut ipma_spans: Vec<(u64, u64)> = Vec::new();
+
+    let mut pos = 0u64;
+    while pos < len && visited < MAX_BOXES {
+        visited += 1;
+        let Some((kind, hdr_len, box_end)) = read_box_header(pos, len) else {
+            break;
+        };
+        if &kind == b"meta" {
+            let mut mpos = pos.saturating_add(hdr_len).saturating_add(4);
+            while mpos < box_end && visited < MAX_BOXES {
+                visited += 1;
+                let Some((mkind, mhdr, mend)) = read_box_header(mpos, box_end) else {
+                    break;
+                };
+                if &mkind == b"pitm" {
+                    let payload_start = mpos + mhdr;
+                    let payload_len = mend - payload_start;
+                    if payload_len >= 6 {
+                        let mut buf = [0u8; 8];
+                        let want = usize::try_from(payload_len.min(8)).unwrap_or(6);
+                        if read_exact_at(source, payload_start, &mut buf[..want]).is_some() {
+                            primary_item = if buf[0] == 0 {
+                                Some(u32::from(u16::from_be_bytes([buf[4], buf[5]])))
+                            } else if want >= 8 {
+                                Some(u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]))
+                            } else {
+                                None
+                            };
+                        }
+                    }
+                } else if &mkind == b"iprp" {
+                    let mut rpos = mpos + mhdr;
+                    while rpos < mend && visited < MAX_BOXES {
+                        visited += 1;
+                        let Some((rkind, rhdr, rend)) = read_box_header(rpos, mend) else {
+                            break;
+                        };
+                        if &rkind == b"ipco" {
+                            let mut cpos = rpos + rhdr;
+                            let mut prop_index: u16 = 0;
+                            while cpos < rend && visited < MAX_BOXES {
+                                visited += 1;
+                                let Some((ckind, chdr, cend)) = read_box_header(cpos, rend) else {
+                                    break;
+                                };
+                                prop_index = prop_index.saturating_add(1);
+                                if &ckind == b"colr" {
+                                    let payload_start = cpos + chdr;
+                                    if cend.saturating_sub(payload_start) >= 4 {
+                                        let mut ctype = [0u8; 4];
+                                        if read_exact_at(source, payload_start, &mut ctype)
+                                            .is_some()
+                                            && (&ctype == b"rICC" || &ctype == b"prof")
+                                        {
+                                            let icc_len = cend - payload_start - 4;
+                                            if icc_len > cap_u64 {
+                                                scan.oversized_colr_type_offsets.push(cpos + 4);
+                                                oversized_props.push(prop_index);
+                                            }
+                                        }
+                                    }
+                                }
+                                cpos = cend;
+                            }
+                        } else if &rkind == b"ipma" {
+                            let start = rpos + rhdr;
+                            if rend.saturating_sub(start) <= MAX_IPMA_BYTES as u64 {
+                                ipma_spans.push((start, rend));
+                            }
+                        }
+                        rpos = rend;
+                    }
+                }
+                mpos = mend;
+            }
+        }
+        pos = box_end;
+    }
+
+    if oversized_props.is_empty() {
+        return scan;
+    }
+
+    if let Some(primary) = primary_item
+        && !ipma_spans.is_empty()
+    {
+        let mut saw_primary = false;
+        for (start, end) in ipma_spans {
+            let Ok(byte_len) = usize::try_from(end - start) else {
+                continue;
+            };
+            let mut data = vec![0u8; byte_len];
+            if read_exact_at(source, start, &mut data).is_none() || data.len() < 8 {
+                continue;
+            }
+            let version = data[0];
+            let long_prop = (data[3] & 1) != 0;
+            let entry_count = u32::from_be_bytes([data[4], data[5], data[6], data[7]]).min(4096);
+            let mut cur = 8usize;
+            for _ in 0..entry_count {
+                let item_id = if version < 1 {
+                    if cur + 2 > data.len() {
+                        break;
+                    }
+                    let id = u32::from(u16::from_be_bytes([data[cur], data[cur + 1]]));
+                    cur += 2;
+                    id
+                } else {
+                    if cur + 4 > data.len() {
+                        break;
+                    }
+                    let id = u32::from_be_bytes([
+                        data[cur],
+                        data[cur + 1],
+                        data[cur + 2],
+                        data[cur + 3],
+                    ]);
+                    cur += 4;
+                    id
+                };
+                if cur >= data.len() {
+                    break;
+                }
+                let assoc_count = usize::from(data[cur]);
+                cur += 1;
+                if item_id == primary {
+                    saw_primary = true;
+                }
+                for _ in 0..assoc_count {
+                    let prop = if long_prop {
+                        if cur + 2 > data.len() {
+                            break;
+                        }
+                        let raw = u16::from_be_bytes([data[cur], data[cur + 1]]);
+                        cur += 2;
+                        raw & 0x7fff
+                    } else {
+                        if cur >= data.len() {
+                            break;
+                        }
+                        let raw = u16::from(data[cur]);
+                        cur += 1;
+                        raw & 0x7f
+                    };
+                    if item_id == primary && oversized_props.contains(&prop) {
+                        scan.primary_icc_oversized = true;
+                    }
+                }
+            }
+        }
+        if !saw_primary {
+            scan.primary_icc_oversized = true;
+        }
+    } else {
+        scan.primary_icc_oversized = true;
+    }
+
+    scan
+}
+
+/// Converts a handle's NCLX tag into the CICP metadata of the decoded RGBA8
+/// pixels produced by [`HeifSession::decode`].
+///
+/// `libheif` (`v1_17`–`v1_23`) decodes YCbCr into full-range RGB using the
+/// source NCLX `matrix_coefficients` and `full_range_flag`, while leaving
+/// `color_primaries` and `transfer_characteristics` unconverted. Reporting
+/// `matrix = 0` (Identity) and `full_range = true` ensures downstream
+/// colour management applies primaries and transfer exactly once without
+/// repeating narrow-range expansion.
+fn nclx_to_decoded_rgb_cicp(nclx: &ColorProfileNCLX) -> Cicp {
     let primaries = match nclx.color_primaries() {
         ColorPrimaries::Unknown => 2,
         other => u8::try_from(other as u32).unwrap_or(2),
@@ -103,15 +358,11 @@ fn nclx_to_cicp(nclx: &ColorProfileNCLX) -> Cicp {
         TransferCharacteristics::Unknown => 2,
         other => u8::try_from(other as u32).unwrap_or(2),
     };
-    let matrix = match nclx.matrix_coefficients() {
-        MatrixCoefficients::Unknown => 2,
-        other => u8::try_from(other as u32).unwrap_or(2),
-    };
     Cicp {
         primaries,
         transfer,
-        matrix,
-        full_range: nclx.full_range_flag() != 0,
+        matrix: 0,
+        full_range: true,
     }
 }
 
@@ -151,10 +402,12 @@ impl FormatProvider for HeifProvider {
 
     fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
         let len = source.len().ok_or(ProviderError::Unsupported)?;
+        let icc_scan = scan_oversized_icc_boxes(&*source, len, MAX_ICC_PROFILE_BYTES);
         let reader = SourceReader {
             source,
             position: 0,
             len,
+            masked_colr_offsets: icc_scan.oversized_colr_type_offsets,
         };
         let context =
             HeifContext::read_from_reader(Box::new(reader)).map_err(|error| map_error(&error))?;
@@ -167,12 +420,18 @@ impl FormatProvider for HeifProvider {
             (true, true) => AlphaMode::Premultiplied,
         };
         let (width, height) = (handle.width(), handle.height());
-        let (icc_profile, icc_oversized) = match handle.color_profile_raw() {
-            Some(profile) if profile.data.len() > MAX_ICC_PROFILE_BYTES => (None, true),
-            Some(profile) => (Some(profile.data), false),
-            None => (None, false),
+        let (icc_profile, icc_oversized) = if icc_scan.primary_icc_oversized {
+            (None, true)
+        } else {
+            match handle.color_profile_raw() {
+                Some(profile) if profile.data.len() > MAX_ICC_PROFILE_BYTES => (None, true),
+                Some(profile) => (Some(profile.data), false),
+                None => (None, false),
+            }
         };
-        let cicp = handle.color_profile_nclx().map(|nclx| nclx_to_cicp(&nclx));
+        let cicp = handle
+            .color_profile_nclx()
+            .map(|nclx| nclx_to_decoded_rgb_cicp(&nclx));
         let bit_depth = handle.luma_bits_per_pixel();
         let description = Description {
             width,
@@ -188,6 +447,9 @@ impl FormatProvider for HeifProvider {
                 bit_depth,
                 cicp,
                 icc_oversized,
+                icc_cap_bytes: Some(
+                    u32::try_from(MAX_ICC_PROFILE_BYTES).expect("ICC cap fits u32"),
+                ),
             },
             modes: DecodeModes {
                 full: true,
@@ -308,6 +570,7 @@ mod tests {
             source: Box::new(Bytes(vec![5; 3 << 20])),
             position: 0,
             len: 3 << 20,
+            masked_colr_offsets: Vec::new(),
         };
         let mut buf = vec![0; (3 << 20) + 10];
         #[expect(
