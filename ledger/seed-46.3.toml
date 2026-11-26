@@ -1171,9 +1171,76 @@ tests = [
 note = "The reader MVP uses a pinned, virtualized list. The Windows selection and reveal replay remains pending."
 
 [[rules]]
+ids = ["cmd.SetPageModeOne"]
+tests = [
+    "test:lt-core::changing_page_mode_starts_at_the_lowest_visible_ordinal",
+    "test:lt-ui::book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists",
+    "test:lt-ui::page_setting_commands_change_spreads_direction_and_wide_handling_from_the_palette",
+    "test:lt-ui::page_setting_commands_run_from_default_and_rebound_shortcuts",
+]
+note = "Leafturn's `page.mode.single`. The reader sets single-page mode and starts the frame again at its first page, as NeeView's book settings do; setting the mode already shown changes nothing. Default shortcut `Ctrl+1` can be rebound in the shortcut editor, and the command palette finds it by this name and marks it while single-page mode is shown. The Windows reference replay remains pending."
+
+[[rules]]
 ids = ["cmd.SetPageModeTwo"]
-tests = ["test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action"]
-note = "Leafturn's `page.mode.facing`. The reader sets the book's page mode and starts the frame again at its first page, as NeeView's book settings do; setting the mode already shown changes nothing. The command palette finds it by this name and marks it while facing pages are shown."
+tests = [
+    "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action",
+    "test:lt-ui::book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists",
+    "test:lt-ui::page_setting_commands_change_spreads_direction_and_wide_handling_from_the_palette",
+    "test:lt-ui::page_setting_commands_run_from_default_and_rebound_shortcuts",
+]
+note = "Leafturn's `page.mode.facing`. The reader sets the book's page mode and starts the frame again at its first page, as NeeView's book settings do; setting the mode already shown changes nothing. Default shortcut `Ctrl+2` runs it, and the command palette finds it by this name and marks it while facing pages are shown. The Windows reference replay remains pending."
+
+[[rules]]
+ids = ["cmd.ToggleBookReadOrder"]
+tests = [
+    "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
+    "test:lt-ui::book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists",
+    "test:lt-ui::page_setting_commands_change_spreads_direction_and_wide_handling_from_the_palette",
+    "test:lt-ui::page_setting_commands_run_from_default_and_rebound_shortcuts",
+]
+note = "Leafturn's `reading.order.toggle`. Flips the open book between right-to-left and left-to-right, restarts the frame so facing spreads reverse physical sides and divided pages start on the new leading half, and updates directional page turns. Upstream binds no key and neither does Leafturn; the shortcut editor can bind one and the command palette finds and runs it by this name. The Windows reference replay remains pending."
+
+[[rules]]
+ids = ["cmd.SetBookReadOrderRight"]
+tests = [
+    "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
+    "test:lt-ui::book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists",
+    "test:lt-ui::page_setting_commands_change_spreads_direction_and_wide_handling_from_the_palette",
+    "test:lt-ui::page_setting_commands_run_from_default_and_rebound_shortcuts",
+]
+note = "Resolves to Leafturn's `reading.order.set` with `RightToLeft`. Sets right-to-left reading order and restarts the frame when changed; setting the active order changes nothing. The command palette finds it by this name, pre-fills `Right to left` in the value prompt, and runs it; the shortcut editor binds its own slot (`SetBookReadOrderRight`) directly without prompting. The Windows reference replay remains pending."
+
+[[rules]]
+ids = ["cmd.SetBookReadOrderLeft"]
+tests = [
+    "test:lt-core::even_spreads_reverse_physical_sides_without_changing_book_order",
+    "test:lt-ui::palette_finds_commands_by_alias_and_executes_a_typed_action",
+    "test:lt-ui::page_setting_commands_change_spreads_direction_and_wide_handling_from_the_palette",
+    "test:lt-ui::page_setting_commands_run_from_default_and_rebound_shortcuts",
+]
+note = "Resolves to Leafturn's `reading.order.set` with `LeftToRight`. Sets left-to-right reading order and restarts the frame when changed; setting the active order changes nothing. The command palette finds it by this name, pre-fills `Left to right` in the value prompt, and runs it; the shortcut editor binds its own slot (`SetBookReadOrderLeft`) directly without prompting. The Windows reference replay remains pending."
+
+[[rules]]
+ids = ["cmd.ToggleIsSupportedDividePage"]
+tests = [
+    "test:lt-core::divided_pages_keep_two_halves_and_backtracking_visits_them_in_reverse",
+    "test:lt-command::wide_and_divide_page_commands_require_their_page_mode",
+    "test:lt-ui::book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists",
+    "test:lt-ui::page_setting_commands_change_spreads_direction_and_wide_handling_from_the_palette",
+    "test:lt-ui::page_setting_commands_run_from_default_and_rebound_shortcuts",
+]
+note = "Leafturn's `page.divide.toggle`, taking the `Toggle` parameter (toggle, on, off). Enables or disables splitting landscape pages into halves in single-page mode, restarting the frame when changed and reporting the flag as its checked state. Available only in single-page mode (`RequiresSinglePage` otherwise, matching NeeView's `CanPageModeSubSetting(SinglePage)`), with no default key; the shortcut editor can bind one and the command palette finds and runs it by this name. The Windows reference replay remains pending."
+
+[[rules]]
+ids = ["cmd.ToggleIsSupportedWidePage"]
+tests = [
+    "test:lt-core::a_wide_insert_breaks_pairing_only_when_wide_pages_count_as_two",
+    "test:lt-command::wide_and_divide_page_commands_require_their_page_mode",
+    "test:lt-ui::book_commands_change_the_layout_once_and_the_reader_owns_what_it_lists",
+    "test:lt-ui::page_setting_commands_change_spreads_direction_and_wide_handling_from_the_palette",
+    "test:lt-ui::page_setting_commands_run_from_default_and_rebound_shortcuts",
+]
+note = "Leafturn's `page.wide.toggle`, taking the `Toggle` parameter (toggle, on, off). Enables or disables treating landscape pages as two pages in facing mode, restarting the frame so wide pages stand alone or pair with a neighbour, and reporting the flag as its checked state. Available only in facing-page mode (`RequiresFacingPages` otherwise, matching NeeView's `CanPageSizeSubSetting(2)`), with no default key; the shortcut editor can bind one and the command palette finds and runs it by this name. The Windows reference replay remains pending."
 
 [[rules]]
 ids = ["cmd.JumpPage"]
