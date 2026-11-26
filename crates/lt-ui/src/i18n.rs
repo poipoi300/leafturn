@@ -1,12 +1,16 @@
 //! The interface language as views use it.
 //!
 //! Views read the active language from `lt_i18n` every time they render, so
-//! [`set_ui_language`] relabels the toolbar, panels, palette and settings of
-//! every window on the next frame. [`mirror_row`] lays a row out from the
-//! right for a right-to-left interface; a book's reading order never enters
-//! into it.
+//! [`set_ui_language`] relabels the toolbar, panels, palette and the
+//! settings button of every window on the next frame. Settings search
+//! already matches names in both languages, but the settings window itself
+//! keeps its English labels until it reads them through
+//! `Setting::localized_label` and its siblings, which waits on the open
+//! settings-window changes. [`mirror_row`] lays a row out from the right for
+//! a right-to-left interface; a book's reading order never enters into it.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use gpui_kit::{App, SharedString, Styled};
 use lt_command::CommandSpec;
@@ -74,25 +78,109 @@ pub const LIGHT_THEME: Text = Text::neeview("Light theme", "ThemeType.Light");
 /// The dark theme choice.
 pub const DARK_THEME: Text = Text::neeview("Dark theme", "ThemeType.Dark");
 
+/// A command's names in one language, built once per language.
+struct CommandNames {
+    /// The title the palette shows.
+    title: &'static str,
+    /// NeeView's display name for the command it is one to one, when the
+    /// language has one.
+    upstream: Option<&'static str>,
+    /// NeeView's display names for the commands that fix an argument
+    /// (`CancelFullScreen` is "Full screen OFF"), by NeeView command name,
+    /// where the language has them.
+    fixed: Box<[(&'static str, &'static str)]>,
+}
+
+/// Every command's names in `language`, indexed by [`lt_command::CommandId`].
+fn command_names(language: Language) -> &'static [CommandNames] {
+    static BUILT: [OnceLock<Box<[CommandNames]>>; Language::ALL.len()] =
+        [const { OnceLock::new() }; Language::ALL.len()];
+    let slot = Language::ALL
+        .iter()
+        .position(|candidate| *candidate == language)
+        .expect("every language is listed");
+    BUILT[slot].get_or_init(|| {
+        let localizer = Localizer::shared(language);
+        // NeeView's text for a key, when this language has its own.
+        let shown = |key: &str| -> Option<&'static str> {
+            localizer
+                .translates(key)
+                .then(|| localizer.neeview(key, &[]))
+                .flatten()
+                .map(|text| &*Box::leak(text.into_boxed_str()))
+        };
+        let commands = lt_command::CommandId::all();
+        let names: Box<[CommandNames]> = commands
+            .iter()
+            .map(|spec| {
+                let upstream = spec.upstream_title_key().and_then(|key| shown(&key));
+                let fixed = spec
+                    .legacy
+                    .iter()
+                    .filter(|binding| binding.argument.is_some())
+                    .filter_map(|binding| {
+                        shown(&format!("{}Command", binding.name))
+                            .map(|display| (binding.name, display))
+                    })
+                    .collect();
+                CommandNames {
+                    title: if language == Language::English {
+                        spec.title
+                    } else {
+                        upstream.unwrap_or(spec.title)
+                    },
+                    upstream,
+                    fixed,
+                }
+            })
+            .collect();
+        assert!(
+            commands
+                .iter()
+                .enumerate()
+                .all(|(index, spec)| spec.id as usize == index),
+            "the roster lists commands in ID order"
+        );
+        names
+    })
+}
+
 /// A command's title in the interface language.
 #[must_use]
-pub fn command_title(spec: &CommandSpec) -> Cow<'static, str> {
+pub fn command_title(spec: &CommandSpec) -> &'static str {
     command_title_in(spec, lt_i18n::ui())
 }
 
 /// A command's title in `localizer`'s language: NeeView's name for the same
 /// command where the language translates it, else Leafturn's English title.
 #[must_use]
-pub fn command_title_in(spec: &CommandSpec, localizer: &Localizer) -> Cow<'static, str> {
-    localizer.translate(spec.title, spec.upstream_title_key().as_deref())
+pub fn command_title_in(spec: &CommandSpec, localizer: &Localizer) -> &'static str {
+    command_names(localizer.language())[spec.id as usize].title
 }
 
 /// NeeView's English display name for the command (`Exit application` for
 /// `app.close`), so a NeeView user's habits find it in any language. `None`
 /// for a command NeeView has no one-to-one counterpart for.
 #[must_use]
-pub fn neeview_title(spec: &CommandSpec) -> Option<String> {
-    Localizer::shared(Language::English).neeview(&spec.upstream_title_key()?, &[])
+pub fn neeview_title(spec: &CommandSpec) -> Option<&'static str> {
+    command_names(Language::English)[spec.id as usize].upstream
+}
+
+/// NeeView's display names for the commands that fix one of `spec`'s
+/// arguments, with the NeeView command each names: English first, then the
+/// interface language's where it has its own.
+pub fn neeview_fixed_names(
+    spec: &CommandSpec,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let english = command_names(Language::English)[spec.id as usize]
+        .fixed
+        .iter();
+    let language = lt_i18n::ui_language();
+    let own = (language != Language::English)
+        .then(|| command_names(language)[spec.id as usize].fixed.iter())
+        .into_iter()
+        .flatten();
+    english.chain(own).copied()
 }
 
 /// The interface language.
@@ -170,7 +258,7 @@ mod tests {
                     assert_eq!(title, spec.title, "{language:?} {}", spec.id);
                 } else {
                     assert_eq!(
-                        Some(title.into_owned()),
+                        Some(title.to_owned()),
                         localizer.neeview(&spec.upstream_title_key().unwrap(), &[]),
                         "{language:?} {}",
                         spec.id
@@ -179,9 +267,15 @@ mod tests {
             }
         }
         assert_eq!(
-            neeview_title(CommandId::from_dotted("app.close").unwrap().spec()).as_deref(),
+            neeview_title(CommandId::from_dotted("app.close").unwrap().spec()),
             Some("Exit application")
         );
+        let fullscreen = CommandId::from_dotted("window.fullscreen").unwrap().spec();
+        assert!(
+            neeview_fixed_names(fullscreen)
+                .any(|name| name == ("CancelFullScreen", "Full screen OFF"))
+        );
+        assert_eq!(neeview_fixed_names(CommandId::NextPage.spec()).count(), 0);
         assert_eq!(neeview_title(CommandId::CommandPalette.spec()), None);
     }
 

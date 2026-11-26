@@ -58,3 +58,25 @@ fn search_finds_settings_by_any_name_in_any_language() {
     assert!(std::ptr::eq(catalog::all(), catalogue));
     assert_eq!(rotate.localized_label(), "Rotation centre");
 }
+
+#[test]
+fn neeview_labels_are_exact_names_in_any_case_and_language() {
+    // NeeView's English label names its setting exactly, so it ranks first
+    // ahead of a setting it only partly matches.
+    let auto_rotate = catalog::find("View.AutoRotatePolicy").unwrap();
+    assert!(auto_rotate.named_by("Auto rotate policy"));
+    assert_eq!(paths("Auto rotate policy")[0], "View.AutoRotatePolicy");
+
+    set_ui_language(Language::Russian);
+    let rotate = catalog::find("View.RotateCenter").unwrap();
+    // Case is ignored beyond ASCII, for NeeView's label in the language.
+    for name in ["Центр вращения", "центр вращения", "ЦЕНТР ВРАЩЕНИЯ"]
+    {
+        assert!(rotate.named_by(name), "{name}");
+    }
+    assert!(rotate.named_by("center of rotation"));
+    assert!(!rotate.named_by("центр"));
+    assert_eq!(paths("центр вращения")[0], "View.RotateCenter");
+    assert_eq!(paths("политика автоповорота")[0], "View.AutoRotatePolicy");
+    set_ui_language(Language::English);
+}

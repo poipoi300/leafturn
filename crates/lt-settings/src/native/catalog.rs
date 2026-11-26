@@ -297,20 +297,26 @@ impl Setting {
         terms.peek().is_some() && terms.all(|term| text.contains(&term.to_lowercase()))
     }
 
-    /// Whether `query` names this setting exactly, by its English or
-    /// interface-language label or either path.
+    /// Whether `query` names this setting exactly, ignoring case: by its
+    /// English or interface-language label, NeeView's label in English or
+    /// the interface language, or either path.
     #[must_use]
     pub fn named_by(&self, query: &str) -> bool {
-        let query = query.trim();
-        [
-            Some(self.label),
-            Some(self.localized_label()),
-            Some(self.path),
-            self.neeview,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|name| name.eq_ignore_ascii_case(query))
+        let query = query.trim().to_lowercase();
+        let neeview_labels = self.upstream_label_key().map_or_else(Vec::new, |key| {
+            [
+                lt_i18n::Localizer::shared(lt_i18n::Language::English),
+                lt_i18n::ui(),
+            ]
+            .into_iter()
+            .filter_map(|localizer| localizer.neeview(&key, &[]))
+            .collect()
+        });
+        [self.label, self.localized_label(), self.path]
+            .into_iter()
+            .chain(self.neeview)
+            .chain(neeview_labels.iter().map(String::as_str))
+            .any(|name| name.to_lowercase() == query)
     }
 }
 

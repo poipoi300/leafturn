@@ -131,3 +131,47 @@ fn switching_language_relabels_the_open_reader_and_direction_mirrors_only_the_ch
         "Settings"
     );
 }
+
+// The interface language is process-wide: this relies on nextest running
+// each test in its own process.
+#[test]
+fn an_open_palette_follows_a_language_switch() {
+    let mut app = TestApp::new();
+    let mut window = open(&mut app);
+    window.simulate_keystroke("ctrl-shift-p");
+    window.simulate_input("次のページ");
+    window.draw();
+    assert_eq!(
+        window.read(|view, _| view.palette_heading()),
+        Some("Command palette")
+    );
+    let first = |window: &TestAppWindow<ReaderView>| {
+        window.read(|view, _| view.palette_rows().0.first().map(|row| row.id))
+    };
+    assert_ne!(first(&window), Some(CommandId::NextPage));
+
+    // The typed query ranks again by the Japanese names on the next frame.
+    window.update(|_, _, cx| assert!(i18n::set_ui_language(Language::Japanese, cx)));
+    window.draw();
+    assert_eq!(first(&window), Some(CommandId::NextPage));
+
+    // A command's value prompt is headed by its Japanese title.
+    window.simulate_keystroke("escape");
+    let jump = first_row(&mut window, "JumpPage");
+    assert_eq!(jump.id, CommandId::JumpPage);
+    window.simulate_keystroke("enter");
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(
+            view.palette_prompt().map(|(id, ..)| id),
+            Some(CommandId::JumpPage)
+        );
+        assert_eq!(view.palette_heading(), Some("指定ページに移動"));
+    });
+    window.update(|_, _, cx| assert!(i18n::set_ui_language(Language::English, cx)));
+    window.draw();
+    assert_eq!(
+        window.read(|view, _| view.palette_heading()),
+        Some("Jump to page")
+    );
+}
