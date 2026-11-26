@@ -2,13 +2,15 @@ use std::io;
 use std::sync::Arc;
 
 use libheif_rs::{
-    ColorSpace, FileTypeResult, HeifContext, HeifError, HeifErrorCode, LibHeif, Reader,
-    ReaderGrowStatus, RgbChroma, check_file_type,
+    ColorPrimaries, ColorProfileNCLX, ColorSpace, FileTypeResult, HeifContext, HeifError,
+    HeifErrorCode, LibHeif, MatrixCoefficients, Reader, ReaderGrowStatus, RgbChroma,
+    TransferCharacteristics, check_file_type,
 };
 use lt_format_api::{
-    AccessClass, AlphaMode, ByteSource, DecodeModes, DecodeRequest, DecodeTarget, Description,
-    FormatProvider, FrameShape, FrameSink, Limit, MAX_READ_BYTES, MediaClass, PixelFormat,
-    ProbeResult, ProviderError, ProviderInfo, Region, Session,
+    AccessClass, AlphaMode, ByteSource, Cicp, ColorInfo, ColorModel, DecodeModes, DecodeRequest,
+    DecodeTarget, Description, FormatProvider, FrameShape, FrameSink, Limit, MAX_ICC_PROFILE_BYTES,
+    MAX_READ_BYTES, MediaClass, PixelFormat, ProbeResult, ProviderError, ProviderInfo, Region,
+    Session,
 };
 
 /// Bytes of output rows handed to the sink per call.
@@ -92,6 +94,27 @@ impl Reader for SourceReader {
     }
 }
 
+fn nclx_to_cicp(nclx: &ColorProfileNCLX) -> Cicp {
+    let primaries = match nclx.color_primaries() {
+        ColorPrimaries::Unknown => 2,
+        other => u8::try_from(other as u32).unwrap_or(2),
+    };
+    let transfer = match nclx.transfer_characteristics() {
+        TransferCharacteristics::Unknown => 2,
+        other => u8::try_from(other as u32).unwrap_or(2),
+    };
+    let matrix = match nclx.matrix_coefficients() {
+        MatrixCoefficients::Unknown => 2,
+        other => u8::try_from(other as u32).unwrap_or(2),
+    };
+    Cicp {
+        primaries,
+        transfer,
+        matrix,
+        full_range: nclx.full_range_flag() != 0,
+    }
+}
+
 fn map_error(error: &HeifError) -> ProviderError {
     match error.code {
         HeifErrorCode::InputDoesNotExist => ProviderError::Truncated,
@@ -144,6 +167,13 @@ impl FormatProvider for HeifProvider {
             (true, true) => AlphaMode::Premultiplied,
         };
         let (width, height) = (handle.width(), handle.height());
+        let (icc_profile, icc_oversized) = match handle.color_profile_raw() {
+            Some(profile) if profile.data.len() > MAX_ICC_PROFILE_BYTES => (None, true),
+            Some(profile) => (Some(profile.data), false),
+            None => (None, false),
+        };
+        let cicp = handle.color_profile_nclx().map(|nclx| nclx_to_cicp(&nclx));
+        let bit_depth = handle.luma_bits_per_pixel();
         let description = Description {
             width,
             height,
@@ -152,8 +182,13 @@ impl FormatProvider for HeifProvider {
             frames: Vec::new(),
             page_count: 0,
             orientation: 0,
-            icc_profile: handle.color_profile_raw().map(|profile| profile.data),
-            color: lt_format_api::ColorInfo::default(),
+            icc_profile,
+            color: ColorInfo {
+                model: ColorModel::Rgb,
+                bit_depth,
+                cicp,
+                icc_oversized,
+            },
             modes: DecodeModes {
                 full: true,
                 scaled: false,

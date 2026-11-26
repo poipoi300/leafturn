@@ -58,6 +58,10 @@ fn in_process_decode_approximates_the_lossy_source() {
     assert_eq!((frame.shape.width, frame.shape.height), (512, 512));
     let quality = psnr(&frame, &fixtures::pixels(512, 512));
     assert!(quality > 30.0, "PSNR {quality:.1} dB");
+    let mut session = provider.open(source()).unwrap();
+    let description = session.describe().unwrap();
+    assert_eq!(description.color.bit_depth, 8);
+    assert!(!description.color.icc_oversized);
 }
 
 #[test]

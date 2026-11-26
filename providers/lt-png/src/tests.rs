@@ -384,4 +384,47 @@ fn the_reader_skips_large_profiles_while_preserving_pixel_metadata() {
         complete.describe().unwrap().icc_profile.unwrap().len(),
         2 << 20
     );
+    assert!(description.color.icc_oversized);
+}
+
+#[test]
+fn reader_preserves_bounded_icc_cicp_bit_depth_and_color_model() {
+    use std::borrow::Cow;
+
+    let mut bytes = Vec::new();
+    let mut info = png::Info::with_size(2, 1);
+    info.color_type = ColorType::Rgb;
+    info.bit_depth = BitDepth::Sixteen;
+    info.icc_profile = Some(Cow::Owned(vec![7; 512]));
+    let mut writer = png::Encoder::with_info(&mut bytes, info)
+        .unwrap()
+        .write_header()
+        .unwrap();
+    writer
+        .write_chunk(png::chunk::cICP, &[12, 13, 0, 1])
+        .unwrap();
+    writer
+        .write_image_data(&[255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0])
+        .unwrap();
+    writer.finish().unwrap();
+
+    let mut session = PngProvider::reader().open(Memory::boxed(bytes)).unwrap();
+    let description = session.describe().unwrap();
+    assert_eq!(description.icc_profile.as_deref(), Some(&[7u8; 512][..]));
+    assert_eq!(
+        description.color,
+        ColorInfo {
+            model: ColorModel::Rgb,
+            bit_depth: 16,
+            cicp: Some(Cicp::DISPLAY_P3),
+            icc_oversized: false,
+        }
+    );
+
+    let gray = encode(2, 1, ColorType::Grayscale, BitDepth::Eight, &[10, 200]);
+    let mut gray_session = PngProvider::reader().open(Memory::boxed(gray)).unwrap();
+    let gray_desc = gray_session.describe().unwrap();
+    assert_eq!(gray_desc.color.model, ColorModel::Gray);
+    assert_eq!(gray_desc.color.bit_depth, 8);
+    assert_eq!(gray_desc.alpha, AlphaMode::Opaque);
 }

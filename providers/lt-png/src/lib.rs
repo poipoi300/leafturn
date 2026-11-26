@@ -7,9 +7,10 @@
 use std::io::ErrorKind;
 
 use lt_format_api::{
-    AccessClass, AlphaMode, ByteSource, DecodeModes, DecodeRequest, DecodeTarget, Description,
-    FormatProvider, FrameShape, FrameSink, Limit, MediaClass, PixelFormat, ProbeResult,
-    ProviderError, ProviderInfo, ReadError, Region, Session, SourceReader,
+    AccessClass, AlphaMode, ByteSource, Cicp, ColorInfo, ColorModel, DecodeModes, DecodeRequest,
+    DecodeTarget, Description, FormatProvider, FrameShape, FrameSink, Limit, MAX_ICC_PROFILE_BYTES,
+    MediaClass, PixelFormat, ProbeResult, ProviderError, ProviderInfo,
+    READER_MAX_ICC_PROFILE_BYTES, ReadError, Region, Session, SourceReader,
 };
 use png::{BitDepth, ColorType, Decoder, DecodingError, Transformations};
 
@@ -47,8 +48,7 @@ impl Default for PngProvider {
 }
 
 impl PngProvider {
-    /// Builds the preview reader provider. The reader uses pixel density and
-    /// alpha metadata and does not request text or an ICC transform.
+    /// Builds the reader provider with bounded metadata and ICC caps.
     #[must_use]
     pub fn reader() -> Self {
         Self {
@@ -86,7 +86,17 @@ impl FormatProvider for PngProvider {
             return Err(ProviderError::Unsupported);
         }
         let (description, pixel_aspect) = {
-            let reader = bounded_reader(&*source, None, self.reader)?;
+            let (reader, skipped_iccp) = if self.reader {
+                match bounded_reader(&*source, None, true, false) {
+                    Ok(reader) => (reader, false),
+                    Err(ProviderError::LimitExceeded(Limit::Memory)) => {
+                        (bounded_reader(&*source, None, true, true)?, true)
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                (bounded_reader(&*source, None, false, false)?, false)
+            };
             let info = reader.info();
             let alpha = if info.color_type.samples() == 4
                 || info.color_type == ColorType::GrayscaleAlpha
@@ -100,6 +110,48 @@ impl FormatProvider for PngProvider {
                 // Density is pixels per unit, the reciprocal of pixel size.
                 Some((density.yppu.try_into().ok()?, density.xppu.try_into().ok()?))
             });
+            let icc_cap = if self.reader {
+                READER_MAX_ICC_PROFILE_BYTES
+            } else {
+                MAX_ICC_PROFILE_BYTES
+            };
+            let (icc_profile, icc_oversized) = if skipped_iccp {
+                (None, true)
+            } else if let Some(profile) = info.icc_profile.as_ref() {
+                if profile.len() > icc_cap {
+                    (None, true)
+                } else {
+                    (Some(profile.to_vec()), false)
+                }
+            } else if self.reader && has_iccp_chunk_before_idat(&*source) {
+                // `png` silently drops an `iCCP` chunk when bounded inflation
+                // exceeds `Limits::bytes`; record the cap hit for diagnostics.
+                (None, true)
+            } else {
+                (None, false)
+            };
+            let cicp = info
+                .coding_independent_code_points
+                .map(|c| Cicp {
+                    primaries: c.color_primaries,
+                    transfer: c.transfer_function,
+                    matrix: c.matrix_coefficients,
+                    full_range: c.is_video_full_range_image,
+                })
+                .or_else(|| {
+                    (info.srgb.is_some() && icc_profile.is_none() && !icc_oversized)
+                        .then_some(Cicp::SRGB)
+                });
+            let model = match info.color_type {
+                ColorType::Grayscale | ColorType::GrayscaleAlpha => ColorModel::Gray,
+                _ => ColorModel::Rgb,
+            };
+            let color = ColorInfo {
+                model,
+                bit_depth: info.bit_depth as u8,
+                cicp,
+                icc_oversized,
+            };
             (
                 Description {
                     width: info.width,
@@ -109,8 +161,8 @@ impl FormatProvider for PngProvider {
                     frames: Vec::new(),
                     page_count: 0,
                     orientation: 0,
-                    icc_profile: info.icc_profile.as_ref().map(|profile| profile.to_vec()),
-                    color: lt_format_api::ColorInfo::default(),
+                    icc_profile,
+                    color,
                     modes: DecodeModes {
                         full: true,
                         scaled: false,
@@ -149,16 +201,54 @@ fn decoder(source: &dyn ByteSource) -> Decoder<SourceReader<'_>> {
     decoder
 }
 
+/// Walks PNG chunk headers prior to `IDAT` (bounded) to detect an `iCCP`
+/// chunk that the `png` crate dropped under its decompression byte limit.
+fn has_iccp_chunk_before_idat(source: &dyn ByteSource) -> bool {
+    const MAX_CHUNKS: usize = 256;
+    let mut offset = SIGNATURE.len() as u64;
+    let mut header = [0u8; 8];
+    for _ in 0..MAX_CHUNKS {
+        let Ok(read) = source.read_at(offset, &mut header) else {
+            return false;
+        };
+        if read < header.len() {
+            return false;
+        }
+        let length = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let kind = &header[4..8];
+        if kind == b"iCCP" {
+            return true;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|pos| pos.checked_add(length))
+            .and_then(|pos| pos.checked_add(4))
+        else {
+            return false;
+        };
+        offset = next;
+    }
+    false
+}
+
 fn bounded_reader(
     source: &dyn ByteSource,
     expected: Option<(u32, u32)>,
     reader: bool,
+    ignore_iccp: bool,
 ) -> Result<png::Reader<SourceReader<'_>>, ProviderError> {
     let mut decoder = decoder(source);
     if reader {
         // Enforce the reader's parser allowance before reading metadata.
-        decoder.set_limits(png::Limits { bytes: 1 << 20 });
-        decoder.set_ignore_iccp_chunk(true);
+        decoder.set_limits(png::Limits {
+            bytes: READER_MAX_ICC_PROFILE_BYTES,
+        });
+        decoder.set_ignore_iccp_chunk(ignore_iccp);
         decoder.set_ignore_text_chunk(true);
     }
     let header = decoder.read_header_info().map_err(map_error)?;
@@ -237,7 +327,7 @@ impl Session for PngSession {
             request.target,
             MAX_RGBA_PIXELS * 4,
         )?;
-        let mut reader = bounded_reader(&*self.source, Some((width, height)), self.reader)?;
+        let mut reader = bounded_reader(&*self.source, Some((width, height)), self.reader, self.reader)?;
         let (color, depth) = reader.output_color_type();
         let samples = match (color, depth) {
             (ColorType::Rgba, BitDepth::Eight) => 4,

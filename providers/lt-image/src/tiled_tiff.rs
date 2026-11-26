@@ -8,8 +8,10 @@ use std::{
 };
 
 use lt_format_api::{
-    ByteSource, DecodeModes, DecodeRequest, DecodeTarget, Description, FrameShape, FrameSink,
-    Limit, OutputContract, ProviderError, Region, RegionChunks, SampledRegionLimits, Session,
+    ByteSource, ColorInfo, ColorModel, DecodeModes, DecodeRequest, DecodeTarget, Description,
+    FrameShape, FrameSink, Limit, MAX_ICC_PROFILE_BYTES, OutputContract, PixelFormat,
+    ProviderError, READER_MAX_ICC_PROFILE_BYTES, Region, RegionChunks, SampledRegionLimits,
+    Session,
 };
 use tiff::{
     ColorType, TiffError,
@@ -49,14 +51,31 @@ impl TiledTiff {
             return Ok(Err(source));
         };
         let orientation = orientation(&mut decoder)?;
-        let profile = profile(&mut decoder, reader)?;
+        let cap = if reader {
+            READER_MAX_ICC_PROFILE_BYTES
+        } else {
+            MAX_ICC_PROFILE_BYTES
+        };
+        let (profile, icc_oversized) = profile(&mut decoder, cap)?;
         let full = rgba_bytes(layout.size).is_ok();
+        let color = ColorInfo {
+            model: if layout.channels == 1 {
+                ColorModel::Gray
+            } else {
+                ColorModel::Rgb
+            },
+            bit_depth: 8,
+            cicp: None,
+            icc_oversized,
+        };
         let mut description = describe(
             layout.size,
             WORKSPACE + super::MAX_DECODE_BYTES,
+            PixelFormat::Rgba8,
             false,
             orientation,
             profile,
+            color,
         );
         description.modes = DecodeModes {
             full,
@@ -94,17 +113,38 @@ pub(super) fn orientation(decoder: &mut Decoder<impl Read + Seek>) -> Result<u8,
 
 pub(super) fn profile(
     decoder: &mut Decoder<Input<'_>>,
-    reader: bool,
-) -> Result<Option<Vec<u8>>, ProviderError> {
-    if reader {
-        return Ok(None);
-    }
+    cap: usize,
+) -> Result<(Option<Vec<u8>>, bool), ProviderError> {
     match decoder.get_tag_u8_vec(Tag::IccProfile).map_err(error) {
-        Ok(data) => Ok(Some(data)),
+        Ok(data) => Ok(super::bound_icc(Some(data), cap)),
+        Err(ProviderError::LimitExceeded(Limit::Memory)) => Ok((None, true)),
         Err(
             error @ (ProviderError::Cancelled | ProviderError::LimitExceeded(Limit::ReadBytes)),
         ) => Err(error),
-        Err(_) => Ok(None),
+        Err(_) => Ok((None, false)),
+    }
+}
+
+pub(super) fn decode_cmyk(
+    source: &dyn ByteSource,
+    expected: (u32, u32),
+) -> Result<Vec<u8>, ProviderError> {
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = usize::try_from(super::MAX_DECODE_BYTES * 2).expect("fits usize");
+    limits.intermediate_buffer_size = limits.decoding_buffer_size;
+    let mut decoder = Decoder::new(Input::new(source)?)
+        .map(|decoder| decoder.with_limits(limits))
+        .map_err(error)?;
+    check_dimensions(decoder.dimensions().map_err(error)?, expected)?;
+    let count = usize::try_from(rgba_bytes(expected)?).expect("bounded CMYK output");
+    match decoder.read_image().map_err(error)? {
+        DecodingResult::U8(bytes) if bytes.len() == count => Ok(bytes),
+        DecodingResult::U16(samples) if samples.len() == count => {
+            Ok(samples.into_iter().map(|v| (v >> 8) as u8).collect())
+        }
+        _ => Err(ProviderError::Corrupt(
+            "unexpected CMYK TIFF sample layout".into(),
+        )),
     }
 }
 
