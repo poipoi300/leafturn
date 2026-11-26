@@ -295,7 +295,7 @@ impl PageDecode {
                 nested::RootBacking::File(source) => zip::check_revision(source, &book.book_root),
                 nested::RootBacking::Folder(snapshot) => match &book.pages[*page_index].source {
                     nested::NestedPageSource::FolderFile { slot } => {
-                        snapshot.open(*slot)?;
+                        snapshot.open(*slot).map_err(map_folder_open_error)?;
                         Ok(())
                     }
                     nested::NestedPageSource::ZipMember { container, .. }
@@ -303,7 +303,7 @@ impl PageDecode {
                         let slot = book.containers[*container]
                             .folder_slot()
                             .expect("folder-rooted nested container records its folder slot");
-                        snapshot.open(slot)?;
+                        snapshot.open(slot).map_err(map_folder_open_error)?;
                         Ok(())
                     }
                 },
@@ -491,7 +491,9 @@ impl PageDecode {
                     let nested::RootBacking::Folder(snapshot) = &book.root_backing else {
                         unreachable!("folder file belongs to a folder-rooted nested book");
                     };
-                    let file = Arc::new(FileSource::from_local(snapshot.open(*slot)?));
+                    let file = Arc::new(FileSource::from_local(
+                        snapshot.open(*slot).map_err(map_folder_open_error)?,
+                    ));
                     self.decode_source(
                         stills,
                         budget,
@@ -510,25 +512,51 @@ impl PageDecode {
                 nested::NestedPageSource::ProviderMember {
                     container,
                     token,
-                    packed_size,
+                    declared_size,
                 } => {
                     self.validate()?;
                     let nested::Container::Provider {
                         session,
-                        from_spool,
+                        budget_hit,
                         ..
                     } = &book.containers[*container]
                     else {
                         unreachable!("provider member points to a provider container");
                     };
+                    let rem_exp = book.budget.remaining_expanded_bytes();
+                    if let Some(declared) = *declared_size
+                        && declared > rem_exp
+                    {
+                        return Err(BookError::LimitExceeded(BudgetLimit::ExpandedBytes {
+                            bytes: book.budget.usage().expanded_bytes.saturating_add(declared),
+                            limit: book.budget.limits().max_expanded_bytes,
+                        }));
+                    }
+                    let cap_u64 = declared_size
+                        .unwrap_or(self.size)
+                        .min(u64::from(MEMBER_BYTES))
+                        .min(rem_exp);
+                    let cap = u32::try_from(cap_u64).expect("member size is bounded");
                     let mut session = session.lock().unwrap();
                     check_cancel(cancelled)?;
-                    let cap = u32::try_from(self.size).expect("member size is bounded");
-                    let bytes = session.read_member(*token, cap)?;
+                    let bytes = match session.read_member(*token, cap) {
+                        Ok(bytes) => bytes,
+                        Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+                            if declared_size.is_some_and(|declared| declared <= rem_exp) =>
+                        {
+                            return Err(ProviderError::OutputRejected(
+                                "archive member exceeded declared size".into(),
+                            )
+                            .into());
+                        }
+                        Err(error) => return Err(nested::recover_budget_hit(budget_hit, error)),
+                    };
                     drop(session);
-                    if !*from_spool {
-                        book.budget
-                            .record_compressed(packed_size.unwrap_or(bytes.len() as u64));
+                    if bytes.len() as u64 > cap_u64 {
+                        return Err(ProviderError::OutputRejected(
+                            "archive member exceeded declared size".into(),
+                        )
+                        .into());
                     }
                     book.budget.charge_expanded(bytes.len() as u64)?;
                     self.decode_memory(stills, budget, cancelled, bytes.into(), decode)
@@ -594,6 +622,14 @@ impl PageDecode {
             },
         )?;
         decode(&candidate, &mut *still)
+    }
+}
+
+pub(super) fn map_folder_open_error(error: std::io::Error) -> BookError {
+    if lt_source::is_folder_changed(&error) {
+        BookError::Changed
+    } else {
+        BookError::File(error)
     }
 }
 

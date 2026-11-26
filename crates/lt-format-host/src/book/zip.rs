@@ -59,6 +59,7 @@ pub(super) struct ZipBook {
     complete: bool,
     medium: Option<Medium>,
     nested: NestedArchiveLimits,
+    spool_root: Option<PathBuf>,
     zip_extensions: Vec<String>,
     /// What opening fetched from a source where reads cost round trips, kept
     /// until the listing is finished so the directory is not fetched twice.
@@ -74,6 +75,7 @@ pub(super) struct ZipOpenConfig<'a> {
     pub(super) policy: NamePolicy,
     pub(super) medium: Option<Medium>,
     pub(super) nested: NestedArchiveLimits,
+    pub(super) spool_root: Option<PathBuf>,
     pub(super) zip_extensions: Vec<String>,
     pub(super) archive_extensions: &'a [String],
 }
@@ -84,6 +86,7 @@ pub(super) struct PromotedZip {
     pub(super) policy: NamePolicy,
     pub(super) zip_extensions: Vec<String>,
     pub(super) nested: NestedArchiveLimits,
+    pub(super) spool_root: Option<PathBuf>,
 }
 
 pub(super) enum FinishOutcome {
@@ -103,6 +106,7 @@ impl ZipBook {
             policy,
             medium,
             nested,
+            spool_root,
             zip_extensions,
             archive_extensions,
         } = config;
@@ -158,6 +162,7 @@ impl ZipBook {
             complete,
             medium,
             nested,
+            spool_root,
             zip_extensions,
             cache,
         };
@@ -212,6 +217,7 @@ impl ZipBook {
                 policy: self.policy,
                 zip_extensions: self.zip_extensions.clone(),
                 nested: self.nested,
+                spool_root: self.spool_root.clone(),
             })));
         }
         let order = zip_order(&index, encoding, stills, generation, sorting, budget)?;
@@ -312,6 +318,10 @@ impl ZipBook {
 
     pub(super) const fn nested(&self) -> NestedArchiveLimits {
         self.nested
+    }
+
+    pub(super) fn spool_root(&self) -> Option<&Path> {
+        self.spool_root.as_deref()
     }
 
     pub(super) fn zip_extensions(&self) -> &[String] {

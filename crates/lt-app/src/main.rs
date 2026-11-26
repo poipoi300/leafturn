@@ -662,20 +662,16 @@ fn open_window_for(
 
 fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, String> {
     if path.is_dir() {
+        let mut archives = Registry::default();
+        archives
+            .register_zip(&options.zip)
+            .expect("fresh registry accepts ZIP");
         let folder_options = FolderOptions {
             recursion: options.recursion,
             nested: options.zip.nested,
             ..FolderOptions::default()
         };
-        if options.recursion == FolderRecursion::On {
-            let mut archives = Registry::default();
-            archives
-                .register_zip(&options.zip)
-                .expect("fresh registry accepts ZIP");
-            return Book::open_folder_with_archives(path, &mut archives, stills, &folder_options)
-                .map_err(|error| format!("Could not open folder — {error}"));
-        }
-        return Book::open_folder(path, stills, &folder_options)
+        return Book::open_folder_with_archives(path, &mut archives, stills, &folder_options)
             .map_err(|error| format!("Could not open folder — {error}"));
     }
     if options.zip.matches(path) {
@@ -1795,6 +1791,44 @@ mod tests {
             let request = book.order().request(0).unwrap();
             assert_eq!(load_page(&mut book, request).unwrap().name, "page.png");
         }
+    }
+
+    #[test]
+    fn open_folder_expands_direct_archives_without_recursing_into_subdirectories() {
+        let temporary = tempfile::tempdir().unwrap();
+        let nested_dir = temporary.path().join("bonus");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let sample = fixture("sample.cbz");
+        std::fs::copy(&sample, temporary.path().join("Vol 10.cbz")).unwrap();
+        std::fs::copy(&sample, temporary.path().join("Vol 2.cbz")).unwrap();
+        std::fs::copy(&sample, nested_dir.join("hidden.cbz")).unwrap();
+        let png = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
+        std::fs::write(nested_dir.join("hidden.png"), png).unwrap();
+
+        let defaults = OpenOptions::default();
+        assert_eq!(defaults.recursion, FolderRecursion::Unremembered);
+        let mut book = open(temporary.path(), &defaults, stills(StillPolicy::default())).unwrap();
+        // Each sample.cbz has 3 pages; bonus/ is NOT traversed under default Unremembered.
+        assert_eq!(book.count(), 6);
+        assert!(
+            book.name(0).as_deref().unwrap().starts_with("Vol 2.cbz/"),
+            "{:?}",
+            book.name(0)
+        );
+        assert!(
+            book.name(3).as_deref().unwrap().starts_with("Vol 10.cbz/"),
+            "{:?}",
+            book.name(3)
+        );
+        for index in 0..book.count() {
+            assert!(
+                !book.name(index).as_deref().unwrap().contains("bonus/"),
+                "subdirectories must not be pulled in without recursion: {:?}",
+                book.name(index)
+            );
+        }
+        let first = book.order().request(0).unwrap();
+        assert!(load_page(&mut book, first).is_ok());
     }
 
     #[test]

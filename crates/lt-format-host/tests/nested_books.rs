@@ -336,23 +336,23 @@ fn folder_containing_archives_and_loose_images_opens_sorts_and_reconciles() {
         Resolution::Recovered(_)
     ));
 
-    // Modify ch 10.cbz on disk -> Changed, and detached PageDecode refuses stale archive.
+    // Modify ch 10.cbz on disk -> Changed, and detached PageDecode refuses stale archive with Changed.
     let stale_decode = book.page_decode(book.order().request(4).unwrap()).unwrap();
     let ch10_modified = build_zip([
         (MemberSpec::stored(b"nested.zip"), deep_inner.as_slice()),
         (MemberSpec::stored(b"extra.txt"), b"changed"),
     ]);
     fs::write(root.join("ch 10.cbz"), &ch10_modified).unwrap();
-    assert!(
-        stale_decode
-            .decode(
-                &mut stills(),
-                DecodeQuality::Detail,
-                DecodeBudget::default(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .is_err()
-    );
+    assert!(matches!(stale_decode.validate(), Err(BookError::Changed)));
+    assert!(matches!(
+        stale_decode.decode(
+            &mut stills(),
+            DecodeQuality::Detail,
+            DecodeBudget::default(),
+            Arc::new(AtomicBool::new(false)),
+        ),
+        Err(BookError::Changed)
+    ));
     let after_edit =
         Book::open_folder_with_archives(&root, &mut archives, stills(), &folder_opts).unwrap();
     assert_eq!(after_edit.resolve(&deep_locator), Resolution::Changed);
@@ -890,32 +890,53 @@ fn hostile_member_names_never_escape_spool_and_keep_distinct_identity() {
 #[test]
 fn zip_with_nested_archive_past_preview_prefix_promotes_on_finish_listing() {
     let tmp = tempfile::tempdir().unwrap();
+    let spool_root = tmp.path().join("spools");
+    fs::create_dir(&spool_root).unwrap();
+
+    // Place a deflated nested archive past the 100-entry preview prefix so promotion
+    // must preserve the caller's custom `spool_root`.
     let inner = build_zip([(MemberSpec::stored(b"bonus.png"), PNG_B)]);
     let names: Vec<String> = (0..105).map(|i| format!("p{i:03}.png")).collect();
     let mut entries: Vec<(MemberSpec<'_>, &[u8])> = names
         .iter()
         .map(|name| (MemberSpec::stored(name.as_bytes()), PNG_A))
         .collect();
-    entries.push((MemberSpec::stored(b"bonus.zip"), inner.as_slice()));
+    entries.push((deflated(b"bonus.zip"), inner.as_slice()));
     let path = tmp.path().join("late-nested.cbz");
     fs::write(&path, build_zip(entries)).unwrap();
 
-    let mut book = Book::open_zip(&path, stills(), &ZipOptions::default()).unwrap();
+    let mut zip_reg = zip_archives(NestedArchiveLimits::DEFAULT);
+    let custom_spool = BookOptions {
+        spool_root: Some(spool_root.clone()),
+        ..BookOptions::default()
+    };
+    let mut book = Book::open_with_options(&path, &mut zip_reg, stills(), &custom_spool).unwrap();
     assert_eq!(book.count(), 100);
+    assert!(book.spool_directory().is_none());
     assert!(book.finish_listing().unwrap());
     assert_eq!(book.count(), 106);
+    let promoted_spool = book
+        .spool_directory()
+        .expect("promoted deflated inner archive uses custom spool_root");
+    assert!(promoted_spool.starts_with(&spool_root));
+    assert_eq!(book.spool_file_count(), 1);
     assert_eq!(book.name(105).as_deref(), Some("bonus.zip/bonus.png"));
     assert_eq!(book.decode(105).unwrap().frame.shape.width, 64);
     assert!(Path::new(&path).exists());
+    drop(book);
+    assert!(!promoted_spool.exists());
+    assert_eq!(fs::read_dir(&spool_root).unwrap().count(), 0);
 
-    // Refreshing a flat ZIP rewritten on disk to contain a nested ZIP promotes cleanly.
+    // Refreshing a flat ZIP rewritten on disk to contain a deflated nested ZIP promotes
+    // cleanly and preserves `spool_root`.
     let refresh_path = tmp.path().join("refresh-nested.cbz");
     fs::write(
         &refresh_path,
         build_zip([(MemberSpec::stored(b"p1.png"), PNG_A)]),
     )
     .unwrap();
-    let mut flat = Book::open_zip(&refresh_path, stills(), &ZipOptions::default()).unwrap();
+    let mut flat =
+        Book::open_with_options(&refresh_path, &mut zip_reg, stills(), &custom_spool).unwrap();
     assert_eq!(flat.count(), 1);
     assert!(flat.spool_directory().is_none());
     assert_eq!(flat.spool_file_count(), 0);
@@ -924,14 +945,21 @@ fn zip_with_nested_archive_past_preview_prefix_promotes_on_finish_listing() {
         &refresh_path,
         build_zip([
             (MemberSpec::stored(b"p1.png"), PNG_A),
-            (MemberSpec::stored(b"ch.zip"), inner_ref.as_slice()),
+            (deflated(b"ch.zip"), inner_ref.as_slice()),
         ]),
     )
     .unwrap();
     flat.refresh_zip().unwrap();
     assert_eq!(flat.count(), 2);
+    let refreshed_spool = flat
+        .spool_directory()
+        .expect("refreshed deflated inner archive uses custom spool_root");
+    assert!(refreshed_spool.starts_with(&spool_root));
     assert_eq!(flat.name(1).as_deref(), Some("ch.zip/p2.png"));
     assert_eq!(flat.decode(1).unwrap().frame.shape.width, 64);
+    drop(flat);
+    assert!(!refreshed_spool.exists());
+    assert_eq!(fs::read_dir(&spool_root).unwrap().count(), 0);
 
     // Provider-backed outer archive enforces spool and expanded limits on inner archives.
     let mut archives = zip_archives(NestedArchiveLimits::DEFAULT);
@@ -969,4 +997,282 @@ fn zip_with_nested_archive_past_preview_prefix_promotes_on_finish_listing() {
         Book::open_with_options(&mar_path, &mut archives, stills(), &expanded_limited),
         Err(BookError::LimitExceeded(BudgetLimit::ExpandedBytes { .. }))
     ));
+}
+
+#[test]
+fn hostile_provider_forged_packed_size_and_declared_size_overruns_are_blocked() {
+    #[derive(Clone, Copy)]
+    enum HostileMode {
+        ForgedPackedSizeBomb,
+        DeclaredOneReturnsHugeIgnoringCap,
+        DeclaredOneRefusesOverCap,
+        LeafDeclaredOneIgnoringCap,
+    }
+
+    struct HostileProvider {
+        info: ProviderInfo,
+        mode: HostileMode,
+    }
+
+    struct HostileSession {
+        mode: HostileMode,
+    }
+
+    impl HostileProvider {
+        fn new(mode: HostileMode) -> Self {
+            Self {
+                info: ProviderInfo {
+                    id: "org.leafturn.hostile-arc".into(),
+                    version: "1.0.0".into(),
+                    media: vec![MediaClass::Archive],
+                    extensions: vec!["harc".into()],
+                },
+                mode,
+            }
+        }
+    }
+
+    impl FormatProvider for HostileProvider {
+        fn info(&self) -> &ProviderInfo {
+            &self.info
+        }
+
+        fn probe(
+            &mut self,
+            head: &[u8],
+            name_hint: Option<&str>,
+        ) -> Result<ProbeResult, ProviderError> {
+            if head.starts_with(b"HARC")
+                || name_hint.is_some_and(|n| n.to_ascii_lowercase().ends_with(".harc"))
+            {
+                Ok(ProbeResult {
+                    score: 100,
+                    media: MediaClass::Archive,
+                    access: AccessClass::Forward,
+                })
+            } else {
+                Ok(ProbeResult::NOT_MINE)
+            }
+        }
+
+        fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+            // Read the tiny 16-byte backing file so the host measures 16 real physical bytes.
+            let mut buf = [0_u8; 64];
+            let _ = source.read_at(0, &mut buf).map_err(ProviderError::from)?;
+            Ok(Box::new(HostileSession { mode: self.mode }))
+        }
+    }
+
+    impl Session for HostileSession {
+        fn describe(&mut self) -> Result<Description, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn decode(
+            &mut self,
+            _: &DecodeRequest,
+            _: &mut dyn FrameSink,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn list(&mut self, cursor: u64, _: u32) -> Result<ListPage, ProviderError> {
+            if cursor > 0 {
+                return Ok(ListPage {
+                    entries: Vec::new(),
+                    next: None,
+                });
+            }
+            let entries = match self.mode {
+                HostileMode::ForgedPackedSizeBomb => vec![
+                    Entry {
+                        token: 0,
+                        raw_name: b"bomb.zip".to_vec(),
+                        encoding_hint: Some("utf-8".into()),
+                        kind: EntryKind::File,
+                        size: Some(256 << 10),
+                        // Forged huge packed_size must NOT poison AncestryBudget::compressed_bytes.
+                        packed_size: Some(1 << 62),
+                        access: AccessClass::Forward,
+                    },
+                    Entry {
+                        token: 1,
+                        raw_name: b"sibling.zip".to_vec(),
+                        encoding_hint: Some("utf-8".into()),
+                        kind: EntryKind::File,
+                        size: Some(256 << 10),
+                        packed_size: Some(256 << 10),
+                        access: AccessClass::Forward,
+                    },
+                ],
+                HostileMode::DeclaredOneReturnsHugeIgnoringCap
+                | HostileMode::DeclaredOneRefusesOverCap => vec![Entry {
+                    token: 0,
+                    raw_name: b"lie.zip".to_vec(),
+                    encoding_hint: Some("utf-8".into()),
+                    kind: EntryKind::File,
+                    size: Some(1),
+                    packed_size: Some(1),
+                    access: AccessClass::Forward,
+                }],
+                HostileMode::LeafDeclaredOneIgnoringCap => vec![
+                    Entry {
+                        token: 0,
+                        raw_name: b"empty.zip".to_vec(),
+                        encoding_hint: Some("utf-8".into()),
+                        kind: EntryKind::File,
+                        size: Some(0),
+                        packed_size: Some(0),
+                        access: AccessClass::Forward,
+                    },
+                    Entry {
+                        token: 1,
+                        raw_name: b"page.png".to_vec(),
+                        encoding_hint: Some("utf-8".into()),
+                        kind: EntryKind::File,
+                        size: Some(1),
+                        packed_size: Some(1),
+                        access: AccessClass::Forward,
+                    },
+                ],
+            };
+            Ok(ListPage {
+                entries,
+                next: None,
+            })
+        }
+
+        fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
+            match self.mode {
+                HostileMode::ForgedPackedSizeBomb => Ok(vec![0_u8; 256 << 10]),
+                HostileMode::DeclaredOneReturnsHugeIgnoringCap => {
+                    assert_eq!(max_bytes, 1, "host must cap read_member to declared size 1");
+                    Ok(vec![0xAA_u8; 16 << 10])
+                }
+                HostileMode::DeclaredOneRefusesOverCap => {
+                    assert_eq!(max_bytes, 1, "host must cap read_member to declared size 1");
+                    Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+                }
+                HostileMode::LeafDeclaredOneIgnoringCap => {
+                    if token == 0 {
+                        Ok(Vec::new())
+                    } else {
+                        assert_eq!(max_bytes, 1, "host must cap page decode to declared size 1");
+                        Ok(PNG_A.to_vec())
+                    }
+                }
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let spool_root = tmp.path().join("spools");
+    fs::create_dir(&spool_root).unwrap();
+    let harc_bytes = b"HARC-tiny-header";
+    let harc_path = tmp.path().join("hostile.harc");
+    fs::write(&harc_path, harc_bytes).unwrap();
+    let options = BookOptions {
+        spool_root: Some(spool_root.clone()),
+        ..BookOptions::default()
+    };
+
+    // 1. Outer hostile provider forging packed_size = 1 << 62 still trips ExpansionRatio.
+    let mut archives = zip_archives(NestedArchiveLimits::DEFAULT);
+    archives
+        .register(Registration {
+            provider: Box::new(HostileProvider::new(HostileMode::ForgedPackedSizeBomb)),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+    let err = Book::open_with_options(&harc_path, &mut archives, stills(), &options)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            BookError::LimitExceeded(BudgetLimit::ExpansionRatio { .. })
+        ),
+        "forged packed_size must still trip ExpansionRatio, got {err:?}"
+    );
+    assert_eq!(fs::read_dir(&spool_root).unwrap().count(), 0);
+
+    // 2. Same hostile provider nested inside a stored ZIP also trips ExpansionRatio.
+    let outer_zip = build_zip([(MemberSpec::stored(b"evil.harc"), harc_bytes.as_slice())]);
+    let outer_zip_path = tmp.path().join("zip-with-evil-harc.cbz");
+    fs::write(&outer_zip_path, &outer_zip).unwrap();
+    let err = Book::open_with_options(&outer_zip_path, &mut archives, stills(), &options)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            BookError::LimitExceeded(BudgetLimit::ExpansionRatio { .. })
+        ),
+        "nested forged packed_size must still trip ExpansionRatio, got {err:?}"
+    );
+    assert_eq!(fs::read_dir(&spool_root).unwrap().count(), 0);
+
+    // 3. Member declaring uncompressed size = 1 is strictly capped on both overrun paths.
+    for mode in [
+        HostileMode::DeclaredOneReturnsHugeIgnoringCap,
+        HostileMode::DeclaredOneRefusesOverCap,
+    ] {
+        let mut reg = zip_archives(NestedArchiveLimits::DEFAULT);
+        reg.register(Registration {
+            provider: Box::new(HostileProvider::new(mode)),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+        let err = Book::open_with_options(&harc_path, &mut reg, stills(), &options)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, BookError::Provider(ProviderError::OutputRejected(_))),
+            "declared-size overrun must be rejected, got {err:?}"
+        );
+        assert_eq!(fs::read_dir(&spool_root).unwrap().count(), 0);
+    }
+
+    // 4. Leaf page declaring uncompressed size = 1 is strictly capped on page decode.
+    let mut leaf_reg = zip_archives(NestedArchiveLimits::DEFAULT);
+    leaf_reg
+        .register(Registration {
+            provider: Box::new(HostileProvider::new(
+                HostileMode::LeafDeclaredOneIgnoringCap,
+            )),
+            executor: Executor::Builtin,
+            priority: 0,
+        })
+        .unwrap();
+    let mut book = Book::open_with_options(&harc_path, &mut leaf_reg, stills(), &options).unwrap();
+    let err = book.decode(0).err().unwrap();
+    assert!(
+        matches!(err, BookError::Provider(ProviderError::OutputRejected(_))),
+        "leaf declared-size overrun must be rejected, got {err:?}"
+    );
+}
+
+#[test]
+fn stored_inner_zip_with_local_encryption_bit_and_clear_central_bit_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inner = build_zip([(MemberSpec::stored(b"page.png"), PNG_A)]);
+    let mut outer = build_zip([(MemberSpec::stored(b"secret.zip"), inner.as_slice())]);
+    // Set local general-purpose encryption bit 0 while leaving central directory bit 0 clear.
+    let local_flags = u16::from_le_bytes([outer[6], outer[7]]) | 1;
+    outer[6..8].copy_from_slice(&local_flags.to_le_bytes());
+
+    let path = tmp.path().join("local-encrypted-inner.cbz");
+    fs::write(&path, &outer).unwrap();
+    let err = Book::open_zip(&path, stills(), &ZipOptions::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            BookError::Zip(lt_provider_zip::ZipError::PasswordRequired)
+        ),
+        "local encryption flag must fail with PasswordRequired, got {err:?}"
+    );
 }

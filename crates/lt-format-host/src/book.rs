@@ -5,7 +5,10 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use encoding_rs::Encoding;
@@ -397,8 +400,9 @@ impl Book {
         let zip_extensions = archives.zip_extensions();
         let archive_extensions = archives.archive_extensions();
         // Each provider attempt reads through its own `ArcFile`; the latest is
-        // the attempt whose failure is being judged.
+        // the attempt whose failure or measured physical reads are being judged.
         let latest = Mutex::new(Arc::new(BlockedAt::default()));
+        let latest_meter = Mutex::new(Arc::new(AttemptMeter::default()));
         enum Opened {
             Zip(Box<ZipBook>),
             NeedsNested,
@@ -406,14 +410,17 @@ impl Book {
                 session: Box<dyn Session>,
                 source: Arc<FileSource>,
                 provider: Arc<str>,
+                meter: Arc<AttemptMeter>,
             },
         }
         let opened = archives.open_using(
             name.to_str(),
             || {
                 let blocked = Arc::new(BlockedAt::default());
+                let meter = Arc::new(AttemptMeter::default());
                 *latest.lock().expect("attempt lock") = Arc::clone(&blocked);
-                Box::new(ArcFile(Arc::clone(&source), blocked))
+                *latest_meter.lock().expect("attempt meter lock") = Arc::clone(&meter);
+                Box::new(ArcFile(Arc::clone(&source), blocked, meter))
             },
             |candidate, _, provider, provider_source| {
                 if let Some(policy) = zip_names
@@ -427,6 +434,7 @@ impl Book {
                             policy,
                             medium: zip_medium.clone(),
                             nested: options.nested,
+                            spool_root: options.spool_root.clone(),
                             zip_extensions: zip_extensions.clone(),
                             archive_extensions: &archive_extensions,
                         },
@@ -444,6 +452,7 @@ impl Book {
                 // this attempt that met a mount not answering is still
                 // recoverable, so it ends the search with that cause.
                 let attempt = Arc::clone(&latest.lock().expect("attempt lock"));
+                let meter = Arc::clone(&latest_meter.lock().expect("attempt meter lock"));
                 let session = provider.open(provider_source).map_err(|error| {
                     // A read that failed reaches the provider as `Truncated`.
                     if error == ProviderError::Truncated && attempt.is_blocked() {
@@ -456,6 +465,7 @@ impl Book {
                     session,
                     source: Arc::clone(&source),
                     provider: identity,
+                    meter,
                 })
             },
         );
@@ -488,6 +498,7 @@ impl Book {
                 mut session,
                 source,
                 provider,
+                meter,
             } => {
                 let listed =
                     list_pages(&mut *session, archives, &stills, &options.folder.exclusions)
@@ -508,6 +519,7 @@ impl Book {
                         source,
                         session,
                         provider,
+                        &meter,
                         listed.examined,
                         listed.entries,
                         archives,
@@ -712,8 +724,9 @@ impl Book {
                     policy,
                     zip_extensions,
                     nested,
+                    spool_root,
                 } = *promoted;
-                self.promote_zip_index(source, index, policy, zip_extensions, nested)?;
+                self.promote_zip_index(source, index, policy, zip_extensions, nested, spool_root)?;
                 self.reconcile_anchor();
                 Ok(true)
             }
@@ -793,6 +806,7 @@ impl Book {
         let policy = current.policy();
         let medium = current.medium().cloned();
         let nested_limits = current.nested();
+        let spool_root = current.spool_root().map(Path::to_path_buf);
         let zip_extensions = current.zip_extensions().to_vec();
         let opened = ZipBook::open(
             &root,
@@ -801,6 +815,7 @@ impl Book {
                 policy,
                 medium,
                 nested: nested_limits,
+                spool_root: spool_root.clone(),
                 zip_extensions: zip_extensions.clone(),
                 archive_extensions: &zip_extensions,
             },
@@ -830,9 +845,17 @@ impl Book {
                             policy,
                             zip_extensions,
                             nested,
+                            spool_root,
                         } = *promoted;
                         self.root = root;
-                        self.promote_zip_index(source, index, policy, zip_extensions, nested)?;
+                        self.promote_zip_index(
+                            source,
+                            index,
+                            policy,
+                            zip_extensions,
+                            nested,
+                            spool_root,
+                        )?;
                     }
                 }
             }
@@ -849,6 +872,7 @@ impl Book {
                     .expect("fresh registry accepts ZIP");
                 let options = BookOptions {
                     nested: nested_limits,
+                    spool_root,
                     ..BookOptions::default()
                 };
                 let (nested_book, pages) = nested::open_archive_file(
@@ -873,6 +897,7 @@ impl Book {
         policy: lt_provider_zip::NamePolicy,
         zip_extensions: Vec<String>,
         nested_limits: NestedArchiveLimits,
+        spool_root: Option<PathBuf>,
     ) -> Result<(), BookError> {
         let (nested_book, pages) = nested::open_zip_index(
             self.root.clone(),
@@ -882,6 +907,7 @@ impl Book {
             zip_extensions,
             &self.stills,
             nested_limits,
+            spool_root,
         )?;
         self.install_nested(nested_book, pages);
         Ok(())
@@ -1212,25 +1238,26 @@ fn raw_name(page: &Page) -> &[u8] {
     }
 }
 
-fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
-    fn compare_parts(left: &Path, right: &Path) -> std::cmp::Ordering {
-        let mut right = right.iter();
-        for part in left.iter() {
-            let Some(other) = right.next() else {
-                return std::cmp::Ordering::Greater;
-            };
-            let order = compare_natural(&part.to_string_lossy(), &other.to_string_lossy());
-            if !order.is_eq() {
-                return order;
-            }
+fn compare_path_parts(left: &Path, right: &Path) -> std::cmp::Ordering {
+    let mut right = right.iter();
+    for part in left.iter() {
+        let Some(other) = right.next() else {
+            return std::cmp::Ordering::Greater;
+        };
+        let order = compare_natural(&part.to_string_lossy(), &other.to_string_lossy());
+        if !order.is_eq() {
+            return order;
         }
-        false.cmp(&right.next().is_some())
     }
-    compare_parts(
+    false.cmp(&right.next().is_some())
+}
+
+fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
+    compare_path_parts(
         left.parent().expect("relative file has a parent"),
         right.parent().expect("relative file has a parent"),
     )
-    .then_with(|| compare_parts(left, right))
+    .then_with(|| compare_path_parts(left, right))
 }
 
 struct ProviderListing {
@@ -1319,7 +1346,6 @@ fn list_pages(
                 duplicate,
                 name: name_owned,
                 size: entry.size,
-                packed_size: entry.packed_size,
             });
         }
         let Some(next) = batch.next else {
@@ -1345,14 +1371,39 @@ fn archive_image(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {
             .is_some_and(|(_, ext)| stills.supports_extension(MediaClass::Still, ext))
 }
 
+/// Host-measured physical reads for an outer provider attempt, upgraded to an
+/// [`lt_source::AncestryBudget`] if the provider listing discovers nested archives.
+#[derive(Default)]
+struct AttemptMeter {
+    reads: AtomicU64,
+    budget: OnceLock<Arc<lt_source::AncestryBudget>>,
+    budget_hit: Arc<Mutex<Option<BudgetLimit>>>,
+}
+
+impl AttemptMeter {
+    fn attach(&self, budget: &Arc<lt_source::AncestryBudget>) -> Result<(), BudgetLimit> {
+        let initial = self.reads.load(Ordering::Acquire);
+        if initial > 0 {
+            budget.charge_read(initial)?;
+            budget.record_compressed(initial);
+        }
+        let _ = self.budget.set(Arc::clone(budget));
+        Ok(())
+    }
+
+    fn budget_hit(&self) -> Arc<Mutex<Option<BudgetLimit>>> {
+        Arc::clone(&self.budget_hit)
+    }
+}
+
 /// One provider attempt's view of the file, which remembers the reads that
 /// met a mount not answering and have not since been retried successfully.
-struct ArcFile(Arc<FileSource>, Arc<BlockedAt>);
+struct ArcFile(Arc<FileSource>, Arc<BlockedAt>, Arc<AttemptMeter>);
 
 impl ArcFile {
     /// A view whose blocked reads nobody asks about.
     fn plain(file: Arc<FileSource>) -> Self {
-        Self(file, Arc::default())
+        Self(file, Arc::default(), Arc::default())
     }
 }
 
@@ -1384,6 +1435,21 @@ impl lt_format_api::ByteSource for ArcFile {
             && !at.contains(&position)
         {
             at.push(position);
+        }
+        drop(at);
+        if let Ok(count) = result
+            && count > 0
+        {
+            let bytes = count as u64;
+            if let Some(budget) = self.2.budget.get() {
+                if let Err(limit) = budget.charge_read(bytes) {
+                    *self.2.budget_hit.lock().expect("budget hit lock") = Some(limit);
+                    return Err(lt_format_api::ReadError::BudgetExhausted);
+                }
+                budget.record_compressed(bytes);
+            } else {
+                self.2.reads.fetch_add(bytes, Ordering::AcqRel);
+            }
         }
         result
     }

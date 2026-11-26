@@ -349,14 +349,14 @@ impl Spool {
     ) -> Result<SpooledFile, SpoolError> {
         let dir_path = self.ensure_dir()?;
         let cap_dir = Dir::open_ambient_dir(&dir_path, ambient_authority())?;
-        let (file_name, path, mut writer) = self.create_file(&cap_dir, &dir_path)?;
+        let (file_name, path, writer) = self.create_file(&cap_dir, &dir_path)?;
         let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
-        let mut written: u64 = 0;
-
-        let cleanup = |writer: Option<fs::File>, written: u64| {
-            drop(writer);
-            let _ = fs::remove_file(&path);
-            budget.release_spool(written);
+        let mut guard = PartialFileGuard {
+            path: path.clone(),
+            writer: Some(writer),
+            budget,
+            charged: 0,
+            committed: false,
         };
 
         loop {
@@ -365,7 +365,6 @@ impl Spool {
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
-                    cleanup(Some(writer), written);
                     return Err(match extract_budget_limit(&error) {
                         Some(limit) => SpoolError::Budget(limit),
                         None => SpoolError::Io(error),
@@ -373,43 +372,33 @@ impl Spool {
                 }
             };
             let chunk = count as u64;
-            if let Err(limit) = budget.charge_expanded(chunk) {
-                cleanup(Some(writer), written);
-                return Err(SpoolError::Budget(limit));
-            }
-            if let Err(limit) = budget.charge_spool(chunk) {
-                cleanup(Some(writer), written);
-                return Err(SpoolError::Budget(limit));
-            }
-            if let Err(error) = writer.write_all(&buf[..count]) {
-                cleanup(Some(writer), written + chunk);
-                return Err(SpoolError::Io(error));
-            }
-            written += chunk;
+            budget.charge_expanded(chunk)?;
+            budget.charge_spool(chunk)?;
+            guard.charged += chunk;
+            guard
+                .writer
+                .as_mut()
+                .expect("writer open during streaming")
+                .write_all(&buf[..count])?;
         }
-        if let Err(error) = writer.flush() {
-            cleanup(Some(writer), written);
-            return Err(SpoolError::Io(error));
-        }
-        drop(writer);
+        guard
+            .writer
+            .as_mut()
+            .expect("writer open before flush")
+            .flush()?;
+        drop(guard.writer.take());
 
         let mut read_opts = OpenOptions::new();
         read_opts.read(true).follow(FollowSymlinks::No);
-        let readonly = match cap_dir
+        let readonly = cap_dir
             .open_with(&file_name, &read_opts)
-            .and_then(|file| FileSource::from_file(file.into_std()))
-        {
-            Ok(source) => source,
-            Err(error) => {
-                cleanup(None, written);
-                return Err(SpoolError::Io(error));
-            }
-        };
+            .and_then(|file| FileSource::from_file(file.into_std()))?;
 
         self.files
             .lock()
             .expect("spool files lock")
             .push(path.clone());
+        guard.committed = true;
         Ok(SpooledFile {
             _spool: Arc::clone(self),
             source: Arc::new(readonly),
@@ -482,16 +471,38 @@ impl Spool {
     }
 }
 
+struct PartialFileGuard<'a> {
+    path: PathBuf,
+    writer: Option<fs::File>,
+    budget: &'a AncestryBudget,
+    charged: u64,
+    committed: bool,
+}
+
+impl Drop for PartialFileGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            drop(self.writer.take());
+            let _ = fs::remove_file(&self.path);
+            self.budget.release_spool(self.charged);
+        }
+    }
+}
+
 impl Drop for Spool {
     fn drop(&mut self) {
-        if let Ok(mut files) = self.files.lock() {
-            for path in files.drain(..) {
-                let _ = fs::remove_file(&path);
-            }
+        let mut files = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for path in files.drain(..) {
+            let _ = fs::remove_file(&path);
         }
-        if let Ok(mut dir) = self.dir.lock()
-            && let Some(path) = dir.take()
-        {
+        let mut dir = self
+            .dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = dir.take() {
             let _ = fs::remove_dir_all(path);
         }
     }
@@ -720,6 +731,36 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, SpoolError::Io(_)));
         assert_eq!(budget.usage().spool_bytes, 0);
+        let dir = spool.directory().unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        drop(spool);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn spool_reader_panic_mid_stream_removes_partial_file_and_refunds_quota() {
+        struct PanicAfter {
+            sent: bool,
+        }
+        impl Read for PanicAfter {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    buf[..8].copy_from_slice(b"partial!");
+                    return Ok(8);
+                }
+                panic!("simulated reader panic mid-stream");
+            }
+        }
+        let base = tempfile::tempdir().unwrap();
+        let spool = Spool::new(Some(base.path().to_path_buf()));
+        let budget = AncestryBudget::new(NestedArchiveLimits::DEFAULT);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = spool.spool_reader(&mut PanicAfter { sent: false }, &budget);
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(budget.usage().spool_bytes, 0);
+        assert_eq!(spool.file_count(), 0);
         let dir = spool.directory().unwrap();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         drop(spool);

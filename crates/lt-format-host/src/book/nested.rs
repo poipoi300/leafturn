@@ -49,7 +49,7 @@ pub(super) enum Container {
     },
     Provider {
         session: Arc<Mutex<Box<dyn Session>>>,
-        from_spool: bool,
+        budget_hit: Option<Arc<Mutex<Option<BudgetLimit>>>>,
         folder_slot: Option<usize>,
     },
 }
@@ -74,7 +74,7 @@ pub(super) enum NestedPageSource {
     ProviderMember {
         container: usize,
         token: u64,
-        packed_size: Option<u64>,
+        declared_size: Option<u64>,
     },
 }
 
@@ -174,11 +174,27 @@ pub(super) fn open_folder(
         nested_pages: Vec::new(),
     };
 
-    for (slot, file) in snapshot.files().iter().enumerate() {
+    let mut slots: Vec<usize> = (0..snapshot.files().len()).collect();
+    slots.sort_by(|&a, &b| {
+        let rel_a = snapshot.files()[a].relative();
+        let rel_b = snapshot.files()[b].relative();
+        let parent_a = rel_a.parent().unwrap_or_else(|| Path::new(""));
+        let parent_b = rel_b.parent().unwrap_or_else(|| Path::new(""));
+        let archive_a = is_archive_path(expander.archives, rel_a);
+        let archive_b = is_archive_path(expander.archives, rel_b);
+        super::compare_path_parts(parent_a, parent_b)
+            .then_with(|| archive_a.cmp(&archive_b))
+            .then_with(|| super::compare_path_parts(rel_a, rel_b))
+    });
+
+    for slot in slots {
+        let file = &snapshot.files()[slot];
         let rel = file.relative();
         if is_archive_path(expander.archives, rel) {
             expander.budget.check_depth(1)?;
-            let local = snapshot.open(slot)?;
+            let local = snapshot
+                .open(slot)
+                .map_err(super::decode::map_folder_open_error)?;
             let file_source = Arc::new(FileSource::from_local(local));
             let decode_root = RootLocator {
                 path: snapshot.root().path.join(rel),
@@ -304,6 +320,10 @@ pub(super) fn open_archive_file(
 }
 
 /// Expands an already-indexed outer ZIP that discovered nested ZIP entries after its prefix.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outer ZIP promotion preserves limits and spool_root"
+)]
 pub(super) fn open_zip_index(
     root: RootLocator,
     source: Arc<FileSource>,
@@ -312,6 +332,7 @@ pub(super) fn open_zip_index(
     zip_extensions: Vec<String>,
     stills: &Registry,
     limits: NestedArchiveLimits,
+    spool_root: Option<std::path::PathBuf>,
 ) -> Result<(Arc<NestedBook>, Vec<Page>), BookError> {
     let mut archives = Registry::default();
     archives
@@ -325,7 +346,7 @@ pub(super) fn open_zip_index(
         .expect("fresh registry accepts ZIP");
     let budget = Arc::new(AncestryBudget::new(limits));
     budget.check_depth(0)?;
-    let spool = Spool::new(None);
+    let spool = Spool::new(spool_root);
     let exclusions = super::FolderOptions::default().exclusions;
     let mut expander = Expander {
         archives: &mut archives,
@@ -373,7 +394,6 @@ pub(super) struct ListedEntry {
     pub(super) duplicate: u32,
     pub(super) name: String,
     pub(super) size: Option<u64>,
-    pub(super) packed_size: Option<u64>,
 }
 
 /// Expands an already-listed outer provider session that contains nested archives.
@@ -386,6 +406,7 @@ pub(super) fn open_provider_listed(
     source: Arc<FileSource>,
     session: Box<dyn Session>,
     provider: Arc<str>,
+    meter: &super::AttemptMeter,
     examined_entries: u64,
     listed: Vec<ListedEntry>,
     archives: &mut Registry,
@@ -395,6 +416,7 @@ pub(super) fn open_provider_listed(
     let budget = Arc::new(AncestryBudget::new(options.nested));
     budget.check_depth(0)?;
     budget.charge_entries(examined_entries)?;
+    meter.attach(&budget)?;
     let spool = Spool::new(options.spool_root.clone());
     let mut expander = Expander {
         archives,
@@ -410,9 +432,8 @@ pub(super) fn open_provider_listed(
         session,
         provider,
         listed,
-        None,
+        Some(meter.budget_hit()),
         0,
-        false,
         None,
         &root,
         None,
@@ -496,6 +517,7 @@ impl Expander<'_> {
                     backing_fd: backing_fd.clone(),
                     budget: Arc::clone(&budget),
                     budget_hit: Arc::clone(&hit_for_open),
+                    counts_as_compressed: !from_spool,
                 })
             },
             |candidate, _, provider, provider_source| {
@@ -559,7 +581,6 @@ impl Expander<'_> {
                 provider,
                 Some(budget_hit),
                 depth,
-                from_spool,
                 folder_slot,
                 decode_root,
                 outer_archive_stamp,
@@ -711,7 +732,6 @@ impl Expander<'_> {
         provider: Arc<str>,
         budget_hit: Option<Arc<Mutex<Option<BudgetLimit>>>>,
         depth: u32,
-        from_spool: bool,
         folder_slot: Option<usize>,
         decode_root: &RootLocator,
         outer_archive_stamp: Option<FileStamp>,
@@ -770,7 +790,6 @@ impl Expander<'_> {
                     duplicate,
                     name,
                     size: entry.size,
-                    packed_size: entry.packed_size,
                 });
             }
             let Some(next) = batch.next else {
@@ -784,7 +803,6 @@ impl Expander<'_> {
             listed,
             budget_hit,
             depth,
-            from_spool,
             folder_slot,
             decode_root,
             outer_archive_stamp,
@@ -805,7 +823,6 @@ impl Expander<'_> {
         listed: Vec<ListedEntry>,
         budget_hit: Option<Arc<Mutex<Option<BudgetLimit>>>>,
         depth: u32,
-        from_spool: bool,
         folder_slot: Option<usize>,
         decode_root: &RootLocator,
         outer_archive_stamp: Option<FileStamp>,
@@ -817,7 +834,7 @@ impl Expander<'_> {
         let container_id = self.containers.len();
         self.containers.push(Container::Provider {
             session: Arc::clone(&shared_session),
-            from_spool,
+            budget_hit: budget_hit.clone(),
             folder_slot,
         });
 
@@ -827,7 +844,6 @@ impl Expander<'_> {
             duplicate,
             name,
             size,
-            packed_size,
         } in listed
         {
             let full_label = join_label(label_prefix, &name);
@@ -835,21 +851,25 @@ impl Expander<'_> {
                 self.budget.check_depth(depth + 1)?;
                 let rem_exp = self.budget.remaining_expanded_bytes();
                 let rem_spool = self.budget.remaining_spool_bytes();
-                if let Some(declared) = size {
-                    if declared > rem_exp {
-                        return Err(BookError::LimitExceeded(BudgetLimit::ExpandedBytes {
-                            bytes: self.budget.usage().expanded_bytes.saturating_add(declared),
-                            limit: self.budget.limits().max_expanded_bytes,
-                        }));
+                let budget_cap = rem_spool.min(rem_exp);
+                let cap_u64 = match size {
+                    Some(declared) => {
+                        if declared > rem_exp {
+                            return Err(BookError::LimitExceeded(BudgetLimit::ExpandedBytes {
+                                bytes: self.budget.usage().expanded_bytes.saturating_add(declared),
+                                limit: self.budget.limits().max_expanded_bytes,
+                            }));
+                        }
+                        if declared > rem_spool {
+                            return Err(BookError::LimitExceeded(BudgetLimit::SpoolBytes {
+                                bytes: self.budget.usage().spool_bytes.saturating_add(declared),
+                                limit: self.budget.limits().max_spool_bytes,
+                            }));
+                        }
+                        declared.min(budget_cap)
                     }
-                    if declared > rem_spool {
-                        return Err(BookError::LimitExceeded(BudgetLimit::SpoolBytes {
-                            bytes: self.budget.usage().spool_bytes.saturating_add(declared),
-                            limit: self.budget.limits().max_spool_bytes,
-                        }));
-                    }
-                }
-                let cap_u64 = rem_spool.min(rem_exp);
+                    None => budget_cap,
+                };
                 let cap = u32::try_from(cap_u64).unwrap_or(u32::MAX);
                 let bytes = match shared_session
                     .lock()
@@ -858,6 +878,12 @@ impl Expander<'_> {
                 {
                     Ok(bytes) => bytes,
                     Err(ProviderError::LimitExceeded(Limit::OutputBytes)) => {
+                        if size.is_some_and(|declared| declared <= budget_cap) {
+                            return Err(ProviderError::OutputRejected(
+                                "archive member exceeded declared size".into(),
+                            )
+                            .into());
+                        }
                         return Err(BookError::LimitExceeded(if rem_spool <= rem_exp {
                             BudgetLimit::SpoolBytes {
                                 bytes: self.budget.limits().max_spool_bytes.saturating_add(1),
@@ -872,10 +898,14 @@ impl Expander<'_> {
                     }
                     Err(error) => return Err(recover_budget_hit(&budget_hit, error)),
                 };
-                if !from_spool {
-                    self.budget
-                        .record_compressed(packed_size.unwrap_or(bytes.len() as u64));
+                if bytes.len() as u64 > cap_u64 {
+                    return Err(ProviderError::OutputRejected(
+                        "archive member exceeded declared size".into(),
+                    )
+                    .into());
                 }
+                // Never credit provider-declared `packed_size` into `compressed_bytes`;
+                // physical compressed input is measured strictly from host source reads.
                 let spooled = self
                     .spool
                     .spool_reader(&mut bytes.as_slice(), &self.budget)?;
@@ -939,7 +969,7 @@ impl Expander<'_> {
                     source: NestedPageSource::ProviderMember {
                         container: container_id,
                         token,
-                        packed_size,
+                        declared_size: size,
                     },
                     decode_root: decode_root.clone(),
                     decode_member: Some(decode_member),
@@ -951,7 +981,7 @@ impl Expander<'_> {
     }
 }
 
-fn recover_budget_hit(
+pub(super) fn recover_budget_hit(
     budget_hit: &Option<Arc<Mutex<Option<BudgetLimit>>>>,
     error: ProviderError,
 ) -> BookError {
@@ -1063,6 +1093,7 @@ struct BudgetApiSource {
     backing_fd: BackingFd,
     budget: Arc<AncestryBudget>,
     budget_hit: Arc<Mutex<Option<BudgetLimit>>>,
+    counts_as_compressed: bool,
 }
 
 impl ApiByteSource for BudgetApiSource {
@@ -1082,9 +1113,13 @@ impl ApiByteSource for BudgetApiSource {
             match self.inner.read_at(position, &mut buf[filled..]) {
                 Ok(0) => break,
                 Ok(count) => {
-                    if let Err(limit) = self.budget.charge_read(count as u64) {
+                    let bytes = count as u64;
+                    if let Err(limit) = self.budget.charge_read(bytes) {
                         *self.budget_hit.lock().expect("budget hit lock") = Some(limit);
                         return Err(ReadError::BudgetExhausted);
+                    }
+                    if self.counts_as_compressed {
+                        self.budget.record_compressed(bytes);
                     }
                     filled += count;
                 }
