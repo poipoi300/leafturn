@@ -1633,5 +1633,26 @@
     { "name": "MarqueeZoom", "default_key": "" },
     { "name": "WindowMove", "default_key": "RightButton+LeftButton" },
     { "name": "Gesture", "default_key": "RightButton" }
-  ]
+  ],
+  "drag_parameters": {
+    "MoveScale": {
+      "class": "MoveScaleDragActionParameter",
+      "properties": [
+        { "name": "Sensitivity", "type": "double", "kind": "double", "enum": null, "nullable": false, "default": 1.0, "default_expr": "1.0", "json": "rw", "obsolete": null },
+        { "name": "IsInertiaEnabled", "type": "bool", "kind": "bool", "enum": null, "nullable": false, "default": true, "default_expr": "true", "json": "rw", "obsolete": null }
+      ]
+    },
+    "Move": {
+      "class": "MoveDragActionParameter",
+      "properties": [
+        { "name": "IsInertiaEnabled", "type": "bool", "kind": "bool", "enum": null, "nullable": false, "default": true, "default_expr": "true", "json": "rw", "obsolete": null }
+      ]
+    },
+    "Sensitive": {
+      "class": "SensitiveDragActionParameter",
+      "properties": [
+        { "name": "Sensitivity", "type": "double", "kind": "double", "enum": null, "nullable": false, "default": 1.0, "default_expr": "1.0", "json": "rw", "obsolete": null }
+      ]
+    }
+  }
 }

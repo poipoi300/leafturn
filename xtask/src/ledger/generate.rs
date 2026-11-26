@@ -98,6 +98,7 @@ struct Extraction {
     config: Vec<Node>,
     enums: Enums,
     drag_actions: Vec<inventory::DragAction>,
+    drag_parameters: Vec<(String, commands::Parameter)>,
 }
 
 /// Generates both outputs. Regenerating from the same inputs yields the same bytes.
@@ -107,11 +108,14 @@ pub fn generate(reference: &Reference, seed_text: &str) -> Result<Outputs, Gener
     let mut enums = Enums::new();
     let commands = commands::extract(tree, &mut enums)?;
     let config = config::extract(tree, &mut enums)?;
+    let drag_actions = inventory::drag_actions(tree)?;
+    let drag_parameters = inventory::drag_parameters(tree, &mut enums)?;
     let extraction = Extraction {
         commands,
         config,
         enums,
-        drag_actions: inventory::drag_actions(tree)?,
+        drag_actions,
+        drag_parameters,
     };
 
     let texts = Texts::new(&reference.shared, &reference.english);
@@ -696,12 +700,32 @@ fn property_record(first: (&str, &str), property: &Property) -> String {
     ])
 }
 
+fn parameter_entries(parameters: &[(String, commands::Parameter)]) -> Vec<(String, String)> {
+    let pair = |key: &str, value: String| (key.to_owned(), value);
+    parameters
+        .iter()
+        .map(|(key, parameter)| {
+            let properties: Vec<String> = parameter
+                .properties
+                .iter()
+                .map(|p| property_record(("name", &p.name), p))
+                .collect();
+            let body = [
+                pair("class", Value::from(parameter.class.as_str()).to_string()),
+                pair("properties", array(&properties, 3)),
+            ];
+            pair(key, object(&body, 2))
+        })
+        .collect()
+}
+
 fn schema(extraction: &Extraction) -> String {
     let Extraction {
         commands,
         config,
         enums,
         drag_actions,
+        drag_parameters,
     } = extraction;
     let pair = |key: &str, value: String| (key.to_owned(), value);
     let source = record(&[
@@ -741,22 +765,7 @@ fn schema(extraction: &Extraction) -> String {
             ])
         })
         .collect();
-    let parameter_entries: Vec<_> = commands
-        .parameters
-        .iter()
-        .map(|(key, parameter)| {
-            let properties: Vec<String> = parameter
-                .properties
-                .iter()
-                .map(|p| property_record(("name", &p.name), p))
-                .collect();
-            let body = [
-                pair("class", Value::from(parameter.class.as_str()).to_string()),
-                pair("properties", array(&properties, 3)),
-            ];
-            pair(key, object(&body, 2))
-        })
-        .collect();
+    let command_parameter_entries = parameter_entries(&commands.parameters);
     let scheme_entries: Vec<_> = commands
         .input_schemes
         .iter()
@@ -789,15 +798,17 @@ fn schema(extraction: &Extraction) -> String {
             ])
         })
         .collect();
+    let drag_parameter_entries = parameter_entries(drag_parameters);
     let document = [
         pair("source", source),
         pair("enums", object(&enum_entries, 1)),
         pair("config", array(&config_entries, 1)),
         pair("commands", array(&command_entries, 1)),
-        pair("parameters", object(&parameter_entries, 1)),
+        pair("parameters", object(&command_parameter_entries, 1)),
         pair("input_schemes", object(&scheme_entries, 1)),
         pair("command_aliases", array(&alias_entries, 1)),
         pair("drag_actions", array(&drag_entries, 1)),
+        pair("drag_parameters", object(&drag_parameter_entries, 1)),
     ];
     object(&document, 0) + "\n"
 }
@@ -1121,8 +1132,27 @@ pub(crate) mod tests {
                 { "name": "Move", "default_key": "LeftButton" }, { "name": "Gesture", "default_key": "RightButton" }, { "name": "Other", "default_key": "" }
             ])
         );
+        assert_eq!(
+            schema["drag_parameters"]["MoveScale"]["class"],
+            "MoveScaleDragActionParameter"
+        );
+        assert_eq!(
+            schema["drag_parameters"]["Move"]["class"],
+            "MoveDragActionParameter"
+        );
+        assert_eq!(
+            schema["drag_parameters"]["Sensitive"]["class"],
+            "SensitiveDragActionParameter"
+        );
+        let move_scale_props: Vec<&str> = schema["drag_parameters"]["MoveScale"]["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(move_scale_props, ["Sensitivity", "IsInertiaEnabled"]);
         let keys: Vec<&String> = schema.as_object().unwrap().keys().collect();
-        assert_eq!(keys.len(), 8);
+        assert_eq!(keys.len(), 9);
         let order = [
             "\"source\"",
             "\"enums\"",
@@ -1132,6 +1162,7 @@ pub(crate) mod tests {
             "\"input_schemes\"",
             "\"command_aliases\"",
             "\"drag_actions\"",
+            "\"drag_parameters\"",
         ];
         let positions: Vec<usize> = order
             .iter()
