@@ -153,6 +153,7 @@ impl FormatProvider for HeifProvider {
             page_count: 0,
             orientation: 0,
             icc_profile: handle.color_profile_raw().map(|profile| profile.data),
+            color: lt_format_api::ColorInfo::default(),
             modes: DecodeModes {
                 full: true,
                 scaled: false,

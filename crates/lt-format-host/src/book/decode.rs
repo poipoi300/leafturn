@@ -838,6 +838,7 @@ mod tests {
                 page_count: 0,
                 orientation: 6,
                 icc_profile: None,
+                color: lt_format_api::ColorInfo::default(),
                 modes: DecodeModes {
                     full: true,
                     scaled: true,

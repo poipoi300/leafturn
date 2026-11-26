@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use lt_format_api::{
-    AccessClass, AlphaMode, ByteSource, DecodeModes, DecodeRequest, DecodeTarget, Description,
-    Disposal, Entry, EntryKind, FormatProvider, FrameShape, FrameSink, FrameTiming, Level, Limit,
-    ListPage, MediaClass, PixelFormat, ProbeResult, ProviderError, ProviderInfo, ReadError, Region,
-    Session, WIT,
+    AccessClass, AlphaMode, ByteSource, Cicp, ColorInfo, ColorModel, DecodeModes, DecodeRequest,
+    DecodeTarget, Description, Disposal, Entry, EntryKind, FormatProvider, FrameShape, FrameSink,
+    FrameTiming, Level, Limit, ListPage, MediaClass, PixelFormat, ProbeResult, ProviderError,
+    ProviderInfo, ReadError, Region, Session, WIT,
 };
 use serde_reflection::{
     ContainerFormat, Format, Named, Registry, Tracer, TracerConfig, VariantFormat,
@@ -31,6 +31,9 @@ fn rust_registry() -> Registry {
         ProbeResult,
         ProviderInfo,
         PixelFormat,
+        ColorModel,
+        Cicp,
+        ColorInfo,
         AlphaMode,
         FrameShape,
         Disposal,

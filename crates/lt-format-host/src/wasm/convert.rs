@@ -61,6 +61,45 @@ pub fn format(value: wit::PixelFormat) -> api::PixelFormat {
         wit::PixelFormat::Bgra8 => api::PixelFormat::Bgra8,
         wit::PixelFormat::Gray8 => api::PixelFormat::Gray8,
         wit::PixelFormat::Rgba16 => api::PixelFormat::Rgba16,
+        wit::PixelFormat::Cmyk8 => api::PixelFormat::Cmyk8,
+    }
+}
+
+fn color_model(value: wit::ColorModel) -> api::ColorModel {
+    match value {
+        wit::ColorModel::Rgb => api::ColorModel::Rgb,
+        wit::ColorModel::Gray => api::ColorModel::Gray,
+        wit::ColorModel::Cmyk => api::ColorModel::Cmyk,
+    }
+}
+
+fn cicp(value: wit::Cicp) -> api::Cicp {
+    let wit::Cicp {
+        primaries,
+        transfer,
+        matrix,
+        full_range,
+    } = value;
+    api::Cicp {
+        primaries,
+        transfer,
+        matrix,
+        full_range,
+    }
+}
+
+fn color_info(value: wit::ColorInfo) -> api::ColorInfo {
+    let wit::ColorInfo {
+        model,
+        bit_depth,
+        cicp: tag,
+        icc_oversized,
+    } = value;
+    api::ColorInfo {
+        model: color_model(model),
+        bit_depth,
+        cicp: tag.map(cicp),
+        icc_oversized,
     }
 }
 
@@ -109,6 +148,7 @@ pub fn description(value: wit::Description) -> api::Description {
         page_count,
         orientation,
         icc_profile,
+        color,
         modes,
         peak_working_set,
     } = value;
@@ -121,6 +161,7 @@ pub fn description(value: wit::Description) -> api::Description {
         page_count,
         orientation,
         icc_profile,
+        color: color_info(color),
         modes: api::DecodeModes {
             full: modes.contains(wit::DecodeModes::FULL),
             scaled: modes.contains(wit::DecodeModes::SCALED),
@@ -326,8 +367,17 @@ mod tests {
             [0, 1, 2]
         );
         assert_eq!(
-            [P::Rgba8, P::Bgra8, P::Gray8, P::Rgba16].map(|value| format(value) as u8),
-            [0, 1, 2, 3]
+            [P::Rgba8, P::Bgra8, P::Gray8, P::Rgba16, P::Cmyk8].map(|value| format(value) as u8),
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            [
+                wit::ColorModel::Rgb,
+                wit::ColorModel::Gray,
+                wit::ColorModel::Cmyk
+            ]
+            .map(|value| color_model(value) as u8),
+            [0, 1, 2]
         );
         assert_eq!(
             [Al::Opaque, Al::Straight, Al::Premultiplied].map(|value| alpha(value) as u8),
@@ -370,6 +420,17 @@ mod tests {
             page_count: 3,
             orientation: 4,
             icc_profile: Some(vec![9]),
+            color: wit::ColorInfo {
+                model: wit::ColorModel::Rgb,
+                bit_depth: 10,
+                cicp: Some(wit::Cicp {
+                    primaries: 12,
+                    transfer: 13,
+                    matrix: 0,
+                    full_range: true,
+                }),
+                icc_oversized: true,
+            },
             modes: wit::DecodeModes::SCALED,
             peak_working_set: 8,
         });
@@ -398,6 +459,15 @@ mod tests {
             (3, 4, 8)
         );
         assert_eq!(description.icc_profile, Some(vec![9]));
+        assert_eq!(
+            description.color,
+            api::ColorInfo {
+                model: api::ColorModel::Rgb,
+                bit_depth: 10,
+                cicp: Some(api::Cicp::DISPLAY_P3),
+                icc_oversized: true,
+            }
+        );
         let info = info(wit::ProviderInfo {
             id: "i".into(),
             version: "v".into(),

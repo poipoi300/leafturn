@@ -47,6 +47,32 @@ interface types {
         bgra8,
         gray8,
         rgba16,
+        cmyk8,
+    }
+
+    /// Source colour model prior to RGBA expansion, or CMYK for `cmyk8`.
+    enum color-model {
+        rgb,
+        gray,
+        cmyk,
+    }
+
+    /// ITU-T H.273 / ISO/IEC 23091-2 coding-independent code points.
+    record cicp {
+        primaries: u8,
+        transfer: u8,
+        matrix: u8,
+        full-range: bool,
+    }
+
+    /// Colour metadata preserved from the source container or bitstream.
+    record color-info {
+        model: color-model,
+        /// Native bits per channel (e.g. 8, 10, 12, 16), or 0 when unknown.
+        bit-depth: u8,
+        cicp: option<cicp>,
+        /// True when an embedded ICC profile exceeded the byte cap and was dropped.
+        icc-oversized: bool,
     }
 
     enum alpha-mode {
@@ -93,6 +119,7 @@ interface types {
         /// EXIF orientation 1..=8, or 0 when absent.
         orientation: u8,
         icc-profile: option<list<u8>>,
+        color: color-info,
         modes: decode-modes,
         /// Peak bytes the provider needs beyond its output, for reservations.
         peak-working-set: u64,

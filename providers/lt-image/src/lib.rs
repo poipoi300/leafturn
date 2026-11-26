@@ -296,6 +296,7 @@ fn describe(
         page_count: 0,
         orientation,
         icc_profile,
+        color: lt_format_api::ColorInfo::default(),
         modes: DecodeModes {
             full: true,
             ..DecodeModes::default()

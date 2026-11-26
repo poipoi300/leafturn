@@ -110,6 +110,7 @@ impl FormatProvider for PngProvider {
                     page_count: 0,
                     orientation: 0,
                     icc_profile: info.icc_profile.as_ref().map(|profile| profile.to_vec()),
+                    color: lt_format_api::ColorInfo::default(),
                     modes: DecodeModes {
                         full: true,
                         scaled: false,

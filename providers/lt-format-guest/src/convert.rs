@@ -61,6 +61,45 @@ fn format_into(value: api::PixelFormat) -> wit::PixelFormat {
         api::PixelFormat::Bgra8 => wit::PixelFormat::Bgra8,
         api::PixelFormat::Gray8 => wit::PixelFormat::Gray8,
         api::PixelFormat::Rgba16 => wit::PixelFormat::Rgba16,
+        api::PixelFormat::Cmyk8 => wit::PixelFormat::Cmyk8,
+    }
+}
+
+fn color_model_into(value: api::ColorModel) -> wit::ColorModel {
+    match value {
+        api::ColorModel::Rgb => wit::ColorModel::Rgb,
+        api::ColorModel::Gray => wit::ColorModel::Gray,
+        api::ColorModel::Cmyk => wit::ColorModel::Cmyk,
+    }
+}
+
+fn cicp_into(value: api::Cicp) -> wit::Cicp {
+    let api::Cicp {
+        primaries,
+        transfer,
+        matrix,
+        full_range,
+    } = value;
+    wit::Cicp {
+        primaries,
+        transfer,
+        matrix,
+        full_range,
+    }
+}
+
+fn color_info_into(value: api::ColorInfo) -> wit::ColorInfo {
+    let api::ColorInfo {
+        model,
+        bit_depth,
+        cicp,
+        icc_oversized,
+    } = value;
+    wit::ColorInfo {
+        model: color_model_into(model),
+        bit_depth,
+        cicp: cicp.map(cicp_into),
+        icc_oversized,
     }
 }
 
@@ -109,6 +148,7 @@ pub fn description_into(value: api::Description) -> wit::Description {
         page_count,
         orientation,
         icc_profile,
+        color,
         modes,
         peak_working_set,
     } = value;
@@ -130,6 +170,7 @@ pub fn description_into(value: api::Description) -> wit::Description {
         page_count,
         orientation,
         icc_profile,
+        color: color_info_into(color),
         modes: flags,
         peak_working_set,
     }
@@ -342,6 +383,12 @@ mod tests {
             page_count: 5,
             orientation: 6,
             icc_profile: Some(vec![1, 2]),
+            color: api::ColorInfo {
+                model: api::ColorModel::Cmyk,
+                bit_depth: 16,
+                cicp: Some(api::Cicp::SRGB),
+                icc_oversized: false,
+            },
             modes: api::DecodeModes {
                 full: true,
                 scaled: false,
@@ -365,10 +412,30 @@ mod tests {
         assert!(matches!(wit.alpha, wit::AlphaMode::Premultiplied));
         let delays: Vec<_> = wit.frames.iter().map(|frame| frame.delay_ms).collect();
         assert_eq!(delays, [10, 20, 30]);
+        assert!(matches!(wit.color.model, wit::ColorModel::Cmyk));
+        assert_eq!(wit.color.bit_depth, 16);
+        assert!(matches!(
+            wit.color.cicp,
+            Some(wit::Cicp {
+                primaries: 1,
+                transfer: 13,
+                matrix: 0,
+                full_range: true
+            })
+        ));
+        assert!(matches!(
+            color_model_into(api::ColorModel::Rgb),
+            wit::ColorModel::Rgb
+        ));
+        assert!(matches!(
+            color_model_into(api::ColorModel::Gray),
+            wit::ColorModel::Gray
+        ));
         for (format, alpha) in [
             (api::PixelFormat::Rgba8, api::AlphaMode::Opaque),
             (api::PixelFormat::Bgra8, api::AlphaMode::Straight),
             (api::PixelFormat::Gray8, api::AlphaMode::Opaque),
+            (api::PixelFormat::Cmyk8, api::AlphaMode::Opaque),
         ] {
             let shape = shape_into(api::FrameShape {
                 width: 1,

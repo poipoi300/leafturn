@@ -22,6 +22,7 @@ fn buf(width: u32, height: u32) -> FrameBuf {
         page_count: 0,
         orientation: 0,
         icc_profile: None,
+        color: lt_format_api::ColorInfo::default(),
         modes: lt_format_api::DecodeModes {
             full: true,
             scaled: false,
