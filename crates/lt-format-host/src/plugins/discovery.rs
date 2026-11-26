@@ -10,6 +10,11 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use cap_fs_ext::OpenOptionsSyncExt as _;
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
 use sha2::{Digest as _, Sha256};
 
 use super::PayloadHash;
@@ -195,14 +200,51 @@ fn io_error(file: &str, error: &io::Error) -> DiscoveryError {
     }
 }
 
+/// Opens the folder `path`, whose own path may go through links, as a handle
+/// that its files are opened relative to. Renaming or replacing the folder
+/// afterwards changes nothing that is read through the handle.
+pub(crate) fn open_folder(path: &Path) -> io::Result<Dir> {
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    Dir::open_ambient_dir(path, ambient_authority())
+}
+
 /// Opens `path` if it is a regular file within `limit` bytes; `None` when
-/// nothing is there.
+/// nothing is there. Several files of one folder are better opened through
+/// [`open_folder`] and [`open_regular_in`], so they all come from the same
+/// folder.
 pub(crate) fn open_regular(
     path: &Path,
     file: &str,
     limit: u64,
 ) -> Result<Option<(File, u64)>, DiscoveryError> {
-    let metadata = match fs::symlink_metadata(path) {
+    let Some(name) = path.file_name() else {
+        return Err(DiscoveryError::NotAFile(file.to_owned()));
+    };
+    let folder = match open_folder(path.parent().unwrap_or(Path::new("."))) {
+        Ok(folder) => folder,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(file, &error)),
+    };
+    open_regular_in(&folder, name, file, limit)
+}
+
+/// Opens `name` in `folder` if it is a regular file within `limit` bytes;
+/// `None` when nothing is there. A link in its place is refused and a FIFO
+/// is not waited for, and what was checked may have been replaced since, so
+/// what was opened is judged. On Windows a cloud or deduplicated file, which
+/// is a reparse point that is still this file, is reopened to be read.
+pub(crate) fn open_regular_in(
+    folder: &Dir,
+    name: impl AsRef<Path>,
+    file: &str,
+    limit: u64,
+) -> Result<Option<(File, u64)>, DiscoveryError> {
+    let name = name.as_ref();
+    let metadata = match folder.symlink_metadata(name) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error(file, &error)),
@@ -216,8 +258,7 @@ pub(crate) fn open_regular(
             limit,
         });
     }
-    // What was checked may have been replaced since: judge what was opened.
-    let handle = open_unfollowed(path).map_err(|error| io_error(file, &error))?;
+    let handle = open_nofollow(folder, name).map_err(|error| io_error(file, &error))?;
     let opened = handle.metadata().map_err(|error| io_error(file, &error))?;
     if !opened.is_file() {
         return Err(DiscoveryError::NotAFile(file.to_owned()));
@@ -228,28 +269,49 @@ pub(crate) fn open_regular(
             limit,
         });
     }
+    #[cfg(windows)]
+    if is_reparse_point(&opened) {
+        use cap_fs_ext::Reopen as _;
+        // The open handle already showed this is no redirect: let the cloud
+        // provider hydrate this same object when its data is read.
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::Yes);
+        let reopened = handle
+            .reopen(&options)
+            .map_err(|error| io_error(file, &error))?;
+        let len = reopened
+            .metadata()
+            .map_err(|error| io_error(file, &error))?
+            .len();
+        if len > limit {
+            return Err(DiscoveryError::TooLarge {
+                file: file.to_owned(),
+                limit,
+            });
+        }
+        return Ok(Some((reopened, len)));
+    }
     Ok(Some((handle, opened.len())))
 }
 
-/// Opens `path` for reading without following a symlink in its place or
-/// waiting for a FIFO's writer, so a file swapped in after a check is
-/// opened as itself.
-fn open_unfollowed(path: &Path) -> io::Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
+/// Opens `name` in `folder` for reading without following a link in its
+/// place or waiting for a FIFO's writer.
+fn open_nofollow(folder: &Dir, name: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        /// `FILE_FLAG_OPEN_REPARSE_POINT`: a link is opened, not its target.
-        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(OPEN_REPARSE_POINT);
-    }
-    options.open(path)
+    options.nonblock(true);
+    folder
+        .open_with(name, &options)
+        .map(cap_std::fs::File::into_std)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`.
+    const REPARSE_POINT: u32 = 0x0400;
+    metadata.file_attributes() & REPARSE_POINT != 0
 }
 
 /// Reads at most `limit` bytes of a regular file; `None` when it is absent.
@@ -258,9 +320,26 @@ pub(crate) fn read_optional(
     file: &str,
     limit: u64,
 ) -> Result<Option<Vec<u8>>, DiscoveryError> {
-    let Some((handle, _)) = open_regular(path, file, limit)? else {
-        return Ok(None);
-    };
+    open_regular(path, file, limit)?
+        .map(|(handle, _)| read_handle(handle, file, limit))
+        .transpose()
+}
+
+fn read_optional_in(
+    folder: &Dir,
+    name: &str,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, DiscoveryError> {
+    open_regular_in(folder, name, name, limit)?
+        .map(|(handle, _)| read_handle(handle, name, limit))
+        .transpose()
+}
+
+fn read_required_in(folder: &Dir, name: &str, limit: u64) -> Result<Vec<u8>, DiscoveryError> {
+    read_optional_in(folder, name, limit)?.ok_or_else(|| DiscoveryError::Missing(name.to_owned()))
+}
+
+fn read_handle(handle: File, file: &str, limit: u64) -> Result<Vec<u8>, DiscoveryError> {
     let mut bytes = Vec::new();
     handle
         .take(limit + 1)
@@ -272,11 +351,7 @@ pub(crate) fn read_optional(
             limit,
         });
     }
-    Ok(Some(bytes))
-}
-
-fn read_required(path: &Path, file: &str, limit: u64) -> Result<Vec<u8>, DiscoveryError> {
-    read_optional(path, file, limit)?.ok_or_else(|| DiscoveryError::Missing(file.to_owned()))
+    Ok(bytes)
 }
 
 /// Streams a regular file of at most `limit` bytes through SHA-256.
@@ -287,6 +362,20 @@ pub(crate) fn hash_file(
 ) -> Result<(PayloadHash, u64), DiscoveryError> {
     let (handle, _) =
         open_regular(path, file, limit)?.ok_or_else(|| DiscoveryError::Missing(file.to_owned()))?;
+    hash_handle(handle, file, limit)
+}
+
+fn hash_file_in(
+    folder: &Dir,
+    name: &str,
+    limit: u64,
+) -> Result<(PayloadHash, u64), DiscoveryError> {
+    let (handle, _) = open_regular_in(folder, name, name, limit)?
+        .ok_or_else(|| DiscoveryError::Missing(name.to_owned()))?;
+    hash_handle(handle, name, limit)
+}
+
+fn hash_handle(handle: File, file: &str, limit: u64) -> Result<(PayloadHash, u64), DiscoveryError> {
     let mut hasher = Sha256::new();
     let mut reader = handle.take(limit + 1);
     let mut buffer = vec![0; 64 << 10];
@@ -314,26 +403,27 @@ pub(crate) fn hash_file(
 }
 
 /// Reads and checks one plugin directory: its manifest, its license and its
-/// payload's hash, and its signature if it has one.
+/// payload's hash, and its signature if it has one. The directory is opened
+/// once and every file is read from that handle, so replacing the directory
+/// meanwhile cannot mix two plugins.
 ///
 /// # Errors
 ///
 /// The first file that is missing, unreadable or broken.
 pub fn inspect(dir: &Path, root: RootKind) -> Result<Discovered, DiscoveryError> {
-    let manifest_bytes =
-        read_required(&dir.join(MANIFEST_FILE), MANIFEST_FILE, MAX_MANIFEST_BYTES)?;
+    let folder = open_folder(dir).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => DiscoveryError::Missing(MANIFEST_FILE.to_owned()),
+        _ => io_error(MANIFEST_FILE, &error),
+    })?;
+    let manifest_bytes = read_required_in(&folder, MANIFEST_FILE, MAX_MANIFEST_BYTES)?;
     let text =
         std::str::from_utf8(&manifest_bytes).map_err(|_| DiscoveryError::NotUtf8(MANIFEST_FILE))?;
     let manifest = Manifest::parse(text).map_err(DiscoveryError::Manifest)?;
-    let license = read_required(&dir.join(LICENSE_FILE), LICENSE_FILE, MAX_LICENSE_BYTES)?;
+    let license = read_required_in(&folder, LICENSE_FILE, MAX_LICENSE_BYTES)?;
     if license.iter().all(u8::is_ascii_whitespace) {
         return Err(DiscoveryError::EmptyLicense);
     }
-    let (hash, payload_bytes) = hash_file(
-        &dir.join(&manifest.payload),
-        &manifest.payload,
-        MAX_PAYLOAD_BYTES,
-    )?;
+    let (hash, payload_bytes) = hash_file_in(&folder, &manifest.payload, MAX_PAYLOAD_BYTES)?;
     if let Some(declared) = manifest.sha256
         && declared != hash
     {
@@ -342,13 +432,9 @@ pub fn inspect(dir: &Path, root: RootKind) -> Result<Discovered, DiscoveryError>
             actual: hash,
         });
     }
-    let signature = read_optional(
-        &dir.join(SIGNATURE_FILE),
-        SIGNATURE_FILE,
-        MAX_SIGNATURE_BYTES,
-    )?
-    .map(|bytes| String::from_utf8(bytes).map_err(|_| DiscoveryError::NotUtf8(SIGNATURE_FILE)))
-    .transpose()?;
+    let signature = read_optional_in(&folder, SIGNATURE_FILE, MAX_SIGNATURE_BYTES)?
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| DiscoveryError::NotUtf8(SIGNATURE_FILE)))
+        .transpose()?;
     Ok(Discovered {
         dir: dir.to_owned(),
         root,
@@ -667,11 +753,85 @@ pub(crate) mod tests {
         );
         // Swapped in after the check, a FIFO opens at once and a symlink not
         // at all, so neither is read.
-        let fifo = open_unfollowed(&plugin_dir.join("plugin.wasm")).unwrap();
+        let folder = open_folder(&plugin_dir).unwrap();
+        let fifo = open_nofollow(&folder, Path::new("plugin.wasm")).unwrap();
         assert!(!fifo.metadata().unwrap().is_file());
         fs::remove_file(plugin_dir.join("plugin.wasm")).unwrap();
         symlink(&outside, plugin_dir.join("plugin.wasm")).unwrap();
-        assert!(open_unfollowed(&plugin_dir.join("plugin.wasm")).is_err());
+        assert!(open_nofollow(&folder, Path::new("plugin.wasm")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_file_comes_from_the_folder_that_was_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugin");
+        wasm_plugin(&plugin_dir, "org.example.a", b"first");
+        let folder = open_folder(&plugin_dir).unwrap();
+        // The folder is replaced by another plugin after it was opened.
+        fs::rename(&plugin_dir, dir.path().join("moved")).unwrap();
+        wasm_plugin(&plugin_dir, "org.example.b", b"second");
+        let manifest = read_required_in(&folder, MANIFEST_FILE, MAX_MANIFEST_BYTES).unwrap();
+        assert!(
+            String::from_utf8(manifest)
+                .unwrap()
+                .contains("org.example.a")
+        );
+        let (hash, _) = hash_file_in(&folder, "plugin.wasm", MAX_PAYLOAD_BYTES).unwrap();
+        assert_eq!(hash, PayloadHash::of(b"first"));
+        assert_eq!(
+            inspect(&plugin_dir, RootKind::User).unwrap().hash,
+            PayloadHash::of(b"second")
+        );
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("plugin");
+        wasm_plugin(&plugin_dir, "org.example.a", b"payload");
+        fs::write(dir.path().join("outside.wasm"), b"secret").unwrap();
+        let folder = open_folder(&plugin_dir).unwrap();
+        for name in ["../outside.wasm", "/etc/passwd", "sub/../../outside.wasm"] {
+            assert!(
+                matches!(
+                    open_regular_in(&folder, name, "payload", 100),
+                    Err(DiscoveryError::Io { .. } | DiscoveryError::NotAFile(_)) | Ok(None)
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            open_regular_in(&folder, "../outside.wasm", "payload", 100)
+                .map(|opened| opened.is_some()),
+            Err(DiscoveryError::Io {
+                file: "payload".into(),
+                message: "a path led outside of the filesystem".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_is_a_missing_manifest_and_a_file_is_not_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            inspect(&dir.path().join("absent"), RootKind::User).unwrap_err(),
+            DiscoveryError::Missing(MANIFEST_FILE.into())
+        );
+        assert!(
+            open_regular(&dir.path().join("absent/file"), "f", 1)
+                .unwrap()
+                .is_none()
+        );
+        fs::write(dir.path().join("file"), "x").unwrap();
+        assert!(matches!(
+            inspect(&dir.path().join("file"), RootKind::User).unwrap_err(),
+            DiscoveryError::Io { .. }
+        ));
+        assert_eq!(
+            open_regular(Path::new("/"), "root", 1).unwrap_err(),
+            DiscoveryError::NotAFile("root".into())
+        );
     }
 
     #[test]

@@ -17,7 +17,8 @@ use lt_format_api::{MediaClass, ProviderInfo};
 use super::PayloadHash;
 use super::capability::{Capability, Grant, GrantDiff};
 use super::discovery::{
-    Discovered, DiscoveryError, RootKind, Roots, Scan, inspect, open_regular, read_optional, scan,
+    Discovered, DiscoveryError, RootKind, Roots, Scan, inspect, open_folder, open_regular_in,
+    read_optional, scan,
 };
 use super::discovery::{
     MAX_LICENSE_BYTES, MAX_MANIFEST_BYTES, MAX_PAYLOAD_BYTES, MAX_SIGNATURE_BYTES,
@@ -1384,8 +1385,10 @@ fn copy_plugin(staged: &Discovered, into: &Path) -> Result<(), ManagerError> {
         (payload, MAX_PAYLOAD_BYTES),
         (SIGNATURE_FILE, MAX_SIGNATURE_BYTES),
     ];
+    // One handle on the staged folder, so the four files are all its own.
+    let folder = open_folder(&staged.dir).map_err(failed)?;
     for (name, limit) in files {
-        let Some((mut handle, _)) = open_regular(&staged.dir.join(name), name, limit)? else {
+        let Some((mut handle, _)) = open_regular_in(&folder, name, name, limit)? else {
             continue;
         };
         let mut file = fs::File::create(into.join(name)).map_err(failed)?;

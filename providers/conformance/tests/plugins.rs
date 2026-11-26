@@ -52,6 +52,7 @@ impl Env {
     }
 
     /// The manager as an application opts in to native workers.
+    #[cfg(target_os = "linux")]
     fn manager(&self) -> PluginManager {
         PluginManager::open(self.config().with_native()).unwrap()
     }

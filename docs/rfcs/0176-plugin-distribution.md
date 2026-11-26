@@ -25,8 +25,13 @@ A plugin is a directory:
 
 Every file must be a regular file inside the directory: a symlink, device,
 FIFO or directory in its place makes the plugin invalid, and the file is not
-read. Each file is opened without following a link or waiting on a FIFO and
-checked once open, so a file swapped in after a check is still refused.
+read. The directory is opened once and its files are opened relative to that
+handle, so renaming or replacing the directory meanwhile cannot mix two
+plugins, and a name that leaves the directory is refused. Each file is
+opened without following a link or waiting on a FIFO and checked once open,
+so a file swapped in after a check is still refused. On Windows, a cloud or
+deduplicated file, a reparse point that is still the same file, is reopened
+to be read.
 Nothing else in the directory is read or installed.
 
 ## Discovery
