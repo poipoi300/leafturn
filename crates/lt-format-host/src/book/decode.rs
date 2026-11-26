@@ -390,15 +390,15 @@ impl PageDecode {
                 let bytes = if let Some(held) = held {
                     held
                 } else {
-                    let mut reader = index.open_member(&guarded, *slot)?;
-                    let len = usize::try_from(self.size).expect("member size is bounded");
-                    let mut bytes = vec![0; len];
                     // A chunk is one read, and cancellation is checked between chunks.
                     let chunk = if sequential {
                         source.remote_read()
                     } else {
                         ARCHIVE_CHUNK
                     };
+                    let mut reader = index.open_member_in_blocks(&guarded, *slot, chunk)?;
+                    let len = usize::try_from(self.size).expect("member size is bounded");
+                    let mut bytes = vec![0; len];
                     for chunk in bytes.chunks_mut(chunk) {
                         check_cancel(cancelled)?;
                         reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
