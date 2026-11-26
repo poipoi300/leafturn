@@ -10,11 +10,16 @@
 //! - [`grant`]: the sandbox's folder grants, behind a portal trait.
 //! - [`open`]: the recoverable ways opening a book fails.
 //! - [`wheel`]: the user's pointer-wheel scroll setting.
+//! - [`print`]: cross-platform OS print dispatch without shell invocation.
+//! - [`external_app`]: parameterised external-application launch rules and
+//!   private read-only temp extraction for archive-backed pages.
 
 pub mod activation;
+pub mod external_app;
 pub mod grant;
 pub mod instance;
 pub mod open;
+pub mod print;
 pub mod profile;
 pub mod wheel;
 
