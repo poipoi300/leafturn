@@ -1,0 +1,5 @@
+schema_version = 1
+
+[BookSetting]
+default_source = "neeview-46.3-book-setting-config"
+BaseScale = nan

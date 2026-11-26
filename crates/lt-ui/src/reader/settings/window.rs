@@ -191,6 +191,7 @@ impl SettingsWindow {
                 title: Some("Leafturn settings".into()),
                 ..TitlebarOptions::default()
             }),
+            app_id: Some(lt_platform::APP_ID.to_owned()),
             ..WindowOptions::default()
         };
         let reader = reader.clone();

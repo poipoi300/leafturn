@@ -1,0 +1,12 @@
+schema_version = 1
+
+[Command]
+PresetInputScheme = "TypeA"
+PresetPageReadOrder = "RightToLeft"
+
+[Shortcuts]
+"view.rotate.right" = ["Shift+r", "R"]
+"view.refit" = []
+
+[Shortcuts."view.pan"]
+ViewScrollUp = ["w"]

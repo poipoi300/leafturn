@@ -9,8 +9,10 @@ The [first reader build](docs/kill-test/README.md) opens CBZ and CBR comics on L
 - [GitHub issues](https://github.com/poipoi300/leafturn/issues) and the
   [Leafturn project board](https://github.com/users/poipoi300/projects/2): the roadmap, milestones
   and open work.
+- [`docs/packaging/linux.md`](docs/packaging/linux.md): the Flatpak, the signed tarball, the
+  locked-build recipe and what has been verified on which desktops.
 - `docs/rfcs/`: stable public contracts for command IDs, native settings, `library.sqlite`, theme
-  tokens and `keymap.toml`.
+  tokens, `keymap.toml` and Luau scripting.
 - `scripts/fetch-neeview-ref.sh` checks out the NeeView 46.3 behavioural source into
   `ref/NeeView` (git-ignored).
 
@@ -97,7 +99,9 @@ appearance with no transitions.
 
 Install rustup, uv and Bash (Git Bash works on Windows). On Linux, the workspace build also
 requires the libarchive development package (`libarchive-dev` on Debian and Ubuntu) for the
-separate archive worker. Run these commands from the repository root.
+separate archive worker. The isolated audio tests in `lt-format-host` start a private
+PipeWire graph, so install `pipewire` and `wireplumber` as well (the same names on
+Debian and Ubuntu). Run these commands from the repository root.
 
 ```sh
 rustup component add llvm-tools-preview

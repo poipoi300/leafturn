@@ -1,0 +1,9 @@
+// @name Per-book reading setup
+// @description Slower scrolling for books marked (S), right-to-left for new manga.
+
+var slow = nv.Book.Path.match(/\(S\)/) != null
+nv.Command.NextScrollPage.Parameter.Scroll = slow ? 0.25 : 0.75
+nv.Command.NextPage.ShortCutKey = slow ? "Right" : "Right,LeftClick"
+if (nv.Book.IsNew) {
+    nv.Book.Config.BookReadOrder = "RightToLeft"
+}

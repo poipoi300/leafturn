@@ -592,7 +592,7 @@ static SETTINGS: &[Setting] = &[
         "Background.BackgroundType",
         "Canvas",
         "The colour behind the pages. Black and White paint the shade picked from their \
-         menus, and Match page takes it from the top-left pixel of the first page on screen.",
+         menus, and Match page takes the main colour of the outer border of the pages on screen.",
         Control::Choice(CANVAS),
     ),
     leafturn(

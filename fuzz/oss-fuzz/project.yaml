@@ -1,0 +1,10 @@
+# OSS-Fuzz project definition, copied to projects/leafturn/ in google/oss-fuzz
+# when Leafturn reaches beta; docs/fuzzing.md lists the steps. Onboarding adds
+# primary_contact: the maintainer's address, which must be a Google account.
+homepage: "https://github.com/poipoi300/leafturn"
+main_repo: "https://github.com/poipoi300/leafturn"
+language: rust
+fuzzing_engines:
+  - libfuzzer
+sanitizers:
+  - address
