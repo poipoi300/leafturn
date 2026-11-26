@@ -39,10 +39,10 @@ impl PageGeometry {
     /// use this rounding, so a window's coordinates mean the same to each.
     #[must_use]
     pub fn scaled(&self, edge: u32) -> (u32, u32) {
-        let long = u64::from(self.width.max(self.height)).max(1);
-        let edge = u64::from(edge.max(1));
+        let long = u128::from(self.width.max(self.height)).max(1);
+        let edge = u128::from(edge.max(1));
         let fit = |side: u32| {
-            let scaled = (u64::from(side) * edge * 2 + long) / (long * 2);
+            let scaled = (u128::from(side) * edge * 2 + long) / (long * 2);
             u32::try_from(scaled.max(1)).unwrap_or(u32::MAX)
         };
         if self.width >= self.height {
@@ -132,6 +132,11 @@ impl OutlinePage {
         if self.entries.len() > limit.min(MAX_OUTLINE_PAGE) as usize {
             return Err(ProviderError::LimitExceeded(Limit::Entries));
         }
+        if self.entries.is_empty() && self.next.is_some() {
+            return Err(ProviderError::OutputRejected(
+                "an empty outline page named a next one".into(),
+            ));
+        }
         if self.next.is_some_and(|next| next <= cursor) {
             return Err(ProviderError::OutputRejected(format!(
                 "outline cursor {cursor} did not advance"
@@ -189,6 +194,15 @@ mod tests {
     }
 
     #[test]
+    fn geometry_at_the_extremes_neither_overflows_nor_passes_the_check() {
+        let extreme = geometry(u32::MAX, u32::MAX, u32::MAX);
+        assert_eq!(extreme.ceiling(), (u32::MAX, u32::MAX));
+        assert_eq!(extreme.scaled(u32::MAX), (u32::MAX, u32::MAX));
+        assert!(extreme.checked().is_ok());
+        assert!(geometry(u32::MAX, 1, 1).checked().is_err());
+    }
+
+    #[test]
     fn geometry_that_is_empty_or_beyond_its_ceiling_is_refused() {
         assert!(geometry(600, 800, 4000).checked().is_ok());
         assert!(geometry(0, 800, 4000).checked().is_err());
@@ -214,6 +228,11 @@ mod tests {
             Err(ProviderError::LimitExceeded(Limit::Entries))
         );
         assert!(page(fine(), Some(2)).checked(2, 4, 2).is_err());
+        assert!(
+            page(Vec::new(), Some(9)).checked(2, 4, 2).is_err(),
+            "an empty page that goes on would stall the walk"
+        );
+        assert!(page(Vec::new(), None).checked(2, 4, 2).is_ok());
         assert!(page(fine(), None).checked(0, 4, 1).is_err(), "page 1 of 1");
         let long = "é".repeat(MAX_OUTLINE_TITLE_BYTES);
         assert!(

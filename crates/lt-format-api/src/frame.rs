@@ -139,6 +139,11 @@ impl OutputContract {
         max_bytes: u64,
     ) -> Result<Self, ProviderError> {
         let (width, height) = (geometry.width, geometry.height);
+        if width == 0 || height == 0 {
+            return Err(ProviderError::OutputRejected(
+                "the page has no pixels".into(),
+            ));
+        }
         let size = match target {
             DecodeTarget::Full => ExpectedSize::Exact { width, height },
             DecodeTarget::Scaled(0) => {
@@ -536,6 +541,21 @@ mod tests {
                 .reserve(shape(8, 6))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_page_without_pixels_has_no_contract() {
+        let mut document = description(0, 0);
+        document.page_count = 1;
+        let page = PageGeometry {
+            width: 0,
+            height: 0,
+            max_edge: 100,
+        };
+        for target in [DecodeTarget::Full, DecodeTarget::Scaled(50)] {
+            assert!(OutputContract::for_page(&document, &page, 0, target, u64::MAX).is_err());
+            assert!(OutputContract::for_request(&document, 0, target, u64::MAX).is_err());
+        }
     }
 
     fn description(width: u32, height: u32) -> Description {
