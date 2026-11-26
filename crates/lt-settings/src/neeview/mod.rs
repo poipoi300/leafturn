@@ -8,6 +8,7 @@
 //! from the NeeView 46.3 source (MIT, commit 686a433); each module names the
 //! files it follows.
 
+pub mod apply;
 pub mod commands;
 pub mod format;
 pub use lt_json as json;

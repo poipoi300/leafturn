@@ -201,7 +201,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     })
 }
 
-pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
+pub(crate) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_book(CURRENT, &settings.current_book)?;
     validate_book(DEFAULT, &settings.default_book)?;
     validate_view(settings.view_transforms)?;

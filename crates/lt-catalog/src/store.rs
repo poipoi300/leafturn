@@ -207,6 +207,20 @@ impl Catalog {
         })
     }
 
+    /// Writes a consistent snapshot of this catalog to `destination` using SQLite's backup API.
+    ///
+    /// The snapshot is synced to disk before returning so callers can stage
+    /// changes against an isolated copy and commit them atomically.
+    pub fn snapshot_to(&self, destination: &Path) -> Result<(), StoreError> {
+        self.connection
+            .backup("main", destination, rusqlite::backup::NO_PROGRESS)?;
+        std::fs::File::options()
+            .write(true)
+            .open(destination)?
+            .sync_all()?;
+        Ok(())
+    }
+
     /// Commits the operation as a unit on success and rolls back on error or unwinding.
     pub fn write<T>(
         &mut self,
@@ -651,4 +665,45 @@ fn put_memory(
         return Err(StoreError::UnknownBook(id));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_to_creates_an_independent_consistent_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let original_path = dir.path().join("library.sqlite");
+        let snapshot_path = dir.path().join("staged.sqlite");
+
+        let mut catalog = Catalog::open(&original_path).unwrap();
+        let id = catalog
+            .write(|writer| {
+                let id = writer.neeview_book(r"D:\Manga\Vol 01.zip", None)?;
+                writer.set_history(id, Some(Timestamp(1234)))?;
+                Ok(id)
+            })
+            .unwrap();
+
+        catalog.snapshot_to(&snapshot_path).unwrap();
+
+        // Mutating the snapshot must not affect the original catalog.
+        let mut staged = Catalog::open(&snapshot_path).unwrap();
+        assert_eq!(
+            staged.find_neeview(r"D:\Manga\Vol 01.zip").unwrap(),
+            Some(id)
+        );
+        staged
+            .write(|writer| {
+                let second = writer.neeview_book(r"D:\Manga\Vol 02.zip", None)?;
+                writer.set_bookmark(second, Some(Timestamp(5678)))?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(catalog.find_neeview(r"D:\Manga\Vol 02.zip").unwrap(), None);
+        assert!(catalog.bookmarks().unwrap().is_empty());
+        assert_eq!(staged.bookmarks().unwrap().len(), 1);
+    }
 }

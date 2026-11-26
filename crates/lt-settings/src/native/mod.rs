@@ -1,7 +1,7 @@
 //! Leafturn's versioned native reader settings.
 
 pub mod catalog;
-mod schema;
+pub(crate) mod schema;
 pub(crate) mod store;
 
 use lt_core::{
