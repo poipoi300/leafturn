@@ -12,7 +12,10 @@
 #
 # The command starts from an empty environment plus an allow-list, so it
 # inherits no display, session bus or X authority of the user's session; its
-# environment is checked through /proc before anything is captured.
+# environment is checked through /proc before anything is captured. The
+# session gets a private HOME inside its private runtime dir, removed with it,
+# so nothing reads or writes the user's configuration or caches; SESSION_HOME
+# names another directory to use instead, which is kept.
 set -euo pipefail
 
 node=$1 lane=$2 scale=$3 out=$4 shots=$5
@@ -26,6 +29,9 @@ runtime=$(mktemp -d /tmp/ltb.XXXXXX)
 chmod 700 "$runtime"
 export XDG_RUNTIME_DIR=$runtime
 unset WAYLAND_DISPLAY DISPLAY NIRI_SOCKET SWAYSOCK
+home=${SESSION_HOME:-$runtime/home}
+mkdir -p "$home"
+export HOME=$home
 
 mode=${OUTPUT_MODE:-2560x1440}
 cat >"$runtime/sway.conf" <<EOF
@@ -80,6 +86,7 @@ sleep 1
 
 environ=$(tr '\0' '\n' <"/proc/$app_pid/environ")
 grep -qx "XDG_RUNTIME_DIR=$runtime" <<<"$environ" || { echo "isolation: runtime dir differs" >&2; exit 1; }
+grep -qx "HOME=$home" <<<"$environ" || { echo "isolation: HOME differs" >&2; exit 1; }
 for line in "${expected[@]}"; do
   grep -qx "$line" <<<"$environ" || { echo "isolation: $line missing" >&2; exit 1; }
 done
@@ -95,7 +102,7 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 swaymsg -t get_tree | grep -q '"name": "lt-probe-0"' || { echo "isolation: probe window not in this sway" >&2; exit 1; }
-echo "isolated: pid $app_pid on $runtime ($lane, scale $scale, $node)"
+echo "isolated: pid $app_pid on $runtime, HOME $home ($lane, scale $scale, $node)"
 printf '%s\n' "$environ" >"$out/environ.txt"
 
 "$memwatch" "$app_pid" "$out/memwatch.jsonl" 5 &

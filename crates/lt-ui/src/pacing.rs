@@ -16,7 +16,9 @@ pub enum WindowRole {
     /// A reader window, the first or a detached one. Whichever has focus
     /// draws at the display rate; the others are behind the user's work.
     Reader,
-    /// The settings window: static controls.
+    /// The settings window: static controls. `SettingsWindow::open` keeps
+    /// `WindowOptions::default()`, whose `inactive_frame_interval` is GPUI's
+    /// 33.333 ms cap, this role's interval; the test below pins the two equal.
     Settings,
     /// A window that follows another window's input, such as a loupe or a
     /// floating panel. It is never the active one while it is in use.

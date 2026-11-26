@@ -218,9 +218,12 @@ window and the unsplit reference in the other, on a headless sway output at 125%
 | 150%, 0.4 (L1), cracks and clip only | 610M | 0 | 0 | 0 | 589,155 |
 
 The live scenario drew the 1 px checkerboard, which is flat at level 1, so the two L1 rows
-show only that no tile left a crack and that both windows clip alike. #156 added
-`--pattern checker2px`, which is a 1 px checkerboard at level 1: live level-1 seams
-pass at 125% and 150% on both GPUs, with seam and interior maxima of 0–1 codes and no
+show only that no tile left a crack and that both windows clip alike.
+
+#156 added `--pattern checker2px`, which is a 1 px checkerboard at level 1, and
+`run-suite.sh` now uses it at zoom 0.4. `seams-live` now also fails a capture whose seams
+cross less than 100 codes of contrast. The two L1 rows above fail that check, and
+level-1 seams pass at 125% and 150% on both GPUs, with differences of 0–1 codes and no
 cracks (see [atlas-budget](../atlas-budget/README.md#156-ram-duplication-filtering-live-level-1-seams-and-inactive-windows)).
 
 Under X11, sway scales Xwayland clients from 1×, so fractional seams are only a Wayland

@@ -463,9 +463,11 @@ with code and a measurement. The source is `gpui-pre` 0.3.12, `gpui-pre-wgpu`
 0.3.12 and `wgpu` 30.0.1, the versions in `Cargo.lock`; paths are relative to each
 crate. The live runs used this branch at `dec028d` plus the change. They ran on
 the Radeon 610M (Wayland) or as noted, in a private headless sway started by
-`spikes/b-atlas-compositor/scripts/headless-session.sh`, with a private
-`XDG_RUNTIME_DIR` and `HOME`. Every run wrote its verified environment to
-`environ.txt`. The 1-minute load average during the churns was 27 median and 52
+`spikes/b-atlas-compositor/scripts/headless-session.sh`. The churn and rotate runs
+had a private `XDG_RUNTIME_DIR` from the script and a private `HOME` from the
+caller. The script now makes the `HOME` too, inside its runtime directory, and
+checks it, and the seam runs below used that. Every run wrote its verified
+environment to `environ.txt`. The 1-minute load average during the churns was 27 median and 52
 max on 32 threads, because other builds were running.
 
 ### 1. Atlas sprites keep their CPU bytes, and GPUI cannot release them
@@ -521,13 +523,25 @@ device. That is a design constraint, not an oversight.
   staging term assumes each paint is presented: GPUI skips the flush while the
   surface is lost or occluded. Compositor frames, which the budget does not pace, are
   staged on top.
-- **In the reader, the duplicate is already inside the decode budget.** A tile's
-  sprite is the lt-sched lease's own `RenderImage`, so an atlas that holds a sprite
-  holds its lease. lt-sched counts a leased result against its byte budget until the
-  lease drops (`crates/lt-sched/src/still.rs`, the `pinned` sum in
-  `preempt_background`). The reader's sprite RAM is therefore bounded by `Limits::bytes`:
-  416 MiB by default and 156 MiB with `--low-memory`. The atlas cap (256 or 96 MiB) leaves
-  160 and 60 MiB of it for decode work.
+- **In the reader, the duplicate is inside lt-sched's decoded pool.**
+  - **An atlas sprite pins its decode.** A tile's sprite is the lt-sched lease's own
+    `RenderImage`, so an atlas that holds a sprite holds its lease.
+  - **Pinned results cannot be evicted.** lt-sched evicts only results nobody leases
+    (`make_room`, `crates/lt-sched/src/still.rs:1360-1371`).
+  - **Leased tiles count against `Limits::decoded`.** Every non-background result counts
+    in the decoded residency, which with in-flight output must fit `Limits::decoded`
+    (`shortage`, `still.rs:1343-1349`): 224 MiB by default and 84 MiB with
+    `--low-memory`. Thumbnails have their own `Limits::background` pool of 32 or 12 MiB.
+    `Limits::bytes` (416 or 156 MiB) is input, scratch and decoded together.
+  - **The atlas cap alone would not fit.** It is 256 or 96 MiB, larger than `decoded`.
+  - **What keeps it inside.** A scheduled page prunes its window's atlas, and its model's
+    sprites, on every paint to what the frame drew, the tiles it still wants over the
+    visible area, and the top tile (`PageElement::paint`, `page.rs:1101-1122` and
+    `1172-1174`). A reader window's atlas therefore holds one view's working set. The
+    level clamp keeps that view's detail within 80% of its share (`level_within_share`),
+    which is 205 and 77 MiB across the whole cap, under `decoded`. Stand-ins and top
+    tiles come on top, and a page at native size may pass its share by one working set
+    (see *What changed*).
 - **The test** `page::scheduled_tests::atlas_sprites_keep_their_cpu_bytes_after_the_cache_lets_them_go`
   shows the duplicate and the bound:
   - a page with a two-sprite cache pans away;
@@ -555,8 +569,10 @@ RSS comes from `memwatch` at 5 s:
   uploaded at most 8 MiB per frame per window) and allocator slack. That attribution
   is not measured.
 - **What this means for the 900 MiB process gate.** At 256 MiB per window, the spike
-  probe's unpooled budget, the duplicate puts RSS over the gate. The reader's single
-  256 MiB process cap is half of that.
+  probe's unpooled budget, the duplicate puts RSS over the gate. The probe's pages are
+  unscheduled, so their atlases keep sprites that left the view up to that budget. The
+  reader's scheduled pages prune them on every paint, so what their atlases hold is the
+  current view, which is lt-sched's leased residents inside `Limits::decoded`.
 
 **Upstream proposal** (not filed from here, like the clip-distance change above). Add
 a way for an image's bytes to leave the CPU once every window that will draw it has
@@ -676,25 +692,52 @@ which level 1 point-samples into a 1 px checkerboard. This is the hardest level-
 case; the 1 px checkerboard spike B used is flat there.
 
 - **The analysis.** `seams-live` compares the tiled window with the unsplit reference.
-  It now also reports the drawn level, the pattern and the reference's contrast inside
-  the clip (`reference_range`). It reports `pass` only when the reference has contrast,
-  nothing cracks and no difference is above 3 codes (the headless test's bound), so a
-  flat level fails; the binary exits with failure when any capture does not pass.
+  It now also reports the drawn level, the pattern and `seam_contrast`: the reference's
+  largest per-channel contrast over the seam band, at least 2 device pixels inside the
+  clip.
+  - **Why the inset.** A level's last column and row are clamped to the page's last
+    level-0 pixel, and at 150% the background bleeds a pixel into the clip. Either can
+    show contrast at the clip's edge when the level is flat across every seam.
+  - **When a capture passes.** It needs seam pixels, a seam contrast of at least
+    100 codes (the bound `crates/lt-ui/tests/seams.rs` asks of its level-1 cases), no
+    crack, and no difference above 3 codes (that test's tolerance).
+  - **Failure and usage errors.** The binary exits with failure when any capture does
+    not pass, and with a usage error when it is given no run.
+  - **The tests.** They pin the failing cases:
+    - the level-1 pages of the 1 px checkerboard (fails) and the 2 px one (passes);
+    - spike B's two checked-in level-1 captures, which pass by every difference but have
+      no contrast across their seams;
+    - a clip with no tile edge.
 - **The runs.** Two outputs at 2560×1440, at each scale, 4 s captures:
 
-| Output scale, zoom (level) | GPU | Seam max | Interior max | Cracks | Reference range | Pixels |
+| Output scale, zoom (level), pattern | GPU | Seam max | Interior max | Cracks | Seam contrast | Pass |
 | --- | --- | --- | --- | --- | --- | --- |
-| 125%, 0.4 (L1) | 610M | 0 | 0 | 0 | 143 | 589,155 |
-| 125%, 0.4 (L1) | RTX 5090 | 0 | 0 | 0 | 143 | 589,155 |
-| 125%, 0.3 (L1) | 610M | 0 | 0 | 0 | 255 | 331,352 |
-| 125%, 0.3 (L1) | RTX 5090 | 1 | 1 | 0 | 255 | 331,352 |
-| 150%, 0.4 (L1) | 610M | 0 | 0 | 0 | 137 | 589,155 |
-| 150%, 0.4 (L1) | RTX 5090 | 0 | 0 | 0 | 137 | 589,155 |
-| 150%, 0.3 (L1) | 610M | 0 | 0 | 0 | 222 | 331,352 |
-| 150%, 0.3 (L1) | RTX 5090 | 0 | 1 | 0 | 222 | 331,352 |
+| 125%, 0.4 (L1), 2 px | 610M | 0 | 0 | 0 | 143 | yes |
+| 125%, 0.4 (L1), 2 px | RTX 5090 | 0 | 0 | 0 | 143 | yes |
+| 150%, 0.4 (L1), 2 px | 610M | 0 | 0 | 0 | 112 | yes |
+| 150%, 0.4 (L1), 2 px | RTX 5090 | 0 | 0 | 0 | 112 | yes |
+| 150%, 0.3 (L1), 2 px | 610M | 0 | 0 | 0 | 138 | yes |
+| 150%, 0.3 (L1), 2 px | RTX 5090 | 0 | 1 | 0 | 138 | yes |
+| 125%, 0.3 (L1), 2 px | 610M | 0 | 0 | 0 | 85 | no: contrast |
+| 125%, 0.3 (L1), 2 px | RTX 5090 | 1 | 1 | 0 | 85 | no: contrast |
+| 125%, 0.4 (L1), 1 px (control) | 610M | 0 | 0 | 0 | 0 | no: flat |
 
-**All eight pass, with no seam at 125% or 150%.** The seam band holds 4,406 and 3,302
-pixels at the two zooms.
+- **Level-1 seams pass at 125% and 150% on both GPUs at zoom 0.4.** They also pass at
+  150% at zoom 0.3: no crack, and at most 1 code of difference anywhere. The seam band
+  holds 4,406 and 3,302 pixels at the two zooms.
+- **Why 125% at zoom 0.3 falls short.** A seam sits on a whole device pixel and on a
+  texel boundary. At zoom 0.3 a level-1 texel is 0.6 device pixels, so the pixel centres
+  beside the seam sit 1/3 and 2/3 of a texel in, and bilinear filtering there can show
+  at most a third of the pattern's contrast: 85 codes. The same arithmetic gives 143 at
+  zoom 0.4, as measured. At 150% the capture lands a fraction of a pixel differently in
+  both windows, so the seam sees other phases.
+  - Those two captures still show no crack and at most 1 code of difference.
+  - They prove less than the bar asks, so they do not pass.
+- **The control fails, as it must.** Level 1 of the 1 px checkerboard has no contrast
+  across its seams.
+- **Spike B's flat captures now fail too.** Its two level-1 captures were taken with
+  that pattern; they were "cracks and clip only" there. `run-suite.sh` now draws its
+  zoom-0.4 runs with `--pattern checker2px`.
 
 **What the live runs cannot reach.** The probe's first frame selects its level without
 hysteresis, so live level 1 is always drawn at or below 1 device pixel per texel.
