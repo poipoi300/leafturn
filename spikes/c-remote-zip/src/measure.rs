@@ -5,7 +5,7 @@ use lt_format_api::ProviderError;
 use lt_format_host::{
     book::{
         Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, DecodedPage, PageDecode,
-        ZipOptions,
+        PageOrdering, ZipOptions,
     },
     registry::{Executor, Registration, Registry},
     source::Medium,
@@ -156,6 +156,20 @@ pub struct Phase {
     pub time: Duration,
 }
 
+impl Phase {
+    /// The share of [`Self::time`] spent waiting on round trips: one per read.
+    #[must_use]
+    pub fn round_trips(&self, profile: LinkProfile) -> Duration {
+        profile.rtt * u32::try_from(self.reads).unwrap_or(u32::MAX)
+    }
+
+    /// The share of [`Self::time`] spent moving bytes.
+    #[must_use]
+    pub fn transfer(&self, profile: LinkProfile) -> Duration {
+        self.time.saturating_sub(self.round_trips(profile))
+    }
+}
+
 /// A cold open of a remote ZIP followed by a jump to a distant page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seek {
@@ -167,8 +181,10 @@ pub struct Seek {
     pub directory: Phase,
     /// Fetching the page's member.
     pub member: Phase,
-    /// Wall-clock work of opening and listing the book, which the link does not model.
-    pub index_wall: Duration,
+    /// Wall-clock work of opening the book, which the link does not model.
+    pub open_wall: Duration,
+    /// Wall-clock work of listing (and sorting) the book and finding the page.
+    pub listing_wall: Duration,
     /// Wall-clock decode of the preview, which the link does not model.
     pub decode_wall: Duration,
 }
@@ -186,11 +202,17 @@ impl Seek {
         self.open.time + self.directory.time + self.member.time
     }
 
+    /// Wall-clock work of opening, listing and decoding.
+    #[must_use]
+    pub fn wall(&self) -> Duration {
+        self.open_wall + self.listing_wall + self.decode_wall
+    }
+
     /// Time to the first preview: link time plus the wall-clock work of
     /// opening, listing and decoding.
     #[must_use]
     pub fn first_preview(&self) -> Duration {
-        self.link_time() + self.index_wall + self.decode_wall
+        self.link_time() + self.wall()
     }
 
     /// The same once the directory is already fetched: member and decode only.
@@ -245,17 +267,19 @@ pub fn distant_seek_chunked(
     let link = Link::new(profile);
     let options = shaped(&link, chunk);
     let mut mark = (0, Duration::ZERO);
-    let indexing = Instant::now();
+    let opening = Instant::now();
     let mut book = Book::open_zip(&archive.path, stills(), &options)?;
+    let open_wall = opening.elapsed();
     let open = phase(&link, &mut mark);
+    let listing = Instant::now();
     book.finish_listing()?;
-    let directory = phase(&link, &mut mark);
     let request = book
         .order()
         .request(target.ordinal)
         .ok_or(BookError::Empty)?;
     let page = book.page_decode(request)?;
-    let index_wall = indexing.elapsed();
+    let listing_wall = listing.elapsed();
+    let directory = phase(&link, &mut mark);
     let started = Instant::now();
     decode_as_the_reader(&page, &Arc::new(AtomicBool::new(false)))?;
     let decode_wall = started.elapsed();
@@ -265,8 +289,81 @@ pub fn distant_seek_chunked(
         open,
         directory,
         member,
-        index_wall,
+        open_wall,
+        listing_wall,
         decode_wall,
+    })
+}
+
+/// What a first-page open waits for before it picks the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listing {
+    /// The rows the opening read, as the reader does: it shows the first page
+    /// of the opening prefix in the asked order and lists the rest afterwards,
+    /// keeping that page.
+    Prefix,
+    /// The whole directory, so the page is the first of the completed order.
+    Complete,
+}
+
+/// A cold open that shows the book's first page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstPage {
+    /// The open, the listing the order needed, and the page.
+    pub seek: Seek,
+    /// Whether the completed, sorted listing starts on the same page occurrence.
+    pub settled: bool,
+}
+
+/// Opens `archive` cold on a link and decodes the preview of its first page
+/// in `ordering`, which must be `target`, after waiting for `listing`.
+///
+/// The completed listing is checked afterwards, outside the timed phases.
+///
+/// # Errors
+///
+/// Any book or decode failure.
+pub fn first_page(
+    archive: &Archive,
+    profile: LinkProfile,
+    ordering: PageOrdering,
+    listing: Listing,
+    target: Target,
+) -> Result<FirstPage, BookError> {
+    let link = Link::new(profile);
+    let options = shaped(&link, REMOTE_READ);
+    let mut mark = (0, Duration::ZERO);
+    let opening = Instant::now();
+    let mut book = Book::open_zip(&archive.path, stills(), &options)?;
+    let open_wall = opening.elapsed();
+    let open = phase(&link, &mut mark);
+    let listed = Instant::now();
+    if listing == Listing::Complete {
+        book.finish_listing()?;
+    }
+    book.sort(ordering);
+    let request = book.order().request(0).ok_or(BookError::Empty)?;
+    let page = book.page_decode(request)?;
+    let listing_wall = listed.elapsed();
+    let directory = phase(&link, &mut mark);
+    let started = Instant::now();
+    decode_as_the_reader(&page, &Arc::new(AtomicBool::new(false)))?;
+    let decode_wall = started.elapsed();
+    let member = phase(&link, &mut mark);
+    let shown = book.locator(request.handle());
+    book.finish_listing()?;
+    let first = book.order().request(0).ok_or(BookError::Empty)?;
+    Ok(FirstPage {
+        seek: Seek {
+            target,
+            open,
+            directory,
+            member,
+            open_wall,
+            listing_wall,
+            decode_wall,
+        },
+        settled: shown.is_some() && book.locator(first.handle()) == shown,
     })
 }
 
@@ -446,6 +543,97 @@ mod tests {
             seek.byte_allowance(&archive),
             seek.target.member_span + archive.directory.size + SLACK_BYTES
         );
+    }
+
+    #[test]
+    fn a_phase_splits_its_time_into_round_trips_and_transfer() {
+        let profile = LinkProfile::SHARE_40MS_20MIB;
+        let phase = Phase {
+            bytes: 2 << 20,
+            reads: 2,
+            time: profile.read_cost(1 << 20) * 2,
+        };
+        assert_eq!(phase.round_trips(profile), Duration::from_millis(80));
+        assert_eq!(phase.transfer(profile), Duration::from_millis(100));
+        assert_eq!(Phase::default().transfer(profile), Duration::ZERO);
+    }
+
+    fn first(archive: &Archive, ordering: PageOrdering, listing: Listing) -> FirstPage {
+        let profile = LinkProfile::SHARE_40MS_20MIB;
+        first_page(archive, profile, ordering, listing, archive.targets[0]).unwrap()
+    }
+
+    #[test]
+    fn the_first_page_in_entry_order_costs_the_same_whatever_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        // Directories of about 1.2 and 3.6 MiB, which take several windows to list.
+        let [small, large] = [20_000, 60_000].map(|entries| {
+            let path = dir.path().join(format!("{entries}.zip"));
+            build(&path, &ArchiveSpec::png(entries, vec![0], 256)).unwrap()
+        });
+        assert!(small.directory.size > 1 << 20);
+        let opens =
+            [small, large].map(|archive| first(&archive, PageOrdering::Entry, Listing::Prefix));
+        for open in &opens {
+            assert!(open.settled);
+            assert_eq!(open.seek.directory.reads, 0);
+            // The registry's head probe, the end record and the first window.
+            assert_eq!(open.seek.open.reads, 3);
+            assert!(open.seek.link_time() <= FIRST_PREVIEW_P95);
+        }
+        assert_eq!(opens[0].seek.link_time(), opens[1].seek.link_time());
+        assert_eq!(opens[0].seek.bytes(), opens[1].seek.bytes());
+    }
+
+    #[test]
+    fn a_file_name_first_page_waits_for_the_directory_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = build(
+            &dir.path().join("large.zip"),
+            &ArchiveSpec::png(20_000, vec![0], 64),
+        )
+        .unwrap();
+        let prefix = first(&archive, PageOrdering::FileName, Listing::Prefix);
+        let complete = first(&archive, PageOrdering::FileName, Listing::Complete);
+        assert!(prefix.settled && complete.settled);
+        assert_eq!(prefix.seek.directory.reads, 0);
+        assert!(complete.seek.directory.reads > 1);
+        assert!(complete.seek.link_time() > prefix.seek.link_time());
+        // Every directory byte, once.
+        let listed = complete.seek.open.bytes + complete.seek.directory.bytes;
+        assert!(listed >= archive.directory.size);
+        // Plus the registry's 64 KiB head probe and the end record's window.
+        assert!(listed <= archive.directory.size + 65_536 + 65_557);
+    }
+
+    #[test]
+    fn a_prefix_that_misses_the_first_name_is_not_settled() {
+        use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reversed.zip");
+        let page = crate::fixture::noise_png(4, 1);
+        let mut zip = ZipBuilder::new(std::fs::File::create(&path).unwrap());
+        // Names fall in archive order, so the first name is the last entry,
+        // past the hundred rows the opening reads.
+        for ordinal in (0..300).rev() {
+            let name = format!("page-{ordinal:03}.png");
+            zip.add(MemberSpec::stored(name.as_bytes()), &page).unwrap();
+        }
+        zip.finish(b"", Zip64::Auto).unwrap();
+        let file = lt_source::FileSource::open(&path).unwrap();
+        let archive = Archive {
+            len: std::fs::metadata(&path).unwrap().len(),
+            directory: lt_provider_zip::locate_directory(&file).unwrap(),
+            path,
+            targets: vec![Target {
+                ordinal: 0,
+                member_span: 0,
+            }],
+        };
+        assert!(!first(&archive, PageOrdering::FileName, Listing::Prefix).settled);
+        assert!(first(&archive, PageOrdering::FileName, Listing::Complete).settled);
+        assert!(first(&archive, PageOrdering::Entry, Listing::Prefix).settled);
     }
 
     #[test]
