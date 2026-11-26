@@ -207,6 +207,13 @@ reader dispatches it and reports the panel as its checked state. It runs only
 where the application has opened a library; elsewhere the palette lists it as
 not available here.
 
+[#179](https://github.com/poipoi300/leafturn/issues/179) registers
+`panel.file-info.toggle` (`ToggleVisibleFileInfo`, **I** shortcut, toggle
+parameter) for the right-docked file info and colour diagnostics panel. The
+reader dispatches it in any reader window, reports the panel in `WindowState`
+as `file_info_visible` (`Checked::FileInfo`), and includes the panel in the
+**F6** region ring.
+
 [#39](https://github.com/poipoi300/leafturn/issues/39) gives
 `window.fullscreen`, `window.maximize`, `window.focus.reader` and `app.close`
 their behaviour and keeps their IDs, parameters and availability. The source
@@ -319,6 +326,7 @@ that flushes the library stays, for a window closed by its title bar.
 | `panel.page-list.toggle` | `ToggleVisiblePageList` |
 | `panel.page-slider.toggle` | `ToggleVisiblePageSlider` |
 | `panel.history.toggle` | `ToggleVisibleHistoryList` |
+| `panel.file-info.toggle` | `ToggleVisibleFileInfo` |
 | `panel.filmstrip.toggle` | `ToggleVisibleFilmStrip` |
 | `panel.filmstrip.hide-toggle` | `ToggleHideFilmStrip` |
 | `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite`, `SetBackgroundAuto` |

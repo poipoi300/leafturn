@@ -409,6 +409,11 @@ roster! {
     ],
         parameters: TOGGLE,
         checked_state: Checked::History;
+    ToggleFileInfo => "panel.file-info.toggle", "Toggle file info", Window, &[
+        nv!("ToggleVisibleFileInfo", shortcut: "I", parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::FileInfo;
     ToggleFilmstrip => "panel.filmstrip.toggle", "Toggle filmstrip", Window, &[
         nv!("ToggleVisibleFilmStrip", parameter_type: Some("Toggle")),
     ],

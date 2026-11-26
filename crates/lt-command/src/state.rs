@@ -83,6 +83,8 @@ pub struct WindowState {
     pub slider_visible: bool,
     /// The recent-books view is shown.
     pub history_visible: bool,
+    /// The file info panel is shown.
+    pub file_info_visible: bool,
     /// The filmstrip is enabled in the layout.
     pub filmstrip_visible: bool,
     /// The filmstrip is configured to hide.
@@ -294,6 +296,8 @@ pub enum Checked {
     Slider,
     /// Recent-books view is visible.
     History,
+    /// File info panel is visible.
+    FileInfo,
     /// Filmstrip is enabled.
     Filmstrip,
     /// Filmstrip is configured to hide.
@@ -330,6 +334,7 @@ impl Checked {
             Self::PageList => window?.page_list_visible,
             Self::Slider => window?.slider_visible,
             Self::History => window?.history_visible,
+            Self::FileInfo => window?.file_info_visible,
             Self::Filmstrip => window?.filmstrip_visible,
             Self::HideFilmstrip => window?.filmstrip_hidden,
             Self::Background => {

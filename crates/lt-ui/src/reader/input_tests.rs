@@ -672,7 +672,7 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
             (CommandId::ZoomIn, "E"),
             (CommandId::ResetView, "Y"),
             (CommandId::RotateRight, "U"),
-            (CommandId::FlipVertical, "I"),
+            (CommandId::FlipVertical, "J"),
             (CommandId::ZoomOut, "K"),
         ],
     );
@@ -692,7 +692,7 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
         field.focus(window, cx);
         field
     });
-    for key in ["q", "w", "e", "y", "u", "i", "k"] {
+    for key in ["q", "w", "e", "y", "u", "j", "k"] {
         window.simulate_keystroke(key);
         assert_eq!(view_state(&window), untouched, "{key} types");
     }
@@ -710,9 +710,9 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
     window.simulate_keystroke("k");
     assert!(view_state(&window).1 < zoomed, "K zooms out");
     window.simulate_keystroke("u");
-    window.simulate_keystroke("i");
+    window.simulate_keystroke("j");
     let (angle, _, _, vertical) = view_state(&window);
-    assert!(vertical, "I flips vertically");
+    assert!(vertical, "J flips vertically");
     assert_ne!(angle, -45.0, "U rotates right");
     // Shift+R reset the view before the edit. It must not now.
     let before = view_state(&window);

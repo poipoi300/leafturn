@@ -261,16 +261,18 @@ pub(super) enum Region {
     Filmstrip,
     PageList,
     History,
+    FileInfo,
 }
 
 impl Region {
-    const ORDER: [Self; 6] = [
+    const ORDER: [Self; 7] = [
         Self::Toolbar,
         Self::Page,
         Self::Slider,
         Self::Filmstrip,
         Self::PageList,
         Self::History,
+        Self::FileInfo,
     ];
 
     fn name(self) -> &'static str {
@@ -281,6 +283,7 @@ impl Region {
             Self::Filmstrip => "filmstrip",
             Self::PageList => "page-list",
             Self::History => "history",
+            Self::FileInfo => "file-info",
         }
     }
 
@@ -300,6 +303,7 @@ impl ReaderView {
             Region::Filmstrip => self.filmstrip.visible && self.page_list.listing.is_some(),
             Region::PageList => self.page_list.open && self.page_list.listing.is_some(),
             Region::History => self.history.open,
+            Region::FileInfo => self.file_info.open,
         }
     }
 
@@ -322,6 +326,7 @@ impl ReaderView {
             Region::Filmstrip => self.filmstrip.focus.is_focused(window),
             Region::PageList => self.page_list.focus.is_focused(window),
             Region::History => self.history.focus.is_focused(window),
+            Region::FileInfo => self.file_info.focus.is_focused(window),
         })
     }
 
@@ -361,6 +366,7 @@ impl ReaderView {
             Region::Filmstrip => self.filmstrip.focus.focus(window, cx),
             Region::PageList => self.page_list.focus(window, cx),
             Region::History => self.history.focus.focus(window, cx),
+            Region::FileInfo => self.file_info.focus(window, cx),
         }
         cx.notify();
     }

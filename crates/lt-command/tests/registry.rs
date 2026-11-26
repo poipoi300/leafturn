@@ -333,7 +333,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 56);
+    assert_eq!(published.len(), 57);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -481,7 +481,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 61);
+    assert_eq!(aliases.len(), 62);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -519,8 +519,9 @@ fn reading_command_roster_uses_unique_typed_ids() {
         ("Shift+R", CommandId::ResetView),
         // R reapplies the stretch mode, so Shift keeps reset apart from it.
         ("R", CommandId::RefitView),
-        // NeeView gives H to the history panel in every preset.
+        // NeeView gives H to the history panel and I to file info in every preset.
         ("H", CommandId::ToggleHistory),
+        ("I", CommandId::ToggleFileInfo),
     ] {
         assert_eq!(shortcuts[trigger], id);
     }

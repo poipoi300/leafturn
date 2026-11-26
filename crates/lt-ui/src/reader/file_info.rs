@@ -9,6 +9,7 @@ use gpui_kit::{
     KeyDownEvent, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, div, px,
 };
+use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_raster::color::ColorDiagnostics;
 
 use super::{ReaderView, TOOLBAR_HEIGHT, theme::alpha};
@@ -152,6 +153,7 @@ impl FileInfoPanel {
         Some(
             div()
                 .id("file-info-panel")
+                .occlude()
                 .role(Role::Region)
                 .aria_label("File info")
                 .track_focus(&self.focus)
@@ -180,7 +182,45 @@ impl FileInfoPanel {
     }
 }
 
+pub(super) fn toggle(mode: ToggleMode) -> Invocation {
+    CommandId::ToggleFileInfo
+        .spec()
+        .invocation(Some(Argument::Toggle(mode)))
+        .expect("the file info panel accepts a toggle")
+}
+
 impl ReaderView {
+    /// Shows, hides or toggles the file info panel through the registered
+    /// `panel.file-info.toggle` (`ToggleVisibleFileInfo`) command.
+    pub fn dispatch_file_info(
+        &mut self,
+        command: Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (CommandId::ToggleFileInfo, Some(Argument::Toggle(mode))) =
+            (command.id(), command.argument())
+        else {
+            return false;
+        };
+        let open = match mode {
+            ToggleMode::Toggle => !self.file_info.open,
+            ToggleMode::On => true,
+            ToggleMode::Off => false,
+        };
+        if open == self.file_info.open {
+            return true;
+        }
+        self.file_info.open = open;
+        if open {
+            self.file_info.focus(window, cx);
+        } else if self.file_info.focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
     /// Structured file info and colour diagnostics for every visible page.
     #[must_use]
     pub fn file_info(&self, cx: &App) -> Vec<PageFileInfo> {
@@ -221,22 +261,24 @@ impl ReaderView {
 
     /// Toggles the file info panel and moves focus appropriately.
     pub fn toggle_file_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.file_info.open = !self.file_info.open;
-        if self.file_info.open {
-            self.file_info.focus(window, cx);
-        } else if self.file_info.focus.contains_focused(window, cx) {
-            self.focus.focus(window, cx);
-        }
-        cx.notify();
+        self.dispatch_file_info(toggle(ToggleMode::Toggle), window, cx);
     }
 
+    /// The panel's own keys. Navigation keys never leak to the viewer behind
+    /// the panel; other keys, such as panel toggles, still run their commands.
     fn file_info_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "escape" {
-            self.file_info.open = false;
-            self.focus.focus(window, cx);
-            cx.stop_propagation();
-            cx.notify();
+        if event.keystroke.modifiers.modified() {
+            return;
         }
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.dispatch_file_info(toggle(ToggleMode::Off), window, cx);
+            }
+            "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "space"
+            | "enter" => {}
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 }
 
@@ -292,6 +334,7 @@ mod tests {
                 bit_depth: 8,
                 cicp: None,
                 icc_oversized: false,
+                icc_cap_bytes: None,
             },
             alpha: AlphaMode::Opaque,
             icc_profile: None,
@@ -345,6 +388,7 @@ mod tests {
                 bit_depth: 16,
                 cicp: Some(Cicp::DISPLAY_P3),
                 icc_oversized: false,
+                icc_cap_bytes: None,
             },
             alpha: AlphaMode::Straight,
             icc_profile: Some(b"corrupt-icc"),
@@ -373,5 +417,135 @@ mod tests {
                 .any(|msg| msg.contains("Corrupt ICC"))
         );
         let _ = ConflictResolution::Cicp;
+    }
+
+    #[gpui_kit::test]
+    fn toggle_file_info_command_and_neeview_alias_control_panel(cx: &mut TestAppContext) {
+        let pipeline = ColorPipeline::sdr_srgb(ColorMetadata::untagged_srgb(AlphaMode::Opaque));
+        let (view, vcx) = open_single_page(
+            cx,
+            "page-1.png",
+            &pipeline,
+            PixelFormat::Rgba8,
+            [100, 120, 140, 255].repeat(4),
+        );
+
+        let legacy_toggle = lt_command::resolve_neeview("ToggleVisibleFileInfo")
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_toggle.id(), CommandId::ToggleFileInfo);
+
+        view.update_in(vcx, |view, window, cx| {
+            assert!(!view.file_info_open());
+            assert!(!view.window_state().file_info_visible);
+            assert!(view.dispatch_registered(legacy_toggle, window, cx));
+            assert!(view.file_info_open());
+            assert!(view.window_state().file_info_visible);
+            let state = view.command_state(window, cx);
+            assert_eq!(CommandId::ToggleFileInfo.spec().checked(&state), Some(true));
+        });
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        // The I shortcut toggles it closed again.
+        vcx.simulate_keystrokes("i");
+        vcx.run_until_parked();
+        let open = view.read_with(vcx, |view, _| view.file_info_open());
+        assert!(!open);
+    }
+
+    #[gpui_kit::test]
+    fn file_info_participates_in_f6_ring_and_isolates_viewer_navigation_keys(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::reader::accessibility::Region;
+        use crate::reader::tests::{indices, picture};
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            ReaderView::new(
+                "Multi".into(),
+                || Ok((4.try_into().unwrap(), |i| Ok(picture(i, 64, 64)))),
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        // Open file info via registered command; focus moves to Region::FileInfo.
+        view.update_in(vcx, |view, window, cx| {
+            assert!(view.dispatch_registered(toggle(ToggleMode::On), window, cx));
+            assert_eq!(view.focused_region(window), Some(Region::FileInfo));
+        });
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        // Pressing viewer navigation keys while FileInfo has focus must not turn pages.
+        let before = view.read_with(vcx, |view, _| indices(view));
+        for key in [
+            "pagedown", "pageup", "left", "right", "up", "down", "home", "end", "space", "enter",
+        ] {
+            vcx.simulate_keystrokes(key);
+            vcx.run_until_parked();
+            let after = view.read_with(vcx, |view, _| indices(view));
+            assert_eq!(after, before, "key {key} leaked to viewer");
+        }
+
+        // F6 wraps from FileInfo -> Toolbar -> Page -> Slider -> FileInfo.
+        vcx.simulate_keystrokes("f6");
+        vcx.run_until_parked();
+        view.update_in(vcx, |view, window, _| {
+            assert_eq!(view.focused_region(window), Some(Region::Toolbar));
+        });
+        vcx.simulate_keystrokes("shift-f6");
+        vcx.run_until_parked();
+        view.update_in(vcx, |view, window, _| {
+            assert_eq!(view.focused_region(window), Some(Region::FileInfo));
+        });
+
+        // Escape closes FileInfo and returns focus to the page without turning.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        view.update_in(vcx, |view, window, _| {
+            assert!(!view.file_info_open());
+            assert_eq!(view.focused_region(window), Some(Region::Page));
+            assert_eq!(indices(view), before);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn narrow_viewport_with_three_open_docks_clamps_canvas_width_non_negative(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::reader::clamped_panel_inset;
+
+        // Direct unit check: 3 open docks (~860 px) on a 600 px window never go negative.
+        let (panel, canvas) = clamped_panel_inset(600.0, 560.0, WIDTH);
+        assert_eq!(panel, 600.0);
+        assert_eq!(canvas, 0.0);
+        let (panel_wide, canvas_wide) = clamped_panel_inset(1400.0, 560.0, WIDTH);
+        assert_eq!(panel_wide, 560.0 + WIDTH);
+        assert_eq!(canvas_wide, 1400.0 - 560.0 - WIDTH);
+
+        // Render with all three right-side docks open on a narrow viewport without panicking.
+        let pipeline = ColorPipeline::sdr_srgb(ColorMetadata::untagged_srgb(AlphaMode::Opaque));
+        let (view, vcx) = open_single_page(
+            cx,
+            "narrow.png",
+            &pipeline,
+            PixelFormat::Rgba8,
+            [120, 120, 120, 255].repeat(4),
+        );
+        let handle = view.update_in(vcx, |_, window, _| window.window_handle());
+        vcx.simulate_window_resize(handle, gpui_kit::size(px(500.0), px(400.0)));
+        view.update_in(vcx, |view, _, cx| {
+            view.page_list.open = true;
+            view.history.open = true;
+            view.file_info.open = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
     }
 }

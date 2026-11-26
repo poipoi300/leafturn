@@ -32,17 +32,29 @@ limits (native worker wire `PROTOCOL_VERSION` bumped from `2` to `3`):
 - `Cicp { primaries: u8, transfer: u8, matrix: u8, full_range: bool }`:
   mirrors ITU-T H.273 / ISO/IEC 23091-2 code points (`cICP` in PNG, `nclx` in
   HEIF/AVIF).
-- `ColorInfo { model, bit_depth, cicp, icc_oversized }`: attached to
-  `Description.color`.
+- `ColorInfo { model, bit_depth, cicp, icc_oversized, icc_cap_bytes }`:
+  attached to `Description.color`.
 - **Bounded ICC byte caps**:
   - `MAX_ICC_PROFILE_BYTES = 2 MiB` (`2 << 20`): hard contract cap enforced in
-    `Description::checked()` and native workers (staying well under the 4 MiB
-    wire ceiling).
+    `Description::checked()`, `PngProvider::default()`, `ImageProvider::default()`,
+    and `HeifProvider` (staying well under the 4 MiB wire ceiling).
   - `READER_MAX_ICC_PROFILE_BYTES = 1 MiB` (`1 << 20`): reader metadata cap in
     `PngProvider::reader()` and `ImageProvider::reader()`.
-  - Any ICC profile exceeding the active cap is dropped safely without failing
-    page decode, setting `ColorInfo.icc_oversized = true` so the colour
-    pipeline records an `OversizedIccProfile` warning.
+  - Every provider enforces its active cap **before** inflating or copying
+    oversized ICC payloads (`png::Limits::bytes` in `lt-png`, bounded ISOBMFF
+    `colr` box pre-scan + on-the-fly `free` masking in `lt-heif`, `Limits` in
+    `lt-image`), drops oversized profiles safely without failing page decode,
+    and records both `ColorInfo.icc_oversized = true` and `icc_cap_bytes` so
+    `ColorWarning::OversizedIccProfile` reports the exact cap that fired.
+- **HEIF/AVIF NCLX decoded-RGB normalization**: `libheif` (`v1_17`–`v1_23`)
+  applies `matrix_coefficients` (YCbCr→RGB) and `full_range_flag`
+  (narrow→full expansion) during `decode(..., RGB/RGBA, None)` while leaving
+  `color_primaries` and `transfer_characteristics` unconverted. `HeifProvider`
+  therefore emits `matrix = 0` (Identity) and `full_range = true` on decoded
+  `Rgba8` frames so `lt-raster` converts primaries/transfer once without
+  repeating narrow-range expansion.
+- **CMYKA TIFF**: `PixelFormat::Rgba8` is never tagged with `ColorModel::Cmyk`;
+  CMYKA TIFFs are rejected cleanly with `ProviderError::Unsupported`.
 
 ## SDR sRGB presentation pipeline (`lt-raster::color`)
 
@@ -123,7 +135,10 @@ toe slope.
 
 `SpriteSource::color_diagnostics()` exposes `ColorDiagnostics` from every
 decoded `LevelSprites` and `RegionSprites` pyramid. `ReaderView::file_info()`
-and the right-docked `FileInfoPanel` present:
+and the right-docked `FileInfoPanel` — toggled via `panel.file-info.toggle`
+(NeeView `ToggleVisibleFileInfo`, shortcut **I**), included in the **F6**
+region focus ring with viewer key isolation, and clamped safely against narrow
+viewports — present:
 
 - File name, oriented dimensions, and non-square pixel aspect ratio.
 - Colour format (`RGB` / `Grayscale` / `CMYK`, native bit depth, alpha mode).
