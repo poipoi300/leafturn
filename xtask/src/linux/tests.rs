@@ -41,7 +41,7 @@ fn scratch() -> tempfile::TempDir {
 
 fn edit(root: &Path, path: &str, from: &str, to: &str) {
     let path = root.join(path);
-    let text = fs::read_to_string(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
     assert!(text.contains(from), "{from} not in {}", path.display());
     fs::write(&path, text.replacen(from, to, 1)).unwrap();
 }
