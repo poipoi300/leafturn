@@ -136,8 +136,12 @@ impl ZipArchive {
             let raw = &buffer[start..start + total];
             start += total;
             let entry = parse_central_entry(raw, name_len, extra_len)?;
-            if let Some(path) = &entry.path {
-                by_path.entry(path.clone()).or_insert(ordinal);
+            if let Some(path) = &entry.path
+                && by_path.insert(path.clone(), ordinal).is_some()
+            {
+                return Err(ProviderError::Corrupt(format!(
+                    "duplicate normalized ZIP entry path: {path}"
+                )));
             }
             entries.push(entry);
         }

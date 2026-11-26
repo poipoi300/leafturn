@@ -991,3 +991,184 @@ fn zip64_epub_role_doc_toc_and_unknown_length_source_are_handled() {
         .unwrap();
     assert_eq!(session.read_member(0, 1 << 20).unwrap(), png);
 }
+
+fn minimal_epub_with_encryption(encryption_xml: &str) -> Vec<u8> {
+    let opf = r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+      <manifest>
+        <item id="p1" href="text/p1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="i1" href="images/page.png" media-type="image/png"/>
+      </manifest>
+      <spine><itemref idref="p1"/></spine>
+    </package>"#;
+    let p1 = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="../images/page.png"/></body></html>"#;
+    let mut zip = EpubZipBuilder::new();
+    zip.add_mimetype()
+        .add_entry(
+            "META-INF/container.xml",
+            &container_xml("OEBPS/content.opf"),
+            Storage::Stored,
+            0,
+        )
+        .add_entry(
+            "META-INF/encryption.xml",
+            encryption_xml.as_bytes(),
+            Storage::Stored,
+            0,
+        )
+        .add_entry("OEBPS/content.opf", opf.as_bytes(), Storage::Stored, 0)
+        .add_entry("OEBPS/text/p1.xhtml", p1.as_bytes(), Storage::Stored, 0)
+        .add_entry(
+            "OEBPS/images/page.png",
+            &tiny_png([10, 20, 30, 255]),
+            Storage::Stored,
+            0,
+        );
+    zip.finish()
+}
+
+#[test]
+fn encryption_xml_resolves_leading_slash_and_fails_closed_on_malformed_uris() {
+    let make_xml = |uri: &str| {
+        format!(
+            r#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+              xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+              <enc:EncryptedData>
+                <enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>
+                <enc:CipherData><enc:CipherReference URI="{uri}"/></enc:CipherData>
+              </enc:EncryptedData>
+            </encryption>"#
+        )
+    };
+
+    // Leading slash resolves relative to container root and blocks the referenced image.
+    assert_eq!(
+        parse_epub(&MemSource::new(minimal_epub_with_encryption(&make_xml(
+            "/OEBPS/images/page.png"
+        ))))
+        .unwrap_err(),
+        ProviderError::PasswordRequired
+    );
+
+    // Escaping, scheme-prefixed, double-slash, and empty URIs fail closed as PasswordRequired.
+    for uri in [
+        "../page.png",
+        "%2e%2e/page.png",
+        "file:///OEBPS/images/page.png",
+        "//OEBPS/images/page.png",
+        "",
+        "/",
+    ] {
+        assert_eq!(
+            parse_epub(&MemSource::new(minimal_epub_with_encryption(&make_xml(
+                uri
+            ))))
+            .unwrap_err(),
+            ProviderError::PasswordRequired,
+            "URI `{uri}` must fail closed as PasswordRequired"
+        );
+    }
+}
+
+#[test]
+fn font_obfuscation_skips_only_genuine_fonts_and_rejects_obfuscated_content() {
+    let make_xml = |algo: &str, uri: &str| {
+        format!(
+            r#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+              xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+              <enc:EncryptedData>
+                <enc:EncryptionMethod Algorithm="{algo}"/>
+                <enc:CipherData><enc:CipherReference URI="{uri}"/></enc:CipherData>
+              </enc:EncryptedData>
+            </encryption>"#
+        )
+    };
+
+    // Genuine obfuscated font targets (IDPF and Adobe) open cleanly.
+    for (algo, uri) in [
+        ("http://www.idpf.org/2008/embedding", "OEBPS/fonts/a.otf"),
+        ("http://www.idpf.org/2008/embedding", "/OEBPS/fonts/b.woff2"),
+        ("http://ns.adobe.com/pdf/enc#RC", "OEBPS/fonts/c.ttf"),
+        ("http://ns.adobe.com/pdf/enc#RC", "OEBPS/fonts/d.woff"),
+        ("http://www.idpf.org/2008/embedding", "OEBPS/fonts/e.ttc"),
+    ] {
+        let doc = parse_epub(&MemSource::new(minimal_epub_with_encryption(&make_xml(
+            algo, uri,
+        ))))
+        .unwrap();
+        assert_eq!(doc.pages.len(), 1);
+    }
+
+    // Font obfuscation algorithm targeting non-font content (image, OPF, XHTML)
+    // or an unresolvable URI must still reject with PasswordRequired.
+    for (algo, uri) in [
+        (
+            "http://www.idpf.org/2008/embedding",
+            "OEBPS/images/page.png",
+        ),
+        ("http://ns.adobe.com/pdf/enc#RC", "/OEBPS/images/page.png"),
+        ("http://www.idpf.org/2008/embedding", "OEBPS/content.opf"),
+        ("http://www.idpf.org/2008/embedding", "OEBPS/text/p1.xhtml"),
+        ("http://www.idpf.org/2008/embedding", "../fonts/a.otf"),
+    ] {
+        assert_eq!(
+            parse_epub(&MemSource::new(minimal_epub_with_encryption(&make_xml(
+                algo, uri
+            ))))
+            .unwrap_err(),
+            ProviderError::PasswordRequired,
+            "({algo}, {uri}) must reject as PasswordRequired"
+        );
+    }
+}
+
+#[test]
+fn duplicate_normalized_zip_paths_are_rejected_as_corrupt() {
+    let opf = r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+      <manifest><item id="i1" href="page.png" media-type="image/png"/></manifest>
+      <spine><itemref idref="i1"/></spine>
+    </package>"#;
+    let mut zip = EpubZipBuilder::new();
+    zip.add_mimetype()
+        .add_entry(
+            "META-INF/container.xml",
+            &container_xml("content.opf"),
+            Storage::Stored,
+            0,
+        )
+        // Earlier cleartext-looking entry colliding with authoritative encryption.xml.
+        .add_entry(
+            "META-INF/./encryption.xml",
+            b"<encryption/>",
+            Storage::Stored,
+            0,
+        )
+        .add_entry(
+            "META-INF/encryption.xml",
+            b"<encryption/>",
+            Storage::Stored,
+            0,
+        )
+        .add_entry("content.opf", opf.as_bytes(), Storage::Stored, 0)
+        .add_entry("page.png", &tiny_png([1, 2, 3, 255]), Storage::Stored, 0);
+    assert!(matches!(
+        parse_epub(&MemSource::new(zip.finish())),
+        Err(ProviderError::Corrupt(msg)) if msg.contains("duplicate normalized ZIP entry path")
+    ));
+
+    // Backslash/slash normalized path collision is also rejected.
+    let mut slash_collision = EpubZipBuilder::new();
+    slash_collision
+        .add_mimetype()
+        .add_entry(
+            "META-INF/container.xml",
+            &container_xml("OEBPS/content.opf"),
+            Storage::Stored,
+            0,
+        )
+        .add_entry("OEBPS\\content.opf", opf.as_bytes(), Storage::Stored, 0)
+        .add_entry("OEBPS/content.opf", opf.as_bytes(), Storage::Stored, 0);
+    assert!(matches!(
+        parse_epub(&MemSource::new(slash_collision.finish())),
+        Err(ProviderError::Corrupt(msg)) if msg.contains("duplicate normalized ZIP entry path")
+    ));
+}

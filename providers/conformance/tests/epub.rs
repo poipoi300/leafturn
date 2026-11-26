@@ -440,6 +440,96 @@ fn epub_wasm_rejects_hostile_fixtures_cleanly_and_keeps_serving() {
         Err(ProviderError::Corrupt(_))
     ));
 
+    // 6. Encryption XML edge cases (R1/R2): leading slash, escaping URI, and
+    // font-obfuscation algorithm targeting an image must reject as PasswordRequired.
+    let minimal_opf = br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+      <manifest><item id="i1" href="page.png" media-type="image/png"/></manifest>
+      <spine><itemref idref="i1"/></spine>
+    </package>"#;
+    for enc_xml in [
+        r#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+             xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+          <enc:EncryptedData>
+            <enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>
+            <enc:CipherData><enc:CipherReference URI="/OEBPS/page.png"/></enc:CipherData>
+          </enc:EncryptedData>
+        </encryption>"#,
+        r#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+             xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+          <enc:EncryptedData>
+            <enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>
+            <enc:CipherData><enc:CipherReference URI="../page.png"/></enc:CipherData>
+          </enc:EncryptedData>
+        </encryption>"#,
+        r#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+             xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+          <enc:EncryptedData>
+            <enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
+            <enc:CipherData><enc:CipherReference URI="OEBPS/page.png"/></enc:CipherData>
+          </enc:EncryptedData>
+        </encryption>"#,
+    ] {
+        let mut z = EpubZipBuilder::new();
+        z.add_mimetype()
+            .add_entry(
+                "META-INF/container.xml",
+                &container_xml("OEBPS/content.opf"),
+                Storage::Stored,
+                0,
+            )
+            .add_entry(
+                "META-INF/encryption.xml",
+                enc_xml.as_bytes(),
+                Storage::Stored,
+                0,
+            )
+            .add_entry("OEBPS/content.opf", minimal_opf, Storage::Stored, 0)
+            .add_entry(
+                "OEBPS/page.png",
+                &solid_png(2, 2, [1, 2, 3, 255]),
+                Storage::Stored,
+                0,
+            );
+        assert_eq!(
+            wasm.open(memory(z.finish())).err(),
+            Some(ProviderError::PasswordRequired)
+        );
+    }
+
+    // 7. Duplicate normalized ZIP entry paths (R4) must reject as Corrupt.
+    let mut colliding = EpubZipBuilder::new();
+    colliding
+        .add_mimetype()
+        .add_entry(
+            "META-INF/container.xml",
+            &container_xml("OEBPS/content.opf"),
+            Storage::Stored,
+            0,
+        )
+        .add_entry(
+            "META-INF/./encryption.xml",
+            b"<encryption/>",
+            Storage::Stored,
+            0,
+        )
+        .add_entry(
+            "META-INF/encryption.xml",
+            b"<encryption/>",
+            Storage::Stored,
+            0,
+        )
+        .add_entry("OEBPS/content.opf", minimal_opf, Storage::Stored, 0)
+        .add_entry(
+            "OEBPS/page.png",
+            &solid_png(2, 2, [1, 2, 3, 255]),
+            Storage::Stored,
+            0,
+        );
+    assert!(matches!(
+        wasm.open(memory(colliding.finish())),
+        Err(ProviderError::Corrupt(_))
+    ));
+
     // Zero poisons after all hostile fixtures, and healthy EPUB still opens!
     assert_eq!(wasm.stats().poisons, 0);
     let (healthy, _) = epub3_rtl_manga();
@@ -563,4 +653,41 @@ fn lt_format_host_opens_and_decodes_epubs_through_the_wasm_plugin() {
     assert!(comic.chapters().is_empty());
     assert_eq!(comic.count(), 1);
     assert_eq!(&comic.decode(0).unwrap().frame.pixels[..4], &cbz_rgba);
+
+    // Regression (R3): directory entry `OEBPS/images/page.png/` preceding file
+    // `OEBPS/images/page.png` must not shadow the real PNG during Wasm book decode.
+    let expected_rgba = [12, 134, 210, 255];
+    let opf = r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+      <manifest>
+        <item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="i1" href="images/page.png" media-type="image/png"/>
+      </manifest>
+      <spine><itemref idref="p1"/></spine>
+    </package>"#;
+    let p1 = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="images/page.png"/></body></html>"#;
+    let mut shadowed = EpubZipBuilder::new();
+    shadowed
+        .add_mimetype()
+        .add_entry(
+            "META-INF/container.xml",
+            &container_xml("OEBPS/content.opf"),
+            Storage::Stored,
+            0,
+        )
+        .add_entry("OEBPS/content.opf", opf.as_bytes(), Storage::Stored, 0)
+        .add_entry("OEBPS/p1.xhtml", p1.as_bytes(), Storage::Stored, 0)
+        .add_entry("OEBPS/images/page.png/", b"not-a-png", Storage::Stored, 0)
+        .add_entry(
+            "OEBPS/images/page.png",
+            &solid_png(4, 4, expected_rgba),
+            Storage::Stored,
+            0,
+        );
+    let shadowed_path = tmp.path().join("shadowed.epub");
+    fs::write(&shadowed_path, shadowed.finish()).unwrap();
+
+    let mut shadowed_book = Book::open(&shadowed_path, &mut archives, make_stills()).unwrap();
+    assert_eq!(shadowed_book.count(), 1);
+    let decoded = shadowed_book.decode(0).unwrap();
+    assert_eq!(&decoded.frame.pixels[..4], &expected_rgba);
 }

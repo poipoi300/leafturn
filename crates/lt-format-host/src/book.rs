@@ -969,6 +969,9 @@ fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
 
 const EPUB_DIRECTION_HINT: &str = "lt:epub-direction";
 const EPUB_TOC_HINT: &str = "lt:epub-toc";
+/// Separate cap for EPUB metadata hint directories (1 direction + up to 10,000 TOC entries)
+/// so they never crowd out the `ENTRIES` page budget while staying strictly bounded.
+const MAX_HINT_DIRECTORIES: usize = 10_001;
 
 struct ListedArchive {
     pages: Vec<Page>,
@@ -983,6 +986,7 @@ fn list_pages(
 ) -> Result<ListedArchive, ProviderError> {
     let mut cursor = 0;
     let mut entries = 0;
+    let mut hint_directories = 0;
     let mut names = 0;
     let mut duplicates = HashMap::<Arc<[u8]>, u32>::new();
     let mut pages = Vec::new();
@@ -993,10 +997,6 @@ fn list_pages(
         let batch = archive
             .list(cursor, LIST_BATCH)?
             .checked(cursor, LIST_BATCH)?;
-        entries += batch.entries.len();
-        if entries > ENTRIES {
-            return Err(ProviderError::LimitExceeded(Limit::Entries));
-        }
         if batch.entries.is_empty() && batch.next.is_some() {
             return Err(ProviderError::OutputRejected(
                 "empty archive listing batch with a successor".into(),
@@ -1007,19 +1007,24 @@ fn list_pages(
             if names > NAME_BYTES {
                 return Err(ProviderError::LimitExceeded(Limit::Memory));
             }
-            let raw_name: Arc<[u8]> = entry.raw_name.into();
-            let count = duplicates.entry(Arc::clone(&raw_name)).or_default();
-            let duplicate = *count;
-            *count += 1;
-            if entry.kind != EntryKind::File {
+            if entry.kind == EntryKind::Directory
+                && matches!(
+                    entry.encoding_hint.as_deref(),
+                    Some(EPUB_DIRECTION_HINT | EPUB_TOC_HINT)
+                )
+            {
+                hint_directories += 1;
+                if hint_directories > MAX_HINT_DIRECTORIES {
+                    return Err(ProviderError::LimitExceeded(Limit::Entries));
+                }
                 match entry.encoding_hint.as_deref() {
-                    Some(EPUB_DIRECTION_HINT) => match raw_name.as_ref() {
+                    Some(EPUB_DIRECTION_HINT) => match entry.raw_name.as_slice() {
                         b"rtl" => direction = Some(ReadOrder::RightToLeft),
                         b"ltr" => direction = Some(ReadOrder::LeftToRight),
                         _ => {}
                     },
                     Some(EPUB_TOC_HINT) => {
-                        if let Ok(title) = std::str::from_utf8(&raw_name)
+                        if let Ok(title) = std::str::from_utf8(&entry.raw_name)
                             && let Some(target) = entry.size.and_then(|v| usize::try_from(v).ok())
                         {
                             let depth = entry
@@ -1031,6 +1036,17 @@ fn list_pages(
                     }
                     _ => {}
                 }
+                continue;
+            }
+            entries += 1;
+            if entries > ENTRIES {
+                return Err(ProviderError::LimitExceeded(Limit::Entries));
+            }
+            let raw_name: Arc<[u8]> = entry.raw_name.into();
+            let count = duplicates.entry(Arc::clone(&raw_name)).or_default();
+            let duplicate = *count;
+            *count += 1;
+            if entry.kind != EntryKind::File {
                 continue;
             }
             let encoding = entry

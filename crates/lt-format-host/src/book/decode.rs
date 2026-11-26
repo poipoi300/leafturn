@@ -645,6 +645,9 @@ fn read_zip_fallback(
             let Some(view) = index.get(ordinal) else {
                 return false;
             };
+            if view.entry.name.ends_with(b"/") || view.entry.name.ends_with(b"\\") {
+                return false;
+            }
             std::str::from_utf8(view.entry.name)
                 .ok()
                 .and_then(normalize_member_path)
@@ -1103,9 +1106,22 @@ mod tests {
             Err(BookError::Provider(ProviderError::Unsupported))
         ));
 
-        // Real ZIP fallback: handles missing member, oversized cap, and valid member.
+        // Real ZIP fallback: skips directory entries with colliding normalized
+        // names and handles missing member, oversized cap, and valid member.
         let zip_file = tempfile::NamedTempFile::new().unwrap();
         let mut builder = lt_provider_zip::builder::ZipBuilder::new(zip_file.reopen().unwrap());
+        builder
+            .add(
+                lt_provider_zip::builder::MemberSpec::stored(b"OEBPS/img.png/"),
+                b"decoy",
+            )
+            .unwrap();
+        builder
+            .add(
+                lt_provider_zip::builder::MemberSpec::stored(b"OEBPS/img.png\\"),
+                b"decoy2",
+            )
+            .unwrap();
         builder
             .add(
                 lt_provider_zip::builder::MemberSpec::stored(b"OEBPS/img.png"),
@@ -1131,5 +1147,118 @@ mod tests {
             read_zip_fallback(&zip_source, &zip_cache, b"OEBPS/missing.png", 64, &flag),
             Err(BookError::Provider(ProviderError::Unsupported))
         ));
+    }
+
+    struct LargeHintListing {
+        files: usize,
+        toc_hints: usize,
+        include_direction: bool,
+    }
+
+    impl Session for LargeHintListing {
+        fn describe(&mut self) -> Result<Description, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn decode(
+            &mut self,
+            _: &DecodeRequest,
+            _: &mut dyn FrameSink,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+
+        fn list(&mut self, cursor: u64, limit: u32) -> Result<ListPage, ProviderError> {
+            let dir_count = usize::from(self.include_direction);
+            let total = self.files + dir_count + self.toc_hints;
+            let start = usize::try_from(cursor).unwrap_or(usize::MAX).min(total);
+            let end = start.saturating_add(limit as usize).min(total);
+            let entries = (start..end)
+                .map(|idx| {
+                    if idx < self.files {
+                        Entry {
+                            token: idx as u64,
+                            raw_name: b"p.png".to_vec(),
+                            encoding_hint: Some("utf-8".into()),
+                            kind: EntryKind::File,
+                            size: Some(1),
+                            packed_size: Some(1),
+                            access: AccessClass::Random,
+                        }
+                    } else if self.include_direction && idx == self.files {
+                        Entry {
+                            token: idx as u64,
+                            raw_name: b"rtl".to_vec(),
+                            encoding_hint: Some(EPUB_DIRECTION_HINT.into()),
+                            kind: EntryKind::Directory,
+                            size: None,
+                            packed_size: None,
+                            access: AccessClass::Random,
+                        }
+                    } else {
+                        let toc_idx = idx - self.files - dir_count;
+                        Entry {
+                            token: idx as u64,
+                            raw_name: b"ch".to_vec(),
+                            encoding_hint: Some(EPUB_TOC_HINT.into()),
+                            kind: EntryKind::Directory,
+                            size: Some((toc_idx % self.files.max(1)) as u64),
+                            packed_size: Some(0),
+                            access: AccessClass::Random,
+                        }
+                    }
+                })
+                .collect();
+            Ok(ListPage {
+                entries,
+                next: (end > start && end < total).then_some(end as u64),
+            })
+        }
+    }
+
+    #[test]
+    fn epub_hint_directories_have_separate_bounded_budget_from_page_entries() {
+        let mut stills = Registry::default();
+        stills
+            .register(Registration {
+                provider: Box::new(lt_png::PngProvider::default()),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+        let exclusions = FolderOptions::default().exclusions;
+
+        // Full `ENTRIES` page budget + 1 direction + 10,000 TOC hints succeeds.
+        let mut at_limit = LargeHintListing {
+            files: ENTRIES,
+            toc_hints: MAX_HINT_DIRECTORIES - 1,
+            include_direction: true,
+        };
+        let listed = list_pages(&mut at_limit, &stills, &exclusions).unwrap();
+        assert_eq!(listed.pages.len(), ENTRIES);
+        assert_eq!(listed.direction, Some(ReadOrder::RightToLeft));
+        assert_eq!(listed.chapters.len(), MAX_HINT_DIRECTORIES - 1);
+
+        // One extra regular entry past `ENTRIES` still fails with `Limit::Entries`.
+        let mut too_many_files = LargeHintListing {
+            files: ENTRIES + 1,
+            toc_hints: 0,
+            include_direction: false,
+        };
+        assert_eq!(
+            list_pages(&mut too_many_files, &stills, &exclusions).err(),
+            Some(ProviderError::LimitExceeded(Limit::Entries))
+        );
+
+        // Exceeding `MAX_HINT_DIRECTORIES` fails with `Limit::Entries`.
+        let mut too_many_hints = LargeHintListing {
+            files: 1,
+            toc_hints: MAX_HINT_DIRECTORIES,
+            include_direction: true,
+        };
+        assert_eq!(
+            list_pages(&mut too_many_hints, &stills, &exclusions).err(),
+            Some(ProviderError::LimitExceeded(Limit::Entries))
+        );
     }
 }

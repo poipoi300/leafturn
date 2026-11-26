@@ -315,25 +315,45 @@ fn parse_encryption_xml(
             .descendants()
             .find(|node| node.is_element() && node.tag_name().name() == "EncryptionMethod")
             .and_then(|node| node.attribute("Algorithm"))
-            .unwrap_or("");
-        if FONT_OBFUSCATION_ALGORITHMS
+            .unwrap_or("")
+            .trim();
+        let is_font_obfuscation = FONT_OBFUSCATION_ALGORITHMS
             .iter()
-            .any(|known| known.eq_ignore_ascii_case(algorithm))
-        {
-            continue;
-        }
+            .any(|known| known.eq_ignore_ascii_case(algorithm));
         for cipher_ref in data
             .descendants()
             .filter(|node| node.is_element() && node.tag_name().name() == "CipherReference")
         {
-            if let Some(uri) = cipher_ref.attribute("URI")
-                && let Ok(Some(path)) = resolve_relative("", uri)
-            {
-                encrypted.insert(path);
+            let uri = cipher_ref
+                .attribute("URI")
+                .ok_or(ProviderError::PasswordRequired)?;
+            let path = resolve_cipher_reference(uri)?;
+            if is_font_obfuscation && is_font_path(&path) {
+                continue;
             }
+            encrypted.insert(path);
         }
     }
     Ok(encrypted)
+}
+
+fn resolve_cipher_reference(uri: &str) -> Result<String, ProviderError> {
+    let trimmed = uri.trim();
+    let stripped = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return Err(ProviderError::PasswordRequired);
+    }
+    match resolve_relative("", stripped) {
+        Ok(Some(path)) => Ok(path),
+        Ok(None) | Err(_) => Err(ProviderError::PasswordRequired),
+    }
+}
+
+fn is_font_path(path: &str) -> bool {
+    matches!(
+        extension_of(path).as_deref(),
+        Some("otf" | "ttf" | "woff" | "woff2" | "ttc")
+    )
 }
 
 fn parse_container_rootfile(bytes: &[u8]) -> Result<String, ProviderError> {
