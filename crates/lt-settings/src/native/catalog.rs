@@ -71,9 +71,9 @@ impl Page {
         }
     }
 
-    /// The page's settings, in display order and the interface language.
+    /// The page's settings, in display order.
     pub fn settings(self) -> impl Iterator<Item = &'static Setting> {
-        all().iter().filter(move |setting| setting.page == self)
+        SETTINGS.iter().filter(move |setting| setting.page == self)
     }
 }
 
@@ -263,8 +263,9 @@ impl Setting {
     /// Whether every whitespace-separated term of `query` occurs, ignoring
     /// case, in the Leafturn name, the description, the page, a choice, the
     /// `settings.toml` or NeeView path, or the words of the NeeView key. The
-    /// names count in the interface language and in English, and NeeView's
-    /// own label for the setting in both, so either reader's name finds it.
+    /// label and choices count in the interface language as well as English,
+    /// and NeeView's own label for the setting in both, so either reader's
+    /// name finds it.
     #[must_use]
     pub fn matches(&self, query: &str) -> bool {
         let mut text = format!(
@@ -296,14 +297,14 @@ impl Setting {
         terms.peek().is_some() && terms.all(|term| text.contains(&term.to_lowercase()))
     }
 
-    /// Whether `query` names this setting exactly, by label, English label or
-    /// either path.
+    /// Whether `query` names this setting exactly, by its English or
+    /// interface-language label or either path.
     #[must_use]
     pub fn named_by(&self, query: &str) -> bool {
         let query = query.trim();
         [
             Some(self.label),
-            Some(self.source().label),
+            Some(self.localized_label()),
             Some(self.path),
             self.neeview,
         ]
@@ -325,17 +326,20 @@ fn split_words(key: &str) -> String {
     words
 }
 
-/// Every catalogued setting, in page and display order, labelled in the
-/// interface language ([`lt_i18n::ui`]).
+/// Every catalogued setting, in page and display order.
+///
+/// The slice is the same whatever the interface language, so a setting found
+/// before a language switch is still one of these after it. Ask a setting for
+/// its name in the interface language with [`Setting::localized_label`].
 #[must_use]
 pub fn all() -> &'static [Setting] {
-    localized::catalog(lt_i18n::ui())
+    SETTINGS
 }
 
 /// The setting at a `settings.toml` or NeeView path.
 #[must_use]
 pub fn find(path: &str) -> Option<&'static Setting> {
-    all()
+    SETTINGS
         .iter()
         .find(|setting| setting.path == path || setting.neeview == Some(path))
 }
@@ -343,7 +347,7 @@ pub fn find(path: &str) -> Option<&'static Setting> {
 /// The settings matching `query`, best first: exact names, then catalogue order.
 #[must_use]
 pub fn search(query: &str) -> Vec<&'static Setting> {
-    let mut found: Vec<_> = all()
+    let mut found: Vec<_> = SETTINGS
         .iter()
         .filter(|setting| setting.matches(query))
         .collect();

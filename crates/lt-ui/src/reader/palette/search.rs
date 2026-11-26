@@ -9,7 +9,8 @@ use lt_core::book_setting::ReadOrder;
 /// Which of a command's names a query matched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
-    /// The title, in the interface language or in English.
+    /// The title, in the interface language or in English, or NeeView's
+    /// English display name.
     Title,
     /// The dotted ID.
     Id,
@@ -31,9 +32,10 @@ pub(super) struct Hit {
 /// The commands `query` finds among `commands`, best first.
 ///
 /// A command's names are its title in the interface language and in
-/// English, its dotted ID and its NeeView names, so a query in either
-/// language finds it. A query matches a name when its letters occur there in order, ignoring
-/// case, spaces and punctuation, or when each of its words does. An exact name
+/// English, NeeView's English display name, its dotted ID and its NeeView
+/// command names, so a query in either language, or a NeeView user's habit,
+/// finds it. A query matches a name when its letters occur there in order,
+/// ignoring case, spaces and punctuation, or when each of its words does. An exact name
 /// beats a prefix, a prefix beats a run inside a word, and that beats letters
 /// spread across the name, where word starts and runs count for more. Ties
 /// keep the commands in roster order, so a ranking never depends on anything
@@ -63,9 +65,11 @@ pub(super) fn search<'a>(
                 ));
             }
             let localized = crate::i18n::command_title(spec);
+            let neeview = crate::i18n::neeview_title(spec);
             let fields = [
                 (Field::Title, localized.as_ref()),
                 (Field::Title, spec.title),
+                (Field::Title, neeview.as_deref().unwrap_or_default()),
                 (Field::Id, spec.id.as_str()),
             ]
             .into_iter()

@@ -73,7 +73,8 @@ pub fn generation() -> u64 {
 mod tests {
     use super::*;
 
-    // One test owns the process-wide state, so parallel tests cannot race on it.
+    // The state is process-wide: this relies on nextest running each test in
+    // its own process.
     #[test]
     fn switching_language_and_direction_is_seen_by_every_reader() {
         assert_eq!(ui_language(), Language::English);

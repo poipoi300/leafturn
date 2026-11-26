@@ -187,7 +187,8 @@ fn palette_finds_commands_by_alias_and_executes_a_typed_action() {
         top("ViewScaleStretch"),
         (RefitView, Alias("ViewScaleStretch"))
     );
-    assert_eq!(top("JumpPage"), (JumpPage, Alias("JumpPage")));
+    // NeeView's English display name, "Jump page", is a title.
+    assert_eq!(top("JumpPage"), (JumpPage, Title));
     assert_eq!(top("page.mode.facing"), (SetFacingPages, Id));
     assert_eq!(top("Facing pages"), (SetFacingPages, Title));
     assert_eq!(
@@ -1453,4 +1454,27 @@ fn text_the_platform_delivers_as_a_keystroke_commits_the_preedit_once() {
         assert_eq!(field(&mut window), shown);
         assert_eq!((marked(&mut window), query(&window)), (None, shown.into()));
     }
+}
+
+// The language is process-wide: this relies on nextest running each test in
+// its own process.
+#[test]
+fn neeview_english_names_find_commands_in_every_language() {
+    let cases = [
+        ("Exit application", "app.close"),
+        ("Toggle full screen", "window.fullscreen"),
+        ("Left rotate", "view.rotate.left"),
+        ("Two pages", "page.mode.facing"),
+    ];
+    for language in lt_i18n::Language::ALL {
+        lt_i18n::set_ui_language(language);
+        for (query, dotted) in cases {
+            let (id, field) = top(query);
+            assert_eq!(id.as_str(), dotted, "{language:?} {query}");
+            assert_eq!(field, Field::Title, "{language:?} {query}");
+        }
+    }
+    lt_i18n::set_ui_language(lt_i18n::Language::English);
+    // A command NeeView has no counterpart for is still found by its own title.
+    assert_eq!(top("Command palette").0, CommandId::CommandPalette);
 }

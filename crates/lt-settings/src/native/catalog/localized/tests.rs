@@ -1,4 +1,4 @@
-//! The catalogue in each interface language, with explicit localizers.
+//! Setting names in each interface language, with explicit localizers.
 
 use super::super::{Page, all};
 use super::*;
@@ -7,20 +7,16 @@ fn setting<'a>(catalog: &'a [Setting], path: &str) -> &'a Setting {
     catalog.iter().find(|setting| setting.path == path).unwrap()
 }
 
-fn choice_label(setting: &Setting, value: &str) -> &'static str {
+fn choice<'a>(setting: &'a Setting, value: &str) -> &'a Choice {
     let Control::Choice(choices) = setting.control else {
         panic!("{} is not a choice", setting.path);
     };
-    choices
-        .iter()
-        .find(|choice| choice.value == value)
-        .unwrap()
-        .label
+    choices.iter().find(|choice| choice.value == value).unwrap()
 }
 
 #[test]
 fn upstream_keys_come_from_the_neeview_schema() {
-    let catalog = catalog(Localizer::shared(Language::English));
+    let catalog = SETTINGS;
     let key = |path: &str| setting(catalog, path).upstream_label_key();
     assert_eq!(
         key("View.RotateCenter").as_deref(),
@@ -60,7 +56,7 @@ fn upstream_keys_come_from_the_neeview_schema() {
 fn every_neeview_setting_has_a_neeview_label_in_english() {
     let english = Localizer::shared(Language::English);
     let mut labelled = 0;
-    for setting in catalog(english) {
+    for setting in SETTINGS {
         let Some(key) = setting.upstream_label_key() else {
             assert!(setting.neeview.is_none(), "{}", setting.path);
             continue;
@@ -76,71 +72,99 @@ fn every_neeview_setting_has_a_neeview_label_in_english() {
 }
 
 #[test]
-fn english_is_the_catalogue_itself() {
-    assert!(std::ptr::eq(
-        catalog(Localizer::shared(Language::English)),
-        SETTINGS
-    ));
+fn english_names_are_leafturns_own() {
+    let english = Localizer::shared(Language::English);
+    for source in SETTINGS {
+        assert!(std::ptr::eq(source.label_in(english), source.label));
+        if let Control::Choice(choices) = source.control {
+            for choice in choices {
+                assert_eq!(source.choice_label_in(choice, english), choice.label);
+            }
+        }
+    }
 }
 
 #[test]
 fn other_languages_show_neeview_labels_and_keep_everything_else() {
-    let japanese = catalog(Localizer::shared(Language::Japanese));
+    let japanese = Localizer::shared(Language::Japanese);
+    let label = |path: &str| setting(SETTINGS, path).label_in(japanese);
+    let choice_label = |path: &str, value: &str| {
+        let setting = setting(SETTINGS, path);
+        setting.choice_label_in(choice(setting, value), japanese)
+    };
+    assert_eq!(label("View.RotateCenter"), "回転の中心");
+    // The names are built once per language.
     assert!(std::ptr::eq(
-        japanese,
-        catalog(Localizer::shared(Language::Japanese))
+        label("View.RotateCenter"),
+        label("View.RotateCenter")
     ));
-    assert_eq!(japanese.len(), SETTINGS.len());
-    for (localized, source) in japanese.iter().zip(SETTINGS) {
-        assert_eq!(localized.path, source.path);
-        assert_eq!(localized.page, source.page);
-        assert_eq!(localized.neeview, source.neeview);
-        assert_eq!(localized.description, source.description);
-        assert!(std::ptr::eq(localized.source(), source));
-    }
-    let rotate = setting(japanese, "View.RotateCenter");
-    assert_eq!(rotate.label, "回転の中心");
-    assert_eq!(setting(japanese, "Theme.ThemeType").label, "テーマの種類");
+    assert_eq!(label("Theme.ThemeType"), "テーマの種類");
     // Leafturn's own settings stay in English until Leafturn translates them.
+    assert_eq!(label("Background.AutoIntensity"), "Page colour strength");
     assert_eq!(
-        setting(japanese, "Background.AutoIntensity").label,
-        "Page colour strength"
+        choice_label("BookSettingDefault.PageMode", "SinglePage"),
+        "1 ページ表示"
     );
-    let page_mode = setting(japanese, "BookSettingDefault.PageMode");
-    assert_eq!(choice_label(page_mode, "SinglePage"), "1 ページ表示");
-    assert_eq!(choice_label(page_mode, "WidePage"), "2 ページ表示");
+    assert_eq!(
+        choice_label("BookSettingDefault.PageMode", "WidePage"),
+        "2 ページ表示"
+    );
     // NeeView stores the theme as an opaque `ThemeSource`, not an enum, so
     // its choices have no member names to borrow.
-    let theme = setting(japanese, "Theme.ThemeType");
-    assert_eq!(choice_label(theme, "Dark"), "Dark");
-    let order = setting(japanese, "BookSettingDefault.BookReadOrder");
-    assert_eq!(choice_label(order, "RightToLeft"), "右開き");
-    let canvas = setting(japanese, "Background.BackgroundType");
-    assert_eq!(choice_label(canvas, "Themed"), "Match theme");
-    let Control::Color(presets) = setting(japanese, "Background.BlackColor").control else {
+    assert_eq!(choice_label("Theme.ThemeType", "Dark"), "Dark");
+    assert_eq!(
+        choice_label("BookSettingDefault.BookReadOrder", "RightToLeft"),
+        "右開き"
+    );
+    assert_eq!(
+        choice_label("Background.BackgroundType", "Themed"),
+        "Match theme"
+    );
+    // Colour presets, and choices the setting does not list, keep their labels.
+    let black = setting(SETTINGS, "Background.BlackColor");
+    let Control::Color(presets) = black.control else {
         panic!("a colour");
     };
-    assert_eq!(presets[0].label, "Black");
+    assert_eq!(black.choice_label_in(&presets[0], japanese), "Black");
+    let stranger = Choice {
+        value: "Nothing",
+        label: "Nothing at all",
+    };
+    let page_mode = setting(SETTINGS, "BookSettingDefault.PageMode");
+    assert_eq!(
+        page_mode.choice_label_in(&stranger, japanese),
+        "Nothing at all"
+    );
+    // A setting outside the catalogue keeps its own label.
+    let outsider = Setting {
+        path: "Nowhere.Else",
+        label: "Outsider",
+        ..*page_mode
+    };
+    assert_eq!(outsider.label_in(japanese), "Outsider");
+    assert_eq!(
+        outsider.choice_label_in(&stranger, japanese),
+        "Nothing at all"
+    );
 }
 
 #[test]
 fn an_untranslated_neeview_label_keeps_leafturns_english() {
-    let traditional = catalog(Localizer::shared(Language::TraditionalChinese));
     let english = Localizer::shared(Language::English);
     let localizer = Localizer::shared(Language::TraditionalChinese);
-    for (localized, source) in traditional.iter().zip(SETTINGS) {
+    for source in SETTINGS {
         let translated = source
             .upstream_label_key()
             .is_some_and(|key| localizer.translates(&key) && reusable(&key));
         if translated {
             assert_eq!(
-                Some(localized.label.to_owned()),
+                Some(source.label_in(localizer).to_owned()),
                 localizer.neeview(&source.upstream_label_key().unwrap(), &[]),
                 "{}",
                 source.path
             );
         } else {
-            assert_eq!(localized.label, source.label, "{}", source.path);
+            assert_eq!(source.label_in(localizer), source.label, "{}", source.path);
         }
     }
     assert!(!reusable("ThemeType.System"));
@@ -157,27 +181,40 @@ fn an_untranslated_neeview_label_keeps_leafturns_english() {
 #[test]
 fn other_names_hold_english_and_neeview_names() {
     let japanese = Localizer::shared(Language::Japanese);
-    let rotate = setting(catalog(japanese), "View.RotateCenter");
+    let rotate = setting(SETTINGS, "View.RotateCenter");
     let names = rotate.other_names(japanese);
     assert_eq!(
         names,
         [
-            "Rotation centre",
-            "View",
-            "Page",
-            "Pointer",
-            "Automatic",
+            "回転の中心",
+            "表示の中心",
+            "画像の中心",
+            "マウス ポインター位置",
+            "自動",
             "Center of rotation",
             "回転の中心"
         ]
     );
     let intensity = setting(SETTINGS, "Background.AutoIntensity");
     assert_eq!(intensity.other_names(japanese), ["Page colour strength"]);
+    let page_mode = setting(SETTINGS, "BookSettingDefault.PageMode");
+    let names = page_mode.other_names(japanese);
+    assert!(names.contains(&Cow::Borrowed("1 ページ表示")), "{names:?}");
 }
 
 #[test]
-fn the_active_catalogue_is_english_by_default() {
+fn the_catalogue_and_page_names_are_the_english_tables() {
     assert!(std::ptr::eq(all(), SETTINGS));
+    for page in Page::ALL {
+        assert_eq!(page.localized_title(), page.title());
+        assert_eq!(page.localized_summary(), page.summary());
+    }
+    let rotate = setting(SETTINGS, "View.RotateCenter");
+    assert_eq!(rotate.localized_label(), "Rotation centre");
+    assert_eq!(rotate.localized_description(), rotate.description);
+    let page_mode = setting(SETTINGS, "BookSettingDefault.PageMode");
+    let single = choice(page_mode, "SinglePage");
+    assert_eq!(page_mode.localized_choice_label(single), single.label);
     assert_eq!(
         Page::View.settings().count(),
         SETTINGS.iter().filter(|s| s.page == Page::View).count()

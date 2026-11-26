@@ -1,4 +1,4 @@
-//! Command titles in each interface language, from NeeView's command names.
+//! NeeView's command names, which titles in other languages come from.
 
 use lt_command::CommandId;
 use lt_i18n::{Language, Localizer};
@@ -45,42 +45,6 @@ fn every_upstream_command_has_a_neeview_name() {
                 "{}: {key}",
                 spec.id
             );
-        }
-    }
-}
-
-#[test]
-fn titles_follow_the_interface_language() {
-    let english = Localizer::shared(Language::English);
-    for spec in CommandId::all() {
-        assert_eq!(spec.localized_title(english), spec.title, "{}", spec.id);
-    }
-    let japanese = Localizer::shared(Language::Japanese);
-    assert_eq!(
-        CommandId::NextPage.spec().localized_title(japanese),
-        "次のページに進む"
-    );
-    assert_eq!(
-        CommandId::CommandPalette.spec().localized_title(japanese),
-        "Command palette"
-    );
-    for language in Language::ALL {
-        let localizer = Localizer::shared(language);
-        for spec in CommandId::all() {
-            let title = spec.localized_title(localizer);
-            let translated = spec
-                .upstream_title_key()
-                .is_some_and(|key| localizer.translates(&key));
-            if language == Language::English || !translated {
-                assert_eq!(title, spec.title, "{language:?} {}", spec.id);
-            } else {
-                assert_eq!(
-                    Some(title.into_owned()),
-                    localizer.neeview(&spec.upstream_title_key().unwrap(), &[]),
-                    "{language:?} {}",
-                    spec.id
-                );
-            }
         }
     }
 }

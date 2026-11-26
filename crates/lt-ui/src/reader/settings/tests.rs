@@ -1735,3 +1735,42 @@ fn slider_edits_apply_live_to_every_reader_and_save_sparsely() {
     app.run_until_parked();
     assert!(!written(&path, "Slider").contains(&"IsEnabled = false".to_owned()));
 }
+
+// Switching the interface language keeps the settings the window holds. The
+// language is process-wide: these rely on nextest running each test in its
+// own process.
+
+#[test]
+fn colour_edit_after_language_switch() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, _, cx| {
+        assert!(crate::i18n::set_ui_language(
+            lt_i18n::Language::Japanese,
+            cx
+        ));
+    });
+    window.draw();
+    type_colour(&mut window, "Background.BlackColor", "1c1814");
+    window.simulate_keystroke("enter");
+    window.draw();
+    assert_eq!(field(&window, "Background.BlackColor"), "#1C1814");
+}
+
+#[test]
+fn found_after_language_switch() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    search(&mut window, "black canvas colour");
+    assert_eq!(found(&window), Some("Background.BlackColor"));
+    window.update(|_, _, cx| {
+        assert!(crate::i18n::set_ui_language(
+            lt_i18n::Language::Japanese,
+            cx
+        ));
+    });
+    window.draw();
+    window.simulate_keystroke("enter");
+    window.draw();
+    assert!(editing(&mut window, "Background.BlackColor"));
+}

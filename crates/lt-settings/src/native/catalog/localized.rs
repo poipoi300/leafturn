@@ -1,29 +1,37 @@
-//! The catalogue in the interface language, and the names search knows.
+//! Setting names in the interface language, and the names search knows.
 //!
-//! A setting with a NeeView config path shows NeeView's label for that path
-//! (`View.RotateCenter` is `ViewConfig.RotateCenter`), and a choice that is a
-//! member of the property's enum shows NeeView's name for the member
-//! (`PageMode.SinglePage`), wherever the language translates them. English
-//! keeps Leafturn's wording, and descriptions stay Leafturn's own: NeeView's
-//! remarks describe NeeView's behaviour, not Leafturn's.
+//! The catalogue itself stays one English table whatever the language, so a
+//! `&'static Setting` keeps its identity across a language switch. Views ask
+//! a setting for its name in a language instead: a setting with a NeeView
+//! config path shows NeeView's label for that path (`View.RotateCenter` is
+//! `ViewConfig.RotateCenter`), and a choice that is a member of the
+//! property's enum shows NeeView's name for the member (`PageMode.SinglePage`),
+//! wherever the language translates them. English keeps Leafturn's wording,
+//! and descriptions and page titles stay Leafturn's own: NeeView's remarks
+//! describe NeeView's behaviour, not Leafturn's.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use lt_i18n::{Language, Localizer};
 
-use super::{Choice, Control, SETTINGS, Setting};
+use super::{Choice, Control, Page, SETTINGS, Setting};
 use crate::neeview::schema::Schema;
 
-/// The catalogue for `localizer`'s language, built once per language. English
-/// is the catalogue itself.
-pub(super) fn catalog(localizer: &Localizer) -> &'static [Setting] {
-    static BUILT: [OnceLock<Box<[Setting]>>; Language::ALL.len()] =
+/// One setting's names in one language.
+struct Names {
+    label: &'static str,
+    /// Choice values and their labels, in the setting's order.
+    choices: Box<[(&'static str, &'static str)]>,
+}
+
+/// The names of every catalogued setting in `localizer`'s language, by
+/// `settings.toml` path, built once per language.
+fn names(localizer: &Localizer) -> &'static HashMap<&'static str, Names> {
+    static BUILT: [OnceLock<HashMap<&'static str, Names>>; Language::ALL.len()] =
         [const { OnceLock::new() }; Language::ALL.len()];
     let language = localizer.language();
-    if language == Language::English {
-        return SETTINGS;
-    }
     let slot = Language::ALL
         .iter()
         .position(|candidate| *candidate == language)
@@ -32,39 +40,17 @@ pub(super) fn catalog(localizer: &Localizer) -> &'static [Setting] {
         let localizer = Localizer::shared(language);
         SETTINGS
             .iter()
-            .map(|setting| localize(setting, localizer))
+            .map(|setting| (setting.path, setting.names_in(localizer)))
             .collect()
     })
 }
 
-/// A string that lives as long as the per-language catalogue it belongs to.
+/// A string that lives as long as the per-language names it belongs to.
 fn intern(text: Cow<'static, str>) -> &'static str {
     match text {
         Cow::Borrowed(text) => text,
-        // Built once per language inside `catalog`'s `OnceLock`.
+        // Built once per language inside `names`' `OnceLock`.
         Cow::Owned(text) => Box::leak(text.into_boxed_str()),
-    }
-}
-
-fn localize(setting: &'static Setting, localizer: &Localizer) -> Setting {
-    let label = translate(localizer, setting.label, setting.upstream_label_key());
-    let control = match setting.control {
-        Control::Choice(choices) => {
-            let localized: Vec<Choice> = choices
-                .iter()
-                .map(|choice| Choice {
-                    label: translate(localizer, choice.label, setting.upstream_choice_key(choice)),
-                    ..*choice
-                })
-                .collect();
-            Control::Choice(Box::leak(localized.into_boxed_slice()))
-        }
-        other => other,
-    };
-    Setting {
-        label,
-        control,
-        ..*setting
     }
 }
 
@@ -81,7 +67,83 @@ fn reusable(key: &str) -> bool {
         .is_some_and(|english| !english.contains("Windows"))
 }
 
+impl Page {
+    /// The page's navigation title in the interface language. Leafturn has
+    /// not translated its page titles yet, so this is [`Self::title`].
+    #[must_use]
+    pub fn localized_title(self) -> &'static str {
+        self.title()
+    }
+
+    /// The sentence under the page title in the interface language. Leafturn
+    /// has not translated it yet, so this is [`Self::summary`].
+    #[must_use]
+    pub fn localized_summary(self) -> &'static str {
+        self.summary()
+    }
+}
+
 impl Setting {
+    fn names_in(&'static self, localizer: &Localizer) -> Names {
+        let choices = match self.control {
+            Control::Choice(choices) => choices
+                .iter()
+                .map(|choice| {
+                    let key = self.upstream_choice_key(choice);
+                    (choice.value, translate(localizer, choice.label, key))
+                })
+                .collect(),
+            _ => Box::default(),
+        };
+        Names {
+            label: translate(localizer, self.label, self.upstream_label_key()),
+            choices,
+        }
+    }
+
+    /// The setting's name in `localizer`'s language. A setting outside the
+    /// catalogue keeps its own label.
+    #[must_use]
+    pub fn label_in(&self, localizer: &Localizer) -> &'static str {
+        names(localizer)
+            .get(self.path)
+            .map_or(self.label, |names| names.label)
+    }
+
+    /// The setting's name in the interface language ([`lt_i18n::ui`]).
+    #[must_use]
+    pub fn localized_label(&self) -> &'static str {
+        self.label_in(lt_i18n::ui())
+    }
+
+    /// The setting's description in the interface language. Leafturn has not
+    /// translated its descriptions yet, so this is the English one.
+    #[must_use]
+    pub fn localized_description(&self) -> &'static str {
+        self.description
+    }
+
+    /// `choice`'s name in `localizer`'s language. A choice the setting does
+    /// not list, and a colour preset, keeps its own label.
+    #[must_use]
+    pub fn choice_label_in(&self, choice: &Choice, localizer: &Localizer) -> &'static str {
+        names(localizer)
+            .get(self.path)
+            .and_then(|names| {
+                names
+                    .choices
+                    .iter()
+                    .find(|(value, _)| *value == choice.value)
+            })
+            .map_or(choice.label, |(_, label)| label)
+    }
+
+    /// `choice`'s name in the interface language ([`lt_i18n::ui`]).
+    #[must_use]
+    pub fn localized_choice_label(&self, choice: &Choice) -> &'static str {
+        self.choice_label_in(choice, lt_i18n::ui())
+    }
+
     /// NeeView's text key for this setting's label: its config class and
     /// property, `ViewConfig.RotateCenter` for `View.RotateCenter`.
     #[must_use]
@@ -107,22 +169,17 @@ impl Setting {
             .then(|| format!("{enumeration}.{}", choice.value))
     }
 
-    /// The setting as Leafturn names it in English.
-    pub(super) fn source(&self) -> &'static Self {
-        SETTINGS
-            .iter()
-            .find(|source| source.path == self.path)
-            .expect("localized settings come from the catalogue")
-    }
-
-    /// Names search matches besides the setting's own: Leafturn's English
-    /// label and choices, and NeeView's label in English and in the
-    /// interface language.
+    /// Names search matches besides the English ones: the label and choices
+    /// in `localizer`'s language, and NeeView's label in English and in that
+    /// language.
     pub(super) fn other_names(&self, localizer: &Localizer) -> Vec<Cow<'static, str>> {
-        let source = self.source();
-        let mut names = vec![Cow::Borrowed(source.label)];
-        if let Control::Choice(choices) = source.control {
-            names.extend(choices.iter().map(|choice| Cow::Borrowed(choice.label)));
+        let mut names = vec![Cow::Borrowed(self.label_in(localizer))];
+        if let Control::Choice(choices) = self.control {
+            names.extend(
+                choices
+                    .iter()
+                    .map(|choice| Cow::Borrowed(self.choice_label_in(choice, localizer))),
+            );
         }
         if let Some(key) = self.upstream_label_key() {
             for language in [Localizer::shared(Language::English), localizer] {

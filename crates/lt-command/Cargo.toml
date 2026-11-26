@@ -7,9 +7,9 @@ publish.workspace = true
 
 [dependencies]
 lt-core.workspace = true
-lt-i18n = { version = "0.1.0", path = "../lt-i18n" }
 
 [dev-dependencies]
+lt-i18n = { version = "0.1.0", path = "../lt-i18n" }
 toml = "1.1.2"
 
 [lints]

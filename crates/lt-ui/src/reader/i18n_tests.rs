@@ -54,7 +54,8 @@ fn toolbar_direction(window: &mut TestAppWindow<ReaderView>) -> Option<FlexDirec
     })
 }
 
-// The interface language is process-wide, so one test walks through it.
+// The interface language is process-wide: this relies on nextest running
+// each test in its own process.
 #[test]
 fn switching_language_relabels_the_open_reader_and_direction_mirrors_only_the_chrome() {
     let mut app = TestApp::new();
@@ -77,6 +78,10 @@ fn switching_language_relabels_the_open_reader_and_direction_mirrors_only_the_ch
         assert_eq!(row.id, CommandId::NextPage, "{query}");
         assert_eq!(row.title(), "次のページに進む");
     }
+    // So does NeeView's English display name, which Leafturn's title is not.
+    let close = first_row(&mut window, "Exit application");
+    assert_eq!(close.id, CommandId::CloseApplication);
+    assert_eq!(close.title(), "アプリを終了する");
     let previous = first_row(&mut window, "PrevPage");
     assert_eq!(previous.id, CommandId::PreviousPage);
     assert_eq!(previous.alias, Some("PrevPage"));

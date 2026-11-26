@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use gpui_kit::{App, SharedString, Styled};
 use lt_command::CommandSpec;
-use lt_i18n::{Language, UiDirection};
+use lt_i18n::{Language, Localizer, UiDirection};
 
 /// A Leafturn string, and the NeeView message that says the same thing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +77,22 @@ pub const DARK_THEME: Text = Text::neeview("Dark theme", "ThemeType.Dark");
 /// A command's title in the interface language.
 #[must_use]
 pub fn command_title(spec: &CommandSpec) -> Cow<'static, str> {
-    spec.localized_title(lt_i18n::ui())
+    command_title_in(spec, lt_i18n::ui())
+}
+
+/// A command's title in `localizer`'s language: NeeView's name for the same
+/// command where the language translates it, else Leafturn's English title.
+#[must_use]
+pub fn command_title_in(spec: &CommandSpec, localizer: &Localizer) -> Cow<'static, str> {
+    localizer.translate(spec.title, spec.upstream_title_key().as_deref())
+}
+
+/// NeeView's English display name for the command (`Exit application` for
+/// `app.close`), so a NeeView user's habits find it in any language. `None`
+/// for a command NeeView has no one-to-one counterpart for.
+#[must_use]
+pub fn neeview_title(spec: &CommandSpec) -> Option<String> {
+    Localizer::shared(Language::English).neeview(&spec.upstream_title_key()?, &[])
 }
 
 /// The interface language.
@@ -125,10 +140,53 @@ pub fn mirror_row<E: Styled>(row: E) -> E {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{TestApp, div};
+    use lt_command::CommandId;
 
     use super::*;
 
-    // One test owns the process-wide language, so no other test races on it.
+    #[test]
+    fn titles_follow_the_language_and_neeview_names_stay_english() {
+        let english = Localizer::shared(Language::English);
+        for spec in CommandId::all() {
+            assert_eq!(command_title_in(spec, english), spec.title, "{}", spec.id);
+        }
+        let japanese = Localizer::shared(Language::Japanese);
+        assert_eq!(
+            command_title_in(CommandId::NextPage.spec(), japanese),
+            "次のページに進む"
+        );
+        assert_eq!(
+            command_title_in(CommandId::CommandPalette.spec(), japanese),
+            "Command palette"
+        );
+        for language in Language::ALL {
+            let localizer = Localizer::shared(language);
+            for spec in CommandId::all() {
+                let title = command_title_in(spec, localizer);
+                let translated = spec
+                    .upstream_title_key()
+                    .is_some_and(|key| localizer.translates(&key));
+                if language == Language::English || !translated {
+                    assert_eq!(title, spec.title, "{language:?} {}", spec.id);
+                } else {
+                    assert_eq!(
+                        Some(title.into_owned()),
+                        localizer.neeview(&spec.upstream_title_key().unwrap(), &[]),
+                        "{language:?} {}",
+                        spec.id
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            neeview_title(CommandId::from_dotted("app.close").unwrap().spec()).as_deref(),
+            Some("Exit application")
+        );
+        assert_eq!(neeview_title(CommandId::CommandPalette.spec()), None);
+    }
+
+    // The language is process-wide: this relies on nextest running each test
+    // in its own process, so no other test sees the switch.
     #[test]
     fn switching_language_relabels_strings_and_mirrors_rows() {
         assert_eq!(ui_language(), Language::English);
@@ -138,10 +196,7 @@ mod tests {
             Text::new("Toolbar").shared(),
             SharedString::new_static("Toolbar")
         );
-        assert_eq!(
-            command_title(lt_command::CommandId::NextPage.spec()),
-            "Next page"
-        );
+        assert_eq!(command_title(CommandId::NextPage.spec()), "Next page");
         let mut app = TestApp::new();
         app.update(|cx| {
             assert!(set_ui_language(Language::Japanese, cx));
@@ -153,7 +208,7 @@ mod tests {
         assert_eq!(RECENT_BOOKS.get(), "履歴");
         assert_eq!(Text::new("Toolbar").get(), "Toolbar");
         assert_eq!(
-            command_title(lt_command::CommandId::NextPage.spec()),
+            command_title(CommandId::NextPage.spec()),
             "次のページに進む"
         );
         // Japanese is left to right, whatever a manga's reading order.

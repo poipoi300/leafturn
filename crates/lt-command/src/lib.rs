@@ -163,15 +163,6 @@ impl CommandSpec {
         self.upstream().map(|name| format!("{name}Command"))
     }
 
-    /// The title in `localizer`'s language: NeeView's name for the same
-    /// command where the language translates it, else [`Self::title`].
-    pub fn localized_title(
-        &self,
-        localizer: &lt_i18n::Localizer,
-    ) -> std::borrow::Cow<'static, str> {
-        localizer.translate(self.title, self.upstream_title_key().as_deref())
-    }
-
     /// Every upstream name the palette can use to find this action.
     pub fn aliases(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.legacy
