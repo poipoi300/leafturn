@@ -24,6 +24,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 | `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
+| `NestedArchive` | Opt-in ancestry and spool limits for nested books ([RFC 0161](0161-nested-archives.md)) | `leafturn-1-nested-archive-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that

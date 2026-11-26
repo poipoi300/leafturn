@@ -399,3 +399,57 @@ fn dots_relative_paths_and_a_linked_file_do_not_hide_an_os_store() {
         assert!(!store.join("cache.sqlite").exists());
     }
 }
+
+#[test]
+fn nested_locators_produce_distinct_thumbnail_identities() {
+    let base = locator("/books/series", 100, "1.jpg");
+    let make =
+        |step: ContainerStep, archive: Option<FileStamp>, digest: Option<[u8; 32]>| PageLocator {
+            root: base.root.clone(),
+            occurrence: OccurrenceLocator {
+                selector: PageSelector::Nested {
+                    containers: Arc::from([step]),
+                    raw_name: Arc::from(b"01.png".as_slice()),
+                    duplicate: 0,
+                },
+                evidence: PageEvidence::NestedMember {
+                    archive,
+                    size: Some(42),
+                    digest,
+                },
+            },
+        };
+    let from_file = ThumbnailId::of(
+        &make(
+            ContainerStep::File(PathBuf::from("ch1.cbz")),
+            Some(base.root.stamp),
+            None,
+        ),
+        1,
+    );
+    let from_member_0 = ThumbnailId::of(
+        &make(
+            ContainerStep::Member {
+                raw_name: Arc::from(b"ch1.cbz".as_slice()),
+                duplicate: 0,
+            },
+            None,
+            Some([3; 32]),
+        ),
+        1,
+    );
+    let from_member_1 = ThumbnailId::of(
+        &make(
+            ContainerStep::Member {
+                raw_name: Arc::from(b"ch1.cbz".as_slice()),
+                duplicate: 1,
+            },
+            None,
+            Some([3; 32]),
+        ),
+        1,
+    );
+    assert_ne!(from_file.page, from_member_0.page);
+    assert_ne!(from_member_0.page, from_member_1.page);
+    assert_ne!(from_file.revision, from_member_0.revision);
+}

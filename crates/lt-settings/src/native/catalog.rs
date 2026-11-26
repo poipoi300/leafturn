@@ -354,6 +354,10 @@ pub const HIDDEN: &[(&str, &str)] = &[
         "BookSettingPolicy.EffectProfileId",
         "Leafturn has no effect profiles yet.",
     ),
+    (
+        "NestedArchive.*",
+        "Nested-archive safety limits are opt-in overrides in settings.toml.",
+    ),
 ];
 
 const fn choice(value: &'static str, label: &'static str) -> Choice {
