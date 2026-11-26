@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::scene::{SceneBounds, SceneTick};
 use crate::types::ProviderError;
 
 /// Which media library a worker drives. The host picks it at start.
@@ -13,6 +14,8 @@ pub enum BackendKind {
     Gstreamer,
     /// libmpv's software render API.
     Mpv,
+    /// An offscreen glTF scene. Frames arrive only in answer to [`StreamHost::Tick`].
+    Scene,
 }
 
 /// What a track carries.
@@ -181,6 +184,14 @@ pub enum StreamHost {
     },
     /// Requests a [`StreamWorker::Stats`] reply.
     StatsRequest,
+    /// Asks a scene worker for exactly one frame. Media workers reject it.
+    Tick(SceneTick),
+    /// Answer to [`StreamWorker::GrantRequest`]. When `ok` is true, one
+    /// read-only descriptor is attached.
+    Grant {
+        /// Whether the host had already granted the URI.
+        ok: bool,
+    },
 }
 
 /// The arena the worker may write, as `Bind` was answered.
@@ -290,6 +301,13 @@ pub enum StreamWorker {
         /// The generation allowed to advance without PCM.
         generation: u32,
     },
+    /// Asks for an external scene buffer the host already decided to allow.
+    GrantRequest {
+        /// Normalised relative URI.
+        uri: String,
+    },
+    /// Bounds reported by a scene worker before `Opened`.
+    SceneMeta(SceneBounds),
 }
 
 #[cfg(test)]

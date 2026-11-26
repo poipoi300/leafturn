@@ -258,6 +258,8 @@ impl Session {
                 output.reply(&StreamWorker::Stats(output.stats()));
                 Ok(())
             }
+            StreamHost::Tick(_) => Err(WireError::Protocol("tick is only for a scene worker")),
+            StreamHost::Grant { .. } => Err(WireError::Protocol("grant outside a scene request")),
         }
     }
 

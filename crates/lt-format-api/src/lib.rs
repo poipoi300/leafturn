@@ -7,6 +7,7 @@
 mod frame;
 mod provider;
 mod reader;
+pub mod scene;
 pub mod stream;
 #[cfg(target_os = "linux")]
 pub mod transport;
@@ -19,6 +20,7 @@ pub use provider::{
     SampledRegionLimits, Session,
 };
 pub use reader::SourceReader;
+pub use scene::{ExternalBuffer, SceneBounds, SceneTick, classify_buffer_uri};
 pub use types::*;
 
 /// The `lt:format` package source.

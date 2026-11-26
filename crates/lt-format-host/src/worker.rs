@@ -20,6 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use lt_format_api::scene::{ExternalBuffer, SceneBounds, classify_buffer_uri};
 use lt_format_api::transport::Channel;
 use lt_format_api::wire::{
     Confinement, HostMessage, PROTOCOL_VERSION, WORKER_FD, WORKER_FD_ENV, WireError, WorkerMessage,
@@ -104,7 +105,7 @@ const fn confinement_holds(report: &Confinement, kernel: bool) -> bool {
 
 /// Whether the kernel shows `child` with no-new-privs and a seccomp filter.
 /// The worker's own report covers Landlock, which `/proc` does not show.
-fn kernel_confined(child: &Child) -> bool {
+pub(crate) fn kernel_confined(child: &Child) -> bool {
     let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", child.id())) else {
         return false;
     };
@@ -321,6 +322,10 @@ struct Supervisor {
     restart_at: Option<Instant>,
     next_session: u32,
     stats: WorkerStats,
+    /// Relative URIs this host will hand the worker as read-only descriptors.
+    grants: std::collections::BTreeMap<String, OwnedFd>,
+    /// Last bounds a scene worker reported.
+    scene_bounds: Option<SceneBounds>,
 }
 
 fn lock(shared: &Mutex<Supervisor>) -> MutexGuard<'_, Supervisor> {
@@ -519,12 +524,16 @@ impl Supervisor {
         let started_at = Instant::now();
         let deadline = started_at + deadline;
         let mut output = Output::default();
+        let grants = &self.grants;
         let process = self.process.as_ref().expect("running");
         let fds: &[BorrowedFd<'_>] = match &fd {
             Some(fd) => std::slice::from_ref(fd),
             None => &[],
         };
         let sent = process.channel.send(request, fds);
+        let allow_open_meta = matches!(request, HostMessage::Open { .. });
+        let mut grant_requests = 0_usize;
+        let mut seen_bounds = None;
         let result = sent.and_then(|()| {
             loop {
                 let message = match process.channel.recv::<WorkerMessage>(Some(deadline)) {
@@ -532,6 +541,37 @@ impl Supervisor {
                     Ok(_) => break Err(WireError::Protocol("worker sent a descriptor")),
                     Err(error) => break Err(error),
                 };
+                if let WorkerMessage::GrantRequest { uri } = &message {
+                    if !allow_open_meta {
+                        break Err(WireError::Protocol("grant request outside open"));
+                    }
+                    grant_requests += 1;
+                    if grant_requests > 64 {
+                        break Err(WireError::Protocol("too many grant requests during open"));
+                    }
+                    let valid_uri = matches!(
+                        classify_buffer_uri(uri),
+                        Ok(ExternalBuffer::Relative(ref normalized)) if normalized == uri
+                    );
+                    let sent = if let Some(granted) = valid_uri.then(|| grants.get(uri)).flatten() {
+                        process
+                            .channel
+                            .send(&HostMessage::Grant { ok: true }, &[granted.as_fd()])
+                    } else {
+                        process.channel.send(&HostMessage::Grant { ok: false }, &[])
+                    };
+                    if let Err(error) = sent {
+                        break Err(error);
+                    }
+                    continue;
+                }
+                if let WorkerMessage::SceneMeta(bounds) = message {
+                    if !allow_open_meta {
+                        break Err(WireError::Protocol("scene metadata outside open"));
+                    }
+                    seen_bounds = Some(bounds);
+                    continue;
+                }
                 let reply = match message {
                     WorkerMessage::Reserve(shape) => {
                         output.reserve(sink.as_deref_mut(), &shape, process.arena.len())
@@ -554,6 +594,9 @@ impl Supervisor {
                 }
             }
         });
+        if let Some(bounds) = seen_bounds {
+            self.scene_bounds = Some(bounds);
+        }
         result.map_err(|error| self.fail(&error, Some((started_at, deadline))))
     }
 
@@ -684,6 +727,8 @@ impl WorkerProvider {
             restart_at: None,
             next_session: 0,
             stats: WorkerStats::default(),
+            grants: std::collections::BTreeMap::new(),
+            scene_bounds: None,
         };
         supervisor.spawn()?;
         let info = supervisor.info.clone().expect("spawn records the identity");
@@ -699,6 +744,19 @@ impl WorkerProvider {
         lock(&self.shared).stats.clone()
     }
 
+    /// Replaces the external buffers this worker may read. Keys are normalised
+    /// relative URIs. The descriptors stay read-only in the host and are
+    /// duplicated into the worker only after it asks for that URI.
+    pub fn set_external_grants(&self, grants: std::collections::BTreeMap<String, OwnedFd>) {
+        lock(&self.shared).grants = grants;
+    }
+
+    /// Bounds the worker reported while opening a scene, if it did.
+    #[must_use]
+    pub fn scene_bounds(&self) -> Option<SceneBounds> {
+        lock(&self.shared).scene_bounds
+    }
+
     /// The running worker's process ID.
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
@@ -710,7 +768,7 @@ impl WorkerProvider {
 }
 
 /// Copies a source without a descriptor into a sealed memfd.
-fn spool(source: &dyn ByteSource, limit: u64) -> Result<OwnedFd, ProviderError> {
+pub(crate) fn spool(source: &dyn ByteSource, limit: u64) -> Result<OwnedFd, ProviderError> {
     let io = |error: std::io::Error| ProviderError::DependencyMissing(format!("spool: {error}"));
     let fd = rustix::fs::memfd_create(
         "lt-worker-source",

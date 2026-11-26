@@ -33,6 +33,7 @@ pub mod pattern;
 #[cfg(unix)]
 mod pcm;
 
+pub use crate::scene::{SceneBounds, SceneTick};
 #[cfg(unix)]
 pub use arena::FrameArena;
 pub use layout::{FrameLayout, MAX_ARENA_BYTES, SLOTS};

@@ -704,6 +704,9 @@ impl Shared {
             StreamWorker::HelloAck { .. } | StreamWorker::Opened(_) | StreamWorker::Bound(_) => {
                 self.violation("a reply outside its exchange");
             }
+            StreamWorker::GrantRequest { .. } | StreamWorker::SceneMeta(_) => {
+                self.violation("scene message on a media stream");
+            }
         }
     }
 }

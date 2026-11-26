@@ -5001,6 +5001,7 @@ dependencies = [
  "libc",
  "libpulse-binding",
  "libpulse-simple-binding",
+ "lt-command",
  "lt-core",
  "lt-format-api",
  "lt-image",
@@ -5150,6 +5151,22 @@ dependencies = [
  "lt-format-api",
  "lt-image",
  "lt-sched",
+]
+
+[[package]]
+name = "lt-scene-worker"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "lt-codec-worker",
+ "lt-command",
+ "lt-format-api",
+ "lt-format-host",
+ "memmap2",
+ "pollster 0.4.0",
+ "serde_json",
+ "tempfile",
+ "wgpu",
 ]
 
 [[package]]

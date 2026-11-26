@@ -257,6 +257,9 @@ pub fn serve(
                 sessions.remove(&session);
                 continue;
             }
+            HostMessage::Grant { .. } => {
+                return Err(WireError::Protocol("grant outside a buffer request"));
+            }
             other @ (HostMessage::Hello { .. } | HostMessage::SinkReply(_)) => {
                 return Err(WireError::Protocol(unexpected(&other)));
             }

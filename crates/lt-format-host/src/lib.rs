@@ -6,6 +6,8 @@ pub mod book;
 pub mod conformance;
 mod deadline;
 pub mod registry;
+#[cfg(target_os = "linux")]
+pub mod scene;
 pub mod source;
 pub mod still;
 #[cfg(target_os = "linux")]

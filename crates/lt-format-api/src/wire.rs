@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::scene::SceneBounds;
 use crate::types::{
     DecodeRequest, Description, FrameShape, ListPage, ProbeResult, ProviderError, ProviderInfo,
 };
@@ -96,6 +97,12 @@ pub enum HostMessage {
     },
     /// The result of the worker's last sink call.
     SinkReply(Result<(), ProviderError>),
+    /// Answer to [`WorkerMessage::GrantRequest`]. When `ok` is true, one
+    /// read-only descriptor is attached. The worker never learns a path.
+    Grant {
+        /// Whether the host had already granted `uri`.
+        ok: bool,
+    },
 }
 
 /// What the worker achieved when asked to confine itself.
@@ -146,6 +153,14 @@ pub enum WorkerMessage {
     Listed(Result<ListPage, ProviderError>),
     /// Reply to [`HostMessage::ReadMember`], naming the byte count in the arena.
     MemberRead(Result<u32, ProviderError>),
+    /// Asks for bytes of an external buffer the host already decided to allow.
+    /// The worker sends this only while the host is waiting for `Opened`.
+    GrantRequest {
+        /// Normalised relative URI.
+        uri: String,
+    },
+    /// Bounds of the scene opened on this worker.
+    SceneMeta(SceneBounds),
 }
 
 /// Protocol failures. Any of these ends the connection.
