@@ -4,6 +4,7 @@
 //! - [`activation`]: turning the strings a shell hands over (command-line
 //!   arguments, `open-urls` events, `%U` expansions) into one ordered queue of
 //!   paths.
+//! - [`allocator`]: the C allocator's process-wide settings.
 //! - [`instance`]: one running program per profile, and the hand-off of a
 //!   second launch's arguments to it.
 //! - [`profile`]: where a native or portable profile keeps its files.
@@ -12,6 +13,7 @@
 //! - [`wheel`]: the user's pointer-wheel scroll setting.
 
 pub mod activation;
+pub mod allocator;
 pub mod grant;
 pub mod instance;
 pub mod open;

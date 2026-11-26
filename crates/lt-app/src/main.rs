@@ -481,6 +481,7 @@ fn single_instance(
 }
 
 fn main() -> ExitCode {
+    lt_platform::allocator::fix_mmap_threshold();
     let args = arguments().get_matches();
     let profile = match selected_profile(&args) {
         Ok(profile) => profile,
