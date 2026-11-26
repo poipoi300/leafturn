@@ -6,7 +6,8 @@
 #   LANE          wayland, or x11 for sway's own Xwayland
 #   SCALE         output scale for both outputs, e.g. 1 or 1.25; OUTPUT_MODE
 #                 sets their size (default 2560x1440)
-#   OUT_DIR       receives sway.log, memwatch.jsonl and grim captures
+#   OUT_DIR       receives sway.log, memwatch.jsonl, grim captures and the
+#                 command's verified environment (environ.txt)
 #   SHOT_SECONDS  comma-separated capture times, or "none"
 #
 # The command starts from an empty environment plus an allow-list, so it
@@ -95,6 +96,7 @@ for _ in $(seq 50); do
 done
 swaymsg -t get_tree | grep -q '"name": "lt-probe-0"' || { echo "isolation: probe window not in this sway" >&2; exit 1; }
 echo "isolated: pid $app_pid on $runtime ($lane, scale $scale, $node)"
+printf '%s\n' "$environ" >"$out/environ.txt"
 
 "$memwatch" "$app_pid" "$out/memwatch.jsonl" 5 &
 watch_pid=$!

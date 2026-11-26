@@ -1,15 +1,18 @@
 //! Compares the two captures of the probe's seams scenario.
 //!
-//! Window 0 drew a 1 px checkerboard page as tiles and window 1 drew the same
+//! Window 0 drew a checkerboard page as tiles and window 1 drew the same
 //! level texels as one unsplit image, both with the snapped view the probe
 //! recorded. Inside the page's clip every difference is a tiling artefact;
-//! pixels within one device pixel of a tile edge form the seam band.
+//! pixels within one device pixel of a tile edge form the seam band. Level
+//! pixels point-sample level-0 centres, so a 1 px checkerboard is flat at
+//! level 1 and only a 2 px one puts a 1 px pattern across level-1 seams; the
+//! report says which pattern ran and how much contrast the reference had.
 
 use image::RgbaImage;
 use serde_json::{Value, json};
 
 /// The scene a probe window recorded in `seam_scene`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     /// Device pixels per source pixel, horizontally.
     pub a: f64,
@@ -27,6 +30,10 @@ pub struct Scene {
     pub rows: u32,
     /// The page's device clip: left, top, right, bottom.
     pub clip: [f64; 4],
+    /// The pyramid level drawn.
+    pub level: u8,
+    /// The page's pattern; probes before #156 drew only `checker1px`.
+    pub pattern: String,
 }
 
 impl Scene {
@@ -49,6 +56,12 @@ impl Scene {
         };
         let (a, d, e, f) = (number("a")?, number("d")?, number("e")?, number("f")?);
         let (span, cols, rows) = (number("span")?, count("cols")?, count("rows")?);
+        let level = u8::try_from(count("level")?).map_err(|_| "seam_scene.level is not a level")?;
+        let pattern = match &value["pattern"] {
+            Value::Null => "checker1px".to_owned(),
+            Value::String(pattern) => pattern.clone(),
+            _ => return Err("seam_scene.pattern is not a name".into()),
+        };
         let clip: Vec<f64> = value["clip"]
             .as_array()
             .ok_or("seam_scene.clip is missing")?
@@ -66,13 +79,23 @@ impl Scene {
             clip: clip
                 .try_into()
                 .map_err(|_| "seam_scene.clip needs four numbers")?,
+            level,
+            pattern,
         })
     }
 }
 
+/// The largest difference, in 8-bit codes, that a seam or interior pixel may
+/// show and still pass: the bound `crates/lt-ui/tests/seams.rs` holds the
+/// shipped tiling to on GPUI's headless renderer.
+pub const TOLERANCE: u8 = 3;
+
 /// Seam-band and interior differences between the tiled and unsplit
 /// captures, plus pixels where the tiles show `background` but the reference
-/// does not.
+/// does not. `reference_range` is the reference's largest per-channel
+/// contrast inside the clip, zero when the drawn level is flat and no seam
+/// can show. `pass` holds when the reference has contrast, nothing cracks and
+/// no difference is above [`TOLERANCE`].
 ///
 /// # Panics
 ///
@@ -106,6 +129,7 @@ pub fn compare(
     let [left, top, right, bottom] = scene.clip;
     let (mut seam, mut interior) = ((0u64, 0u8, 0u64), (0u64, 0u8, 0u64));
     let mut cracks = 0u64;
+    let (mut darkest, mut lightest) = ([u8::MAX; 3], [u8::MIN; 3]);
     for (x, y, pixel) in tiles.enumerate_pixels() {
         let (cx, cy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
         if cx < left || cy < top || cx >= right || cy >= bottom {
@@ -114,6 +138,10 @@ pub fn compare(
         let expected = reference.get_pixel(x, y);
         if is_background(pixel) && !is_background(expected) {
             cracks += 1;
+        }
+        for (channel, &value) in expected.0[..3].iter().enumerate() {
+            darkest[channel] = darkest[channel].min(value);
+            lightest[channel] = lightest[channel].max(value);
         }
         let diff = pixel.0[..3]
             .iter()
@@ -130,12 +158,19 @@ pub fn compare(
         band.1 = band.1.max(diff);
         band.2 += u64::from(diff);
     }
+    let range = (0..3)
+        .map(|channel| lightest[channel].saturating_sub(darkest[channel]))
+        .max()
+        .expect("three channels");
     #[allow(clippy::cast_precision_loss)] // Means are reported, not compared exactly.
     let mean = |(n, _, sum): (u64, u8, u64)| if n == 0 { 0.0 } else { sum as f64 / n as f64 };
     json!({
+        "level": scene.level, "pattern": scene.pattern,
         "seam_pixels": seam.0, "seam_max": seam.1, "seam_mean": mean(seam),
         "interior_pixels": interior.0, "interior_max": interior.1, "interior_mean": mean(interior),
         "cracks": cracks,
+        "reference_range": range,
+        "pass": range > 0 && cracks == 0 && seam.1 <= TOLERANCE && interior.1 <= TOLERANCE,
     })
 }
 
@@ -145,8 +180,8 @@ mod tests {
 
     fn scene() -> Scene {
         Scene::from_json(&json!({
-            "a": 1.0, "d": 1.0, "e": 0.0, "f": 0.0, "span": 10.0, "cols": 3, "rows": 2,
-            "clip": [0.0, 0.0, 25.0, 15.0],
+            "a": 1.0, "d": 1.0, "e": 0.0, "f": 0.0, "level": 1, "pattern": "checker2px",
+            "span": 10.0, "cols": 3, "rows": 2, "clip": [0.0, 0.0, 25.0, 15.0],
         }))
         .expect("complete scene")
     }
@@ -174,6 +209,36 @@ mod tests {
             25 * 15
         );
         assert_eq!(report["cracks"], 0);
+        assert_eq!(
+            (&report["level"], &report["pattern"]),
+            (&json!(1), &json!("checker2px"))
+        );
+        assert_eq!(
+            report["reference_range"], 255,
+            "the reference has a pattern"
+        );
+        assert_eq!(report["pass"], true);
+    }
+
+    #[test]
+    fn a_flat_reference_proves_nothing_and_small_differences_still_pass() {
+        let flat = RgbaImage::from_pixel(30, 20, image::Rgba([200, 10, 10, 255]));
+        let report = compare(&flat, &flat, &scene(), [31, 31, 33]);
+        assert_eq!(
+            report["reference_range"], 0,
+            "a flat colour has no contrast"
+        );
+        assert_eq!(report["pass"], false, "a flat level cannot show a seam");
+        let mut tiles = checker();
+        tiles.put_pixel(10, 4, image::Rgba([3, 0, 0, 255]));
+        let report = compare(&tiles, &checker(), &scene(), [31, 31, 33]);
+        assert_eq!(
+            (&report["seam_max"], &report["pass"]),
+            (&json!(3), &json!(true))
+        );
+        tiles.put_pixel(10, 4, image::Rgba([4, 0, 0, 255]));
+        let report = compare(&tiles, &checker(), &scene(), [31, 31, 33]);
+        assert_eq!(report["pass"], false, "four codes is a seam");
     }
 
     #[test]
@@ -186,6 +251,7 @@ mod tests {
         assert_eq!(report["seam_max"], 224);
         assert_eq!(report["interior_max"], 128);
         assert_eq!(report["cracks"], 1, "column 27 is outside the clip");
+        assert_eq!(report["pass"], false);
     }
 
     #[test]
@@ -194,10 +260,28 @@ mod tests {
             Scene::from_json(&json!({"a": 1.0})),
             Err("seam_scene.d is missing".to_owned())
         );
-        let short = json!({"a": 1, "d": 1, "e": 0, "f": 0, "span": 1, "cols": 1, "rows": 1, "clip": [0, 0]});
+        let short = json!({"a": 1, "d": 1, "e": 0, "f": 0, "level": 0, "span": 1, "cols": 1, "rows": 1, "clip": [0, 0]});
         assert_eq!(
             Scene::from_json(&short),
             Err("seam_scene.clip needs four numbers".to_owned())
+        );
+        let mut scene = short;
+        scene["clip"] = json!([0, 0, 1, 1]);
+        assert_eq!(
+            Scene::from_json(&scene).map(|scene| scene.pattern),
+            Ok("checker1px".to_owned()),
+            "records from before #156 drew the 1 px checkerboard"
+        );
+        scene["level"] = json!(300);
+        assert_eq!(
+            Scene::from_json(&scene),
+            Err("seam_scene.level is not a level".to_owned())
+        );
+        scene["level"] = json!(1);
+        scene["pattern"] = json!(2);
+        assert_eq!(
+            Scene::from_json(&scene),
+            Err("seam_scene.pattern is not a name".to_owned())
         );
     }
 }
@@ -250,6 +334,12 @@ pub fn analyze_run(dir: &std::path::Path) -> Result<Vec<Value>, String> {
         .collect()
 }
 
+/// Whether there was at least one report and every report passed.
+#[must_use]
+pub fn all_pass(reports: &[Value]) -> bool {
+    !reports.is_empty() && reports.iter().all(|report| report["pass"] == true)
+}
+
 #[cfg(test)]
 mod run_tests {
     use super::*;
@@ -258,14 +348,16 @@ mod run_tests {
     fn a_run_directory_pairs_its_captures() {
         let dir = std::env::temp_dir().join(format!("seams-live-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch dir");
-        let image = RgbaImage::from_pixel(8, 8, image::Rgba([200, 10, 10, 255]));
+        let image = RgbaImage::from_fn(8, 8, |x, y| {
+            image::Rgba([200, 10, if (x + y) % 2 == 0 { 10 } else { 90 }, 255])
+        });
         image
             .save(dir.join("shot-4s-HEADLESS-1.png"))
             .expect("png writes");
         image
             .save(dir.join("shot-4s-HEADLESS-2.png"))
             .expect("png writes");
-        let scene = json!({"a": 1, "d": 1, "e": 0, "f": 0, "span": 4, "cols": 2, "rows": 2, "clip": [0, 0, 8, 8]});
+        let scene = json!({"a": 1, "d": 1, "e": 0, "f": 0, "level": 1, "pattern": "checker2px", "span": 4, "cols": 2, "rows": 2, "clip": [0, 0, 8, 8]});
         std::fs::write(
             dir.join("probe.jsonl"),
             format!(
@@ -279,6 +371,10 @@ mod run_tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0]["capture"], "shot-4s-HEADLESS-1.png");
         assert_eq!(reports[0]["seam_max"], 0);
+        assert_eq!(reports[0]["level"], 1);
+        assert!(all_pass(&reports));
+        assert!(!all_pass(&[json!({"pass": false})]));
+        assert!(!all_pass(&[]), "no capture proves nothing");
         std::fs::remove_file(dir.join("shot-4s-HEADLESS-2.png")).expect("remove");
         assert!(analyze_run(&dir).is_err_and(|e| e.contains("HEADLESS-2")));
         std::fs::write(dir.join("probe.jsonl"), "{\"window\":0}\n").expect("probe writes");

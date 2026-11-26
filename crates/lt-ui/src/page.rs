@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -108,10 +109,46 @@ pub struct SpriteTiming {
     pub produce: Duration,
 }
 
+/// A sprite as the model and the window atlases hold it. GPUI keeps an
+/// image's CPU bytes for as long as anything holds it, including after the
+/// upload (#156), so a sprite counts towards [`PageModel::retained_bytes`]
+/// until its last holder lets go.
 #[derive(Clone)]
 struct RenderSprite {
     image: Arc<RenderImage>,
     _lease: Option<Arc<TilePixels>>,
+    _retained: Arc<Retained>,
+}
+
+impl RenderSprite {
+    fn new(
+        image: Arc<RenderImage>,
+        lease: Option<Arc<TilePixels>>,
+        gauge: &Arc<AtomicU64>,
+    ) -> Self {
+        let bytes = image_bytes(&image);
+        gauge.fetch_add(bytes, Ordering::Relaxed);
+        Self {
+            image,
+            _lease: lease,
+            _retained: Arc::new(Retained {
+                bytes,
+                gauge: gauge.clone(),
+            }),
+        }
+    }
+}
+
+/// One sprite's bytes in its page's gauge, removed when the last clone goes.
+struct Retained {
+    bytes: u64,
+    gauge: Arc<AtomicU64>,
+}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        self.gauge.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 impl std::ops::Deref for RenderSprite {
@@ -137,6 +174,8 @@ pub struct PageModel {
     settings: PageSettings,
     sprites: HashMap<TileKey, RenderSprite>,
     cache: Residency<TileKey>,
+    /// Bytes of every live sprite handle this model made, wherever it is held.
+    retained: Arc<AtomicU64>,
     in_flight: HashSet<TileKey>,
     cancelled: HashSet<TileKey>,
     failed: HashSet<TileKey>,
@@ -155,6 +194,7 @@ impl PageModel {
             settings,
             sprites: HashMap::new(),
             cache: Residency::new(settings.cpu_bytes),
+            retained: Arc::new(AtomicU64::new(0)),
             in_flight: HashSet::new(),
             cancelled: HashSet::new(),
             failed: HashSet::new(),
@@ -179,13 +219,8 @@ impl PageModel {
             paused: false,
             held: false,
         });
-        self.keep(
-            top,
-            RenderSprite {
-                image,
-                _lease: None,
-            },
-        );
+        let sprite = RenderSprite::new(image, None, &self.retained);
+        self.keep(top, sprite);
     }
 
     /// Stops tile work and keeps the sprites decoded so far, for a frame that
@@ -259,6 +294,17 @@ impl PageModel {
         self.cache.used_bytes()
     }
 
+    /// Bytes of the sprites this model handed out that are still alive: those
+    /// the cache holds and those any window's atlas still holds after the
+    /// cache let them go. GPUI 0.3.12 cannot free an image's CPU bytes after
+    /// the upload (#156), so the second part duplicates atlas texels in RAM.
+    /// Scheduled tiles share lt-sched's image, so two models of one page
+    /// count it twice, and a tile only lt-sched still caches counts nowhere.
+    #[must_use]
+    pub fn retained_bytes(&self) -> u64 {
+        self.retained.load(Ordering::Relaxed)
+    }
+
     /// Sprite jobs currently running.
     #[must_use]
     pub fn in_flight(&self) -> usize {
@@ -329,6 +375,7 @@ impl PageModel {
         let started = Instant::now();
         // The scheduled worker owns its source until it finishes. The reply
         // task needs no source and can outlive a page turn.
+        let gauge = self.retained.clone();
         let job = match &self.scheduled {
             Some(tiles) => Ok((
                 tiles.revision,
@@ -340,10 +387,8 @@ impl PageModel {
             let (revision, result) = match job {
                 Ok((revision, pending)) => {
                     let result = pending.recv().await.ok().map(|lease| {
-                        let sprite = RenderSprite {
-                            image: lease.image().clone(),
-                            _lease: Some(Arc::new(lease)),
-                        };
+                        let image = lease.image().clone();
+                        let sprite = RenderSprite::new(image, Some(Arc::new(lease)), &gauge);
                         (sprite, started.elapsed())
                     });
                     (Some(revision), result)
@@ -353,13 +398,7 @@ impl PageModel {
                         .background_spawn(async move {
                             let begun = Instant::now();
                             let image = Arc::new(render_image(source.sprite(key)));
-                            (
-                                RenderSprite {
-                                    image,
-                                    _lease: None,
-                                },
-                                begun.elapsed(),
-                            )
+                            (RenderSprite::new(image, None, &gauge), begun.elapsed())
                         })
                         .await;
                     (None, Some(result))
@@ -1594,6 +1633,16 @@ mod scheduled_tests {
         }
 
         fn sized(limits: AtlasLimits, page: u32, camera: Camera, edge: f32) -> Self {
+            Self::with_settings(limits, PageSettings::default(), page, camera, edge)
+        }
+
+        fn with_settings(
+            limits: AtlasLimits,
+            settings: PageSettings,
+            page: u32,
+            camera: Camera,
+            edge: f32,
+        ) -> Self {
             let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
             let pyramid = Pyramid::new(page, page, TileGrid::DEFAULT);
             let top = TileKey {
@@ -1605,7 +1654,7 @@ mod scheduled_tests {
             let shared = cx.update(|cx| SharedAtlas::shared(cx, limits));
             let window = cx
                 .open_window(size(px(edge), px(edge)), |_, cx| {
-                    let model = cx.new(|_| PageModel::new(source, PageSettings::default()));
+                    let model = cx.new(|_| PageModel::new(source, settings));
                     let shared = shared.clone();
                     cx.new(|cx| {
                         PageView::new(model, 0, camera, gpui_kit::black().into(), cx)
@@ -1647,6 +1696,16 @@ mod scheduled_tests {
         fn report(&mut self) -> AtlasReport {
             self.window
                 .read_with(&self.cx, |view, _| view.atlas().borrow_mut().take_report())
+                .unwrap()
+        }
+
+        /// The model's cached and retained sprite bytes.
+        fn model_bytes(&self) -> (u64, u64) {
+            self.window
+                .read_with(&self.cx, |view, cx| {
+                    let model = view.model.read(cx);
+                    (model.cached_bytes(), model.retained_bytes())
+                })
                 .unwrap()
         }
 
@@ -1708,6 +1767,47 @@ mod scheduled_tests {
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert!(shared.tracked_bytes() > 0);
+    }
+
+    #[test]
+    fn atlas_sprites_keep_their_cpu_bytes_after_the_cache_lets_them_go() {
+        // GPUI 0.3.12 frees an image's CPU bytes only with its last `Arc`
+        // (#156), so what a window's atlas holds stays in RAM after the CPU
+        // cache, here two sprites, has let it go.
+        let limits = AtlasLimits {
+            tracked_bytes: 64 << 20,
+            upload_bytes_per_frame: 32 << 20,
+        };
+        let settings = PageSettings {
+            cpu_bytes: 2 * TileGrid::DEFAULT.sprite_bytes(),
+            ..PageSettings::default()
+        };
+        let mut page =
+            Budgeted::with_settings(limits, settings, 2040, camera_at(400.0, 400.0), 300.0);
+        page.draw(20);
+        page.look(camera_at(1640.0, 1640.0));
+        page.draw(20);
+        assert_eq!(page.report().frames.last().unwrap().missing_detail, 0);
+        let (cached, retained) = page.model_bytes();
+        let atlas = page.shared.tracked_bytes();
+        assert!(
+            atlas > cached,
+            "the atlas holds sprites the cache let go: {atlas} > {cached}"
+        );
+        assert!(
+            retained >= atlas && retained > cached,
+            "each of them keeps its bytes: {retained} ≥ {atlas}"
+        );
+        assert!(retained <= cached + atlas, "nothing else holds sprites");
+        let Budgeted { mut cx, window, .. } = page;
+        let (cached, retained) = window
+            .update(&mut cx, |view, window, cx| {
+                view.atlas().borrow_mut().release(window);
+                let model = view.model.read(cx);
+                (model.cached_bytes(), model.retained_bytes())
+            })
+            .unwrap();
+        assert_eq!(retained, cached, "dropping the atlas images frees them");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod media_probe;
+pub mod pacing;
 pub mod page;
 pub mod probe;
 pub mod reader;
