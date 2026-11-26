@@ -13,6 +13,7 @@ use crate::snapshot::{Batch, Scalar, Snapshot};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Bytes the run's Luau heap may hold, the host's own tables included.
+    /// Zero leaves no heap: the run ends as out of memory before it starts.
     pub memory: usize,
     /// Wall time from compiling the chunk to its end. A limit too far out
     /// for the monotonic clock to represent never ends a run.
@@ -21,16 +22,21 @@ pub struct Limits {
     pub operations: usize,
     /// Bytes of text one batch may hold, across setting values and messages.
     pub text: usize,
+    /// Scripts one `dispatch` runs, the first included. Triggers raised
+    /// past it are `Skipped`, so a cascade of scripts that do not re-enter
+    /// themselves still ends within `runs` times `time`.
+    pub runs: usize,
 }
 
 impl Default for Limits {
-    /// 16 MiB, 100 ms, 256 operations and 64 KiB of text.
+    /// 16 MiB, 100 ms, 256 operations, 64 KiB of text and 64 runs.
     fn default() -> Self {
         Self {
             memory: 16 << 20,
             time: Duration::from_millis(100),
             operations: 256,
             text: 64 << 10,
+            runs: 64,
         }
     }
 }
@@ -102,6 +108,8 @@ pub enum Outcome {
     /// The script already ran earlier in this chain, so the run would feed
     /// itself.
     Suppressed,
+    /// The dispatch had already run `Limits::runs` scripts.
+    Skipped,
 }
 
 /// One attempted run.
@@ -202,12 +210,14 @@ impl ScriptHost {
         cancel: &CancelToken,
     ) -> Vec<Run> {
         let mut runs = Vec::new();
+        let mut budget = self.limits.runs;
         let mut queue = VecDeque::from([(call, Vec::new())]);
         while let Some((call, chain)) = queue.pop_front() {
             let Some(entry) = self.scripts.get(call.trigger.stem()) else {
                 continue;
             };
-            let (outcome, raised) = self.attempt(entry, &call, &chain, coordinator, cancel);
+            let (outcome, raised) =
+                self.attempt(entry, &call, &chain, coordinator, cancel, &mut budget);
             if !raised.is_empty() {
                 let mut next = chain.clone();
                 next.push(call.trigger.clone());
@@ -229,6 +239,7 @@ impl ScriptHost {
         chain: &[Trigger],
         coordinator: &mut impl Coordinator,
         cancel: &CancelToken,
+        budget: &mut usize,
     ) -> (Outcome, Vec<Call>) {
         // A script is one handler, whether its event or its own command
         // started it.
@@ -240,6 +251,10 @@ impl ScriptHost {
             Ok(grants) => grants,
             Err(refusal) => return (Outcome::Refused(refusal), Vec::new()),
         };
+        let Some(left) = budget.checked_sub(1) else {
+            return (Outcome::Skipped, Vec::new());
+        };
+        *budget = left;
         if cancel.is_cancelled() {
             return (Outcome::Failed(ScriptError::Cancelled), Vec::new());
         }

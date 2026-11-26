@@ -134,8 +134,15 @@ impl Script {
         if source.len() > MAX_SOURCE_BYTES {
             return Err(LoadError::TooLarge(source.len()));
         }
+        // Luau's lexer stops at a NUL, so the text after one would be hashed
+        // and reviewed but never compiled; a leading one reads as bytecode.
+        if let Some(at) = source.find('\0') {
+            return Err(LoadError::Syntax(format!(
+                "byte {at} is a NUL character, which ends the script for Luau"
+            )));
+        }
         let header = parse_header(&source)?;
-        mlua::chunk::Compiler::new()
+        crate::runtime::compiler()
             .compile(&source)
             .map_err(|error| LoadError::Syntax(error.to_string()))?;
         let digest = Sha256::digest(source.as_bytes()).into();
@@ -227,7 +234,7 @@ impl Approval {
 fn parse_header(source: &str) -> Result<Header, LoadError> {
     let mut header = Header::default();
     let mut description = Vec::new();
-    for (number, line) in source.lines().enumerate() {
+    for (number, line) in lines(source).enumerate() {
         let line = line.trim_start();
         if line.is_empty() {
             continue;
@@ -244,7 +251,8 @@ fn parse_header(source: &str) -> Result<Header, LoadError> {
             }
             "@description" => description.push(value),
             "@grant" => {
-                for name in value.split([',', ' ']).filter(|name| !name.is_empty()) {
+                let names = value.split(|c: char| c == ',' || c.is_ascii_whitespace());
+                for name in names.filter(|name| !name.is_empty()) {
                     let grant = Grant::from_name(name).ok_or_else(|| LoadError::UnknownGrant {
                         line: number + 1,
                         name: name.to_owned(),
@@ -259,6 +267,13 @@ fn parse_header(source: &str) -> Result<Header, LoadError> {
     let description = description.trim();
     header.description = (!description.is_empty()).then(|| description.to_owned());
     Ok(header)
+}
+
+/// Lines as Luau's lexer ends a `--` comment: at `\n`, `\r\n` or a bare `\r`.
+fn lines(source: &str) -> impl Iterator<Item = &str> {
+    source
+        .split('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
 }
 
 /// Splits `@word value` out of a comment's text after its first two dashes,
@@ -308,6 +323,32 @@ mod tests {
         let plain = Script::new("Marked", "-- @grant config\nlocal x = 1\n").unwrap();
         assert_eq!(marked, plain);
         assert_eq!(marked.header().grants, grants(&[Grant::Config]));
+    }
+
+    #[test]
+    fn the_header_ends_where_luau_ends_a_comment() {
+        // A bare `\r` ends a Luau comment: the call after it runs, so the
+        // header ends there and the grant below it is not declared.
+        let source = "-- @name Safe\rnv.Command.NextPage:Execute()\n-- @grant command\n";
+        let script = Script::new("Safe", source).unwrap();
+        assert_eq!(script.header().name.as_deref(), Some("Safe"));
+        assert!(script.header().grants.is_empty());
+        let tabbed = "-- @grant config,\tcommand\r\n-- @grant\tmessage\r\nlocal x = 1\r\n";
+        let script = Script::new("Tabbed", tabbed).unwrap();
+        assert_eq!(script.header().grants, grants(&Grant::ALL));
+    }
+
+    #[test]
+    fn a_nul_character_refuses_the_script() {
+        for source in [
+            "\0local x = 1",
+            "local x = 1\0nv.Command.NextPage:Execute()",
+        ] {
+            let Err(LoadError::Syntax(message)) = Script::new("Nul", source) else {
+                panic!("{source:?} must be refused");
+            };
+            assert!(message.contains("NUL"), "{message}");
+        }
     }
 
     #[test]

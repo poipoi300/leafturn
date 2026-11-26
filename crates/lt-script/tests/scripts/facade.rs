@@ -47,6 +47,9 @@ fn the_sandbox_keeps_safe_libraries_and_read_only_globals() {
          fails(function() nv.Environment.NeeViewCompat = '0' end, 'readonly')\n\
          assert(nv.Environment.NeeViewCompat == '46.3')\n\
          assert(getmetatable(nv.Book) == false and getmetatable(nv.Config) == false)\n\
+         assert(getmetatable(nv) == nil and getmetatable(nv.Args) == nil)\n\
+         fails(function() return vector.create(1, 2, 3) end, 'attempt to index nil')\n\
+         fails(function() return buffer.create(4) end, 'attempt to index nil')\n\
          shadow = 1\n\
          assert(shadow == 1)\n\
          local ok, first, second = pcall(function(x) return x, 2 end, 1)\n\
@@ -200,7 +203,7 @@ fn commands_resolve_either_spelling_and_check_their_parameter() {
          fails(function() nv.Command.NextPage:Execute('yes') end, 'its Reversible parameter does not take \"yes\"')\n\
          fails(function() nv.Command.ToggleMediaPlay:Execute() end,\n\
              '`ToggleMediaPlay` has no Leafturn action until Phase 3 delivers it')\n\
-         fails(function() return nv.Command.NoSuchThing end, 'nv.Command has no command `NoSuchThing`')\n",
+         fails(function() return nv.Command.NoSuchThing end, 'nv.Command has no command \"NoSuchThing\"')\n",
     );
     let execute =
         |id: CommandId, argument| Operation::Execute(id.spec().invocation(argument).unwrap());
@@ -414,6 +417,109 @@ fn errors_describe_themselves() {
             time: Duration::from_millis(100),
             operations: 256,
             text: 64 << 10,
+            runs: 64,
         }
     );
+}
+
+#[test]
+fn an_error_quotes_only_the_start_of_a_large_string() {
+    // Each refused lookup or value is quoted in its error; quoting a whole
+    // 2 MiB string would copy it to the host's heap, past the heap limit.
+    let source = "-- @grant config, command\n\
+        local big = string.rep('\\1', 2 * 1024 * 1024)\n\
+        local attempts = {\n\
+            function() return nv.Book.Pages[big] end,\n\
+            function() return nv.Config[big] end,\n\
+            function() return nv.Config.View[big] end,\n\
+            function() nv.Config[big] = 1 end,\n\
+            function() return nv.Command[big] end,\n\
+            function() nv.Config.ImageCustomSize.IsEnabled = big end,\n\
+            function() nv.Command.ToggleFullScreen:Execute(big) end,\n\
+        }\n\
+        for _ = 1, 100 do\n\
+            for _, attempt in attempts do\n\
+                local ok, message = pcall(attempt)\n\
+                local cause = string.match(tostring(message), 'runtime error: ([^\\n]*)')\n\
+                assert(not ok and cause and #cause <= 256, tostring(message):sub(1, 300))\n\
+            end\n\
+        end\n";
+    let patient = Limits {
+        time: Duration::from_secs(20),
+        ..Limits::default()
+    };
+    assert_eq!(
+        probe(source, Vec::new(), patient),
+        (completed(0), Vec::new())
+    );
+}
+
+#[test]
+fn a_zero_budget_is_no_budget() {
+    let limits = |memory, text| Limits {
+        memory,
+        text,
+        ..Limits::default()
+    };
+    let message = "-- @grant message\nnv.ShowMessage('a')\n";
+    assert_eq!(
+        probe(message, Vec::new(), limits(0, 64)),
+        (Outcome::Failed(ScriptError::OutOfMemory), Vec::new())
+    );
+    assert_eq!(
+        probe(message, Vec::new(), limits(16 << 20, 0)),
+        (Outcome::Failed(ScriptError::BatchLimit), Vec::new())
+    );
+    assert_eq!(
+        probe(message, Vec::new(), limits(16 << 20, usize::MAX)).0,
+        completed(1)
+    );
+}
+
+/// Raises 256 runs of the next script, `A` to `B` to `C` to `D`, for each
+/// batch it commits: a cascade in which no script re-enters itself.
+struct Cascade {
+    commits: usize,
+}
+
+impl Coordinator for Cascade {
+    fn snapshot(&self) -> Snapshot {
+        snapshot()
+    }
+
+    fn commit(&mut self, batch: Batch) -> Vec<Call> {
+        self.commits += 1;
+        let next = match batch.trigger.stem() {
+            "A" => "B",
+            "B" => "C",
+            "C" => "D",
+            _ => return Vec::new(),
+        };
+        vec![Call::new(Trigger::Command(next.to_owned())); 256]
+    }
+}
+
+#[test]
+fn a_cascade_of_scripts_stops_at_the_run_budget() {
+    let mut host = ScriptHost::default();
+    for stem in ["A", "B", "C", "D"] {
+        host.insert(Script::new(stem, "-- @grant message\nnv.ShowToast('x')\n").unwrap());
+        host.approve(stem, [Grant::Message].into()).unwrap();
+    }
+    let mut cascade = Cascade { commits: 0 };
+    let call = Call::new(Trigger::Command("A".to_owned()));
+    let runs = host.dispatch(call, &mut cascade, &CancelToken::new());
+    // A runs once and 63 of its 256 B calls run; every later call is
+    // reported as skipped and raises nothing.
+    assert_eq!(cascade.commits, 64);
+    let ran = runs
+        .iter()
+        .filter(|run| run.outcome == completed(1))
+        .count();
+    let skipped = runs
+        .iter()
+        .filter(|run| run.outcome == Outcome::Skipped)
+        .count();
+    assert_eq!((ran, skipped), (64, 256 - 63 + 63 * 256));
+    assert_eq!(runs.len(), ran + skipped);
 }

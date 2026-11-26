@@ -49,20 +49,25 @@ build tool. Existing NeeView `.nvjs` scripts are reported, never run.
   `xpcall`, `_G` and `_VERSION` stay. The host removes `require` (mlua's
   default reads files), `loadstring`, `getfenv`, `setfenv`, `print`,
   `collectgarbage`, `gcinfo` and `newproxy`, and never loads `os`, `io`,
-  `debug`, `coroutine`, `buffer` or `vector`. Nothing reaches files, the
+  `debug`, `coroutine`, `buffer` or `vector`. The compiler treats `vector`
+  and `buffer` as mutable globals, because it otherwise compiles their calls
+  to builtins that run without the library. Nothing reaches files, the
   network or other processes.
 - **Sandbox.** `Lua::sandbox(true)` makes the libraries, the globals and `nv`
   read-only; a script's global assignments stay in its own environment.
-  `getmetatable` returns `false` for every `nv` object.
+  `nv`, `nv.Args` and `nv.Environment` are read-only tables without a
+  metatable; for the book, page lists, pages, settings and commands,
+  which are host objects, `getmetatable` returns `false`.
 
 ## Limits and cancellation
 
 | Limit | Default | Enforced by | Ends the run as |
 | --- | --- | --- | --- |
-| Heap | 16 MiB for the whole VM | mlua's allocator cap (`Lua::set_memory_limit`) | `OutOfMemory` |
+| Heap | 16 MiB for the whole VM; zero leaves none | mlua's allocator cap (`Lua::set_memory_limit`) | `OutOfMemory` |
 | Wall time | 100 ms, compile included | the interrupt reads a monotonic clock at every safepoint: each call and each loop back-edge | `TimedOut` |
 | Cancellation | a `CancelToken` any thread may raise | the same interrupt, and again before the commit | `Cancelled` |
 | One batch | 256 operations and 64 KiB of text | the host, as each effect is queued | `BatchLimit` |
+| One dispatch | 64 runs | the host, as it starts each run that one call and the commits after it trigger | later triggers are `Skipped` |
 
 The host sets the limits; a coordinator may pass its own `Limits`. A script
 cannot catch the end of its run: the host's `pcall` and `xpcall` re-raise
@@ -73,6 +78,11 @@ and the handler's own failure, heap exhaustion included, would become
 reports heap exhaustion in script code as the value `"not enough memory"`,
 so a protected call that fails with that exact value, even one the script
 raised itself, ends the run as `OutOfMemory`.
+
+The heap cap covers Luau's heap, not the host's, so the facade never copies
+an unbounded script string. A setting or command name longer than 128 bytes
+names nothing and is refused before it is copied, and an error quotes at
+most 64 bytes of the value it rejects.
 
 The interrupt runs between instructions. Compilation and a single native
 call run without a safepoint, and nothing in the VM bounds how long they
@@ -109,7 +119,10 @@ silicon.
    A run whose script already ran earlier in its chain is suppressed,
    whether an event or the script's own `Script_<stem>` command started it:
    no handler re-enters itself through what it caused, directly or through
-   another handler, and no chain holds a script twice.
+   another handler, and no chain holds a script twice. Scripts that do not
+   re-enter themselves can still fan out, each batch raising many triggers,
+   so one dispatch runs at most `Limits::runs` scripts and reports the
+   triggers after that as `Skipped`.
 
 Commands are deferred. `Execute` queues a command and returns nothing; the
 command runs after the script, so reads in the same run do not see its

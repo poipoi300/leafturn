@@ -225,21 +225,21 @@ fn lex(source: &str) -> Vec<Token> {
     while let Some(c) = source[at..].chars().next() {
         let rest = &source[at..];
         let start = at;
-        let (kind, end, span) = if c == '\n' {
+        let (kind, end, span) = if c == '\n' || c == '\r' {
             line += 1;
-            at += 1;
+            at += if rest.starts_with("\r\n") { 2 } else { 1 };
             continue;
         } else if c.is_whitespace() || c == '\u{feff}' {
             at += c.len_utf8();
             continue;
         } else if rest.starts_with("//") {
-            at += rest.find('\n').unwrap_or(rest.len());
+            at += rest.find(['\n', '\r']).unwrap_or(rest.len());
             continue;
         } else if let Some(body) = rest.strip_prefix("/*") {
             let end = body
                 .find("*/")
                 .map_or(source.len(), |close| at + 2 + close + 2);
-            line += source[at..end].matches('\n').count();
+            line += line_breaks(&source[at..end]);
             at = end;
             continue;
         } else if c == '"' || c == '\'' {
@@ -285,7 +285,7 @@ fn lex(source: &str) -> Vec<Token> {
             end: span.1,
             line,
         });
-        line += source[start..end].matches('\n').count();
+        line += line_breaks(&source[start..end]);
         at = end;
     }
     tokens
@@ -294,13 +294,17 @@ fn lex(source: &str) -> Vec<Token> {
 /// The end of a string's contents and of the literal. A string that meets
 /// a line end is unterminated, as JavaScript reads it.
 fn string_end(source: &str, from: usize, quote: char) -> (usize, usize) {
-    let mut chars = source[from..].char_indices();
+    let mut chars = source[from..].char_indices().peekable();
     while let Some((offset, c)) = chars.next() {
         match c {
+            // A backslash before a line end continues the string, and a
+            // Windows line end is two characters.
             '\\' => {
-                chars.next();
+                if let Some((_, '\r')) = chars.next() {
+                    chars.next_if(|&(_, next)| next == '\n');
+                }
             }
-            '\n' => return (from + offset, from + offset),
+            '\n' | '\r' => return (from + offset, from + offset),
             c if c == quote => return (from + offset, from + offset + 1),
             _ => {}
         }
@@ -357,11 +361,20 @@ fn regex_end(source: &str, from: usize) -> usize {
                     .find(|c: char| !c.is_alphanumeric())
                     .map_or(source.len(), |length| flags + length);
             }
-            '\n' => return from + offset,
+            '\n' | '\r' => return from + offset,
             _ => {}
         }
     }
     source.len()
+}
+
+/// Line ends in `text`: `\n`, `\r\n` or a bare `\r`, each counted once.
+fn line_breaks(text: &str) -> usize {
+    let bare = text
+        .match_indices('\r')
+        .filter(|&(at, _)| !text[at + 1..].starts_with('\n'))
+        .count();
+    text.matches('\n').count() + bare
 }
 
 fn number_end(source: &str, from: usize) -> usize {
@@ -458,7 +471,10 @@ fn findings(source: &str, tokens: &[Token]) -> Vec<Finding> {
             continue;
         }
         let mut segments = Vec::new();
+        // For the root and each segment: where its text ends, and the token
+        // after it.
         let mut ends = vec![token.end];
+        let mut resume = vec![at + 1];
         let mut next = at + 1;
         loop {
             if punct(next, &[".", "?."])
@@ -469,6 +485,7 @@ fn findings(source: &str, tokens: &[Token]) -> Vec<Finding> {
                 segments.push(Segment::Name(text(&tokens[next + 1])));
                 ends.push(tokens[next + 1].end);
                 next += 2;
+                resume.push(next);
             } else if punct(next, &["["]) {
                 let Some(close) = closing[next] else {
                     break;
@@ -479,6 +496,7 @@ fn findings(source: &str, tokens: &[Token]) -> Vec<Finding> {
                 });
                 ends.push(tokens[close].end);
                 next = close + 1;
+                resume.push(next);
             } else {
                 break;
             }
@@ -505,10 +523,12 @@ fn findings(source: &str, tokens: &[Token]) -> Vec<Finding> {
             grant: port.grant,
             note: port.note,
         });
-        // A use nested in the chain's brackets stays part of this finding:
-        // a finding of its own would copy the rest of the nest again, and
-        // the report would grow with the square of the nesting depth.
-        at = next;
+        // The scan goes on after the part of the chain this finding took.
+        // A use nested in that part stays in it: a finding of its own would
+        // copy the rest of the nest again, and the report would grow with
+        // the square of the nesting depth. A trailing part it did not take,
+        // such as `[nv.Args[0]]` after `nv.Book.Path`, is scanned.
+        at = resume[port.consumed];
     }
     findings
 }
@@ -1101,6 +1121,61 @@ mod tests {
              \x20 grants for a port: message\n\
              \x20 This script runs as its Script_<name> command from a binding. Port it to \
              <name>.luau beside the original.\n"
+        );
+    }
+
+    #[test]
+    fn windows_and_bare_carriage_returns_end_lines_where_javascript_does() {
+        let lines = |source: &str| -> Vec<(usize, String)> {
+            Report::new("Scripts/Lines.nvjs", source)
+                .findings
+                .into_iter()
+                .map(|finding| (finding.line, finding.member))
+                .collect()
+        };
+        let continued =
+            "var s = \"a\\\r\nb\"; nv.MoveFile(x, y); nv.Command.NextPage.Execute()\r\n";
+        assert_eq!(
+            lines(continued),
+            [
+                (2, "nv.MoveFile".to_owned()),
+                (2, "nv.Command.NextPage.Execute".to_owned()),
+            ]
+        );
+        let bare = "// nv.Hidden\rnv.Book.Path\r'open\rnv.Book.IsNew; return /x\r/ nv.Args\r\n/* \r */ nv.Pagemark";
+        assert_eq!(
+            lines(bare),
+            [
+                (2, "nv.Book.Path".to_owned()),
+                (4, "nv.Book.IsNew".to_owned()),
+                (5, "nv.Args".to_owned()),
+                (7, "nv.Pagemark".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_part_of_a_chain_its_finding_did_not_take_is_scanned() {
+        let report = Report::new(
+            "Scripts/Trailing.nvjs",
+            "nv.Book.Path[nv.Args[0]]; nv.Config.ImageCustomSize.Size[nv.MoveFile(a, b)]",
+        );
+        let rows: Vec<_> = report
+            .findings
+            .iter()
+            .map(|finding| (finding.member.as_str(), finding.replacement.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("nv.Book.Path", Some("nv.Book.Path")),
+                ("nv.Args[0]", Some("nv.Args[1]")),
+                (
+                    "nv.Config.ImageCustomSize.Size",
+                    Some("nv.Config.ImageCustomSize.Size")
+                ),
+                ("nv.MoveFile", None),
+            ]
         );
     }
 

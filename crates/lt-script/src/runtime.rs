@@ -13,10 +13,10 @@ use std::time::Instant;
 
 use lt_command::{Argument, ArgumentKind, Background, ParameterSchema, ToggleMode};
 use lt_core::book_setting::ReadOrder;
-use mlua::chunk::ChunkMode;
+use mlua::chunk::{ChunkMode, Compiler};
 use mlua::{
-    Error, Function, IntoLua, Lua, LuaOptions, MetaMethod, StdLib, UserData, UserDataFields,
-    UserDataMethods, Value, VmState,
+    Error, Function, IntoLua, Lua, LuaOptions, LuaString, MetaMethod, StdLib, UserData,
+    UserDataFields, UserDataMethods, Value, VmState,
 };
 
 use crate::command::{Target, target};
@@ -58,6 +58,21 @@ const KEPT_GLOBALS: [&str; 26] = [
     "utf8",
     "xpcall",
 ];
+
+/// Longest setting name or command name a lookup considers. A longer key
+/// names nothing, and is refused before any copy of it is made: a copy on
+/// the host's heap would escape the run's heap limit.
+const MAX_KEY: usize = 128;
+
+/// Most bytes of script text an error quotes.
+const PREVIEW: usize = 64;
+
+/// The compiler for every script. Luau compiles `vector.*` and `buffer.*`
+/// calls to builtins that run without the library, which the sandbox does
+/// not load; declaring both globals mutable makes them ordinary lookups.
+pub(crate) fn compiler() -> Compiler {
+    Compiler::new().set_mutable_globals(["vector", "buffer"])
+}
 
 /// Luau's `LUA_MEMERRMSG`: the error value an allocation past the heap limit
 /// raises in script code.
@@ -166,7 +181,7 @@ impl RunState {
             | Operation::Toast(text) => text.len(),
             Operation::SetConfig { .. } | Operation::Execute(_) => 0,
         };
-        if self.operations.len() >= self.limits.operations || self.text + text > self.limits.text {
+        if self.operations.len() >= self.limits.operations || text > self.limits.text - self.text {
             return Err(self.trip(ScriptError::BatchLimit));
         }
         self.text += text;
@@ -228,6 +243,10 @@ pub(crate) fn run(
     limits: &Limits,
     cancel: &CancelToken,
 ) -> Result<Vec<Operation>, ScriptError> {
+    // mlua reads a zero heap limit as no limit.
+    if limits.memory == 0 {
+        return Err(ScriptError::OutOfMemory);
+    }
     let deadline = Instant::now().checked_add(limits.time);
     let state = Rc::new(RefCell::new(RunState {
         config: snapshot.config,
@@ -256,6 +275,7 @@ pub(crate) fn run(
         .load(script.source())
         .set_name(format!("={}", script.stem()))
         .set_mode(ChunkMode::Text)
+        .set_compiler(compiler())
         .exec();
     let mut state = state.borrow_mut();
     if let Some(abort) = state.abort.take() {
@@ -382,11 +402,47 @@ fn expected(setting: &Setting) -> String {
 
 fn describe(value: &Value) -> String {
     match value {
-        Value::String(text) => format!("{:?}", text.to_string_lossy()),
+        Value::String(text) => preview(&text.as_bytes()),
         Value::Number(number) => number.to_string(),
         Value::Integer(number) => number.to_string(),
         other => other.type_name().to_owned(),
     }
+}
+
+/// Script text as an error quotes it: escaped, and cut after `PREVIEW`
+/// bytes on a character boundary, so an error never copies a large string.
+fn preview(bytes: &[u8]) -> String {
+    let mut cut = bytes.len().min(PREVIEW);
+    for _ in 0..3 {
+        if cut == bytes.len() || bytes[cut] & 0xC0 != 0x80 {
+            break;
+        }
+        cut -= 1;
+    }
+    let mut shown = String::from("\"");
+    let mut whole = cut == bytes.len();
+    for c in String::from_utf8_lossy(&bytes[..cut]).chars() {
+        let escaped = c.escape_debug().to_string();
+        if shown.len() + escaped.len() > PREVIEW {
+            whole = false;
+            break;
+        }
+        shown.push_str(&escaped);
+    }
+    shown.push('"');
+    if !whole {
+        shown.push_str("...");
+    }
+    shown
+}
+
+/// `key` as a name, if it could name a setting or a command.
+fn short_name(key: &LuaString) -> Option<String> {
+    let bytes = key.as_bytes();
+    let bytes: &[u8] = &bytes;
+    (bytes.len() <= MAX_KEY)
+        .then(|| std::str::from_utf8(bytes).ok().map(str::to_owned))
+        .flatten()
 }
 
 fn exhausted(error: &Error) -> bool {
@@ -554,19 +610,31 @@ struct ConfigSection {
 }
 
 impl ConfigSection {
-    fn child(&self, key: &str) -> String {
-        if self.path.is_empty() {
-            key.to_owned()
+    /// The dotted path of `key` in this section.
+    fn child(&self, key: &LuaString) -> mlua::Result<String> {
+        let Some(name) = short_name(key) else {
+            let section = if self.path.is_empty() {
+                "nv.Config".to_owned()
+            } else {
+                format!("nv.Config.{}", self.path)
+            };
+            return Err(Error::runtime(format!(
+                "{section} has no setting {}",
+                preview(&key.as_bytes())
+            )));
+        };
+        Ok(if self.path.is_empty() {
+            name
         } else {
-            format!("{}.{key}", self.path)
-        }
+            format!("{}.{name}", self.path)
+        })
     }
 }
 
 impl UserData for ConfigSection {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
-            let path = this.child(&key);
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: LuaString| {
+            let path = this.child(&key)?;
             let (value, section) = {
                 let state = this.state.borrow();
                 (state.read(&path), state.config.is_section(&path))
@@ -583,8 +651,9 @@ impl UserData for ConfigSection {
         });
         methods.add_meta_method(
             MetaMethod::NewIndex,
-            |_, this, (key, value): (String, Value)| {
-                this.state.borrow_mut().write(this.child(&key), &value)
+            |_, this, (key, value): (LuaString, Value)| {
+                let path = this.child(&key)?;
+                this.state.borrow_mut().write(path, &value)
             },
         );
     }
@@ -595,9 +664,14 @@ struct CommandMap(Shared);
 
 impl UserData for CommandMap {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::Index, |_, this, name: String| {
-            let target = target(&name)
-                .ok_or_else(|| Error::runtime(format!("nv.Command has no command `{name}`")))?;
+        methods.add_meta_method(MetaMethod::Index, |_, this, key: LuaString| {
+            let found = short_name(&key).and_then(|name| Some((target(&name)?, name)));
+            let Some((target, name)) = found else {
+                return Err(Error::runtime(format!(
+                    "nv.Command has no command {}",
+                    preview(&key.as_bytes())
+                )));
+            };
             Ok(CommandAccessor {
                 state: Rc::clone(&this.0),
                 name,
