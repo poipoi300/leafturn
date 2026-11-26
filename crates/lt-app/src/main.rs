@@ -47,6 +47,8 @@ const STAGING_BYTES: u64 = 2 * MIB;
 mod adjacent;
 mod book_open;
 mod bookmark;
+#[cfg(test)]
+mod reader_benchmark_tests;
 mod remember;
 mod routing;
 mod session;
@@ -481,6 +483,9 @@ fn single_instance(
 }
 
 fn main() -> ExitCode {
+    // The probe times the open from here, as close to the launch as the
+    // program can see.
+    let launched = std::time::Instant::now();
     let args = arguments().get_matches();
     let profile = match selected_profile(&args) {
         Ok(profile) => profile,
@@ -510,6 +515,7 @@ fn main() -> ExitCode {
                 .expect("--probe requires --probe-out")
                 .clone(),
             windows: usize::from(*args.get_one::<u8>("probe-windows").expect("defaulted")),
+            launched,
         });
     let blank = args.get_flag("blank");
     if let Some(reasons) = launch_refusal(&request, &launch, blank, probe.is_some()) {
@@ -534,6 +540,8 @@ struct Probing {
     config: ReaderProbeConfig,
     out: PathBuf,
     windows: usize,
+    /// When the program started.
+    launched: std::time::Instant,
 }
 
 fn extension_is(path: &Path, extension: &str) -> bool {
@@ -587,7 +595,9 @@ fn run(
                 }
             };
             let flag = Arc::clone(&window_failed);
-            let task = ReaderProbe::new(windows, probe.config, sink, cx).run(cx);
+            let task = ReaderProbe::new(windows, probe.config, sink, cx)
+                .launched_at(probe.launched)
+                .run(cx);
             cx.spawn(async move |_| {
                 if let Err(error) = task.await {
                     eprintln!("Recording failed: {error}");
@@ -628,7 +638,9 @@ fn open_window_with(
 
 /// Opens a reader window. A probe window keeps drawing at the display rate
 /// while it is not the active window, as the spike B probe did, because a
-/// headless compositor never focuses it and GPUI would cap it at 30 fps.
+/// headless compositor never focuses it and GPUI would cap it at 30 fps. It
+/// also opens at its display's size, so a compositor that makes it fullscreen
+/// does not resize it while the probe times its first frames.
 fn open_window_for(
     opening: Opening,
     launch: ReaderLaunch,
@@ -636,7 +648,10 @@ fn open_window_for(
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
     gpui_kit::init(cx);
-    let bounds = Bounds::centered(None, size(px(900.0), px(720.0)), cx);
+    let display = probing
+        .then(|| cx.displays().first().map(|display| display.bounds()))
+        .flatten();
+    let bounds = display.unwrap_or_else(|| Bounds::centered(None, size(px(900.0), px(720.0)), cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
