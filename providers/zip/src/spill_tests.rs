@@ -476,7 +476,12 @@ fn five_million_entries_stay_within_the_resident_budget_in_every_order() {
     let source = Synthetic { count: COUNT };
     let inverse = inverse(STRIDE, COUNT);
     #[cfg(target_os = "linux")]
-    let (_, baseline) = resident_kib();
+    // The peak only rises past its value at the start, which a test sharing
+    // the process may already have set above the current resident set.
+    let baseline = {
+        let (peak, now) = resident_kib();
+        peak.max(now)
+    };
     let started = Instant::now();
 
     let index = ZipIndex::open_paged(&source, DEFAULT_INDEX_BUDGET, &spill_dir()).unwrap();
@@ -567,7 +572,10 @@ fn five_million_entries_stay_within_the_resident_budget_in_every_order() {
         eprintln!("RSS: baseline {baseline} KiB, peak {peak} KiB, now {now} KiB");
         // Everything this test holds besides the two structures is a few
         // windows of source records, so the process's peak growth is the
-        // honest bound on the metadata it kept resident at any moment.
+        // honest bound on the metadata it kept resident at any moment. In a
+        // fresh process (nextest) it measures this test alone. Sharing one,
+        // an earlier test's peak no longer counts against it, though tests
+        // running alongside it still can.
         assert!(
             (peak - baseline) * 1024 <= DEFAULT_INDEX_BUDGET as u64,
             "peak RSS grew by {} KiB",

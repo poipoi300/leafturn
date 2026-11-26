@@ -22,7 +22,7 @@ use lt_core::{
     reading::Turn,
 };
 use lt_format_api::{EntryKind, FormatProvider, Frame, Limit, MediaClass, ProviderError, Session};
-use lt_provider_zip::{NameEncoding, ZipError, ZipIndex, ZipProvider};
+use lt_provider_zip::{NameEncoding, NamePolicy, ZipError, ZipIndex, ZipProvider, decode_name};
 use lt_source::{FolderSnapshot, SnapshotError};
 use regex::{RegexSet, RegexSetBuilder};
 
@@ -493,10 +493,14 @@ impl Book {
     ///
     /// Recovery is never chosen on the reader's own: [`Self::open`] and
     /// [`Self::open_zip`] fail on such an archive. Recovered entries keep the
-    /// worker's member, size and confinement limits, and their names are
-    /// untrusted: an entry whose name is absolute, carries a drive or stream
-    /// prefix, climbs out with `..` or holds NUL is left out, as is one whose
-    /// declared size no page decode would accept.
+    /// worker's member, size and confinement limits. A name the worker could
+    /// not read as UTF-8 arrives as stored and is decoded with
+    /// `options.names`, resolved over every recovered name as the ZIP reader
+    /// resolves it, so a legacy name keeps its characters, `0x5C` trail bytes
+    /// included. Names are untrusted: an entry whose decoded name is absolute,
+    /// carries a drive or stream prefix, climbs out with `..` or holds NUL is
+    /// left out, as is one whose declared size no page decode would accept.
+    /// The archive is read through `options.medium` when one is set.
     ///
     /// # Errors
     ///
@@ -507,9 +511,10 @@ impl Book {
         path: &Path,
         recovery: &mut dyn FormatProvider,
         stills: Registry,
+        options: &ZipOptions,
     ) -> Result<Self, BookError> {
         let path = path.canonicalize()?;
-        let source = Arc::new(FileSource::open(&path)?);
+        let source = Arc::new(FileSource::open_through(&path, options.medium.as_ref())?);
         let root = RootLocator {
             path,
             stamp: source.stamp(),
@@ -530,7 +535,7 @@ impl Book {
             &mut **session.lock().expect("session lock"),
             &stills,
             &FolderOptions::default().exclusions,
-            Names::Untrusted,
+            Names::Recovered(options.names),
         )?;
         if source.current_stamp()? != root.stamp {
             return Err(BookError::Changed);
@@ -1008,13 +1013,25 @@ fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
     .then_with(|| compare_parts(left, right))
 }
 
-/// How far a listing trusts the member names a provider reports.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// How a listing decodes and trusts the member names a provider reports.
+#[derive(Clone, Copy)]
 enum Names {
-    /// Names from a provider reading a sound archive, kept as labels.
+    /// Names from a provider reading a sound archive, kept as labels and
+    /// decoded by their hint, UTF-8 without one.
     Provider,
-    /// Names recovered from a damaged archive: unsafe paths are left out.
-    Untrusted,
+    /// Names recovered from a damaged ZIP: those without a hint are decoded
+    /// with this policy, resolved over every name, and unsafe paths are left out.
+    Recovered(NamePolicy),
+}
+
+/// One listed entry, held until every name is known.
+struct Listed {
+    token: u64,
+    kind: EntryKind,
+    raw_name: Arc<[u8]>,
+    duplicate: u32,
+    hint: Option<String>,
+    size: Option<u64>,
 }
 
 /// Whether a recovered member name stays inside the book and shows as what
@@ -1042,16 +1059,14 @@ fn list_pages(
     trust: Names,
 ) -> Result<Vec<Page>, ProviderError> {
     let mut cursor = 0;
-    let mut entries = 0;
     let mut names = 0;
     let mut duplicates = HashMap::<Arc<[u8]>, u32>::new();
-    let mut pages = Vec::new();
+    let mut listed = Vec::new();
     loop {
         let batch = archive
             .list(cursor, LIST_BATCH)?
             .checked(cursor, LIST_BATCH)?;
-        entries += batch.entries.len();
-        if entries > ENTRIES {
+        if listed.len() + batch.entries.len() > ENTRIES {
             return Err(ProviderError::LimitExceeded(Limit::Entries));
         }
         if batch.entries.is_empty() && batch.next.is_some() {
@@ -1068,51 +1083,85 @@ fn list_pages(
             let count = duplicates.entry(Arc::clone(&raw_name)).or_default();
             let duplicate = *count;
             *count += 1;
-            if entry.kind != EntryKind::File {
-                continue;
-            }
-            let encoding = entry
-                .encoding_hint
-                .as_deref()
-                .and_then(|label| Encoding::for_label(label.as_bytes()))
-                .unwrap_or(encoding_rs::UTF_8);
-            let name = encoding.decode_without_bom_handling(&raw_name).0;
-            let name = name.trim_end();
-            if trust == Names::Untrusted
-                && (!is_contained(name)
-                    || entry
-                        .size
-                        .is_some_and(|size| size > u64::from(MEMBER_BYTES)))
-            {
-                continue;
-            }
-            if !archive_image(stills, exclusions, name) {
-                continue;
-            }
-            names += name.len();
-            if names > NAME_BYTES {
-                return Err(ProviderError::LimitExceeded(Limit::Memory));
-            }
-            pages.push(Page {
-                member: entry.token,
-                name: name.into(),
-                locator: OccurrenceLocator {
-                    selector: PageSelector::Member {
-                        raw_name,
-                        duplicate,
-                    },
-                    evidence: PageEvidence::Member {
-                        size: entry.size,
-                        digest: None,
-                    },
-                },
+            listed.push(Listed {
+                token: entry.token,
+                kind: entry.kind,
+                raw_name,
+                duplicate,
+                hint: entry.encoding_hint,
+                size: entry.size,
             });
         }
         let Some(next) = batch.next else {
-            return Ok(pages);
+            break;
         };
         cursor = next;
     }
+    drop(duplicates);
+    // How a recovered listing reads its unhinted names, which are the stored
+    // bytes of unflagged ZIP names: one that is not UTF-8 decides for all of
+    // them. A sound archive's listing has none.
+    let recovered = match trust {
+        Names::Provider => None,
+        Names::Recovered(policy) => Some(
+            policy.resolve(
+                listed
+                    .iter()
+                    .map(|entry| (entry.hint.is_some(), &*entry.raw_name)),
+            ),
+        ),
+    };
+    let mut pages = Vec::new();
+    for entry in listed {
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let name = match (&entry.hint, recovered) {
+            (Some(label), _) => {
+                Encoding::for_label(label.as_bytes())
+                    .unwrap_or(encoding_rs::UTF_8)
+                    .decode_without_bom_handling(&entry.raw_name)
+                    .0
+            }
+            (None, Some(encoding)) => decode_name(&entry.raw_name, false, encoding),
+            (None, None) => {
+                encoding_rs::UTF_8
+                    .decode_without_bom_handling(&entry.raw_name)
+                    .0
+            }
+        };
+        let name = name.trim_end();
+        if recovered.is_some()
+            && (!is_contained(name)
+                || entry
+                    .size
+                    .is_some_and(|size| size > u64::from(MEMBER_BYTES)))
+        {
+            continue;
+        }
+        if !archive_image(stills, exclusions, name) {
+            continue;
+        }
+        names += name.len();
+        if names > NAME_BYTES {
+            return Err(ProviderError::LimitExceeded(Limit::Memory));
+        }
+        pages.push(Page {
+            member: entry.token,
+            name: name.into(),
+            locator: OccurrenceLocator {
+                selector: PageSelector::Member {
+                    raw_name: entry.raw_name,
+                    duplicate: entry.duplicate,
+                },
+                evidence: PageEvidence::Member {
+                    size: entry.size,
+                    digest: None,
+                },
+            },
+        });
+    }
+    Ok(pages)
 }
 
 fn archive_image(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {

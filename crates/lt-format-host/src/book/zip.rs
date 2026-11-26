@@ -9,12 +9,16 @@ use std::{
 use super::*;
 use crate::source::Medium;
 use lt_provider_zip::{
-    DEFAULT_INDEX_BUDGET, Encoding, EntryView, NameEncoding, NameKey, NamePolicy, ZipIndex,
-    decode_name,
+    DEFAULT_INDEX_BUDGET, Encoding, EntryView, NameEncoding, NameKey, NamePolicy, ZipError,
+    ZipIndex, decode_name, locate_directory,
 };
 use lt_source::{Cached, SpanCache};
 
 const FIRST_ROWS: usize = 100;
+
+/// The first rows may take a quarter of the budget: the full listing is
+/// built beside them and keeps the rest.
+const PREVIEW_SHARE: usize = 4;
 
 /// Built-in ZIP discovery and filename policy.
 #[derive(Clone, Debug)]
@@ -120,7 +124,8 @@ impl ZipBook {
         let cached = Cached::new(source.local(), &cache);
         let reads = reads(&source, &cached);
         let ZipIndexing { budget, spill_dir } = indexing;
-        let prefix = ZipIndex::open_prefix_until(reads, budget, FIRST_ROWS, |entry| {
+        let preview = budget / PREVIEW_SHARE;
+        let prefix = ZipIndex::open_prefix_until(reads, preview, FIRST_ROWS, |entry| {
             // A later invalid name can change how any preceding unflagged row is filtered.
             if let Some(fallback) = pending_fallback {
                 has_legacy_page = has_legacy_page || is_page(stills, exclusions, entry, fallback);
@@ -134,7 +139,24 @@ impl ZipBook {
             has_page
         });
         check_revision(&source, root)?;
-        let (index, complete) = prefix?;
+        let (index, complete) = match prefix {
+            Ok(prefix) => prefix,
+            // No page within the first rows' share: read the whole directory
+            // now, spilled if it must be, and judge it whole.
+            Err(ZipError::LimitExceeded(_)) => {
+                let full = index_budget(reads, budget).and_then(|limit| {
+                    ZipIndex::open_paged(reads, limit, &spill_dir).map_err(BookError::from)
+                });
+                check_revision(&source, root)?;
+                let index = full?;
+                encoding = policy.resolve_index(&index);
+                has_page = index
+                    .iter()
+                    .any(|entry| is_page(stills, exclusions, entry, encoding));
+                (index, true)
+            }
+            Err(error) => return Err(error.into()),
+        };
         if complete {
             cache.clear();
         }
@@ -191,7 +213,10 @@ impl ZipBook {
             .checked_sub(retained)
             .ok_or(ProviderError::LimitExceeded(Limit::Memory))?;
         let cached = Cached::new(self.source.local(), &self.cache);
-        let full = ZipIndex::open_paged(reads(&self.source, &cached), budget, &self.spill_dir);
+        let reads = reads(&self.source, &cached);
+        let full = index_budget(reads, budget).and_then(|limit| {
+            ZipIndex::open_paged(reads, limit, &self.spill_dir).map_err(BookError::from)
+        });
         self.check_revision(root)?;
         let index = full?;
         let encoding = self.policy.resolve_index(&index);
@@ -333,6 +358,19 @@ impl ZipBook {
     pub(super) const fn medium(&self) -> Option<&Medium> {
         self.medium.as_ref()
     }
+}
+
+/// What a full index may take of `budget`. The rest is kept for its page
+/// order, one four-byte slot per entry at most, so a resident index always
+/// leaves room for its order and a directory that would not spills instead.
+/// The reservation stops at half the budget; past it a spilled index's order
+/// is judged by its actual pages.
+fn index_budget(source: &dyn lt_source::ByteSource, budget: usize) -> Result<usize, BookError> {
+    let entries = locate_directory(source)?.entry_count;
+    let slots = usize::try_from(entries)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(size_of::<u32>());
+    Ok(budget - slots.min(budget / 2))
 }
 
 /// The source a listing reads through: the cache over a sequential one, else the file.

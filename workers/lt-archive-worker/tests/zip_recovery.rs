@@ -11,6 +11,7 @@ use lt_format_host::{
 };
 use lt_png::PngProvider;
 use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
+use lt_provider_zip::{Encoding, NamePolicy};
 
 const PNG: &[u8] = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
 const WIDE: &[u8] = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-64-adam7.png");
@@ -55,9 +56,15 @@ fn sound() -> (Vec<u8>, usize) {
         WIDE,
     )
     .unwrap();
-    // 第1話.png in CP932, without the UTF-8 flag.
-    zip.add(MemberSpec::stored(b"\x91\xe6\x31\x98\x62.png"), PNG)
-        .unwrap();
+    // CP932 names without the UTF-8 flag: 第1話.png, then 表紙.png and
+    // 噂.../001.png, whose 表 (0x95 0x5C) and 噂 (0x89 0x5C) end in the byte of `\`.
+    for name in [
+        b"\x91\xe6\x31\x98\x62.png".as_slice(),
+        b"\x95\x5c\x8e\x86.png",
+        b"\x89\x5c.../001.png",
+    ] {
+        zip.add(MemberSpec::stored(name), PNG).unwrap();
+    }
     zip.add(MemberSpec::stored(b"notes.txt"), b"not a page")
         .unwrap();
     let bytes = zip.finish(b"", Zip64::Auto).unwrap().into_inner();
@@ -82,10 +89,22 @@ fn damaged_directories_recover_only_safe_pages_and_only_when_asked() {
         .windows(18)
         .position(|window| window == b"chapter/page 2.png")
         .unwrap();
-    // The legacy name has no hint, so it is labelled as lossy UTF-8.
-    let legacy = String::from_utf8_lossy(b"\x91\xe6\x31\x98\x62.png").into_owned();
-    let all = ["page 1.png", "chapter/page 2.png", legacy.as_str()];
+    // The legacy names reach the host as stored and read in its ZIP name
+    // policy, here Windows-31J for unflagged names that are not UTF-8.
+    let all = [
+        "page 1.png",
+        "chapter/page 2.png",
+        "第1話.png",
+        "表紙.png",
+        "噂.../001.png",
+    ];
     let both = all.as_slice();
+    let options = ZipOptions {
+        names: NamePolicy::Auto {
+            fallback: Encoding::for_label(b"shift_jis").unwrap(),
+        },
+        ..ZipOptions::default()
+    };
     let cases = [
         ("missing directory", bytes[..directory].to_vec(), both),
         ("missing end record", bytes[..end].to_vec(), both),
@@ -108,13 +127,17 @@ fn damaged_directories_recover_only_safe_pages_and_only_when_asked() {
             .unwrap_or_else(|| panic!("{label} opened without recovery"));
         assert!(matches!(refused, BookError::Zip(_)), "{label}: {refused}");
 
-        let mut book = Book::recover_zip(&path, &mut worker, stills())
+        let mut book = Book::recover_zip(&path, &mut worker, stills(), &options)
             .unwrap_or_else(|error| panic!("{label}: {error}"));
         let names: Vec<_> = (0..book.count())
             .map(|index| book.name(index).unwrap().into_owned())
             .collect();
         assert_eq!(names, expected, "{label}");
-        for (index, width) in [41, 64, 41].into_iter().take(expected.len()).enumerate() {
+        for (index, width) in [41, 64, 41, 41, 41]
+            .into_iter()
+            .take(expected.len())
+            .enumerate()
+        {
             assert_eq!(
                 book.decode(index).unwrap().frame.shape.width,
                 width,
@@ -134,7 +157,7 @@ fn recovery_is_a_separate_mode_of_the_archive_worker() {
     let mut rar = WorkerProvider::start(spec(&[])).unwrap();
     assert_eq!(rar.probe(&bytes, Some("book.cbz")).unwrap().score, 0);
     assert!(matches!(
-        Book::recover_zip(&path, &mut rar, stills()),
+        Book::recover_zip(&path, &mut rar, stills(), &ZipOptions::default()),
         Err(BookError::Provider(ProviderError::Unsupported))
     ));
     assert_eq!(recovery().info().id, "org.leafturn.zip-recovery");

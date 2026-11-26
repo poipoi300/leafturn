@@ -690,9 +690,10 @@ fn merge_runs(
     dir: &Path,
     compare: &mut impl FnMut(NameKey<'_>, NameKey<'_>) -> Ordering,
 ) -> Result<SortedOrdinals, ZipError> {
-    // Each open run reads its own window; one more is left for the record
-    // that straddles a boundary.
-    let fan_in = (cache / WINDOW).saturating_sub(1).max(2);
+    // Each open run reads its current window and, at a boundary, the next:
+    // half the windows per run keeps the cursors from trimming each other's
+    // windows on every step.
+    let fan_in = (cache / WINDOW / 2).max(2);
     loop {
         out.flush().map_err(spill_io)?;
         let mapped = Paged::new([Region::seal(out)?], cache);
