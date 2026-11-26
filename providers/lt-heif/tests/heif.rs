@@ -8,8 +8,8 @@ use std::sync::{
 
 use conformance::fixtures;
 use lt_format_api::{
-    ByteSource, Cicp, DecodeRequest, DecodeTarget, FormatProvider, Frame, MAX_ICC_PROFILE_BYTES,
-    ProviderError, ReadError, Region,
+    ByteSource, Cicp, DecodeRequest, DecodeTarget, FormatProvider, Frame, Limit,
+    MAX_ICC_PROFILE_BYTES, ProviderError, ReadError, Region,
 };
 use lt_format_host::conformance::{decode, probe_is_pure};
 use lt_format_host::source::{FileSource, MemorySource};
@@ -305,5 +305,97 @@ fn oversized_ricc_profile_is_skipped_without_reading_payload() {
     assert!(
         read_total < (1 << 20),
         "oversized rICC payload should be skipped without reading it (read {read_total} bytes)"
+    );
+}
+
+#[test]
+fn box_padded_oversized_ricc_past_old_global_cap_is_still_masked() {
+    struct CountingSource {
+        data: Vec<u8>,
+        bytes_read: Arc<AtomicU64>,
+    }
+    impl ByteSource for CountingSource {
+        fn len(&self) -> Option<u64> {
+            Some(self.data.len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+            let start = usize::try_from(offset).unwrap().min(self.data.len());
+            let count = buf.len().min(self.data.len() - start);
+            buf[..count].copy_from_slice(&self.data[start..start + count]);
+            self.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
+            Ok(count)
+        }
+    }
+
+    // Pad top-level, meta, and iprp each with 90 `free` boxes (<100 per parent
+    // so libheif accepts the file, >270 total boxes before `colr`) and splice a
+    // 3 MiB rICC box at @331. Per-parent box accounting must reach and mask it.
+    let original = std::fs::read(FIXTURE).unwrap();
+    let pad_count = 90usize;
+    let pad_bytes = u32::try_from(pad_count * 8).unwrap();
+    let mut free_pad = Vec::with_capacity(pad_bytes as usize);
+    for _ in 0..pad_count {
+        free_pad.extend_from_slice(&8u32.to_be_bytes());
+        free_pad.extend_from_slice(b"free");
+    }
+
+    let icc_len = MAX_ICC_PROFILE_BYTES + (1 << 20); // 3 MiB
+    let new_colr_size = 8 + 4 + icc_len;
+    let colr_delta = u32::try_from(new_colr_size - 19).unwrap();
+
+    let mut padded = Vec::with_capacity(original.len() + 3 * free_pad.len() + colr_delta as usize);
+    padded.extend_from_slice(&original[..28]);
+    padded.extend_from_slice(&free_pad); // 90 top-level `free` boxes before `meta`
+    padded.extend_from_slice(&original[28..195]);
+    padded.extend_from_slice(&free_pad); // 90 `free` boxes inside `meta` before `iprp`
+    padded.extend_from_slice(&original[195..203]);
+    padded.extend_from_slice(&free_pad); // 90 `free` boxes inside `iprp` before `ipco`
+    padded.extend_from_slice(&original[203..331]);
+    padded.extend_from_slice(&u32::try_from(new_colr_size).unwrap().to_be_bytes());
+    padded.extend_from_slice(b"colrrICC");
+    padded.resize(padded.len() + icc_len, 0xAB);
+    padded.extend_from_slice(&original[350..]);
+
+    let bump_be_u32 = |buf: &mut [u8], at: usize, add: u32| {
+        let cur = u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+        buf[at..at + 4].copy_from_slice(&(cur + add).to_be_bytes());
+    };
+    let top_shift = pad_bytes as usize;
+    let meta_shift = (pad_bytes * 2) as usize;
+    let iprp_shift = (pad_bytes * 3) as usize;
+    bump_be_u32(&mut padded, 28 + top_shift, pad_bytes * 2 + colr_delta); // meta size
+    bump_be_u32(&mut padded, 93 + top_shift, pad_bytes * 3 + colr_delta); // iloc item 1
+    bump_be_u32(&mut padded, 111 + top_shift, pad_bytes * 3 + colr_delta); // iloc item 2
+    bump_be_u32(&mut padded, 195 + meta_shift, pad_bytes + colr_delta); // iprp size
+    bump_be_u32(&mut padded, 203 + iprp_shift, colr_delta); // ipco size
+
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let source = CountingSource {
+        data: padded,
+        bytes_read: Arc::clone(&bytes_read),
+    };
+    let mut provider = HeifProvider::default();
+    let mut session = provider.open(Box::new(source)).unwrap();
+    let desc = session.describe().unwrap();
+    assert!(desc.icc_profile.is_none());
+    assert!(desc.color.icc_oversized);
+    let read_total = bytes_read.load(Ordering::Relaxed);
+    assert!(
+        read_total < (1 << 20),
+        "box-padded oversized rICC should be masked without reading payload (read {read_total} bytes)"
+    );
+}
+
+#[test]
+fn excessive_container_box_count_fails_closed_before_libheif_open() {
+    let mut hostile = Vec::with_capacity(260 * 8);
+    for _ in 0..260 {
+        hostile.extend_from_slice(&8u32.to_be_bytes());
+        hostile.extend_from_slice(b"free");
+    }
+    let mut provider = HeifProvider::default();
+    assert_eq!(
+        provider.open(Box::new(MemorySource(hostile.into()))).err(),
+        Some(ProviderError::LimitExceeded(Limit::Memory))
     );
 }

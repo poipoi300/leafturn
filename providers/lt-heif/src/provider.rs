@@ -138,8 +138,20 @@ fn read_exact_at(source: &dyn ByteSource, mut offset: u64, buf: &mut [u8]) -> Op
 /// Bounded ISOBMFF box header walk (`meta -> iprp -> ipco/ipma` + `pitm`) that
 /// inspects `colr` (`rICC`/`prof`) payload lengths before libheif allocates
 /// them. Reads only box headers and tiny property-association tables.
-fn scan_oversized_icc_boxes(source: &dyn ByteSource, len: u64, cap: usize) -> IccScan {
-    const MAX_BOXES: usize = 256;
+///
+/// Counts children per container up to `MAX_CHILDREN_PER_BOX` (above libheif's
+/// 100-child default limit) plus a total header cap, and fails closed with
+/// `LimitExceeded(Memory)` before `HeifContext::read_from_reader` runs if any
+/// scanned container exceeds the cap. This keeps the crate compatible with
+/// `libheif` 1.17 (which lacks `heif_security_limits`) while preventing
+/// box-padded `colr` payloads from slipping past the pre-scan on any version.
+fn scan_oversized_icc_boxes(
+    source: &dyn ByteSource,
+    len: u64,
+    cap: usize,
+) -> Result<IccScan, ProviderError> {
+    const MAX_CHILDREN_PER_BOX: usize = 256;
+    const MAX_TOTAL_BOXES: usize = 4096;
     const MAX_IPMA_BYTES: usize = 64 << 10;
 
     let mut scan = IccScan {
@@ -148,6 +160,15 @@ fn scan_oversized_icc_boxes(source: &dyn ByteSource, len: u64, cap: usize) -> Ic
     };
     let cap_u64 = cap as u64;
     let mut visited = 0usize;
+
+    let step_budget = |children: &mut usize, visited: &mut usize| -> Result<(), ProviderError> {
+        if *children >= MAX_CHILDREN_PER_BOX || *visited >= MAX_TOTAL_BOXES {
+            return Err(ProviderError::LimitExceeded(Limit::Memory));
+        }
+        *children += 1;
+        *visited += 1;
+        Ok(())
+    };
 
     let read_box_header = |pos: u64, end: u64| -> Option<([u8; 4], u64, u64)> {
         if pos.checked_add(8)? > end {
@@ -182,15 +203,17 @@ fn scan_oversized_icc_boxes(source: &dyn ByteSource, len: u64, cap: usize) -> Ic
     let mut ipma_spans: Vec<(u64, u64)> = Vec::new();
 
     let mut pos = 0u64;
-    while pos < len && visited < MAX_BOXES {
-        visited += 1;
+    let mut top_children = 0usize;
+    while pos < len {
+        step_budget(&mut top_children, &mut visited)?;
         let Some((kind, hdr_len, box_end)) = read_box_header(pos, len) else {
             break;
         };
         if &kind == b"meta" {
             let mut mpos = pos.saturating_add(hdr_len).saturating_add(4);
-            while mpos < box_end && visited < MAX_BOXES {
-                visited += 1;
+            let mut meta_children = 0usize;
+            while mpos < box_end {
+                step_budget(&mut meta_children, &mut visited)?;
                 let Some((mkind, mhdr, mend)) = read_box_header(mpos, box_end) else {
                     break;
                 };
@@ -212,16 +235,18 @@ fn scan_oversized_icc_boxes(source: &dyn ByteSource, len: u64, cap: usize) -> Ic
                     }
                 } else if &mkind == b"iprp" {
                     let mut rpos = mpos + mhdr;
-                    while rpos < mend && visited < MAX_BOXES {
-                        visited += 1;
+                    let mut iprp_children = 0usize;
+                    while rpos < mend {
+                        step_budget(&mut iprp_children, &mut visited)?;
                         let Some((rkind, rhdr, rend)) = read_box_header(rpos, mend) else {
                             break;
                         };
                         if &rkind == b"ipco" {
                             let mut cpos = rpos + rhdr;
+                            let mut ipco_children = 0usize;
                             let mut prop_index: u16 = 0;
-                            while cpos < rend && visited < MAX_BOXES {
-                                visited += 1;
+                            while cpos < rend {
+                                step_budget(&mut ipco_children, &mut visited)?;
                                 let Some((ckind, chdr, cend)) = read_box_header(cpos, rend) else {
                                     break;
                                 };
@@ -260,7 +285,7 @@ fn scan_oversized_icc_boxes(source: &dyn ByteSource, len: u64, cap: usize) -> Ic
     }
 
     if oversized_props.is_empty() {
-        return scan;
+        return Ok(scan);
     }
 
     if let Some(primary) = primary_item
@@ -337,24 +362,28 @@ fn scan_oversized_icc_boxes(source: &dyn ByteSource, len: u64, cap: usize) -> Ic
         scan.primary_icc_oversized = true;
     }
 
-    scan
+    Ok(scan)
 }
 
-/// Converts a handle's NCLX tag into the CICP metadata of the decoded RGBA8
-/// pixels produced by [`HeifSession::decode`].
+/// Maps NCLX metadata fields into the CICP metadata of the decoded RGBA8 pixels
+/// produced by [`HeifSession::decode`].
 ///
 /// `libheif` (`v1_17`–`v1_23`) decodes YCbCr into full-range RGB using the
 /// source NCLX `matrix_coefficients` and `full_range_flag`, while leaving
-/// `color_primaries` and `transfer_characteristics` unconverted. Reporting
-/// `matrix = 0` (Identity) and `full_range = true` ensures downstream
-/// colour management applies primaries and transfer exactly once without
-/// repeating narrow-range expansion.
-fn nclx_to_decoded_rgb_cicp(nclx: &ColorProfileNCLX) -> Cicp {
-    let primaries = match nclx.color_primaries() {
+/// `color_primaries` and `transfer_characteristics` unconverted. When the
+/// encoded image is already RGB (`source_is_rgb`), libheif's decode is a
+/// no-op on narrow-range codes, so the source `full_range_flag` is preserved.
+fn cicp_from_nclx_fields(
+    primaries: ColorPrimaries,
+    transfer: TransferCharacteristics,
+    full_range_flag: u8,
+    source_is_rgb: bool,
+) -> Cicp {
+    let primaries = match primaries {
         ColorPrimaries::Unknown => 2,
         other => u8::try_from(other as u32).unwrap_or(2),
     };
-    let transfer = match nclx.transfer_characteristics() {
+    let transfer = match transfer {
         TransferCharacteristics::Unknown => 2,
         other => u8::try_from(other as u32).unwrap_or(2),
     };
@@ -362,8 +391,21 @@ fn nclx_to_decoded_rgb_cicp(nclx: &ColorProfileNCLX) -> Cicp {
         primaries,
         transfer,
         matrix: 0,
-        full_range: true,
+        full_range: if source_is_rgb {
+            full_range_flag != 0
+        } else {
+            true
+        },
     }
+}
+
+fn nclx_to_decoded_rgb_cicp(nclx: &ColorProfileNCLX, source_is_rgb: bool) -> Cicp {
+    cicp_from_nclx_fields(
+        nclx.color_primaries(),
+        nclx.transfer_characteristics(),
+        nclx.full_range_flag(),
+        source_is_rgb,
+    )
 }
 
 fn map_error(error: &HeifError) -> ProviderError {
@@ -402,7 +444,7 @@ impl FormatProvider for HeifProvider {
 
     fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
         let len = source.len().ok_or(ProviderError::Unsupported)?;
-        let icc_scan = scan_oversized_icc_boxes(&*source, len, MAX_ICC_PROFILE_BYTES);
+        let icc_scan = scan_oversized_icc_boxes(&*source, len, MAX_ICC_PROFILE_BYTES)?;
         let reader = SourceReader {
             source,
             position: 0,
@@ -429,9 +471,13 @@ impl FormatProvider for HeifProvider {
                 None => (None, false),
             }
         };
+        let source_is_rgb = matches!(
+            handle.preferred_decoding_colorspace(),
+            Ok(ColorSpace::Rgb(_))
+        );
         let cicp = handle
             .color_profile_nclx()
-            .map(|nclx| nclx_to_decoded_rgb_cicp(&nclx));
+            .map(|nclx| nclx_to_decoded_rgb_cicp(&nclx, source_is_rgb));
         let bit_depth = handle.luma_bits_per_pixel();
         let description = Description {
             width,
@@ -647,5 +693,69 @@ mod tests {
         );
         assert!(format!("{provider:?}").contains("org.leafturn.heif"));
         assert!(provider.info().version.contains("libheif 1."));
+    }
+
+    #[test]
+    fn nclx_preserves_narrow_range_only_when_source_is_already_rgb() {
+        let narrow_rgb = cicp_from_nclx_fields(
+            ColorPrimaries::SMPTE_EG_432_1,
+            TransferCharacteristics::IEC_61966_2_1,
+            0,
+            true,
+        );
+        assert_eq!(
+            narrow_rgb,
+            Cicp {
+                primaries: 12,
+                transfer: 13,
+                matrix: 0,
+                full_range: false,
+            }
+        );
+
+        let full_rgb = cicp_from_nclx_fields(
+            ColorPrimaries::SMPTE_EG_432_1,
+            TransferCharacteristics::IEC_61966_2_1,
+            1,
+            true,
+        );
+        assert!(full_rgb.full_range);
+
+        let narrow_ycbcr = cicp_from_nclx_fields(
+            ColorPrimaries::Unknown,
+            TransferCharacteristics::Unknown,
+            0,
+            false,
+        );
+        assert_eq!(
+            narrow_ycbcr,
+            Cicp {
+                primaries: 2,
+                transfer: 2,
+                matrix: 0,
+                full_range: true,
+            }
+        );
+    }
+
+    #[test]
+    fn icc_box_scanner_fails_closed_when_child_budget_exceeded() {
+        let mut inner = Vec::new();
+        for _ in 0..257 {
+            inner.extend_from_slice(&8u32.to_be_bytes());
+            inner.extend_from_slice(b"free");
+        }
+        // Wrap 257 `free` boxes inside `meta` (FullBox: 8-byte header + 4-byte version/flags).
+        let meta_size = u32::try_from(12 + inner.len()).unwrap();
+        let mut meta = Vec::with_capacity(meta_size as usize);
+        meta.extend_from_slice(&meta_size.to_be_bytes());
+        meta.extend_from_slice(b"meta\0\0\0\0");
+        meta.extend_from_slice(&inner);
+
+        let source = Bytes(meta);
+        assert_eq!(
+            scan_oversized_icc_boxes(&source, source.len().unwrap(), MAX_ICC_PROFILE_BYTES).err(),
+            Some(ProviderError::LimitExceeded(Limit::Memory))
+        );
     }
 }
