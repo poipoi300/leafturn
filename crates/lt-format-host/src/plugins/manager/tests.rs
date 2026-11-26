@@ -598,6 +598,54 @@ fn signatures_from_trusted_keys_make_a_plugin_signed() {
     );
 }
 
+/// The bare `org.leafturn` is reserved like the IDs under it: unsigned, or
+/// signed by a key a user pinned, it is blocked; a shipped key may use it.
+#[test]
+fn the_bare_namespace_id_is_as_reserved_as_the_ids_under_it() {
+    let mut setup = Setup::new();
+    let shipped = TestKey::new(28);
+    setup
+        .bundled
+        .add("Leafturn", &shipped.public(), KeyOrigin::Bundled)
+        .unwrap();
+    let publisher = TestKey::new(29);
+    setup.drop_wasm("bare", "org.leafturn", b"unsigned");
+    let mut manager = setup.open();
+    assert_eq!(
+        detail(&manager, "org.leafturn").problems,
+        [Problem::ReservedId]
+    );
+    assert_eq!(
+        manager.status("org.leafturn").unwrap().activation,
+        Activation::Blocked
+    );
+
+    manager.pin_key("Publisher", &publisher.public()).unwrap();
+    let manifest = signed_manifest("org.leafturn", b"unsigned");
+    let dir = setup.user().join("bare");
+    plugin(&dir, &manifest, "plugin.wasm", b"unsigned");
+    fs::write(
+        dir.join(SIGNATURE_FILE),
+        publisher.sign(manifest.as_bytes()),
+    )
+    .unwrap();
+    manager.rescan();
+    let status = manager.status("org.leafturn").unwrap();
+    assert_eq!(status.trust, TrustLevel::Signed, "the signature verifies");
+    assert_eq!(status.activation, Activation::Blocked);
+    assert_eq!(
+        detail(&manager, "org.leafturn").problems,
+        [Problem::ReservedId]
+    );
+
+    fs::write(dir.join(SIGNATURE_FILE), shipped.sign(manifest.as_bytes())).unwrap();
+    manager.rescan();
+    assert_eq!(
+        manager.status("org.leafturn").unwrap().activation,
+        Activation::Disabled
+    );
+}
+
 #[test]
 fn only_keys_leafturn_ships_may_sign_reserved_ids() {
     let mut setup = Setup::new();
@@ -1054,6 +1102,45 @@ fn an_install_replaces_the_folder_its_id_has_and_nothing_else() {
         matches!(&error, ManagerError::Install(message) if message.ends_with("holds org.example.d twice; remove one copy first")),
         "{error}"
     );
+}
+
+/// A leftover folder with a link where a package file belongs is not a
+/// package: the install stops, and not one of its files is deleted.
+#[cfg(unix)]
+#[test]
+fn a_leftover_holding_a_link_is_kept_whole() {
+    let setup = Setup::new();
+    let staged = setup.dir.path().join("download");
+    wasm_plugin(&staged, "org.example.a", b"v1");
+    let outside = setup.dir.path().join("mine.txt");
+    fs::write(&outside, "mine").unwrap();
+    let mut manager = setup.open();
+    for end in ["installing", "replaced"] {
+        let leftover = setup
+            .user()
+            .join(format!(".org.example.a.{}.{end}", std::process::id()));
+        wasm_plugin(&leftover, "org.example.a", b"v0");
+        fs::remove_file(leftover.join(LICENSE_FILE)).unwrap();
+        std::os::unix::fs::symlink(&outside, leftover.join(LICENSE_FILE)).unwrap();
+        let error = manager.install(&staged).unwrap_err();
+        assert!(
+            matches!(&error, ManagerError::Install(message) if message.ends_with("is in the way; move it first")),
+            "{error}"
+        );
+        for kept in [MANIFEST_FILE, "plugin.wasm"] {
+            assert!(leftover.join(kept).is_file(), "{kept} survives");
+        }
+        assert!(
+            fs::symlink_metadata(leftover.join(LICENSE_FILE))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"mine");
+        fs::remove_dir_all(&leftover).unwrap();
+    }
+    // Entries `extras` cannot read are an error, not an empty folder.
+    let missing = setup.dir.path().join("missing");
+    assert!(extras(&missing).is_err());
 }
 
 #[cfg(unix)]

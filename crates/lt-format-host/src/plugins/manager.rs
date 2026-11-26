@@ -33,9 +33,14 @@ use super::store::{Store, StoreError};
 use super::trust::{KeyOrigin, TrustError, TrustLevel, TrustStore, Verdict};
 use crate::registry::Registry;
 
-/// The namespace kept for first-party providers; an unsigned plugin may not
-/// claim it.
+/// The namespace kept for first-party providers, the bare ID and every ID
+/// under it; a plugin not signed by a key Leafturn ships may not claim it.
+const RESERVED_ROOT: &str = "org.leafturn";
 const RESERVED_PREFIX: &str = "org.leafturn.";
+
+fn reserved(id: &str) -> bool {
+    id == RESERVED_ROOT || id.starts_with(RESERVED_PREFIX)
+}
 
 /// Why a discovered plugin cannot be enabled.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +67,7 @@ impl Problem {
     pub fn describe(&self) -> String {
         match self {
             Self::ReservedId => format!(
-                "Only plugins signed by a key Leafturn ships may use IDs under {RESERVED_PREFIX}"
+                "Only plugins signed by a key Leafturn ships may use {RESERVED_ROOT} or IDs under {RESERVED_PREFIX}"
             ),
             Self::BadSignature(reason) => format!("The signature does not verify: {reason}"),
             Self::UnpinnedSignedPayload => {
@@ -117,7 +122,7 @@ pub(crate) fn assess(
     }
     // A key the user pinned for one publisher cannot pass its plugins off
     // as Leafturn's own.
-    if manifest.id.starts_with(RESERVED_PREFIX) && !first_party {
+    if reserved(&manifest.id) && !first_party {
         assessment.problems.push(Problem::ReservedId);
     }
     assessment.problems.extend(
@@ -1261,22 +1266,24 @@ fn install_target(scan: &Scan, root: &Path, id: &str) -> Result<PathBuf, Manager
     Ok(target)
 }
 
-/// What the folder `dir` holds besides its package, by name and sorted. A
-/// folder is never a package file, whatever its name, and ends in `/`.
+/// What the folder `dir` holds besides its package, by name and sorted. Only
+/// a regular file can be a package file: a link, device, FIFO or folder is
+/// never one, whatever its name, and a folder ends in `/`. An entry that
+/// cannot be read is an error, never skipped.
 fn extras(dir: &Path) -> Result<Vec<String>, ManagerError> {
+    let failed = |error: std::io::Error| ManagerError::Install(error.to_string());
     let package = package_files(dir);
-    let mut extra: Vec<String> = fs::read_dir(dir)
-        .map_err(|error| ManagerError::Install(error.to_string()))?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                Some(name + "/")
-            } else {
-                (!package.contains(&entry.file_name())).then_some(name)
-            }
-        })
-        .collect();
+    let mut extra = Vec::new();
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let kind = entry.file_type().map_err(failed)?;
+        let name = entry.file_name();
+        if kind.is_dir() {
+            extra.push(name.to_string_lossy().into_owned() + "/");
+        } else if !kind.is_file() || !package.contains(&name) {
+            extra.push(name.to_string_lossy().into_owned());
+        }
+    }
     extra.sort();
     Ok(extra)
 }
@@ -1316,7 +1323,10 @@ fn package_files(dir: &Path) -> Vec<std::ffi::OsString> {
 /// skips.
 fn remove_package(dir: &Path) {
     if fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_symlink()) {
-        let _ = fs::remove_file(dir);
+        // A directory link or junction on Windows is removed as a directory.
+        if fs::remove_file(dir).is_err() {
+            let _ = fs::remove_dir(dir);
+        }
         return;
     }
     for file in package_files(dir) {

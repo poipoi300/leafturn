@@ -468,7 +468,9 @@ fn a_blocked_plugin_offers_no_way_on_and_built_ins_turn_off() {
     let tree = app.tree(window);
     assert_eq!(
         tree.names(Role::Alert),
-        ["Only plugins signed by a key Leafturn ships may use IDs under org.leafturn."]
+        [
+            "Only plugins signed by a key Leafturn ships may use org.leafturn or IDs under org.leafturn."
+        ]
     );
     assert_eq!(tree.names(Role::Button), ["Look for plugins again"]);
     select(&mut app, window, "org.example.signed");

@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(
             report.errors,
             [
-                "Only plugins signed by a key Leafturn ships may use IDs under org.leafturn.",
+                "Only plugins signed by a key Leafturn ships may use org.leafturn or IDs under org.leafturn.",
                 "payload: missing export lt:format/provider"
             ]
         );

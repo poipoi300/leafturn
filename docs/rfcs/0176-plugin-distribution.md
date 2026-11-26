@@ -183,7 +183,8 @@ Each provider has one level (PLAN §6.3):
   pins `sha256`, so the signature covers the payload, ID, version and
   request. Trusted keys are those the application bundles and those the user
   pins in the plugin manager. Only plugins signed by a key the application
-  bundles may use IDs under `org.leafturn.`; a key the user pins for a
+  bundles may use `org.leafturn` or IDs under `org.leafturn.`; an unsigned
+  plugin may use neither, and a key the user pins for a
   publisher cannot pass its plugins off as Leafturn's own. A pinned key that
   a later release bundles is trusted as bundled, and the next save drops the
   pin.
