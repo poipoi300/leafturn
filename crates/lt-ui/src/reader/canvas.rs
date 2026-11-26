@@ -40,14 +40,14 @@ pub(super) fn sample(sprites: &dyn SpriteSource) -> [u8; 4] {
 }
 
 /// Source-over in gamma sRGB, as the GPU paints these layers.
-pub(super) fn over([r, g, b, a]: [u8; 4], fraction: f32, base: [f32; 3]) -> [f32; 3] {
+pub(crate) fn over([r, g, b, a]: [u8; 4], fraction: f32, base: [f32; 3]) -> [f32; 3] {
     let a = f32::from(a) / 255.0 * fraction;
     let source = [r, g, b].map(|c| f32::from(c) / 255.0);
     std::array::from_fn(|i| source[i] * a + base[i] * (1.0 - a))
 }
 
 /// The WCAG contrast ratio of two opaque gamma sRGB colours.
-pub(super) fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
     let luminance = |rgb: [f32; 3]| {
         let [r, g, b] = rgb.map(|c| {
             if c <= 0.040_45 {

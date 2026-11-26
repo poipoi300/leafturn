@@ -24,7 +24,7 @@ const ROW_BORDER: f32 = 2.0;
 
 /// Row state colours, painted over the list surface from the theme's tokens.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct RowColors {
+pub(crate) struct RowColors {
     /// Fill of the current page's row.
     pub current: Hsla,
     /// Bar beside the current page's name.

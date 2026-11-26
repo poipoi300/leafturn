@@ -21,7 +21,7 @@ use super::{ReaderView, canvas::AutoCanvas};
 
 /// Ink opacities for chrome painted on the surface. The `chrome_contrast` test
 /// holds every built-in theme's text and indicator pairs to WCAG with these.
-pub(super) mod alpha {
+pub(crate) mod alpha {
     /// Decorative dividers and resting button outlines.
     pub const RULE: f32 = 0.22;
     /// Decorative outline of the theme diagnostic.
@@ -67,7 +67,7 @@ impl From<ThemeType> for ThemeSource {
 pub struct ThemeTypeChanged(pub ThemeType);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Choice {
+pub(crate) enum Choice {
     System,
     Light,
     Dark,
@@ -126,7 +126,7 @@ fn built_in(choice: Choice, os_dark: bool) -> Option<ReaderTheme> {
 }
 
 /// The built-in theme a `Theme.ThemeType` paints under the OS appearance.
-pub(super) fn built_in_theme(theme: ThemeType, os_dark: bool) -> ReaderTheme {
+pub(crate) fn built_in_theme(theme: ThemeType, os_dark: bool) -> ReaderTheme {
     let choice = match theme {
         ThemeType::System => Choice::System,
         ThemeType::Light => Choice::Light,
@@ -530,7 +530,7 @@ impl Render for Tip {
 }
 
 /// A resolved straight-alpha sRGB token as a GPUI colour.
-pub(super) fn paint(color: [u8; 4]) -> Hsla {
+pub(crate) fn paint(color: [u8; 4]) -> Hsla {
     rgba(u32::from_be_bytes(color)).into()
 }
 
@@ -652,23 +652,23 @@ async fn send_updates(
 }
 
 #[cfg(test)]
-pub(super) mod chrome_contrast {
+pub(crate) mod chrome_contrast {
     use lt_theme::{BackgroundMode, ColorToken, ReaderTheme};
 
     use super::{Choice, alpha, built_in};
 
     /// Every built-in theme, including safe mode.
-    pub(in crate::reader) const BUILT_INS: [(&str, Choice); 3] = [
+    pub(crate) const BUILT_INS: [(&str, Choice); 3] = [
         ("Light", Choice::Light),
         ("Dark", Choice::Dark),
         ("Safe", Choice::Safe),
     ];
 
-    pub(in crate::reader) fn theme(choice: Choice) -> ReaderTheme {
+    pub(crate) fn theme(choice: Choice) -> ReaderTheme {
         built_in(choice, false).expect("bundled theme")
     }
 
-    pub(in crate::reader) use crate::reader::canvas::{contrast, over};
+    pub(crate) use crate::reader::canvas::{contrast, over};
 
     #[test]
     fn built_in_chrome_meets_wcag_for_text_and_indicators() {

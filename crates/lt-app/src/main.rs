@@ -47,6 +47,7 @@ const STAGING_BYTES: u64 = 2 * MIB;
 mod adjacent;
 mod book_open;
 mod bookmark;
+mod import;
 mod remember;
 mod routing;
 mod session;
@@ -251,6 +252,7 @@ fn arguments() -> clap::Command {
                 .action(ArgAction::SetTrue)
                 .help("Start with the high-contrast, motion-free theme"),
         )
+        .subcommand(import::command())
 }
 
 fn parse_code_page(label: &str) -> Result<&'static Encoding, String> {
@@ -482,6 +484,9 @@ fn single_instance(
 
 fn main() -> ExitCode {
     let args = arguments().get_matches();
+    if let Some(("import", sub)) = args.subcommand() {
+        return import::run(sub);
+    }
     let profile = match selected_profile(&args) {
         Ok(profile) => profile,
         Err(code) => return code,

@@ -275,6 +275,48 @@ impl ProfileApplyReport {
     }
 }
 
+/// Structured dry-run or apply summary for CLI `--json` output and UI inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportSummary {
+    /// Whether this run was a dry run (no profile files modified).
+    pub dry_run: bool,
+    /// Fingerprint of the NeeView source profile.
+    pub fingerprint: String,
+    /// Dry-run report (files read, counts, explicit declines, unmapped, conflicts, unresolved roots).
+    pub report: super::report::Report,
+    /// Transactional apply outcome, absent during `--dry-run`.
+    pub apply: Option<ProfileApplyReport>,
+}
+
+impl ImportSummary {
+    /// Builds a dry-run summary from `plan`.
+    #[must_use]
+    pub fn dry_run(plan: &ImportPlan) -> Self {
+        Self {
+            dry_run: true,
+            fingerprint: plan.fingerprint.0.clone(),
+            report: plan.report.clone(),
+            apply: None,
+        }
+    }
+
+    /// Builds an applied summary from `plan` and `apply`.
+    #[must_use]
+    pub fn applied(plan: &ImportPlan, apply: ProfileApplyReport) -> Self {
+        Self {
+            dry_run: false,
+            fingerprint: plan.fingerprint.0.clone(),
+            report: plan.report.clone(),
+            apply: Some(apply),
+        }
+    }
+
+    /// Serializes this summary as pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
 impl fmt::Display for ProfileApplyReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Source fingerprint: {}", self.fingerprint)?;
