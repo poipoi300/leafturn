@@ -46,6 +46,8 @@ both lockfiles. See the README setup section for dependencies and hook installat
 | Regenerate the ledger | `scripts/fetch-neeview-ref.sh && cargo run -p xtask -- ledger generate` |
 | Check ledger rules | `cargo run -p xtask -- ledger validate` |
 | Check ledger tests against the harness | `bash tools/ledger_tests_gate.sh` |
+| Check release builds are bit-reproducible | `cargo run --locked -p xtask -- repro-check --jobs 4 --work-dir <tmpfs dir>` |
+| Print the reproducible-build environment | `cargo run -q --locked -p xtask -- repro-env` |
 | Dry-run a NeeView import | `cargo run -p xtask -- import-dry-run <profile dir or backup> [--map 'D:\=/mnt/d']` |
 | Run commit gates | `uv run --locked pre-commit run --all-files` |
 | Run push gates | `uv run --locked pre-commit run --hook-stage pre-push --all-files` |
