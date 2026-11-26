@@ -391,10 +391,14 @@ fn files_without_a_picture_are_not_pages() {
 #[test]
 fn turned_and_mirrored_videos_show_upright_as_ffmpeg_shows_them() {
     let dir = tempfile::tempdir().unwrap();
+    // Every frame is the first one, held: the stream shows whichever frame
+    // is due when the test looks, and a slow host has dropped the first by
+    // then. testsrc2 moves about 4 levels a frame, past the tolerance, yet
+    // its asymmetric picture still tells every turn apart.
     let base = h264(
         dir.path(),
         "base.mp4",
-        "testsrc2=size=320x180:rate=30:duration=1",
+        "testsrc2=size=320x180:rate=30:duration=1,trim=end_frame=1,tpad=stop_mode=clone:stop=29",
     );
     let cases: [(&str, &[&str], (u32, u32)); 5] = [
         ("upright.mp4", &[], (320, 180)),
@@ -729,7 +733,8 @@ fn the_stream_worker_runs_confined_and_describes_before_it_binds() {
     assert_eq!(session.confinement(), reported);
     assert_eq!(session.details().unwrap().video, Some(video));
     session.play().unwrap();
-    present(&session, |lease| counter(lease) < 5);
+    // Any picture will do: a slow host drops the early ones as late.
+    present(&session, |_| true);
     let pid = session.worker_id().unwrap();
     drop(session);
     assert!(

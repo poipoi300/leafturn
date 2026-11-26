@@ -26,6 +26,8 @@ wgpu = { version = "30.0.1", default-features = false, features = ["std", "wgsl"
 
 [workspace.lints.rust]
 missing_docs = "warn"
+# cargo-llvm-cov builds with `--cfg coverage`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
 
 [workspace.lints.clippy]
 # Gate suspicious narrowing and sign changes in geometry and byte budgets.

@@ -98,7 +98,8 @@ fn frames_arrive_in_order_and_the_audio_clock_paces_them() {
     assert!(scheduler.due_drop_ratio() < 0.05, "{scheduler:?}");
     let worker = session.worker_stats(Duration::from_secs(2)).unwrap();
     assert!(worker.delivered >= worker.decoded.min(3));
-    assert!(session.close().is_empty());
+    let stderr = session.close();
+    assert!(stderr.is_empty(), "{stderr:?}");
 }
 
 #[test]

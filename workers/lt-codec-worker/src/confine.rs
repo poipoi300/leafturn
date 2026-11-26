@@ -159,6 +159,7 @@ pub fn confine() -> Confinement {
 /// [`confine`] with the extra `allowances` a worker needs.
 #[must_use]
 pub fn confine_with(allowances: Allowances) -> Confinement {
+    crate::coverage::keep_profile();
     let mut achieved = Confinement::default();
     let ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(LANDLOCK_ABI))

@@ -11,6 +11,8 @@
 #[cfg(target_os = "linux")]
 mod confine;
 #[cfg(target_os = "linux")]
+mod coverage;
+#[cfg(target_os = "linux")]
 mod serve;
 
 #[cfg(target_os = "linux")]
