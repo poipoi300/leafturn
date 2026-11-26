@@ -35,6 +35,29 @@ pub struct RootLocator {
     pub stamp: FileStamp,
 }
 
+/// One container traversed on the way to a nested page occurrence.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ContainerStep {
+    /// An archive file inside a folder book, stored as a native relative path.
+    File(PathBuf),
+    /// An archive member inside a parent archive, including exact duplicate names.
+    Member {
+        /// Original container bytes.
+        raw_name: Arc<[u8]>,
+        /// Zero-based occurrence among members with those exact bytes.
+        duplicate: u32,
+    },
+}
+
+impl ContainerStep {
+    fn same_name(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Member { raw_name: a, .. }, Self::Member { raw_name: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
 /// Provider-specific name of a page occurrence, independent of sorting and filtering.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum PageSelector {
@@ -47,6 +70,15 @@ pub enum PageSelector {
         /// Original container bytes.
         raw_name: Arc<[u8]>,
         /// Zero-based occurrence among members with those exact bytes.
+        duplicate: u32,
+    },
+    /// A member inside one or more nested archives.
+    Nested {
+        /// Outer-to-inner containers traversed from the book root.
+        containers: Arc<[ContainerStep]>,
+        /// Original container bytes of the leaf member.
+        raw_name: Arc<[u8]>,
+        /// Zero-based occurrence among members with those exact bytes in the innermost archive.
         duplicate: u32,
     },
 }
@@ -64,6 +96,8 @@ pub enum DecodeMember {
         /// Original name and duplicate ordinal.
         occurrence: PageSelector,
     },
+    /// A chain of container-to-leaf member identities across nested archives.
+    Nested(Arc<[DecodeMember]>),
 }
 
 /// Evidence associated with a selector at the time it was saved.
@@ -76,6 +110,15 @@ pub enum PageEvidence {
         /// Unpacked size, if supplied by the provider.
         size: Option<u64>,
         /// A content digest, if already known.
+        digest: Option<[u8; 32]>,
+    },
+    /// Nested archive member metadata, optionally anchored to an outer archive file's stamp.
+    NestedMember {
+        /// Filesystem metadata of the outermost archive file when rooted in a folder.
+        archive: Option<FileStamp>,
+        /// Unpacked size of the leaf member, if supplied by the provider.
+        size: Option<u64>,
+        /// A content digest of the leaf member, if already known.
         digest: Option<[u8; 32]>,
     },
 }
@@ -180,26 +223,44 @@ impl PageSelector {
     fn same_name(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Member { raw_name: a, .. }, Self::Member { raw_name: b, .. }) => a == b,
+            (
+                Self::Nested {
+                    containers: ca,
+                    raw_name: a,
+                    ..
+                },
+                Self::Nested {
+                    containers: cb,
+                    raw_name: b,
+                    ..
+                },
+            ) => {
+                a == b
+                    && ca.len() == cb.len()
+                    && ca.iter().zip(cb.iter()).all(|(x, y)| x.same_name(y))
+            }
             _ => self == other,
         }
     }
 }
 
+fn file_stamp_identifies(a: FileStamp, b: FileStamp, same_location: bool) -> bool {
+    a.id.is_some()
+        && a.id == b.id
+        && a.size == b.size
+        && a.modified.is_some()
+        && a.modified == b.modified
+        && if same_location {
+            a.changed == b.changed
+        } else {
+            a.links == Some(1) && b.links == Some(1)
+        }
+}
+
 impl PageEvidence {
     fn identifies(self, other: Self, same_location: bool) -> bool {
         match (self, other) {
-            (Self::File(a), Self::File(b)) => {
-                a.id.is_some()
-                    && a.id == b.id
-                    && a.size == b.size
-                    && a.modified.is_some()
-                    && a.modified == b.modified
-                    && if same_location {
-                        a.changed == b.changed
-                    } else {
-                        a.links == Some(1) && b.links == Some(1)
-                    }
-            }
+            (Self::File(a), Self::File(b)) => file_stamp_identifies(a, b, same_location),
             (
                 Self::Member {
                     digest: Some(a), ..
@@ -208,6 +269,25 @@ impl PageEvidence {
                     digest: Some(b), ..
                 },
             ) => a == b,
+            (
+                Self::NestedMember {
+                    archive: aa,
+                    size: sa,
+                    digest: da,
+                },
+                Self::NestedMember {
+                    archive: ab,
+                    size: sb,
+                    digest: db,
+                },
+            ) => match (da, db) {
+                (Some(a), Some(b)) => a == b,
+                _ => {
+                    same_location
+                        && matches!((aa, ab), (Some(a), Some(b)) if file_stamp_identifies(a, b, true))
+                        && sa == sb
+                }
+            },
             _ => false,
         }
     }
@@ -222,6 +302,18 @@ impl PageEvidence {
                 Self::Member {
                     size: b,
                     digest: db,
+                },
+            )
+            | (
+                Self::NestedMember {
+                    size: a,
+                    digest: da,
+                    ..
+                },
+                Self::NestedMember {
+                    size: b,
+                    digest: db,
+                    ..
                 },
             ) => compatible(a, b) && compatible(da, db),
             _ => false,
@@ -371,5 +463,123 @@ mod tests {
             evidence: shared,
         };
         assert_eq!(old.resolve(&root, [(0, &other)]), Resolution::Missing);
+    }
+
+    #[test]
+    fn nested_archive_locators_resolve_exact_recovered_changed_missing_and_ambiguous() {
+        let mut root = RootLocator {
+            path: "outer.cbz".into(),
+            stamp: stamp(100),
+        };
+        let nested = |outer_dup: u32, leaf_dup: u32, digest: Option<[u8; 32]>| OccurrenceLocator {
+            selector: PageSelector::Nested {
+                containers: Arc::from([ContainerStep::Member {
+                    raw_name: Arc::from(b"ch1.zip".as_slice()),
+                    duplicate: outer_dup,
+                }]),
+                raw_name: Arc::from(b"01.png".as_slice()),
+                duplicate: leaf_dup,
+            },
+            evidence: PageEvidence::NestedMember {
+                archive: None,
+                size: Some(42),
+                digest,
+            },
+        };
+        let first = nested(0, 0, Some([9; 32]));
+        let second = nested(1, 0, Some([8; 32]));
+        let old = PageLocator {
+            root: root.clone(),
+            occurrence: first.clone(),
+        };
+        assert_eq!(
+            old.resolve(&root, [(0, &first), (1, &second)]),
+            Resolution::Exact(0)
+        );
+        // Rewritten outer archive: unique digest recovers even if duplicate ordinal shifts.
+        root.stamp.size += 1;
+        let shifted = nested(1, 0, Some([9; 32]));
+        assert_eq!(
+            old.resolve(&root, [(0, &nested(0, 0, Some([2; 32]))), (1, &shifted)]),
+            Resolution::Recovered(1)
+        );
+        // Different digest at same location is Changed.
+        assert_eq!(
+            old.resolve(&root, [(0, &nested(0, 0, Some([2; 32])))]),
+            Resolution::Changed
+        );
+        // Absent location and absent digest is Missing.
+        assert_eq!(
+            old.resolve(&root, std::iter::empty::<(u32, &OccurrenceLocator)>()),
+            Resolution::Missing
+        );
+        // Multiple compatible candidates at same name without digest is Ambiguous.
+        let no_digest = PageLocator {
+            root: RootLocator {
+                path: "outer.cbz".into(),
+                stamp: stamp(100),
+            },
+            occurrence: nested(0, 0, None),
+        };
+        assert_eq!(
+            no_digest.resolve(&root, [(0, &nested(0, 0, None)), (1, &nested(1, 0, None))]),
+            Resolution::Ambiguous
+        );
+    }
+
+    #[test]
+    fn folder_nested_archive_recovers_when_sibling_changes_folder_stamp() {
+        let mut root = RootLocator {
+            path: "series".into(),
+            stamp: stamp(10),
+        };
+        let archive_stamp = stamp(500);
+        let occ = |arch: FileStamp| OccurrenceLocator {
+            selector: PageSelector::Nested {
+                containers: Arc::from([
+                    ContainerStep::File("ch1.cbz".into()),
+                    ContainerStep::Member {
+                        raw_name: Arc::from(b"inner.zip".as_slice()),
+                        duplicate: 0,
+                    },
+                ]),
+                raw_name: Arc::from(b"p1.png".as_slice()),
+                duplicate: 0,
+            },
+            evidence: PageEvidence::NestedMember {
+                archive: Some(arch),
+                size: Some(12),
+                digest: None,
+            },
+        };
+        let saved = PageLocator {
+            root: root.clone(),
+            occurrence: occ(archive_stamp),
+        };
+        // Same folder revision -> Exact.
+        assert_eq!(
+            saved.resolve(&root, [(0, &occ(archive_stamp))]),
+            Resolution::Exact(0)
+        );
+        // Folder stamp changed (sibling added), archive file untouched -> Recovered.
+        root.stamp.size += 1;
+        assert_eq!(
+            saved.resolve(&root, [(0, &occ(archive_stamp))]),
+            Resolution::Recovered(0)
+        );
+        // Archive file modified -> Changed.
+        let modified = FileStamp {
+            size: 501,
+            ..archive_stamp
+        };
+        assert_eq!(
+            saved.resolve(&root, [(0, &occ(modified))]),
+            Resolution::Changed
+        );
+        let decode_member = DecodeMember::Nested(Arc::from([
+            DecodeMember::ZipSlot(0),
+            DecodeMember::ZipSlot(1),
+        ]));
+        assert_eq!(decode_member, decode_member.clone());
     }
 }
