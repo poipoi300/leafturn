@@ -1,11 +1,16 @@
 //! One running program per profile, and the hand-off to it.
 //!
-//! The first launch binds a loopback socket and publishes its port and a
+//! The first launch binds a socket and publishes where it listens and a
 //! random token in the profile's instance directory. A later launch of the
 //! same profile reads that file, sends its arguments over the socket and
 //! exits. The token keeps another local user, or a stray program, from
 //! driving the reader. A file left by a program that died is detected when
 //! the socket refuses the connection, and replaced.
+//!
+//! On Linux the socket is a Unix domain socket in the session's runtime
+//! directory (see [`unix`]), which a Flatpak sandbox without network access
+//! still reaches; elsewhere, and on Linux when no socket path fits, it is a
+//! loopback TCP port.
 //!
 //! The socket carries the launch's raw arguments and working directory, never
 //! parsed paths, so the running program builds the queue exactly as a cold
@@ -22,6 +27,23 @@ use std::{
 };
 
 use crate::activation::{ActivationQueue, OpenRequest, OpenSource};
+
+#[cfg(target_os = "linux")]
+mod unix;
+
+#[cfg(target_os = "linux")]
+use unix::Runtime;
+
+/// The session's say in where the socket lives; only Linux has one.
+#[cfg(not(target_os = "linux"))]
+struct Runtime;
+
+#[cfg(not(target_os = "linux"))]
+impl Runtime {
+    fn from_env() -> Self {
+        Self
+    }
+}
 
 /// The file in the instance directory that publishes the running program.
 const LOCK_NAME: &str = "instance.lock";
@@ -234,6 +256,8 @@ pub struct Primary {
 pub struct InstanceLock {
     path: PathBuf,
     contents: String,
+    #[cfg(target_os = "linux")]
+    socket: Option<unix::SocketFile>,
 }
 
 impl Drop for InstanceLock {
@@ -246,13 +270,91 @@ impl Drop for InstanceLock {
         {
             eprintln!("Could not withdraw {}: {error}", self.path.display());
         }
+        // The socket goes too while the guard is held, so the next launch
+        // binds afresh even if this program's listener has not closed yet.
+        #[cfg(target_os = "linux")]
+        drop(self.socket.take());
+    }
+}
+
+/// A socket the hand-off can travel over.
+trait Connection: Read + Write {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+}
+
+impl Connection for TcpStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        Self::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        Self::set_write_timeout(self, timeout)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Connection for std::os::unix::net::UnixStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        Self::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        Self::set_write_timeout(self, timeout)
+    }
+}
+
+/// Where a running program listens.
+#[derive(Debug)]
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(target_os = "linux")]
+    Unix(std::os::unix::net::UnixListener),
+}
+
+/// Where the lock says a running program listens.
+#[derive(Debug)]
+enum Endpoint {
+    /// A loopback port.
+    Tcp(u16),
+    /// A Unix socket's path.
+    #[cfg(target_os = "linux")]
+    Unix(PathBuf),
+}
+
+/// The prefix that marks a Unix socket's hex-encoded path in the lock, which
+/// a port never starts with.
+#[cfg(target_os = "linux")]
+const UNIX_PREFIX: &str = "unix:";
+
+impl Endpoint {
+    /// The endpoint's line in the lock. A path is hex-encoded, so a newline
+    /// or a name that is not Unicode survives the text file.
+    fn line(&self) -> String {
+        match self {
+            Self::Tcp(port) => port.to_string(),
+            #[cfg(target_os = "linux")]
+            Self::Unix(path) => {
+                use std::os::unix::ffi::OsStrExt as _;
+                format!("{UNIX_PREFIX}{}", hex(path.as_os_str().as_bytes()))
+            }
+        }
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        if let Some(encoded) = line.strip_prefix(UNIX_PREFIX) {
+            use std::os::unix::ffi::OsStringExt as _;
+            return Some(Self::Unix(OsString::from_vec(unhex_bytes(encoded)?).into()));
+        }
+        line.parse().ok().map(Self::Tcp)
     }
 }
 
 /// The socket a running program listens on.
 #[derive(Debug)]
 pub struct Server {
-    listener: TcpListener,
+    listener: Listener,
     token: [u8; TOKEN_BYTES],
 }
 
@@ -261,14 +363,18 @@ impl Server {
     /// that carries the wrong token, is dropped and the wait goes on.
     pub fn wait(&self) -> io::Result<Handoff> {
         loop {
-            let (stream, _) = self.listener.accept()?;
-            if let Some(handoff) = self.receive(stream) {
+            let handoff = match &self.listener {
+                Listener::Tcp(listener) => self.receive(listener.accept()?.0),
+                #[cfg(target_os = "linux")]
+                Listener::Unix(listener) => self.receive(listener.accept()?.0),
+            };
+            if let Some(handoff) = handoff {
                 return Ok(handoff);
             }
         }
     }
 
-    fn receive(&self, mut stream: TcpStream) -> Option<Handoff> {
+    fn receive(&self, mut stream: impl Connection) -> Option<Handoff> {
         let deadline = Instant::now() + RECEIVE;
         stream.set_write_timeout(Some(TIMEOUT)).ok()?;
         let mut header = [0; 4 + TOKEN_BYTES + 4];
@@ -289,14 +395,23 @@ impl Server {
         Some(handoff)
     }
 
-    /// The loopback address the program listens on.
-    pub fn address(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+    /// A raw connection to the program, as a stray peer would make.
+    #[cfg(test)]
+    fn connect(&self) -> io::Result<Box<dyn Write + Send>> {
+        Ok(match &self.listener {
+            Listener::Tcp(listener) => Box::new(TcpStream::connect(listener.local_addr()?)?),
+            #[cfg(target_os = "linux")]
+            Listener::Unix(listener) => {
+                let address = listener.local_addr()?;
+                let path = address.as_pathname().expect("the socket has a path");
+                Box::new(std::os::unix::net::UnixStream::connect(path)?)
+            }
+        })
     }
 }
 
 /// Fills `buffer` from `stream` before `deadline`, however the bytes arrive.
-fn read_by(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> io::Result<()> {
+fn read_by(stream: &mut impl Connection, buffer: &mut [u8], deadline: Instant) -> io::Result<()> {
     let mut filled = 0;
     while filled < buffer.len() {
         let remaining = deadline
@@ -338,6 +453,15 @@ fn guard(directory: &Path) -> Result<File, InstanceError> {
 /// Becomes the running program for the profile whose instance directory is
 /// `directory`, or delivers `handoff` to the program that already is.
 pub fn claim(directory: &Path, handoff: &Handoff) -> Result<Claim, InstanceError> {
+    claim_with(directory, handoff, &Runtime::from_env())
+}
+
+/// [`claim`] in the session `runtime` describes.
+fn claim_with(
+    directory: &Path,
+    handoff: &Handoff,
+    runtime: &Runtime,
+) -> Result<Claim, InstanceError> {
     fs::create_dir_all(directory).map_err(io_error("cannot create the instance directory"))?;
     let _guard = guard(directory)?;
     let lock_path = directory.join(LOCK_NAME);
@@ -358,31 +482,73 @@ pub fn claim(directory: &Path, handoff: &Handoff) -> Result<Claim, InstanceError
             // Not a lock this program wrote: nothing is listening for it.
             remove_lock(&lock_path).map_err(io_error("cannot remove an unreadable lock"))?;
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(io_error("cannot listen on the loopback address"))?;
+        let bound = bind(directory, runtime)?;
         let mut token = [0; TOKEN_BYTES];
         getrandom::fill(&mut token).map_err(InstanceError::Random)?;
-        let port = listener
-            .local_addr()
-            .map_err(io_error("cannot read the listening port"))?
-            .port();
-        let contents = format!("{LOCK_MAGIC}\n{port}\n{}\n", hex(&token));
+        let contents = format!("{LOCK_MAGIC}\n{}\n{}\n", bound.endpoint.line(), hex(&token));
         match create_lock(&lock_path, &contents) {
             Ok(()) => {
                 return Ok(Claim::Primary(Primary {
-                    server: Server { listener, token },
+                    server: Server {
+                        listener: bound.listener,
+                        token,
+                    },
                     lock: InstanceLock {
                         path: lock_path,
                         contents,
+                        #[cfg(target_os = "linux")]
+                        socket: bound.socket,
                     },
                 }));
             }
             // Another launch published first: deliver to it on the next turn.
+            // Dropping `bound` removes the socket it made.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(io_error("cannot publish the instance")(error)),
         }
     }
     Err(InstanceError::Contended)
+}
+
+/// A socket bound but not yet published.
+struct Bound {
+    listener: Listener,
+    endpoint: Endpoint,
+    #[cfg(target_os = "linux")]
+    socket: Option<unix::SocketFile>,
+}
+
+fn bind_tcp() -> Result<Bound, InstanceError> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(io_error("cannot listen on the loopback address"))?;
+    let port = listener
+        .local_addr()
+        .map_err(io_error("cannot read the listening port"))?
+        .port();
+    Ok(Bound {
+        listener: Listener::Tcp(listener),
+        endpoint: Endpoint::Tcp(port),
+        #[cfg(target_os = "linux")]
+        socket: None,
+    })
+}
+
+/// Binds a Unix socket, or loopback TCP when no socket path fits or works.
+#[cfg(target_os = "linux")]
+fn bind(directory: &Path, runtime: &Runtime) -> Result<Bound, InstanceError> {
+    let Some((listener, socket)) = unix::bind(directory, runtime) else {
+        return bind_tcp();
+    };
+    Ok(Bound {
+        listener: Listener::Unix(listener),
+        endpoint: Endpoint::Unix(socket.path().to_path_buf()),
+        socket: Some(socket),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind(_directory: &Path, _runtime: &Runtime) -> Result<Bound, InstanceError> {
+    bind_tcp()
 }
 
 /// Removes a lock; one that is already gone is what was wanted.
@@ -407,9 +573,12 @@ fn create_lock(path: &Path, contents: &str) -> io::Result<()> {
 }
 
 struct Published {
-    port: u16,
+    endpoint: Endpoint,
     token: [u8; TOKEN_BYTES],
     text: String,
+    /// The user who wrote the lock, the only one whose socket is trusted.
+    #[cfg(target_os = "linux")]
+    owner: u32,
 }
 
 fn read_lock(path: &Path) -> Option<Published> {
@@ -418,9 +587,15 @@ fn read_lock(path: &Path) -> Option<Published> {
     if lines.next()? != LOCK_MAGIC {
         return None;
     }
-    let port = lines.next()?.parse().ok()?;
+    let endpoint = Endpoint::parse(lines.next()?)?;
     let token = unhex(lines.next()?)?;
-    Some(Published { port, token, text })
+    Some(Published {
+        endpoint,
+        token,
+        #[cfg(target_os = "linux")]
+        owner: std::os::unix::fs::MetadataExt::uid(&fs::metadata(path).ok()?),
+        text,
+    })
 }
 
 /// Whether the socket's refusal means no program is behind it.
@@ -429,8 +604,21 @@ fn is_gone(error: &io::Error) -> bool {
 }
 
 fn deliver(published: &Published, handoff: &Handoff) -> io::Result<()> {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, published.port));
-    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
+    match &published.endpoint {
+        Endpoint::Tcp(port) => {
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
+            send(
+                TcpStream::connect_timeout(&address, TIMEOUT)?,
+                published,
+                handoff,
+            )
+        }
+        #[cfg(target_os = "linux")]
+        Endpoint::Unix(path) => send(unix::connect(path, published.owner)?, published, handoff),
+    }
+}
+
+fn send(mut stream: impl Connection, published: &Published, handoff: &Handoff) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let body = handoff.encode();
@@ -461,15 +649,21 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<[u8; TOKEN_BYTES]> {
-    if text.len() != TOKEN_BYTES * 2 || !text.is_ascii() {
+    unhex_bytes(text)?.try_into().ok()
+}
+
+fn unhex_bytes(text: &str) -> Option<Vec<u8>> {
+    if !text.is_ascii() {
         return None;
     }
-    let mut bytes = [0; TOKEN_BYTES];
-    let (pairs, _) = text.as_bytes().as_chunks::<2>();
-    for (byte, pair) in bytes.iter_mut().zip(pairs) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
     }
-    Some(bytes)
+    pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -611,18 +805,17 @@ mod tests {
     fn a_connection_without_the_token_is_ignored() {
         let directory = tempfile::tempdir().unwrap();
         let running = primary(directory.path());
-        let address = running.server.address().unwrap();
         let real = handoff(&["real.cbz"]);
         let received = thread::scope(|scope| {
             let receiver = scope.spawn(|| running.server.wait().unwrap());
             // Wrong token, foreign bytes, and a body larger than allowed.
-            let mut wrong = TcpStream::connect(address).unwrap();
+            let mut wrong = running.server.connect().unwrap();
             wrong.write_all(MAGIC).unwrap();
             wrong.write_all(&[0; TOKEN_BYTES]).unwrap();
             wrong.write_all(&length(0)).unwrap();
-            let mut foreign = TcpStream::connect(address).unwrap();
+            let mut foreign = running.server.connect().unwrap();
             foreign.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-            let mut large = TcpStream::connect(address).unwrap();
+            let mut large = running.server.connect().unwrap();
             large.write_all(MAGIC).unwrap();
             large.write_all(&running.server.token).unwrap();
             large.write_all(&u32::MAX.to_le_bytes()).unwrap();
@@ -693,14 +886,13 @@ mod tests {
     fn a_peer_that_trickles_bytes_cannot_hold_the_socket_past_its_deadline() {
         let directory = tempfile::tempdir().unwrap();
         let running = primary(directory.path());
-        let address = running.server.address().unwrap();
         let real = handoff(&["real.cbz"]);
         let started = Instant::now();
         let received = thread::scope(|scope| {
             let receiver = scope.spawn(|| running.server.wait().unwrap());
             // A peer that sends one byte of a header every quarter second,
             // which a per-read timeout would never end.
-            let mut slow = TcpStream::connect(address).unwrap();
+            let mut slow = running.server.connect().unwrap();
             let trickle = scope.spawn(move || {
                 while slow.write_all(&MAGIC[..1]).is_ok() {
                     thread::sleep(Duration::from_millis(250));
@@ -725,5 +917,24 @@ mod tests {
         assert_eq!(unhex("ab"), None);
         assert_eq!(unhex(&"zz".repeat(TOKEN_BYTES)), None);
         assert_eq!(unhex(&"é".repeat(TOKEN_BYTES)), None);
+        assert_eq!(unhex(&"a".repeat(TOKEN_BYTES * 2 + 1)), None);
+        assert_eq!(unhex(&"ab".repeat(TOKEN_BYTES + 1)), None);
+        assert_eq!(unhex_bytes(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn an_endpoint_line_round_trips_and_rejects_damage() {
+        let port = Endpoint::parse(&Endpoint::Tcp(4321).line());
+        assert!(matches!(port, Some(Endpoint::Tcp(4321))), "{port:?}");
+        assert!(Endpoint::parse("not a port").is_none());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let odd = PathBuf::from(OsString::from_vec(b"/run/a\nb\xff.sock".to_vec()));
+            let line = Endpoint::Unix(odd.clone()).line();
+            assert!(!line.contains('\n'));
+            assert!(matches!(Endpoint::parse(&line), Some(Endpoint::Unix(path)) if path == odd));
+            assert!(Endpoint::parse("unix:zz").is_none());
+        }
     }
 }
