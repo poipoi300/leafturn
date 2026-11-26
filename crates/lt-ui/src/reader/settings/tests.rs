@@ -516,7 +516,7 @@ fn settings_window_is_keyboard_navigable_with_accessible_names() {
     window.update(|view, window, cx| {
         view.search
             .update(cx, |search, cx| search.set_value("  ", window, cx));
-        view.set_query("  ", cx);
+        view.set_query("  ", window, cx);
     });
     window.simulate_keystroke("escape");
     window.read(|view, cx| assert!(view.search.read(cx).value().is_empty()));
@@ -2225,21 +2225,24 @@ fn reset_and_named_shades_take_a_slow_click_over_unapplied_field_text() {
     }
 }
 
+/// The Black shade's menu is closed and left nothing behind: no refusal,
+/// and the field and the setting both hold the default.
+fn settled(window: &mut TestAppWindow<SettingsWindow>, case: &str) {
+    assert_eq!(shade_open(window), None, "{case}");
+    assert!(unrefused(window), "{case}");
+    assert_eq!(field(window, BLACK), "#000000", "{case}");
+    assert_eq!(
+        colour_of(window, BLACK),
+        SettingValue::Text("#000000".into()),
+        "{case}"
+    );
+}
+
 #[test]
 fn closing_a_shade_menu_leaves_no_refusal_or_unapplied_text_behind() {
     let mut app = TestApp::new();
     let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
     window.update(|_, window, _| window.activate_window());
-    let settled = |window: &mut TestAppWindow<SettingsWindow>, path: &str| {
-        assert_eq!(shade_open(window), None, "{path}");
-        assert!(unrefused(window), "{path}");
-        assert_eq!(field(window, BLACK), "#000000", "{path}");
-        assert_eq!(
-            colour_of(window, BLACK),
-            SettingValue::Text("#000000".into()),
-            "{path}"
-        );
-    };
     // A refusal shows beside the field while the menu is open.
     let refuse = |window: &mut TestAppWindow<SettingsWindow>| {
         type_colour(window, BLACK, "#12");
@@ -2311,10 +2314,10 @@ fn closing_a_shade_menu_leaves_no_refusal_or_unapplied_text_behind() {
     window.update(|view, window, cx| {
         view.select_page(Section::Settings(Page::Appearance), window, cx);
         view.open_shade(setting(BLACK), window, cx);
-        view.set_query("canvas", cx);
+        view.set_query("canvas", window, cx);
     });
     assert_eq!(shade_open(&window), Some(BLACK));
-    window.update(|view, _, cx| view.set_query("zoom", cx));
+    window.update(|view, window, cx| view.set_query("zoom", window, cx));
     window.draw();
     settled(&mut window, "search");
 }
@@ -2325,6 +2328,159 @@ fn a_shade_refusal_is_named_in_place_as_a_status() {
         node(refusal("Use #RRGGBB".into())),
         named(Role::Status, "Use #RRGGBB")
     );
+}
+
+/// Runs the window's own handling of `keystroke` on the state as it
+/// stands. GPUI draws a pending frame before it dispatches a key, so this
+/// is how a test reaches focus that is ahead of the frame last drawn.
+fn handle_key(
+    view: &mut SettingsWindow,
+    keystroke: &str,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) {
+    let keystroke = Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap();
+    let event = KeyDownEvent {
+        keystroke,
+        is_held: false,
+        prefer_character_input: false,
+    };
+    view.capture_key(&event, window, cx);
+}
+
+#[test]
+fn a_shade_menu_closes_for_the_search_before_it_is_ever_drawn() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    // A search that hides the shade's row closes its menu at once, though
+    // the menu was never drawn to tell it the keyboard left; a search that
+    // shows the row leaves it open.
+    window.update(|view, window, cx| {
+        view.open_shade(setting(BLACK), window, cx);
+        view.set_query("canvas", window, cx);
+        assert_eq!(view.shade.map(|shade| shade.path), Some(BLACK));
+        view.set_query("zoom", window, cx);
+        assert_eq!(view.shade, None);
+    });
+    window.draw();
+    settled(&mut window, "search");
+    // Ctrl+F, likewise, closes it as it takes the keyboard to the search.
+    window.update(|view, window, cx| {
+        view.clear_search(window, cx);
+        view.select_page(Section::Settings(Page::Appearance), window, cx);
+        view.open_shade(setting(BLACK), window, cx);
+        handle_key(view, "secondary-f", window, cx);
+        assert_eq!(view.shade, None);
+        assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
+    });
+    window.draw();
+    settled(&mut window, "ctrl-f");
+    assert!(
+        window.update(|view, window, cx| {
+            view.search.read(cx).focus_handle(cx).is_focused(window)
+        })
+    );
+}
+
+#[test]
+fn tab_keeps_to_a_shade_menu_before_it_or_its_reset_is_drawn() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    let reset = |view: &SettingsWindow| view.resets[index(setting(BLACK))].clone();
+    // Tab straight after the menu opens goes round the menu's parts.
+    window.update(|view, window, cx| {
+        view.open_shade(setting(BLACK), window, cx);
+        handle_key(view, "tab", window, cx);
+        assert!(hex_focus(BLACK)(view, cx).is_focused(window));
+        handle_key(view, "tab", window, cx);
+        assert!(view.presets.is_focused(window));
+        handle_key(view, "shift-tab", window, cx);
+        assert!(hex_focus(BLACK)(view, cx).is_focused(window));
+        assert_eq!(view.shade.map(|shade| shade.path), Some(BLACK));
+    });
+    window.draw();
+    assert!(focused_on(&mut window, hex_focus(BLACK)));
+    assert_eq!(shade_open(&window), Some(BLACK));
+    // From a custom shade typed over the default, Tab applies it and lands
+    // on the Reset it brings, and Tab again, before that Reset is drawn,
+    // goes on round to the named shades.
+    type_colour(&mut window, BLACK, "#123456");
+    window.update(|view, window, cx| {
+        handle_key(view, "tab", window, cx);
+        assert!(reset(view).is_focused(window));
+        handle_key(view, "tab", window, cx);
+        assert!(view.presets.is_focused(window));
+        handle_key(view, "shift-tab", window, cx);
+        assert!(reset(view).is_focused(window));
+        assert_eq!(view.shade.map(|shade| shade.path), Some(BLACK));
+    });
+    window.draw();
+    assert_eq!(
+        colour_of(&window, BLACK),
+        SettingValue::Text("#123456".into())
+    );
+    assert!(focused_on(&mut window, |view, _| reset(view)));
+    assert_eq!(shade_open(&window), Some(BLACK));
+}
+
+#[test]
+fn another_window_taking_activation_closes_a_shade_menu_and_repaints_it_away() {
+    let mut app = TestApp::new();
+    let (mut reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    open_shades(&mut window, BLACK);
+    type_colour(&mut window, BLACK, "#12");
+    // The reader takes activation. The frame drawn as the settings window
+    // loses it closes the menu, settling its field, and the next paints the
+    // menu away.
+    reader.update(|_, window, _| window.activate_window());
+    settled(&mut window, "deactivated");
+    painted_afresh(&mut window, "deactivated");
+    // Back in the settings window, the keyboard is on the button that
+    // opened the menu, which Down opens again.
+    window.update(|_, window, _| window.activate_window());
+    window.draw();
+    assert!(editing(&mut window, BLACK));
+    window.simulate_keystroke("down");
+    window.draw();
+    assert_eq!(shade_open(&window), Some(BLACK));
+}
+
+/// What the frame last drawn painted.
+fn painted(window: &mut TestAppWindow<SettingsWindow>) -> String {
+    window.update(|_, window, _| format!("{:?}", window.painted_quads()))
+}
+
+/// Asserts the frame on screen is what a draw of the window's state paints
+/// now. The test platform delivers the frames a window asks for, as the
+/// platform does, so a stale frame means the window never asked.
+fn painted_afresh(window: &mut TestAppWindow<SettingsWindow>, case: &str) {
+    let shown = painted(window);
+    window.draw();
+    assert!(
+        painted(window) == shown,
+        "{case}: the frame on screen is stale"
+    );
+}
+
+#[test]
+fn a_shade_menu_the_keyboard_leaves_is_painted_away() {
+    let mut app = TestApp::new();
+    let (_reader, mut window) = open(&mut app, NativeSettings::default(), None);
+    window.update(|_, window, _| window.activate_window());
+    // Two draws of the same state paint the same frame.
+    painted_afresh(&mut window, "settled window");
+    open_shades(&mut window, BLACK);
+    painted_afresh(&mut window, "open menu");
+    // The keyboard goes elsewhere without the window moving it. The frame
+    // that tells the window so closes the menu after painting it, and the
+    // window asks for the next frame, which paints it and its backdrop
+    // away.
+    window.update(|view, window, cx| view.tabs[0].focus(window, cx));
+    assert_eq!(shade_open(&window), None);
+    painted_afresh(&mut window, "keyboard left");
 }
 
 #[test]

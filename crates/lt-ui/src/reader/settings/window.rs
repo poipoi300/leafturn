@@ -239,7 +239,7 @@ impl SettingsWindow {
                 |view, search, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         let query = search.read(cx).value().to_string();
-                        view.set_query(&query, cx);
+                        view.set_query(&query, window, cx);
                     }
                     // Focus left the field mid-composition: the preedit is
                     // dropped, and the query stays what was accepted.
@@ -277,13 +277,24 @@ impl SettingsWindow {
                     view.restyle(built_in_theme(theme, is_dark(window.appearance())), cx);
                 }
             }),
-            // The keyboard went elsewhere, such as to the search: the menu
-            // of shades closes behind it.
+            // The keyboard left the menu of shades without the window
+            // moving it, as when the window loses activation: the menu
+            // closes.
             cx.on_focus_out(&menu, window, |view, _, window, cx| {
-                if let Some(shade) = view.shade.take() {
-                    view.settle_shade(shade, window, cx);
-                    cx.notify();
+                // Losing activation leaves the keyboard in the menu. It goes
+                // back to the button, as when the menu closes any other way.
+                let kept = view.in_shade_menu(window, cx);
+                let Some(shade) = view.leave_shade(window, cx) else {
+                    return;
+                };
+                if kept {
+                    view.controls[index(shade)].focus(window, cx);
                 }
+                // Focus events come as the window draws, when a notification
+                // asks for no frame, and the frame being drawn still shows
+                // the menu and the backdrop that takes clicks. Once the draw
+                // is done, the window asks for the frame that paints it away.
+                cx.defer_in(window, |_, _, cx| cx.notify());
             }),
         ];
         for (setting, field) in catalog::all().iter().zip(&hex) {
@@ -387,7 +398,7 @@ impl SettingsWindow {
     /// Shortcuts, which otherwise stays while it has a match; failing that
     /// the best setting's page opens, or Shortcuts when only a shortcut
     /// matches.
-    fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
+    fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         query.trim().clone_into(&mut self.query);
         self.found = catalog::search(&self.query).first().copied();
         let rows = self.visible_shortcuts(cx);
@@ -428,13 +439,17 @@ impl SettingsWindow {
         {
             self.shortcuts.drop_recording();
         }
+        // A shade menu whose row is no longer shown closes.
+        if self.shade.is_some_and(|shade| !self.shows(shade.row())) {
+            self.leave_shade(window, cx);
+        }
         cx.notify();
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
-        self.set_query("", cx);
+        self.set_query("", window, cx);
         self.reveal_focus(window, cx);
     }
 
@@ -444,6 +459,15 @@ impl SettingsWindow {
         page.rows()
             .filter(|setting| self.query.is_empty() || setting.row_matches(&self.query))
             .collect()
+    }
+
+    /// Whether `row` is on the page shown and matches the search.
+    fn shows(&self, row: &'static Setting) -> bool {
+        self.section == Section::Settings(row.page)
+            && self
+                .visible(row.page)
+                .iter()
+                .any(|visible| std::ptr::eq(*visible, row))
     }
 
     /// The row the search highlights: the best match's own, or the row of
@@ -505,9 +529,7 @@ impl SettingsWindow {
 
     fn select_page(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         // The keyboard goes to the page tabs, so an open shade menu closes.
-        if let Some(shade) = self.shade.take() {
-            self.settle_shade(shade, window, cx);
-        }
+        self.leave_shade(window, cx);
         if section != Section::Shortcuts {
             self.shortcuts.drop_recording();
         }
@@ -619,12 +641,38 @@ impl SettingsWindow {
     /// Closes the menu of shades, settles its field and gives the keyboard
     /// back to the button that opened it.
     fn close_shade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(shade) = self.shade.take() else {
-            return;
-        };
+        if let Some(shade) = self.leave_shade(window, cx) {
+            self.controls[index(shade)].focus(window, cx);
+        }
+    }
+
+    /// Closes the menu of shades and settles its field, leaving the
+    /// keyboard to whatever takes it next. Returns the shade it showed.
+    fn leave_shade(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<&'static Setting> {
+        let shade = self.shade.take()?;
         self.settle_shade(shade, window, cx);
-        self.controls[index(shade)].focus(window, cx);
         cx.notify();
+        Some(shade)
+    }
+
+    /// Whether the keyboard is in the open shade menu. The frame last drawn
+    /// knows every part of the menu, down to the frame of its field, but
+    /// may not show the menu yet, or a Reset the colour just brought; the
+    /// named shades, the field and Reset are asked by their focus handles.
+    fn in_shade_menu(&self, window: &Window, cx: &App) -> bool {
+        let Some(shade) = self.shade else {
+            return false;
+        };
+        let position = index(shade);
+        let field = self.hex[position].as_ref().expect("a shade has a field");
+        self.menu.contains_focused(window, cx)
+            || self.presets.is_focused(window)
+            || self.resets[position].is_focused(window)
+            || field.read(cx).focus_handle(cx).is_focused(window)
     }
 
     /// Closes the menu of shades and drops what its field holds unapplied.
@@ -736,7 +784,7 @@ impl SettingsWindow {
         let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
         let plain = !modifiers.modified();
         let tab = !modifiers.control && !modifiers.alt && !modifiers.platform;
-        let in_menu = self.shade.is_some() && self.menu.contains_focused(window, cx);
+        let in_menu = self.in_shade_menu(window, cx);
         match event.keystroke.key.as_str() {
             // Escape closes an open shade menu, not the window.
             "escape" if plain && self.shade.is_some() => self.dismiss_shade(window, cx),
@@ -750,6 +798,8 @@ impl SettingsWindow {
                 }
             }
             "f" if modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 => {
+                // The keyboard leaves an open shade menu, which closes.
+                self.leave_shade(window, cx);
                 self.search
                     .update(cx, |search, cx| search.focus(window, cx));
             }
