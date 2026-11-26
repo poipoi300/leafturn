@@ -5146,6 +5146,7 @@ name = "lt-raster"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libm",
  "lt-core",
  "lt-format-api",
  "lt-image",
