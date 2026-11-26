@@ -25,6 +25,7 @@ mod spill;
 mod spill_tests;
 #[cfg(test)]
 mod tests;
+pub mod write;
 
 pub use directory::{EntryIter, RawEntry};
 pub use error::ZipError;
