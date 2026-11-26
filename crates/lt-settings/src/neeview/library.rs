@@ -13,9 +13,12 @@
 
 use std::collections::BTreeMap;
 
-use lt_catalog::library::{
-    BookRecord, Bookmark, BookmarkFolder, FolderPath, FolderState, Located, LocatorKey,
-    PlaylistItem, QuickAccess, Records, Resolution, Timestamp, TreeLeafId,
+use lt_catalog::{
+    library::{
+        BookRecord, Bookmark, BookmarkFolder, FolderPath, FolderState, Located, LocatorKey,
+        PlaylistItem, QuickAccess, Records, Resolution, Timestamp, TreeLeafId,
+    },
+    playlist::{DocumentError, FORMAT_NAME, FORMAT_VERSION, PlaylistFile},
 };
 use lt_core::book_setting::BookSetting;
 use serde_json::{Map, Value};
@@ -614,54 +617,56 @@ fn read_quick_access_children(
     }
 }
 
-/// One `Playlists/*.nvpls` file: format `NeeView.Playlist/2.0.1`, or the
-/// string list of `NeeViewPlaylist.1`.
+/// One `Playlists/*.nvpls` file, read as [`PlaylistFile::from_value`] reads
+/// it for the catalog. A file NeeView cannot read is reported and stages
+/// nothing; a `Format` stamp it cannot parse fails the dry run, as for every
+/// other save file.
 pub(crate) fn read_playlist(
     name: &str,
     document: &Value,
     stage: &mut Stage<'_>,
 ) -> Result<(), FormatError> {
     let file = format!("Playlists/{name}");
-    let format = FormatVersion::of(document, &["NeeView.Playlist", "NeeViewPlaylist.1"])?;
-    if format.name == "NeeView.Playlist" && !format.up_to(2, 0, 1) && format.number != (45, 0, 3981)
-    {
+    let playlist = match PlaylistFile::from_value(document) {
+        Ok(playlist) => playlist,
+        Err(DocumentError::FormatType(_)) => return Err(FormatError::Missing),
+        Err(DocumentError::FormatNumber(text)) => return Err(FormatError::NotNumeric { text }),
+        Err(DocumentError::Shape {
+            at,
+            expected,
+            found,
+        }) => {
+            stage
+                .report
+                .unmapped(&file, at, &found, Why::WrongType { expected });
+            return Ok(());
+        }
+    };
+    let format = &playlist.format;
+    if format.name != FORMAT_NAME {
+        stage.report.notes.push(format!(
+            "{file}: format {format} is another kind of file; NeeView reads it as a playlist"
+        ));
+    } else if format.version > FORMAT_VERSION {
         stage.report.notes.push(format!(
             "{file}: format {format} is newer than 2.0.1; read as 2.0.1"
         ));
     }
-    let entries = match document.get("Items") {
-        None | Some(Value::Null) => &[][..],
-        Some(Value::Array(entries)) => entries.as_slice(),
-        Some(other) => {
-            stage
-                .report
-                .unmapped(&file, "Items", other, Why::WrongType { expected: "a list" });
-            &[]
-        }
-    };
     let mut items = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let (path, name, unlinked) = match entry {
-            Value::String(path) => (Some(path.as_str()), None, false),
-            Value::Object(item) => (
-                text(item, "Path"),
-                text(item, "Name"),
-                item.get("Invalid")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ),
-            _ => (None, None, false),
-        };
-        let Some(location) = path.and_then(|path| stage.locate(path)) else {
-            stage
-                .report
-                .unmapped(&file, format!("Items[{index}]"), entry, Why::EmptyTarget);
+    for (index, item) in playlist.items.iter().enumerate() {
+        let Some(location) = stage.locate(&item.path) else {
+            stage.report.unmapped(
+                &file,
+                format!("Items[{index}]"),
+                &document["Items"][index],
+                Why::EmptyTarget,
+            );
             continue;
         };
         items.push(PlaylistItem {
             target: location.key,
-            name: name.map(str::to_owned),
-            unlinked,
+            name: item.given_name().map(str::to_owned),
+            unlinked: item.invalid,
         });
     }
     stage.report.count("playlist entries", items.len());

@@ -649,6 +649,45 @@ fn an_opening_prefix_of_several_megabytes_is_still_read_once() {
     read_a_long_directory_once(150, 40_000, 5_000_000);
 }
 
+#[test]
+fn a_remote_book_shows_its_first_page_before_listing_the_directory() {
+    use lt_source::{Link, LinkProfile};
+
+    let names: Vec<&'static str> = (0..20_000)
+        .map(|n| &*Box::leak(format!("page-{n:07}.png").into_boxed_str()))
+        .collect();
+    let members = names
+        .iter()
+        .map(|name| (MemberSpec::stored(name.as_bytes()), PNG));
+    let bytes = fixture(members);
+    let location = locate_directory(bytes.as_slice()).unwrap();
+    assert!(location.size > 1 << 20, "{}", location.size);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.cbz");
+    fs::write(&path, &bytes).unwrap();
+
+    let link = Link::new(LinkProfile::SHARE_40MS_20MIB);
+    let mut book = Book::open_zip(&path, stills(), &shaped_options(&link)).unwrap();
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
+    // The head probe, the end record, the directory's first window and one
+    // read for the member with its header: the rest of the directory waits.
+    let reads = link.reads();
+    assert_eq!(reads.len(), 4, "{reads:?}");
+    let member = 30 + names[0].len() as u64 + PNG.len() as u64 + lt_provider_zip::LOCAL_EXTRA_SLACK;
+    assert!(link.bytes() <= 65_536 + 65_557 + (64 << 10) + member);
+    assert!(
+        link.elapsed() <= Duration::from_millis(200),
+        "{:?}",
+        link.elapsed()
+    );
+    let shown = book.locator(book.order().request(0).unwrap().handle());
+    assert!(book.finish_listing().unwrap());
+    assert_eq!(
+        book.locator(book.order().request(0).unwrap().handle()),
+        shown
+    );
+}
+
 fn read_a_long_directory_once(entries: usize, name_len: usize, min_directory: u64) {
     use lt_source::{Link, LinkProfile};
 
@@ -671,8 +710,11 @@ fn read_a_long_directory_once(entries: usize, name_len: usize, min_directory: u6
     assert_eq!(book.decode(entries - 1).unwrap().frame.shape.width, 41);
     let read = link.bytes();
     // The registry's 64 KiB head probe, the end record, the directory and
-    // the member's header and data: each once.
-    let once = 65_536 + 65_557 + location.size + 30 + PNG.len() as u64;
+    // the member's header, name and data: each once. The member's first read
+    // may reach a little past it, into the directory.
+    let name = names[entries - 1].len() as u64;
+    let member = 30 + name + PNG.len() as u64 + lt_provider_zip::LOCAL_EXTRA_SLACK;
+    let once = 65_536 + 65_557 + location.size + member;
     assert!(read <= once, "{read} > {once}");
     assert!(read <= PNG.len() as u64 + location.size + (512 << 10));
 }

@@ -398,15 +398,15 @@ impl PageDecode {
                 let bytes = if let Some(held) = held {
                     held
                 } else {
-                    let mut reader = index.open_member(&guarded, *slot)?;
-                    let len = usize::try_from(self.size).expect("member size is bounded");
-                    let mut bytes = vec![0; len];
                     // A chunk is one read, and cancellation is checked between chunks.
                     let chunk = if sequential {
                         source.remote_read()
                     } else {
                         ARCHIVE_CHUNK
                     };
+                    let mut reader = index.open_member_in_blocks(&guarded, *slot, chunk)?;
+                    let len = usize::try_from(self.size).expect("member size is bounded");
+                    let mut bytes = vec![0; len];
                     for chunk in bytes.chunks_mut(chunk) {
                         check_cancel(cancelled)?;
                         reader.read_exact(chunk).map_err(ZipError::from_member_io)?;
@@ -1234,7 +1234,7 @@ mod tests {
             toc_hints: MAX_HINT_DIRECTORIES - 1,
             include_direction: true,
         };
-        let listed = list_pages(&mut at_limit, &stills, &exclusions).unwrap();
+        let listed = list_pages(&mut at_limit, &stills, &exclusions, Names::Provider).unwrap();
         assert_eq!(listed.pages.len(), ENTRIES);
         assert_eq!(listed.direction, Some(ReadOrder::RightToLeft));
         assert_eq!(listed.chapters.len(), MAX_HINT_DIRECTORIES - 1);
@@ -1246,7 +1246,7 @@ mod tests {
             include_direction: false,
         };
         assert_eq!(
-            list_pages(&mut too_many_files, &stills, &exclusions).err(),
+            list_pages(&mut too_many_files, &stills, &exclusions, Names::Provider).err(),
             Some(ProviderError::LimitExceeded(Limit::Entries))
         );
 
@@ -1257,7 +1257,7 @@ mod tests {
             include_direction: true,
         };
         assert_eq!(
-            list_pages(&mut too_many_hints, &stills, &exclusions).err(),
+            list_pages(&mut too_many_hints, &stills, &exclusions, Names::Provider).err(),
             Some(ProviderError::LimitExceeded(Limit::Entries))
         );
     }

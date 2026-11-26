@@ -21,13 +21,14 @@ use lt_core::{
     },
     reading::Turn,
 };
-use lt_format_api::{EntryKind, Frame, Limit, MediaClass, ProviderError, Session};
-use lt_provider_zip::{NameEncoding, ZipError, ZipIndex, ZipProvider};
+use lt_format_api::{EntryKind, FormatProvider, Frame, Limit, MediaClass, ProviderError, Session};
+use lt_provider_zip::{NameEncoding, NamePolicy, ZipError, ZipIndex, ZipProvider, decode_name};
 use lt_source::{FolderSnapshot, SnapshotError};
 use regex::{RegexSet, RegexSetBuilder};
 
 pub use lt_source::{FolderLimits, FolderRecursion};
 use zip::ZipBook;
+pub(crate) use zip::ZipIndexing;
 pub use zip::ZipOptions;
 
 mod decode;
@@ -360,6 +361,7 @@ impl Book {
         }
         let zip_names = archives.zip_names;
         let zip_medium = archives.zip_medium.clone();
+        let zip_indexing = archives.zip_indexing.clone().unwrap_or_default();
         // Each provider attempt reads through its own `ArcFile`; the latest is
         // the attempt whose failure is being judged.
         let latest = Mutex::new(Arc::new(BlockedAt::default()));
@@ -380,6 +382,7 @@ impl Book {
                         Arc::clone(&source),
                         policy,
                         zip_medium.clone(),
+                        zip_indexing.clone(),
                         &stills,
                     )
                     .map_err(OpenAttempt::Terminal)?;
@@ -431,6 +434,7 @@ impl Book {
             &mut **session.lock().unwrap(),
             &stills,
             &FolderOptions::default().exclusions,
+            Names::Provider,
         )
         // The session keeps reading through the attempt that opened it; a
         // blocked read while listing is as recoverable as one while opening.
@@ -496,6 +500,76 @@ impl Book {
             .register_zip(options)
             .expect("registry starts empty");
         Self::open(path, &mut archives, stills)
+    }
+
+    /// Opens a ZIP whose central directory is missing, truncated or lying by
+    /// streaming its local headers through `recovery`, a provider the caller
+    /// starts for this purpose: the archive worker's `--zip-recovery` mode.
+    ///
+    /// Recovery is never chosen on the reader's own: [`Self::open`] and
+    /// [`Self::open_zip`] fail on such an archive. Recovered entries keep the
+    /// worker's member, size and confinement limits. A name the worker could
+    /// not read as UTF-8 arrives as stored and is decoded with
+    /// `options.names`, resolved over every recovered name as the ZIP reader
+    /// resolves it, so a legacy name keeps its characters, `0x5C` trail bytes
+    /// included. Names are untrusted: an entry whose decoded name is absolute,
+    /// carries a drive or stream prefix, climbs out with `..` or holds NUL is
+    /// left out, as is one whose declared size no page decode would accept.
+    /// The archive is read through `options.medium` when one is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem, open or list failure, `Unsupported` if
+    /// `recovery` does not claim the bytes, or [`BookError::Empty`] when no
+    /// safe image entry was recovered.
+    pub fn recover_zip(
+        path: &Path,
+        recovery: &mut dyn FormatProvider,
+        stills: Registry,
+        options: &ZipOptions,
+    ) -> Result<Self, BookError> {
+        let path = path.canonicalize()?;
+        let source = Arc::new(FileSource::open_through(&path, options.medium.as_ref())?);
+        let root = RootLocator {
+            path,
+            stamp: source.stamp(),
+        };
+        let mut head = vec![0; lt_format_api::MAX_PROBE_HEAD];
+        let read = lt_format_api::ByteSource::read_at(&*source, 0, &mut head)
+            .map_err(ProviderError::from)?;
+        head.truncate(read);
+        let name = root.path.file_name().and_then(OsStr::to_str);
+        if recovery.probe(&head, name)?.score == 0 {
+            return Err(ProviderError::Unsupported.into());
+        }
+        let identity: Arc<str> =
+            format!("{}@{}", recovery.info().id, recovery.info().version).into();
+        let session = recovery.open(Box::new(ArcFile::plain(Arc::clone(&source))))?;
+        let session = Arc::new(Mutex::new(session));
+        let listed = list_pages(
+            &mut **session.lock().expect("session lock"),
+            &stills,
+            &FolderOptions::default().exclusions,
+            Names::Recovered(options.names),
+        )?;
+        if source.current_stamp()? != root.stamp {
+            return Err(BookError::Changed);
+        }
+        if listed.pages.is_empty() {
+            return Err(BookError::Empty);
+        }
+        Ok(Self::from_parts(
+            root,
+            Contents::Archive {
+                session,
+                source,
+                provider: identity,
+                zip_fallback: Arc::new(OnceLock::new()),
+            },
+            stills,
+            listed.pages,
+            PageOrdering::Entry,
+        ))
     }
 
     fn from_zip(
@@ -612,6 +686,7 @@ impl Book {
             source,
             current.policy(),
             current.medium().cloned(),
+            current.indexing(),
             &self.stills,
         )?;
         let generation = PageGeneration::fresh();
@@ -671,7 +746,7 @@ impl Book {
             return;
         }
         if let Contents::Zip(zip) = &self.contents {
-            zip.sort(&mut self.order, sorting);
+            zip.sort(&mut self.order, sorting, &self.stills, self.generation);
         } else {
             sort_pages(&self.pages, &mut self.order, sorting);
         }
@@ -979,18 +1054,56 @@ struct ListedArchive {
     chapters: Vec<BookChapter>,
 }
 
+/// How a listing decodes and trusts the member names a provider reports.
+#[derive(Clone, Copy)]
+enum Names {
+    /// Names from a provider reading a sound archive, kept as labels and
+    /// decoded by their hint, UTF-8 without one.
+    Provider,
+    /// Names recovered from a damaged ZIP: those without a hint are decoded
+    /// with this policy, resolved over every name, and unsafe paths are left out.
+    Recovered(NamePolicy),
+}
+
+/// One listed entry, held until every name is known.
+struct Listed {
+    token: u64,
+    kind: EntryKind,
+    raw_name: Arc<[u8]>,
+    duplicate: u32,
+    hint: Option<String>,
+    size: Option<u64>,
+}
+
+/// Whether a recovered member name stays inside the book and shows as what
+/// it is: relative, without a drive or stream prefix, NUL or other control
+/// characters, bidirectional overrides, or a component that some systems
+/// read as `..` (dots, with trailing dots or spaces).
+fn is_contained(name: &str) -> bool {
+    let climbs = |part: &str| part.contains("..") && part.trim_end_matches(['.', ' ']).is_empty();
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    !name.is_empty()
+        && !name.starts_with(['/', '\\'])
+        && !name.chars().any(hidden)
+        && name
+            .split(['/', '\\'])
+            .all(|part| !climbs(part) && !part.contains(':'))
+}
+
 fn list_pages(
     archive: &mut dyn Session,
     stills: &Registry,
     exclusions: &RegexSet,
+    trust: Names,
 ) -> Result<ListedArchive, ProviderError> {
     let mut cursor = 0;
-    let mut entries = 0;
     let mut hint_directories = 0;
     let mut names = 0;
     let mut duplicates = HashMap::<Arc<[u8]>, u32>::new();
-    let mut pages = Vec::new();
-    let mut file_to_page: Vec<Option<usize>> = Vec::new();
+    let mut listed = Vec::new();
     let mut direction = None;
     let mut raw_chapters: Vec<(String, u32, usize)> = Vec::new();
     loop {
@@ -1007,7 +1120,8 @@ fn list_pages(
             if names > NAME_BYTES {
                 return Err(ProviderError::LimitExceeded(Limit::Memory));
             }
-            if entry.kind == EntryKind::Directory
+            if matches!(trust, Names::Provider)
+                && entry.kind == EntryKind::Directory
                 && matches!(
                     entry.encoding_hint.as_deref(),
                     Some(EPUB_DIRECTION_HINT | EPUB_TOC_HINT)
@@ -1038,70 +1152,113 @@ fn list_pages(
                 }
                 continue;
             }
-            entries += 1;
-            if entries > ENTRIES {
+            if listed.len() >= ENTRIES {
                 return Err(ProviderError::LimitExceeded(Limit::Entries));
             }
             let raw_name: Arc<[u8]> = entry.raw_name.into();
             let count = duplicates.entry(Arc::clone(&raw_name)).or_default();
             let duplicate = *count;
             *count += 1;
-            if entry.kind != EntryKind::File {
-                continue;
-            }
-            let encoding = entry
-                .encoding_hint
-                .as_deref()
-                .and_then(|label| Encoding::for_label(label.as_bytes()))
-                .unwrap_or(encoding_rs::UTF_8);
-            let name = encoding.decode_without_bom_handling(&raw_name).0;
-            let name = name.trim_end();
-            if !archive_image(stills, exclusions, name) {
-                file_to_page.push(None);
-                continue;
-            }
-            names += name.len();
-            if names > NAME_BYTES {
-                return Err(ProviderError::LimitExceeded(Limit::Memory));
-            }
-            file_to_page.push(Some(pages.len()));
-            pages.push(Page {
-                member: entry.token,
-                name: name.into(),
-                locator: OccurrenceLocator {
-                    selector: PageSelector::Member {
-                        raw_name,
-                        duplicate,
-                    },
-                    evidence: PageEvidence::Member {
-                        size: entry.size,
-                        digest: None,
-                    },
-                },
+            listed.push(Listed {
+                token: entry.token,
+                kind: entry.kind,
+                raw_name,
+                duplicate,
+                hint: entry.encoding_hint,
+                size: entry.size,
             });
         }
         let Some(next) = batch.next else {
-            let chapters = raw_chapters
-                .into_iter()
-                .filter_map(|(title, depth, target)| {
-                    let mapped = file_to_page
-                        .get(target..)
-                        .and_then(|tail| tail.iter().copied().flatten().next())?;
-                    Some(BookChapter {
-                        title,
-                        depth,
-                        page_index: mapped,
-                    })
-                })
-                .collect();
-            return Ok(ListedArchive {
-                pages,
-                direction,
-                chapters,
-            });
+            break;
         };
         cursor = next;
     }
+    drop(duplicates);
+    // How a recovered listing reads its unhinted names, which are the stored
+    // bytes of unflagged ZIP names: one that is not UTF-8 decides for all of
+    // them. A sound archive's listing has none.
+    let recovered = match trust {
+        Names::Provider => None,
+        Names::Recovered(policy) => Some(
+            policy.resolve(
+                listed
+                    .iter()
+                    .map(|entry| (entry.hint.is_some(), &*entry.raw_name)),
+            ),
+        ),
+    };
+    let mut pages = Vec::new();
+    let mut file_to_page: Vec<Option<usize>> = Vec::new();
+    for entry in listed {
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let name = match (&entry.hint, recovered) {
+            (Some(label), _) => {
+                Encoding::for_label(label.as_bytes())
+                    .unwrap_or(encoding_rs::UTF_8)
+                    .decode_without_bom_handling(&entry.raw_name)
+                    .0
+            }
+            (None, Some(encoding)) => decode_name(&entry.raw_name, false, encoding),
+            (None, None) => {
+                encoding_rs::UTF_8
+                    .decode_without_bom_handling(&entry.raw_name)
+                    .0
+            }
+        };
+        let name = name.trim_end();
+        if recovered.is_some()
+            && (!is_contained(name)
+                || entry
+                    .size
+                    .is_some_and(|size| size > u64::from(MEMBER_BYTES)))
+        {
+            file_to_page.push(None);
+            continue;
+        }
+        if !archive_image(stills, exclusions, name) {
+            file_to_page.push(None);
+            continue;
+        }
+        names += name.len();
+        if names > NAME_BYTES {
+            return Err(ProviderError::LimitExceeded(Limit::Memory));
+        }
+        file_to_page.push(Some(pages.len()));
+        pages.push(Page {
+            member: entry.token,
+            name: name.into(),
+            locator: OccurrenceLocator {
+                selector: PageSelector::Member {
+                    raw_name: entry.raw_name,
+                    duplicate: entry.duplicate,
+                },
+                evidence: PageEvidence::Member {
+                    size: entry.size,
+                    digest: None,
+                },
+            },
+        });
+    }
+    let chapters = raw_chapters
+        .into_iter()
+        .filter_map(|(title, depth, target)| {
+            let mapped = file_to_page
+                .get(target..)
+                .and_then(|tail| tail.iter().copied().flatten().next())?;
+            Some(BookChapter {
+                title,
+                depth,
+                page_index: mapped,
+            })
+        })
+        .collect();
+    Ok(ListedArchive {
+        pages,
+        direction,
+        chapters,
+    })
 }
 
 fn archive_image(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {

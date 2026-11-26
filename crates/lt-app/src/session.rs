@@ -160,6 +160,14 @@ mod tests {
             .update(|cx| start(&launch, &command_line(&[&book], false), Some(2), cx))
             .unwrap();
         assert_eq!(probed.len(), 2);
+        // At its display's size, so a fullscreen compositor does not resize it.
+        let display = app.update(|cx| cx.displays()[0].bounds().size);
+        let shown = app.update(|cx| {
+            probed[0]
+                .update(cx, |_, window, _| window.bounds().size)
+                .unwrap()
+        });
+        assert_eq!(shown, display);
         app.update(|cx| cx.shutdown());
     }
 

@@ -1,0 +1,54 @@
+schema_version = 1
+
+[Background]
+BackgroundType = "Auto"
+default_source = "leafturn-1-background-config"
+
+[Book]
+PageEndAction = "SeamlessLoop"
+default_source = "neeview-46.3-book-config"
+
+[BookSetting]
+AutoRotate = "ForcedLeft"
+BaseScale = 1.25
+BookReadOrder = "LeftToRight"
+EffectProfileId = 2
+IsSupportedDividePage = true
+PageMode = "WidePage"
+SortMode = "Random"
+default_source = "neeview-46.3-book-setting-config"
+
+[BookSettingDefault]
+IsSupportedSingleFirstPage = true
+default_source = "neeview-46.3-book-setting-config"
+
+[BookSettingPolicy]
+default_source = "neeview-46.3-book-setting-policy-config"
+
+[FilmStrip]
+ImageWidth = 128.0
+default_source = "neeview-46.3-film-strip-config"
+
+[History]
+IsSaveHistory = false
+default_source = "neeview-46.3-history-config"
+
+[Notice]
+NowLoadingShowMessageStyle = "TinyIconOnly"
+default_source = "neeview-46.3-notice-config"
+
+[Performance]
+IsLoadingPageVisible = false
+default_source = "neeview-46.3-performance-config"
+
+[Slider]
+IsEnabled = false
+Thickness = 40.0
+default_source = "neeview-46.3-slider-config"
+
+[Theme]
+ThemeType = "System"
+default_source = "neeview-46.3-theme-config"
+
+[View]
+default_source = "neeview-46.3-view-config"

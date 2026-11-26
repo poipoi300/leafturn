@@ -616,6 +616,9 @@ pub(crate) struct DecodeService {
     start: Instant,
     owners: Arc<AtomicU64>,
     pub limits: Limits,
+    /// The bytes the scheduler charges, resident and reserved, now and at
+    /// most since a probe last took the peak.
+    charged: Arc<[AtomicU64; 2]>,
 }
 
 impl Global for DecodeService {}
@@ -728,8 +731,10 @@ impl DecodeService {
             start,
             owners: Arc::new(AtomicU64::new(1)),
             limits: scheduler.limits(),
+            charged: Arc::new([AtomicU64::new(0), AtomicU64::new(0)]),
         };
         let replies = service.inbox.downgrade();
+        let charged = Arc::clone(&service.charged);
         cx.background_executor()
             .spawn(async move {
                 let mut notices = Notices {
@@ -957,6 +962,10 @@ impl DecodeService {
                             );
                         }
                     }
+                    // Dispatch is where reservations grow, so this is the peak.
+                    let [now, peak] = &*charged;
+                    now.store(scheduler.charged_bytes(), Ordering::Relaxed);
+                    peak.fetch_max(scheduler.charged_bytes(), Ordering::Relaxed);
                 }
             })
             .detach();
@@ -966,6 +975,14 @@ impl DecodeService {
 
     fn owner(&self) -> u64 {
         self.owners.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The most bytes the scheduler charged since the last call, counting
+    /// what it still charges.
+    pub fn take_charged_peak(&self) -> u64 {
+        let [now, peak] = &*self.charged;
+        let now = now.load(Ordering::Relaxed);
+        peak.swap(now, Ordering::Relaxed).max(now)
     }
 
     pub fn tiles(&self, page: DecodeKey) -> TileClient {

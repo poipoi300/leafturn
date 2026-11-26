@@ -1,0 +1,10 @@
+// @name Canvas by file type
+// @description Uses a checked canvas behind loose PNG and SVG files.
+
+var canvas = "Black"
+var shown = nv.Book.ViewPages[0]
+if (shown != null && System.IO.File.Exists(shown.Path)) {
+    var type = shown.Path.split(".").pop().toLowerCase()
+    if (type == "png" || type == "svg") canvas = "Check"
+}
+nv.Config.Background.BackgroundType = canvas
