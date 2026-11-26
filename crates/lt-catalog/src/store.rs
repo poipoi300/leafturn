@@ -1,10 +1,31 @@
-//! A single-writer SQLite catalog for book memory and history.
+//! A single-writer SQLite catalog for book memory, history and the Phase 2
+//! library: bookmark and quick-access trees, folder configs, playlists and
+//! their page marks, location resolution, import batches and the
+//! file-operation journal.
 
-mod codec;
+pub(crate) mod codec;
+mod folders;
+mod import;
+mod locations;
+mod playlists;
 mod schema;
+mod trees;
+
+pub use folders::FolderConfigEntry;
+pub use import::{ImportBatchId, ImportError, ImportOutcome, RollbackReport};
+pub use locations::{LocationId, LocationState, Place};
+pub use playlists::{
+    DecodeIdentity, EntryId, MarkablePages, NewEntry, PageMark, PlaylistEntry, PlaylistId,
+    PlaylistSummary,
+};
+pub use schema::SCHEMA_VERSION;
+pub use trees::{
+    BookmarkNode, BookmarkNodeId, BookmarkNodeKind, QuickAccessNode, QuickAccessNodeId,
+    QuickAccessNodeKind,
+};
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io,
     num::NonZeroU16,
     path::{Path, PathBuf},
@@ -28,6 +49,10 @@ impl BookId {
     #[must_use]
     pub const fn get(self) -> i64 {
         self.0
+    }
+
+    pub(crate) const fn new(id: i64) -> Self {
+        Self(id)
     }
 }
 
@@ -192,11 +217,56 @@ pub enum StoreError {
     /// Reading memory cannot represent this scale.
     #[error("book base scale must be finite and positive")]
     BaseScale,
+    /// A write referred to a location that does not exist.
+    #[error("location {0:?} does not exist")]
+    UnknownLocation(LocationId),
+    /// A native place keeps its own path; verifying it found another.
+    #[error("a native place cannot be verified at another path: {0:?}")]
+    PlaceMismatch(PathBuf),
+    /// A write referred to a tree node that does not exist.
+    #[error("tree node {0} does not exist")]
+    UnknownNode(i64),
+    /// A tree node was given a parent that is not a folder.
+    #[error("tree node {0} is not a folder")]
+    NotAFolder(i64),
+    /// A folder cannot move into itself or one of its descendants.
+    #[error("tree node {0} cannot move inside itself")]
+    Cycle(i64),
+    /// A folder needs a name that is not blank.
+    #[error("a folder name must not be blank")]
+    BlankName,
+    /// A page name that leaves its book or names nothing in it.
+    #[error("page {0:?} names no place inside its book")]
+    PageName(String),
+    /// A write referred to a playlist that does not exist.
+    #[error("playlist {0:?} does not exist")]
+    UnknownPlaylist(PlaylistId),
+    /// A write referred to a playlist entry that does not exist.
+    #[error("playlist entry {0:?} does not exist")]
+    UnknownEntry(EntryId),
+    /// A playlist with this file name exists already.
+    #[error("a playlist named {0:?} exists already")]
+    PlaylistExists(String),
+    /// A playlist file name must be one `.nvpls` file name.
+    #[error("{0:?} is not a playlist file name")]
+    PlaylistName(String),
+    /// A native path with no Unicode spelling cannot be written to a
+    /// playlist file.
+    #[error("{0:?} is not Unicode and has no playlist spelling")]
+    NotUnicode(PathBuf),
+    /// A stored row holds a value this build cannot decode.
+    #[error("corrupt {table} row: {detail}")]
+    Corrupt {
+        /// The table holding the row.
+        table: &'static str,
+        /// What could not be decoded.
+        detail: String,
+    },
 }
 
 /// Owns the catalog's write connection. Hand it to the library coordinator.
 pub struct Catalog {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
 
 impl Catalog {
@@ -351,7 +421,7 @@ impl Catalog {
 
 /// Operations on the catalog's current write transaction.
 pub struct Writer<'a> {
-    transaction: Transaction<'a>,
+    pub(crate) transaction: Transaction<'a>,
 }
 
 impl Writer<'_> {
@@ -450,19 +520,23 @@ impl Writer<'_> {
 
     /// Sets or removes the book's bookmark without changing its memory or its
     /// history membership. Setting an existing bookmark keeps the time it was
-    /// first made.
+    /// first made and every place it has in the bookmark tree; a new one is
+    /// placed last at the root of the tree. Removing it removes every place
+    /// and closes the gaps they leave.
     pub fn set_bookmark(&mut self, id: BookId, at: Option<Timestamp>) -> Result<(), StoreError> {
         match at {
             Some(at) => {
-                self.transaction.execute(
-                    "INSERT INTO bookmark (book_id, created_at) VALUES (?1, ?2)
-                     ON CONFLICT (book_id) DO NOTHING",
-                    params![id.0, at.0],
-                )?;
+                if !is_bookmarked(&self.transaction, id)? {
+                    self.add_bookmark(None, id, None, at)?;
+                }
             }
             None => {
+                let folders = trees::place_folders(&self.transaction, id)?;
                 self.transaction
                     .execute("DELETE FROM bookmark WHERE book_id = ?1", [id.0])?;
+                for folder in folders {
+                    trees::BOOKMARKS.compact(&self.transaction, folder)?;
+                }
             }
         }
         Ok(())
@@ -471,7 +545,9 @@ impl Writer<'_> {
     /// Applies a confirmed filesystem book path. If that path names another catalog book,
     /// that ID survives. The newest memory and newest history access win independently,
     /// the destination wins memory ties, and every imported alias follows the survivor. A bookmark on either book remains,
-    /// and the survivor keeps the older of two bookmark times.
+    /// and the survivor keeps the older of two bookmark times, every page mark
+    /// of both and every place of both in the bookmark tree, except that a
+    /// folder holding both keeps only the survivor's place.
     pub fn relink(&mut self, id: BookId, path: &Path) -> Result<BookId, StoreError> {
         let from = self.book(id)?.ok_or(StoreError::UnknownBook(id))?;
         if from.resolution == BookResolution::Virtual {
@@ -508,6 +584,26 @@ impl Writer<'_> {
              SET created_at = min(bookmark.created_at, excluded.created_at)",
             params![id.0, other.0],
         )?;
+        let held = trees::place_folders(&transaction, other)?;
+        let shared: Vec<_> = trees::place_folders(&transaction, id)?
+            .into_iter()
+            .filter(|folder| held.contains(folder))
+            .collect();
+        for folder in &shared {
+            transaction.execute(
+                "DELETE FROM bookmark_node WHERE book_id = ?1 AND ifnull(parent_id, 0) = ?2",
+                params![id.0, trees::level(*folder)],
+            )?;
+            trees::BOOKMARKS.compact(&transaction, *folder)?;
+        }
+        transaction.execute(
+            "UPDATE bookmark_node SET book_id = ?2 WHERE book_id = ?1",
+            params![id.0, other.0],
+        )?;
+        transaction.execute(
+            "UPDATE page_mark SET book_id = ?2 WHERE book_id = ?1",
+            params![id.0, other.0],
+        )?;
         transaction.execute(
             "UPDATE book_origin SET book_id = ?2 WHERE book_id = ?1",
             params![id.0, other.0],
@@ -533,8 +629,33 @@ fn absolute(path: &Path) -> Result<&Path, StoreError> {
 }
 
 fn native_path_key(path: &Path) -> Result<String, StoreError> {
-    let normalized: PathBuf = absolute(path)?.components().collect();
-    Ok(serde_json::to_string(normalized.as_os_str())?)
+    encode_path(&normalize(absolute(path)?))
+}
+
+/// Whether `name` is one plain component of a path: not empty, `.` or
+/// `..`, with no separator, root or drive.
+pub(crate) fn is_file_name(name: &OsStr) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(only)), None) if only == name
+    )
+}
+
+/// An absolute path with redundant separators and inner `.` components
+/// removed, the form every confirmed native key takes.
+pub(crate) fn normalize(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+/// The stored form of a native path: its platform-tagged units as JSON.
+pub(crate) fn encode_path(path: &Path) -> Result<String, StoreError> {
+    Ok(serde_json::to_string(path.as_os_str())?)
+}
+
+/// Reads a path stored by [`encode_path`].
+pub(crate) fn decode_path(text: &str) -> Result<PathBuf, StoreError> {
+    Ok(serde_json::from_str::<OsString>(text)?.into())
 }
 
 fn find_origin(connection: &Connection, key: &LocatorKey) -> Result<Option<BookId>, StoreError> {
@@ -616,7 +737,7 @@ fn book_from_fields(id: BookId, fields: BookFields) -> Result<Book, StoreError> 
         ("unresolved", None) => BookResolution::Unresolved,
         ("virtual", None) => BookResolution::Virtual,
         ("mapped_hint" | "native", Some(path)) => BookResolution::Mapped {
-            path: serde_json::from_str::<OsString>(&path)?.into(),
+            path: decode_path(&path)?,
             confirmed: state == "native",
         },
         _ => return Err(rusqlite::Error::InvalidQuery.into()),
