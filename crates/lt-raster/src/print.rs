@@ -33,6 +33,9 @@ pub const MAX_PRINT_DPI: u32 = 1200;
 /// Default print DPI.
 pub const DEFAULT_PRINT_DPI: u32 = 300;
 
+/// Maximum composited BGRA8 print sheet buffer size (256 MiB = 64 Mpx).
+pub const MAX_PRINT_BYTES: usize = 256 * 1024 * 1024;
+
 /// Standard or custom physical sheet dimensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum PaperSize {
@@ -228,6 +231,17 @@ pub enum PrintRenderError {
     EmptyImage,
     /// Invalid paper size, margins, DPI, or transform.
     InvalidLayout(&'static str),
+    /// Requested sheet size and DPI exceed [`MAX_PRINT_BYTES`].
+    SheetTooLarge {
+        /// Requested sheet width in pixels.
+        width: u32,
+        /// Requested sheet height in pixels.
+        height: u32,
+        /// Required BGRA8 bytes (`u64::MAX` on overflow).
+        bytes: u64,
+        /// Configured byte ceiling.
+        limit: usize,
+    },
     /// Image encoding failed while building the print payload.
     Encode(ExportError),
 }
@@ -237,6 +251,15 @@ impl fmt::Display for PrintRenderError {
         match self {
             Self::EmptyImage => f.write_str("cannot print an empty image"),
             Self::InvalidLayout(reason) => write!(f, "invalid print layout: {reason}"),
+            Self::SheetTooLarge {
+                width,
+                height,
+                bytes,
+                limit,
+            } => write!(
+                f,
+                "print sheet {width}x{height} needs {bytes} bytes, over the {limit}-byte limit"
+            ),
             Self::Encode(err) => write!(f, "print payload encoding failed: {err}"),
         }
     }
@@ -329,6 +352,7 @@ pub fn plan_print_page(
     let px_per_mm = f64::from(config.dpi) / MM_PER_INCH;
     let canvas_width_px = mm_to_px(sheet_width_mm, px_per_mm)?;
     let canvas_height_px = mm_to_px(sheet_height_mm, px_per_mm)?;
+    check_print_buffer_budget(canvas_width_px, canvas_height_px)?;
 
     let printable_rect_px = Rect::new(
         m.left * px_per_mm,
@@ -483,6 +507,22 @@ fn mm_to_px(mm: f64, px_per_mm: f64) -> Result<u32, PrintRenderError> {
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     Ok(raw as u32)
+}
+
+fn check_print_buffer_budget(width: u32, height: u32) -> Result<(), PrintRenderError> {
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .unwrap_or(u64::MAX);
+    if bytes > MAX_PRINT_BYTES as u64 {
+        return Err(PrintRenderError::SheetTooLarge {
+            width,
+            height,
+            bytes,
+            limit: MAX_PRINT_BYTES,
+        });
+    }
+    Ok(())
 }
 
 /// Builds a minimal standards-compliant PDF 1.4 containing one page with a
@@ -761,12 +801,35 @@ mod tests {
         let errs = [
             PrintRenderError::EmptyImage,
             PrintRenderError::InvalidLayout("bad"),
+            PrintRenderError::SheetTooLarge {
+                width: 94_488,
+                height: 94_488,
+                bytes: 35_711_928_576,
+                limit: MAX_PRINT_BYTES,
+            },
             PrintRenderError::Encode(ExportError::EmptyImage),
         ];
         for err in &errs {
             assert!(!err.to_string().is_empty());
         }
-        assert!(std::error::Error::source(&errs[2]).is_some());
+        assert!(std::error::Error::source(&errs[3]).is_some());
         assert!(std::error::Error::source(&errs[0]).is_none());
+
+        // Oversized custom sheet at 1200 DPI is rejected cleanly before allocation.
+        let huge = render_print_page(
+            &img,
+            &PrintLayoutConfig {
+                paper: PaperSize::CustomMm {
+                    width_mm: 2000.0,
+                    height_mm: 2000.0,
+                },
+                dpi: 1200,
+                ..PrintLayoutConfig::default()
+            },
+            None,
+            NonZeroUsize::MIN,
+        )
+        .unwrap_err();
+        assert!(matches!(huge, PrintRenderError::SheetTooLarge { .. }));
     }
 }

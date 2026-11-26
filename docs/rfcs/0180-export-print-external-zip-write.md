@@ -16,7 +16,11 @@ active pixel effects produce identical pixels for both display and export.
 | --- | --- | --- | --- |
 | `ExportFormat::Png` | `png` | Lossless PNG (`RGBA8` / `RGB8`) | Preserved unless a matte background is enabled |
 | `ExportFormat::Jpeg { quality }` | `jpg` | Baseline JPEG (`RGB8`, quality clamped to `1..=100`, default `80`) | Flattened onto background matte in premultiplied linear light |
-| `ExportFormat::WebP { lossless, quality }` | `webp` | Pure-Rust VP8L WebP (`RGBA8`) via `image-webp`; `lossless` and `quality` stay part of the contract for future lossy encoder support | Preserved unless a matte background is enabled |
+| `ExportFormat::WebP { lossless, quality }` | `webp` | Pure-Rust VP8L lossless WebP (`RGBA8`) via `image-webp`; `lossless: false` returns `ExportError::Unsupported` until a lossy encoder is added | Preserved unless a matte background is enabled |
+
+Composited export and print buffers are bounded to 256 MiB (`64 Mpx` in BGRA8)
+before allocation so extreme zoom scales or custom paper dimensions fail cleanly
+with typed errors instead of exhausting memory.
 
 Encoded images carry no source file paths or metadata that would leak archive
 locations.
@@ -96,12 +100,15 @@ backslash escapes while rejecting unbalanced quotes and NUL bytes.
 
 - Processes are launched directly with `Command::new(&program).args(&argv)`.
   Shells (`sh -c`, `cmd /C`, PowerShell) are never used.
-- Token substitution runs on already-split `argv` elements, so shell
-  metacharacters (`;`, `|`, `&`, `$(...)`, backticks, quotes, newlines) stay
-  literal characters inside one argument.
-- Relative `{file}` arguments beginning with `-` are prefixed with `./` (or
-  `.\` on Windows) so downstream applications do not misparse filenames as
-  command-line flags.
+- Token substitution runs on already-split `argv` elements directly into raw
+  `OsString`s so non-UTF-8 Unix paths survive verbatim and shell metacharacters
+  (`;`, `|`, `&`, `$(...)`, backticks, quotes, newlines) stay literal
+  characters inside one argument.
+- Leading-dash `{file}`, `{dir}`, `{page}`, and `{book}` values at the start of
+  an argument are prefixed with `./` (or `.\` on Windows) so downstream
+  applications do not misparse untrusted names as command-line flags.
+- Detached child processes are reaped on a single background reaper thread so
+  exited external applications never leak zombie entries.
 
 ### Archive-backed temp extraction lifecycle
 
@@ -142,24 +149,29 @@ without touching the archive.
 
 ### Atomic replacement and crash recovery
 
-1. Capture source identity and revision (`len`, `mtime`, Unix `dev`/`ino`, and
-   full content CRC-32).
+1. Open the source archive with `O_NOFOLLOW` (refusing symlinks and
+   non-regular files) and capture its identity and revision directly from the
+   open file descriptor (`len`, `mtime`, Unix `dev`/`ino`, and full CRC-32).
 2. Write the updated archive to a sibling staging file
-   (`.<name>.lt-stage-<pid>-<rand>.tmp`) opened with `create_new(true)` and
-   `sync_all()`.
-3. Re-open the staged file with `ZipIndex::open` and verify the central
-   directory, expected entry names, and every member's uncompressed length and
-   CRC-32 via `open_member`.
-4. Re-capture the source archive revision; if the source changed concurrently,
-   remove the staging file and abort with `ZipWriteError::RevisionConflict`.
+   (`.<name>.lt-stage-<pid>-<rand>.tmp`) opened with `create_new(true)`,
+   keeping that file descriptor open through writing, `set_permissions`,
+   `sync_all()`, and full verification without reopening by path.
+3. Verify the staged file descriptor with `ZipIndex::open` and read every
+   member under bounded output and expansion-ratio limits (256 MiB per member,
+   1 GiB total, 100× max inflation ratio over 1 MiB) to confirm exact lengths
+   and CRC-32 while rejecting deflate bombs.
+4. Open the target archive with `O_NOFOLLOW`, acquire an exclusive file lock
+   (`File::lock()`), verify both path-to-fd inode identity and source revision,
+   and abort with `ZipWriteError::RevisionConflict` if anything changed.
 5. Refuse if an unrecovered sibling backup (`.<name>.lt-recovery`) already
-   exists; otherwise write a durable recovery backup copy with `create_new` +
-   `sync_all()` + parent directory fsync.
+   exists; otherwise stream a durable recovery backup directly from the locked
+   source descriptor (`create_new`, `sync_all()`, parent directory fsync) and
+   re-verify path-to-fd identity before swapping.
 6. Atomically rename the staged archive over the target, fsync the parent
-   directory, and remove the recovery backup.
-7. `recover_zip_write(archive_path)` cleans stale staging files and, when a
-   recovery backup exists, restores it if the target is missing or invalid or
-   removes the backup if the swap already completed cleanly.
+   directory, and best-effort remove the obsolete recovery backup.
+7. `recover_zip_write(archive_path)` refuses symlinked recovery backups via
+   `O_NOFOLLOW`, cleans stale staging files, and restores or removes any valid
+   recovery backup after a crash.
 
 ## 5. Planned command IDs and settings mapping
 

@@ -36,6 +36,9 @@ use crate::{
 /// Default JPEG quality level, matching NeeView's `ExportImageParameter.QualityLevel`.
 pub const DEFAULT_QUALITY: u8 = 80;
 
+/// Maximum composited BGRA8 export buffer size (256 MiB = 64 Mpx).
+pub const MAX_EXPORT_BYTES: usize = 256 * 1024 * 1024;
+
 /// Maximum collision-avoidance suffixes tried under [`OverwritePolicy::AutoNumber`].
 const MAX_COLLISION_ATTEMPTS: usize = 10_000;
 
@@ -254,6 +257,19 @@ pub enum ExportError {
     EmptyImage,
     /// The transform contains non-finite or non-positive parameters.
     InvalidTransform(&'static str),
+    /// Output image dimensions exceed [`MAX_EXPORT_BYTES`].
+    ImageTooLarge {
+        /// Requested output width in pixels.
+        width: u32,
+        /// Requested output height in pixels.
+        height: u32,
+        /// Required BGRA8 bytes (`u64::MAX` on overflow).
+        bytes: u64,
+        /// Configured byte ceiling.
+        limit: usize,
+    },
+    /// A requested format option is not supported by the active encoder.
+    Unsupported(&'static str),
     /// The filename template is unusable.
     InvalidTemplate(String),
     /// The destination path already exists and overwrite is disabled.
@@ -273,6 +289,16 @@ impl fmt::Display for ExportError {
         match self {
             Self::EmptyImage => f.write_str("cannot export an empty image"),
             Self::InvalidTransform(reason) => write!(f, "invalid export transform: {reason}"),
+            Self::ImageTooLarge {
+                width,
+                height,
+                bytes,
+                limit,
+            } => write!(
+                f,
+                "export image {width}x{height} needs {bytes} bytes, over the {limit}-byte limit"
+            ),
+            Self::Unsupported(reason) => write!(f, "unsupported export option: {reason}"),
             Self::InvalidTemplate(reason) => {
                 write!(f, "invalid export filename template: {reason}")
             }
@@ -367,6 +393,7 @@ pub fn render_export_pixels(
     let bounds = centered.map_rect_bounds(&Rect::from_size(sw, sh));
     let out_w = positive_dim(bounds.width())?;
     let out_h = positive_dim(bounds.height())?;
+    check_export_buffer_budget(out_w, out_h)?;
 
     let source_to_output = centered.then(Affine::translate(
         f64::from(out_w) * 0.5,
@@ -427,7 +454,14 @@ pub fn encode_image(
                 .encode(&rgb, width, height, ExtendedColorType::Rgb8)
                 .map_err(ExportError::Encode)?;
         }
-        ExportFormat::WebP { .. } => {
+        ExportFormat::WebP {
+            lossless: false, ..
+        } => {
+            return Err(ExportError::Unsupported(
+                "lossy WebP encoding is not supported by the pure-Rust image-webp backend; set lossless: true",
+            ));
+        }
+        ExportFormat::WebP { lossless: true, .. } => {
             let rgba = bgra_to_rgba(image);
             WebPEncoder::new_lossless(&mut bytes)
                 .encode(&rgba, width, height, ExtendedColorType::Rgba8)
@@ -528,7 +562,7 @@ pub fn write_file_atomic(
         OverwritePolicy::FailIfExists => {
             let dest = directory.join(&leaf);
             reject_unsafe_target(&dest)?;
-            place_without_clobber(temp, &dest)?;
+            place_without_clobber(temp, &dest, bytes)?;
             sync_parent_dir(directory);
             Ok(dest)
         }
@@ -544,7 +578,7 @@ pub fn write_file_atomic(
                 if candidate.symlink_metadata().is_ok() {
                     continue;
                 }
-                match try_place_no_clobber(&temp.path, &candidate) {
+                match try_place_no_clobber(&temp, &candidate, bytes) {
                     Ok(true) => {
                         temp.cleanup_after_link();
                         sync_parent_dir(directory);
@@ -559,8 +593,7 @@ pub fn write_file_atomic(
         OverwritePolicy::Overwrite => {
             let dest = directory.join(&leaf);
             reject_unsafe_target(&dest)?;
-            fs::rename(&temp.path, &dest)?;
-            temp.disarm();
+            temp.rename_into(&dest)?;
             sync_parent_dir(directory);
             Ok(dest)
         }
@@ -569,6 +602,9 @@ pub fn write_file_atomic(
 
 struct SiblingTempFile {
     path: PathBuf,
+    // Keep the `create_new` file descriptor open until placement so the
+    // temporary path cannot be silently replaced while we hold it.
+    file: Option<File>,
     armed: bool,
 }
 
@@ -589,10 +625,14 @@ impl SiblingTempFile {
             }
             match options.open(&path) {
                 Ok(mut file) => {
-                    let guard = Self { path, armed: true };
+                    let mut guard = Self {
+                        path,
+                        file: None,
+                        armed: true,
+                    };
                     file.write_all(bytes)?;
                     file.sync_all()?;
-                    drop(file);
+                    guard.file = Some(file);
                     return Ok(guard);
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -605,18 +645,41 @@ impl SiblingTempFile {
         )))
     }
 
-    fn cleanup_after_link(mut self) {
-        let _ = fs::remove_file(&self.path);
-        self.armed = false;
+    fn verify_same_inode(&self) -> Result<(), ExportError> {
+        #[cfg(unix)]
+        if let Some(file) = &self.file {
+            use std::os::unix::fs::MetadataExt as _;
+            let fd_meta = file.metadata()?;
+            let path_meta = fs::symlink_metadata(&self.path)?;
+            if path_meta.file_type().is_symlink()
+                || path_meta.dev() != fd_meta.dev()
+                || path_meta.ino() != fd_meta.ino()
+            {
+                return Err(ExportError::UnsafeDestination(self.path.clone()));
+            }
+        }
+        Ok(())
     }
 
-    fn disarm(mut self) {
+    fn rename_into(mut self, dest: &Path) -> Result<(), ExportError> {
+        self.verify_same_inode()?;
+        // Release the handle before rename so Windows can move the file cleanly.
+        self.file.take();
+        fs::rename(&self.path, dest)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    fn cleanup_after_link(mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
         self.armed = false;
     }
 }
 
 impl Drop for SiblingTempFile {
     fn drop(&mut self) {
+        self.file.take();
         if self.armed {
             let _ = fs::remove_file(&self.path);
         }
@@ -634,8 +697,12 @@ fn reject_unsafe_target(dest: &Path) -> Result<(), ExportError> {
     }
 }
 
-fn place_without_clobber(temp: SiblingTempFile, dest: &Path) -> Result<(), ExportError> {
-    if try_place_no_clobber(&temp.path, dest)? {
+fn place_without_clobber(
+    temp: SiblingTempFile,
+    dest: &Path,
+    bytes: &[u8],
+) -> Result<(), ExportError> {
+    if try_place_no_clobber(&temp, dest, bytes)? {
         temp.cleanup_after_link();
         Ok(())
     } else {
@@ -643,21 +710,63 @@ fn place_without_clobber(temp: SiblingTempFile, dest: &Path) -> Result<(), Expor
     }
 }
 
-/// Atomically links `temp_path` into `dest` without clobbering. Returns
-/// `Ok(true)` if placed, `Ok(false)` if `dest` already exists.
-fn try_place_no_clobber(temp_path: &Path, dest: &Path) -> Result<bool, ExportError> {
-    match fs::hard_link(temp_path, dest) {
+/// Atomically links `temp` into `dest` without clobbering. When the filesystem
+/// does not support hard links, falls back to exclusive `create_new` creation
+/// directly on `dest` rather than renaming over an unowned path.
+///
+/// Returns `Ok(true)` if placed, `Ok(false)` if `dest` already exists.
+fn try_place_no_clobber(
+    temp: &SiblingTempFile,
+    dest: &Path,
+    bytes: &[u8],
+) -> Result<bool, ExportError> {
+    temp.verify_same_inode()?;
+    match fs::hard_link(&temp.path, dest) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            if dest.symlink_metadata().is_ok() {
-                return Ok(false);
-            }
-            fs::rename(temp_path, dest)?;
-            Ok(true)
-        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => write_exclusive_direct(dest, bytes),
         Err(err) => Err(ExportError::Io(err)),
     }
+}
+
+/// Exclusive `O_CREAT | O_EXCL` fallback when hard links are unsupported:
+/// never follows symlinks and never clobbers an existing file.
+fn write_exclusive_direct(dest: &Path, bytes: &[u8]) -> Result<bool, ExportError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    match options.open(dest) {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(dest);
+                return Err(ExportError::Io(err));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(ExportError::Io(err)),
+    }
+}
+
+fn check_export_buffer_budget(width: u32, height: u32) -> Result<(), ExportError> {
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .unwrap_or(u64::MAX);
+    if bytes > MAX_EXPORT_BYTES as u64 {
+        return Err(ExportError::ImageTooLarge {
+            width,
+            height,
+            bytes,
+            limit: MAX_EXPORT_BYTES,
+        });
+    }
+    Ok(())
 }
 
 fn sync_parent_dir(directory: &Path) {
@@ -1174,6 +1283,13 @@ mod tests {
         let errors: Vec<ExportError> = vec![
             ExportError::EmptyImage,
             ExportError::InvalidTransform("bad"),
+            ExportError::ImageTooLarge {
+                width: 200_000,
+                height: 200_000,
+                bytes: 160_000_000_000,
+                limit: MAX_EXPORT_BYTES,
+            },
+            ExportError::Unsupported("lossy webp"),
             ExportError::InvalidTemplate("tpl".into()),
             ExportError::AlreadyExists(PathBuf::from("a.png")),
             ExportError::CollisionLimitExceeded(PathBuf::from("a.png")),
@@ -1185,5 +1301,46 @@ mod tests {
         }
         assert!(std::error::Error::source(errors.last().unwrap()).is_some());
         assert!(std::error::Error::source(&errors[0]).is_none());
+
+        // N1: Lossy WebP returns typed Unsupported until a lossy encoder exists.
+        let lossy_err = encode_image(
+            &semi,
+            ExportFormat::WebP {
+                lossless: false,
+                quality: 80,
+            },
+            [0; 4],
+        )
+        .unwrap_err();
+        assert!(matches!(lossy_err, ExportError::Unsupported(_)));
+
+        // R5/R6: Huge export dimensions fail with ImageTooLarge before allocating.
+        let big = Bgra8Image::filled(1000, 1000, [0; 4]);
+        let too_large = render_export_pixels(
+            &big,
+            &ExportTransform {
+                scale: 10.0,
+                ..ExportTransform::default()
+            },
+            None,
+            NonZeroUsize::MIN,
+        )
+        .unwrap_err();
+        assert!(matches!(too_large, ExportError::ImageTooLarge { .. }));
+
+        // R10: Direct exclusive-create fallback never clobbers existing files or symlinks.
+        let dir = TempDir::new("exclusive-fallback");
+        let fresh = dir.path().join("fresh.png");
+        assert!(write_exclusive_direct(&fresh, b"first").unwrap());
+        assert_eq!(fs::read(&fresh).unwrap(), b"first");
+        assert!(!write_exclusive_direct(&fresh, b"second").unwrap());
+        assert_eq!(fs::read(&fresh).unwrap(), b"first");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("sym.png");
+            std::os::unix::fs::symlink(&fresh, &link).unwrap();
+            assert!(!write_exclusive_direct(&link, b"clobber").unwrap());
+            assert_eq!(fs::read(&fresh).unwrap(), b"first");
+        }
     }
 }
