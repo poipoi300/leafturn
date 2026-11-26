@@ -5149,7 +5149,11 @@ dependencies = [
  "lt-core",
  "lt-format-api",
  "lt-image",
+ "lt-png",
  "lt-sched",
+ "moxcms",
+ "png 0.18.1",
+ "tiff",
 ]
 
 [[package]]

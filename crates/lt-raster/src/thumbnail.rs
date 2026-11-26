@@ -258,6 +258,27 @@ pub fn render_rgba(
     render(&oriented_bgra(width, height, pixels, orientation), policy)
 }
 
+/// Colour-manages a decoded frame through premultiplied linear sRGB light,
+/// orients it, and renders an SDR sRGB thumbnail.
+///
+/// # Errors
+///
+/// Fails when colour conversion or JPEG encoding rejects the image.
+pub fn render_color_managed(
+    width: u32,
+    height: u32,
+    format: lt_format_api::PixelFormat,
+    pixels: Vec<u8>,
+    orientation: u8,
+    pipeline: &crate::color::ColorPipeline,
+    policy: ThumbnailPolicy,
+) -> Result<Thumbnail, ThumbnailError> {
+    let image = pipeline
+        .convert_to_oriented_bgra(width, height, format, pixels, orientation)
+        .map_err(|_| ThumbnailError::Empty)?;
+    render(&image, policy)
+}
+
 /// For each destination cell, the source cells it covers and the share of the
 /// destination cell each one fills. Integer arithmetic keeps the shares
 /// exact: both axes are measured in units of `1 / (src * dst)`.
