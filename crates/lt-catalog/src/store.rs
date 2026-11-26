@@ -127,6 +127,8 @@ pub struct Book {
     pub memory: Option<ReadingMemory>,
     /// When the memory was recorded, if known. Independent of history ordering.
     pub remembered_at: Option<Timestamp>,
+    /// Explicit per-book `spread.shift` (`single_first_page`) override, if set.
+    pub spread_shift: Option<bool>,
 }
 
 /// A book listed in history.
@@ -286,7 +288,7 @@ impl Catalog {
     pub fn recent_books(&self) -> Result<Vec<RecentBook>, StoreError> {
         let mut statement = self.connection.prepare(
             "SELECT h.book_id, h.last_access,
-                    b.resolution, b.mapped_path, b.memory, b.remembered_at,
+                    b.resolution, b.mapped_path, b.memory, b.remembered_at, b.spread_shift,
                     o.key, o.spelling
              FROM history h
              JOIN book b ON b.id = h.book_id
@@ -299,7 +301,7 @@ impl Catalog {
         let mut books = Vec::new();
         while let Some(row) = rows.next()? {
             let id = BookId(row.get(0)?);
-            let origin = match (row.get::<_, Option<String>>(6)?, row.get(7)?) {
+            let origin = match (row.get::<_, Option<String>>(7)?, row.get(8)?) {
                 (Some(key), Some(spelling)) => Some(BookOrigin {
                     key: LocatorKey(key),
                     spelling,
@@ -318,6 +320,7 @@ impl Catalog {
                         path: row.get(3)?,
                         memory: row.get(4)?,
                         remembered_at: row.get(5)?,
+                        spread_shift: row.get(6)?,
                     },
                 )?,
                 origin,
@@ -330,6 +333,11 @@ impl Catalog {
     /// membership or on any memory.
     pub fn is_bookmarked(&self, id: BookId) -> Result<bool, StoreError> {
         is_bookmarked(&self.connection, id)
+    }
+
+    /// The book's persisted `spread.shift` override, or `None` when unset.
+    pub fn spread_shift(&self, id: BookId) -> Result<Option<bool>, StoreError> {
+        read_spread_shift(&self.connection, id)
     }
 
     /// Lists bookmarks newest first. Equal instants are ordered by ascending book ID.
@@ -448,6 +456,21 @@ impl Writer<'_> {
         is_bookmarked(&self.transaction, id)
     }
 
+    /// The book's persisted `spread.shift` override within the write transaction.
+    pub fn spread_shift(&self, id: BookId) -> Result<Option<bool>, StoreError> {
+        read_spread_shift(&self.transaction, id)
+    }
+
+    /// Persists or clears the book's per-book `spread.shift` override
+    /// independently of history membership or reading memory.
+    pub fn set_spread_shift(
+        &mut self,
+        id: BookId,
+        shifted: Option<bool>,
+    ) -> Result<(), StoreError> {
+        put_spread_shift(&self.transaction, id, shifted)
+    }
+
     /// Sets or removes the book's bookmark without changing its memory or its
     /// history membership. Setting an existing bookmark keeps the time it was
     /// first made.
@@ -489,10 +512,17 @@ impl Writer<'_> {
 
         let to = self.book(other)?.ok_or(StoreError::UnknownBook(other))?;
         let transaction = self.transaction.savepoint()?;
+        let from_wins_memory = from.memory.is_some()
+            && (to.memory.is_none() || from.remembered_at > to.remembered_at);
         if let Some(memory) = &from.memory
-            && (to.memory.is_none() || from.remembered_at > to.remembered_at)
+            && from_wins_memory
         {
             put_memory(&transaction, other, memory, from.remembered_at)?;
+        }
+        if let Some(shifted) = from.spread_shift
+            && (to.spread_shift.is_none() || from_wins_memory)
+        {
+            put_spread_shift(&transaction, other, Some(shifted))?;
         }
         transaction.execute(
             "INSERT INTO history (book_id, last_access)
@@ -565,6 +595,34 @@ fn is_bookmarked(connection: &Connection, id: BookId) -> Result<bool, StoreError
     )?)
 }
 
+fn read_spread_shift(connection: &Connection, id: BookId) -> Result<Option<bool>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT spread_shift FROM book WHERE id = ?1",
+            [id.0],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+        .map(|value| value != 0))
+}
+
+fn put_spread_shift(
+    connection: &Connection,
+    id: BookId,
+    shifted: Option<bool>,
+) -> Result<(), StoreError> {
+    let encoded = shifted.map(i64::from);
+    let changed = connection.execute(
+        "UPDATE book SET spread_shift = ?2 WHERE id = ?1",
+        params![id.0, encoded],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::UnknownBook(id));
+    }
+    Ok(())
+}
+
 fn insert_book(
     connection: &Connection,
     resolution: &str,
@@ -583,12 +641,13 @@ struct BookFields {
     path: Option<String>,
     memory: Option<String>,
     remembered_at: Option<i64>,
+    spread_shift: Option<i64>,
 }
 
 fn read_book(connection: &Connection, id: BookId) -> Result<Option<Book>, StoreError> {
     let fields = connection
         .query_row(
-            "SELECT resolution, mapped_path, memory, remembered_at FROM book WHERE id = ?1",
+            "SELECT resolution, mapped_path, memory, remembered_at, spread_shift FROM book WHERE id = ?1",
             [id.0],
             |row| {
                 Ok(BookFields {
@@ -596,6 +655,7 @@ fn read_book(connection: &Connection, id: BookId) -> Result<Option<Book>, StoreE
                     path: row.get(1)?,
                     memory: row.get(2)?,
                     remembered_at: row.get(3)?,
+                    spread_shift: row.get(4)?,
                 })
             },
         )
@@ -611,6 +671,7 @@ fn book_from_fields(id: BookId, fields: BookFields) -> Result<Book, StoreError> 
         path,
         memory,
         remembered_at,
+        spread_shift,
     } = fields;
     let resolution = match (state.as_str(), path) {
         ("unresolved", None) => BookResolution::Unresolved,
@@ -626,6 +687,7 @@ fn book_from_fields(id: BookId, fields: BookFields) -> Result<Book, StoreError> 
         resolution,
         memory: memory.as_deref().map(serde_json::from_str).transpose()?,
         remembered_at: remembered_at.map(Timestamp),
+        spread_shift: spread_shift.map(|value| value != 0),
     })
 }
 

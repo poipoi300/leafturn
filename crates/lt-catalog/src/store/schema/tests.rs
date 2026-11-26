@@ -16,7 +16,7 @@ fn migration_versions_and_backup_remain_consistent_after_rollback() {
     let path = directory.path().join("library.sqlite");
     let mut catalog = Catalog::open(&path).unwrap();
     let connection = &mut catalog.connection;
-    assert_eq!(version(connection), 2);
+    assert_eq!(version(connection), 3);
     connection
         .execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -28,18 +28,19 @@ fn migration_versions_and_backup_remain_consistent_after_rollback() {
     let migrations = [
         MIGRATIONS[0],
         MIGRATIONS[1],
+        MIGRATIONS[2],
         "CREATE TABLE new_data (id INTEGER);",
         "CREATE TABLE new_data (id TEXT);",
     ];
     assert!(migrate(&path, connection, &migrations).is_err());
-    assert_eq!(version(connection), 2);
+    assert_eq!(version(connection), 3);
     assert!(connection.prepare("SELECT * FROM new_data").is_err());
 
-    migrate(&path, connection, &migrations[..3]).unwrap();
-    assert_eq!(version(connection), 3);
+    migrate(&path, connection, &migrations[..4]).unwrap();
+    assert_eq!(version(connection), 4);
     assert!(connection.prepare("SELECT * FROM new_data").is_ok());
-    let backup = Catalog::open(&directory.path().join("library.sqlite.v2.previous")).unwrap();
-    assert_eq!(version(&backup.connection), 2);
+    let backup = Catalog::open(&directory.path().join("library.sqlite.v3.previous")).unwrap();
+    assert_eq!(version(&backup.connection), 3);
     let resolution: String = backup
         .connection
         .query_row("SELECT resolution FROM book", [], |row| row.get(0))
@@ -48,33 +49,100 @@ fn migration_versions_and_backup_remain_consistent_after_rollback() {
 }
 
 #[test]
-fn a_version_one_library_gains_bookmarks_and_keeps_its_books() {
+fn a_version_one_library_gains_bookmarks_and_spread_shift_and_keeps_its_books() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("library.sqlite");
-    // What the first release wrote: a book in history and no bookmark table.
-    let mut first = Catalog::open(&path).unwrap();
+    // Build a genuine v1 database using only v1.sql.
+    let first = Connection::open(&path).unwrap();
     first
-        .write(|writer| {
-            let id = writer.native_book(Path::new("/books/a"))?;
-            writer.set_history(id, Some(crate::library::Timestamp(7)))
-        })
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA application_id = 0x4c544c42;",
+        )
         .unwrap();
+    first.execute_batch(MIGRATIONS[0]).unwrap();
+    first.pragma_update(None, "user_version", 1).unwrap();
     first
-        .connection
-        .execute_batch("DROP TABLE bookmark; PRAGMA user_version = 1;")
+        .execute(
+            "INSERT INTO book (resolution, mapped_path) VALUES ('native', ?1)",
+            [serde_json::to_string(Path::new("/books/a").as_os_str()).unwrap()],
+        )
+        .unwrap();
+    let id = first.last_insert_rowid();
+    first
+        .execute(
+            "INSERT INTO history (book_id, last_access) VALUES (?1, 7)",
+            [id],
+        )
         .unwrap();
     drop(first);
 
     let mut catalog = Catalog::open(&path).unwrap();
-    assert_eq!(version(&catalog.connection), 2);
+    assert_eq!(version(&catalog.connection), 3);
     let id = catalog.find_native(Path::new("/books/a")).unwrap().unwrap();
     assert_eq!(catalog.history().unwrap().len(), 1);
     assert!(!catalog.is_bookmarked(id).unwrap());
+    assert_eq!(catalog.spread_shift(id).unwrap(), None);
     catalog
-        .write(|writer| writer.set_bookmark(id, Some(crate::library::Timestamp(9))))
+        .write(|writer| {
+            writer.set_bookmark(id, Some(crate::library::Timestamp(9)))?;
+            writer.set_spread_shift(id, Some(true))
+        })
         .unwrap();
     assert!(catalog.is_bookmarked(id).unwrap());
+    assert_eq!(catalog.spread_shift(id).unwrap(), Some(true));
     assert!(directory.path().join("library.sqlite.v1.previous").exists());
+}
+
+#[test]
+fn a_version_two_library_gains_spread_shift_and_preserves_books_history_and_bookmarks() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite");
+    let second = Connection::open(&path).unwrap();
+    second
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA application_id = 0x4c544c42;",
+        )
+        .unwrap();
+    second.execute_batch(MIGRATIONS[0]).unwrap();
+    second.execute_batch(MIGRATIONS[1]).unwrap();
+    second.pragma_update(None, "user_version", 2).unwrap();
+    second
+        .execute(
+            "INSERT INTO book (resolution, mapped_path) VALUES ('native', ?1)",
+            [serde_json::to_string(Path::new("/books/v2").as_os_str()).unwrap()],
+        )
+        .unwrap();
+    let id = second.last_insert_rowid();
+    second
+        .execute(
+            "INSERT INTO history (book_id, last_access) VALUES (?1, 11)",
+            [id],
+        )
+        .unwrap();
+    second
+        .execute(
+            "INSERT INTO bookmark (book_id, created_at) VALUES (?1, 12)",
+            [id],
+        )
+        .unwrap();
+    drop(second);
+
+    let mut catalog = Catalog::open(&path).unwrap();
+    assert_eq!(version(&catalog.connection), 3);
+    assert!(directory.path().join("library.sqlite.v2.previous").exists());
+    let id = catalog
+        .find_native(Path::new("/books/v2"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(catalog.history().unwrap().len(), 1);
+    assert!(catalog.is_bookmarked(id).unwrap());
+    assert_eq!(catalog.spread_shift(id).unwrap(), None);
+    catalog
+        .write(|writer| writer.set_spread_shift(id, Some(true)))
+        .unwrap();
+    assert_eq!(catalog.spread_shift(id).unwrap(), Some(true));
 }
 
 #[test]
