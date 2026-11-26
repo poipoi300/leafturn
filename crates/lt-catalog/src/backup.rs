@@ -19,9 +19,11 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, OpenFlags, backup::NO_PROGRESS};
+use rusqlite::{Connection, ErrorCode, OpenFlags, backup::Backup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -45,8 +47,16 @@ const SETTINGS: &str = "settings/";
 const MAX_MANIFEST: u64 = 1 << 20;
 /// The largest settings file a restore writes.
 const MAX_SETTINGS: u64 = 16 << 20;
+/// The most settings files a backup may hold.
+const MAX_SETTINGS_FILES: usize = 256;
+/// The most bytes those settings files may hold together, uncompressed.
+const MAX_SETTINGS_TOTAL: u64 = 64 << 20;
 /// The largest library snapshot a restore writes.
 const MAX_LIBRARY: u64 = 64 << 30;
+/// How long a snapshot waits for a writer to release the library.
+const SNAPSHOT_BUSY: Duration = Duration::from_secs(5);
+/// How long a snapshot waits before retrying a busy or locked step.
+const SNAPSHOT_PAUSE: Duration = Duration::from_millis(25);
 /// The suffix of a file a restore replaced.
 const PREVIOUS: &str = ".pre-restore";
 /// How this build spells the native paths a library stores: Windows paths
@@ -133,8 +143,9 @@ pub enum BackupError {
     /// read.
     #[error("the backup was made on {0}, whose file paths this platform cannot read")]
     Platform(String),
-    /// A settings name is not one file name.
-    #[error("{0:?} is not a settings file name")]
+    /// A settings name is not one plain file name, is repeated, or names a
+    /// path another file of the profile already uses.
+    #[error("{0:?} is not a distinct settings file name")]
     SettingsName(String),
     /// SQLite failed.
     #[error(transparent)]
@@ -220,9 +231,8 @@ pub fn export_backup(
     destination: &Path,
     at: Timestamp,
 ) -> Result<BackupOutcome, BackupError> {
-    for (name, _) in profile.settings {
-        settings_member(name)?;
-    }
+    check_profile(profile)?;
+    settings_budget(profile.settings)?;
     let directory = parent(destination);
     let snapshot = tempfile::NamedTempFile::new_in(directory).map_err(io_at(directory))?;
     let library_version = snapshot_library(profile.library, snapshot.path())?;
@@ -279,14 +289,36 @@ pub fn export_backup(
 /// # Errors
 ///
 /// Returns the first problem a restore would refuse, but for a settings
-/// file the profile does not have.
+/// file the profile does not have. Settings members are hashed and
+/// discarded; only the library snapshot is written, so inspection does
+/// not create settings files.
 pub fn inspect_backup(
     backup: &Path,
     supported: &BTreeMap<String, u32>,
 ) -> Result<BackupManifest, BackupError> {
     let scratch = tempfile::tempdir().map_err(io_at(&std::env::temp_dir()))?;
-    let staged = stage(backup, supported, &|_| Some(scratch.path().to_owned()))?;
+    inspect_in(backup, supported, scratch.path())
+}
+
+/// Checks `backup` the way [`inspect_backup`] does, staging the library
+/// snapshot under `scratch` and discarding every other member.
+fn inspect_in(
+    backup: &Path,
+    supported: &BTreeMap<String, u32>,
+    scratch: &Path,
+) -> Result<BackupManifest, BackupError> {
+    let staged = stage(backup, supported, &|name| inspected(name, scratch))?;
     Ok(staged.manifest)
+}
+
+/// Where [`inspect_backup`] puts a member: the library under `scratch`,
+/// and every other member nowhere.
+fn inspected(name: &str, scratch: &Path) -> Option<StageTo> {
+    if name == LIBRARY {
+        Some(StageTo::Directory(scratch.to_owned()))
+    } else {
+        Some(StageTo::Sink)
+    }
 }
 
 /// Restores a backup over `profile`, whose library must be closed. Every
@@ -311,12 +343,15 @@ pub fn restore_backup(
     profile: &ProfileFiles<'_>,
     supported: &BTreeMap<String, u32>,
 ) -> Result<BackupOutcome, BackupError> {
+    check_profile(profile)?;
     let mut targets = BTreeMap::from([(LIBRARY.to_owned(), profile.library.to_owned())]);
     for (name, path) in profile.settings {
         targets.insert(settings_member(name)?, (*path).to_owned());
     }
     let mut staged = stage(backup, supported, &|name| {
-        targets.get(name).map(|target| parent(target).to_owned())
+        targets
+            .get(name)
+            .map(|target| StageTo::Directory(parent(target).to_owned()))
     })?;
     let mut swaps = Swaps::default();
     let swapped = targets.iter().try_for_each(|(name, target)| {
@@ -380,17 +415,24 @@ pub fn restore_backup(
 struct Staged {
     manifest: BackupManifest,
     /// Member name to staging file. Staging files are removed when dropped
-    /// unless placed.
+    /// unless placed. A member that was hashed and discarded has no file.
     files: BTreeMap<String, tempfile::TempPath>,
 }
 
-/// Checks `backup` and extracts each member to a staging file in the
-/// directory `staging_for` names for it, refusing a member it names none
-/// for.
+/// Where a member's bytes go while they are checked.
+enum StageTo {
+    /// A staging file in this directory, flushed before the swap.
+    Directory(PathBuf),
+    /// Hashed and discarded, so nothing is written.
+    Sink,
+}
+
+/// Checks `backup` and extracts each member to where `staging_for` says,
+/// refusing a member it names none for.
 fn stage(
     backup: &Path,
     supported: &BTreeMap<String, u32>,
-    staging_for: &dyn Fn(&str) -> Option<PathBuf>,
+    staging_for: &dyn Fn(&str) -> Option<StageTo>,
 ) -> Result<Staged, BackupError> {
     let file = File::open(backup).map_err(io_at(backup))?;
     let mut archive = ZipArchive::new(file)?;
@@ -410,6 +452,7 @@ fn stage(
     if !listed.contains(LIBRARY) {
         return Err(BackupError::Members(format!("{LIBRARY} is missing")));
     }
+    bounded_settings(settings_extent(&manifest))?;
     let mut present = BTreeSet::new();
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
@@ -442,22 +485,36 @@ fn stage(
         if entry.is_symlink() {
             return Err(BackupError::UnsafeName(member.name.clone()));
         }
-        let directory = staging_for(&member.name).ok_or_else(|| {
+        let destination = staging_for(&member.name).ok_or_else(|| {
             BackupError::Members(format!("{} is not a file this build restores", member.name))
         })?;
-        let mut out = tempfile::Builder::new()
-            .prefix(".leafturn-restore-")
-            .tempfile_in(&directory)
-            .map_err(io_at(&directory))?;
-        let (size, digest) = copy_hashed(&mut (&mut entry).take(member.size + 1), &mut out)
-            .map_err(io_at(out.path()))?;
-        if size != member.size || digest != member.sha256 {
-            return Err(BackupError::Checksum(member.name.clone()));
+        let limited = &mut (&mut entry).take(member.size + 1);
+        match destination {
+            StageTo::Directory(directory) => {
+                let mut out = tempfile::Builder::new()
+                    .prefix(".leafturn-restore-")
+                    .tempfile_in(&directory)
+                    .map_err(io_at(&directory))?;
+                let (size, digest) = copy_hashed(limited, &mut out).map_err(io_at(out.path()))?;
+                if size != member.size || digest != member.sha256 {
+                    return Err(BackupError::Checksum(member.name.clone()));
+                }
+                out.as_file().sync_all().map_err(io_at(out.path()))?;
+                files.insert(member.name.clone(), out.into_temp_path());
+            }
+            StageTo::Sink => {
+                let (size, digest) = copy_hashed(limited, &mut io::sink())
+                    .map_err(io_at(Path::new(&member.name)))?;
+                if size != member.size || digest != member.sha256 {
+                    return Err(BackupError::Checksum(member.name.clone()));
+                }
+            }
         }
-        out.as_file().sync_all().map_err(io_at(out.path()))?;
-        files.insert(member.name.clone(), out.into_temp_path());
     }
-    let version = check_library(&files[LIBRARY])?;
+    let library = files
+        .get(LIBRARY)
+        .ok_or_else(|| BackupError::Library("the snapshot was not staged".into()))?;
+    let version = check_library(library)?;
     if manifest.schemas.get(LIBRARY_SCHEMA) != Some(&version) {
         return Err(BackupError::Library(format!(
             "the snapshot is schema version {version}, which its manifest does not say"
@@ -538,6 +595,61 @@ fn settings_member(name: &str) -> Result<String, BackupError> {
     }
 }
 
+/// Refuses a profile whose settings repeat a name or a path, including
+/// the library's path.
+fn check_profile(profile: &ProfileFiles<'_>) -> Result<(), BackupError> {
+    let mut names = BTreeSet::new();
+    let mut paths = BTreeSet::from([profile.library]);
+    for &(name, path) in profile.settings {
+        let member = settings_member(name)?;
+        if !names.insert(member) || !paths.insert(path) {
+            return Err(BackupError::SettingsName(name.into()));
+        }
+    }
+    Ok(())
+}
+
+/// The number of `settings/` members and the uncompressed bytes the
+/// manifest says they hold.
+fn settings_extent(manifest: &BackupManifest) -> (usize, u64) {
+    let mut count = 0_usize;
+    let mut bytes = 0_u64;
+    for member in &manifest.members {
+        if member.name.starts_with(SETTINGS) {
+            count += 1;
+            bytes = bytes.saturating_add(member.size);
+        }
+    }
+    (count, bytes)
+}
+
+/// Refuses more settings files, or more uncompressed settings bytes, than
+/// a backup may hold.
+fn bounded_settings((count, bytes): (usize, u64)) -> Result<(), BackupError> {
+    if count > MAX_SETTINGS_FILES || bytes > MAX_SETTINGS_TOTAL {
+        Err(BackupError::TooLarge("settings".into()))
+    } else {
+        Ok(())
+    }
+}
+
+/// The settings files that exist, counted and sized before they are read.
+fn settings_budget(settings: &[(&str, &Path)]) -> Result<(), BackupError> {
+    let mut count = 0_usize;
+    let mut bytes = 0_u64;
+    for (_, path) in settings {
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                count += 1;
+                bytes = bytes.saturating_add(metadata.len());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_at(path)(error)),
+        }
+    }
+    bounded_settings((count, bytes))
+}
+
 /// One file name that is the same on every platform: not empty, not `.`
 /// or `..`, with no separator, drive or control character.
 fn is_plain_name(name: &str) -> bool {
@@ -550,32 +662,99 @@ fn is_plain_name(name: &str) -> bool {
 }
 
 /// Copies the library through SQLite's backup API to `snapshot` and
-/// returns its schema version.
+/// returns the schema version of that copy. The version is read from the
+/// copy after it is complete, so a migration during the copy cannot leave
+/// the caller with the version from before it. A writer is waited out
+/// rather than failing the copy or reading a page mid-write.
 fn snapshot_library(library: &Path, snapshot: &Path) -> Result<u32, BackupError> {
-    let source = Connection::open_with_flags(library, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let (application_id, version) = versions(&source)?;
+    let source = open_snapshot_source(library)?;
+    let mut destination = Connection::open(snapshot)?;
+    destination.execute_batch("PRAGMA trusted_schema = OFF;")?;
+    copy_online(&source, &mut destination)?;
+    // The copy can arrive in WAL mode. Checkpoint it before reading the
+    // header, so the file that is hashed is the whole snapshot.
+    destination.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let (application_id, version) = versions(&destination)?;
     if application_id != APPLICATION_ID {
         return Err(BackupError::Library(format!(
             "{} is not a Leafturn library",
             library.display()
         )));
     }
-    source.backup("main", snapshot, NO_PROGRESS)?;
+    if version < 1 {
+        return Err(BackupError::Library(format!("schema version {version}")));
+    }
     u32::try_from(version).map_err(|_| BackupError::Library(format!("schema version {version}")))
 }
 
+/// Opens `library` read-only, waiting out a writer that holds it, and
+/// refuses its schema objects any authority.
+fn open_snapshot_source(library: &Path) -> Result<Connection, rusqlite::Error> {
+    let started = Instant::now();
+    loop {
+        match Connection::open_with_flags(library, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(connection) => {
+                connection.busy_timeout(SNAPSHOT_BUSY)?;
+                connection.execute_batch("PRAGMA trusted_schema = OFF;")?;
+                return Ok(connection);
+            }
+            Err(error) if snapshot_blocked(&error) && started.elapsed() < SNAPSHOT_BUSY => {
+                thread::sleep(SNAPSHOT_PAUSE);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Copies `source` into `destination`, retrying while a writer holds the
+/// source. `Backup::run_to_completion` sleeps and retries a step that comes
+/// back busy or locked; opening the backup waits the same way, because
+/// that step does not.
+fn copy_online(source: &Connection, destination: &mut Connection) -> Result<(), rusqlite::Error> {
+    let started = Instant::now();
+    loop {
+        match Backup::new(source, destination) {
+            Ok(backup) => {
+                return backup.run_to_completion(i32::MAX, SNAPSHOT_PAUSE, None);
+            }
+            Err(error) if snapshot_blocked(&error) && started.elapsed() < SNAPSHOT_BUSY => {
+                thread::sleep(SNAPSHOT_PAUSE);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Whether `error` is a lock the caller can wait out.
+fn snapshot_blocked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
 /// Opens a staged library snapshot read-only, checks it is a library this
-/// build can open, that SQLite finds it sound and that it holds the tables
-/// of its schema version, and returns that version.
+/// build can open and that it holds the tables of its schema version, then
+/// that SQLite finds it sound, and returns that version. The schema is
+/// compared before `quick_check`, and the connection is not allowed to run
+/// expressions in schema objects it did not create.
 fn check_library(path: &Path) -> Result<u32, BackupError> {
     without_wal(path)?;
     let unusable = |error: rusqlite::Error| BackupError::Library(error.to_string());
     let connection =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(unusable)?;
+    connection
+        .execute_batch("PRAGMA trusted_schema = OFF;")
+        .map_err(unusable)?;
     let (application_id, version) = versions(&connection).map_err(unusable)?;
     if application_id != APPLICATION_ID || !(1..=SCHEMA_VERSION).contains(&version) {
         return Err(BackupError::Library(format!(
             "application ID {application_id:#x}, schema version {version}"
+        )));
+    }
+    if !has_schema(&connection, version).map_err(unusable)? {
+        return Err(BackupError::Library(format!(
+            "the snapshot does not hold the tables of schema version {version}"
         )));
     }
     let verdict: String = connection
@@ -583,11 +762,6 @@ fn check_library(path: &Path) -> Result<u32, BackupError> {
         .map_err(unusable)?;
     if verdict != "ok" {
         return Err(BackupError::Library(verdict));
-    }
-    if !has_schema(&connection, version).map_err(unusable)? {
-        return Err(BackupError::Library(format!(
-            "the snapshot does not hold the tables of schema version {version}"
-        )));
     }
     Ok(u32::try_from(version).expect("a version from 1 up is positive"))
 }
@@ -639,7 +813,15 @@ fn settle(path: &Path) {
     ) else {
         return;
     };
-    // Reading rolls a hot journal back; the checkpoint empties a WAL.
+    // A file set aside may be anything. Its schema objects get no authority
+    // before the read that rolls a hot journal back, or the checkpoint that
+    // empties a WAL.
+    if connection
+        .execute_batch("PRAGMA trusted_schema = OFF;")
+        .is_err()
+    {
+        return;
+    }
     let _ = connection
         .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
         .and_then(|()| connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
@@ -752,15 +934,35 @@ impl Swaps {
     /// first. Returns the error to report: `error`, or
     /// [`BackupError::NotPutBack`] when files could not go back.
     fn undo(self, error: BackupError) -> BackupError {
-        for placed in self.placed.iter().rev() {
-            let _ = fs::remove_file(placed);
+        let mut stuck = Vec::new();
+        for placed in self.placed.into_iter().rev() {
+            match remove_placed(&placed) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => stuck.push(placed),
+            }
         }
-        let left: Vec<_> = self
+        // A path `put_back` restores had a file set aside from it. The new
+        // file placed there is gone once that file is back, even when it
+        // could not be removed first.
+        let covered: BTreeSet<_> = self
+            .aside
+            .iter()
+            .flat_map(|set| set.moved.iter().map(|(path, _)| path.clone()))
+            .collect();
+        let mut left: Vec<_> = self
             .aside
             .into_iter()
             .rev()
             .flat_map(SetAside::undo)
             .collect();
+        let still_out: BTreeSet<_> = left.iter().map(|(belongs, _)| belongs.clone()).collect();
+        for placed in stuck {
+            let restored = covered.contains(&placed) && !still_out.contains(&placed);
+            if !restored {
+                left.push((placed.clone(), placed));
+            }
+        }
         if left.is_empty() {
             error
         } else {
@@ -770,6 +972,18 @@ impl Swaps {
             }
         }
     }
+}
+
+/// Removes a file a restore placed. A unit test can make it fail.
+fn remove_placed(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::PLACED_REMOVAL_FAILS.with(|fails| fails.get()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the placed file could not be removed",
+        ));
+    }
+    fs::remove_file(path)
 }
 
 impl SetAside {

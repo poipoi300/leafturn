@@ -338,10 +338,15 @@ the manifest and the archive list the same members, none twice, each
 settings file the profile has, so no member can land outside the profile;
 that no schema is newer than this build reads or unknown to it; that every
 member has the size and SHA-256 the manifest gives and stays within its
-limit (1 MiB for the manifest, 16 MiB for a settings file, 64 GiB for the
-library); and that the snapshot is a sound Leafturn library of the schema
+limit (1 MiB for the manifest, 16 MiB for one settings file, 64 GiB for the
+library, and for the settings files together at most 256 files and 64 MiB
+uncompressed); and that the snapshot is a sound Leafturn library of the schema
 version the manifest gives, whose tables, indexes and triggers are exactly
-those the migrations to that version make. A snapshot in WAL mode is marked
+those the migrations to that version make. That comparison is made before
+SQLite's `quick_check`, on a connection with `trusted_schema` off, so a
+schema object the migrations did not create is never evaluated. The snapshot's
+schema version is read from the copy after the backup API finishes it. A
+snapshot in WAL mode is marked
 for a rollback journal before it is opened, as the archive holds no WAL
 file, so checking it leaves no `-wal` or `-shm` file. Each member is staged
 beside the file it replaces. Before the swap sets a library aside, SQLite

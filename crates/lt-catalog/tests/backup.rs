@@ -886,6 +886,224 @@ fn a_snapshot_without_the_tables_of_its_schema_version_is_refused() {
 }
 
 #[test]
+fn a_foreign_check_is_rejected_before_quick_check_evaluates_it() {
+    let profile = Profile::new();
+    let (backup, _) = export(&profile);
+    let scratch = tempfile::tempdir().unwrap();
+    let library = scratch.path().join("library.sqlite");
+    fs::copy(profile.library(), &library).unwrap();
+    let connection = rusqlite::Connection::open(&library).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE leafturn_probe (id INTEGER);
+             INSERT INTO leafturn_probe (id) VALUES (1);
+             PRAGMA writable_schema = ON;",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE sqlite_schema SET sql = ?1 WHERE name = 'leafturn_probe'",
+            ["CREATE TABLE leafturn_probe (id INTEGER, CHECK (id = 2))"],
+        )
+        .unwrap();
+    connection
+        .execute_batch("PRAGMA writable_schema = OFF;")
+        .unwrap();
+    drop(connection);
+
+    let probed = rusqlite::Connection::open(&library).unwrap();
+    probed
+        .execute_batch("PRAGMA trusted_schema = OFF;")
+        .unwrap();
+    let verdict: String = probed
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .unwrap();
+    assert!(
+        verdict.contains("CHECK constraint failed"),
+        "quick_check would evaluate the foreign check, but reported {verdict:?}"
+    );
+    drop(probed);
+
+    let archive = with_library(
+        &backup,
+        "foreign-check",
+        &fs::read(&library).unwrap(),
+        SCHEMA_VERSION,
+    );
+    let before = untouched(&profile);
+    let error = inspect_backup(&archive, &supported()).unwrap_err();
+    let BackupError::Library(detail) = error else {
+        panic!("{error:?}");
+    };
+    assert!(detail.contains("does not hold the tables"), "{detail}");
+    assert!(
+        !detail.contains("CHECK constraint failed"),
+        "the foreign check was evaluated: {detail}"
+    );
+    assert!(matches!(
+        restore(&profile, &archive),
+        Err(BackupError::Library(detail)) if detail.contains("does not hold the tables")
+    ));
+    assert_eq!(untouched(&profile), before);
+}
+
+#[test]
+fn too_many_or_too_large_settings_are_refused() {
+    let profile = Profile::new();
+    let (backup, _) = export(&profile);
+    let before = untouched(&profile);
+    let same = |_: &str, _: &mut Vec<u8>| {};
+    let excessive = tampered(
+        &backup,
+        "too many settings",
+        |manifest| {
+            let member = manifest["members"][1].clone();
+            for index in 0..255 {
+                let mut extra = member.clone();
+                extra["name"] = format!("settings/extra{index}.toml").into();
+                extra["size"] = 1.into();
+                manifest["members"].as_array_mut().unwrap().push(extra);
+            }
+        },
+        same,
+    );
+    let oversized = tampered(
+        &backup,
+        "oversized settings",
+        |manifest| {
+            for index in 0..5 {
+                let mut extra = manifest["members"][1].clone();
+                extra["name"] = format!("settings/bulk{index}.toml").into();
+                extra["size"] = (15_u64 << 20).into();
+                manifest["members"].as_array_mut().unwrap().push(extra);
+            }
+        },
+        same,
+    );
+    for archive in [&excessive, &oversized] {
+        let error = inspect_backup(archive, &supported()).unwrap_err();
+        assert!(
+            matches!(error, BackupError::TooLarge(ref name) if name == "settings"),
+            "{error:?}"
+        );
+        assert!(matches!(
+            restore(&profile, archive),
+            Err(BackupError::TooLarge(name)) if name == "settings"
+        ));
+    }
+    assert_eq!(untouched(&profile), before);
+
+    let names: Vec<String> = (0..257).map(|index| format!("s{index}.toml")).collect();
+    let paths: Vec<PathBuf> = names
+        .iter()
+        .map(|name| {
+            let path = profile.path(name);
+            fs::write(&path, "x").unwrap();
+            path
+        })
+        .collect();
+    let listed: Vec<(&str, &Path)> = names
+        .iter()
+        .zip(&paths)
+        .map(|(name, path)| (name.as_str(), path.as_path()))
+        .collect();
+    let library = profile.library();
+    let exported = export_backup(
+        &ProfileFiles {
+            library: &library,
+            settings: &listed,
+        },
+        &supported(),
+        &profile.path("many.zip"),
+        Timestamp(1),
+    );
+    assert!(
+        matches!(exported, Err(BackupError::TooLarge(ref name)) if name == "settings"),
+        "{exported:?}"
+    );
+    assert!(!profile.path("many.zip").exists());
+
+    let bulky = profile.path("bulky.toml");
+    fs::File::create(&bulky)
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    let exported = export_backup(
+        &ProfileFiles {
+            library: &library,
+            settings: &[("bulky.toml", bulky.as_path())],
+        },
+        &supported(),
+        &profile.path("bulky.zip"),
+        Timestamp(1),
+    );
+    assert!(
+        matches!(exported, Err(BackupError::TooLarge(ref name)) if name == "settings"),
+        "{exported:?}"
+    );
+    assert!(!profile.path("bulky.zip").exists());
+}
+
+#[test]
+fn duplicate_settings_names_and_paths_are_refused() {
+    let profile = Profile::new();
+    let library = profile.library();
+    let settings = profile.path("settings.toml");
+    let keymap = profile.path("keymap.toml");
+    let before = untouched(&profile);
+    let (backup, _) = export(&profile);
+    let cases: Vec<(&str, Vec<(&str, &Path)>)> = vec![
+        (
+            "the same name twice",
+            vec![
+                ("settings.toml", settings.as_path()),
+                ("settings.toml", keymap.as_path()),
+            ],
+        ),
+        (
+            "two names for one path",
+            vec![
+                ("settings.toml", settings.as_path()),
+                ("keymap.toml", settings.as_path()),
+            ],
+        ),
+        (
+            "a settings file at the library path",
+            vec![("settings.toml", library.as_path())],
+        ),
+    ];
+    for (what, listed) in cases {
+        let exported = export_backup(
+            &ProfileFiles {
+                library: &library,
+                settings: &listed,
+            },
+            &supported(),
+            &profile.path("dup.zip"),
+            Timestamp(1),
+        );
+        assert!(
+            matches!(exported, Err(BackupError::SettingsName(_))),
+            "{what}: {exported:?}"
+        );
+        let restored = restore_backup(
+            &backup,
+            &ProfileFiles {
+                library: &library,
+                settings: &listed,
+            },
+            &supported(),
+        );
+        assert!(
+            matches!(restored, Err(BackupError::SettingsName(_))),
+            "{what}: {restored:?}"
+        );
+        assert!(!profile.path("dup.zip").exists(), "{what}");
+    }
+    assert_eq!(untouched(&profile), before);
+}
+
+#[test]
 fn a_snapshot_in_wal_mode_is_checked_and_restored_without_wal_files() {
     // The write and read format versions of a database in WAL mode, and a
     // header that asks for WAL only to read, which SQLite honours as well.
