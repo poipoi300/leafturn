@@ -74,6 +74,11 @@ pub trait Backend: Send {
     /// holding it all.
     fn streams(&self) -> bool;
 
+    /// The longest page edge in pixels the backend can render in one window.
+    fn max_edge(&self) -> u32 {
+        u32::MAX
+    }
+
     /// Opens a document, taking ownership of the source.
     ///
     /// # Errors

@@ -20,11 +20,13 @@ The contract additions are in [RFC 0160](rfcs/0160-document-provider-extensions.
 
 ## Choosing a backend
 
-`PdfProvider::default()` reads `LT_PDF_BACKEND` (`auto`, `pdfium`, `hayro`) and
+`PdfProvider::from_environment()` reads `LT_PDF_BACKEND` (`auto`, `pdfium`, `hayro`) and
 `LT_PDFIUM_LIBRARY`. `auto`, the default, uses PDFium when its library loads
-and hayro otherwise, so a PDF book opens on any machine. A host passes the
-variables through `WorkerSpec::env`. The library is looked for at the given
-path, beside the worker executable, then on the system search path. The
+and hayro otherwise, so a PDF book opens on any machine. `pdfium` insists: a
+library that does not load stops the worker at startup instead of quietly
+rendering with hayro. A host passes the variables through `WorkerSpec::env`.
+`LT_PDFIUM_LIBRARY` names the one library to try; without it the worker looks
+beside its executable, then on the system search path. The
 provider version string names the backend, for example `0.1.0 (pdfium)`.
 
 PDFium is bound when the provider is built, **before** the worker confines

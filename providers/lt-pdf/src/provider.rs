@@ -88,7 +88,8 @@ impl PdfProvider {
 
     /// A provider over an explicit backend.
     #[must_use]
-    pub fn with_backend(config: PdfConfig, backend: Box<dyn Backend>) -> Self {
+    pub fn with_backend(mut config: PdfConfig, backend: Box<dyn Backend>) -> Self {
+        config.max_edge = config.max_edge.min(backend.max_edge());
         let info = ProviderInfo {
             id: PROVIDER_ID.into(),
             version: format!("{} ({})", env!("CARGO_PKG_VERSION"), backend.name()),
@@ -109,23 +110,30 @@ impl PdfProvider {
     }
 }
 
-impl Default for PdfProvider {
-    /// The environment's backend choice, falling back to hayro when a
-    /// requested PDFium does not load.
-    fn default() -> Self {
-        let config = PdfConfig {
+impl PdfProvider {
+    /// The provider the environment asks for: `LT_PDF_BACKEND` and
+    /// `LT_PDFIUM_LIBRARY` as [`BackendChoice::from_environment`] reads them.
+    /// The pure-Rust fallback of `auto` is the only fallback: a forced
+    /// `pdfium` that does not load is an error, so a host that asked for
+    /// PDFium never silently gets another renderer.
+    ///
+    /// # Errors
+    ///
+    /// As [`PdfProvider::new`].
+    pub fn from_environment() -> Result<Self, ProviderError> {
+        Self::new(PdfConfig {
             backend: BackendChoice::from_environment(),
             ..PdfConfig::default()
-        };
-        Self::new(config).unwrap_or_else(|_| {
-            Self::with_backend(
-                PdfConfig {
-                    backend: BackendChoice::Hayro,
-                    ..PdfConfig::default()
-                },
-                Box::new(HayroBackend),
-            )
         })
+    }
+}
+
+impl Default for PdfProvider {
+    /// `auto`: PDFium when its library loads beside the executable or on the
+    /// system path, otherwise hayro.
+    fn default() -> Self {
+        Self::new(PdfConfig::default())
+            .unwrap_or_else(|_| Self::with_backend(PdfConfig::default(), Box::new(HayroBackend)))
     }
 }
 
@@ -162,6 +170,32 @@ impl FormatProvider for PdfProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hayro_windows_never_pass_its_u16_limit() {
+        let config = PdfConfig {
+            max_edge: 1 << 20,
+            backend: BackendChoice::Hayro,
+            ..PdfConfig::default()
+        };
+        let provider = PdfProvider::new(config).unwrap();
+        assert_eq!(provider.config.max_edge, u32::from(u16::MAX));
+        assert!(PdfProvider::default().config.max_edge >= 32_768);
+    }
+
+    #[test]
+    fn a_forced_pdfium_that_will_not_load_is_an_error() {
+        let config = PdfConfig {
+            backend: BackendChoice::Pdfium {
+                library: Some("/nonexistent/libpdfium.so".into()),
+            },
+            ..PdfConfig::default()
+        };
+        assert!(matches!(
+            PdfProvider::new(config),
+            Err(ProviderError::DependencyMissing(_))
+        ));
+    }
 
     #[test]
     fn headers_score_by_position_and_need_a_version_digit() {

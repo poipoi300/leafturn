@@ -39,6 +39,11 @@ impl Backend for HayroBackend {
         false
     }
 
+    /// hayro sizes its render window in `u16`.
+    fn max_edge(&self) -> u32 {
+        u32::from(u16::MAX)
+    }
+
     fn open(
         &self,
         source: Box<dyn ByteSource>,

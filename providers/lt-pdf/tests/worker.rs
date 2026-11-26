@@ -429,14 +429,12 @@ fn a_missing_pdfium_library_leaves_a_working_pure_rust_worker() {
 }
 
 #[test]
-fn a_forced_pdfium_that_is_missing_still_serves_through_the_fallback() {
-    // `PdfProvider::default` falls back rather than leave the worker unable to
-    // start; the version string tells the host which backend it got.
-    let remote = worker(&[
+fn a_forced_pdfium_that_is_missing_stops_the_worker_instead_of_falling_back() {
+    let started = WorkerProvider::start(spec(&[
         ("LT_PDF_BACKEND", "pdfium"),
         ("LT_PDFIUM_LIBRARY", "/nonexistent/libpdfium.so"),
-    ]);
-    assert!(remote.info().version.ends_with("(hayro)"));
+    ]));
+    assert!(started.is_err(), "the worker must not serve with hayro");
 }
 
 #[test]
