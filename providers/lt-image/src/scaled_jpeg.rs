@@ -19,20 +19,27 @@ pub(super) const METADATA_WORKSPACE: u64 = 128 << 10;
 const MAX_METADATA_SEGMENTS: u16 = 256;
 
 #[derive(Clone, Copy)]
-pub(super) struct ScaledJpeg(ImageInfo);
+pub(super) struct ScaledJpeg {
+    info: ImageInfo,
+    /// The first scan carries every component, so the full decoder emits
+    /// pixels per MCU row instead of buffering the image's coefficients.
+    interleaved: bool,
+}
 
 impl ScaledJpeg {
     pub(super) fn probe(source: &dyn ByteSource, dimensions: (u32, u32)) -> Option<Self> {
         let encoded = checked_input(source).ok()?;
         let mut decoder = decoder(&encoded, Scale::ONE_EIGHTH, MAX_WORKSPACE);
         let info = decoder.read_info().ok()?;
-        (dimensions == (u32::from(info.width), u32::from(info.height))).then_some(Self(info))
+        let interleaved = first_scan_components(&encoded) == Some(info.num_components);
+        (dimensions == (u32::from(info.width), u32::from(info.height)))
+            .then_some(Self { info, interleaved })
     }
 
     pub(super) fn supports_scaled(self) -> bool {
-        matches!(self.0.pixel_format(), JpegPixels::L8 | JpegPixels::Rgb8)
+        matches!(self.info.pixel_format(), JpegPixels::L8 | JpegPixels::Rgb8)
             && matches!(
-                self.0.process,
+                self.info.process,
                 CodingProcess::Baseline
                     | CodingProcess::ExtendedSequential
                     | CodingProcess::Progressive
@@ -40,11 +47,11 @@ impl ScaledJpeg {
     }
 
     pub(super) fn is_progressive(self) -> bool {
-        self.0.process == CodingProcess::Progressive
+        self.info.process == CodingProcess::Progressive
     }
 
     fn scale(self, edge: u32) -> Scale {
-        let long = u32::from(self.0.width.max(self.0.height));
+        let long = u32::from(self.info.width.max(self.info.height));
         let edge = edge.clamp(1, long);
         [
             Scale::ONE_EIGHTH,
@@ -60,10 +67,10 @@ impl ScaledJpeg {
     pub(super) fn working_set(self, edge: u32) -> u64 {
         // Each plane holds u16 samples at the scaled size, followed by a
         // packed u8 RGB/L8 output. Progressive scans retain native coefficients.
-        let (w, h) = (u32::from(self.0.width), u32::from(self.0.height));
+        let (w, h) = (u32::from(self.info.width), u32::from(self.info.height));
         let padded = (u64::from(w) + 31) * (u64::from(h) + 31);
         let scale = u64::from(self.scale(edge).numerator());
-        let channels = u64::from(self.0.num_components);
+        let channels = u64::from(self.info.num_components);
         let scaled = padded * scale * scale / 64;
         3 * scaled * channels
             + (1 << 20)
@@ -75,17 +82,32 @@ impl ScaledJpeg {
     }
 
     fn coefficient_bytes(self) -> u64 {
-        let (hmax, vmax) = self.0.subsampling;
-        let cols = u64::from(self.0.width).div_ceil(8 * u64::from(hmax));
-        let rows = u64::from(self.0.height).div_ceil(8 * u64::from(vmax));
+        // The decoder stores each MCU-padded block as 64 i32 coefficients.
+        self.blocks() * 64 * 4
+    }
+
+    /// Coefficients the native decoder keeps for the whole image: every
+    /// block of a progressive frame, or of a sequential one whose first scan
+    /// lacks a component, as 64 i16 values until the last scan arrives.
+    pub(super) fn full_coefficient_bytes(self) -> u64 {
+        if self.interleaved && !self.is_progressive() {
+            return 0;
+        }
+        self.blocks() * 64 * 2
+    }
+
+    /// MCU-padded 8×8 blocks across all components.
+    fn blocks(self) -> u64 {
+        let (hmax, vmax) = self.info.subsampling;
+        let cols = u64::from(self.info.width).div_ceil(8 * u64::from(hmax));
+        let rows = u64::from(self.info.height).div_ceil(8 * u64::from(vmax));
         let blocks = self
-            .0
+            .info
             .components()
             .iter()
             .map(|c| u64::from(c.h) * u64::from(c.v))
             .sum::<u64>();
-        // The decoder stores each MCU-padded block as 64 i32 coefficients.
-        cols * rows * blocks * 64 * 4
+        cols * rows * blocks
     }
 
     pub(super) fn decode(
@@ -104,10 +126,13 @@ impl ScaledJpeg {
         let mut decoder = decoder(&encoded, self.scale(edge), self.working_set(edge));
         let info = decoder.read_info().map_err(error)?;
         let size = (u32::from(info.width), u32::from(info.height));
-        check_dimensions(size, (u32::from(self.0.width), u32::from(self.0.height)))?;
-        if self.0.process != info.process
-            || self.0.components() != info.components()
-            || self.0.pixel_format() != info.pixel_format()
+        check_dimensions(
+            size,
+            (u32::from(self.info.width), u32::from(self.info.height)),
+        )?;
+        if self.info.process != info.process
+            || self.info.components() != info.components()
+            || self.info.pixel_format() != info.pixel_format()
         {
             return Err(ProviderError::Corrupt(
                 "JPEG coding changed after open".into(),
@@ -200,6 +225,22 @@ fn checked_input(source: &dyn ByteSource) -> Result<Vec<u8>, ProviderError> {
     Ok(encoded)
 }
 
+/// Components in the first scan, from the marker segments that precede it.
+fn first_scan_components(encoded: &[u8]) -> Option<u8> {
+    let mut at = 2;
+    loop {
+        match *encoded.get(at..at + 5)? {
+            // Fill bytes may pad any marker.
+            [0xff, 0xff, ..] => at += 1,
+            [0xff, 0xda, _, _, count] => return Some(count),
+            [0xff, marker, high, low, _] if !matches!(marker, 0 | 1 | 0xd0..=0xd9) => {
+                at += 2 + usize::from(u16::from_be_bytes([high, low]));
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn decoder(encoded: &[u8], scale: Scale, workspace: u64) -> Decoder<&[u8]> {
     Decoder::with_options(
         encoded,
@@ -222,5 +263,29 @@ fn error(cause: JpegError) -> ProviderError {
         JpegError::UnexpectedEof { .. } => ProviderError::Truncated,
         JpegError::LimitExceeded(_) => ProviderError::LimitExceeded(Limit::Memory),
         other => ProviderError::Corrupt(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_scan_components;
+
+    #[test]
+    fn the_first_scan_header_names_its_components() {
+        // SOI, a COM segment, a fill byte and SOS with three components.
+        let interleaved = [
+            0xff, 0xd8, 0xff, 0xfe, 0, 3, b'x', 0xff, 0xff, 0xda, 0, 12, 3,
+        ];
+        assert_eq!(first_scan_components(&interleaved), Some(3));
+        let single = [0xff, 0xd8, 0xff, 0xda, 0, 8, 1];
+        assert_eq!(first_scan_components(&single), Some(1));
+        // A restart marker before any scan, a missing marker and truncation.
+        for malformed in [
+            &[0xff, 0xd8, 0xff, 0xd0, 0, 8, 1][..],
+            &[0xff, 0xd8, 0, 0xda, 0, 8, 1],
+            &[0xff, 0xd8, 0xff, 0xfe, 0, 9, 0, 0, 0],
+        ] {
+            assert_eq!(first_scan_components(malformed), None);
+        }
     }
 }
