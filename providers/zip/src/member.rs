@@ -158,9 +158,8 @@ impl ZipIndex {
         };
         let body = match location.method {
             Method::Stored => Body::Stored(cursor),
-            Method::Deflate => Body::Deflate(DeflateDecoder::new(BufReader::with_capacity(
-                buffer,
-                TagSource(cursor),
+            Method::Deflate => Body::Deflate(Box::new(DeflateDecoder::new(
+                BufReader::with_capacity(buffer, TagSource(cursor)),
             ))),
         };
         Ok(MemberReader {
@@ -174,9 +173,13 @@ impl ZipIndex {
     }
 }
 
+type Compressed<'s, S> = DeflateDecoder<BufReader<TagSource<ReadAtCursor<Window<&'s S>>>>>;
+
 enum Body<'s, S: ?Sized> {
     Stored(ReadAtCursor<Window<&'s S>>),
-    Deflate(DeflateDecoder<BufReader<TagSource<ReadAtCursor<Window<&'s S>>>>>),
+    // Boxed: with flate2's zlib-rs backend, which the PDF provider's hayro
+    // enables for the whole workspace, the decoder is a few hundred bytes.
+    Deflate(Box<Compressed<'s, S>>),
 }
 
 /// Marks an error as coming from the byte source, not from the decoder above it.
