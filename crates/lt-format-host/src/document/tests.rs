@@ -425,6 +425,31 @@ fn a_file_no_document_provider_claims_does_not_open() {
 }
 
 #[test]
+fn a_provider_may_not_size_the_page_table_with_a_lie() {
+    let (script, _) = pages(MAX_PAGES + 1, Vec::new());
+    let mut provider = PagesProvider::new(script);
+    let opened = Document::open(
+        &mut provider,
+        Box::new(MemorySource(b"%PDF-1.7".to_vec().into())),
+        options(),
+    );
+    assert_eq!(
+        opened.err(),
+        Some(ProviderError::LimitExceeded(Limit::Entries))
+    );
+    let (script, _) = pages(MAX_PAGES, Vec::new());
+    let mut provider = PagesProvider::new(script);
+    assert!(
+        Document::open(
+            &mut provider,
+            Box::new(MemorySource(b"%PDF-1.7".to_vec().into())),
+            options(),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn sessions_without_pages_are_not_documents() {
     let (script, _) = pages(0, Vec::new());
     let mut provider = PagesProvider::new(script);

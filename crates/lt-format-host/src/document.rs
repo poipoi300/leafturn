@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use lt_core::page_order::{PageGeneration, PageHandle, PageListing, PageOrder};
 use lt_format_api::{
-    ByteSource, DecodeRequest, DecodeTarget, Description, FormatProvider, Frame, FrameBuf,
+    ByteSource, DecodeRequest, DecodeTarget, Description, FormatProvider, Frame, FrameBuf, Limit,
     MAX_OUTLINE_PAGE, MediaClass, OutlineEntry, OutputContract, PageGeometry, PageView,
     ProviderError, ReadError, Region, Session,
 };
@@ -31,6 +31,9 @@ pub const MAXIMUM_SIZE: (u32, u32) = (4096, 4096);
 
 /// The most bookmarks a book keeps, however many the file declares.
 pub const MAX_BOOKMARKS: usize = 50_000;
+
+/// The most pages a book accepts from a provider, however many it declares.
+pub const MAX_PAGES: u32 = 1 << 20;
 
 const FRAME_BYTES: u64 = 256 << 20;
 
@@ -178,6 +181,11 @@ impl Document {
         let description = session.describe()?.checked()?;
         if description.page_count == 0 {
             return Err(ProviderError::Unsupported);
+        }
+        // The count comes from a provider that may be a plugin; the page table
+        // is sized from it.
+        if description.page_count > MAX_PAGES {
+            return Err(ProviderError::LimitExceeded(Limit::Entries));
         }
         Ok(Self {
             session,
