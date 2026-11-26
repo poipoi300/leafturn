@@ -6,6 +6,7 @@ pub mod import;
 pub mod ledger;
 pub mod linux;
 pub mod oracle;
+pub mod repro;
 
 use std::fs;
 use std::io::Write;
@@ -28,6 +29,8 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- linux-verify <release dir> --fingerprint <fpr> [--gpg-home <dir>] [--install <empty prefix>]
        cargo run -p xtask -- linux-notices <output file>
        cargo run -p xtask -- linux-flatpak-sources
+       cargo run -p xtask -- repro-check [--rev <git rev>] [--work-dir <dir>] [--jobs <n>] [--bin <name>]... [--keep] [--rustc-wrapper <path>]
+       cargo run -p xtask -- repro-env [--target-dir <dir>] [--epoch <seconds>]
 
   ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
   ledger check      regenerate in memory and fail if the checked-in files differ
@@ -41,6 +44,8 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   linux-verify      check a Linux release's signatures, checksums and members, optionally installing it
   linux-notices     write the third-party notices for the shipped programs
   linux-flatpak-sources  write the offline crate sources flatpak-builder needs from Cargo.lock
+  repro-check       build the release binaries from two clean checkouts of different path lengths and compare their bytes
+  repro-env         print the variables a reproducible release build runs under, as NAME=value lines
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
 
@@ -79,6 +84,9 @@ pub enum TaskError {
     /// An oracle task failed.
     #[error(transparent)]
     Oracle(#[from] oracle::Error),
+    /// A reproducible-build task failed.
+    #[error(transparent)]
+    Repro(#[from] repro::Error),
     /// A Linux release task failed.
     #[error(transparent)]
     Linux(#[from] linux::Error),
@@ -148,6 +156,11 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
         && task == "import-dry-run"
     {
         return Ok(import::run(rest, out)?);
+    }
+    if let Some((task, rest)) = args.split_first()
+        && matches!(task.as_str(), "repro-check" | "repro-env")
+    {
+        return Ok(repro::run(task, rest, root, out)?);
     }
     if let Some((task, rest)) = args.split_first()
         && task.starts_with("linux-")
