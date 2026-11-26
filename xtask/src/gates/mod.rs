@@ -78,6 +78,8 @@ pub struct Report {
     pub bookmarks_after: Vec<Member>,
     /// History is unchanged and every bookmark that existed still exists.
     pub preserved: bool,
+    /// Book id `Catalog::find_native` returned for the seeded path.
+    pub resolved_book: i64,
 }
 
 /// One row's identity and time, read before the catalog is involved.
@@ -138,9 +140,7 @@ fn snapshot(path: &Path) -> Result<Snapshot, Error> {
 /// The catalog's v2 migration is what adds the bookmark table. The row values
 /// are the fixture the Python gate seeds too: history access `50`.
 pub fn seed_v1(library: &Path, book: &Path) -> Result<(), Error> {
-    if !book.is_absolute() {
-        return Err(Error::RelativeBook(book.display().to_string()));
-    }
+    let mapped = mapped_path(book)?;
     if let Some(parent) = library
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -149,7 +149,6 @@ pub fn seed_v1(library: &Path, book: &Path) -> Result<(), Error> {
     }
     let connection = Connection::open(library)?;
     connection.execute_batch(V1_SQL)?;
-    let mapped = serde_json::to_string(book.as_os_str())?;
     connection.execute(
         "INSERT INTO book (resolution, mapped_path) VALUES ('native', ?1)",
         [mapped],
@@ -164,6 +163,14 @@ pub fn seed_v1(library: &Path, book: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+fn mapped_path(book: &Path) -> Result<String, Error> {
+    if !book.is_absolute() {
+        return Err(Error::RelativeBook(book.display().to_string()));
+    }
+    let normalized: PathBuf = book.components().collect();
+    Ok(serde_json::to_string(normalized.as_os_str())?)
+}
+
 fn preserved(before: &Snapshot, after: &Snapshot) -> bool {
     before.history == after.history
         && !after.bookmarks.is_empty()
@@ -175,7 +182,7 @@ fn preserved(before: &Snapshot, after: &Snapshot) -> bool {
 /// A v1 file gains one bookmark on its history book. A file that already has
 /// bookmarks keeps their original times. The catalog then opens the file a
 /// second time, which is the upgraded package rereading the same library.
-pub fn upgrade_library(library: &Path) -> Result<Report, Error> {
+pub fn upgrade_library(library: &Path, book: &Path) -> Result<Report, Error> {
     let before = snapshot(library)?;
     if before.history.is_empty() {
         // A foreign file fails here. An empty Leafturn library migrates and is
@@ -191,9 +198,23 @@ pub fn upgrade_library(library: &Path) -> Result<Report, Error> {
         }
     }
     // The second open is the upgraded build reading what the first one wrote.
-    {
-        let _reopened = Catalog::open(library)?;
-    }
+    // The native path key has to resolve to the history book, not merely share
+    // a row id by coincidence.
+    let resolved_book = {
+        let catalog = Catalog::open(library)?;
+        let resolved = catalog.find_native(book)?.ok_or_else(|| {
+            Error::NotPreserved(format!("catalog did not resolve {}", book.display()))
+        })?;
+        let history_book = catalog.history()?[0].book;
+        if resolved != history_book {
+            return Err(Error::NotPreserved(format!(
+                "resolved book {} is not history book {}",
+                resolved.get(),
+                history_book.get()
+            )));
+        }
+        resolved.get()
+    };
     let after = snapshot(library)?;
     Ok(Report {
         schema_before: before.version,
@@ -203,6 +224,7 @@ pub fn upgrade_library(library: &Path) -> Result<Report, Error> {
         history_after: after.history,
         bookmarks_before: before.bookmarks,
         bookmarks_after: after.bookmarks,
+        resolved_book,
     })
 }
 
@@ -238,7 +260,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), Error> {
     if !library.exists() {
         seed_v1(&library, &book)?;
     }
-    let report = upgrade_library(&library)?;
+    let report = upgrade_library(&library, &book)?;
     require_preserved(&report)?;
     writeln!(out, "{}", serde_json::to_string(&report)?).map_err(io(Path::new("<output>")))?;
     Ok(())
@@ -274,7 +296,7 @@ mod tests {
     fn a_v1_library_keeps_history_and_gains_a_bookmark_that_survives_reopen() {
         let (dir, library, book) = scratch("library.sqlite");
         seed_v1(&library, &book).unwrap();
-        let report = upgrade_library(&library).unwrap();
+        let report = upgrade_library(&library, &book).unwrap();
         assert!(report.preserved, "{report:?}");
         assert_eq!(report.schema_before, 1);
         assert_eq!(report.schema_after, 2);
@@ -294,6 +316,7 @@ mod tests {
             }]
         );
         assert!(dir.path().join("library.sqlite.v1.previous").is_file());
+        assert_eq!(report.resolved_book, 1);
         require_preserved(&report).unwrap();
     }
 
@@ -301,8 +324,8 @@ mod tests {
     fn an_existing_bookmark_keeps_its_time_across_a_second_open() {
         let (dir, library, book) = scratch("current.sqlite");
         seed_v1(&library, &book).unwrap();
-        upgrade_library(&library).unwrap();
-        let again = upgrade_library(&library).unwrap();
+        upgrade_library(&library, &book).unwrap();
+        let again = upgrade_library(&library, &book).unwrap();
         assert!(again.preserved, "{again:?}");
         assert_eq!(again.schema_before, 2);
         assert_eq!(again.bookmarks_before, again.bookmarks_after);
@@ -322,7 +345,7 @@ mod tests {
         let connection = Connection::open(&library).unwrap();
         connection.execute("DELETE FROM history", []).unwrap();
         drop(connection);
-        let error = upgrade_library(&library).unwrap_err();
+        let error = upgrade_library(&library, &book).unwrap_err();
         assert!(error.to_string().contains("no history"), "{error}");
     }
 
@@ -335,7 +358,7 @@ mod tests {
             .execute_batch("CREATE TABLE notes (id INTEGER);")
             .unwrap();
         drop(connection);
-        let error = upgrade_library(&library).unwrap_err();
+        let error = upgrade_library(&library, Path::new("/unused.cbz")).unwrap_err();
         assert!(
             error.to_string().contains("not a Leafturn library"),
             "{error}"
@@ -349,6 +372,7 @@ mod tests {
             bookmarks_before: Vec::new(),
             bookmarks_after: Vec::new(),
             preserved: false,
+            resolved_book: 0,
         };
         assert!(!preserved(
             &Snapshot {
@@ -449,6 +473,44 @@ mod tests {
             String::from_utf8(out)
                 .unwrap()
                 .contains("\"preserved\":true")
+        );
+    }
+
+    #[test]
+    fn a_dotdot_book_resolves_and_a_rewritten_key_does_not() {
+        let (dir, library, book) = scratch("resolved.sqlite");
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let via = nested.join("..").join(book.file_name().unwrap());
+        seed_v1(&library, &via).unwrap();
+        let report = upgrade_library(&library, &via).unwrap();
+        assert_eq!(report.resolved_book, report.history_after[0].book_id);
+
+        let (dir, library, book) = scratch("missing.sqlite");
+        seed_v1(&library, &book).unwrap();
+        let missing = upgrade_library(&library, &dir.path().join("other.cbz")).unwrap_err();
+        assert!(missing.to_string().contains("did not resolve"), "{missing}");
+
+        let (dir, library, book) = scratch("swapped.sqlite");
+        seed_v1(&library, &book).unwrap();
+        let other = dir.path().join("other.cbz");
+        let key = serde_json::to_string(other.as_os_str()).unwrap();
+        let connection = Connection::open(&library).unwrap();
+        connection
+            .execute(
+                "INSERT INTO book (resolution, mapped_path) VALUES ('native', ?1)",
+                [key],
+            )
+            .unwrap();
+        let other_id = connection.last_insert_rowid();
+        connection
+            .execute("UPDATE history SET book_id = ?1", [other_id])
+            .unwrap();
+        drop(connection);
+        let swapped = upgrade_library(&library, &book).unwrap_err();
+        assert!(
+            swapped.to_string().contains("is not history book"),
+            "{swapped}"
         );
     }
 }

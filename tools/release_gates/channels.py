@@ -7,11 +7,16 @@ from tools.release_gates import GateError
 
 @dataclass(frozen=True)
 class Step:
-    """One packaged-install step."""
+    """One packaged-install step.
+
+    `alternate` is the other package tool when one channel covers two formats,
+    such as MSI and MSIX. It is empty for the other channels.
+    """
 
     name: str
     summary: str
     commands: tuple[str, ...]
+    alternate: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -29,6 +34,11 @@ class Channel:
     offline_command: tuple[str, ...]
     upgrade: tuple[str, ...]
     uninstall: tuple[str, ...]
+    alternate_install: tuple[str, ...] = ()
+    alternate_activation: tuple[str, ...] = ()
+    alternate_offline: tuple[str, ...] = ()
+    alternate_upgrade: tuple[str, ...] = ()
+    alternate_uninstall: tuple[str, ...] = ()
 
 
 _CHANNELS = (
@@ -55,7 +65,7 @@ _CHANNELS = (
         install=("chmod", "+x", "{artifact}"),
         activation_check=("{artifact}", "--appimage-extract", "*.desktop"),
         offline_command=("unshare", "--net", "--map-root-user", "--", "{artifact}", "--help"),
-        upgrade=("install", "--replace", "{artifact}"),
+        upgrade=("install", "-D", "-m", "0755", "{artifact}", "{installed}"),
         uninstall=("rm", "-f", "{artifact}", "{desktop}"),
     ),
     Channel(
@@ -66,7 +76,11 @@ _CHANNELS = (
         activation="Launch Services UTI handler for the .app",
         offline="proxy-disabled launch",
         install=("hdiutil", "attach", "{artifact}"),
-        activation_check=("lsregister", "-dump", "{app}"),
+        activation_check=(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            "-f",
+            "{app}",
+        ),
         offline_command=("open", "--env", "ALL_PROXY=http://127.0.0.1:9", "{app}"),
         upgrade=("ditto", "{app}", "/Applications/Leafturn.app"),
         uninstall=("rm", "-rf", "/Applications/Leafturn.app"),
@@ -79,10 +93,19 @@ _CHANNELS = (
         activation="ProgID and AppX manifest handler",
         offline="proxy-disabled launch",
         install=("msiexec", "/i", "{artifact}", "/qn"),
-        activation_check=("Get-AppxPackage", "Leafturn"),
-        offline_command=("Leafturn.exe",),
+        activation_check=(
+            "reg",
+            "query",
+            r"HKCU\Software\Classes\Leafturn.Book\shell\open\command",
+        ),
+        offline_command=("Leafturn.exe", "--help"),
         upgrade=("msiexec", "/i", "{artifact}", "REINSTALL=ALL", "/qn"),
         uninstall=("msiexec", "/x", "{product}", "/qn"),
+        alternate_install=("Add-AppxPackage", "-Path", "{artifact}"),
+        alternate_activation=("Get-AppxPackage", "-Name", "Leafturn"),
+        alternate_offline=("Leafturn.exe", "--help"),
+        alternate_upgrade=("Add-AppxPackage", "-Path", "{artifact}"),
+        alternate_uninstall=("Remove-AppxPackage", "{package}"),
     ),
     Channel(
         id="windows-portable-zip",
@@ -92,7 +115,11 @@ _CHANNELS = (
         activation="per-user ProgID written beside the prefix",
         offline="proxy-disabled or network namespace",
         install=("Expand-Archive", "-Path", "{artifact}", "-DestinationPath", "{prefix}"),
-        activation_check=("Get-Item", "{prefix}\\share\\leafturn.desktop"),
+        activation_check=(
+            "reg",
+            "query",
+            r"HKCU\Software\Classes\Leafturn.Book\shell\open\command",
+        ),
         offline_command=("{prefix}\\lt-app.exe", "--help"),
         upgrade=("Expand-Archive", "-Path", "{artifact}", "-DestinationPath", "{prefix}", "-Force"),
         uninstall=("Remove-Item", "-Recurse", "-Force", "{prefix}"),
@@ -125,11 +152,26 @@ def plan(channel_id: str) -> tuple[Step, ...]:
         raise GateError(f"unknown channel {channel_id}; expected one of {known}") from error
     library = "keep the existing SQLite library (bookmarks and history)"
     return (
-        Step("cold_install", f"Cold install of {channel.title}", channel.install),
-        Step("file_manager_activation", channel.activation, channel.activation_check),
-        Step("offline_open", f"Open offline via {channel.offline}", channel.offline_command),
-        Step("upgrade_library", library, channel.upgrade),
-        Step("clean_uninstall", f"Remove {channel.package} binaries and handlers", channel.uninstall),
+        Step("cold_install", f"Cold install of {channel.title}", channel.install, channel.alternate_install),
+        Step(
+            "file_manager_activation",
+            channel.activation,
+            channel.activation_check,
+            channel.alternate_activation,
+        ),
+        Step(
+            "offline_open",
+            f"Open offline via {channel.offline}",
+            channel.offline_command,
+            channel.alternate_offline,
+        ),
+        Step("upgrade_library", library, channel.upgrade, channel.alternate_upgrade),
+        Step(
+            "clean_uninstall",
+            f"Remove {channel.package} binaries and handlers",
+            channel.uninstall,
+            channel.alternate_uninstall,
+        ),
     )
 
 

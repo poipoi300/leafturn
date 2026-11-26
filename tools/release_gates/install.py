@@ -135,6 +135,38 @@ def assert_offline(mode: str, env: Mapping[str, str], runner: Runner) -> None:
         raise GateError("network namespace could still reach 1.1.1.1:443")
 
 
+def desktop_exec(binary: Path) -> str:
+    """Quote an Exec token so spaces stay one argument."""
+
+    text = str(binary)
+    if any(character in text for character in ' \t"\\'):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return text
+
+
+def exec_token(exec_line: str) -> str:
+    """The executable token of a desktop `Exec=` line, without field codes."""
+
+    value = exec_line.removeprefix("Exec=").strip()
+    if value.startswith('"'):
+        token = []
+        escaped = False
+        for character in value[1:]:
+            if escaped:
+                token.append(character)
+                escaped = False
+                continue
+            if character == "\\":
+                escaped = True
+                continue
+            if character == '"':
+                return "".join(token)
+            token.append(character)
+        return "".join(token)
+    return value.split(" ", 1)[0]
+
+
 def write_desktop(path: Path, binary: Path) -> None:
     """Write a file-manager entry that opens books with `binary`."""
 
@@ -146,7 +178,7 @@ def write_desktop(path: Path, binary: Path) -> None:
                 "[Desktop Entry]",
                 "Type=Application",
                 "Name=Leafturn",
-                f"Exec={binary} %f",
+                f"Exec={desktop_exec(binary)} %f",
                 f"MimeType={mime}",
                 "",
             ]
@@ -156,28 +188,91 @@ def write_desktop(path: Path, binary: Path) -> None:
 
 
 def require_desktop(path: Path, binary: Path) -> None:
-    """Require a desktop entry whose Exec is `binary` and whose MIME list is set."""
+    """Require a desktop entry whose Exec token is `binary` and whose MIME list is set."""
 
     text = path.read_text(encoding="utf-8")
     exec_line = next((line for line in text.splitlines() if line.startswith("Exec=")), "")
     mime_line = next((line for line in text.splitlines() if line.startswith("MimeType=")), "")
     mime = mime_line.removeprefix("MimeType=").strip().strip(";")
-    if "Type=Application" not in text or str(binary) not in exec_line or not mime:
+    if "Type=Application" not in text or exec_token(exec_line) != str(binary) or not mime:
         raise GateError(f"{path} does not activate {binary}")
 
 
-def _reject_member(name: str) -> None:
+def host_system(platform: str | None = None) -> str:
+    """`linux`, `macos`, or `windows` for the machine running the gate."""
+
+    name = sys.platform if platform is None else platform
+    if name == "darwin":
+        return "macos"
+    if name == "win32":
+        return "windows"
+    return "linux"
+
+
+def write_activation(prefix: Path, binary: Path, system: str) -> Path:
+    """Write the file-manager handler for `system` under `prefix`."""
+
+    if system == "windows":
+        path = prefix / "Leafturn.Book.progid"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'@="{binary}" "%1"\n', encoding="utf-8")
+        return path
+    if system == "macos":
+        path = prefix / "Leafturn.app" / "Contents" / "Info.plist"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(
+                [
+                    '<?xml version="1.0" encoding="UTF-8"?>',
+                    '<plist version="1.0"><dict>',
+                    "<key>CFBundleIdentifier</key><string>app.leafturn</string>",
+                    f"<key>CFBundleExecutable</key><string>{binary}</string>",
+                    "</dict></plist>",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        return path
+    if system != "linux":
+        raise GateError(f"unknown activation system {system}")
+    path = prefix / "share" / "applications" / "leafturn.desktop"
+    write_desktop(path, binary)
+    return path
+
+
+def require_activation(path: Path, binary: Path, system: str) -> None:
+    """Fail when the handler for `system` does not name `binary`."""
+
+    if system == "linux":
+        require_desktop(path, binary)
+        return
+    text = path.read_text(encoding="utf-8")
+    if str(binary) not in text:
+        raise GateError(f"{path} does not activate {binary}")
+
+
+def _reject_member(info: zipfile.ZipInfo) -> None:
+    name = info.filename
     path = Path(name)
-    if path.is_absolute() or ".." in path.parts:
+    mode = info.external_attr >> 16
+    if (
+        "\\" in name
+        or path.is_absolute()
+        or ".." in path.parts
+        or stat.S_ISLNK(mode)
+    ):
         raise GateError(f"portable archive member escapes the prefix: {name}")
 
 
 def build_portable_zip(binary: Path, archive: Path) -> None:
-    """Zip `binary` as `lt-app` inside a portable layout."""
+    """Zip `binary` as `lt-app` or `lt-app.exe` inside a portable layout."""
 
+    if binary.name not in {"lt-app", "lt-app.exe"}:
+        raise GateError(f"portable binary must be named lt-app or lt-app.exe, got {binary.name}")
     archive.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive, "w") as zipped:
-        zipped.write(binary, "lt-app")
+        zipped.write(binary, binary.name)
 
 
 def extract_portable_zip(archive: Path, prefix: Path) -> Path:
@@ -190,10 +285,10 @@ def extract_portable_zip(archive: Path, prefix: Path) -> Path:
     prefix.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive) as zipped:
         for info in zipped.infolist():
-            _reject_member(info.filename)
+            _reject_member(info)
         zipped.extractall(prefix)
-    binary = prefix / "lt-app"
-    if not binary.is_file():
+    binary = next((prefix / name for name in ("lt-app", "lt-app.exe") if (prefix / name).is_file()), None)
+    if binary is None:
         raise GateError(f"{archive} did not contain lt-app")
     binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return binary
@@ -242,12 +337,20 @@ def run_rust_upgrade(
     library: Path,
     book: Path,
     runner: Callable[[list[str]], CommandResult] | None = None,
+    *,
+    root: Path | None = None,
 ) -> dict[str, object]:
-    """Run the catalog upgrade and parse its JSON report."""
+    """Run the catalog upgrade and parse its JSON report.
+
+    `root` is the workspace `cargo` runs in, so `--root` is not ignored.
+    """
 
     import json
 
-    run = runner if runner is not None else _cargo_runner
+    def cargo(argv: list[str]) -> CommandResult:
+        return _cargo_runner(argv, root)
+
+    run = runner if runner is not None else cargo
     result = run(rust_upgrade_command(library, book))
     if result.returncode != 0:
         raise GateError(result.stderr.strip() or "xtask gates upgrade failed")
@@ -260,8 +363,8 @@ def run_rust_upgrade(
     return report
 
 
-def _cargo_runner(argv: list[str]) -> CommandResult:
-    completed = subprocess.run(argv, capture_output=True, text=True, check=False)
+def _cargo_runner(argv: list[str], root: Path | None = None) -> CommandResult:
+    completed = subprocess.run(argv, cwd=root, capture_output=True, text=True, check=False)
     return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 
 
@@ -274,6 +377,8 @@ def verify_portable(
     upgrader: Callable[[Path, Path], Mapping[str, object]],
     runner: Runner | None = None,
     offline_mode: str | None = None,
+    system: str | None = None,
+    check_probe: bool = False,
 ) -> dict[str, object]:
     """Install a portable zip, activate it, open it offline, upgrade, and remove it.
 
@@ -285,20 +390,20 @@ def verify_portable(
 
     run = run_command if runner is None else runner
     mode = select_offline_mode() if offline_mode is None else offline_mode
+    host = host_system() if system is None else system
     work.mkdir(parents=True, exist_ok=True)
     home = work / "home"
     runtime = work / "runtime"
     archive = work / "leafturn.zip"
-    desktop = prefix / "share" / "applications" / "leafturn.desktop"
     library = prefix / "library.sqlite"
     book = work / "book.cbz"
     book.write_bytes(b"cbz")
-    report: dict[str, object] = {"offline": mode}
+    report: dict[str, object] = {"offline": mode, "system": host}
     try:
         build_portable_zip(binary, archive)
         staged = extract_portable_zip(archive, prefix)
-        write_desktop(desktop, staged)
-        require_desktop(desktop, staged)
+        activation = write_activation(prefix, staged, host)
+        require_activation(activation, staged, host)
         prepare(library, book)
         env = isolated_env(home, runtime)
         argv, env = apply_offline(mode, [str(staged), "--help"], env)
@@ -307,11 +412,23 @@ def verify_portable(
         report["help_code"] = opened.returncode
         if opened.returncode != 0:
             raise GateError(f"offline open failed: {opened.stderr}")
+        if check_probe:
+            probe_argv, probe_env = apply_offline(
+                mode,
+                [str(staged), "--probe", "nope", "--probe-out", str(work / "probe.jsonl"), str(book)],
+                dict(env),
+            )
+            probed = run(probe_argv, probe_env)
+            report["probe_code"] = probed.returncode
+            probe_text = probed.stderr + probed.stdout
+            if "unknown reader scenario" not in probe_text:
+                raise GateError(f"probe parser did not reject an unknown scenario: {probe_text}")
+            report["probe_parser"] = True
         payload = library.read_bytes()
         extract_portable_zip(archive, prefix)
         if library.read_bytes() != payload:
             raise GateError("upgrade rewrote library.sqlite")
-        require_desktop(desktop, prefix / "lt-app")
+        require_activation(activation, prefix / staged.name, host)
         upgraded = upgrader(library, book)
         report["upgrade"] = dict(upgraded)
         if not upgraded.get("preserved"):

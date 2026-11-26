@@ -26,16 +26,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Choose canary legs
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INCLUDE_FAST: ${{ inputs.include_gpui_fast }}
+        run: |
+          set -euo pipefail
+          json=$(python3 -m tools.release_gates canary-matrix)
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+
   canary:
-    if: ${{ matrix.fast == 'false' || github.event_name != 'workflow_dispatch' || inputs.include_gpui_fast }}
+    needs: prepare
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - id: kit-main
-            fast: "false"
-          - id: gpui-fast
-            fast: "true"
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -74,6 +87,23 @@ jobs:
             --kit-ref "$KIT_REF" \
             --fast "$FAST" \
             --fast-ref "$FAST_REF"
+      - name: Require the canary git sources
+        id: resolve
+        if: success()
+        run: |
+          set +e
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          meta=$?
+          if [ "$meta" -ne 0 ]; then
+            echo "code=1" >> "$GITHUB_OUTPUT"
+          else
+            python3 -m tools.release_gates canary-verify \
+              --metadata "$RUNNER_TEMP/metadata.json" \
+              --kit-ref "$KIT_REF" \
+              --fast "$FAST" \
+              --fast-ref "$FAST_REF"
+            echo "code=$?" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check the workspace against the canary
         id: check
         if: success()
@@ -109,11 +139,16 @@ jobs:
           CHECK_CODE: ${{ steps.check.outputs.code }}
           SMOKE_CODE: ${{ steps.smoke.outputs.code }}
           RESTORED_CODE: ${{ steps.restore.outputs.code }}
+          RESOLVED_CODE: ${{ steps.resolve.outputs.code }}
         run: |
           set -euo pipefail
           restored=false
           if [ "${RESTORED_CODE:-1}" = "0" ]; then
             restored=true
+          fi
+          resolved=false
+          if [ "${RESOLVED_CODE:-1}" = "0" ]; then
+            resolved=true
           fi
           python3 -m tools.release_gates canary-summary \
             --kit-ref "$KIT_REF" \
@@ -122,6 +157,7 @@ jobs:
             --check-exit "${CHECK_CODE:-1}" \
             --smoke-exit "${SMOKE_CODE:-1}" \
             --restored "$restored" \
+            --resolved "$resolved" \
             --output canary-summary.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

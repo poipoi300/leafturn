@@ -19,6 +19,30 @@ def catalog_sql(root: Path) -> Path:
     return root / "crates" / "lt-catalog" / "src" / "store"
 
 
+def native_path_key(book: Path) -> str:
+    """JSON string `lt-catalog` stores for an absolute native path.
+
+    Matches `native_path_key` in `crates/lt-catalog`: absolute, `.` and `..`
+    collapsed the way `Path::components` collects into a `PathBuf`, then
+    `serde_json::to_string` of that `OsStr` (UTF-8, not ASCII-escaped).
+    """
+
+    if os.name != "posix":
+        raise GateError("native path keys are seeded by xtask off POSIX")
+    if not book.is_absolute():
+        raise GateError(f"book path must be absolute: {book}")
+    # pathlib already drops empty and "." segments. ".." is kept, and
+    # PathBuf::from(components()) pops it, so this loop does that pop.
+    parts: list[str] = []
+    for part in book.parts[1:]:
+        if part == ".." and parts:
+            parts.pop()
+            continue
+        if part != "..":
+            parts.append(part)
+    return json.dumps("/" + "/".join(parts), ensure_ascii=False)
+
+
 def seed_v1(library: Path, book: Path, sql_dir: Path) -> None:
     """Create a version-1 library with one native book and one history row.
 
@@ -26,15 +50,14 @@ def seed_v1(library: Path, book: Path, sql_dir: Path) -> None:
     History access is [`HISTORY_ACCESS`], the value the xtask upgrade expects.
     """
 
-    if not book.is_absolute():
-        raise GateError(f"book path must be absolute: {book}")
+    mapped = native_path_key(book)
     library.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(library)
     try:
         connection.executescript((sql_dir / "v1.sql").read_text(encoding="utf-8"))
         connection.execute(
             "INSERT INTO book (resolution, mapped_path) VALUES ('native', ?)",
-            (json.dumps(os.fspath(book)),),
+            (mapped,),
         )
         connection.execute(
             "INSERT INTO history (book_id, last_access) VALUES (1, ?)",

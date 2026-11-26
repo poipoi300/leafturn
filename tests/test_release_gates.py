@@ -14,15 +14,22 @@ import pytest
 
 from tools.release_gates import GateError
 from tools.release_gates.canary import (
+    FAST_GIT,
     FAST_PACKAGES,
     KIT_GIT,
     apply_canary,
+    canary_matrix,
+    cargo_metadata,
     compatibility_summary,
     manifests,
+    packages_from_lock,
+    packages_from_metadata,
     parse_spec,
     relax_kit_pin,
     require_ref,
+    resolution_from_metadata_file,
     restore_canary,
+    verify_resolution,
 )
 from tools.release_gates.channels import STEP_NAMES, channel_ids, plan, plan_all
 from tools.release_gates.cli import DEFAULT_BUDGETS, main
@@ -31,9 +38,14 @@ from tools.release_gates.install import (
     _cargo_runner,
     apply_offline,
     assert_offline,
+    build_portable_zip,
+    desktop_exec,
+    exec_token,
     extract_portable_zip,
+    host_system,
     isolated_env,
     netns_available,
+    require_activation,
     require_desktop,
     run_command,
     run_rust_upgrade,
@@ -42,6 +54,7 @@ from tools.release_gates.install import (
     unexpected_leftovers,
     uninstall_prefix,
     verify_portable,
+    write_activation,
     write_desktop,
 )
 from tools.release_gates.library_upgrade import (
@@ -49,12 +62,15 @@ from tools.release_gates.library_upgrade import (
     BOOKMARK_AT,
     HISTORY_ACCESS,
     catalog_sql,
+    native_path_key,
     read_membership,
     seed_v1,
     upgrade_v1,
 )
 from tools.release_gates.soak import (
     METRICS,
+    READER,
+    SYNTHETIC,
     counters_from,
     derive_metrics,
     failed,
@@ -65,6 +81,7 @@ from tools.release_gates.soak import (
     load_jsonl,
     percentile_nearest,
     portable_counters,
+    reader_samples_from_probe,
     require_checkpoint_interval,
     require_sample_interval,
     resident_bytes,
@@ -91,6 +108,7 @@ def _script(path: Path, body: str) -> None:
 
 def _row(**overrides: object) -> dict[str, object]:
     sample = {
+        "probe_kind": READER,
         "t_s": 0.0,
         "first_preview_ms": 10.0,
         "spread_turn_ms": 4.0,
@@ -128,7 +146,20 @@ def test_every_channel_plans_the_five_release_steps():
     assert "MimeType" in flatpak[1].summary
     assert "--unshare=network" in flatpak[2].commands
     assert "Launch Services" in plan("macos-dmg")[1].summary
-    assert "ProgID" in plan("windows-msi-msix")[1].summary
+    macos = plan("macos-dmg")
+    assert macos[1].commands[0].endswith("/Support/lsregister")
+    assert macos[1].commands[1:] == ("-f", "{app}")
+    appimage = plan("linux-appimage")
+    assert appimage[3].commands == ("install", "-D", "-m", "0755", "{artifact}", "{installed}")
+    windows = plan("windows-msi-msix")
+    assert windows[0].commands[:2] == ("msiexec", "/i")
+    assert windows[0].alternate[:2] == ("Add-AppxPackage", "-Path")
+    assert windows[1].alternate[:2] == ("Get-AppxPackage", "-Name")
+    assert windows[4].alternate[0] == "Remove-AppxPackage"
+    portable = plan("windows-portable-zip")
+    assert "Leafturn.Book" in portable[1].commands[2]
+    assert "leafturn.desktop" not in " ".join(portable[1].commands)
+    assert portable[2].commands[0].endswith("lt-app.exe")
     with pytest.raises(GateError, match="unknown channel other"):
         plan("other")
 
@@ -492,7 +523,10 @@ def test_canary_patch_restores_the_original_bytes(tmp_path: Path):
     assert 'branch = "feature/fast"' in patched
     for name in FAST_PACKAGES:
         assert f"{name} = " in patched
-    assert (nested / "Cargo.toml").read_text(encoding="utf-8") == 'gpui-kit = ">=0.10.0"\n'
+    nested_text = (nested / "Cargo.toml").read_text(encoding="utf-8")
+    assert 'version = ">=0.10.0"' in nested_text
+    assert '"gpui-fast"' in nested_text
+    assert '"gpui-fast"' in patched
     assert (target / "Cargo.toml").read_text(encoding="utf-8") == original
     assert "git-fetch-with-cli" in (cargo_dir / "config.toml").read_text(encoding="utf-8")
     assert [path.relative_to(workspace).as_posix() for path in manifests(workspace)] == [
@@ -541,15 +575,40 @@ def test_canary_removes_files_it_created(tmp_path: Path):
     state = tmp_path / "state"
     apply_canary(workspace, parse_spec("main", "false", "main"), state)
     (workspace / "Cargo.lock").write_text("created by cargo\n", encoding="utf-8")
-    assert "gpui-fast compat shims" not in json.dumps(
-        compatibility_summary(parse_spec("main", "false", "main"), check_exit=0, smoke_exit=0, restored=True)
+    assert "gpui-fast feature" not in json.dumps(
+        compatibility_summary(
+            parse_spec("main", "false", "main"),
+            check_exit=0,
+            smoke_exit=0,
+            restored=True,
+            resolved=True,
+        )
     )
-    summary = compatibility_summary(parse_spec("main", "true", "main"), check_exit=0, smoke_exit=0, restored=True)
+    summary = compatibility_summary(
+        parse_spec("main", "true", "main"),
+        check_exit=0,
+        smoke_exit=0,
+        restored=True,
+        resolved=True,
+    )
     assert summary["compatible"] is True
-    assert summary["gpui_pre"] == "gpui-fast compat shims"
+    assert summary["resolved"] is True
+    assert summary["gpui_pre"] == "gpui-kit gpui-fast feature and gpui-fast git patches"
     assert summary["packages"] == ["gpui-kit", *FAST_PACKAGES]
+    ignored = compatibility_summary(
+        parse_spec("main", "true", "main"),
+        check_exit=0,
+        smoke_exit=0,
+        restored=True,
+        resolved=False,
+    )
+    assert ignored["compatible"] is False
     failed_summary = compatibility_summary(
-        parse_spec("main", "false", "main"), check_exit=1, smoke_exit=0, restored=False
+        parse_spec("main", "false", "main"),
+        check_exit=1,
+        smoke_exit=0,
+        restored=False,
+        resolved=False,
     )
     assert failed_summary["compatible"] is False
     assert failed_summary["gpui_pre"] == "crates.io pin declared by the patched gpui-kit manifest"
@@ -595,7 +654,7 @@ def test_checkpoint_interval_and_soak_snapshots(tmp_path: Path):
         sleep=sleep,
         snapshot=snapshot,
     )
-    assert len(samples) == 3
+    assert [sample["t_s"] for sample in samples] == [0.0, 0.2, 0.4, 0.5]
     assert events == [False, True]
     assert (trace.parent / "soak.jsonl.checkpoint").read_bytes() == trace.read_bytes()
     assert not (trace.parent / "soak.jsonl.checkpoint.tmp").exists()
@@ -645,16 +704,18 @@ def test_metrics_ignore_noise_and_flag_a_confirmed_regression():
     assert wakeup_rate(
         [
             {"t_s": 0, "idle_wakeups": 0, "idle": True},
-            {"t_s": 1, "idle_wakeups": 50, "idle": False},
-            {"t_s": 4, "idle_wakeups": 10, "idle": True},
+            {"t_s": 1, "idle_wakeups": 2, "idle": True},
+            {"t_s": 2, "idle_wakeups": 80, "idle": False},
+            {"t_s": 4, "idle_wakeups": 200, "idle": True},
+            {"t_s": 6, "idle_wakeups": 204, "idle": True},
         ]
-    ) == 2.5
+    ) == 2
     assert wakeup_rate(
         [
-            {"t_s": 0, "idle_wakeups": 0, "idle": False},
-            {"t_s": 2, "idle_wakeups": 5, "idle": True},
+            {"t_s": 0, "idle_wakeups": None, "idle": None},
+            {"t_s": 1, "idle_wakeups": 1, "idle": True},
         ]
-    ) == 2.5
+    ) is None
     with pytest.raises(GateError, match="span is zero"):
         wakeup_rate(
             [
@@ -724,7 +785,8 @@ def test_host_counters_fall_back_when_proc_is_missing(tmp_path: Path, monkeypatc
     monkeypatch.setattr(os, "sysconf", lambda name: 4096)
     assert counters_from(statm, status_path) == (8 * 4096, 42)
     missing = counters_from(tmp_path / "absent-statm", tmp_path / "absent-status")
-    assert missing[1] == 0 or missing[0] >= 0
+    assert missing[1] is None
+    assert missing[0] is None or missing[0] >= 0
 
     resource = types.SimpleNamespace(
         RUSAGE_SELF=0,
@@ -732,9 +794,9 @@ def test_host_counters_fall_back_when_proc_is_missing(tmp_path: Path, monkeypatc
     )
     monkeypatch.setitem(sys.modules, "resource", resource)
     monkeypatch.setattr(sys, "platform", "darwin")
-    assert portable_counters() == (12, 0)
+    assert portable_counters() == (12, None)
     monkeypatch.setattr(sys, "platform", "linux")
-    assert portable_counters() == (12 * 1024, 0)
+    assert portable_counters() == (12 * 1024, None)
     monkeypatch.delitem(sys.modules, "resource")
     real_import = builtins.__import__
 
@@ -744,16 +806,18 @@ def test_host_counters_fall_back_when_proc_is_missing(tmp_path: Path, monkeypatc
         return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", blocked)
-    assert portable_counters() == (0, 0)
+    assert portable_counters() == (None, None)
 
     if Path("/proc/self/statm").is_file():
         rss, wakeups = host_counters()
-        assert rss > 0
-        assert wakeups >= 0
+        assert rss is not None and rss > 0
+        assert wakeups is not None and wakeups >= 0
     sample = sample_host(12.5)
-    assert sample["first_preview_ms"] == 12.5
-    assert sample["idle"] is True
-    assert float(sample["spread_turn_ms"]) >= 0
+    assert sample["probe_kind"] == SYNTHETIC
+    assert sample["harness_launch_ms"] == 12.5
+    assert "first_preview_ms" not in sample
+    assert "spread_turn_ms" not in sample
+    assert float(sample["harness_hash_ms"]) >= 0
 
 
 def test_cli_plans_soaks_and_judges(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
@@ -777,13 +841,15 @@ def test_cli_plans_soaks_and_judges(tmp_path: Path, capsys: pytest.CaptureFixtur
             "120",
             "--sample-interval-secs",
             "1",
-            "--first-preview-ms",
+            "--harness-launch-ms",
             "3",
         ],
     )
     assert code == 0
     assert (tmp_path / "soak.jsonl.checkpoint").is_file()
-    assert load_jsonl(trace)[0]["first_preview_ms"] == 3
+    assert load_jsonl(trace)[0]["harness_launch_ms"] == 3
+    assert load_jsonl(trace)[0]["probe_kind"] == SYNTHETIC
+    assert "first_preview_ms" not in load_jsonl(trace)[0]
     blank = tmp_path / "blank.jsonl"
     blank.write_text('\n{"t_s": 1}\n\n', encoding="utf-8")
     assert load_jsonl(blank) == [{"t_s": 1}]
@@ -809,9 +875,12 @@ def test_cli_plans_soaks_and_judges(tmp_path: Path, capsys: pytest.CaptureFixtur
         _row(t_s=1, spread_turn_ms=4, rss_bytes=1000, idle_wakeups=2),
     ]
     _trace(trace, rows)
-    assert main(["bench-gate", "--trace", str(trace)]) == 0
+    assert main(["bench-gate", "--trace", str(trace)]) == 1
     out = tmp_path / "bench.json"
-    assert main(["bench-gate", "--trace", str(trace), "--json-out", str(out)]) == 0
+    assert (
+        main(["bench-gate", "--trace", str(trace), "--allow-self-baseline", "--json-out", str(out)])
+        == 0
+    )
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["failed"] is False
     assert saved["rows"][0]["delta"] == 0
@@ -822,7 +891,19 @@ def test_cli_plans_soaks_and_judges(tmp_path: Path, capsys: pytest.CaptureFixtur
     ]
     _trace(tmp_path / "low.jsonl", low)
     low_metrics = tmp_path / "low-metrics.json"
-    assert main(["bench-gate", "--trace", str(tmp_path / "low.jsonl"), "--json-out", str(low_metrics)]) == 0
+    assert (
+        main(
+            [
+                "bench-gate",
+                "--trace",
+                str(tmp_path / "low.jsonl"),
+                "--allow-self-baseline",
+                "--json-out",
+                str(low_metrics),
+            ]
+        )
+        == 0
+    )
     metrics_path = tmp_path / "baseline-metrics.json"
     metrics_path.write_text(
         json.dumps(json.loads(low_metrics.read_text(encoding="utf-8"))["metrics"]),
@@ -855,21 +936,34 @@ def test_cli_plans_soaks_and_judges(tmp_path: Path, capsys: pytest.CaptureFixtur
         _row(t_s=1, rss_bytes=10**15, idle_wakeups=1),
     ]
     _trace(tmp_path / "huge.jsonl", huge)
-    assert main(["bench-gate", "--trace", str(tmp_path / "huge.jsonl")]) == 1
-    assert main(["bench-gate", "--trace", str(trace), "--threshold", "0"]) == 1
+    assert main(["bench-gate", "--trace", str(tmp_path / "huge.jsonl"), "--allow-self-baseline"]) == 1
+    assert main(["bench-gate", "--trace", str(trace), "--allow-self-baseline", "--threshold", "0"]) == 1
     base.write_text("[]", encoding="utf-8")
     assert main(["bench-gate", "--trace", str(trace), "--baseline", str(base)]) == 1
     (tmp_path / "partial.json").write_text("{}", encoding="utf-8")
-    assert main(["bench-gate", "--trace", str(trace), "--budgets", str(tmp_path / "partial.json")]) == 1
+    assert (
+        main(
+            [
+                "bench-gate",
+                "--trace",
+                str(trace),
+                "--allow-self-baseline",
+                "--budgets",
+                str(tmp_path / "partial.json"),
+            ]
+        )
+        == 1
+    )
 
 
 def test_rust_upgrader_is_selected_from_the_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     binary = tmp_path / "lt-app"
     _script(binary, "raise SystemExit(0)\n")
 
-    def upgrade(library: Path, book: Path) -> dict[str, object]:
+    def upgrade(library: Path, book: Path, *, root: Path | None = None) -> dict[str, object]:
         assert library.is_file()
         assert book.is_file()
+        assert root == ROOT
         return {"preserved": True}
 
     monkeypatch.setattr("tools.release_gates.cli.run_rust_upgrade", upgrade)
@@ -914,6 +1008,8 @@ def test_cli_canary_and_module_entry(tmp_path: Path, monkeypatch: pytest.MonkeyP
                 "0",
                 "--restored",
                 "true",
+                "--resolved",
+                "true",
                 "--output",
                 str(summary),
             ]
@@ -921,8 +1017,39 @@ def test_cli_canary_and_module_entry(tmp_path: Path, monkeypatch: pytest.MonkeyP
         == 0
     )
     assert json.loads(summary.read_text(encoding="utf-8"))["compatible"] is True
-    assert main(["canary-summary", "--check-exit", "1", "--smoke-exit", "0", "--restored", "false"]) == 1
-    assert main(["canary-summary", "--check-exit", "no", "--smoke-exit", "0", "--restored", "true"]) == 1
+    assert (
+        main(
+            [
+                "canary-summary",
+                "--check-exit",
+                "0",
+                "--smoke-exit",
+                "0",
+                "--restored",
+                "true",
+                "--resolved",
+                "false",
+            ]
+        )
+        == 1
+    )
+    assert (
+        main(
+            [
+                "canary-summary",
+                "--check-exit",
+                "1",
+                "--smoke-exit",
+                "0",
+                "--restored",
+                "false",
+                "--resolved",
+                "true",
+            ]
+        )
+        == 1
+    )
+    assert main(["canary-summary", "--check-exit", "no", "--smoke-exit", "0", "--restored", "true", "--resolved", "true"]) == 1
     assert main(["canary-apply", "--workspace", str(tmp_path / "missing"), "--state", str(tmp_path / "s2"), "--fast", "true"]) == 1
 
     import runpy
@@ -951,7 +1078,481 @@ def test_workflows_pin_actions_and_keep_expressions_out_of_shell():
     assert "macos-latest" in gates
     assert "windows-latest" in gates
     assert "verify-linux" in gates
+    assert "verify-portable" in gates
+    assert "--check-probe" in gates
+    assert "--harness-launch-ms" in gates
+    assert "--allow-self-baseline" in gates
+    assert "--allow-synthetic" in gates
+    assert "canary-matrix" in canary
+    assert "fromJSON(needs.prepare.outputs.matrix)" in canary
+    assert "canary-verify" in canary
+    assert "--resolved" in canary
+    for line in _job_level_ifs(canary):
+        assert "matrix." not in line
+    assert _job_level_ifs(canary) == []
     assert set(DEFAULT_BUDGETS) == set(METRICS)
+
+
+def test_review_contracts_for_canary_soak_and_packages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    assert relax_kit_pin('gpui-kit = "=1.2.3-rc.1"\n') == 'gpui-kit = ">=1.2.3-rc.1"\n'
+    assert relax_kit_pin('gpui-kit = "=0.10"\n') == 'gpui-kit = "=0.10"\n'
+    enabled = relax_kit_pin('gpui-kit = "=9.8.7"\n', fast=True)
+    assert 'version = ">=9.8.7"' in enabled
+    assert enabled.count('"gpui-fast"') == 1
+    assert relax_kit_pin(enabled, fast=True).count('"gpui-fast"') == 1
+    table = relax_kit_pin('gpui-kit = { version = "=0.2.0" }\n', fast=True)
+    assert 'features = ["gpui-fast"]' in table
+    empty = relax_kit_pin('gpui-kit = { version = ">=0.2.0", features = [] }\n', fast=True)
+    assert '"gpui-fast"' in empty
+    assert relax_kit_pin("no pin\n", fast=True) == "no pin\n"
+
+    assert [item["id"] for item in canary_matrix("schedule", "")["include"]] == ["kit-main", "gpui-fast"]
+    assert canary_matrix("workflow_dispatch", "false")["include"] == [{"id": "kit-main", "fast": "false"}]
+    assert [item["id"] for item in canary_matrix("workflow_dispatch", "true")["include"]] == [
+        "kit-main",
+        "gpui-fast",
+    ]
+    monkeypatch.setenv("EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("INCLUDE_FAST", "false")
+    assert json.loads(_capture(main, ["canary-matrix"])[1])["include"] == [
+        {"id": "kit-main", "fast": "false"}
+    ]
+    bait = "jobs:\n  canary:\n    if: ${{ matrix.fast == 'false' }}\n    steps:\n      - if: success()\n"
+    assert any("matrix." in line for line in _job_level_ifs(bait))
+
+    registry = "registry+https://github.com/rust-lang/crates.io-index"
+    fast = parse_spec("main", "true", "main")
+    with pytest.raises(GateError, match="not selected"):
+        verify_resolution(
+            [
+                {"name": "gpui-kit", "source": registry},
+                {"name": "gpui-fast", "source": f"git+{FAST_GIT}#1"},
+            ],
+            fast,
+        )
+    git_kit = f"git+{KIT_GIT}?branch=main#abc"
+    packages = [
+        {"name": "gpui-kit", "source": registry},
+        {"name": "gpui-kit", "source": git_kit},
+        {"name": "skipped", "source": ""},
+        {"name": "gpui-fast", "source": f"git+{FAST_GIT}#1"},
+        {"name": "gpui-fast-platform", "source": f"git+{FAST_GIT}#1"},
+        {"name": "gpui-fast-web", "source": f"git+{FAST_GIT}#1"},
+    ]
+    assert KIT_GIT in verify_resolution(packages, fast)["gpui-kit"]
+    assert KIT_GIT in verify_resolution([packages[1], packages[0], *packages[2:]], fast)["gpui-kit"]
+    lock = '[[package]]\nname = "gpui-kit"\nsource = "' + registry + '"\n'
+    with pytest.raises(GateError, match="not selected"):
+        verify_resolution(packages_from_lock(lock), parse_spec("main", "false", "main"))
+    meta = tmp_path / "meta.json"
+    meta.write_text(json.dumps({"packages": packages}), encoding="utf-8")
+    assert KIT_GIT in resolution_from_metadata_file(meta, fast)["gpui-kit"]
+    assert main(["canary-verify", "--metadata", str(meta), "--fast", "true"]) == 0
+    (tmp_path / "Cargo.lock").write_text(lock, encoding="utf-8")
+    assert main(["canary-verify", "--lock", str(tmp_path / "Cargo.lock")]) == 1
+    meta.write_text("[]", encoding="utf-8")
+    with pytest.raises(GateError, match="metadata object"):
+        resolution_from_metadata_file(meta, fast)
+    with pytest.raises(GateError, match="no packages"):
+        packages_from_metadata({"packages": "no"})
+    with pytest.raises(GateError, match="metadata exploded"):
+        cargo_metadata(tmp_path, subprocess.CompletedProcess(["cargo"], 1, "", "metadata exploded"))
+    with pytest.raises(GateError, match="object"):
+        cargo_metadata(tmp_path, subprocess.CompletedProcess(["cargo"], 0, "[]", ""))
+    with pytest.raises(GateError, match="cargo metadata failed"):
+        cargo_metadata(tmp_path, subprocess.CompletedProcess(["cargo"], 1, "", "  "))
+
+    def fake_metadata(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert kwargs["cwd"] == tmp_path
+        return subprocess.CompletedProcess(argv, 0, '{"packages": []}', "")
+
+    monkeypatch.setattr("tools.release_gates.canary.subprocess.run", fake_metadata)
+    assert cargo_metadata(tmp_path)["packages"] == []
+    monkeypatch.setattr("tools.release_gates.cli.cargo_metadata", lambda _workspace: {"packages": packages})
+    assert main(["canary-verify", "--workspace", str(tmp_path), "--fast", "true"]) == 0
+    monkeypatch.setattr("tools.release_gates.cli.cargo_metadata", lambda _workspace: {})
+    assert main(["canary-verify", "--workspace", str(tmp_path), "--fast", "false"]) == 1
+
+    workspace = tmp_path / "rollback"
+    workspace.mkdir()
+    original = 'gpui-kit = "=0.9.1"\n'
+    (workspace / "Cargo.toml").write_text(original, encoding="utf-8")
+    real_write = Path.write_text
+
+    def boom(self: Path, data: str, *args: object, **kwargs: object) -> int:
+        if self.name == "config.toml" and "git-fetch-with-cli" in data:
+            raise OSError("disk full")
+        return real_write(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", boom)
+    with pytest.raises(GateError, match="rolled back"):
+        apply_canary(workspace, parse_spec("main", "false", "main"), tmp_path / "rollback-state")
+    assert (workspace / "Cargo.toml").read_text(encoding="utf-8") == original
+    assert not (tmp_path / "rollback-state" / "canary-state.json").exists()
+    assert not (workspace / ".cargo").exists()
+
+    seen: dict[str, object] = {}
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen["cwd"] = kwargs.get("cwd")
+        return subprocess.CompletedProcess(argv, 0, '{"preserved": true}', "")
+
+    monkeypatch.setattr("tools.release_gates.install.subprocess.run", fake_run)
+    root = tmp_path / "workspace"
+    assert run_rust_upgrade(Path("library"), Path("book"), root=root)["preserved"] is True
+    assert seen["cwd"] == root
+
+    assert json.loads(native_path_key(Path("/tmp/a/../b/./c"))) == "/tmp/b/c"
+    assert json.loads(native_path_key(Path("/../leafturn.cbz"))) == "/leafturn.cbz"
+    assert exec_token('Exec="unterminated') == "unterminated"
+    encoded = native_path_key(Path("/tmp/café.cbz"))
+    assert "\\u" not in encoded
+    assert json.loads(encoded) == "/tmp/café.cbz"
+    monkeypatch.setattr(os, "name", "nt")
+    with pytest.raises(GateError, match="xtask"):
+        native_path_key(Path("/tmp/book.cbz"))
+    monkeypatch.setattr(os, "name", "posix")
+
+    for value in (float("nan"), float("inf"), True, "12"):
+        with pytest.raises(GateError, match="finite"):
+            require_checkpoint_interval(value)  # type: ignore[arg-type]
+    with pytest.raises(GateError, match="finite"):
+        require_sample_interval(float("nan"), 1)
+    with pytest.raises(GateError, match="finite"):
+        run_soak(
+            trace=tmp_path / "nan.jsonl",
+            duration=float("nan"),
+            checkpoint_interval=1,
+            sample_interval=1,
+            sample=lambda: {},
+            clock=lambda: 0.0,
+            sleep=lambda _seconds: None,
+        )
+    with pytest.raises(GateError, match="finite"):
+        derive_metrics([_row(t_s=float("nan")), _row(t_s=1)])
+    with pytest.raises(GateError, match="finite"):
+        judge(_numbers(1), _numbers(1), _numbers(1), threshold=float("nan"))
+    infinite = _numbers(1)
+    infinite["rss_ceiling_bytes"] = float("inf")
+    with pytest.raises(GateError, match="finite"):
+        judge(infinite, _numbers(1), _numbers(10))
+
+    def _flat(growth: float) -> dict[str, float]:
+        row = _numbers(100)
+        row["memory_growth_bytes_per_hour"] = growth
+        return row
+
+    ceilings = _numbers(10**9)
+    shrinking = judge(_flat(-800), _flat(-1000), ceilings)
+    growth = next(row for row in shrinking if row.metric == "memory_growth_bytes_per_hour")
+    assert growth.regression is False
+    assert growth.delta is not None
+    assert float(growth.delta) == pytest.approx(0.2)
+    climbing = judge(_flat(1000), _flat(-1000), ceilings)
+    climbed = next(row for row in climbing if row.metric == "memory_growth_bytes_per_hour")
+    assert climbed.regression is True
+    assert growth_per_hour(
+        [{"t_s": 0, "rss_bytes": 2000}, {"t_s": 3600, "rss_bytes": 1000}]
+    ) == pytest.approx(-1000)
+    assert growth_per_hour([{"t_s": 0, "rss_bytes": None}, {"t_s": 1, "rss_bytes": 1}]) is None
+    with pytest.raises(GateError, match="memory growth must be finite"):
+        growth_per_hour([{"t_s": 0, "rss_bytes": 1e308}, {"t_s": 3600, "rss_bytes": -1e308}])
+    with pytest.raises(GateError, match="monotonic"):
+        wakeup_rate(
+            [
+                {"t_s": 0, "idle_wakeups": 5, "idle": True},
+                {"t_s": 1, "idle_wakeups": 4, "idle": True},
+            ]
+        )
+    with pytest.raises(GateError, match="finite"):
+        wakeup_rate(
+            [
+                {"t_s": 0, "idle_wakeups": 0, "idle": True},
+                {"t_s": 1, "idle_wakeups": float("inf"), "idle": True},
+            ]
+        )
+    with pytest.raises(GateError, match="span is zero"):
+        wakeup_rate(
+            [
+                {"t_s": 0, "idle_wakeups": 0, "idle": False},
+                {"t_s": 1, "idle_wakeups": 5, "idle": True},
+            ]
+        )
+    unavailable = _numbers(1)
+    unavailable["idle_wakeup_hz"] = None
+    rows = judge(unavailable, _numbers(1), _numbers(10))
+    wake = next(row for row in rows if row.metric == "idle_wakeup_hz")
+    assert wake.result == "UNAVAILABLE"
+    assert failed(rows) is True
+    assert failed(rows, allow_unavailable=True) is False
+    assert "n/a" in format_table(rows)
+    bare = _numbers(1)
+    baseline = dict(bare)
+    baseline["rss_ceiling_bytes"] = None
+    tight = _numbers(10)
+    tight["rss_ceiling_bytes"] = 0
+    rss = next(row for row in judge(bare, baseline, tight) if row.metric == "rss_ceiling_bytes")
+    assert rss.result == "BUDGET"
+    assert rss.baseline is None
+    synthetic = [
+        {
+            "probe_kind": SYNTHETIC,
+            "t_s": 0,
+            "rss_bytes": 10,
+            "idle_wakeups": 0,
+            "idle": True,
+            "harness_launch_ms": 1,
+            "harness_hash_ms": 0.1,
+        },
+        {
+            "probe_kind": SYNTHETIC,
+            "t_s": 1,
+            "rss_bytes": 10,
+            "idle_wakeups": 1,
+            "idle": True,
+            "harness_launch_ms": 1,
+            "harness_hash_ms": 0.2,
+        },
+    ]
+    derived = derive_metrics(synthetic)
+    assert derived["probe_kind"] == SYNTHETIC
+    assert derived["first_preview_ms"] is None
+    assert derived["warm_spread_turn_p95_ms"] is None
+    assert derived["idle_wakeup_hz"] == 1
+    with pytest.raises(GateError, match="mixes"):
+        derive_metrics([_row(), {**_row(t_s=1), "probe_kind": SYNTHETIC}])
+    synth = tmp_path / "synthetic.jsonl"
+    _trace(synth, synthetic)
+    assert main(["bench-gate", "--trace", str(synth), "--allow-self-baseline"]) == 1
+    assert main(["bench-gate", "--trace", str(synth), "--allow-self-baseline", "--allow-synthetic"]) == 0
+
+    state = {"t": 0.0}
+    slept: list[float] = []
+
+    def clock() -> float:
+        return state["t"]
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        state["t"] += seconds
+
+    marks: list[tuple[float, bool]] = []
+
+    def snapshot(path: Path, checkpoint: Path, final: bool) -> None:
+        marks.append((state["t"], final))
+        write_snapshot(path, checkpoint, final)
+
+    duration = 300.0
+    samples = run_soak(
+        trace=tmp_path / "gap.jsonl",
+        duration=duration,
+        checkpoint_interval=120,
+        sample_interval=90,
+        sample=lambda: {"n": 1},
+        clock=clock,
+        sleep=sleep,
+        snapshot=snapshot,
+    )
+    times = [float(sample["t_s"]) for sample in samples]
+    assert times[-1] <= duration
+    assert state["t"] <= duration
+    assert 120 in times
+    assert marks[0][0] <= 120
+    gaps = [later - earlier for (earlier, _final), (later, _again) in zip(marks, marks[1:], strict=False)]
+    assert gaps
+    assert max(gaps) <= 120
+    assert max(slept) <= 90
+
+    probe = [
+        {"summary": True, "first_preview_ms": [15.5], "input_to_paint_ms": {"n": 0, "p95": 0}},
+        {
+            "milestones": [["preview", 15.5], ["complete", 40.0]],
+            "input_to_paint_ms": {"n": 3, "p50": 1, "p95": 4, "p99": 5, "max": 6},
+        },
+        {
+            "input_to_paint_ms": {"n": 3, "p50": 1, "p95": 9, "p99": 10, "max": 11},
+            "rss_bytes": 100,
+            "idle_wakeups": 2,
+        },
+    ]
+    ingested = reader_samples_from_probe(probe)
+    assert ingested[0]["probe_kind"] == READER
+    assert ingested[0]["first_preview_ms"] == 15.5
+    assert ingested[0]["spread_turn_ms"] == 4
+    assert ingested[1]["spread_turn_ms"] == 9
+    assert ingested[0]["rss_bytes"] is None
+    assert ingested[1]["rss_bytes"] == 100
+    assert derive_metrics(ingested)["warm_spread_turn_p95_ms"] == 9
+    assert derive_metrics(ingested)["rss_ceiling_bytes"] is None
+    assert reader_samples_from_probe([_row(), _row(t_s=1, spread_turn_ms=8)])[1]["spread_turn_ms"] == 8
+    with pytest.raises(GateError, match="no first preview"):
+        reader_samples_from_probe([{"input_to_paint_ms": {"n": 1, "p95": 1}}])
+    with pytest.raises(GateError, match="warm spread"):
+        reader_samples_from_probe([{"first_preview_ms": [1.0], "spread_turn_ms": 1.0}])
+    scalar = reader_samples_from_probe(
+        [
+            {"first_preview_ms": 3, "input_to_paint_ms": 4, "milestones": [["complete", 1]]},
+            {"first_preview_ms": False, "input_to_paint_ms": "nope", "spread_turn_ms": 8},
+        ]
+    )
+    assert scalar[0]["spread_turn_ms"] == 4
+    assert scalar[1]["spread_turn_ms"] == 8
+    probe_path = tmp_path / "probe.jsonl"
+    _trace(probe_path, probe)
+    code, stdout, stderr = _capture(
+        main,
+        ["soak", "--trace", str(tmp_path / "from-probe.jsonl"), "--probe-jsonl", str(probe_path)],
+    )
+    assert code == 0, stderr
+    assert "reader-probe" in stdout
+    saved = load_jsonl(tmp_path / "from-probe.jsonl")
+    assert saved[0]["probe_kind"] == READER
+    assert "harness_hash_ms" not in saved[0]
+    assert "first_preview_ms" in saved[0]
+
+    opened: list[str] = []
+    real_open = os.open
+
+    def spy(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        opened.append(os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    snap = tmp_path / "snap.jsonl"
+    snap.write_text("{}\n", encoding="utf-8")
+    write_snapshot(snap, tmp_path / "snap.jsonl.checkpoint", True)
+    assert os.fspath(tmp_path) in opened
+    opened.clear()
+    monkeypatch.setattr(os, "name", "nt")
+    write_snapshot(snap, tmp_path / "snap.jsonl.checkpoint", False)
+    assert os.fspath(tmp_path) not in opened
+    monkeypatch.setattr(os, "name", "posix")
+
+    spaced = tmp_path / "My Books" / "lt-app"
+    spaced.parent.mkdir()
+    spaced.write_bytes(b"x")
+    desktop = tmp_path / "spaced.desktop"
+    write_desktop(desktop, spaced)
+    assert desktop_exec(spaced).startswith('"')
+    assert exec_token("Exec=" + desktop_exec(spaced) + " %f") == str(spaced)
+    require_desktop(desktop, spaced)
+    trap = tmp_path / "trap.desktop"
+    trap.write_text(
+        "[Desktop Entry]\nType=Application\nExec=/opt/lt-app-extra %f\nMimeType=application/zip;\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(GateError, match="does not activate"):
+        require_desktop(trap, Path("/opt/lt-app"))
+    odd = Path('C:\\Program Files\\lt-app')
+    assert exec_token("Exec=" + desktop_exec(odd) + " %f") == str(odd)
+
+    binary = tmp_path / "lt-app"
+    binary.write_bytes(b"bin")
+    mac = write_activation(tmp_path / "mac-prefix", binary, "macos")
+    require_activation(mac, binary, "macos")
+    assert "CFBundleExecutable" in mac.read_text(encoding="utf-8")
+    windows = write_activation(tmp_path / "win-prefix", binary, "windows")
+    assert windows.name == "Leafturn.Book.progid"
+    require_activation(windows, binary, "windows")
+    windows.write_text("nope\n", encoding="utf-8")
+    with pytest.raises(GateError, match="does not activate"):
+        require_activation(windows, binary, "windows")
+    with pytest.raises(GateError, match="unknown activation"):
+        write_activation(tmp_path / "nope", binary, "plan9")
+    assert host_system("darwin") == "macos"
+    assert host_system("win32") == "windows"
+    assert host_system("linux") == "linux"
+
+    other = tmp_path / "leafturn"
+    other.write_bytes(b"x")
+    with pytest.raises(GateError, match="lt-app"):
+        build_portable_zip(other, tmp_path / "bad-name.zip")
+    linked = tmp_path / "link.zip"
+    info = zipfile.ZipInfo("lt-app")
+    info.external_attr = stat.S_IFLNK << 16
+    with zipfile.ZipFile(linked, "w") as archive:
+        archive.writestr(info, "/tmp/elsewhere")
+    with pytest.raises(GateError, match="escapes"):
+        extract_portable_zip(linked, tmp_path / "link-out")
+    slashed = tmp_path / "slash.zip"
+    with zipfile.ZipFile(slashed, "w") as archive:
+        archive.writestr("sub\\lt-app", b"x")
+    with pytest.raises(GateError, match="escapes"):
+        extract_portable_zip(slashed, tmp_path / "slash-out")
+
+    def runner(argv: list[str], _env: dict[str, str]) -> CommandResult:
+        if "1.1.1.1" in " ".join(argv):
+            return CommandResult(1, "", "refused")
+        if "--probe" in argv:
+            return CommandResult(2, "", "error: unknown reader scenario nope")
+        return CommandResult(0, "", "")
+
+    report = verify_portable(
+        binary=binary,
+        prefix=tmp_path / "win-install",
+        work=tmp_path / "win-work",
+        prepare=lambda library, _book: library.write_bytes(b"v1"),
+        upgrader=lambda _library, _book: {"preserved": True},
+        runner=runner,
+        offline_mode="proxy",
+        system="windows",
+        check_probe=True,
+    )
+    assert report["system"] == "windows"
+    assert report["probe_parser"] is True
+    mac_report = verify_portable(
+        binary=binary,
+        prefix=tmp_path / "mac-install",
+        work=tmp_path / "mac-work",
+        prepare=lambda library, _book: library.write_bytes(b"v1"),
+        upgrader=lambda _library, _book: {"preserved": True},
+        runner=runner,
+        offline_mode="proxy",
+        system="macos",
+        check_probe=True,
+    )
+    assert mac_report["probe_parser"] is True
+
+    def silent(argv: list[str], _env: dict[str, str]) -> CommandResult:
+        if "1.1.1.1" in " ".join(argv):
+            return CommandResult(1, "", "refused")
+        return CommandResult(0, "", "usage")
+
+    with pytest.raises(GateError, match="unknown scenario"):
+        verify_portable(
+            binary=binary,
+            prefix=tmp_path / "silent",
+            work=tmp_path / "silent-work",
+            prepare=lambda library, _book: library.write_bytes(b"v1"),
+            upgrader=lambda _library, _book: {"preserved": True},
+            runner=silent,
+            offline_mode="proxy",
+            system="linux",
+            check_probe=True,
+        )
+    planned = json.loads(_capture(main, ["plan", "--channel", "windows-msi-msix"])[1])
+    assert planned["windows-msi-msix"][0]["alternate"][0] == "Add-AppxPackage"
+
+
+def _job_level_ifs(text: str) -> list[str]:
+    """`if:` keys that belong to a job, before that job's `steps:` block."""
+
+    found = []
+    in_job = False
+    seen_steps = False
+    for line in text.splitlines():
+        if line.startswith("  ") and not line.startswith("    ") and line.endswith(":"):
+            in_job = True
+            seen_steps = False
+            continue
+        if not in_job:
+            continue
+        if line.startswith("    steps:"):
+            seen_steps = True
+            continue
+        if not seen_steps and line.startswith("    if:"):
+            found.append(line.strip())
+    return found
 
 
 def _run_blocks(text: str) -> list[str]:
