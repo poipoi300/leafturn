@@ -260,7 +260,7 @@ impl HistoryPanel {
             div()
                 .id("history-panel")
                 .role(Role::ListBox)
-                .aria_label("Recent books")
+                .aria_label(crate::i18n::RECENT_BOOKS.shared())
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(ReaderView::history_key))
                 .absolute()
@@ -279,7 +279,7 @@ impl HistoryPanel {
                         .px_4()
                         .py_3()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Recent books"),
+                        .child(crate::i18n::RECENT_BOOKS.shared()),
                 )
                 .child(body)
                 .children(refusal),

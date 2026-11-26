@@ -9,7 +9,7 @@ use lt_core::book_setting::ReadOrder;
 /// Which of a command's names a query matched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
-    /// The English title.
+    /// The title, in the interface language or in English.
     Title,
     /// The dotted ID.
     Id,
@@ -30,7 +30,9 @@ pub(super) struct Hit {
 
 /// The commands `query` finds among `commands`, best first.
 ///
-/// A query matches a name when its letters occur there in order, ignoring
+/// A command's names are its title in the interface language and in
+/// English, its dotted ID and its NeeView names, so a query in either
+/// language finds it. A query matches a name when its letters occur there in order, ignoring
 /// case, spaces and punctuation, or when each of its words does. An exact name
 /// beats a prefix, a prefix beats a run inside a word, and that beats letters
 /// spread across the name, where word starts and runs count for more. Ties
@@ -60,9 +62,14 @@ pub(super) fn search<'a>(
                     },
                 ));
             }
-            let fields = [(Field::Title, spec.title), (Field::Id, spec.id.as_str())]
-                .into_iter()
-                .chain(spec.aliases().map(|alias| (Field::Alias(alias), alias)));
+            let localized = crate::i18n::command_title(spec);
+            let fields = [
+                (Field::Title, localized.as_ref()),
+                (Field::Title, spec.title),
+                (Field::Id, spec.id.as_str()),
+            ]
+            .into_iter()
+            .chain(spec.aliases().map(|alias| (Field::Alias(alias), alias)));
             let mut best: Option<Hit> = None;
             for (field, name) in fields {
                 if let Some(score) = name_score(&terms, name)

@@ -129,14 +129,15 @@ pub struct PaletteRow {
 }
 
 impl PaletteRow {
-    /// The title, with an ellipsis when the command asks for a value.
+    /// The title in the interface language, with an ellipsis when the
+    /// command asks for a value.
     #[must_use]
     pub fn title(&self) -> String {
-        let title = self.id.spec().title;
+        let title = crate::i18n::command_title(self.id.spec());
         if self.asks {
             format!("{title}…")
         } else {
-            title.to_owned()
+            title.into_owned()
         }
     }
 
@@ -686,7 +687,8 @@ impl ReaderView {
         };
         let spec = row.id.spec();
         if let Err(reason) = row.availability {
-            session.refusal = Some(format!("{} — {}", spec.title, reason.text()));
+            let title = crate::i18n::command_title(spec);
+            session.refusal = Some(format!("{title} — {}", reason.text()));
             cx.notify();
             return;
         }
@@ -704,7 +706,8 @@ impl ReaderView {
             .as_ref()
             .map_or(0, |book| book.page_count);
         let Some(ask) = Ask::new(kind, count) else {
-            session.refusal = Some(format!("{} — {}", spec.title, Unavailable::NotHere.text()));
+            let title = crate::i18n::command_title(spec);
+            session.refusal = Some(format!("{title} — {}", Unavailable::NotHere.text()));
             cx.notify();
             return;
         };
@@ -1079,7 +1082,7 @@ fn choice_list(
     div()
         .id("command-palette-choices")
         .role(Role::ListBox)
-        .aria_label(spec.title)
+        .aria_label(crate::i18n::command_title(spec).into_owned())
         .flex()
         .flex_col()
         .children(choices.iter().enumerate().map(|(index, choice)| {

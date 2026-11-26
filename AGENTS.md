@@ -22,8 +22,11 @@ workflow parity. Roadmap, milestones and open work live in GitHub issues and the
 - `ledger/` defines the parity row contract. `ledger/neeview-46.3.toml` and
   `crates/lt-settings/data/neeview-46.3-schema.json` are generated from the
   NeeView source; edit `ledger/seed-46.3.toml` or the generator in `xtask`,
-  never the generated files. `docs/spikes/` holds measurement reports, and
-  `docs/rfcs/` holds the public API and schema contracts.
+  never the generated files. `crates/lt-i18n/locales/` is NeeView's nine
+  languages converted to Fluent by `xtask restext2ftl`; change the converter
+  in `xtask/src/i18n/`, not the `.ftl` files. `docs/spikes/` holds
+  measurement reports, and `docs/rfcs/` holds the public API and schema
+  contracts.
 - `oracle/` holds the capture tooling, cases and traces for the Windows
   reference runs described in `docs/oracle/`. `NOTICE` credits upstream;
   extend it when translating more NeeView material.
@@ -45,6 +48,8 @@ both lockfiles. See the README setup section for dependencies and hook installat
 | Audit dependencies | `cargo deny check` |
 | Regenerate the ledger | `scripts/fetch-neeview-ref.sh && cargo run -p xtask -- ledger generate` |
 | Check ledger rules | `cargo run -p xtask -- ledger validate` |
+| Regenerate the language bundles | `scripts/fetch-neeview-ref.sh && cargo run -p xtask -- restext2ftl` |
+| Check the language bundles | `cargo run -p xtask -- restext2ftl --check` |
 | Check ledger tests against the harness | `bash tools/ledger_tests_gate.sh` |
 | Dry-run a NeeView import | `cargo run -p xtask -- import-dry-run <profile dir or backup> [--map 'D:\=/mnt/d']` |
 | Run commit gates | `uv run --locked pre-commit run --all-files` |

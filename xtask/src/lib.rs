@@ -2,6 +2,7 @@
 //! May use headless format and model crates. Product crates must not depend on xtask.
 
 pub mod csharp;
+pub mod i18n;
 pub mod import;
 pub mod ledger;
 pub mod oracle;
@@ -22,6 +23,7 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
        cargo run -p xtask -- oracle-fixtures [output directory]
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
+       cargo run -p xtask -- restext2ftl [--check] [--ref <NeeView checkout>]
 
   ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
   ledger check      regenerate in memory and fail if the checked-in files differ
@@ -30,6 +32,8 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   import-dry-run    stage a NeeView profile or backup and print what an import would do
   oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
   oracle-decode     check capture fingerprints and decode the visible pages to decoded.json
+  restext2ftl       convert NeeView's nine .restext languages into crates/lt-i18n/locales;
+                    --check regenerates in memory and fails if the checked-in bundles differ
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
 
@@ -68,6 +72,12 @@ pub enum TaskError {
     /// An oracle task failed.
     #[error(transparent)]
     Oracle(#[from] oracle::Error),
+    /// Checked-in language bundles differ from what the converter produces.
+    #[error("language bundles are stale; run `cargo run -p xtask -- restext2ftl`:\n{}", .0.join("\n"))]
+    StaleBundles(Vec<String>),
+    /// The language bundles could not be converted.
+    #[error(transparent)]
+    I18n(#[from] i18n::ConvertError),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> TaskError + '_ {
@@ -207,6 +217,42 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
             report(
                 out,
                 format!("every Rust test {LEDGER_PATH} cites is one {listing} runs"),
+            )
+        }
+        ["restext2ftl"] => {
+            let outputs = i18n::convert(&i18n::Reference::load(&reference)?)?;
+            i18n::write(root, &outputs)?;
+            let counts: Vec<String> = outputs
+                .iter()
+                .map(|output| format!("{} ({} messages)", output.path, output.messages))
+                .collect();
+            report(out, format!("wrote {}", counts.join(", ")))
+        }
+        ["restext2ftl", "--check"] => {
+            let outputs = i18n::convert(&i18n::Reference::load(&reference)?)?;
+            let mut stale = Vec::new();
+            for output in &outputs {
+                stale.extend(drift(
+                    &output.path,
+                    &output.text,
+                    &read(&root.join(&output.path))?,
+                ));
+            }
+            stale.extend(
+                i18n::extra_files(root, &outputs)?
+                    .into_iter()
+                    .map(|path| format!("{path}: not produced by the converter")),
+            );
+            if !stale.is_empty() {
+                return Err(TaskError::StaleBundles(stale));
+            }
+            report(
+                out,
+                format!(
+                    "{} bundles in {} match the reference checkout",
+                    outputs.len(),
+                    i18n::LOCALES_DIR
+                ),
             )
         }
         [] => Err(TaskError::Usage("no task given".to_owned())),

@@ -144,6 +144,34 @@ impl CommandId {
 }
 
 impl CommandSpec {
+    /// The NeeView command this action is, one to one: its only upstream
+    /// spelling that fixes no argument. `None` for an action NeeView spreads
+    /// over several commands (`view.pan`, `reading.order.set`) or lacks
+    /// (`app.palette`).
+    pub fn upstream(&self) -> Option<&'static str> {
+        let mut unfixed = self
+            .legacy
+            .iter()
+            .filter(|binding| binding.argument.is_none());
+        let only = unfixed.next()?;
+        unfixed.next().is_none().then_some(only.name)
+    }
+
+    /// The NeeView text key of [`Self::upstream`]'s display name, as
+    /// `CommandElement` forms it: the command's class name.
+    pub fn upstream_title_key(&self) -> Option<String> {
+        self.upstream().map(|name| format!("{name}Command"))
+    }
+
+    /// The title in `localizer`'s language: NeeView's name for the same
+    /// command where the language translates it, else [`Self::title`].
+    pub fn localized_title(
+        &self,
+        localizer: &lt_i18n::Localizer,
+    ) -> std::borrow::Cow<'static, str> {
+        localizer.translate(self.title, self.upstream_title_key().as_deref())
+    }
+
     /// Every upstream name the palette can use to find this action.
     pub fn aliases(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.legacy

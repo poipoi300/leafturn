@@ -234,7 +234,7 @@ impl PageList {
             div()
                 .id("page-list")
                 .role(Role::ListBox)
-                .aria_label("Page list")
+                .aria_label(crate::i18n::PAGE_LIST.shared())
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(ReaderView::page_list_key))
                 .absolute()
@@ -253,7 +253,7 @@ impl PageList {
                         .px_4()
                         .py_3()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Page list"),
+                        .child(crate::i18n::PAGE_LIST.shared()),
                 )
                 .child(
                     div()
@@ -281,7 +281,7 @@ impl PageList {
                 .id("toggle-page-list")
                 .track_focus(&self.button_focus)
                 .role(Role::Button)
-                .aria_label("Page list")
+                .aria_label(crate::i18n::PAGE_LIST.shared())
                 .aria_expanded(open)
                 .aria_keyshortcuts("P")
                 .cursor(CursorStyle::PointingHand)
@@ -304,7 +304,7 @@ impl PageList {
                     div()
                         .border_b_1()
                         .border_color(ink.opacity(if open { 1.0 } else { 0.0 }))
-                        .child("Pages"),
+                        .child(crate::i18n::PAGES.shared()),
                 ),
         )
     }

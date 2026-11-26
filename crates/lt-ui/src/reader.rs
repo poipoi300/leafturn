@@ -2411,6 +2411,8 @@ fn theme_diagnostic(error: &str, ink: Hsla, surface: Hsla) -> impl IntoElement {
 }
 
 #[cfg(test)]
+mod i18n_tests;
+#[cfg(test)]
 mod input_tests;
 #[cfg(test)]
 mod tests;

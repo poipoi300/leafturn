@@ -859,7 +859,7 @@ impl ReaderView {
             .id("page-slider")
             .track_focus(&self.page_slider.focus)
             .role(Role::Slider)
-            .aria_label("Page")
+            .aria_label(crate::i18n::PAGE.shared())
             .aria_orientation(Orientation::Horizontal)
             .aria_min_numeric_value(1.0)
             .aria_max_numeric_value(maximum)

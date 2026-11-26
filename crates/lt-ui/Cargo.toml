@@ -15,6 +15,7 @@ futures-lite = "2.6"
 lt-sched = { path = "../lt-sched", version = "0.1.0" }
 image.workspace = true
 lt-command = { path = "../lt-command", version = "0.1.0" }
+lt-i18n = { path = "../lt-i18n", version = "0.1.0" }
 lt-core.workspace = true
 lt-input = { path = "../lt-input", version = "0.1.0" }
 lt-platform = { path = "../lt-platform", version = "0.1.0" }

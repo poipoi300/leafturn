@@ -216,10 +216,10 @@ impl ReaderView {
             .id("open-settings")
             .track_focus(&self.settings_focus)
             .role(Role::Button)
-            .aria_label("Settings")
+            .aria_label(crate::i18n::SETTINGS.shared())
             .aria_keyshortcuts(aria)
             .tooltip(tooltip(Tip::new(
-                format!("Settings · {shortcut}"),
+                format!("{} · {shortcut}", crate::i18n::SETTINGS.get()),
                 &self.appearance,
             )))
             .cursor(CursorStyle::PointingHand)

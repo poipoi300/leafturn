@@ -10,6 +10,8 @@ use toml::Value;
 
 use super::{NativeSettings, SettingIssue, schema};
 
+mod localized;
+
 /// A page of the settings window, in navigation order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -69,9 +71,9 @@ impl Page {
         }
     }
 
-    /// The page's settings, in display order.
+    /// The page's settings, in display order and the interface language.
     pub fn settings(self) -> impl Iterator<Item = &'static Setting> {
-        SETTINGS.iter().filter(move |setting| setting.page == self)
+        all().iter().filter(move |setting| setting.page == self)
     }
 }
 
@@ -260,7 +262,9 @@ impl Setting {
 
     /// Whether every whitespace-separated term of `query` occurs, ignoring
     /// case, in the Leafturn name, the description, the page, a choice, the
-    /// `settings.toml` or NeeView path, or the words of the NeeView key.
+    /// `settings.toml` or NeeView path, or the words of the NeeView key. The
+    /// names count in the interface language and in English, and NeeView's
+    /// own label for the setting in both, so either reader's name finds it.
     #[must_use]
     pub fn matches(&self, query: &str) -> bool {
         let mut text = format!(
@@ -283,19 +287,29 @@ impl Setting {
                 text.push_str(choice.value);
             }
         }
+        for name in self.other_names(lt_i18n::ui()) {
+            text.push('\n');
+            text.push_str(&name);
+        }
         let text = text.to_lowercase();
         let mut terms = query.split_whitespace().peekable();
         terms.peek().is_some() && terms.all(|term| text.contains(&term.to_lowercase()))
     }
 
-    /// Whether `query` names this setting exactly, by label or either path.
+    /// Whether `query` names this setting exactly, by label, English label or
+    /// either path.
     #[must_use]
     pub fn named_by(&self, query: &str) -> bool {
         let query = query.trim();
-        [Some(self.label), Some(self.path), self.neeview]
-            .into_iter()
-            .flatten()
-            .any(|name| name.eq_ignore_ascii_case(query))
+        [
+            Some(self.label),
+            Some(self.source().label),
+            Some(self.path),
+            self.neeview,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|name| name.eq_ignore_ascii_case(query))
     }
 }
 
@@ -311,16 +325,17 @@ fn split_words(key: &str) -> String {
     words
 }
 
-/// Every catalogued setting, in page and display order.
+/// Every catalogued setting, in page and display order, labelled in the
+/// interface language ([`lt_i18n::ui`]).
 #[must_use]
 pub fn all() -> &'static [Setting] {
-    SETTINGS
+    localized::catalog(lt_i18n::ui())
 }
 
 /// The setting at a `settings.toml` or NeeView path.
 #[must_use]
 pub fn find(path: &str) -> Option<&'static Setting> {
-    SETTINGS
+    all()
         .iter()
         .find(|setting| setting.path == path || setting.neeview == Some(path))
 }
@@ -328,7 +343,7 @@ pub fn find(path: &str) -> Option<&'static Setting> {
 /// The settings matching `query`, best first: exact names, then catalogue order.
 #[must_use]
 pub fn search(query: &str) -> Vec<&'static Setting> {
-    let mut found: Vec<_> = SETTINGS
+    let mut found: Vec<_> = all()
         .iter()
         .filter(|setting| setting.matches(query))
         .collect();
