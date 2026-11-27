@@ -59,6 +59,8 @@ pub struct ImportOutcome {
     /// reports it. `source_seen` means an earlier import of the same source
     /// changed the library and has not been rolled back.
     pub report: MergeReport,
+    /// History rows inserted or updated by the batch.
+    pub history_written: usize,
 }
 
 /// What a rollback restored.
@@ -445,6 +447,7 @@ struct Merge<'c> {
     connection: &'c Connection,
     log: Log,
     report: MergeReport,
+    history_written: usize,
     /// The keys whose location this import inserted or changed.
     moved: BTreeSet<LocatorKey>,
 }
@@ -587,9 +590,10 @@ impl Merge<'_> {
         if let Some(access) = record.last_access {
             self.log
                 .touch(self.connection, HISTORY, RowKey::Id(book.get()))?;
-            self.connection.execute(
+            self.history_written += self.connection.execute(
                 "INSERT INTO history (book_id, last_access) VALUES (?1, ?2)
-                 ON CONFLICT (book_id) DO UPDATE SET last_access = excluded.last_access",
+                 ON CONFLICT (book_id) DO UPDATE SET last_access = excluded.last_access
+                 WHERE excluded.last_access > history.last_access",
                 params![book.get(), access.0],
             )?;
         }
@@ -1199,6 +1203,7 @@ impl Catalog {
                 source_seen,
                 ..MergeReport::default()
             },
+            history_written: 0,
             moved: BTreeSet::new(),
         };
         merge.merge_locations(records)?;
@@ -1207,9 +1212,14 @@ impl Catalog {
         merge.merge_quick_access(records, imported_at)?;
         merge.merge_folders(records)?;
         merge.merge_playlists(records)?;
+        let history_written = merge.history_written;
         let (batch, report) = merge.finish(source, imported_at)?;
         transaction.commit()?;
-        Ok(ImportOutcome { batch, report })
+        Ok(ImportOutcome {
+            batch,
+            report,
+            history_written,
+        })
     }
 
     /// Undoes an import batch in one transaction: rows it inserted are

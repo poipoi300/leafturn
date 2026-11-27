@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use lt_core::book_setting::{BookSetting, BookSettingPolicy, PageSelectMode, SelectMode};
+use lt_core::book_setting::{BookSetting, BookSettingKey, BookSettingPolicy, SelectMode};
 use lt_core::loupe::LongButtonDownMode;
 use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
 use serde_json::{Map, Value};
@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use crate::native::{LoupeSettings, MouseSettings, SliderSettings};
 
 use super::props;
-use super::report::{Report, Why};
+use super::report::{DeclineCategory, Report, Why};
 use super::schema::{JsonAccess, Kind, Schema, ValueType};
 use super::source::USER_SETTING;
 
@@ -99,6 +99,76 @@ pub(crate) fn read_config(
     staged
 }
 
+/// Recognized NeeView config keys that are intentionally declined rather than
+/// staged: Windows-only integrations, Susie plugins, WIC metadata, and
+/// disposable thumbnail cache paths.
+fn explicit_decline(path: &str) -> Option<(DeclineCategory, &'static str)> {
+    if path == "Susie" || path.starts_with("Susie.") {
+        return Some((
+            DeclineCategory::Susie,
+            "Susie plugin settings are Windows-only and not imported",
+        ));
+    }
+    match path {
+        "Image.Standard.UseWicInformation" => Some((
+            DeclineCategory::Wic,
+            "Windows Imaging Component (WIC) metadata is Windows-only and not imported",
+        )),
+        "Thumbnail.ThumbnailCacheFilePath" => Some((
+            DeclineCategory::CacheOrBinary,
+            "thumbnail cache paths are disposable and never imported",
+        )),
+        "Archive.SevenZip.X86DllPath" | "Archive.SevenZip.X64DllPath" => Some((
+            DeclineCategory::WindowsOnly,
+            "Windows 7-Zip DLL paths are not imported; Leafturn uses its built-in archive providers",
+        )),
+        "System.IsTaskTrayEnabled" => Some((
+            DeclineCategory::WindowsOnly,
+            "Windows system tray integration is not imported",
+        )),
+        "Fonts.IsClearTypeEnabled" => Some((
+            DeclineCategory::WindowsOnly,
+            "Windows ClearType rendering setting is not imported",
+        )),
+        "Window.IsRestoreAeroSnapPlacement"
+        | "Window.IsCaptionEmulateInFullScreen"
+        | "Window.MouseActivateAndEat"
+        | "Window.WindowPlacement" => Some((
+            DeclineCategory::WindowsOnly,
+            "Windows-specific window manager setting is not imported",
+        )),
+        _ => None,
+    }
+}
+
+fn invalid_native_number(path: &str, value: &Value) -> Option<Why> {
+    let (valid, expected) = match path {
+        "BookSetting.BaseScale"
+        | "BookSettingDefault.BaseScale"
+        | "View.ViewOriginCenterRatio"
+        | "Loupe.MinimumScale"
+        | "Loupe.MaximumScale"
+        | "Loupe.DefaultScale"
+        | "Loupe.ScaleStep"
+        | "Mouse.LongButtonDownTime" => (
+            value.as_f64().is_some_and(props::positive_number),
+            "a finite positive number",
+        ),
+        "View.AngleFrequency" | "View.ScrollDuration" | "View.PageMoveDuration" | "Loupe.Speed" => {
+            (
+                value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
+                "a finite nonnegative number",
+            )
+        }
+        "BookSetting.EffectProfileId" | "BookSettingDefault.EffectProfileId" => (
+            value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
+            "a 32-bit signed integer",
+        ),
+        _ => return None,
+    };
+    (!valid).then_some(Why::InvalidValue { expected })
+}
+
 fn walk(
     object: &Map<String, Value>,
     prefix: &str,
@@ -128,13 +198,25 @@ fn walk(
             }
             continue;
         }
+        if let Some(why) = invalid_native_number(&path, value) {
+            report.unmapped(USER_SETTING, at, value, why);
+            continue;
+        }
+        if path == "EffectProfiles" {
+            staged.values.insert(path, value.clone());
+            continue;
+        }
         match value
             .as_object()
             .filter(|_| property.value.kind == Kind::Object)
         {
             Some(children) => walk(children, &format!("{path}."), schema, report, staged),
             None => {
-                staged.values.insert(path, value.clone());
+                if let Some((category, reason)) = explicit_decline(&path) {
+                    report.decline(USER_SETTING, at, category, reason);
+                } else {
+                    staged.values.insert(path, value.clone());
+                }
             }
         }
     }
@@ -341,6 +423,7 @@ impl StagedSettings {
                 .values
                 .get(&at("BaseScale"))
                 .and_then(Value::as_f64)
+                .filter(|&n| props::positive_number(n))
                 .unwrap_or(default.base_scale),
             effect_profile_id: self
                 .values
@@ -354,36 +437,35 @@ impl StagedSettings {
     /// `BookSettingPolicy` as a typed per-field policy.
     #[must_use]
     pub fn book_setting_policy(&self) -> BookSettingPolicy {
-        let default = BookSettingPolicy::default();
-        let mode = |name: &str, default: SelectMode| match self
-            .name(&format!("BookSettingPolicy.{name}"))
-        {
-            Some("Default") => SelectMode::Default,
-            Some("Continue") => SelectMode::Continue,
-            Some("RestoreOrDefault") => SelectMode::RestoreOrDefault,
-            Some("RestoreOrContinue") => SelectMode::RestoreOrContinue,
-            Some("RestoreOrDefaultReset") => SelectMode::RestoreOrDefaultReset,
-            _ => default,
-        };
-        BookSettingPolicy {
-            page: match self.name("BookSettingPolicy.Page") {
-                Some("Default") => PageSelectMode::Default,
-                Some("RestoreOrDefault") => PageSelectMode::RestoreOrDefault,
-                Some("RestoreOrDefaultReset") => PageSelectMode::RestoreOrDefaultReset,
-                _ => default.page,
-            },
-            page_mode: mode("PageMode", default.page_mode),
-            read_order: mode("BookReadOrder", default.read_order),
-            divide_page: mode("IsSupportedDividePage", default.divide_page),
-            single_first_page: mode("IsSupportedSingleFirstPage", default.single_first_page),
-            single_last_page: mode("IsSupportedSingleLastPage", default.single_last_page),
-            wide_page: mode("IsSupportedWidePage", default.wide_page),
-            recursive_folder: mode("IsRecursiveFolder", default.recursive_folder),
-            sort_mode: mode("SortMode", default.sort_mode),
-            auto_rotate: mode("AutoRotate", default.auto_rotate),
-            base_scale: mode("BaseScale", default.base_scale),
-            effect_profile_id: mode("EffectProfileId", default.effect_profile_id),
+        let mut policy = BookSettingPolicy::default();
+        for (key, name) in [
+            (BookSettingKey::Page, "Page"),
+            (BookSettingKey::PageMode, "PageMode"),
+            (BookSettingKey::ReadOrder, "BookReadOrder"),
+            (BookSettingKey::DividePage, "IsSupportedDividePage"),
+            (
+                BookSettingKey::SingleFirstPage,
+                "IsSupportedSingleFirstPage",
+            ),
+            (BookSettingKey::SingleLastPage, "IsSupportedSingleLastPage"),
+            (BookSettingKey::WidePage, "IsSupportedWidePage"),
+            (BookSettingKey::RecursiveFolder, "IsRecursiveFolder"),
+            (BookSettingKey::SortMode, "SortMode"),
+            (BookSettingKey::AutoRotate, "AutoRotate"),
+            (BookSettingKey::BaseScale, "BaseScale"),
+            (BookSettingKey::EffectProfileId, "EffectProfileId"),
+        ] {
+            let mode = match self.name(&format!("BookSettingPolicy.{name}")) {
+                Some("Default") => SelectMode::Default,
+                Some("Continue") => SelectMode::Continue,
+                Some("RestoreOrDefault") => SelectMode::RestoreOrDefault,
+                Some("RestoreOrContinue") => SelectMode::RestoreOrContinue,
+                Some("RestoreOrDefaultReset") => SelectMode::RestoreOrDefaultReset,
+                _ => policy.mode_for(key),
+            };
+            policy.set_mode(key, mode);
         }
+        policy
     }
 }
 
@@ -391,7 +473,7 @@ impl StagedSettings {
 mod tests {
     use super::*;
     use crate::neeview::schema::testing::mini;
-    use lt_core::book_setting::{AutoRotate, PageMode, PageSortMode, ReadOrder};
+    use lt_core::book_setting::{AutoRotate, PageMode, PageSelectMode, PageSortMode, ReadOrder};
     use serde_json::json;
 
     fn read(config: Value) -> (StagedSettings, Report) {
@@ -578,6 +660,61 @@ mod tests {
             );
             assert_eq!(staged.book_setting_policy().page, expected);
         }
+    }
+
+    #[test]
+    fn windows_only_susie_wic_and_cache_settings_are_explicitly_declined() {
+        let mut report = Report::default();
+        let full = crate::neeview::schema::Schema::neeview_46_3();
+        let config = json!({
+            "Susie": { "IsEnabled": true, "SusiePluginPath": "C:\\Susie" },
+            "Image": { "Standard": { "UseWicInformation": true } },
+            "Archive": { "SevenZip": { "X64DllPath": "C:\\7z.dll" } },
+            "System": { "IsTaskTrayEnabled": true, "Language": "ja" },
+            "Fonts": { "IsClearTypeEnabled": false },
+            "Window": { "IsRestoreAeroSnapPlacement": false },
+            "Thumbnail": { "ThumbnailCacheFilePath": "C:\\Cache.db" }
+        });
+        let staged = read_config(config.as_object().unwrap(), full, &mut report);
+        assert_eq!(staged.values.len(), 1);
+        assert_eq!(staged.values["System.Language"], json!("ja"));
+        assert!(report.unmapped.is_empty());
+        let declined: Vec<_> = report
+            .declined
+            .iter()
+            .map(|item| (item.at.as_str(), item.category))
+            .collect();
+        assert_eq!(
+            declined,
+            [
+                ("Config.Susie.IsEnabled", DeclineCategory::Susie),
+                ("Config.Susie.SusiePluginPath", DeclineCategory::Susie),
+                (
+                    "Config.Image.Standard.UseWicInformation",
+                    DeclineCategory::Wic
+                ),
+                (
+                    "Config.Archive.SevenZip.X64DllPath",
+                    DeclineCategory::WindowsOnly
+                ),
+                (
+                    "Config.System.IsTaskTrayEnabled",
+                    DeclineCategory::WindowsOnly
+                ),
+                (
+                    "Config.Fonts.IsClearTypeEnabled",
+                    DeclineCategory::WindowsOnly
+                ),
+                (
+                    "Config.Window.IsRestoreAeroSnapPlacement",
+                    DeclineCategory::WindowsOnly
+                ),
+                (
+                    "Config.Thumbnail.ThumbnailCacheFilePath",
+                    DeclineCategory::CacheOrBinary
+                ),
+            ]
+        );
     }
 
     #[test]

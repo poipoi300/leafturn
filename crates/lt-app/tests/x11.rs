@@ -1,4 +1,4 @@
-//! The reader on a real X11 server: XDND file drops and the display scale.
+//! Reader startup, XDND file drops and display scaling on a real X11 server.
 //!
 //! Each test starts its own headless sway with Xwayland in a fresh runtime
 //! directory, launches `lt-app` with an environment that names only that X
@@ -25,8 +25,9 @@ use x11rb::{
         Event,
         xproto::{
             AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _,
-            CreateWindowAux, EventMask, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
-            Window, WindowClass,
+            CreateWindowAux, EventMask, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, KeyButMask,
+            KeyPressEvent, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, Window,
+            WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -40,6 +41,8 @@ x11rb::atom_manager! {
         _NET_WM_NAME,
         UTF8_STRING,
         RESOURCE_MANAGER,
+        WM_PROTOCOLS,
+        WM_DELETE_WINDOW,
         XdndAware,
         XdndEnter,
         XdndPosition,
@@ -62,7 +65,7 @@ const WINDOW: (u16, u16) = (900, 720);
 /// scale tested, is never clamped to the display.
 const OUTPUT: (u32, u32) = (3840, 2160);
 /// Environment that could point a child at the user's own session.
-const SESSION_VARIABLES: [&str; 7] = [
+const SESSION_VARIABLES: [&str; 9] = [
     "WAYLAND_DISPLAY",
     "WAYLAND_SOCKET",
     "SWAYSOCK",
@@ -70,6 +73,8 @@ const SESSION_VARIABLES: [&str; 7] = [
     "I3SOCK",
     "DBUS_SESSION_BUS_ADDRESS",
     "HYPRLAND_INSTANCE_SIGNATURE",
+    "PULSE_SERVER",
+    "PIPEWIRE_REMOTE",
 ];
 
 /// Polls `probe` until it returns a value; panics after [`PATIENCE`].
@@ -233,10 +238,16 @@ impl Lane {
             .any(|variable| variable == runtime.as_bytes())
     }
 
-    /// A fresh profile directory for one `lt-app` instance.
+    /// An isolated profile with the first-run importer dismissed.
     fn profile(&self, name: &str) -> PathBuf {
         let profile = self.directory.path().join(name);
         fs::create_dir(&profile).unwrap();
+        lt_settings::neeview::apply::ProfileTarget::new(
+            profile.join("config/leafturn"),
+            profile.join("data/leafturn"),
+        )
+        .dismiss_first_run_import()
+        .unwrap();
         profile
     }
 
@@ -459,6 +470,65 @@ impl X {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("the window title stayed {last:?}");
+    }
+
+    fn type_keys(&self, window: Window, keysyms: impl IntoIterator<Item = (u32, KeyButMask)>) {
+        let setup = self.connection.setup();
+        let mapping = self
+            .connection
+            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        for (keysym, state) in keysyms {
+            let offset = mapping
+                .keysyms
+                .chunks_exact(usize::from(mapping.keysyms_per_keycode))
+                .position(|row| row[0] == keysym)
+                .expect("key in the Xwayland keyboard map");
+            let mut event = KeyPressEvent {
+                response_type: KEY_PRESS_EVENT,
+                detail: setup.min_keycode + u8::try_from(offset).unwrap(),
+                time: CURRENT_TIME,
+                root: self.root,
+                event: window,
+                child: NONE,
+                state,
+                same_screen: true,
+                ..Default::default()
+            };
+            self.connection
+                .send_event(false, window, EventMask::KEY_PRESS, event)
+                .unwrap()
+                .check()
+                .unwrap();
+            event.response_type = KEY_RELEASE_EVENT;
+            self.connection
+                .send_event(false, window, EventMask::KEY_RELEASE, event)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+    }
+
+    fn close(&self, window: Window, app: &mut App) {
+        let request = ClientMessageEvent::new(
+            32,
+            window,
+            self.atoms.WM_PROTOCOLS,
+            [self.atoms.WM_DELETE_WINDOW, CURRENT_TIME, 0, 0, 0],
+        );
+        self.connection
+            .send_event(false, window, EventMask::NO_EVENT, request)
+            .unwrap()
+            .check()
+            .unwrap();
+        let status = eventually("lt-app to quit", || app.child.try_wait().unwrap());
+        assert!(
+            status.success(),
+            "{}",
+            fs::read_to_string(&app.log).unwrap()
+        );
     }
 
     /// Sets the X resource database the way `xrdb` does, so the next X
@@ -847,6 +917,125 @@ fn blank_reader(lane: &Lane, x: &X) -> (App, Window, (u16, u16)) {
     assert_eq!(x.title_when(window, |title| !title.is_empty()), "Leafturn");
     let geometry = x.connection.get_geometry(window).unwrap().reply().unwrap();
     (app, window, (geometry.width, geometry.height))
+}
+
+const XK_RETURN: u32 = 0xff0d;
+const XK_ESCAPE: u32 = 0xff1b;
+const IMPORT_WINDOW_TITLE: &str = "Leafturn — Import from NeeView";
+
+#[test]
+fn first_run_dismissal_opens_the_book_and_is_remembered() {
+    use lt_settings::neeview::apply::ProfileTarget;
+
+    let Some(lane) = Lane::start() else { return };
+    let x = X::connect(&lane);
+    let profile = lane.directory.path().join("fresh-profile");
+    fs::create_dir(&profile).unwrap();
+    let target = ProfileTarget::new(
+        profile.join("config/leafturn"),
+        profile.join("data/leafturn"),
+    );
+    let uri = book(&lane, "first-run.cbz");
+    let mut app = lane.spawn(&mut lane.app(&profile, [uri.trim()]));
+    let wizard = x.window_of(&app);
+    assert_eq!(
+        x.title_when(wizard, |title| !title.is_empty()),
+        IMPORT_WINDOW_TITLE
+    );
+    assert!(target.needs_first_run_import());
+    assert!(!target.library_path().exists());
+
+    x.type_keys(wizard, [(XK_ESCAPE, KeyButMask::default())]);
+    let reader = eventually("the wizard to close and the reader to open", || {
+        app.assert_running();
+        let windows = x.windows_of(app.pid());
+        matches!(windows.as_slice(), [reader] if *reader != wizard).then(|| windows[0])
+    });
+    assert!(
+        x.title_when(reader, |title| title.contains("page 10.png"))
+            .contains("first-run.cbz")
+    );
+    assert!(target.data_dir.join("neeview-import-skipped").is_file());
+    assert!(!target.settings_path().exists());
+    assert!(!target.import_state_path().exists());
+    x.close(reader, &mut app);
+
+    let mut app = lane.spawn(&mut lane.app(&profile, ["--blank"]));
+    let reader = x.window_of(&app);
+    assert_eq!(x.title_when(reader, |title| !title.is_empty()), "Leafturn");
+    x.close(reader, &mut app);
+}
+
+#[test]
+fn first_run_acceptance_waits_for_continue_and_releases_the_profile_lock() {
+    use lt_settings::native::SettingsFile;
+    use lt_settings::neeview::apply::ProfileTarget;
+
+    let Some(lane) = Lane::start() else { return };
+    let x = X::connect(&lane);
+    let profile = lane.directory.path().join("fresh-profile");
+    let source = profile.join("neeview");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("UserSetting.json"),
+        r#"{"Format":"NeeView/46.3.0","Config":{"Theme":{"ThemeType":"Light"}}}"#,
+    )
+    .unwrap();
+    let target = ProfileTarget::new(
+        profile.join("config/leafturn"),
+        profile.join("data/leafturn"),
+    );
+    let mut app = lane.spawn(&mut lane.app(&profile, ["--blank"]));
+    let wizard = x.window_of(&app);
+    assert_eq!(
+        x.title_when(wizard, |title| !title.is_empty()),
+        IMPORT_WINDOW_TITLE
+    );
+
+    let status = lane.app(&profile, ["--import-wizard"]).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        fs::read_to_string(&app.log)
+            .unwrap()
+            .contains("Could not acquire the profile lock")
+    );
+
+    let unmodified = KeyButMask::default();
+    x.type_keys(
+        wizard,
+        [(XK_RETURN, unmodified)]
+            .into_iter()
+            .chain(b"neeview".iter().map(|&key| (u32::from(key), unmodified)))
+            .chain([(XK_RETURN, KeyButMask::CONTROL); 2]),
+    );
+    eventually("the wizard to save the import", || {
+        app.assert_running();
+        target.import_state_path().is_file().then_some(())
+    });
+    assert_eq!(
+        x.windows_of(app.pid()),
+        [wizard],
+        "the reader opened before Continue"
+    );
+    let settings = SettingsFile::new(target.settings_path()).load().unwrap();
+    assert_eq!(format!("{:?}", settings.settings().theme), "Light");
+
+    x.type_keys(wizard, [(XK_RETURN, unmodified)]);
+    let reader = eventually("the reader to open after Continue", || {
+        app.assert_running();
+        let windows = x.windows_of(app.pid());
+        matches!(windows.as_slice(), [reader] if *reader != wizard).then(|| windows[0])
+    });
+    assert_eq!(x.title_when(reader, |title| !title.is_empty()), "Leafturn");
+    x.close(reader, &mut app);
+
+    let mut app = lane.spawn(&mut lane.app(&profile, ["--import-wizard"]));
+    let wizard = x.window_of(&app);
+    assert_eq!(
+        x.title_when(wizard, |title| !title.is_empty()),
+        IMPORT_WINDOW_TITLE
+    );
+    x.close(wizard, &mut app);
 }
 
 /// A real XDND drop of a book onto a blank reader opens that book there.

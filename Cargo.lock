@@ -5619,7 +5619,8 @@ dependencies = [
 name = "lt-settings"
 version = "0.1.0"
 dependencies = [
- "flate2",
+ "cap-fs-ext",
+ "cap-std",
  "jiff",
  "lt-catalog",
  "lt-command",
@@ -5627,6 +5628,8 @@ dependencies = [
  "lt-i18n",
  "lt-input",
  "lt-json",
+ "lt-provider-zip",
+ "lt-source",
  "lt-theme",
  "serde",
  "serde_json",
@@ -5634,7 +5637,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.2.1+spec-1.1.0",
- "zip",
 ]
 
 [[package]]

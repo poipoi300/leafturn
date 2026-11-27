@@ -45,6 +45,9 @@ The book-value keys are `PageMode`, `BookReadOrder`, `IsSupportedDividePage`,
 `Page`, which accepts `Default`, `RestoreOrDefault` and
 `RestoreOrDefaultReset`. Other policy fields also accept `Continue` and
 `RestoreOrContinue`. Reading position belongs to per-book memory.
+[RFC 0166](0166-book-policy-neeview-import.md) specifies the full per-field
+transition/reopen contract and transactional NeeView 46.3 import into these
+tables.
 
 The optional `View` table added in [#30](https://github.com/poipoi300/leafturn/issues/30)
 keeps version 1 files readable. `RotateCenter` and `FlipCenter` accept `View`,

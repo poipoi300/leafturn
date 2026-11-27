@@ -174,6 +174,7 @@ impl ReaderLaunch {
     }
 
     /// The library that remembers reading, if one was given.
+    #[cfg(test)]
     pub fn library(&self) -> Option<remember::Library> {
         self.library.clone()
     }
@@ -1683,5 +1684,137 @@ PresetPageReadOrder = "LeftToRight"
         app.run_until_parked();
         app.update(|cx| cx.shutdown());
         assert_eq!(live.library().unwrap().recall(&book).unwrap(), before);
+    }
+
+    #[test]
+    fn per_field_book_setting_policy_resolves_independently_across_transitions_and_reopen() {
+        use lt_core::book_setting::{
+            BookSettingPolicy, PageMode, PageSortMode, ReadOrder, SelectMode,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let settings_path = directory.path().join("settings.toml");
+        let series = series(directory.path());
+        let vol_1 = series.join("Vol 1.cbz");
+        let vol_2 = series.join("Vol 2.cbz");
+
+        // Configure a mixed per-field policy exercising all five SelectMode variants:
+        // - page_mode: Continue (carries current value across transitions and reopen)
+        // - read_order: Default (always resets to default RightToLeft)
+        // - sort_mode: RestoreOrDefault (unremembered -> default FileName; reopen -> restores Entry)
+        // - divide_page: RestoreOrContinue (unremembered -> continues true; reopen -> restores true)
+        // - wide_page: RestoreOrDefaultReset (unremembered -> default true; reopen -> restores false)
+        let mut native = NativeSettings::default();
+        native.default_book.page_mode = PageMode::SinglePage;
+        native.default_book.read_order = ReadOrder::RightToLeft;
+        native.default_book.sort_mode = PageSortMode::FileName;
+        native.default_book.divide_page = false;
+        native.default_book.wide_page = true;
+        native.book_policy = BookSettingPolicy {
+            page_mode: SelectMode::Continue,
+            read_order: SelectMode::Default,
+            sort_mode: SelectMode::RestoreOrDefault,
+            divide_page: SelectMode::RestoreOrContinue,
+            wide_page: SelectMode::RestoreOrDefaultReset,
+            ..BookSettingPolicy::default()
+        };
+        SettingsFile::new(&settings_path).save(&native).unwrap();
+
+        let args = super::super::arguments()
+            .try_get_matches_from([
+                "lt-app".as_ref(),
+                "--settings".as_ref(),
+                settings_path.as_os_str(),
+                "--library".as_ref(),
+                library.as_os_str(),
+                vol_1.as_os_str(),
+            ])
+            .unwrap();
+        let launch = ReaderLaunch::from_args(&args).unwrap();
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            super::super::open_window(vol_1.clone(), launch.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        let run_book = |app: &mut gpui_kit::TestAppContext, id: CommandId| {
+            let invocation = id.spec().invocation(None).unwrap();
+            app.update_window(window.into(), |view, window, cx| {
+                let reader = view.downcast::<ReaderView>().unwrap();
+                reader.update(cx, |reader, cx| {
+                    assert!(
+                        reader.dispatch_book(invocation, window, cx),
+                        "{id:?} from {:?}",
+                        reader.book_setting()
+                    );
+                });
+            })
+            .unwrap();
+            app.run_until_parked();
+        };
+
+        // On Vol 1: change all five independently governed fields away from default.
+        run_book(&mut app, CommandId::ToggleDividePages); // false -> true
+        run_book(&mut app, CommandId::TogglePageMode); // SinglePage -> WidePage
+        run_book(&mut app, CommandId::ToggleReadOrder); // RightToLeft -> LeftToRight
+        run_book(&mut app, CommandId::ToggleWidePages); // true -> false
+        app.simulate_keystrokes(window.into(), "1"); // SortMode -> Entry
+        app.run_until_parked();
+
+        let vol1_setting = app.update(|cx| window.read(cx).unwrap().book_setting().clone());
+        assert_eq!(vol1_setting.page_mode, PageMode::WidePage);
+        assert_eq!(vol1_setting.read_order, ReadOrder::LeftToRight);
+        assert_eq!(vol1_setting.sort_mode, PageSortMode::Entry);
+        assert!(vol1_setting.divide_page);
+        assert!(!vol1_setting.wide_page);
+
+        // Transition Vol 1 -> Vol 2 (unremembered):
+        // - page_mode (Continue): stays WidePage
+        // - read_order (Default): resets to RightToLeft
+        // - sort_mode (RestoreOrDefault): unremembered -> default FileName
+        // - divide_page (RestoreOrContinue): unremembered -> continues true
+        // - wide_page (RestoreOrDefaultReset): unremembered -> default true
+        app.update(|cx| launch.clone().replace(vol_2.clone(), window, cx))
+            .unwrap();
+        app.run_until_parked();
+        let vol2_setting = app.update(|cx| window.read(cx).unwrap().book_setting().clone());
+        assert_eq!(vol2_setting.page_mode, PageMode::WidePage);
+        assert_eq!(vol2_setting.read_order, ReadOrder::RightToLeft);
+        assert_eq!(vol2_setting.sort_mode, PageSortMode::FileName);
+        assert!(vol2_setting.divide_page);
+        assert!(vol2_setting.wide_page);
+
+        // Mutate Vol 2's page_mode (to SinglePage) and divide_page (to false) so
+        // current_book differs from Vol 1's remembered values.
+        run_book(&mut app, CommandId::TogglePageMode); // WidePage -> SinglePage
+        run_book(&mut app, CommandId::ToggleDividePages); // true -> false
+        let vol2_after = app.update(|cx| window.read(cx).unwrap().book_setting().clone());
+        assert_eq!(vol2_after.page_mode, PageMode::SinglePage);
+        assert!(!vol2_after.divide_page);
+
+        // Reopen Vol 1 (remembered in library.sqlite):
+        // - page_mode (Continue): carries Vol 2's SinglePage
+        // - read_order (Default): stays default RightToLeft (ignores Vol 1's LeftToRight)
+        // - sort_mode (RestoreOrDefault): restores Vol 1's remembered Entry
+        // - divide_page (RestoreOrContinue): restores Vol 1's remembered true
+        // - wide_page (RestoreOrDefaultReset): restores Vol 1's remembered false
+        app.update(|cx| launch.clone().replace(vol_1.clone(), window, cx))
+            .unwrap();
+        app.run_until_parked();
+        let reopened = app.update(|cx| window.read(cx).unwrap().book_setting().clone());
+        assert_eq!(reopened.page_mode, PageMode::SinglePage);
+        assert_eq!(reopened.read_order, ReadOrder::RightToLeft);
+        assert_eq!(reopened.sort_mode, PageSortMode::Entry);
+        assert!(reopened.divide_page);
+        assert!(!reopened.wide_page);
+
+        app.update(|cx| cx.shutdown());
     }
 }
