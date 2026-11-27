@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::document::{OutlinePage, PageGeometry, PageView};
+use crate::scene::SceneBounds;
 use crate::types::{
     DecodeRequest, Description, FrameShape, ListPage, ProbeResult, ProviderError, ProviderInfo,
 };
@@ -24,8 +25,9 @@ pub const WORKER_FD: i32 = 3;
 /// The environment variable that announces [`WORKER_FD`] to the worker.
 pub const WORKER_FD_ENV: &str = "LT_WORKER_FD";
 
-/// Bumped on any incompatible message change.
-pub const PROTOCOL_VERSION: u16 = 3;
+/// Native framing and format-message revision. Revision 4 adds scene grants
+/// and bounds. Peers must match this version even when using legacy messages.
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Bytes before the payload.
 pub const HEADER_BYTES: usize = 6;
@@ -121,6 +123,12 @@ pub enum HostMessage {
     },
     /// The result of the worker's last sink call.
     SinkReply(Result<(), ProviderError>),
+    /// Answer to [`WorkerMessage::GrantRequest`]. When `ok` is true, one
+    /// read-only descriptor is attached. The worker never learns a path.
+    Grant {
+        /// Whether the host had already granted `uri`.
+        ok: bool,
+    },
 }
 
 /// What the worker achieved when asked to confine itself.
@@ -175,6 +183,14 @@ pub enum WorkerMessage {
     Outlined(Result<OutlinePage, ProviderError>),
     /// Reply to [`HostMessage::ReadMember`], naming the byte count in the arena.
     MemberRead(Result<u32, ProviderError>),
+    /// Asks for bytes of an external buffer the host already decided to allow.
+    /// The worker sends this only while the host is waiting for `Opened`.
+    GrantRequest {
+        /// Normalised relative URI.
+        uri: String,
+    },
+    /// Bounds of the scene opened on this worker.
+    SceneMeta(SceneBounds),
 }
 
 /// Protocol failures. Any of these ends the connection.
@@ -189,6 +205,9 @@ pub enum WireError {
     /// The peer speaks another protocol version.
     #[error("protocol version {0}, expected {PROTOCOL_VERSION}")]
     Version(u16),
+    /// The peer reported another stream message revision at hello.
+    #[error("stream protocol version {0}, expected {expected}", expected = crate::stream::STREAM_PROTOCOL)]
+    StreamVersion(u16),
     /// The announced payload exceeds [`MAX_PAYLOAD_BYTES`].
     #[error("payload of {0} bytes exceeds the limit")]
     TooLarge(u64),
@@ -323,6 +342,38 @@ mod tests {
             format: PixelFormat::Rgba8,
             alpha: AlphaMode::Opaque,
         }));
+    }
+
+    #[test]
+    fn scene_messages_follow_existing_format_discriminants() {
+        let sink_reply = encode(&HostMessage::SinkReply(Ok(()))).unwrap();
+        assert_eq!(sink_reply[HEADER_BYTES], 11);
+        let grant = encode(&HostMessage::Grant { ok: true }).unwrap();
+        assert_eq!(&grant[HEADER_BYTES..], &[12, 1]);
+        assert_eq!(
+            decode::<HostMessage>(&grant[HEADER_BYTES..]).unwrap(),
+            HostMessage::Grant { ok: true }
+        );
+
+        let member_read = encode(&WorkerMessage::MemberRead(Ok(7))).unwrap();
+        assert_eq!(member_read[HEADER_BYTES], 11);
+        let request = WorkerMessage::GrantRequest {
+            uri: "a.bin".into(),
+        };
+        assert_eq!(encode(&request).unwrap()[HEADER_BYTES], 12);
+        round_trip(&request);
+        let meta = WorkerMessage::SceneMeta(SceneBounds::default());
+        assert_eq!(encode(&meta).unwrap()[HEADER_BYTES], 13);
+        round_trip(&meta);
+    }
+
+    #[test]
+    fn revision_three_cannot_enter_the_revision_four_exchange() {
+        let mut frame = encode(&HostMessage::Close { session: 1 }).unwrap();
+        assert_eq!(&frame[4..HEADER_BYTES], &[4, 0]);
+        frame[4..HEADER_BYTES].copy_from_slice(&3_u16.to_le_bytes());
+        let header = frame[..HEADER_BYTES].try_into().unwrap();
+        assert!(matches!(payload_len(header), Err(WireError::Version(3))));
     }
 
     #[test]

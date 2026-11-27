@@ -481,13 +481,13 @@ impl StagedPrintFile {
         let hex = encode_hex(&random);
         let dir = std::env::temp_dir().join(format!("leafturn-print-{hex}"));
 
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
         }
-        builder.create(&dir)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&dir)?;
 
         let file = dir.join(format!("sheet.{}", format.extension()));
         let guard = Self {
@@ -591,7 +591,8 @@ mod tests {
             program: String,
             args: Vec<OsString>,
             bytes: Vec<u8>,
-            dir_mode: Option<u32>,
+            #[cfg(unix)]
+            dir_mode: u32,
         }
 
         #[derive(Default)]
@@ -607,14 +608,13 @@ mod tests {
                 let dir_mode = {
                     use std::os::unix::fs::PermissionsExt as _;
                     let parent = path.parent().unwrap();
-                    Some(fs::metadata(parent).unwrap().permissions().mode() & 0o777)
+                    fs::metadata(parent).unwrap().permissions().mode() & 0o777
                 };
-                #[cfg(not(unix))]
-                let dir_mode = None;
                 self.seen.lock().unwrap().push(CapturedCall {
                     program: program.to_owned(),
                     args: args.to_vec(),
                     bytes,
+                    #[cfg(unix)]
                     dir_mode,
                 });
                 Ok(CommandOutcome {
@@ -641,7 +641,7 @@ mod tests {
         assert_eq!(captured[0].program, "lp");
         assert_eq!(captured[0].bytes, req.payload);
         #[cfg(unix)]
-        assert_eq!(captured[0].dir_mode, Some(0o700));
+        assert_eq!(captured[0].dir_mode, 0o700);
 
         // Staged file and temp directory were cleaned up on return.
         let staged_path = PathBuf::from(captured[0].args.last().unwrap());

@@ -184,7 +184,7 @@ impl ReaderLaunch {
 
     /// Whether `path` opens as an archive book.
     fn is_archive(&self, path: &Path) -> bool {
-        self.book.zip.matches(path) || crate::archive::is_rar(path)
+        self.book.zip.matches(path) || crate::archive::is_worker_archive(path)
     }
 
     /// Binds the open shortcuts and shares the settings with every window,

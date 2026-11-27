@@ -1,0 +1,173 @@
+//! 7z books through the same confined worker and descriptor protocol as RAR.
+#![cfg(target_os = "linux")]
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use lt_format_api::{AccessClass, EntryKind, FormatProvider, Limit, ProbeResult, ProviderError};
+use lt_format_host::{
+    book::{Book, MEMBER_BYTES},
+    registry::{Executor, Registration, Registry},
+    source::FileSource,
+    worker::{WorkerProvider, WorkerSpec},
+};
+use lt_png::PngProvider;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn worker() -> WorkerProvider {
+    let mut spec = WorkerSpec::new(env!("CARGO_BIN_EXE_lt-archive-worker").into());
+    spec.args.push("--7z".into());
+    spec.arena_bytes = u64::from(MEMBER_BYTES);
+    WorkerProvider::start(spec).expect("confined 7z worker starts")
+}
+
+#[test]
+fn lists_members_in_archive_order_across_pages() {
+    let mut worker = worker();
+    assert_eq!(worker.info().id, "org.leafturn.7z");
+    assert_eq!(worker.info().extensions, ["7z", "cb7"]);
+    assert_eq!(
+        worker.probe(b"PK\x03\x04", Some("book.cb7")).unwrap(),
+        ProbeResult::NOT_MINE
+    );
+    let head = include_bytes!("fixtures/pages.7z");
+    let probe = worker.probe(head, None).unwrap();
+    assert_eq!(probe.score, 100);
+    assert_eq!(probe.access, AccessClass::SolidGroup);
+
+    for (name, access) in [
+        ("pages.7z", AccessClass::Random),
+        ("solid.cb7", AccessClass::SolidGroup),
+        ("stored.7z", AccessClass::Random),
+    ] {
+        let source = FileSource::open(&fixture(name)).unwrap();
+        let mut session = worker.open(Box::new(source)).unwrap();
+        assert!(session.list(0, 0).unwrap().entries.is_empty());
+        let first = session.list(0, 2).unwrap();
+        assert_eq!(first.next, Some(2));
+        assert_eq!(first.entries[0].kind, EntryKind::Directory);
+        assert_eq!(first.entries[1].size, Some(0));
+        let second = session.list(2, 2).unwrap();
+        assert_eq!(second.next, None);
+        assert_eq!(session.list(2, 2).unwrap(), second);
+        assert!(session.list(4, 2).unwrap().entries.is_empty());
+        assert!(second.entries.iter().all(|entry| entry.access == access));
+        assert!(
+            second
+                .entries
+                .iter()
+                .all(|entry| entry.encoding_hint.as_deref() == Some("utf-8"))
+        );
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .chain(&second.entries)
+                .map(|entry| (entry.token, std::str::from_utf8(&entry.raw_name).unwrap()))
+                .collect::<Vec<_>>(),
+            [
+                (0, "chapter"),
+                (1, "notes.txt"),
+                (2, "chapter/頁2.png"),
+                (3, "page 10.png")
+            ]
+        );
+
+        assert_eq!(session.read_member(1, 0), Ok(vec![]));
+        assert!(matches!(
+            session.read_member(0, MEMBER_BYTES),
+            Err(ProviderError::OutputRejected(_))
+        ));
+        assert!(matches!(
+            session.read_member(4, MEMBER_BYTES),
+            Err(ProviderError::OutputRejected(_))
+        ));
+        assert_eq!(
+            session.read_member(2, 1),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+        assert_eq!(
+            session.read_member(2, MEMBER_BYTES + 1),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+        assert_eq!(session.describe(), Err(ProviderError::Unsupported));
+    }
+}
+
+#[test]
+fn opens_7z_and_cb7_books_and_decodes_pngs_in_both_directions() {
+    let mut archives = Registry::default();
+    archives
+        .register(Registration {
+            provider: Box::new(worker()),
+            executor: Executor::Worker,
+            priority: 0,
+        })
+        .unwrap();
+    for name in ["pages.7z", "solid.cb7", "stored.7z"] {
+        let mut stills = Registry::default();
+        stills
+            .register(Registration {
+                provider: Box::new(PngProvider::default()),
+                executor: Executor::Builtin,
+                priority: 0,
+            })
+            .unwrap();
+        let mut book = Book::open(&fixture(name), &mut archives, stills).unwrap();
+        assert_eq!(book.count(), 2);
+        for (index, name, width, height) in [
+            (0, "chapter/頁2.png", 64, 48),
+            (1, "page 10.png", 41, 19),
+            (0, "chapter/頁2.png", 64, 48),
+            (1, "page 10.png", 41, 19),
+        ] {
+            assert_eq!(book.name(index).as_deref(), Some(name));
+            let frame = book.decode(index).unwrap().frame;
+            assert_eq!((frame.shape.width, frame.shape.height), (width, height));
+            assert_eq!(&frame.pixels[..8], &[0, 0, 0, 255, 7, 13, 0, 254]);
+        }
+    }
+}
+
+#[test]
+fn opens_and_reads_a_sparse_two_gib_archive() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(include_bytes!("fixtures/solid.cb7"))
+        .unwrap();
+    file.as_file().set_len(2 << 30).unwrap();
+
+    let source = FileSource::open(file.path()).unwrap();
+    let mut worker = worker();
+    let mut session = worker.open(Box::new(source)).unwrap();
+    assert_eq!(session.list(0, 10).unwrap().entries.len(), 4);
+    assert_eq!(
+        session.read_member(3, MEMBER_BYTES).unwrap(),
+        include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png")
+    );
+}
+
+#[test]
+fn encrypted_headers_members_and_unsupported_methods_return_typed_errors() {
+    let mut worker = worker();
+    let source = FileSource::open(&fixture("encrypted-header.7z")).unwrap();
+    assert_eq!(
+        worker.open(Box::new(source)).err(),
+        Some(ProviderError::PasswordRequired)
+    );
+    for (name, expected) in [
+        ("encrypted-data.7z", ProviderError::PasswordRequired),
+        ("ppmd.7z", ProviderError::Unsupported),
+    ] {
+        let source = FileSource::open(&fixture(name)).unwrap();
+        let mut session = worker.open(Box::new(source)).unwrap();
+        assert_eq!(session.list(0, 10).unwrap().entries.len(), 4);
+        assert_eq!(session.read_member(2, MEMBER_BYTES), Err(expected));
+    }
+}

@@ -5,6 +5,7 @@ mod legacy;
 mod parameter;
 mod preset;
 mod roster;
+mod scene;
 mod state;
 
 pub use legacy::{
@@ -19,6 +20,7 @@ pub use parameter::{
 };
 pub use preset::{InputSettings, PageReadOrder, Preset, PresetShortcut, Source};
 pub use roster::CommandId;
+pub use scene::{ORBIT_STEP, PAN_STEP, SceneCameraDelta, ZOOM_STEP};
 pub use state::{
     Availability, BookDirection, BookState, Checked, DisabledReason, ReaderState, TurnDirection,
     WindowState,
@@ -144,6 +146,16 @@ impl CommandId {
                 | Self::ZoomOut
                 | Self::LoupeScaleUp
                 | Self::LoupeScaleDown
+                | Self::SceneOrbitLeft
+                | Self::SceneOrbitRight
+                | Self::SceneOrbitUp
+                | Self::SceneOrbitDown
+                | Self::ScenePanLeft
+                | Self::ScenePanRight
+                | Self::ScenePanUp
+                | Self::ScenePanDown
+                | Self::SceneZoomIn
+                | Self::SceneZoomOut
         )
     }
 }

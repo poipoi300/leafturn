@@ -442,7 +442,7 @@ fn check_formats(inventory: &Inventory, problems: &mut Vec<String>) {
         .iter()
         .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
         .collect();
-    let workers = BTreeSet::from(["cbr".to_owned()]);
+    let workers = BTreeSet::from(["cbr".to_owned(), "7z".to_owned(), "cb7".to_owned()]);
     for (kind, expected, owner) in [
         (FormatKind::Still, &stills, "the still-image providers"),
         (FormatKind::Zip, &zips, "ZipOptions::default()"),

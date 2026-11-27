@@ -41,7 +41,7 @@ fn help_prints_the_invocation_and_controls() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(
         help.contains(
-            "lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr>..."
+            "lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7>..."
         )
     );
     for flag in [
