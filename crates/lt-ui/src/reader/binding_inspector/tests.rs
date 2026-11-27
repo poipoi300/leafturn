@@ -197,7 +197,14 @@ fn keys_on_the_pad_are_explained_with_where_they_came_from_and_never_run() {
     assert_eq!(report(&window).input, last);
     window.simulate_keystroke("f");
     window.simulate_keystroke("f");
-    assert!(window.read(|view, _| view.binding_inspector.session.as_ref().unwrap().held.is_some()));
+    assert!(window.read(|view, _| {
+        view.binding_inspector
+            .session
+            .as_ref()
+            .unwrap()
+            .held
+            .is_some()
+    }));
     window.update(|view, window, cx| {
         view.pad_key_up(
             &KeyUpEvent {
@@ -214,11 +221,25 @@ fn keys_on_the_pad_are_explained_with_where_they_came_from_and_never_run() {
             cx,
         );
     });
-    assert!(window.read(|view, _| view.binding_inspector.session.as_ref().unwrap().held.is_none()));
+    assert!(window.read(|view, _| {
+        view.binding_inspector
+            .session
+            .as_ref()
+            .unwrap()
+            .held
+            .is_none()
+    }));
     // Blur forgets what is held.
     window.simulate_keystroke("f");
     window.simulate_keystroke("tab");
-    assert!(window.read(|view, _| view.binding_inspector.session.as_ref().unwrap().held.is_none()));
+    assert!(window.read(|view, _| {
+        view.binding_inspector
+            .session
+            .as_ref()
+            .unwrap()
+            .held
+            .is_none()
+    }));
 }
 
 #[test]
@@ -756,7 +777,14 @@ fn a_page_turn_that_the_reading_order_reverses_says_so() {
 fn the_key_that_opened_the_inspector_is_not_pressed_again_by_its_repeats() {
     let (_app, mut window) = inspecting();
     // The `i` of Ctrl+K I is still down when the pad takes the keyboard.
-    let held = window.read(|view, _| view.binding_inspector.session.as_ref().unwrap().held.clone());
+    let held = window.read(|view, _| {
+        view.binding_inspector
+            .session
+            .as_ref()
+            .unwrap()
+            .held
+            .clone()
+    });
     assert_eq!(held.as_deref(), Some("i"));
     window.simulate_keystroke("i");
     assert_eq!(window.read(|view, _| view.inspector_report()), None);

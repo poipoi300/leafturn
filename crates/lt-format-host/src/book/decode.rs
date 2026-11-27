@@ -613,6 +613,8 @@ fn decode_image(
         frame,
         pixel_aspect,
         orientation: description.orientation,
+        color: description.color,
+        icc_profile: description.icc_profile.map(Arc::from),
         detail_size,
         native_frame_bytes: native_bytes,
         display_size,
@@ -940,6 +942,7 @@ mod tests {
                 page_count: 0,
                 orientation: 6,
                 icc_profile: None,
+                color: lt_format_api::ColorInfo::default(),
                 modes: DecodeModes {
                     full: true,
                     scaled: true,

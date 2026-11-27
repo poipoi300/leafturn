@@ -68,6 +68,16 @@ pub struct ProviderInfo {
     pub extensions: Vec<String>,
 }
 
+/// Hard upper bound on embedded ICC profile bytes crossing the provider contract.
+///
+/// Covers large real-world CMYK LUT profiles while staying below the 4 MiB wire
+/// payload ceiling so hostile multi-MB ICC chunks cannot trigger OOM.
+pub const MAX_ICC_PROFILE_BYTES: usize = 2 << 20;
+
+/// Metadata byte cap enforced by reader-configured providers when extracting
+/// embedded ICC profiles.
+pub const READER_MAX_ICC_PROFILE_BYTES: usize = 1 << 20;
+
 /// Pixel layout of a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PixelFormat {
@@ -79,6 +89,8 @@ pub enum PixelFormat {
     Gray8,
     /// 16-bit little-endian red, green, blue, alpha.
     Rgba16,
+    /// 8-bit cyan, magenta, yellow, key (black) ink channels, opaque.
+    Cmyk8,
 }
 
 impl PixelFormat {
@@ -86,9 +98,79 @@ impl PixelFormat {
     #[must_use]
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
-            Self::Rgba8 | Self::Bgra8 => 4,
+            Self::Rgba8 | Self::Bgra8 | Self::Cmyk8 => 4,
             Self::Gray8 => 1,
             Self::Rgba16 => 8,
+        }
+    }
+}
+
+/// Source colour model prior to RGBA expansion, or CMYK for [`PixelFormat::Cmyk8`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ColorModel {
+    /// Red, green, blue (or indexed palette RGB).
+    #[default]
+    Rgb,
+    /// Single-channel luminance (with optional alpha).
+    Gray,
+    /// Four-channel subtractive CMYK ink.
+    Cmyk,
+}
+
+/// ITU-T H.273 / ISO/IEC 23091-2 coding-independent code points (CICP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Cicp {
+    /// Colour primaries code point (e.g. 1 = BT.709/sRGB, 12 = Display P3).
+    pub primaries: u8,
+    /// Transfer characteristics code point (e.g. 13 = sRGB, 8 = Linear).
+    pub transfer: u8,
+    /// Matrix coefficients code point (e.g. 0 = Identity/RGB, 1 = BT.709).
+    pub matrix: u8,
+    /// Full-range (`true`) vs narrow/video-range (`false`).
+    pub full_range: bool,
+}
+
+impl Cicp {
+    /// Canonical full-range SDR sRGB CICP tag `(1, 13, 0, true)`.
+    pub const SRGB: Self = Self {
+        primaries: 1,
+        transfer: 13,
+        matrix: 0,
+        full_range: true,
+    };
+
+    /// Canonical full-range Display P3 CICP tag `(12, 13, 0, true)`.
+    pub const DISPLAY_P3: Self = Self {
+        primaries: 12,
+        transfer: 13,
+        matrix: 0,
+        full_range: true,
+    };
+}
+
+/// Colour metadata preserved from the source container or bitstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ColorInfo {
+    /// Source colour model before any RGBA expansion.
+    pub model: ColorModel,
+    /// Native bits per channel (e.g. 8, 10, 12, 16), or 0 when unknown.
+    pub bit_depth: u8,
+    /// Embedded CICP / NCLX tags when present.
+    pub cicp: Option<Cicp>,
+    /// True when an embedded ICC profile exceeded the cap and was dropped.
+    pub icc_oversized: bool,
+    /// Active ICC profile byte cap enforced by the provider, when explicitly reported.
+    pub icc_cap_bytes: Option<u32>,
+}
+
+impl Default for ColorInfo {
+    fn default() -> Self {
+        Self {
+            model: ColorModel::Rgb,
+            bit_depth: 8,
+            cicp: None,
+            icc_oversized: false,
+            icc_cap_bytes: None,
         }
     }
 }
@@ -193,6 +275,8 @@ pub struct Description {
     pub orientation: u8,
     /// Embedded ICC profile bytes.
     pub icc_profile: Option<Vec<u8>>,
+    /// Source colour metadata (model, native bit depth, CICP, cap status).
+    pub color: ColorInfo,
     /// Supported decode targets.
     pub modes: DecodeModes,
     /// Peak bytes the provider needs beyond its output.
@@ -204,12 +288,21 @@ impl Description {
     ///
     /// # Errors
     ///
-    /// [`ProviderError::OutputRejected`] for an orientation outside 0..=8.
+    /// [`ProviderError::OutputRejected`] for an orientation outside 0..=8 or an
+    /// embedded ICC profile larger than [`MAX_ICC_PROFILE_BYTES`].
     pub fn checked(self) -> Result<Self, ProviderError> {
         if self.orientation > 8 {
             return Err(ProviderError::OutputRejected(format!(
                 "orientation {} outside 0..=8",
                 self.orientation
+            )));
+        }
+        if let Some(profile) = &self.icc_profile
+            && profile.len() > MAX_ICC_PROFILE_BYTES
+        {
+            return Err(ProviderError::OutputRejected(format!(
+                "ICC profile of {} bytes exceeds {MAX_ICC_PROFILE_BYTES}-byte limit",
+                profile.len()
             )));
         }
         Ok(self)
@@ -437,8 +530,8 @@ mod tests {
     }
 
     #[test]
-    fn orientations_outside_exif_are_refused() {
-        let description = |orientation| Description {
+    fn orientations_outside_exif_and_oversized_icc_are_refused() {
+        let description = |orientation, icc_profile| Description {
             width: 1,
             height: 1,
             format: PixelFormat::Rgba8,
@@ -446,14 +539,25 @@ mod tests {
             frames: Vec::new(),
             page_count: 0,
             orientation,
-            icc_profile: None,
+            icc_profile,
+            color: ColorInfo::default(),
             modes: DecodeModes::default(),
             peak_working_set: 0,
         };
-        assert!(description(8).checked().is_ok());
+        assert!(description(8, None).checked().is_ok());
+        assert!(
+            description(0, Some(vec![0; MAX_ICC_PROFILE_BYTES]))
+                .checked()
+                .is_ok()
+        );
         assert!(matches!(
-            description(9).checked(),
+            description(9, None).checked(),
             Err(ProviderError::OutputRejected(_))
         ));
+        assert!(matches!(
+            description(0, Some(vec![0; MAX_ICC_PROFILE_BYTES + 1])).checked(),
+            Err(ProviderError::OutputRejected(_))
+        ));
+        assert_eq!(PixelFormat::Cmyk8.bytes_per_pixel(), 4);
     }
 }

@@ -198,6 +198,7 @@ impl Session for PdfSession {
             page_count: self.pages,
             orientation: 0,
             icc_profile: None,
+            color: lt_format_api::ColorInfo::default(),
             modes: DecodeModes {
                 full: true,
                 scaled: true,

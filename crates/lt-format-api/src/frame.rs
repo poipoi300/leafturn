@@ -568,6 +568,7 @@ mod tests {
             page_count: 0,
             orientation: 0,
             icc_profile: None,
+            color: crate::types::ColorInfo::default(),
             modes: DecodeModes {
                 full: true,
                 scaled: true,

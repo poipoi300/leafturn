@@ -153,6 +153,7 @@ impl Session for PagesSession {
             page_count: self.0.count,
             orientation: 0,
             icc_profile: None,
+            color: lt_format_api::ColorInfo::default(),
             modes: DecodeModes {
                 full: true,
                 scaled: true,

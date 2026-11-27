@@ -236,6 +236,13 @@ hides the Effects panel and reports it as its checked state. The four effect
 commands confirm on the OSD whatever the chrome, as NeeView shows their
 message; the panel toggle stays quiet.
 
+[#179](https://github.com/poipoi300/leafturn/issues/179) registers
+`panel.file-info.toggle` (`ToggleVisibleFileInfo`, **I** shortcut, toggle
+parameter) for the right-docked file info and colour diagnostics panel. The
+reader dispatches it in any reader window, reports the panel in `WindowState`
+as `file_info_visible` (`Checked::FileInfo`), and includes the panel in the
+**F6** region ring.
+
 [#39](https://github.com/poipoi300/leafturn/issues/39) gives
 `window.fullscreen`, `window.maximize`, `window.focus.reader` and `app.close`
 their behaviour and keeps their IDs, parameters and availability. The source
@@ -370,6 +377,7 @@ pairing is queried outside facing mode.
 | `panel.page-slider.toggle` | `ToggleVisiblePageSlider` |
 | `panel.page-slider.hide-toggle` | `ToggleHidePageSlider` |
 | `panel.history.toggle` | `ToggleVisibleHistoryList` |
+| `panel.file-info.toggle` | `ToggleVisibleFileInfo` |
 | `panel.filmstrip.toggle` | `ToggleVisibleFilmStrip` |
 | `panel.filmstrip.hide-toggle` | `ToggleHideFilmStrip` |
 | `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite`, `SetBackgroundAuto`, `SetBackgroundCheck`, `SetBackgroundCheckDark`, `SetBackgroundCustom` |

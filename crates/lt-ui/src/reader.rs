@@ -40,6 +40,7 @@ mod compositor;
 pub(crate) mod decode;
 mod dock;
 mod effects;
+mod file_info;
 mod filmstrip;
 mod history;
 mod input;
@@ -71,6 +72,7 @@ pub use decode::{
 pub use thumbnails::ThumbnailSource;
 
 pub use binding_inspector::InspectorReport;
+pub use file_info::PageFileInfo;
 pub use history::{HistoryHost, RecentBook, Unreachable, install_history_host};
 pub use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
 pub use palette::{CommandHost, PaletteRow, Unavailable, install_command_host};
@@ -679,6 +681,7 @@ fn cached_page<'a>(
 
 struct VisiblePage {
     placement: PagePlacement,
+    name: String,
     model: gpui_kit::Entity<PageModel>,
     atlas: Rc<RefCell<AtlasState>>,
     lease: Option<decode::PagePixels>,
@@ -798,6 +801,8 @@ pub struct ReaderView {
     /// The book's effect profile, and the Effects panel, closed until
     /// `panel.effects.toggle` opens it.
     effects: effects::Effects,
+    /// The file info and colour diagnostics panel.
+    file_info: file_info::FileInfoPanel,
     page_slider: page_slider::PageSlider,
     filmstrip: filmstrip::Filmstrip,
     /// The filmstrip's cells for the frame being drawn.
@@ -1163,6 +1168,7 @@ impl ReaderView {
             page_list: page_list::PageList::new(cx),
             history: history::HistoryPanel::new(cx),
             effects: effects::Effects::new(options.book.effect_profile_id, cx),
+            file_info: file_info::FileInfoPanel::new(cx),
             page_slider: page_slider::PageSlider::new(options.slider, cx),
             filmstrip: filmstrip::Filmstrip::new(options.film_strip.image_width, cx),
             filmstrip_layout: None,
@@ -1392,6 +1398,7 @@ impl ReaderView {
         lt_command::WindowState {
             page_list_visible: self.page_list.open,
             history_visible: self.history.open,
+            file_info_visible: self.file_info.open,
             slider_visible: self.page_slider.visible,
             slider_hidden: self.page_slider.config.is_hide_page_slider,
             filmstrip_visible: self.filmstrip.visible,
@@ -1837,6 +1844,7 @@ impl ReaderView {
                 let atlas = Rc::new(RefCell::new(state));
                 VisiblePage {
                     placement,
+                    name: page.name.clone(),
                     model,
                     atlas,
                     lease: seed.map(|seed| seed.lease.clone()),
@@ -2195,6 +2203,19 @@ impl gpui_kit::EventEmitter<ThemeTypeChanged> for ReaderView {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathsDropped(pub Vec<std::path::PathBuf>);
 
+/// Clamps the combined right-dock inset against `viewport_width` so multiple
+/// open docks on a narrow window never yield a negative canvas width.
+pub(super) fn clamped_panel_inset(
+    viewport_width: f32,
+    prior_docks_width: f32,
+    extra_dock_width: f32,
+) -> (f32, f32) {
+    let available = viewport_width.max(0.0);
+    let panel_width = (prior_docks_width + extra_dock_width).clamp(0.0, available);
+    let canvas_width = (available - panel_width).max(0.0);
+    (panel_width, canvas_width)
+}
+
 impl gpui_kit::EventEmitter<PathsDropped> for ReaderView {}
 
 impl Render for ReaderView {
@@ -2220,22 +2241,27 @@ impl Render for ReaderView {
         } else {
             0.0
         };
-        // The history panel docks beside the page list and the Effects
-        // panel beside it, and the canvas gives way to all three. A window
-        // too narrow for them keeps each on screen, over its neighbours.
+        // The history, Effects and file info panels dock beside the page list,
+        // and the canvas gives way to all open right-side panels without going
+        // negative on narrow viewports. A window too narrow for them keeps
+        // each on screen, over its neighbours.
+        let viewport_width = f32::from(window.viewport_size().width);
         let dock = dock::Dock::new(
-            f32::from(window.viewport_size().width),
+            viewport_width,
             page_list_width,
             self.history.width(),
             self.effects.width(),
+            self.file_info.width(),
         );
-        let panel_width = dock.taken;
+        let (panel_width, canvas_width) = clamped_panel_inset(viewport_width, dock.taken, 0.0);
+        let file_info_pages = if self.file_info.open {
+            self.file_info(cx)
+        } else {
+            Vec::new()
+        };
         // The slider's preview and the filmstrip ask for thumbnails before
         // anything is drawn, and only for what they draw.
-        let wanted = self.thumbnail_demand(
-            f32::from(window.viewport_size().width) - panel_width,
-            window,
-        );
+        let wanted = self.thumbnail_demand(canvas_width, window);
         self.thumbnails.sync(&wanted, window, cx);
         self.inspector.start_frame();
         // The checkerboard or the custom image goes over the canvas colour.
@@ -2315,8 +2341,8 @@ impl Render for ReaderView {
         let viewport = Rect::new(
             0.0,
             f64::from(toolbar_height) * scale,
-            f64::from(f32::from(size.width) - panel_width) * scale,
-            f64::from(f32::from(size.height) - chrome_bottom) * scale,
+            f64::from(canvas_width) * scale,
+            f64::from((f32::from(size.height) - chrome_bottom).max(toolbar_height)) * scale,
         );
         let mode = self.sizing.selection.mode();
         let native_pixels = mode == StretchMode::ActualSize;
@@ -2608,6 +2634,14 @@ impl Render for ReaderView {
                 },
                 dock.effects_right,
                 window,
+                cx,
+            ))
+            .children(self.file_info.render(
+                &file_info_pages,
+                ink,
+                appearance.surface(),
+                dock.file_info_right,
+                toolbar_height,
                 cx,
             ))
             .children(self.token_inspector_panel(window, cx))

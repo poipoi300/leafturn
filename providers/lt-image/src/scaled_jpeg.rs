@@ -48,7 +48,17 @@ impl ScaledJpeg {
     }
 
     pub(super) fn supports_scaled(self) -> bool {
-        matches!(self.info.pixel_format(), JpegPixels::L8 | JpegPixels::Rgb8)
+        matches!(
+            self.info.pixel_format(),
+            JpegPixels::L8 | JpegPixels::Rgb8 | JpegPixels::Cmyk8
+        )
+    }
+
+    pub(super) fn is_cmyk(self) -> bool {
+        matches!(
+            self.info.pixel_format(),
+            JpegPixels::Cmyk8 | JpegPixels::Cmyk16
+        )
     }
 
     pub(super) fn is_progressive(self) -> bool {
@@ -146,10 +156,15 @@ impl ScaledJpeg {
         let (width, height) = scaled_size(size, edge);
         rgba_bytes((width, height))?;
         let (sw, sh) = (info.scaled_width, info.scaled_height);
+        let format = if self.is_cmyk() {
+            PixelFormat::Cmyk8
+        } else {
+            PixelFormat::Rgba8
+        };
         sink.reserve(FrameShape {
             width,
             height,
-            format: PixelFormat::Rgba8,
+            format,
             alpha: AlphaMode::Opaque,
         })?;
         let pixels = decoder.decode().map_err(error)?;
@@ -164,17 +179,55 @@ impl ScaledJpeg {
         let mut row = vec![0; width as usize * 4];
         for y in 0..height {
             let offset = sample(y, height, sh) * sw as usize * channels;
-            for (x, rgba) in (0..width).zip(row.as_chunks_mut::<4>().0) {
+            for (x, pixel) in (0..width).zip(row.as_chunks_mut::<4>().0) {
                 let i = offset + sample(x, width, sw) * channels;
-                let r = pixels[i];
-                *rgba = if channels == 1 {
-                    [r, r, r, 255]
-                } else {
-                    [r, pixels[i + 1], pixels[i + 2], 255]
+                *pixel = match channels {
+                    1 => [pixels[i], pixels[i], pixels[i], 255],
+                    3 => [pixels[i], pixels[i + 1], pixels[i + 2], 255],
+                    4 => [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]],
+                    _ => {
+                        return Err(ProviderError::Corrupt(format!(
+                            "unexpected JPEG component count {channels}"
+                        )));
+                    }
                 };
             }
             sink.write_rows(y, &row)?;
         }
+        sink.commit()
+    }
+
+    pub(super) fn decode_full_cmyk(
+        self,
+        source: &dyn ByteSource,
+        sink: &mut dyn FrameSink,
+    ) -> Result<(), ProviderError> {
+        let size = (u32::from(self.info.width), u32::from(self.info.height));
+        rgba_bytes(size)?;
+        let workspace = self.working_set(size.0.max(size.1)).min(MAX_WORKSPACE);
+        let encoded = checked_input(source)?;
+        let mut decoder = decoder(&encoded, Scale::FULL, workspace);
+        let info = decoder.read_info().map_err(error)?;
+        check_dimensions((u32::from(info.width), u32::from(info.height)), size)?;
+        if !matches!(info.pixel_format(), JpegPixels::Cmyk8 | JpegPixels::Cmyk16) {
+            return Err(ProviderError::Corrupt(
+                "JPEG colour format changed after open".into(),
+            ));
+        }
+        sink.reserve(FrameShape {
+            width: size.0,
+            height: size.1,
+            format: PixelFormat::Cmyk8,
+            alpha: AlphaMode::Opaque,
+        })?;
+        let pixels = decoder.decode().map_err(error)?;
+        let expected = size.0 as usize * size.1 as usize * 4;
+        if pixels.len() != expected {
+            return Err(ProviderError::Corrupt(
+                "wrong CMYK JPEG sample count".into(),
+            ));
+        }
+        sink.write_rows(0, &pixels)?;
         sink.commit()
     }
 }

@@ -343,14 +343,15 @@ impl ReaderView {
             let pad = cx.focus_handle();
             let reader = cx.entity().downgrade();
             let handle = window.window_handle();
-            self.binding_inspector.capture = Some(cx.intercept_keystrokes(move |event, window, cx| {
-                if window.window_handle() == handle {
-                    // A closed reader takes nothing.
-                    let _ = reader.update(cx, |reader, cx| {
-                        reader.pad_keystroke(&event.keystroke, window, cx);
-                    });
-                }
-            }));
+            self.binding_inspector.capture =
+                Some(cx.intercept_keystrokes(move |event, window, cx| {
+                    if window.window_handle() == handle {
+                        // A closed reader takes nothing.
+                        let _ = reader.update(cx, |reader, cx| {
+                            reader.pad_keystroke(&event.keystroke, window, cx);
+                        });
+                    }
+                }));
             self.binding_inspector.blur = Some(cx.on_blur(&pad, window, |reader, _, _| {
                 reader.forget_inspector_input();
             }));
@@ -459,7 +460,11 @@ impl ReaderView {
         };
         let explanation = self.input.explain(scene, input);
         let runs = explanation.runs().is_some();
-        let session = self.binding_inspector.session.as_mut().expect("checked above");
+        let session = self
+            .binding_inspector
+            .session
+            .as_mut()
+            .expect("checked above");
         // Only a sequence that waits goes on with the next chord.
         if !matches!(explanation.verdict, Verdict::Waits(_)) {
             session.chords.clear();
@@ -497,7 +502,9 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.binding_inspector.session.is_none() || !self.binding_inspector.pad().is_focused(window) {
+        if self.binding_inspector.session.is_none()
+            || !self.binding_inspector.pad().is_focused(window)
+        {
             return;
         }
         cx.stop_propagation();
@@ -513,7 +520,11 @@ impl ReaderView {
         let Ok(chord) = Chord::from_event(input::modifiers(modifiers), &keystroke.key) else {
             return;
         };
-        let session = self.binding_inspector.session.as_mut().expect("checked above");
+        let session = self
+            .binding_inspector
+            .session
+            .as_mut()
+            .expect("checked above");
         if session.held.as_deref() == Some(keystroke.key.as_str()) {
             return;
         }
@@ -555,7 +566,11 @@ impl ReaderView {
         if let Some(button) = input::button(event.button) {
             let at = input::point(event.position);
             let modifiers = input::modifiers(event.modifiers);
-            let session = self.binding_inspector.session.as_mut().expect("checked above");
+            let session = self
+                .binding_inspector
+                .session
+                .as_mut()
+                .expect("checked above");
             session.chords.clear();
             // A left click inside a gesture is one of its strokes.
             if button == Button::Left
@@ -572,7 +587,11 @@ impl ReaderView {
                 // the router does.
                 && self.inspect(Input::Trigger(Trigger::Mouse(double)), cx)
             {
-                let session = self.binding_inspector.session.as_mut().expect("checked above");
+                let session = self
+                    .binding_inspector
+                    .session
+                    .as_mut()
+                    .expect("checked above");
                 session.mouse.cancel();
             }
         }
@@ -591,9 +610,10 @@ impl ReaderView {
     /// A button came up over the pad: the gesture it drew, or its click.
     fn pad_released(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let (Some(button), Some(session)) =
-            (input::button(event.button), self.binding_inspector.session.as_mut())
-        else {
+        let (Some(button), Some(session)) = (
+            input::button(event.button),
+            self.binding_inspector.session.as_mut(),
+        ) else {
             return;
         };
         let click = session
@@ -614,9 +634,10 @@ impl ReaderView {
     /// A button came up away from the pad: no click, but a gesture drawn
     /// from the pad still ends.
     fn pad_released_away(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let (Some(button), Some(session)) =
-            (input::button(event.button), self.binding_inspector.session.as_mut())
-        else {
+        let (Some(button), Some(session)) = (
+            input::button(event.button),
+            self.binding_inspector.session.as_mut(),
+        ) else {
             return;
         };
         session.mouse.release_elsewhere(button);
@@ -656,7 +677,11 @@ impl ReaderView {
         // A wheel turn that runs a command takes the click of the button
         // held, as the router decides.
         if self.inspect(Input::Trigger(Trigger::Mouse(trigger)), cx) {
-            let session = self.binding_inspector.session.as_mut().expect("checked above");
+            let session = self
+                .binding_inspector
+                .session
+                .as_mut()
+                .expect("checked above");
             session.mouse.cancel();
         }
     }

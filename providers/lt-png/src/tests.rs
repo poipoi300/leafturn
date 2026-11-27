@@ -384,4 +384,88 @@ fn the_reader_skips_large_profiles_while_preserving_pixel_metadata() {
         complete.describe().unwrap().icc_profile.unwrap().len(),
         2 << 20
     );
+    assert!(description.color.icc_oversized);
+}
+
+#[test]
+fn reader_preserves_bounded_icc_cicp_bit_depth_and_color_model() {
+    use std::borrow::Cow;
+
+    let mut bytes = Vec::new();
+    let mut info = png::Info::with_size(2, 1);
+    info.color_type = ColorType::Rgb;
+    info.bit_depth = BitDepth::Sixteen;
+    info.icc_profile = Some(Cow::Owned(vec![7; 512]));
+    let mut writer = png::Encoder::with_info(&mut bytes, info)
+        .unwrap()
+        .write_header()
+        .unwrap();
+    writer
+        .write_chunk(png::chunk::cICP, &[12, 13, 0, 1])
+        .unwrap();
+    writer
+        .write_image_data(&[255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0])
+        .unwrap();
+    writer.finish().unwrap();
+
+    let mut session = PngProvider::reader().open(Memory::boxed(bytes)).unwrap();
+    let description = session.describe().unwrap();
+    assert_eq!(description.icc_profile.as_deref(), Some(&[7u8; 512][..]));
+    assert_eq!(
+        description.color,
+        ColorInfo {
+            model: ColorModel::Rgb,
+            bit_depth: 16,
+            cicp: Some(Cicp::DISPLAY_P3),
+            icc_oversized: false,
+            icc_cap_bytes: Some(u32::try_from(READER_MAX_ICC_PROFILE_BYTES).unwrap()),
+        }
+    );
+
+    let gray = encode(2, 1, ColorType::Grayscale, BitDepth::Eight, &[10, 200]);
+    let mut gray_session = PngProvider::reader().open(Memory::boxed(gray)).unwrap();
+    let gray_desc = gray_session.describe().unwrap();
+    assert_eq!(gray_desc.color.model, ColorModel::Gray);
+    assert_eq!(gray_desc.color.bit_depth, 8);
+    assert_eq!(gray_desc.alpha, AlphaMode::Opaque);
+}
+
+#[test]
+fn default_provider_bounds_oversized_iccp_inflation_and_flags_cap() {
+    use std::borrow::Cow;
+
+    // 4 MiB all-zero ICC compresses to ~4 KiB on disk; the default provider
+    // must cap parser inflation at MAX_ICC_PROFILE_BYTES (2 MiB) instead of
+    // inflating up to png's 64 MiB default limit.
+    let mut bytes = Vec::new();
+    let mut info = png::Info::with_size(1, 1);
+    info.color_type = ColorType::Rgba;
+    info.icc_profile = Some(Cow::Owned(vec![0; 4 << 20]));
+    let mut writer = png::Encoder::with_info(&mut bytes, info)
+        .unwrap()
+        .write_header()
+        .unwrap();
+    writer.write_image_data(&[10, 20, 30, 255]).unwrap();
+    writer.finish().unwrap();
+
+    let mut session = PngProvider::default().open(Memory::boxed(bytes)).unwrap();
+    let desc = session.describe().unwrap();
+    assert!(desc.icc_profile.is_none());
+    assert!(desc.color.icc_oversized);
+    assert_eq!(
+        desc.color.icc_cap_bytes,
+        Some(u32::try_from(MAX_ICC_PROFILE_BYTES).unwrap())
+    );
+    let contract = OutputContract::for_request(&desc, 0, DecodeTarget::Full, 4).unwrap();
+    let mut sink = FrameBuf::new(contract);
+    session
+        .decode(
+            &DecodeRequest {
+                index: 0,
+                target: DecodeTarget::Full,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(sink.finish().unwrap().pixels, [10, 20, 30, 255]);
 }

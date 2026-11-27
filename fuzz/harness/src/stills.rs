@@ -185,6 +185,7 @@ mod tests {
             page_count: 0,
             orientation: 0,
             icc_profile: None,
+            color: lt_format_api::ColorInfo::default(),
             modes,
             peak_working_set: 0,
         }

@@ -8,8 +8,10 @@ use std::{
 };
 
 use lt_format_api::{
-    ByteSource, DecodeModes, DecodeRequest, DecodeTarget, Description, FrameShape, FrameSink,
-    Limit, OutputContract, ProviderError, Region, RegionChunks, SampledRegionLimits, Session,
+    ByteSource, ColorInfo, ColorModel, DecodeModes, DecodeRequest, DecodeTarget, Description,
+    FrameShape, FrameSink, Limit, MAX_ICC_PROFILE_BYTES, OutputContract, PixelFormat,
+    ProviderError, READER_MAX_ICC_PROFILE_BYTES, Region, RegionChunks, SampledRegionLimits,
+    Session,
 };
 use tiff::{
     ColorType, TiffError,
@@ -55,14 +57,32 @@ impl TiledTiff {
             return Ok(Err(source));
         };
         let orientation = orientation(&mut decoder)?;
-        let profile = profile(&mut decoder, reader)?;
+        let cap = if reader {
+            READER_MAX_ICC_PROFILE_BYTES
+        } else {
+            MAX_ICC_PROFILE_BYTES
+        };
+        let (profile, icc_oversized) = profile(&mut decoder, cap)?;
         let full = rgba_bytes(layout.size).is_ok();
+        let color = ColorInfo {
+            model: if layout.channels == 1 {
+                ColorModel::Gray
+            } else {
+                ColorModel::Rgb
+            },
+            bit_depth: 8,
+            cicp: None,
+            icc_oversized,
+            icc_cap_bytes: Some(u32::try_from(cap).expect("ICC cap fits u32")),
+        };
         let mut description = describe(
             layout.size,
             WORKSPACE + super::MAX_DECODE_BYTES,
+            PixelFormat::Rgba8,
             false,
             orientation,
             profile,
+            color,
         );
         description.modes = DecodeModes {
             full,
@@ -100,17 +120,38 @@ pub(super) fn orientation(decoder: &mut Decoder<impl Read + Seek>) -> Result<u8,
 
 pub(super) fn profile(
     decoder: &mut Decoder<Input<'_>>,
-    reader: bool,
-) -> Result<Option<Vec<u8>>, ProviderError> {
-    if reader {
-        return Ok(None);
-    }
+    cap: usize,
+) -> Result<(Option<Vec<u8>>, bool), ProviderError> {
     match decoder.get_tag_u8_vec(Tag::IccProfile).map_err(error) {
-        Ok(data) => Ok(Some(data)),
+        Ok(data) => Ok(super::bound_icc(Some(data), cap)),
+        Err(ProviderError::LimitExceeded(Limit::Memory)) => Ok((None, true)),
         Err(
             error @ (ProviderError::Cancelled | ProviderError::LimitExceeded(Limit::ReadBytes)),
         ) => Err(error),
-        Err(_) => Ok(None),
+        Err(_) => Ok((None, false)),
+    }
+}
+
+pub(super) fn decode_cmyk(
+    source: &dyn ByteSource,
+    expected: (u32, u32),
+) -> Result<Vec<u8>, ProviderError> {
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = usize::try_from(super::MAX_DECODE_BYTES * 2).expect("fits usize");
+    limits.intermediate_buffer_size = limits.decoding_buffer_size;
+    let mut decoder = Decoder::new(Input::new(source)?)
+        .map(|decoder| decoder.with_limits(limits))
+        .map_err(error)?;
+    check_dimensions(decoder.dimensions().map_err(error)?, expected)?;
+    let count = usize::try_from(rgba_bytes(expected)?).expect("bounded CMYK output");
+    match decoder.read_image().map_err(error)? {
+        DecodingResult::U8(bytes) if bytes.len() == count => Ok(bytes),
+        DecodingResult::U16(samples) if samples.len() == count => {
+            Ok(samples.into_iter().map(|v| (v >> 8) as u8).collect())
+        }
+        _ => Err(ProviderError::Corrupt(
+            "unexpected CMYK TIFF sample layout".into(),
+        )),
     }
 }
 
@@ -589,6 +630,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grayscale_tiled_tiff_reports_gray_color_model() {
+        // Minimal 16x16 uncompressed 8-bit tiled grayscale TIFF (tile 16x16).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD @ 8
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 16),  // ImageWidth
+            (257, 4, 1, 16),  // ImageLength
+            (258, 3, 1, 8),   // BitsPerSample = 8
+            (259, 3, 1, 1),   // Compression = None
+            (262, 3, 1, 1),   // PhotometricInterpretation = BlackIsZero
+            (277, 3, 1, 1),   // SamplesPerPixel = 1
+            (322, 4, 1, 16),  // TileWidth
+            (323, 4, 1, 16),  // TileLength
+            (324, 4, 1, 134), // TileOffsets
+            (325, 4, 1, 256), // TileByteCounts
+        ];
+        tiff.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
+        for &(tag, ty, count, val) in entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        assert_eq!(tiff.len(), 134);
+        tiff.resize(134 + 256, 0x80);
+
+        let mut session = ImageProvider::default()
+            .open(Box::new(crate::tests::Bytes(tiff)))
+            .unwrap();
+        let desc = session.describe().unwrap();
+        assert_eq!(desc.color.model, ColorModel::Gray);
+        assert!(desc.modes.region && desc.modes.scaled);
+    }
+
     /// Every span the provider fetched, after the directory.
     struct Counted {
         fixture: GeneratedTiff,
@@ -827,13 +905,12 @@ mod tests {
                 assert_eq!(*pixel, expected(x, y), "{config:?} ({x}, {y})");
             }
         }
-        // Alpha, 16-bit, planar and CMYK layouts keep the full-image adapter,
+        // Alpha, 16-bit and planar layouts keep the full-image adapter,
         // which must agree with the image crate's own decode.
         for config in [
             config(2, 4, 8, false),
             config(2, 3, 16, false),
             config(1, 1, 16, false),
-            config(5, 4, 8, false),
         ] {
             let bytes = tiled(width, height, tile, config);
             let expected = image::load_from_memory(&bytes).unwrap().to_rgba8();
@@ -844,6 +921,32 @@ mod tests {
             let full = decode(&mut *session, DecodeTarget::Full);
             assert_eq!((full.shape.width, full.shape.height), (width, height));
             assert_eq!(full.pixels, expected.into_raw(), "{config:?}");
+        }
+        // Tiled CMYK also keeps the full-image path, preserving raw Cmyk8 channels
+        // for downstream ICC / colour management rather than naive RGBA expansion.
+        {
+            let config = config(5, 4, 8, false);
+            let bytes = tiled(width, height, tile, config);
+            let mut session = ImageProvider::reader()
+                .open(Box::new(crate::tests::Bytes(bytes)))
+                .unwrap();
+            assert!(session.sampled_region_limits().is_none(), "{config:?}");
+            let full = decode(&mut *session, DecodeTarget::Full);
+            assert_eq!(full.shape.format, lt_format_api::PixelFormat::Cmyk8);
+            assert_eq!((full.shape.width, full.shape.height), (width, height));
+            let all = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+            for (pixel, (x, y)) in full.pixels.as_chunks::<4>().0.iter().zip(all) {
+                assert_eq!(
+                    *pixel,
+                    [
+                        sample(x, y, 0),
+                        sample(x, y, 1),
+                        sample(x, y, 2),
+                        sample(x, y, 3),
+                    ],
+                    "{config:?} ({x}, {y})"
+                );
+            }
         }
     }
 

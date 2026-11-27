@@ -39,6 +39,7 @@ pub(super) enum Owner {
     PageList,
     History,
     Effects,
+    FileInfo,
     PageSlider,
     Filmstrip,
     Jump,
@@ -63,7 +64,7 @@ impl Owner {
             PreviousEffectProfile, PreviousOnePage, PreviousPage, PreviousScrollPage, QuickOpen,
             RefitView, ResetView, RotateLeft, RotateRight, SetBackground, SetEffectProfile,
             SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName,
-            ToggleBackground, ToggleDividePages, ToggleEffects, ToggleEffectsPanel,
+            ToggleBackground, ToggleDividePages, ToggleEffects, ToggleEffectsPanel, ToggleFileInfo,
             ToggleFilmstrip, ToggleHideFilmstrip, ToggleHidePageSlider, ToggleHistory,
             TogglePageList, TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder,
             ToggleWidePages, TokenInspector, ZoomIn, ZoomOut,
@@ -86,6 +87,7 @@ impl Owner {
             | PreviousEffectProfile
             | SetEffectProfile
             | ToggleEffectsPanel => Self::Effects,
+            ToggleFileInfo => Self::FileInfo,
             TogglePageSlider | ToggleHidePageSlider => Self::PageSlider,
             ToggleFilmstrip | ToggleHideFilmstrip => Self::Filmstrip,
             JumpPage => Self::Jump,
@@ -297,6 +299,7 @@ impl ReaderView {
             Owner::PageList => self.dispatch_page_list(command, window, cx),
             Owner::History => self.dispatch_history(command, window, cx),
             Owner::Effects => self.dispatch_effects(command, window, cx),
+            Owner::FileInfo => self.dispatch_file_info(command, window, cx),
             Owner::PageSlider => self.dispatch_page_slider(command, window, cx),
             Owner::Filmstrip => self.dispatch_filmstrip(command, window, cx),
             Owner::Jump => self.dispatch_jump(command, window, cx),

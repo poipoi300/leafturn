@@ -62,6 +62,7 @@ fn description(input: &mut Input<'_>) -> Description {
         page_count: u32::from(input.u8() % 4),
         orientation: input.u8() % 10,
         icc_profile: None,
+        color: lt_format_api::ColorInfo::default(),
         modes: DecodeModes {
             full: modes & 1 != 0,
             scaled: modes & 2 != 0,

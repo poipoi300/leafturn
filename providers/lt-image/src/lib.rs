@@ -7,12 +7,16 @@ mod tiled_tiff;
 use std::io::{Read as _, Seek as _, SeekFrom};
 
 use image::metadata::Orientation;
-use image::{ColorType, DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits};
+use image::{
+    ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageError, ImageFormat, ImageReader,
+    Limits,
+};
 use image_webp::{DecodingError as WebpError, WebPDecoder};
 use lt_format_api::{
-    AccessClass, AlphaMode, ByteSource, DecodeModes, DecodeRequest, DecodeTarget, Description,
-    FormatProvider, FrameShape, FrameSink, Limit, MediaClass, PixelFormat, ProbeResult,
-    ProviderError, ProviderInfo, ReadError, Session, SourceReader,
+    AccessClass, AlphaMode, ByteSource, ColorInfo, ColorModel, DecodeModes, DecodeRequest,
+    DecodeTarget, Description, FormatProvider, FrameShape, FrameSink, Limit, MAX_ICC_PROFILE_BYTES,
+    MediaClass, PixelFormat, ProbeResult, ProviderError, ProviderInfo,
+    READER_MAX_ICC_PROFILE_BYTES, ReadError, Session, SourceReader,
 };
 
 const CHUNK: u32 = 64 << 10;
@@ -74,7 +78,7 @@ impl ImageProvider {
         buffered + Self::metadata_credit(head, encoded)
     }
 
-    /// Builds the still reader provider without copying unused ICC metadata.
+    /// Builds the still reader provider with bounded metadata and ICC caps.
     #[must_use]
     pub fn reader() -> Self {
         Self {
@@ -136,6 +140,11 @@ impl FormatProvider for ImageProvider {
         };
         let mut jpeg = None;
         let mut jpeg_full_workspace = 0;
+        let icc_cap = if self.reader {
+            READER_MAX_ICC_PROFILE_BYTES
+        } else {
+            MAX_ICC_PROFILE_BYTES
+        };
         let description = match format {
             ImageFormat::Jpeg => {
                 // The full adapter checks dimensions at decode time. Obtain
@@ -146,15 +155,14 @@ impl FormatProvider for ImageProvider {
                 let size = decoder.dimensions();
                 let rgba = rgba_bytes(size);
                 let orientation = orientation(decoder.exif_metadata().map_err(image_error)?);
-                let profile = if self.reader {
-                    None
-                } else {
-                    decoder.icc_profile().map_err(image_error)?
-                };
+                let (profile, icc_oversized) =
+                    bound_icc(decoder.icc_profile().map_err(image_error)?, icc_cap);
+                let original = decoder.original_color_type();
                 let has_alpha = decoder.color_type().has_alpha();
                 let native = decoder.total_bytes();
                 drop(decoder);
                 jpeg = scaled_jpeg::ScaledJpeg::probe(&*source, size);
+                let is_cmyk = jpeg.is_some_and(scaled_jpeg::ScaledJpeg::is_cmyk);
                 let scaled =
                     jpeg.is_some_and(scaled_jpeg::ScaledJpeg::supports_scaled) && !has_alpha;
                 if !scaled {
@@ -176,12 +184,27 @@ impl FormatProvider for ImageProvider {
                 } else {
                     0
                 };
+                let (pixel_format, model, bit_depth) = if is_cmyk {
+                    (PixelFormat::Cmyk8, ColorModel::Cmyk, 8)
+                } else {
+                    let (model, depth) = color_from_extended(original);
+                    (PixelFormat::Rgba8, model, depth)
+                };
+                let color = ColorInfo {
+                    model,
+                    bit_depth,
+                    cicp: None,
+                    icc_oversized,
+                    icc_cap_bytes: Some(u32::try_from(icc_cap).expect("ICC cap fits u32")),
+                };
                 let mut description = describe(
                     size,
                     peak.max(if full { jpeg_full_workspace } else { 0 }),
-                    has_alpha,
+                    pixel_format,
+                    !is_cmyk && has_alpha,
                     orientation,
                     profile,
+                    color,
                 );
                 description.modes.full = full;
                 description.modes.scaled = scaled;
@@ -192,38 +215,103 @@ impl FormatProvider for ImageProvider {
                 let dimensions = decoder.dimensions();
                 let working = webp_working_set(dimensions, decoder.is_animated())?;
                 let orientation = orientation(decoder.exif_metadata().map_err(webp_error)?);
-                let profile = if self.reader {
-                    None
+                let (profile, icc_oversized) = if self.reader {
+                    match decoder.icc_profile() {
+                        Ok(raw) => bound_icc(raw, icc_cap),
+                        Err(WebpError::MemoryLimitExceeded) => (None, true),
+                        Err(error) => return Err(webp_error(error)),
+                    }
                 } else {
-                    decoder.icc_profile().map_err(webp_error)?
+                    bound_icc(decoder.icc_profile().map_err(webp_error)?, icc_cap)
                 };
                 describe(
                     dimensions,
                     working,
+                    PixelFormat::Rgba8,
                     decoder.has_alpha(),
                     orientation,
                     profile,
+                    ColorInfo {
+                        model: ColorModel::Rgb,
+                        bit_depth: 8,
+                        cicp: None,
+                        icc_oversized,
+                        icc_cap_bytes: Some(u32::try_from(icc_cap).expect("ICC cap fits u32")),
+                    },
                 )
             }
             _ => {
                 let mut decoder = raster_decoder(&*source, format)?;
                 let dimensions = decoder.dimensions();
                 let bytes = rgba_bytes(dimensions)?.max(decoder.total_bytes());
-                let (orientation, profile) = if format == ImageFormat::Tiff {
+                let (
+                    orientation,
+                    profile,
+                    icc_oversized,
+                    pixel_format,
+                    model,
+                    bit_depth,
+                    has_alpha,
+                ) = if format == ImageFormat::Tiff {
                     let mut tiff = tiled_tiff::decoder(&*source)?;
+                    let orientation = tiled_tiff::orientation(&mut tiff)?;
+                    let (profile, icc_oversized) = tiled_tiff::profile(&mut tiff, icc_cap)?;
+                    let (pixel_format, model, bit_depth, has_alpha) = match tiff.colortype().ok() {
+                        Some(tiff::ColorType::CMYK(depth @ (8 | 16))) => {
+                            (PixelFormat::Cmyk8, ColorModel::Cmyk, depth, false)
+                        }
+                        Some(tiff::ColorType::CMYK(_) | tiff::ColorType::CMYKA(_)) => {
+                            return Err(ProviderError::Unsupported);
+                        }
+                        Some(tiff::ColorType::Gray(depth)) => {
+                            (PixelFormat::Rgba8, ColorModel::Gray, depth, false)
+                        }
+                        Some(tiff::ColorType::GrayA(depth)) => {
+                            (PixelFormat::Rgba8, ColorModel::Gray, depth, true)
+                        }
+                        Some(tiff::ColorType::RGB(depth) | tiff::ColorType::Palette(depth)) => {
+                            (PixelFormat::Rgba8, ColorModel::Rgb, depth, false)
+                        }
+                        Some(tiff::ColorType::RGBA(depth)) => {
+                            (PixelFormat::Rgba8, ColorModel::Rgb, depth, true)
+                        }
+                        _ => {
+                            let (model, depth) = color_from_extended(decoder.original_color_type());
+                            if model == ColorModel::Cmyk {
+                                return Err(ProviderError::Unsupported);
+                            }
+                            (
+                                PixelFormat::Rgba8,
+                                model,
+                                depth,
+                                decoder.color_type().has_alpha(),
+                            )
+                        }
+                    };
                     (
-                        tiled_tiff::orientation(&mut tiff)?,
-                        tiled_tiff::profile(&mut tiff, self.reader)?,
+                        orientation,
+                        profile,
+                        icc_oversized,
+                        pixel_format,
+                        model,
+                        bit_depth,
+                        has_alpha,
                     )
                 } else {
-                    let profile = if self.reader {
-                        None
-                    } else {
-                        decoder.icc_profile().map_err(image_error)?
-                    };
+                    let (profile, icc_oversized) =
+                        bound_icc(decoder.icc_profile().map_err(image_error)?, icc_cap);
+                    let (model, bit_depth) = color_from_extended(decoder.original_color_type());
+                    if model == ColorModel::Cmyk {
+                        return Err(ProviderError::Unsupported);
+                    }
                     (
                         orientation(decoder.exif_metadata().map_err(image_error)?),
                         profile,
+                        icc_oversized,
+                        PixelFormat::Rgba8,
+                        model,
+                        bit_depth,
+                        decoder.color_type().has_alpha(),
                     )
                 };
                 describe(
@@ -241,9 +329,17 @@ impl FormatProvider for ImageProvider {
                         } else {
                             0
                         },
-                    decoder.color_type().has_alpha(),
+                    pixel_format,
+                    has_alpha,
                     orientation,
                     profile,
+                    ColorInfo {
+                        model,
+                        bit_depth,
+                        cicp: None,
+                        icc_oversized,
+                        icc_cap_bytes: Some(u32::try_from(icc_cap).expect("ICC cap fits u32")),
+                    },
                 )
             }
         };
@@ -277,17 +373,47 @@ fn orientation(exif: Option<Vec<u8>>) -> u8 {
         .map_or(0, Orientation::to_exif)
 }
 
+pub(crate) fn bound_icc(profile: Option<Vec<u8>>, cap: usize) -> (Option<Vec<u8>>, bool) {
+    match profile {
+        Some(bytes) if bytes.len() > cap => (None, true),
+        Some(bytes) => (Some(bytes), false),
+        None => (None, false),
+    }
+}
+
+fn color_from_extended(color: ExtendedColorType) -> (ColorModel, u8) {
+    let model = match color {
+        ExtendedColorType::L1
+        | ExtendedColorType::L2
+        | ExtendedColorType::L4
+        | ExtendedColorType::L8
+        | ExtendedColorType::La1
+        | ExtendedColorType::La2
+        | ExtendedColorType::La4
+        | ExtendedColorType::La8
+        | ExtendedColorType::L16
+        | ExtendedColorType::La16 => ColorModel::Gray,
+        ExtendedColorType::Cmyk8 | ExtendedColorType::Cmyk16 => ColorModel::Cmyk,
+        _ => ColorModel::Rgb,
+    };
+    let channels = u16::from(color.channel_count()).max(1);
+    let bit_depth = u8::try_from(color.bits_per_pixel() / channels).unwrap_or(8);
+    (model, bit_depth)
+}
+
 fn describe(
     (width, height): (u32, u32),
     peak_working_set: u64,
+    format: PixelFormat,
     has_alpha: bool,
     orientation: u8,
     icc_profile: Option<Vec<u8>>,
+    color: ColorInfo,
 ) -> Description {
     Description {
         width,
         height,
-        format: PixelFormat::Rgba8,
+        format,
         alpha: if has_alpha {
             AlphaMode::Straight
         } else {
@@ -297,6 +423,7 @@ fn describe(
         page_count: 0,
         orientation,
         icc_profile,
+        color,
         modes: DecodeModes {
             full: true,
             ..DecodeModes::default()
@@ -542,6 +669,18 @@ impl Session for ImageSession {
             format,
             alpha,
         };
+        if self.format == ImageFormat::Jpeg && format == PixelFormat::Cmyk8 {
+            return self
+                .jpeg
+                .ok_or(ProviderError::Unsupported)?
+                .decode_full_cmyk(&*self.source, sink);
+        }
+        if self.format == ImageFormat::Tiff && format == PixelFormat::Cmyk8 {
+            let pixels = tiled_tiff::decode_cmyk(&*self.source, expected)?;
+            sink.reserve(shape)?;
+            sink.write_rows(0, &pixels)?;
+            return sink.commit();
+        }
         if self.format == ImageFormat::Jpeg {
             let decoder = raster_decoder(&*self.source, self.format)?;
             check_dimensions(decoder.dimensions(), expected)?;
@@ -751,6 +890,291 @@ mod tests {
         ));
         let image = decode_webp(webp_decoder(&record, MAX_METADATA_BYTES).unwrap()).unwrap();
         assert_eq!(image.dimensions(), (3, 2));
+    }
+
+    #[test]
+    fn reader_preserves_bounded_icc_and_flags_oversized_icc_across_formats() {
+        // Bounded ICC in WebP reader mode is preserved.
+        let mut webp = Vec::new();
+        let mut encoder = image_webp::WebPEncoder::new(&mut webp);
+        encoder.set_icc_profile(vec![11; 256]);
+        encoder
+            .encode(&[32, 64, 128], 1, 1, image_webp::ColorType::Rgb8)
+            .unwrap();
+        let mut session = ImageProvider::reader().open(Box::new(Bytes(webp))).unwrap();
+        let desc = session.describe().unwrap();
+        assert_eq!(desc.icc_profile.as_deref(), Some(&[11u8; 256][..]));
+        assert!(!desc.color.icc_oversized);
+        assert_eq!(desc.color.model, ColorModel::Rgb);
+        assert_eq!(desc.color.bit_depth, 8);
+
+        // Oversized ICC in WebP reader mode is dropped safely with icc_oversized = true.
+        let mut huge_webp = Vec::new();
+        let mut encoder = image_webp::WebPEncoder::new(&mut huge_webp);
+        encoder.set_icc_profile(vec![9; READER_MAX_ICC_PROFILE_BYTES + 1]);
+        encoder
+            .encode(&[32, 64, 128], 1, 1, image_webp::ColorType::Rgb8)
+            .unwrap();
+        let mut session = ImageProvider::reader()
+            .open(Box::new(Bytes(huge_webp)))
+            .unwrap();
+        let desc = session.describe().unwrap();
+        assert!(desc.icc_profile.is_none());
+        assert!(desc.color.icc_oversized);
+
+        // CMYK TIFF preserves raw Cmyk8 channels and optional embedded ICC.
+        let mut cmyk_tiff = Cursor::new(Vec::new());
+        {
+            let mut encoder = tiff::encoder::TiffEncoder::new(&mut cmyk_tiff).unwrap();
+            let mut img = encoder
+                .new_image::<tiff::encoder::colortype::CMYK8>(2, 1)
+                .unwrap();
+            img.encoder()
+                .write_tag(tiff::tags::Tag::IccProfile, &[3u8; 128][..])
+                .unwrap();
+            img.write_data(&[255, 0, 0, 0, 0, 255, 255, 64]).unwrap();
+        }
+        let mut session = ImageProvider::reader()
+            .open(Box::new(Bytes(cmyk_tiff.into_inner())))
+            .unwrap();
+        let desc = session.describe().unwrap();
+        assert_eq!(desc.format, PixelFormat::Cmyk8);
+        assert_eq!(desc.alpha, AlphaMode::Opaque);
+        assert_eq!(desc.color.model, ColorModel::Cmyk);
+        assert_eq!(desc.color.bit_depth, 8);
+        assert_eq!(desc.icc_profile.as_deref(), Some(&[3u8; 128][..]));
+        let contract = OutputContract::for_request(&desc, 0, DecodeTarget::Full, 16).unwrap();
+        let mut sink = FrameBuf::new(contract);
+        session
+            .decode(
+                &DecodeRequest {
+                    index: 0,
+                    target: DecodeTarget::Full,
+                },
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(
+            sink.finish().unwrap().pixels,
+            [255, 0, 0, 0, 0, 255, 255, 64]
+        );
+    }
+
+    #[test]
+    fn cmyka_tiff_is_rejected_without_mismatched_pixel_format() {
+        // Minimal 1x1 8-bit CMYKA little-endian TIFF: PhotometricInterpretation=5 (CMYK),
+        // SamplesPerPixel=5, BitsPerSample=[8,8,8,8,8], ExtraSamples=2 (unassociated alpha).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD offset = 8
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 1),   // ImageWidth = 1
+            (257, 4, 1, 1),   // ImageLength = 1
+            (258, 3, 5, 134), // BitsPerSample = 5 x SHORT @ 134
+            (259, 3, 1, 1),   // Compression = None
+            (262, 3, 1, 5),   // PhotometricInterpretation = Separated (CMYK)
+            (273, 4, 1, 144), // StripOffsets = 144
+            (277, 3, 1, 5),   // SamplesPerPixel = 5
+            (278, 4, 1, 1),   // RowsPerStrip = 1
+            (279, 4, 1, 5),   // StripByteCounts = 5
+            (338, 3, 1, 2),   // ExtraSamples = UnassociatedAlpha
+        ];
+        tiff.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
+        for &(tag, ty, count, val) in entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        assert_eq!(tiff.len(), 134);
+        for _ in 0..5 {
+            tiff.extend_from_slice(&8u16.to_le_bytes());
+        }
+        assert_eq!(tiff.len(), 144);
+        tiff.extend_from_slice(&[255, 0, 0, 0, 128]); // 1 CMYKA pixel
+
+        let result = ImageProvider::default().open(Box::new(Bytes(tiff)));
+        assert_eq!(result.err(), Some(ProviderError::Unsupported));
+    }
+
+    /// Builds a minimal valid 8x8 4-component baseline CMYK JPEG (Adobe APP14 transform=0).
+    fn minimal_cmyk_jpeg() -> Vec<u8> {
+        let mut out = Vec::new();
+        // SOI
+        out.extend_from_slice(&[0xff, 0xd8]);
+        // APP14 Adobe (length=14, "Adobe", ver=100, flags0=0, flags1=0, transform=0 CMYK)
+        out.extend_from_slice(&[
+            0xff, 0xee, 0x00, 0x0e, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ]);
+        // DQT table 0: all 1s
+        out.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8-bit, 8x8, 4 components (1..=4), 1x1 sampling, qt 0
+        out.extend_from_slice(&[
+            0xff, 0xc0, 0x00, 0x14, 0x08, 0x00, 0x08, 0x00, 0x08, 0x04, 1, 0x11, 0, 2, 0x11, 0, 3,
+            0x11, 0, 4, 0x11, 0,
+        ]);
+        // DHT DC table 0: 1 symbol of length 1 -> symbol 0 (zero DC diff)
+        out.extend_from_slice(&[
+            0xff, 0xc4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        // DHT AC table 0: 1 symbol of length 1 -> symbol 0x00 (EOB)
+        out.extend_from_slice(&[
+            0xff, 0xc4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        // SOS: 4 components, DC=0/AC=0, Ss=0, Se=63, Ah/Al=0
+        out.extend_from_slice(&[
+            0xff, 0xda, 0x00, 0x0e, 0x04, 1, 0x00, 2, 0x00, 3, 0x00, 4, 0x00, 0x00, 0x3f, 0x00,
+        ]);
+        // 4 blocks x (DC=0 bit 0, AC=EOB bit 0) = 8 zero bits -> 0x00
+        out.push(0x00);
+        // EOI
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn cmyk_jpeg_decodes_full_and_scaled_as_cmyk8() {
+        let jpeg = minimal_cmyk_jpeg();
+        let mut session = ImageProvider::default()
+            .open(Box::new(Bytes(jpeg)))
+            .unwrap();
+        let desc = session.describe().unwrap();
+        assert_eq!((desc.width, desc.height), (8, 8));
+        assert_eq!(desc.format, PixelFormat::Cmyk8);
+        assert_eq!(desc.alpha, AlphaMode::Opaque);
+        assert_eq!(desc.color.model, ColorModel::Cmyk);
+        assert!(desc.modes.full && desc.modes.scaled);
+
+        // Full CMYK8 decode path (`scaled_jpeg::decode_full_cmyk`).
+        let full_contract =
+            OutputContract::for_request(&desc, 0, DecodeTarget::Full, 8 * 8 * 4).unwrap();
+        let mut full_sink = FrameBuf::new(full_contract);
+        session
+            .decode(
+                &DecodeRequest {
+                    index: 0,
+                    target: DecodeTarget::Full,
+                },
+                &mut full_sink,
+            )
+            .unwrap();
+        let full = full_sink.finish().unwrap();
+        assert_eq!(full.shape.format, PixelFormat::Cmyk8);
+        assert_eq!(full.pixels.len(), 8 * 8 * 4);
+
+        // Scaled CMYK8 decode path (`scaled_jpeg::decode`).
+        let scaled_contract =
+            OutputContract::for_request(&desc, 0, DecodeTarget::Scaled(4), 4 * 4 * 4).unwrap();
+        let mut scaled_sink = FrameBuf::new(scaled_contract);
+        session
+            .decode(
+                &DecodeRequest {
+                    index: 0,
+                    target: DecodeTarget::Scaled(4),
+                },
+                &mut scaled_sink,
+            )
+            .unwrap();
+        let scaled = scaled_sink.finish().unwrap();
+        assert_eq!(scaled.shape.format, PixelFormat::Cmyk8);
+        assert_eq!((scaled.shape.width, scaled.shape.height), (4, 4));
+    }
+
+    #[test]
+    fn tiff_color_models_cmyk16_and_oversized_icc_are_preserved_and_bounded() {
+        // 1. Grayscale, GrayA, and RGBA TIFF metadata preservation.
+        let mut gray_buf = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut gray_buf).unwrap();
+            enc.write_image::<tiff::encoder::colortype::Gray8>(2, 1, &[10, 200])
+                .unwrap();
+        }
+        let gray_desc = ImageProvider::default()
+            .open(Box::new(Bytes(gray_buf.into_inner())))
+            .unwrap()
+            .describe()
+            .unwrap();
+        assert_eq!(gray_desc.color.model, ColorModel::Gray);
+        assert_eq!(gray_desc.alpha, AlphaMode::Opaque);
+
+        let mut rgba_buf = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut rgba_buf).unwrap();
+            enc.write_image::<tiff::encoder::colortype::RGBA8>(1, 1, &[1, 2, 3, 128])
+                .unwrap();
+        }
+        let rgba_desc = ImageProvider::default()
+            .open(Box::new(Bytes(rgba_buf.into_inner())))
+            .unwrap()
+            .describe()
+            .unwrap();
+        assert_eq!(rgba_desc.color.model, ColorModel::Rgb);
+        assert_eq!(rgba_desc.alpha, AlphaMode::Straight);
+
+        // 2. 16-bit CMYK TIFF decodes down to 8-bit Cmyk8 (`DecodingResult::U16`).
+        let mut cmyk16_buf = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut cmyk16_buf).unwrap();
+            enc.write_image::<tiff::encoder::colortype::CMYK16>(
+                1,
+                1,
+                &[0xffff, 0x8000, 0x0000, 0x4000],
+            )
+            .unwrap();
+        }
+        let mut cmyk16_session = ImageProvider::default()
+            .open(Box::new(Bytes(cmyk16_buf.into_inner())))
+            .unwrap();
+        let cmyk16_desc = cmyk16_session.describe().unwrap();
+        assert_eq!(cmyk16_desc.format, PixelFormat::Cmyk8);
+        assert_eq!(cmyk16_desc.color.model, ColorModel::Cmyk);
+        assert_eq!(cmyk16_desc.color.bit_depth, 16);
+        let contract = OutputContract::for_request(&cmyk16_desc, 0, DecodeTarget::Full, 4).unwrap();
+        let mut sink = FrameBuf::new(contract);
+        cmyk16_session
+            .decode(
+                &DecodeRequest {
+                    index: 0,
+                    target: DecodeTarget::Full,
+                },
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().pixels, [255, 128, 0, 64]);
+
+        // 3. Oversized (> 4 MiB TIFF decoder buffer limit) ICC tag sets icc_oversized = true
+        //    without failing open (`tiled_tiff::profile` LimitExceeded(Memory) branch).
+        let mut huge_icc_tiff = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut huge_icc_tiff).unwrap();
+            let mut img = enc
+                .new_image::<tiff::encoder::colortype::RGB8>(1, 1)
+                .unwrap();
+            img.encoder()
+                .write_tag(tiff::tags::Tag::IccProfile, &vec![5u8; (4 << 20) + 16][..])
+                .unwrap();
+            img.write_data(&[10, 20, 30]).unwrap();
+        }
+        let huge_desc = ImageProvider::reader()
+            .open(Box::new(Bytes(huge_icc_tiff.into_inner())))
+            .unwrap()
+            .describe()
+            .unwrap();
+        assert!(huge_desc.icc_profile.is_none());
+        assert!(huge_desc.color.icc_oversized);
+
+        // 4. Direct check of `color_from_extended` for CMYK and Gray types.
+        assert_eq!(
+            color_from_extended(ExtendedColorType::Cmyk8),
+            (ColorModel::Cmyk, 8)
+        );
+        assert_eq!(
+            color_from_extended(ExtendedColorType::La16),
+            (ColorModel::Gray, 16)
+        );
     }
 
     #[test]

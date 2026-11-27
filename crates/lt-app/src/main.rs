@@ -18,7 +18,7 @@ use lt_core::atlas_budget::AtlasLimits;
 use lt_core::page_order::PageRequest;
 use lt_core::pyramid::{Pyramid, TileGrid};
 use lt_core::{book_setting::PageSortMode, page_order::PageListing};
-use lt_format_api::{FormatProvider, PixelFormat};
+use lt_format_api::FormatProvider;
 use lt_format_host::{
     book::{
         Book, BookError, CodecInputBudget, DecodeBudget, DecodeQuality, FolderOptions,
@@ -33,7 +33,10 @@ use lt_platform::{
     profile::{Environment, Profile, ProfileMode},
 };
 use lt_provider_zip::{Encoding, NamePolicy};
-use lt_raster::source::{LevelSprites, RegionSprites, TileRead, oriented_bgra};
+use lt_raster::{
+    color::{ColorMetadata, ColorPipeline},
+    source::{RegionSprites, TileRead},
+};
 use lt_sched::still::{Bytes, Device, Limits, Work};
 use lt_ui::pacing::{WindowRole, inactive_frame_interval};
 use lt_ui::reader::{
@@ -874,14 +877,15 @@ impl ScheduledBook for ReaderBook {
                     _ => DecodeFailure::Page(error.to_string()),
                 })?;
             if let Some(regions) = decoded.regions.take() {
-                return Ok(region_page(
+                return region_page(
                     decoded,
                     regions,
                     Arc::clone(&page),
                     policy.clone(),
                     budget,
                     input,
-                ));
+                )
+                .map_err(DecodeFailure::Page);
             }
             display_page(decoded, page.name().to_owned(), quality, input)
                 .map_err(DecodeFailure::Page)
@@ -956,7 +960,7 @@ fn still_version(policy: &StillPolicy) -> Arc<str> {
     let png = lt_png::PngProvider::default();
     let image = lt_image::ImageProvider::default();
     format!(
-        "{}@{};{}@{};{:?};{}",
+        "{}@{};{}@{};{:?};{};icc-srgb-v1",
         png.info().id,
         png.info().version,
         image.info().id,
@@ -1066,14 +1070,20 @@ fn region_page(
     policy: StillPolicy,
     mut budget: DecodeBudget,
     input: u64,
-) -> DecodeOutput {
+) -> Result<DecodeOutput, String> {
     let frame = decoded.frame;
-    let preview = oriented_bgra(
+    let pipeline = Arc::new(ColorPipeline::sdr_srgb(ColorMetadata {
+        info: decoded.color,
+        alpha: frame.shape.alpha,
+        icc_profile: decoded.icc_profile.as_deref(),
+    }));
+    let preview = pipeline.convert_to_oriented_bgra(
         frame.shape.width,
         frame.shape.height,
+        frame.shape.format,
         frame.pixels,
         decoded.orientation,
-    );
+    )?;
     let bytes = preview.as_bytes().len() as u64;
     let name = page.name().to_owned();
     let size = regions.size;
@@ -1087,6 +1097,8 @@ fn region_page(
         serial: page.serial(),
     };
     let guard = page.read_guard();
+    let diagnostics = pipeline.diagnostics().clone();
+    let tile_pipeline = Arc::clone(&pipeline);
     let sprites = RegionSprites::new(
         size,
         decoded.detail_size,
@@ -1095,20 +1107,27 @@ fn region_page(
         read,
         regions.limits.chunks,
         Box::new(move |xs, ys, cancelled| {
-            page.decode_samples(
-                &mut stills(policy.clone()),
-                &regions,
-                xs,
-                ys,
-                budget,
-                cancelled,
+            let tile = page
+                .decode_samples(
+                    &mut stills(policy.clone()),
+                    &regions,
+                    xs,
+                    ys,
+                    budget,
+                    cancelled,
+                )
+                .map_err(|error| error.to_string())?;
+            tile_pipeline.convert_to_rgba8(
+                tile.shape.width,
+                tile.shape.height,
+                tile.shape.format,
+                tile.pixels,
             )
-            .map(|frame| frame.pixels)
-            .map_err(|error| error.to_string())
         }),
     )
-    .with_guard(guard);
-    DecodeOutput {
+    .with_guard(guard)
+    .with_color_diagnostics(diagnostics);
+    Ok(DecodeOutput {
         page: LoadedPage {
             name,
             pixel_aspect: decoded.pixel_aspect,
@@ -1117,7 +1136,7 @@ fn region_page(
         bytes,
         display_size: decoded.display_size,
         detail: None,
-    }
+    })
 }
 
 fn display_page(
@@ -1129,9 +1148,6 @@ fn display_page(
     use lt_raster::source::SpriteSource as _;
 
     let frame = page.frame;
-    if frame.shape.format != PixelFormat::Rgba8 {
-        return Err("Unsupported pixel format".into());
-    }
     let (width, height) = (frame.shape.width, frame.shape.height);
     let (w, h) = page.detail_size;
     let detail = (quality == DecodeQuality::Preview && (w, h) != (width, height)).then(|| {
@@ -1159,7 +1175,18 @@ fn display_page(
             scratch: page.scratch_bytes,
         }
     });
-    let sprites = LevelSprites::from_rgba(width, height, frame.pixels, page.orientation);
+    let pipeline = ColorPipeline::sdr_srgb(ColorMetadata {
+        info: page.color,
+        alpha: frame.shape.alpha,
+        icc_profile: page.icc_profile.as_deref(),
+    });
+    let sprites = pipeline.build_level_sprites(
+        width,
+        height,
+        frame.shape.format,
+        frame.pixels,
+        page.orientation,
+    )?;
     let bytes = pyramid_bytes(sprites.pyramid());
     Ok(DecodeOutput {
         page: LoadedPage {

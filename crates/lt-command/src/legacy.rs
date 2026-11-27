@@ -444,7 +444,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "ToggleVisibleBookmarkList"
         | "ToggleVisibleBookshelf"
         | "ToggleVisibleContentsTree"
-        | "ToggleVisibleFileInfo"
         | "ToggleVisibleFoldersTree"
         | "ToggleVisibleNavigator"
         | "ToggleVisiblePlaylist"

@@ -156,6 +156,10 @@ pub struct DecodedPage {
     pub frame: Frame,
     /// The EXIF transform to apply before display, 0 when unknown.
     pub orientation: u8,
+    /// Source colour metadata (model, native bit depth, CICP, cap status).
+    pub color: lt_format_api::ColorInfo,
+    /// Bounded embedded ICC profile bytes when present.
+    pub icc_profile: Option<Arc<[u8]>>,
     /// Physical pixel width divided by height after orientation and reader policy.
     pub pixel_aspect: f64,
     /// Full size after the source size policy, before orientation.

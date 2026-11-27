@@ -262,10 +262,11 @@ pub(super) enum Region {
     PageList,
     History,
     Effects,
+    FileInfo,
 }
 
 impl Region {
-    const ORDER: [Self; 7] = [
+    const ORDER: [Self; 8] = [
         Self::Toolbar,
         Self::Page,
         Self::Slider,
@@ -273,6 +274,7 @@ impl Region {
         Self::PageList,
         Self::History,
         Self::Effects,
+        Self::FileInfo,
     ];
 
     fn name(self) -> &'static str {
@@ -284,6 +286,7 @@ impl Region {
             Self::PageList => "page-list",
             Self::History => "history",
             Self::Effects => "effects",
+            Self::FileInfo => "file-info",
         }
     }
 
@@ -304,6 +307,7 @@ impl ReaderView {
             Region::PageList => self.page_list.open && self.page_list.listing.is_some(),
             Region::History => self.history.open,
             Region::Effects => self.effects.open,
+            Region::FileInfo => self.file_info.open,
         }
     }
 
@@ -331,6 +335,7 @@ impl ReaderView {
                 .active_controls()
                 .iter()
                 .any(|control| control.is_focused(window)),
+            Region::FileInfo => self.file_info.focus.is_focused(window),
         })
     }
 
@@ -434,6 +439,7 @@ impl ReaderView {
             Region::PageList => self.page_list.focus(window, cx),
             Region::History => self.history.focus.focus(window, cx),
             Region::Effects => self.focus_effects(window, cx),
+            Region::FileInfo => self.file_info.focus(window, cx),
         }
         cx.notify();
     }
