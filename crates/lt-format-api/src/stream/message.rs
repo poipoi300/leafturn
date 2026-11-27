@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::video::{BitmapCue, ColourOutput, ColourTarget, MediaDetails};
+use crate::scene::{SceneBounds, SceneTick};
 use crate::types::ProviderError;
 use crate::wire::Confinement;
 
@@ -15,6 +16,8 @@ pub enum BackendKind {
     Gstreamer,
     /// libmpv's software render API.
     Mpv,
+    /// An offscreen glTF scene. Frames arrive only in answer to [`StreamHost::Tick`].
+    Scene,
 }
 
 /// What a track carries.
@@ -198,6 +201,14 @@ pub enum StreamHost {
     /// answered with [`StreamWorker::ColourSet`]. Without it a worker
     /// produces [`ColourTarget::default`].
     Colour(ColourTarget),
+    /// Asks a scene worker for exactly one frame. Media workers reject it.
+    Tick(SceneTick),
+    /// Answer to [`StreamWorker::GrantRequest`]. When `ok` is true, one
+    /// read-only descriptor is attached.
+    Grant {
+        /// Whether the host had already granted the URI.
+        ok: bool,
+    },
 }
 
 /// The arena the worker may write, as `Bind` was answered.
@@ -316,6 +327,13 @@ pub enum StreamWorker {
     ColourSet(Result<ColourOutput, ProviderError>),
     /// A bitmap subtitle event.
     BitmapSubtitle(BitmapCue),
+    /// Asks for an external scene buffer the host already decided to allow.
+    GrantRequest {
+        /// Normalised relative URI.
+        uri: String,
+    },
+    /// Bounds reported by a scene worker before `Opened`.
+    SceneMeta(SceneBounds),
 }
 
 #[cfg(test)]
@@ -452,6 +470,46 @@ mod tests {
                 bgra: vec![1, 2, 3, 4, 5, 6, 7, 8],
             }],
         }));
+    }
+
+    #[test]
+    fn scene_messages_follow_existing_stream_discriminants() {
+        assert_eq!(encode(&BackendKind::Mpv).unwrap()[HEADER_BYTES], 3);
+        assert_eq!(encode(&BackendKind::Scene).unwrap()[HEADER_BYTES], 4);
+        assert_eq!(encode(&StreamHost::Confine).unwrap()[HEADER_BYTES], 10);
+        assert_eq!(encode(&StreamHost::Describe).unwrap()[HEADER_BYTES], 11);
+        let colour = StreamHost::Colour(ColourTarget::Source);
+        assert_eq!(encode(&colour).unwrap()[HEADER_BYTES], 12);
+        let tick = StreamHost::Tick(SceneTick::default());
+        assert_eq!(encode(&tick).unwrap()[HEADER_BYTES], 13);
+        round_trip(&tick);
+        let grant = StreamHost::Grant { ok: false };
+        assert_eq!(encode(&grant).unwrap()[HEADER_BYTES], 14);
+        round_trip(&grant);
+
+        let confined = StreamWorker::Confined(Confinement::default());
+        assert_eq!(encode(&confined).unwrap()[HEADER_BYTES], 13);
+        let described = StreamWorker::Described(Err(ProviderError::Unsupported));
+        assert_eq!(encode(&described).unwrap()[HEADER_BYTES], 14);
+        let colour_set = StreamWorker::ColourSet(Err(ProviderError::Unsupported));
+        assert_eq!(encode(&colour_set).unwrap()[HEADER_BYTES], 15);
+        let bitmap = StreamWorker::BitmapSubtitle(BitmapCue {
+            generation: 0,
+            start_us: 0,
+            end_us: 1,
+            canvas_width: 1,
+            canvas_height: 1,
+            rects: vec![],
+        });
+        assert_eq!(encode(&bitmap).unwrap()[HEADER_BYTES], 16);
+        let request = StreamWorker::GrantRequest {
+            uri: "a.bin".into(),
+        };
+        assert_eq!(encode(&request).unwrap()[HEADER_BYTES], 17);
+        round_trip(&request);
+        let meta = StreamWorker::SceneMeta(SceneBounds::default());
+        assert_eq!(encode(&meta).unwrap()[HEADER_BYTES], 18);
+        round_trip(&meta);
     }
 
     #[test]
