@@ -892,6 +892,85 @@ prefix = "effect."
 tier = "P2"
 owner = "lt-raster"
 
+# Native effect parity from the source-derived pixel tests in RFC 0178.
+[[rules]]
+ids = [
+    "effect.Level",
+    "effect.Hsv",
+    "effect.ColorSelect",
+    "effect.Colorize",
+    "effect.Blur",
+    "effect.Bloom",
+    "effect.Monochrome",
+    "effect.ColorTone",
+    "effect.Sharpen",
+    "effect.Embossed",
+    "effect.Pixelate",
+    "effect.Magnify",
+    "effect.Ripple",
+    "effect.Swirl",
+]
+input_accepted = true
+behaviour_matches = true
+expected = "Native effect profiles accept this NeeView effect type. The CPU renderer matches the source-derived reference pixels in RFC 0178."
+note = "RFC 0178 also records Linux WGSL parity with the CPU reference and the GPU timing results."
+
+[[rules]]
+ids = ["effect.Level"]
+tests = ["test:lt-raster::level_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Hsv"]
+tests = ["test:lt-raster::hsv_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.ColorSelect"]
+tests = ["test:lt-raster::color_select_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Colorize"]
+tests = ["test:lt-raster::colorize_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Blur"]
+tests = ["test:lt-raster::blur_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Bloom"]
+tests = ["test:lt-raster::bloom_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Monochrome"]
+tests = ["test:lt-raster::monochrome_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.ColorTone"]
+tests = ["test:lt-raster::color_tone_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Sharpen"]
+tests = ["test:lt-raster::sharpen_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Embossed"]
+tests = ["test:lt-raster::embossed_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Pixelate"]
+tests = ["test:lt-raster::pixelate_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Magnify"]
+tests = ["test:lt-raster::magnify_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Ripple"]
+tests = ["test:lt-raster::ripple_effect_matches_golden"]
+
+[[rules]]
+ids = ["effect.Swirl"]
+tests = ["test:lt-raster::swirl_effect_matches_golden"]
+
 [[rules]]
 prefix = "drag."
 tier = "P2"
