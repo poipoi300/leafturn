@@ -1,6 +1,7 @@
 //! Pure reader model for books, page ordering, layout maths and command reduction.
 //! Must not depend on IO, UI, codecs or unapproved external crates.
 
+pub mod archive_budget;
 pub mod archive_name;
 pub mod atlas_budget;
 pub mod book_setting;

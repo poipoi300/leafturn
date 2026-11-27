@@ -6,6 +6,7 @@ mod schema;
 pub(crate) mod store;
 
 use lt_core::{
+    archive_budget::NestedArchiveLimits,
     book_setting::{BookSetting, BookSettingPolicy},
     effect::EffectProfiles,
     loupe::{
@@ -56,6 +57,8 @@ pub struct NativeSettings {
     pub film_strip: FilmStripSettings,
     /// Whether the page slider is shown and how it behaves.
     pub slider: SliderSettings,
+    /// Cumulative ancestry budgets for nested books and archives (RFC 0161).
+    pub nested_archive: NestedArchiveSettings,
     /// Magnifying glass (loupe) magnification, panning, indicator and reset rules.
     pub loupe: LoupeSettings,
     /// Long-press mouse button activation settings.
@@ -145,6 +148,40 @@ impl Default for MouseSettings {
         Self {
             long_button_down_mode: LongButtonDownMode::Loupe,
             long_button_down_time: DEFAULT_LONG_BUTTON_DOWN_TIME_MS / 1_000.0,
+        }
+    }
+}
+
+/// Cumulative ancestry budgets for nested books and archives (RFC 0161).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NestedArchiveSettings {
+    /// Explicit opt-in required before any limit above [`NestedArchiveLimits::DEFAULT`] takes effect.
+    pub allow_raised_limits: bool,
+    /// Configured cumulative limits.
+    pub limits: NestedArchiveLimits,
+}
+
+impl Default for NestedArchiveSettings {
+    fn default() -> Self {
+        Self {
+            allow_raised_limits: false,
+            limits: NestedArchiveLimits::DEFAULT,
+        }
+    }
+}
+
+impl NestedArchiveSettings {
+    /// Effective limits enforced when opening nested books.
+    ///
+    /// Without `allow_raised_limits`, any limit above the safe defaults is
+    /// clamped back to [`NestedArchiveLimits::DEFAULT`], while tighter user
+    /// limits are always honoured.
+    #[must_use]
+    pub const fn effective_limits(self) -> NestedArchiveLimits {
+        if self.allow_raised_limits {
+            self.limits
+        } else {
+            self.limits.clamp_to_defaults()
         }
     }
 }
@@ -249,6 +286,7 @@ impl Default for NativeSettings {
             history: HistorySettings::default(),
             film_strip: FilmStripSettings::default(),
             slider: SliderSettings::default(),
+            nested_archive: NestedArchiveSettings::default(),
             loupe: LoupeSettings::default(),
             mouse: MouseSettings::default(),
             effect_profiles: EffectProfiles::default(),

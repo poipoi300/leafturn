@@ -8,6 +8,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use lt_format_api::{
     ByteSource, FormatProvider, MAX_PROBE_HEAD, MediaClass, ProbeResult, ProviderError, Session,
@@ -114,12 +115,13 @@ pub(crate) enum OpenAttempt<E> {
 pub struct Registry {
     /// Extension, source size and presentation settings for still images.
     pub still_policy: crate::still::StillPolicy,
-    entries: BTreeMap<String, Registration>,
+    entries: BTreeMap<String, Arc<Mutex<Registration>>>,
     pins: BTreeMap<String, String>,
     book_pin: Option<String>,
     probe_failures: Vec<(String, ProviderError)>,
     pub(crate) zip_names: Option<NamePolicy>,
     pub(crate) zip_medium: Option<crate::source::Medium>,
+    pub(crate) zip_nested: Option<lt_core::archive_budget::NestedArchiveLimits>,
     pub(crate) zip_indexing: Option<crate::book::ZipIndexing>,
 }
 
@@ -145,11 +147,52 @@ impl Registry {
         })?;
         self.zip_names = Some(options.names);
         self.zip_medium.clone_from(&options.medium);
+        self.zip_nested = Some(options.nested);
         self.zip_indexing = Some(crate::book::ZipIndexing {
             budget: options.index_budget,
             spill_dir: options.spill_dir.clone(),
         });
         Ok(())
+    }
+
+    /// Keeps the archive configuration and stateful providers alive for a ZIP
+    /// preview whose full listing may discover an inner archive later.
+    pub(crate) fn archive_snapshot(&self) -> Self {
+        Self {
+            entries: self
+                .entries
+                .iter()
+                .filter_map(|(id, entry)| {
+                    let registration = entry.lock().expect("provider lock");
+                    registration
+                        .provider
+                        .info()
+                        .media
+                        .contains(&MediaClass::Archive)
+                        .then(|| (id.clone(), Arc::clone(entry)))
+                })
+                .collect(),
+            still_policy: self.still_policy.clone(),
+            pins: self.pins.clone(),
+            book_pin: self.book_pin.clone(),
+            zip_names: self.zip_names,
+            zip_medium: self.zip_medium.clone(),
+            zip_nested: self.zip_nested,
+            zip_indexing: self.zip_indexing.clone(),
+            probe_failures: Vec::new(),
+        }
+    }
+
+    pub(crate) fn archive_extensions(&self) -> Vec<String> {
+        let mut extensions = Vec::new();
+        for entry in self.entries.values() {
+            let registration = entry.lock().expect("provider lock");
+            let info = registration.provider.info();
+            if info.media.contains(&MediaClass::Archive) {
+                extensions.extend(info.extensions.iter().cloned());
+            }
+        }
+        extensions
     }
 
     /// Adds a provider under its own ID.
@@ -162,7 +205,7 @@ impl Registry {
         if self.entries.contains_key(&id) {
             return Err(RegistryError::Duplicate(id));
         }
-        self.entries.insert(id, registration);
+        self.entries.insert(id, Arc::new(Mutex::new(registration)));
         Ok(())
     }
 
@@ -187,8 +230,10 @@ impl Registry {
     }
 
     /// The registered provider with `id`.
-    pub fn provider_mut(&mut self, id: &str) -> Option<&mut Registration> {
-        self.entries.get_mut(id)
+    pub fn provider_mut(&mut self, id: &str) -> Option<MutexGuard<'_, Registration>> {
+        self.entries
+            .get(id)
+            .map(|entry| entry.lock().expect("provider lock"))
     }
 
     /// Probe failures since the last call, for "Open with" diagnostics.
@@ -204,7 +249,8 @@ impl Registry {
         }
         let added = media == MediaClass::Still && self.still_policy.added(extension);
         self.entries.values().any(|entry| {
-            let info = entry.provider.info();
+            let registration = entry.lock().expect("provider lock");
+            let info = registration.provider.info();
             info.media.contains(&media)
                 && (added
                     || info
@@ -224,7 +270,8 @@ impl Registry {
         let exclude_still = extension.is_some_and(|ext| self.still_policy.excluded(ext));
         let extension_pin = extension.and_then(|ext| self.pins.get(&ext.to_ascii_lowercase()));
         let mut candidates = Vec::new();
-        for (id, registration) in &mut self.entries {
+        for (id, entry) in &self.entries {
+            let mut registration = entry.lock().expect("provider lock");
             match registration.provider.probe(head, name_hint) {
                 Ok(probe)
                     if probe.score > 0 && !(exclude_still && probe.media == MediaClass::Still) =>
@@ -285,9 +332,8 @@ impl Registry {
         head.truncate(read);
         let mut last = OpenFailure::NoCandidate;
         for candidate in self.candidates(&head, name_hint) {
-            let registration = self
-                .entries
-                .get_mut(&candidate.id)
+            let mut registration = self
+                .provider_mut(&candidate.id)
                 .expect("candidates come from entries");
             match open(&candidate, &head, &mut *registration.provider, source()) {
                 Ok(session) => return Ok((candidate, session)),

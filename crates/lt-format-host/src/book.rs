@@ -4,11 +4,15 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     ffi::OsStr,
-    path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use encoding_rs::Encoding;
+pub use lt_core::archive_budget::{BudgetLimit, NestedArchiveLimits};
 use lt_core::{
     book_setting::ReadOrder,
     locator::{
@@ -27,11 +31,12 @@ use lt_source::{FolderSnapshot, SnapshotError};
 use regex::{RegexSet, RegexSetBuilder};
 
 pub use lt_source::{FolderLimits, FolderRecursion};
-use zip::ZipBook;
 pub(crate) use zip::ZipIndexing;
 pub use zip::ZipOptions;
+use zip::{FinishOutcome, ZipBook, ZipOpen};
 
 mod decode;
+mod nested;
 mod zip;
 
 pub use decode::{
@@ -79,6 +84,18 @@ pub enum BookError {
     /// The source changed while it was being read.
     #[error("the source changed since listing")]
     Changed,
+    /// A cumulative nested-archive ancestry or spool budget was exceeded.
+    #[error(transparent)]
+    LimitExceeded(#[from] BudgetLimit),
+}
+
+impl From<lt_source::SpoolError> for BookError {
+    fn from(error: lt_source::SpoolError) -> Self {
+        match error {
+            lt_source::SpoolError::Budget(limit) => Self::LimitExceeded(limit),
+            lt_source::SpoolError::Io(io) => Self::File(io),
+        }
+    }
 }
 
 /// The recoverable error for a mount that stopped answering reads.
@@ -111,6 +128,8 @@ pub struct FolderOptions {
     pub limits: FolderLimits,
     /// Expression set matched against individual path segments.
     pub exclusions: RegexSet,
+    /// Cumulative budgets enforced when nested archives are present.
+    pub nested: NestedArchiveLimits,
 }
 
 impl Default for FolderOptions {
@@ -120,8 +139,20 @@ impl Default for FolderOptions {
             limits: FolderLimits::default(),
             exclusions: Self::compile_exclusions([r"^__MACOSX$", r"^\.DS_Store$"])
                 .expect("NeeView's default exclusions are valid"),
+            nested: NestedArchiveLimits::DEFAULT,
         }
     }
+}
+
+/// Options for opening a book, including folder traversal and nested-archive budgets.
+#[derive(Clone, Debug, Default)]
+pub struct BookOptions {
+    /// Folder scan, recursion and exclusion policy.
+    pub folder: FolderOptions,
+    /// Cumulative budgets shared across nested containers.
+    pub nested: NestedArchiveLimits,
+    /// Optional parent directory for private spools; defaults to the OS temp directory.
+    pub spool_root: Option<PathBuf>,
 }
 
 impl FolderOptions {
@@ -191,16 +222,19 @@ struct Page {
     locator: OccurrenceLocator,
 }
 
+type ZipFallbackIndex = OnceLock<Result<Option<Arc<ZipIndex>>, BudgetLimit>>;
+
 enum Contents {
     Zip(Box<ZipBook>),
     Archive {
         session: Arc<Mutex<Box<dyn Session>>>,
         source: Arc<FileSource>,
         provider: Arc<str>,
-        zip_fallback: Arc<OnceLock<Option<Arc<ZipIndex>>>>,
+        zip_fallback: Arc<ZipFallbackIndex>,
     },
     Folder(Arc<FolderSnapshot>),
     Loose(Arc<FileSource>),
+    Nested(Arc<nested::NestedBook>),
 }
 
 /// Metadata for an immutable traversal order, independent of the decoder.
@@ -250,6 +284,7 @@ impl Contents {
             },
             Self::Folder(snapshot) => Self::Folder(Arc::clone(snapshot)),
             Self::Loose(source) => Self::Loose(Arc::clone(source)),
+            Self::Nested(book) => Self::Nested(Arc::clone(book)),
         })
     }
 }
@@ -329,9 +364,28 @@ impl Book {
     ///
     /// Returns the filesystem, open or list failure.
     pub fn open(path: &Path, archives: &mut Registry, stills: Registry) -> Result<Self, BookError> {
+        let options = BookOptions {
+            nested: archives.zip_nested.unwrap_or_default(),
+            ..BookOptions::default()
+        };
+        Self::open_with_options(path, archives, stills, &options)
+    }
+
+    /// Opens a directory, supported loose image, or archive with explicit folder
+    /// and nested-archive budget options.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem, open, list, or cumulative budget failure.
+    pub fn open_with_options(
+        path: &Path,
+        archives: &mut Registry,
+        stills: Registry,
+        options: &BookOptions,
+    ) -> Result<Self, BookError> {
         let path = path.canonicalize()?;
         if path.is_dir() {
-            return Self::open_folder(&path, stills, &FolderOptions::default());
+            return Self::open_folder_inner(&path, Some(archives), stills, options);
         }
         let source = Arc::new(FileSource::open_through(
             &path,
@@ -364,33 +418,34 @@ impl Book {
             ));
         }
         let zip_names = archives.zip_names;
-        let zip_medium = archives.zip_medium.clone();
-        let zip_indexing = archives.zip_indexing.clone().unwrap_or_default();
         // Each provider attempt reads through its own `ArcFile`; the latest is
-        // the attempt whose failure is being judged.
+        // the attempt whose failure or measured physical reads are being judged.
         let latest = Mutex::new(Arc::new(BlockedAt::default()));
+        let latest_meter = Mutex::new(Arc::new(AttemptMeter::default()));
+        enum Opened {
+            BuiltinZip(NamePolicy),
+            Archive {
+                session: Box<dyn Session>,
+                source: Arc<FileSource>,
+                provider: Arc<str>,
+                meter: Arc<AttemptMeter>,
+            },
+        }
         let opened = archives.open_using(
             name.to_str(),
             || {
                 let blocked = Arc::new(BlockedAt::default());
+                let meter = Arc::new(AttemptMeter::default());
                 *latest.lock().expect("attempt lock") = Arc::clone(&blocked);
-                Box::new(ArcFile(Arc::clone(&source), blocked))
+                *latest_meter.lock().expect("attempt meter lock") = Arc::clone(&meter);
+                Box::new(ArcFile(Arc::clone(&source), blocked, meter))
             },
             |candidate, _, provider, provider_source| {
                 if let Some(policy) = zip_names
                     && candidate.id == ZipProvider::ID
                     && candidate.executor == Executor::Builtin
                 {
-                    let zip = ZipBook::open(
-                        &root,
-                        Arc::clone(&source),
-                        policy,
-                        zip_medium.clone(),
-                        zip_indexing.clone(),
-                        &stills,
-                    )
-                    .map_err(OpenAttempt::Terminal)?;
-                    return Ok(Contents::Zip(Box::new(zip)));
+                    return Ok(Opened::BuiltinZip(policy));
                 }
                 let identity: Arc<str> =
                     format!("{}@{}", provider.info().id, provider.info().version).into();
@@ -398,6 +453,7 @@ impl Book {
                 // this attempt that met a mount not answering is still
                 // recoverable, so it ends the search with that cause.
                 let attempt = Arc::clone(&latest.lock().expect("attempt lock"));
+                let meter = Arc::clone(&latest_meter.lock().expect("attempt meter lock"));
                 let session = provider.open(provider_source).map_err(|error| {
                     // A read that failed reaches the provider as `Truncated`.
                     if error == ProviderError::Truncated && attempt.is_blocked() {
@@ -406,18 +462,18 @@ impl Book {
                         OpenAttempt::Provider(error)
                     }
                 })?;
-                Ok(Contents::Archive {
-                    session: Arc::new(Mutex::new(session)),
+                Ok(Opened::Archive {
+                    session,
                     source: Arc::clone(&source),
                     provider: identity,
-                    zip_fallback: Arc::new(OnceLock::new()),
+                    meter,
                 })
             },
         );
         // The provider boundary carries read errors as text. When the head
         // read itself failed on a mount that stopped answering, the typed
         // cause is recovered here; a later provider's failure keeps its own.
-        let (_, contents) = opened.map_err(|failure| {
+        let (_, opened) = opened.map_err(|failure| {
             if matches!(failure, BookError::Open(OpenFailure::Head(_)))
                 && latest.lock().expect("attempt lock").is_blocked()
             {
@@ -426,43 +482,128 @@ impl Book {
                 failure
             }
         })?;
-        let Contents::Archive {
-            ref session,
-            ref source,
-            ..
-        } = contents
-        else {
-            return Self::from_zip(root, stills, contents);
-        };
-        let listed = list_pages(
-            &mut **session.lock().unwrap(),
-            &stills,
-            &FolderOptions::default().exclusions,
-            Names::Provider,
-        )
-        // The session keeps reading through the attempt that opened it; a
-        // blocked read while listing is as recoverable as one while opening.
-        .map_err(|error| {
-            if error == ProviderError::Truncated
-                && latest.lock().expect("attempt lock").is_blocked()
-            {
-                blocked_mount()
-            } else {
-                BookError::from(error)
+        match opened {
+            Opened::BuiltinZip(policy) => match ZipBook::open(
+                &root,
+                Arc::clone(&source),
+                zip::ZipOpenConfig {
+                    policy,
+                    medium: archives.zip_medium.clone(),
+                    indexing: archives.zip_indexing.clone().unwrap_or_default(),
+                    nested: options.nested,
+                    spool_root: options.spool_root.clone(),
+                    archives: archives.archive_snapshot(),
+                },
+                &stills,
+            )? {
+                ZipOpen::Flat(zip) => Self::from_zip(root, stills, Contents::Zip(zip)),
+                ZipOpen::HasNested => {
+                    let (nested, pages) = nested::open_archive_file(
+                        root.clone(),
+                        source,
+                        archives,
+                        &stills,
+                        options,
+                    )?;
+                    Ok(Self::from_parts(
+                        root,
+                        Contents::Nested(nested),
+                        stills,
+                        pages,
+                        PageOrdering::Entry,
+                    ))
+                }
+            },
+            Opened::Archive {
+                mut session,
+                source,
+                provider,
+                meter,
+            } => {
+                let listed = list_pages(
+                    &mut *session,
+                    &stills,
+                    &options.folder.exclusions,
+                    Names::Provider(archives),
+                )
+                // The session keeps reading through the attempt that opened it; a
+                // blocked read while listing is as recoverable as one while opening.
+                .map_err(|error| {
+                    if error == ProviderError::Truncated
+                        && latest.lock().expect("attempt lock").is_blocked()
+                    {
+                        blocked_mount()
+                    } else {
+                        BookError::from(error)
+                    }
+                })?;
+                if listed.has_nested {
+                    let (nested, pages) = nested::open_provider_listed(
+                        root.clone(),
+                        source,
+                        session,
+                        provider,
+                        &meter,
+                        listed.examined,
+                        listed.entries,
+                        archives,
+                        &stills,
+                        options,
+                    )?;
+                    // Only the direct provider pages have an EPUB page index.
+                    let direct_pages: Vec<_> = pages
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, page)| {
+                            matches!(page.locator.selector, PageSelector::Member { .. })
+                                .then_some(index)
+                        })
+                        .collect();
+                    let mut book = Self::from_parts(
+                        root,
+                        Contents::Nested(nested),
+                        stills,
+                        pages,
+                        PageOrdering::Entry,
+                    );
+                    if let Some(direction) = listed.direction {
+                        book.direction = direction;
+                    }
+                    book.chapters = listed
+                        .chapters
+                        .into_iter()
+                        .filter_map(|mut chapter| {
+                            chapter.page_index = *direct_pages.get(chapter.page_index)?;
+                            Some(chapter)
+                        })
+                        .collect();
+                    return Ok(book);
+                }
+                if source.current_stamp()? != root.stamp {
+                    return Err(BookError::Changed);
+                }
+                if listed.pages.is_empty() {
+                    return Err(BookError::Empty);
+                }
+                let mut book = Self::from_parts(
+                    root,
+                    Contents::Archive {
+                        session: Arc::new(Mutex::new(session)),
+                        source,
+                        provider,
+                        zip_fallback: Arc::new(OnceLock::new()),
+                    },
+                    stills,
+                    listed.pages,
+                    PageOrdering::Entry,
+                );
+                if let Some(direction) = listed.direction {
+                    book.direction = direction;
+                }
+                book.chapters = listed.chapters;
+                Ok(book)
             }
-        })?;
-        if source.current_stamp()? != root.stamp {
-            return Err(BookError::Changed);
         }
-        if listed.pages.is_empty() {
-            return Err(BookError::Empty);
-        }
-        let mut book = Self::from_parts(root, contents, stills, listed.pages, PageOrdering::Entry);
-        if let Some(direction) = listed.direction {
-            book.direction = direction;
-        }
-        book.chapters = listed.chapters;
-        Ok(book)
     }
 
     /// Opens a directory using the given scan and filtering policy.
@@ -475,7 +616,70 @@ impl Book {
         stills: Registry,
         options: &FolderOptions,
     ) -> Result<Self, BookError> {
-        let (snapshot, pages) = folder_pages(path, &stills, options)?;
+        let book_options = BookOptions {
+            folder: options.clone(),
+            nested: options.nested,
+            spool_root: None,
+        };
+        Self::open_folder_inner(path, None, stills, &book_options)
+    }
+
+    /// Opens a directory using the given scan policy, expanding any nested
+    /// archives recognised by `archives` under `options.nested`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the snapshot, archive open, or cumulative budget failure.
+    pub fn open_folder_with_archives(
+        path: &Path,
+        archives: &mut Registry,
+        stills: Registry,
+        options: &FolderOptions,
+    ) -> Result<Self, BookError> {
+        let book_options = BookOptions {
+            folder: options.clone(),
+            nested: options.nested,
+            spool_root: None,
+        };
+        Self::open_folder_inner(path, Some(archives), stills, &book_options)
+    }
+
+    fn open_folder_inner(
+        path: &Path,
+        archives: Option<&mut Registry>,
+        stills: Registry,
+        options: &BookOptions,
+    ) -> Result<Self, BookError> {
+        let (snapshot, pages) = match archives {
+            Some(archives) => {
+                let snapshot = FolderSnapshot::scan(
+                    path,
+                    options.folder.recursion,
+                    options.folder.limits,
+                    |name| options.folder.exclusions.is_match(&name.to_string_lossy()),
+                    |path| is_page(&stills, path) || nested::is_archive_path(archives, path),
+                )?;
+                let has_archive = snapshot
+                    .files()
+                    .iter()
+                    .any(|file| nested::is_archive_path(archives, file.relative()));
+                if has_archive {
+                    let root = snapshot.root().clone();
+                    let (nested, pages) =
+                        nested::open_folder(Arc::new(snapshot), archives, &stills, options)?;
+                    return Ok(Self::from_parts(
+                        root,
+                        Contents::Nested(nested),
+                        stills,
+                        pages,
+                        PageOrdering::Entry,
+                    ));
+                }
+                let pages = pages_from_snapshot(&snapshot, &stills);
+                (snapshot, pages)
+            }
+            None => folder_pages(path, &stills, &options.folder)?,
+        };
         Ok(Self::from_parts(
             snapshot.root().clone(),
             Contents::Folder(Arc::new(snapshot)),
@@ -503,7 +707,29 @@ impl Book {
         archives
             .register_zip(options)
             .expect("registry starts empty");
-        Self::open(path, &mut archives, stills)
+        let book_options = BookOptions {
+            nested: options.nested,
+            ..BookOptions::default()
+        };
+        Self::open_with_options(path, &mut archives, stills, &book_options)
+    }
+
+    /// Path of this book's private spool directory, if any compressed inner archive was spooled.
+    #[must_use]
+    pub fn spool_directory(&self) -> Option<PathBuf> {
+        match &self.contents {
+            Contents::Nested(book) => book.spool_directory(),
+            _ => None,
+        }
+    }
+
+    /// Number of private spool files currently owned by this book.
+    #[must_use]
+    pub fn spool_file_count(&self) -> usize {
+        match &self.contents {
+            Contents::Nested(book) => book.spool_file_count(),
+            _ => 0,
+        }
     }
 
     /// Opens a ZIP whose central directory is missing, truncated or lying by
@@ -599,19 +825,25 @@ impl Book {
         let Contents::Zip(zip) = &mut self.contents else {
             return Ok(false);
         };
-        let Some(order) = zip.finish(
+        match zip.finish(
             &self.root,
             &self.stills,
             self.generation,
             self.sorting,
             self.order.resident_bytes(),
-        )?
-        else {
-            return Ok(false);
-        };
-        self.order = order;
-        self.reconcile_anchor();
-        Ok(true)
+        )? {
+            FinishOutcome::Unchanged => Ok(false),
+            FinishOutcome::Order(order) => {
+                self.order = order;
+                self.reconcile_anchor();
+                Ok(true)
+            }
+            FinishOutcome::Promoted(promoted) => {
+                self.promote_zip_index(self.root.clone(), *promoted)?;
+                self.reconcile_anchor();
+                Ok(true)
+            }
+        }
     }
 
     /// Heap bytes reserved for ZIP directory columns and traversal slots.
@@ -685,25 +917,83 @@ impl Book {
             path: self.root.path.clone(),
             stamp: source.stamp(),
         };
-        let mut zip = ZipBook::open(
+        let policy = current.policy();
+        let medium = current.medium().cloned();
+        let nested_limits = current.nested();
+        let spool_root = current.spool_root().map(Path::to_path_buf);
+        let opened = ZipBook::open(
             &root,
-            source,
-            current.policy(),
-            current.medium().cloned(),
-            current.indexing(),
+            Arc::clone(&source),
+            zip::ZipOpenConfig {
+                policy,
+                medium,
+                indexing: current.indexing(),
+                nested: nested_limits,
+                spool_root: spool_root.clone(),
+                archives: current.archive_snapshot(),
+            },
             &self.stills,
         )?;
-        let generation = PageGeneration::fresh();
-        let order = match zip.finish(&root, &self.stills, generation, self.sorting, 0)? {
-            Some(order) => order,
-            None => zip.order(&self.stills, generation, self.sorting)?,
-        };
-        self.root = root;
-        self.contents = Contents::Zip(Box::new(zip));
-        self.generation = generation;
-        self.order = order;
+        match opened {
+            ZipOpen::Flat(mut zip) => {
+                let generation = PageGeneration::fresh();
+                match zip.finish(&root, &self.stills, generation, self.sorting, 0)? {
+                    FinishOutcome::Unchanged => {
+                        let order = zip.order(&self.stills, generation, self.sorting)?;
+                        self.root = root;
+                        self.contents = Contents::Zip(zip);
+                        self.generation = generation;
+                        self.order = order;
+                    }
+                    FinishOutcome::Order(order) => {
+                        self.root = root;
+                        self.contents = Contents::Zip(zip);
+                        self.generation = generation;
+                        self.order = order;
+                    }
+                    FinishOutcome::Promoted(promoted) => {
+                        self.promote_zip_index(root, *promoted)?;
+                    }
+                }
+            }
+            ZipOpen::HasNested => {
+                let mut archives = current.archive_snapshot();
+                let options = BookOptions {
+                    nested: nested_limits,
+                    spool_root,
+                    ..BookOptions::default()
+                };
+                let (nested_book, pages) = nested::open_archive_file(
+                    root.clone(),
+                    source,
+                    &mut archives,
+                    &self.stills,
+                    &options,
+                )?;
+                self.root = root;
+                self.install_nested(nested_book, pages);
+            }
+        }
         self.reconcile_anchor();
         Ok(())
+    }
+
+    fn promote_zip_index(
+        &mut self,
+        root: RootLocator,
+        promoted: zip::PromotedZip,
+    ) -> Result<(), BookError> {
+        let (nested_book, pages) = nested::open_zip_index(root.clone(), promoted, &self.stills)?;
+        self.root = root;
+        self.install_nested(nested_book, pages);
+        Ok(())
+    }
+
+    fn install_nested(&mut self, nested_book: Arc<nested::NestedBook>, pages: Vec<Page>) {
+        self.contents = Contents::Nested(nested_book);
+        self.pages = Arc::new(pages);
+        self.generation = PageGeneration::fresh();
+        self.order = ordered(&self.pages, self.generation, self.sorting);
     }
 
     fn reconcile_anchor(&mut self) {
@@ -953,7 +1243,12 @@ fn folder_pages(
         |name| options.exclusions.is_match(&name.to_string_lossy()),
         |path| is_page(stills, path),
     )?;
-    let pages = snapshot
+    let pages = pages_from_snapshot(&snapshot, stills);
+    Ok((snapshot, pages))
+}
+
+fn pages_from_snapshot(snapshot: &FolderSnapshot, stills: &Registry) -> Vec<Page> {
+    snapshot
         .files()
         .iter()
         .enumerate()
@@ -971,8 +1266,7 @@ fn folder_pages(
                 evidence: PageEvidence::File(file.stamp()),
             },
         })
-        .collect();
-    Ok((snapshot, pages))
+        .collect()
 }
 
 /// Whether the file opens as a page: a still image an enabled provider and
@@ -1013,7 +1307,7 @@ fn sort_pages(pages: &[Page], order: &mut PageOrder, sorting: PageOrdering) {
             (PageSelector::File(left), PageSelector::File(right)) => {
                 compare_folder_paths(left, right)
             }
-            _ => compare_entry_paths(&left.name, &right.name),
+            _ => compare_entry_paths(&sort_key(left), &sort_key(right)),
         };
         let primary = if sorting == PageOrdering::FileNameDescending {
             primary.reverse()
@@ -1024,33 +1318,41 @@ fn sort_pages(pages: &[Page], order: &mut PageOrder, sorting: PageOrdering) {
     });
 }
 
+fn sort_key(page: &Page) -> Cow<'_, str> {
+    match &page.locator.selector {
+        PageSelector::File(path) => path.to_string_lossy(),
+        _ => Cow::Borrowed(page.name.as_str()),
+    }
+}
+
 fn raw_name(page: &Page) -> &[u8] {
     match &page.locator.selector {
         PageSelector::File(path) => path.as_os_str().as_encoded_bytes(),
-        PageSelector::Member { raw_name, .. } => raw_name,
+        PageSelector::Member { raw_name, .. } | PageSelector::Nested { raw_name, .. } => raw_name,
         PageSelector::Loose => page.name.as_bytes(),
     }
 }
 
-fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
-    fn compare_parts(left: &Path, right: &Path) -> std::cmp::Ordering {
-        let mut right = right.iter();
-        for part in left.iter() {
-            let Some(other) = right.next() else {
-                return std::cmp::Ordering::Greater;
-            };
-            let order = compare_natural(&part.to_string_lossy(), &other.to_string_lossy());
-            if !order.is_eq() {
-                return order;
-            }
+fn compare_path_parts(left: &Path, right: &Path) -> std::cmp::Ordering {
+    let mut right = right.iter();
+    for part in left.iter() {
+        let Some(other) = right.next() else {
+            return std::cmp::Ordering::Greater;
+        };
+        let order = compare_natural(&part.to_string_lossy(), &other.to_string_lossy());
+        if !order.is_eq() {
+            return order;
         }
-        false.cmp(&right.next().is_some())
     }
-    compare_parts(
+    false.cmp(&right.next().is_some())
+}
+
+fn compare_folder_paths(left: &Path, right: &Path) -> std::cmp::Ordering {
+    compare_path_parts(
         left.parent().expect("relative file has a parent"),
         right.parent().expect("relative file has a parent"),
     )
-    .then_with(|| compare_parts(left, right))
+    .then_with(|| compare_path_parts(left, right))
 }
 
 const EPUB_DIRECTION_HINT: &str = "lt:epub-direction";
@@ -1063,14 +1365,17 @@ struct ListedArchive {
     pages: Vec<Page>,
     direction: Option<ReadOrder>,
     chapters: Vec<BookChapter>,
+    entries: Vec<nested::ListedEntry>,
+    examined: u64,
+    has_nested: bool,
 }
 
 /// How a listing decodes and trusts the member names a provider reports.
 #[derive(Clone, Copy)]
-enum Names {
+enum Names<'a> {
     /// Names from a provider reading a sound archive, kept as labels and
     /// decoded by their hint, UTF-8 without one.
-    Provider,
+    Provider(&'a Registry),
     /// Names recovered from a damaged ZIP: those without a hint are decoded
     /// with this policy, resolved over every name, and unsafe paths are left out.
     Recovered(NamePolicy),
@@ -1108,10 +1413,11 @@ fn list_pages(
     archive: &mut dyn Session,
     stills: &Registry,
     exclusions: &RegexSet,
-    trust: Names,
+    trust: Names<'_>,
 ) -> Result<ListedArchive, ProviderError> {
     let mut cursor = 0;
     let mut hint_directories = 0;
+    let mut examined = 0;
     let mut names = 0;
     let mut duplicates = HashMap::<Arc<[u8]>, u32>::new();
     let mut listed = Vec::new();
@@ -1126,12 +1432,13 @@ fn list_pages(
                 "empty archive listing batch with a successor".into(),
             ));
         }
+        examined += batch.entries.len() as u64;
         for entry in batch.entries {
             names += entry.raw_name.len();
             if names > NAME_BYTES {
                 return Err(ProviderError::LimitExceeded(Limit::Memory));
             }
-            if matches!(trust, Names::Provider)
+            if matches!(trust, Names::Provider(_))
                 && entry.kind == EntryKind::Directory
                 && matches!(
                     entry.encoding_hint.as_deref(),
@@ -1189,7 +1496,7 @@ fn list_pages(
     // bytes of unflagged ZIP names: one that is not UTF-8 decides for all of
     // them. A sound archive's listing has none.
     let recovered = match trust {
-        Names::Provider => None,
+        Names::Provider(_) => None,
         Names::Recovered(policy) => Some(
             policy.resolve(
                 listed
@@ -1200,6 +1507,8 @@ fn list_pages(
     };
     let mut pages = Vec::new();
     let mut file_to_page: Vec<Option<usize>> = Vec::new();
+    let mut entries = Vec::new();
+    let mut has_nested = false;
     for entry in listed {
         if entry.kind != EntryKind::File {
             continue;
@@ -1228,13 +1537,29 @@ fn list_pages(
             file_to_page.push(None);
             continue;
         }
-        if !archive_page(stills, exclusions, name) {
+        let nested_candidate = matches!(trust, Names::Provider(archives)
+            if nested::is_archive_name(archives, exclusions, name));
+        if !nested_candidate && !archive_page(stills, exclusions, name) {
             file_to_page.push(None);
             continue;
         }
         names += name.len();
         if names > NAME_BYTES {
             return Err(ProviderError::LimitExceeded(Limit::Memory));
+        }
+        if matches!(trust, Names::Provider(_)) {
+            entries.push(nested::ListedEntry {
+                token: entry.token,
+                raw_name: Arc::clone(&entry.raw_name),
+                duplicate: entry.duplicate,
+                name: name.into(),
+                size: entry.size,
+            });
+        }
+        if nested_candidate {
+            has_nested = true;
+            file_to_page.push(None);
+            continue;
         }
         file_to_page.push(Some(pages.len()));
         pages.push(Page {
@@ -1269,6 +1594,9 @@ fn list_pages(
         pages,
         direction,
         chapters,
+        entries,
+        examined,
+        has_nested,
     })
 }
 
@@ -1283,14 +1611,39 @@ fn archive_page(stills: &Registry, exclusions: &RegexSet, name: &str) -> bool {
             .is_some_and(|(_, ext)| page_extension(stills, ext))
 }
 
+/// Host-measured physical reads for an outer provider attempt, upgraded to an
+/// [`lt_source::AncestryBudget`] if the provider listing discovers nested archives.
+#[derive(Default)]
+struct AttemptMeter {
+    reads: AtomicU64,
+    budget: OnceLock<Arc<lt_source::AncestryBudget>>,
+    budget_hit: Arc<Mutex<Option<BudgetLimit>>>,
+}
+
+impl AttemptMeter {
+    fn attach(&self, budget: &Arc<lt_source::AncestryBudget>) -> Result<(), BudgetLimit> {
+        let initial = self.reads.load(Ordering::Acquire);
+        if initial > 0 {
+            budget.charge_read(initial)?;
+            budget.record_compressed(initial);
+        }
+        let _ = self.budget.set(Arc::clone(budget));
+        Ok(())
+    }
+
+    fn budget_hit(&self) -> Arc<Mutex<Option<BudgetLimit>>> {
+        Arc::clone(&self.budget_hit)
+    }
+}
+
 /// One provider attempt's view of the file, which remembers the reads that
 /// met a mount not answering and have not since been retried successfully.
-struct ArcFile(Arc<FileSource>, Arc<BlockedAt>);
+struct ArcFile(Arc<FileSource>, Arc<BlockedAt>, Arc<AttemptMeter>);
 
 impl ArcFile {
     /// A view whose blocked reads nobody asks about.
     fn plain(file: Arc<FileSource>) -> Self {
-        Self(file, Arc::default())
+        Self(file, Arc::default(), Arc::default())
     }
 }
 
@@ -1322,6 +1675,21 @@ impl lt_format_api::ByteSource for ArcFile {
             && !at.contains(&position)
         {
             at.push(position);
+        }
+        drop(at);
+        if let Ok(count) = result
+            && count > 0
+        {
+            let bytes = count as u64;
+            if let Some(budget) = self.2.budget.get() {
+                if let Err(limit) = budget.charge_read(bytes) {
+                    *self.2.budget_hit.lock().expect("budget hit lock") = Some(limit);
+                    return Err(lt_format_api::ReadError::BudgetExhausted);
+                }
+                budget.record_compressed(bytes);
+            } else {
+                self.2.reads.fetch_add(bytes, Ordering::AcqRel);
+            }
         }
         result
     }

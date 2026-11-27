@@ -673,3 +673,131 @@ fn the_journal_bookmarks_the_book_it_remembers_and_keeps_its_page() {
         1
     );
 }
+
+#[test]
+fn nested_book_reading_position_persists_and_resumes_across_reopen() {
+    use lt_core::locator::ContainerStep;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("library.sqlite");
+    let book_root = root(directory.path(), 0);
+    let occurrences = vec![
+        (
+            "ch1.zip/01.png".to_owned(),
+            OccurrenceLocator {
+                selector: PageSelector::Nested {
+                    containers: Arc::from([ContainerStep::Member {
+                        raw_name: Arc::from(b"ch1.zip".as_slice()),
+                        duplicate: 0,
+                    }]),
+                    raw_name: Arc::from(b"01.png".as_slice()),
+                    duplicate: 0,
+                },
+                evidence: PageEvidence::NestedMember {
+                    archive: None,
+                    size: Some(120),
+                    digest: Some([0x11; 32]),
+                },
+            },
+        ),
+        (
+            "ch2.zip/01.png".to_owned(),
+            OccurrenceLocator {
+                selector: PageSelector::Nested {
+                    containers: Arc::from([ContainerStep::Member {
+                        raw_name: Arc::from(b"ch2.zip".as_slice()),
+                        duplicate: 0,
+                    }]),
+                    raw_name: Arc::from(b"01.png".as_slice()),
+                    duplicate: 0,
+                },
+                evidence: PageEvidence::NestedMember {
+                    archive: None,
+                    size: Some(240),
+                    digest: Some([0x22; 32]),
+                },
+            },
+        ),
+    ];
+
+    struct NestedOpened {
+        root: RootLocator,
+        pages: Vec<(String, OccurrenceLocator)>,
+    }
+
+    impl OpenedPages for NestedOpened {
+        fn count(&self) -> usize {
+            self.pages.len()
+        }
+
+        fn resolve(&self, locator: &PageLocator) -> Resolution<usize> {
+            locator.resolve(
+                &self.root,
+                self.pages
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, occ))| (index, occ)),
+            )
+        }
+
+        fn named(&self, entry_name: &str) -> NameMatches {
+            let mut found = self
+                .pages
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, _))| name == entry_name)
+                .map(|(index, _)| index);
+            match (found.next(), found.next()) {
+                (None, _) => NameMatches::None,
+                (Some(only), None) => NameMatches::One(only),
+                (Some(first), Some(_)) => NameMatches::Several { first },
+            }
+        }
+    }
+
+    let opened = NestedOpened {
+        root: book_root.clone(),
+        pages: occurrences.clone(),
+    };
+    let page_locator = PageLocator {
+        root: book_root.clone(),
+        occurrence: occurrences[1].1.clone(),
+    };
+
+    let journal = restart(&database, NEVER);
+    let handle = journal.handle();
+    handle.record(Reading {
+        page: page_locator,
+        entry_name: "ch2.zip/01.png".into(),
+        half: None,
+        setting: BookSetting::default(),
+    });
+    handle.flush().unwrap();
+    journal.close().unwrap();
+
+    let memory = persisted(&database, &book_root.path);
+    let policy = BookSettingPolicy::default();
+    let setting = BookSetting::default();
+    assert_eq!(
+        resume(memory.as_ref(), &policy, &setting, &opened),
+        Resume::Open {
+            index: 1,
+            half: None,
+            found: Found::Exact,
+        }
+    );
+
+    // Reopen with reversed display order: locator still lands on ch2.zip/01.png at index 0.
+    let reordered = NestedOpened {
+        root: book_root,
+        pages: vec![occurrences[1].clone(), occurrences[0].clone()],
+    };
+    assert_eq!(
+        resume(memory.as_ref(), &policy, &setting, &reordered),
+        Resume::Open {
+            index: 0,
+            half: None,
+            found: Found::Exact,
+        }
+    );
+}

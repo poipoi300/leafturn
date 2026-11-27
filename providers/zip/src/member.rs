@@ -223,6 +223,10 @@ fn local_location(
     if header[..4] != LOCAL_SIGNATURE {
         return Err(ZipError::Corrupt("local file header signature missing"));
     }
+    let local_flags = u16::from_le_bytes([header[6], header[7]]);
+    if (local_flags & ((1 << 0) | (1 << 6))) != 0 {
+        return Err(ZipError::PasswordRequired);
+    }
     if u16::from_le_bytes([header[8], header[9]]) != entry.method {
         return Err(ZipError::Corrupt("local and central methods differ"));
     }
@@ -494,5 +498,38 @@ impl<S: ?Sized> std::fmt::Debug for MemberReader<'_, S> {
             .field("produced", &self.produced)
             .field("expected_size", &self.expected_size)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use crate::{
+        DEFAULT_INDEX_BUDGET, ZipError, ZipIndex,
+        builder::{MemberSpec, Zip64, ZipBuilder},
+    };
+
+    #[test]
+    fn locate_member_rejects_local_encryption_flags_when_central_flag_is_clear() {
+        for flag_bit in [0_u16, 6_u16] {
+            let mut builder = ZipBuilder::new(Cursor::new(Vec::new()));
+            builder
+                .add(MemberSpec::stored(b"secret.zip"), b"ciphertext")
+                .unwrap();
+            let mut zip = builder.finish(b"", Zip64::Auto).unwrap().into_inner();
+            // Patch ONLY the local file header's general-purpose bit flags (bytes 6..8)
+            // while leaving the central directory entry's encryption flag cleared.
+            let local_flags = u16::from_le_bytes([zip[6], zip[7]]) | (1 << flag_bit);
+            zip[6..8].copy_from_slice(&local_flags.to_le_bytes());
+
+            let index = ZipIndex::open(&zip, DEFAULT_INDEX_BUDGET).unwrap();
+            assert!(!index.get(0).unwrap().is_encrypted());
+            let err = index.locate_member(&zip, 0).unwrap_err();
+            assert!(
+                matches!(err, ZipError::PasswordRequired),
+                "local flag bit {flag_bit} must fail with PasswordRequired, got {err:?}"
+            );
+        }
     }
 }

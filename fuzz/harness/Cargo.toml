@@ -29,7 +29,8 @@ serde = "1.0.229"
 lt-heif = { path = "../../providers/lt-heif", version = "0.1.0", optional = true }
 
 [dev-dependencies]
-flate2 = "1.1"
+# Seed bytes must match workspace tests, where hayro selects zlib-rs.
+flate2 = { version = "1.1", features = ["zlib-rs"] }
 image = { workspace = true, features = ["bmp", "gif", "ico", "jpeg", "qoi", "tiff", "webp"] }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 png = "0.18.1"

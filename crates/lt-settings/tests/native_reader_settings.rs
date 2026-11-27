@@ -76,6 +76,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         },
         film_strip: lt_settings::native::FilmStripSettings::default(),
         slider: lt_settings::native::SliderSettings::default(),
+        nested_archive: lt_settings::native::NestedArchiveSettings::default(),
         loupe: lt_settings::native::LoupeSettings::default(),
         mouse: lt_settings::native::MouseSettings::default(),
         effect_profiles: lt_core::effect::EffectProfiles::default(),
@@ -947,6 +948,98 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
             ..
         })) if matches!(&issues[..], [SettingIssue::RetiredKey(path)] if path == "Slider.IsHidePageSliderInFullscreen")
     ));
+}
+
+#[test]
+fn nested_archive_settings_enforce_opt_in_and_save_sparsely() {
+    use lt_core::archive_budget::NestedArchiveLimits;
+    use lt_settings::native::NestedArchiveSettings;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    fs::write(&path, VERSION).unwrap();
+    let loaded = file.load().unwrap();
+    assert_eq!(
+        loaded.settings().nested_archive,
+        NestedArchiveSettings::default()
+    );
+    assert_eq!(
+        loaded.settings().nested_archive.effective_limits(),
+        NestedArchiveLimits::DEFAULT
+    );
+
+    // Tighter limits apply without opting in, whereas raised limits are clamped until opted in.
+    let raised_without_opt_in = NestedArchiveSettings {
+        allow_raised_limits: false,
+        limits: NestedArchiveLimits {
+            max_depth: 12,
+            max_entries: 500,
+            ..NestedArchiveLimits::DEFAULT
+        },
+    };
+    assert_eq!(
+        raised_without_opt_in.effective_limits(),
+        NestedArchiveLimits {
+            max_depth: NestedArchiveLimits::DEFAULT.max_depth,
+            max_entries: 500,
+            ..NestedArchiveLimits::DEFAULT
+        }
+    );
+
+    let opted_in = NativeSettings {
+        nested_archive: NestedArchiveSettings {
+            allow_raised_limits: true,
+            limits: NestedArchiveLimits {
+                max_depth: 12,
+                max_entries: 250_000,
+                max_spool_bytes: 512 << 20,
+                ..NestedArchiveLimits::DEFAULT
+            },
+        },
+        ..NativeSettings::default()
+    };
+    assert_eq!(opted_in.nested_archive.effective_limits().max_depth, 12);
+    file.save(&opted_in).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let table = document["NestedArchive"].as_table().unwrap();
+    assert_eq!(
+        table["default_source"].as_str(),
+        Some("leafturn-1-nested-archive-config")
+    );
+    assert_eq!(table["AllowRaisedLimits"].as_bool(), Some(true));
+    assert_eq!(table["MaxDepth"].as_integer(), Some(12));
+    assert_eq!(table["MaxEntries"].as_integer(), Some(250_000));
+    assert!(!table.contains_key("MaxReadBytes"));
+    assert_eq!(file.load().unwrap().settings(), &opted_in);
+
+    // Invalid values are rejected on load and save.
+    fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{VERSION}[NestedArchive]\ndefault_source = 'leafturn-1-nested-archive-config'\nMaxDepth = 0\n"
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        file.load(),
+        Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) if matches!(&issues[..], [SettingIssue::InvalidValue { table: "NestedArchive", .. }])
+    ));
+    let invalid = NativeSettings {
+        nested_archive: NestedArchiveSettings {
+            allow_raised_limits: true,
+            limits: NestedArchiveLimits {
+                max_depth: 99,
+                ..NestedArchiveLimits::DEFAULT
+            },
+        },
+        ..NativeSettings::default()
+    };
+    assert!(file.save(&invalid).is_err());
 }
 
 #[test]

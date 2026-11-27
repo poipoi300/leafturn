@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use lt_core::locator::{PageLocator, PageSelector, Resolution};
+use lt_core::locator::{ContainerStep, PageLocator, PageSelector, Resolution};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
@@ -172,32 +172,69 @@ fn playlist_name(file_name: &str) -> Result<&str, StoreError> {
 
 /// The native path an entry for `locator` shows: the book itself for a
 /// loose page, the file below a folder book, or the archive's path
-/// continued by the member's name, in which `/` and `\\` both separate and
+/// continued by its nested container and member names. In member names,
+/// `/` and `\\` both separate and
 /// empty parts are skipped. A name that would leave the book, by `..`, a
 /// root or a drive, or that names nothing, is refused.
 pub(crate) fn page_place(locator: &PageLocator) -> Result<PathBuf, StoreError> {
-    let parts: Vec<OsString> = match &locator.occurrence.selector {
-        PageSelector::Loose => return Ok(locator.root.path.clone()),
-        PageSelector::File(relative) => relative
-            .components()
-            .map(|component| component.as_os_str().to_owned())
-            .collect(),
-        PageSelector::Member { raw_name, .. } => raw_name
-            .split(|byte| matches!(byte, b'/' | b'\\'))
-            .filter(|part| !part.is_empty() && *part != b".")
-            .map(member_part)
-            .collect(),
+    let selector = &locator.occurrence.selector;
+    let mut path = locator.root.path.clone();
+    let valid = match selector {
+        PageSelector::Loose => true,
+        PageSelector::File(relative) => append_place_parts(&mut path, file_parts(relative)),
+        PageSelector::Member { raw_name, .. } => {
+            append_place_parts(&mut path, member_parts(raw_name))
+        }
+        PageSelector::Nested {
+            containers,
+            raw_name,
+            ..
+        } => {
+            !containers.is_empty()
+                && containers.iter().all(|step| match step {
+                    ContainerStep::File(relative) => {
+                        append_place_parts(&mut path, file_parts(relative))
+                    }
+                    ContainerStep::Member { raw_name, .. } => {
+                        append_place_parts(&mut path, member_parts(raw_name))
+                    }
+                })
+                && append_place_parts(&mut path, member_parts(raw_name))
+        }
     };
-    if parts.is_empty() || !parts.iter().all(|part| is_file_name(part)) {
-        let name = match &locator.occurrence.selector {
+    if !valid {
+        let name = match selector {
             PageSelector::Member { raw_name, .. } => String::from_utf8_lossy(raw_name).into_owned(),
             other => format!("{other:?}"),
         };
         return Err(StoreError::PageName(name));
     }
-    Ok(parts
-        .iter()
-        .fold(locator.root.path.clone(), |path, part| path.join(part)))
+    Ok(path)
+}
+
+fn append_place_parts(path: &mut PathBuf, parts: impl Iterator<Item = OsString>) -> bool {
+    let mut parts = parts.peekable();
+    parts.peek().is_some()
+        && parts.all(|part| {
+            if !is_file_name(&part) {
+                return false;
+            }
+            path.push(part);
+            true
+        })
+}
+
+fn file_parts(relative: &Path) -> impl Iterator<Item = OsString> {
+    relative
+        .components()
+        .map(|part| part.as_os_str().to_owned())
+}
+
+fn member_parts(raw_name: &[u8]) -> impl Iterator<Item = OsString> {
+    raw_name
+        .split(|byte| matches!(byte, b'/' | b'\\'))
+        .filter(|part| !part.is_empty() && *part != b".")
+        .map(member_part)
 }
 
 #[cfg(unix)]

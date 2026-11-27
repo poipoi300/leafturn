@@ -24,6 +24,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 | `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
+| `NestedArchive` | Opt-in ancestry and spool limits for nested books ([RFC 0161](0161-nested-archives.md)) | `leafturn-1-nested-archive-config` |
 | `Loupe` | Magnifying glass magnification, pan, indicator and reset rules | `neeview-46.3-loupe-config` |
 | `Mouse` | Long-press mouse button activation mode and delay | `neeview-46.3-mouse-config` |
 | `EffectProfiles` | Effect profiles and their layers ([RFC 0178](0178-image-effects.md)) | `neeview-46.3-effect-profile-collection-config` |

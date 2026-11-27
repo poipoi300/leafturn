@@ -42,8 +42,7 @@ pub(super) use flow::Opening;
 use flow::{Platform, Refusal};
 
 use super::{
-    OpenOptions, ReaderBook, extension_is, open, reader_policy, remember, still_version, stills,
-    theme_source,
+    OpenOptions, ReaderBook, open, reader_policy, remember, still_version, stills, theme_source,
 };
 
 gpui_kit::actions!(
@@ -130,8 +129,9 @@ impl ReaderLaunch {
             Some(file) => load_keymap(file).map_err(LaunchError::Keymap)?,
             None => Overrides::default(),
         };
-        let book = OpenOptions::from_args(args);
+        let mut book = OpenOptions::from_args(args);
         let mut settings = settings;
+        book.zip.nested = settings.nested_archive.effective_limits();
         // `--hide-page-loading` is a session choice, like `--theme`: it is not
         // saved, and the settings window replaces it.
         if !book.reader.show_loading {
@@ -184,7 +184,7 @@ impl ReaderLaunch {
 
     /// Whether `path` opens as an archive book.
     fn is_archive(&self, path: &Path) -> bool {
-        self.book.zip.matches(path) || extension_is(path, "cbr")
+        self.book.zip.matches(path) || crate::archive::is_rar(path)
     }
 
     /// Binds the open shortcuts and shares the settings with every window,
