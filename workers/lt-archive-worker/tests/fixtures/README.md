@@ -23,6 +23,36 @@ from the table.
 | `encrypted-data.7z` | `-m0=LZMA2 -pfixture -mhe=off` |
 | `encrypted-header.7z` | `-m0=LZMA2 -pfixture -mhe=on` |
 
+### BCJ2 fixtures
+
+`bcj2-lzma.7z` uses raw LZMA for the BCJ2 main, call, and jump streams and
+stores the range-coder stream. Its only member is synthetic test data. In an
+empty directory, use 7-Zip 26.06 to generate the archive.
+
+```sh
+python3 -c 'from pathlib import Path; Path("page.bin").write_bytes(bytes.fromhex("90 e8 00 00 00 00 90 e9 00 00 00 00") * 32)'
+chmod 644 page.bin
+7z a -t7z -mmt=1 -mtm=off -mtc=off -mta=off -mhc=off -ms=off \
+  -m0=BCJ2 -m1=LZMA -m2=LZMA -m3=LZMA -mb0:1 -mb0s1:2 -mb0s2:3 bcj2-lzma.7z page.bin
+```
+
+`bcj2-large-dictionaries.7z` changes each advertised dictionary to 32 MiB
+and updates the header checksums. The compressed data is identical.
+
+```python
+from pathlib import Path
+from zlib import crc32
+
+data = bytearray(Path("bcj2-lzma.7z").read_bytes())
+for offset in (0xc5, 0xcf, 0xd9):
+    assert data[offset:offset + 4] == (4 << 10).to_bytes(4, "little")
+    data[offset:offset + 4] = (32 << 20).to_bytes(4, "little")
+header = 32 + int.from_bytes(data[12:20], "little")
+data[28:32] = crc32(data[header:]).to_bytes(4, "little")
+data[8:12] = crc32(data[12:32]).to_bytes(4, "little")
+Path("bcj2-large-dictionaries.7z").write_bytes(data)
+```
+
 ## TAR and LHA fixtures
 
 The TAR and LHA fixtures use the CC0 PNGs `page 10.png` and

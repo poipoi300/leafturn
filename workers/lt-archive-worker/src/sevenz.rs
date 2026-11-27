@@ -8,7 +8,7 @@ use lt_format_api::{
     FrameSink, Limit, ListPage, MediaClass, ProbeResult, ProviderError, ProviderInfo, ReadError,
     Session, SourceReader,
 };
-use sevenz_rust2::{Archive, BlockDecoder, EncoderMethod, Error, Password};
+use sevenz_rust2::{Archive, Block, BlockDecoder, EncoderMethod, Error, Password};
 
 use super::stream::MAX_HEADERS;
 
@@ -20,6 +20,8 @@ const MAX_OPEN_READ_BYTES: u64 = 16 << 20;
 const MAX_MEMBER_READ_BYTES: u64 = 64 << 20;
 const HEADER_MEMORY_KIB: usize = 16 << 10;
 const DECODER_MEMORY_KIB: usize = 96 << 10;
+// lzma-rust2 0.25 uses four 256 KiB buffers plus fixed decoder state.
+const BCJ2_MEMORY_KIB: usize = 2 << 10;
 const MAX_MEMBER_BYTES: u64 = 32 << 20;
 // Each request can restart its block. Charge the entire block conservatively,
 // including predecessors that have to be decoded before reaching the target.
@@ -77,9 +79,13 @@ impl<'a> ArchiveSource<'a> {
         }
     }
 
-    fn map_error(self, error: Error) -> ProviderError {
-        self.first_error
-            .map_or_else(|| map_error(error), ProviderError::from)
+    fn finish<T>(self, result: Result<T, Error>) -> Result<T, ProviderError> {
+        // A decoder can defer an IO error after yielding bytes. Solid reads
+        // can stop early, so surface any source failure even on apparent success.
+        if let Some(error) = self.first_error {
+            return Err(error.into());
+        }
+        result.map_err(map_error)
     }
 }
 
@@ -115,8 +121,8 @@ impl SevenzSession {
         }
         let mut reader = ArchiveSource::new(&*source, MAX_OPEN_READ_BYTES);
         let archive =
-            Archive::read_with_memory_limit(&mut reader, &Password::empty(), HEADER_MEMORY_KIB)
-                .map_err(|error| reader.map_error(error))?;
+            Archive::read_with_memory_limit(&mut reader, &Password::empty(), HEADER_MEMORY_KIB);
+        let archive = reader.finish(archive)?;
         if archive.files.len() as u64 > MAX_HEADERS {
             return Err(ProviderError::LimitExceeded(Limit::Entries));
         }
@@ -224,25 +230,12 @@ impl SevenzSession {
         work_bytes: u64,
         read_bytes: u64,
     ) -> Result<Vec<u8>, ProviderError> {
-        let folder = &self.archive.blocks[block];
-        let [coder] = folder.coders.as_slice() else {
-            return Err(ProviderError::Unsupported);
-        };
-        if !matches!(
-            coder.encoder_method_id(),
-            EncoderMethod::ID_COPY | EncoderMethod::ID_LZMA | EncoderMethod::ID_LZMA2
-        ) {
-            return Err(ProviderError::Unsupported);
-        }
-        if folder.get_unpack_size() > work_bytes {
-            return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
-        }
-
+        let memory_kib = block_decoder_limit(&self.archive.blocks[block], work_bytes)?;
         let mut reader = ArchiveSource::new(&*self.source, read_bytes);
         let password = Password::empty();
         let decoder = BlockDecoder::new_with_memory_limit(
             1,
-            DECODER_MEMORY_KIB,
+            memory_kib,
             block,
             &self.archive,
             &password,
@@ -251,30 +244,70 @@ impl SevenzSession {
         let mut ordinal = self.archive.stream_map.block_first_file_index[block];
         let end = ordinal + decoder.entry_count();
         let mut output = None;
-        decoder
-            .for_each_entries(&mut |_, data| {
-                let current = ordinal;
-                ordinal += 1;
-                if current != index {
-                    // The decoder drains and verifies preceding entries before it advances.
-                    return Ok(true);
-                }
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(size)
-                    .map_err(|_| Error::from(io::Error::from(io::ErrorKind::OutOfMemory)))?;
-                bytes.resize(size, 0);
-                data.read_exact(&mut bytes)?;
-                // Finish the member so trailing stream and checksum errors reach the caller.
-                if data.read(&mut [0])? != 0 {
-                    return Err(Error::Other("member exceeds its declared size".into()));
-                }
-                output = Some(bytes);
-                Ok(ordinal == end)
-            })
-            .map_err(|error| reader.map_error(error))?;
+        let decoded = decoder.for_each_entries(&mut |_, data| {
+            let current = ordinal;
+            ordinal += 1;
+            if current != index {
+                // The decoder drains and verifies preceding entries before it advances.
+                return Ok(true);
+            }
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|_| Error::from(io::Error::from(io::ErrorKind::OutOfMemory)))?;
+            bytes.resize(size, 0);
+            data.read_exact(&mut bytes)?;
+            // Finish the member so trailing stream and checksum errors reach the caller.
+            if data.read(&mut [0])? != 0 {
+                return Err(Error::Other("member exceeds its declared size".into()));
+            }
+            output = Some(bytes);
+            Ok(ordinal == end)
+        });
+        reader.finish(decoded)?;
         output.ok_or_else(|| ProviderError::Corrupt("compression block omitted its member".into()))
     }
+}
+
+fn block_decoder_limit(folder: &Block, work_bytes: u64) -> Result<usize, ProviderError> {
+    let memory_kib = match folder.coders.as_slice() {
+        [coder]
+            if matches!(
+                coder.encoder_method_id(),
+                EncoderMethod::ID_COPY | EncoderMethod::ID_LZMA | EncoderMethod::ID_LZMA2
+            ) =>
+        {
+            DECODER_MEMORY_KIB
+        }
+        // BCJ2 and raw LZMA respect each coder's declared output size.
+        // The locked LZMA2 decoder does not enforce that size for intermediates.
+        coders
+            if coders.len() <= 4
+                && coders.iter().all(|coder| {
+                    matches!(
+                        coder.encoder_method_id(),
+                        EncoderMethod::ID_BCJ2 | EncoderMethod::ID_LZMA
+                    )
+                })
+                && coders
+                    .iter()
+                    .filter(|coder| coder.encoder_method_id() == EncoderMethod::ID_BCJ2)
+                    .count()
+                    == 1 =>
+        {
+            // BlockDecoder checks the limit per dictionary. The parser forbids
+            // reused output streams, so at most one decoder is built per coder.
+            (DECODER_MEMORY_KIB - BCJ2_MEMORY_KIB) / (coders.len() - 1).max(1)
+        }
+        _ => return Err(ProviderError::Unsupported),
+    };
+    let remaining = (0..folder.coders.len()).try_fold(work_bytes, |remaining, index| {
+        remaining.checked_sub(folder.get_unpack_size_at_index(index))
+    });
+    if remaining.is_none() {
+        return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
+    }
+    Ok(memory_kib)
 }
 
 fn unknown_member() -> ProviderError {
@@ -324,12 +357,13 @@ fn map_error(error: Error) -> ProviderError {
 mod tests {
     use std::sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     };
 
     use super::*;
 
     const SOLID: &[u8] = include_bytes!("../tests/fixtures/solid.cb7");
+    const BCJ2: &[u8] = include_bytes!("../tests/fixtures/bcj2-lzma.7z");
     const FIRST: &[u8] =
         include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-64-adam7.png");
     const SECOND: &[u8] =
@@ -339,6 +373,16 @@ mod tests {
         bytes: &'static [u8],
         len: Option<u64>,
         bytes_read: Arc<AtomicU64>,
+    }
+
+    impl CountedSource {
+        fn new(bytes: &'static [u8]) -> Self {
+            Self {
+                bytes,
+                len: Some(bytes.len() as u64),
+                bytes_read: Arc::new(AtomicU64::new(0)),
+            }
+        }
     }
 
     impl ByteSource for CountedSource {
@@ -519,5 +563,85 @@ mod tests {
             Ok(SECOND.to_vec())
         );
         assert_eq!(session.read_member(2, READ_CHUNK).unwrap(), FIRST);
+    }
+
+    #[test]
+    fn bcj2_charges_all_coder_outputs_and_preserves_read_errors() {
+        let source = CountedSource::new(BCJ2);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let session = SevenzSession::open(Box::new(source)).unwrap();
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        let output_bytes = 384;
+        // Three LZMA outputs plus the reconstructed output. The range stream is stored.
+        let work_bytes = 124 + 128 + 132 + 384;
+        assert_eq!(
+            session.read_block_member(0, 0, output_bytes, work_bytes - 1, MAX_MEMBER_READ_BYTES),
+            Err(ProviderError::LimitExceeded(Limit::OutputBytes))
+        );
+        assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
+
+        let read_bytes = 60;
+        assert_eq!(
+            session.read_block_member(0, 0, output_bytes, work_bytes, read_bytes),
+            Err(ProviderError::LimitExceeded(Limit::ReadBytes))
+        );
+        assert_eq!(
+            bytes_read.load(Ordering::Relaxed),
+            open_read_bytes + read_bytes
+        );
+
+        assert_eq!(
+            session
+                .read_block_member(0, 0, output_bytes, work_bytes, MAX_MEMBER_READ_BYTES)
+                .unwrap()
+                .len(),
+            output_bytes
+        );
+    }
+
+    #[test]
+    fn bcj2_preserves_source_cancellation() {
+        struct CancellableSource {
+            inner: CountedSource,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl ByteSource for CancellableSource {
+            fn len(&self) -> Option<u64> {
+                self.inner.len()
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    return Err(ReadError::Cancelled);
+                }
+                self.inner.read_at(offset, buf)
+            }
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let source = CancellableSource {
+            inner: CountedSource::new(BCJ2),
+            cancelled: Arc::clone(&cancelled),
+        };
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(session.read_member(0, 384), Err(ProviderError::Cancelled));
+    }
+
+    #[test]
+    fn bcj2_rejects_an_lzma2_intermediate_before_decoding() {
+        let pages = include_bytes!("../tests/fixtures/pages.7z");
+        let lzma2 = SevenzSession::open(Box::new(CountedSource::new(pages))).unwrap();
+        let source = CountedSource::new(BCJ2);
+        let bytes_read = Arc::clone(&source.bytes_read);
+        let mut session = SevenzSession::open(Box::new(source)).unwrap();
+        let open_read_bytes = bytes_read.load(Ordering::Relaxed);
+        let coder = &lzma2.archive.blocks[0].coders[0];
+        assert_eq!(coder.encoder_method_id(), EncoderMethod::ID_LZMA2);
+        session.archive.blocks[0].coders[0] = coder.clone();
+
+        assert_eq!(session.read_member(0, 384), Err(ProviderError::Unsupported));
+        assert_eq!(bytes_read.load(Ordering::Relaxed), open_read_bytes);
     }
 }
