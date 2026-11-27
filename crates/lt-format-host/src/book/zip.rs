@@ -1,13 +1,24 @@
-use std::{borrow::Cow, ffi::OsStr, mem::size_of, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    ffi::OsStr,
+    mem::size_of,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use super::*;
 use crate::source::Medium;
 use lt_provider_zip::{
-    DEFAULT_INDEX_BUDGET, Encoding, EntryView, NameEncoding, NamePolicy, ZipIndex, decode_name,
+    DEFAULT_INDEX_BUDGET, Encoding, EntryView, NameEncoding, NameKey, NamePolicy, ZipError,
+    ZipIndex, decode_name, locate_directory,
 };
 use lt_source::{Cached, SpanCache};
 
 const FIRST_ROWS: usize = 100;
+
+/// The first rows may take a quarter of the budget: the full listing is
+/// built beside them and keeps the rest.
+const PREVIEW_SHARE: usize = 4;
 
 /// Built-in ZIP discovery and filename policy.
 #[derive(Clone, Debug)]
@@ -20,6 +31,33 @@ pub struct ZipOptions {
     pub names: NamePolicy,
     /// Where the archive's bytes come from, when not straight from the file.
     pub medium: Option<Medium>,
+    /// Resident bytes for the directory index and its page order. A directory
+    /// that does not fit is spilled to a private temporary file and read back
+    /// through a bounded page cache.
+    pub index_budget: usize,
+    /// Where spilled directories and name orders are written. It should be
+    /// disk-backed, such as the application's cache directory: the files are
+    /// about as large as the central directory, and on tmpfs they occupy
+    /// memory however little of them is mapped. Defaults to the system
+    /// temporary directory.
+    pub spill_dir: PathBuf,
+}
+
+/// The resident budget and spill directory of a ZIP book's index.
+#[derive(Clone, Debug)]
+pub(crate) struct ZipIndexing {
+    pub budget: usize,
+    pub spill_dir: PathBuf,
+}
+
+impl Default for ZipIndexing {
+    fn default() -> Self {
+        let options = ZipOptions::default();
+        Self {
+            budget: options.index_budget,
+            spill_dir: options.spill_dir,
+        }
+    }
 }
 
 impl Default for ZipOptions {
@@ -31,6 +69,8 @@ impl Default for ZipOptions {
                 fallback: Encoding::for_label(b"windows-1252").expect("Windows-1252 is supported"),
             },
             medium: None,
+            index_budget: DEFAULT_INDEX_BUDGET,
+            spill_dir: std::env::temp_dir(),
         }
     }
 }
@@ -55,6 +95,9 @@ pub(super) struct ZipBook {
     encoding: NameEncoding,
     complete: bool,
     medium: Option<Medium>,
+    /// Resident bytes for the index and the page order together.
+    budget: usize,
+    spill_dir: PathBuf,
     /// What opening fetched from a source where reads cost round trips, kept
     /// until the listing is finished so the directory is not fetched twice.
     cache: SpanCache,
@@ -66,6 +109,7 @@ impl ZipBook {
         source: Arc<crate::source::FileSource>,
         policy: NamePolicy,
         medium: Option<Medium>,
+        indexing: ZipIndexing,
         stills: &Registry,
     ) -> Result<Self, BookError> {
         let exclusions = &FolderOptions::default().exclusions;
@@ -79,23 +123,40 @@ impl ZipBook {
         let cache = SpanCache::new();
         let cached = Cached::new(source.local(), &cache);
         let reads = reads(&source, &cached);
-        let prefix =
-            ZipIndex::open_prefix_until(reads, DEFAULT_INDEX_BUDGET, FIRST_ROWS, |entry| {
-                // A later invalid name can change how any preceding unflagged row is filtered.
-                if let Some(fallback) = pending_fallback {
-                    has_legacy_page =
-                        has_legacy_page || is_page(stills, exclusions, entry, fallback);
-                    if policy.resolve([(entry.name_is_utf8(), entry.entry.name)]) == fallback {
-                        encoding = fallback;
-                        pending_fallback = None;
-                        has_page = has_legacy_page;
-                    }
+        let ZipIndexing { budget, spill_dir } = indexing;
+        let preview = budget / PREVIEW_SHARE;
+        let prefix = ZipIndex::open_prefix_until(reads, preview, FIRST_ROWS, |entry| {
+            // A later invalid name can change how any preceding unflagged row is filtered.
+            if let Some(fallback) = pending_fallback {
+                has_legacy_page = has_legacy_page || is_page(stills, exclusions, entry, fallback);
+                if policy.resolve([(entry.name_is_utf8(), entry.entry.name)]) == fallback {
+                    encoding = fallback;
+                    pending_fallback = None;
+                    has_page = has_legacy_page;
                 }
-                has_page = has_page || is_page(stills, exclusions, entry, encoding);
-                has_page
-            });
+            }
+            has_page = has_page || is_page(stills, exclusions, entry, encoding);
+            has_page
+        });
         check_revision(&source, root)?;
-        let (index, complete) = prefix?;
+        let (index, complete) = match prefix {
+            Ok(prefix) => prefix,
+            // No page within the first rows' share: read the whole directory
+            // now, spilled if it must be, and judge it whole.
+            Err(ZipError::LimitExceeded(_)) => {
+                let full = index_budget(reads, budget).and_then(|limit| {
+                    ZipIndex::open_paged(reads, limit, &spill_dir).map_err(BookError::from)
+                });
+                check_revision(&source, root)?;
+                let index = full?;
+                encoding = policy.resolve_index(&index);
+                has_page = index
+                    .iter()
+                    .any(|entry| is_page(stills, exclusions, entry, encoding));
+                (index, true)
+            }
+            Err(error) => return Err(error.into()),
+        };
         if complete {
             cache.clear();
         }
@@ -109,6 +170,8 @@ impl ZipBook {
             encoding,
             complete,
             medium,
+            budget,
+            spill_dir,
             cache,
         };
         Ok(book)
@@ -145,13 +208,27 @@ impl ZipBook {
         }
         self.check_revision(root)?;
         let retained = self.index.resident_bytes() + prefix_order_bytes;
-        let budget = DEFAULT_INDEX_BUDGET - retained;
+        let budget = self
+            .budget
+            .checked_sub(retained)
+            .ok_or(ProviderError::LimitExceeded(Limit::Memory))?;
         let cached = Cached::new(self.source.local(), &self.cache);
-        let full = ZipIndex::open(reads(&self.source, &cached), budget);
+        let reads = reads(&self.source, &cached);
+        let full = index_budget(reads, budget).and_then(|limit| {
+            ZipIndex::open_paged(reads, limit, &self.spill_dir).map_err(BookError::from)
+        });
         self.check_revision(root)?;
         let index = full?;
         let encoding = self.policy.resolve_index(&index);
-        let order = zip_order(&index, encoding, stills, generation, sorting, budget)?;
+        let order = zip_order(
+            &index,
+            encoding,
+            stills,
+            generation,
+            sorting,
+            budget,
+            &self.spill_dir,
+        )?;
         self.check_revision(root)?;
         if order.is_empty() {
             return Err(BookError::Empty);
@@ -174,11 +251,39 @@ impl ZipBook {
             stills,
             generation,
             sorting,
-            DEFAULT_INDEX_BUDGET,
+            self.budget,
+            &self.spill_dir,
         )
     }
 
-    pub(super) fn sort(&self, order: &mut PageOrder, sorting: PageOrdering) {
+    /// Reorders `order`, which holds every page of this index. A spilled
+    /// index is sorted from its file in sequence. When that cannot run, for
+    /// lack of room beside the current order or because the spill directory
+    /// fails, the slots are compared in place through the page cache: the
+    /// same order, reached with random reads instead of more memory or disk.
+    pub(super) fn sort(
+        &self,
+        order: &mut PageOrder,
+        sorting: PageOrdering,
+        stills: &Registry,
+        generation: PageGeneration,
+    ) {
+        if self.index.is_spilled()
+            && sorting != PageOrdering::Entry
+            && let Some(budget) = self.budget.checked_sub(order.resident_bytes())
+            && let Ok(sorted) = zip_order(
+                &self.index,
+                self.encoding,
+                stills,
+                generation,
+                sorting,
+                budget,
+                &self.spill_dir,
+            )
+        {
+            *order = sorted;
+            return;
+        }
         order.reorder(|&a, &b| compare_slots(&self.index, self.encoding, sorting, a, b));
     }
 
@@ -243,9 +348,29 @@ impl ZipBook {
         self.policy
     }
 
+    pub(super) fn indexing(&self) -> ZipIndexing {
+        ZipIndexing {
+            budget: self.budget,
+            spill_dir: self.spill_dir.clone(),
+        }
+    }
+
     pub(super) const fn medium(&self) -> Option<&Medium> {
         self.medium.as_ref()
     }
+}
+
+/// What a full index may take of `budget`. The rest is kept for its page
+/// order, one four-byte slot per entry at most, so a resident index always
+/// leaves room for its order and a directory that would not spills instead.
+/// The reservation stops at half the budget; past it a spilled index's order
+/// is judged by its actual pages.
+fn index_budget(source: &dyn lt_source::ByteSource, budget: usize) -> Result<usize, BookError> {
+    let entries = locate_directory(source)?.entry_count;
+    let slots = usize::try_from(entries)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(size_of::<u32>());
+    Ok(budget - slots.min(budget / 2))
 }
 
 /// The source a listing reads through: the cache over a sequential one, else the file.
@@ -337,7 +462,11 @@ pub(super) fn label_at(
 }
 
 fn label(entry: EntryView<'_>, encoding: NameEncoding) -> Cow<'_, str> {
-    match decode_name(entry.entry.name, entry.name_is_utf8(), encoding) {
+    label_of(entry.entry.name, entry.name_is_utf8(), encoding)
+}
+
+fn label_of(name: &[u8], utf8: bool, encoding: NameEncoding) -> Cow<'_, str> {
+    match decode_name(name, utf8, encoding) {
         Cow::Borrowed(text) => Cow::Borrowed(text.trim_end()),
         Cow::Owned(mut text) => {
             text.truncate(text.trim_end().len());
@@ -362,14 +491,42 @@ fn zip_order(
     generation: PageGeneration,
     sorting: PageOrdering,
     budget: usize,
+    spill_dir: &Path,
 ) -> Result<PageOrder, BookError> {
     let exclusions = &FolderOptions::default().exclusions;
+    if index.is_spilled() && sorting != PageOrdering::Entry {
+        // Comparing slots would read two random rows per comparison; sort
+        // the pages' names from the file in sequence instead, in half of
+        // what the index leaves, so the slots fit in the other half.
+        let room = budget
+            .checked_sub(index.resident_bytes())
+            .ok_or(ProviderError::LimitExceeded(Limit::Memory))?;
+        let sorted = index.sorted_ordinals(
+            room / 2,
+            spill_dir,
+            |entry| is_page(stills, exclusions, entry, encoding),
+            |a, b| compare_keys(encoding, sorting, a, b),
+        )?;
+        if sorted.len() * size_of::<u32>() + sorted.resident_bytes() > room {
+            return Err(ProviderError::LimitExceeded(Limit::Memory).into());
+        }
+        let mut slots = Vec::with_capacity(sorted.len());
+        slots.extend(
+            sorted
+                .iter()
+                .map(|ordinal| u32::try_from(ordinal).expect("ZIP index is bounded")),
+        );
+        return Ok(PageOrder::new(generation, slots));
+    }
     let candidates = || {
         index
             .iter()
             .filter(|&entry| is_page(stills, exclusions, entry, encoding))
     };
-    let room = (budget - index.resident_bytes()) / size_of::<u32>();
+    let room = budget
+        .checked_sub(index.resident_bytes())
+        .ok_or(ProviderError::LimitExceeded(Limit::Memory))?
+        / size_of::<u32>();
     let capacity = if index.len() <= room {
         index.len()
     } else {
@@ -399,13 +556,38 @@ fn compare_slots(
     if sorting == PageOrdering::Entry {
         return a.cmp(&b);
     }
-    let left = index.get(a as usize).expect("slot is in the index");
-    let right = index.get(b as usize).expect("slot is in the index");
-    let order = compare_entry_paths(&label(left, encoding), &label(right, encoding));
+    let key = |slot: u32| {
+        let view = index.get(slot as usize).expect("slot is in the index");
+        NameKey {
+            ordinal: view.ordinal,
+            name: view.entry.name,
+            flags: view.entry.flags,
+        }
+    };
+    compare_keys(encoding, sorting, key(a), key(b))
+}
+
+/// The page order of two entries by name: natural path order, reversed for
+/// a descending sort, with ties broken by ordinal and raw name.
+fn compare_keys(
+    encoding: NameEncoding,
+    sorting: PageOrdering,
+    left: NameKey<'_>,
+    right: NameKey<'_>,
+) -> std::cmp::Ordering {
+    let order = compare_entry_paths(
+        &label_of(left.name, left.name_is_utf8(), encoding),
+        &label_of(right.name, right.name_is_utf8(), encoding),
+    );
     let order = if sorting == PageOrdering::FileNameDescending {
         order.reverse()
     } else {
         order
     };
-    compare_page_entries(order, (a, left.entry.name), (b, right.entry.name))
+    let ordinal = |key: &NameKey<'_>| u32::try_from(key.ordinal).expect("ZIP index is bounded");
+    compare_page_entries(
+        order,
+        (ordinal(&left), left.name),
+        (ordinal(&right), right.name),
+    )
 }

@@ -2,8 +2,10 @@
 //! May use lt-core, colour management and CPU image-processing crates.
 
 pub mod compose;
+pub mod export;
 pub mod image;
 pub mod levels;
+pub mod print;
 pub mod source;
 pub mod srgb;
 pub mod thumbnail;

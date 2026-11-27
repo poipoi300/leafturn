@@ -1,4 +1,4 @@
-//! Narrow, read-only libarchive bindings for RAR4 and RAR5.
+//! Narrow, read-only libarchive bindings for RAR4, RAR5 and streamed ZIP.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::NonNull;
@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn archive_read_free(archive: *mut Archive) -> c_int;
     fn archive_read_support_format_rar(archive: *mut Archive) -> c_int;
     fn archive_read_support_format_rar5(archive: *mut Archive) -> c_int;
+    fn archive_read_support_format_zip_streamable(archive: *mut Archive) -> c_int;
     fn archive_read_set_seek_callback(archive: *mut Archive, seek: Seek) -> c_int;
     fn archive_read_open2(
         archive: *mut Archive,
@@ -43,6 +44,7 @@ unsafe extern "C" {
     fn archive_error_string(archive: *mut Archive) -> *const c_char;
     fn archive_entry_filetype(entry: *mut ArchiveEntry) -> libc::mode_t;
     fn archive_entry_pathname_utf8(entry: *mut ArchiveEntry) -> *const c_char;
+    fn archive_entry_pathname(entry: *mut ArchiveEntry) -> *const c_char;
     fn archive_entry_size_is_set(entry: *mut ArchiveEntry) -> c_int;
     fn archive_entry_size(entry: *mut ArchiveEntry) -> i64;
     fn archive_entry_is_encrypted(entry: *mut ArchiveEntry) -> c_int;
@@ -50,6 +52,9 @@ unsafe extern "C" {
 
 const OK: c_int = 0;
 const EOF: c_int = 1;
+/// The header was read, but something about it, such as converting the
+/// name's character set, did not succeed.
+const WARN: c_int = -20;
 
 struct Input {
     source: Box<dyn ByteSource>,
@@ -111,9 +116,20 @@ unsafe extern "C" fn seek(_: *mut Archive, input: *mut c_void, offset: i64, when
     position
 }
 
+/// Which libarchive readers a [`Reader`] enables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// RAR4 and RAR5.
+    Rar,
+    /// ZIP read from its local headers in sequence, without the central directory.
+    ZipStream,
+}
+
 pub(crate) struct Header {
     pub kind: Option<EntryKind>,
     pub name: Vec<u8>,
+    /// Whether `name` is UTF-8; otherwise it is the bytes as stored.
+    pub utf8: bool,
     pub size: Option<u64>,
     pub encrypted: bool,
 }
@@ -123,6 +139,7 @@ pub(crate) struct Header {
 pub(crate) struct Reader {
     input: NonNull<Input>,
     archive: Option<NonNull<Archive>>,
+    format: Format,
 }
 
 // SAFETY: the handle, callback allocation and buffer are uniquely owned.
@@ -130,7 +147,7 @@ pub(crate) struct Reader {
 unsafe impl Send for Reader {}
 
 impl Reader {
-    pub fn new(source: Box<dyn ByteSource>) -> Self {
+    pub fn new(source: Box<dyn ByteSource>, format: Format) -> Self {
         let input = Box::new(Input {
             source,
             position: 0,
@@ -140,6 +157,7 @@ impl Reader {
         Self {
             input: NonNull::from(Box::leak(input)),
             archive: None,
+            format,
         }
     }
 
@@ -157,8 +175,13 @@ impl Reader {
         // SAFETY: raw is live. The callback input lives until close(), and
         // libarchive owns no other alias to the allocation.
         unsafe {
-            self.check(archive_read_support_format_rar(raw))?;
-            self.check(archive_read_support_format_rar5(raw))?;
+            match self.format {
+                Format::Rar => {
+                    self.check(archive_read_support_format_rar(raw))?;
+                    self.check(archive_read_support_format_rar5(raw))?;
+                }
+                Format::ZipStream => self.check(archive_read_support_format_zip_streamable(raw))?,
+            }
             self.check(archive_read_set_seek_callback(raw, seek))?;
             self.check(archive_read_open2(
                 raw,
@@ -179,9 +202,13 @@ impl Reader {
         if status == EOF {
             return Ok(None);
         }
-        self.check(status)?;
-        let entry =
-            NonNull::new(raw).ok_or_else(|| ProviderError::Corrupt("missing RAR header".into()))?;
+        // A streamed ZIP warns when a legacy name has no UTF-8 form; that
+        // name is kept as stored below. RAR keeps treating it as an error.
+        if !(status == WARN && self.format == Format::ZipStream) {
+            self.check(status)?;
+        }
+        let entry = NonNull::new(raw)
+            .ok_or_else(|| ProviderError::Corrupt("missing archive header".into()))?;
         let raw = entry.as_ptr();
         // SAFETY: next_header owns the entry and keeps it alive until another
         // archive operation. Copy the name before returning.
@@ -191,12 +218,21 @@ impl Reader {
                 libc::S_IFDIR => Some(EntryKind::Directory),
                 _ => None,
             };
-            let name = if kind.is_some() {
-                let name = NonNull::new(archive_entry_pathname_utf8(raw).cast_mut())
-                    .ok_or_else(|| ProviderError::Corrupt("RAR entry has no UTF-8 name".into()))?;
-                CStr::from_ptr(name.as_ptr()).to_bytes()
-            } else {
-                &[]
+            // A ZIP name without the UTF-8 flag, in a legacy code page, has
+            // no UTF-8 form; its stored bytes are kept for the host to decode.
+            let utf8_name = NonNull::new(archive_entry_pathname_utf8(raw).cast_mut());
+            let stored_name = || match self.format {
+                Format::ZipStream => NonNull::new(archive_entry_pathname(raw).cast_mut()),
+                Format::Rar => None,
+            };
+            let (name, utf8) = match (kind, utf8_name) {
+                (None, _) => (&[][..], true),
+                (Some(_), Some(name)) => (CStr::from_ptr(name.as_ptr()).to_bytes(), true),
+                (Some(_), None) => {
+                    let name = stored_name()
+                        .ok_or_else(|| ProviderError::Corrupt("entry has no name".into()))?;
+                    (CStr::from_ptr(name.as_ptr()).to_bytes(), false)
+                }
             };
             if name.len() > u16::MAX as usize {
                 return Err(ProviderError::LimitExceeded(Limit::Memory));
@@ -207,6 +243,7 @@ impl Reader {
             Ok(Some(Header {
                 kind,
                 name: name.to_vec(),
+                utf8,
                 size,
                 encrypted: archive_entry_is_encrypted(raw) != 0,
             }))
@@ -261,7 +298,7 @@ impl Reader {
         // by the open archive. Copy it before the handle is used again.
         let detail = unsafe { archive_error_string(self.raw()) };
         let message = NonNull::new(detail.cast_mut()).map_or_else(
-            || "libarchive rejected the RAR stream".into(),
+            || "libarchive rejected the archive stream".into(),
             |detail| {
                 unsafe { CStr::from_ptr(detail.as_ptr()) }
                     .to_string_lossy()
@@ -319,7 +356,10 @@ mod tests {
     #[test]
     fn extraction_counts_real_output_bytes_even_without_a_reported_size() {
         let sample = include_bytes!("../../../fixtures/kill-test/sample.cbr");
-        let mut reader = Reader::new(Box::new(MemorySource(sample.as_slice().into())));
+        let mut reader = Reader::new(
+            Box::new(MemorySource(sample.as_slice().into())),
+            Format::Rar,
+        );
         reader.restart().unwrap();
         let _header = reader.next().unwrap().unwrap();
         assert_eq!(
