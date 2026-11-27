@@ -1,8 +1,14 @@
-//! Built-in standard raster stills over the format provider contract.
+//! Built-in standard raster stills and animated rasters over the format
+//! provider contract.
 
+mod animated;
 mod ico;
 mod scaled_jpeg;
 mod tiled_tiff;
+
+pub use animated::AnimatedProvider;
+#[cfg(feature = "fixtures")]
+pub use animated::fixtures;
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 
@@ -420,8 +426,7 @@ fn check_webp_frame(
                 return Err(ProviderError::Truncated);
             }
             input.read_exact(&mut header).map_err(io_error)?;
-            let extent = |at| u32::from(u16::from_le_bytes([header[at], header[at + 1]]) & 0x3fff);
-            return if (extent(6), extent(8)) == expected {
+            return if keyframe_size(&header) == Some(expected) {
                 Ok(())
             } else {
                 Err(ProviderError::Corrupt(
@@ -440,6 +445,17 @@ fn check_webp_frame(
         input.seek(SeekFrom::Start(position)).map_err(io_error)?;
     }
     Err(ProviderError::Corrupt("WebP has no VP8 frame".into()))
+}
+
+/// The size a lossy WebP keyframe declares in its `VP8 ` payload.
+/// image-webp sizes a frame's planes from it before comparing it with the
+/// size the container declared.
+fn keyframe_size(payload: &[u8]) -> Option<(u32, u32)> {
+    let extent = |at: usize| {
+        let bytes = payload.get(at..at + 2)?;
+        Some(u32::from(u16::from_le_bytes([bytes[0], bytes[1]]) & 0x3fff))
+    };
+    Some((extent(6)?, extent(8)?))
 }
 
 fn io_error(error: std::io::Error) -> ProviderError {

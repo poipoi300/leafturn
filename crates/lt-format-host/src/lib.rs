@@ -2,6 +2,7 @@
 //! May use lt-format-api, lt-core, lt-source and lt-sched.
 
 pub mod adjacent;
+pub mod animation;
 pub mod book;
 pub mod conformance;
 mod deadline;

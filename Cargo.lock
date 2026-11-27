@@ -5047,10 +5047,12 @@ version = "0.1.0"
 name = "lt-image"
 version = "0.1.0"
 dependencies = [
+ "gif 0.14.2",
  "image",
  "image-webp",
  "lt-format-api",
  "oxiarc-jpeg",
+ "png 0.18.1",
  "tiff",
 ]
 

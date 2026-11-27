@@ -195,8 +195,14 @@ impl Registry {
         let mut candidates = Vec::new();
         for (id, registration) in &mut self.entries {
             match registration.provider.probe(head, name_hint) {
+                // An excluded image extension excludes its animations too.
                 Ok(probe)
-                    if probe.score > 0 && !(exclude_still && probe.media == MediaClass::Still) =>
+                    if probe.score > 0
+                        && !(exclude_still
+                            && matches!(
+                                probe.media,
+                                MediaClass::Still | MediaClass::AnimatedRaster
+                            )) =>
                 {
                     candidates.push(Candidate {
                         id: id.clone(),

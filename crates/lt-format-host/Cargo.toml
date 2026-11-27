@@ -38,7 +38,7 @@ rustix = { version = "1.1.6", features = ["event", "fs", "process", "std", "time
 
 [dev-dependencies]
 image = { workspace = true, features = ["jpeg"] }
-lt-image = { path = "../../providers/lt-image", version = "0.1.0" }
+lt-image = { path = "../../providers/lt-image", version = "0.1.0", features = ["fixtures"] }
 lt-provider-zip = { workspace = true, features = ["builder"] }
 lt-png = { path = "../../providers/lt-png", version = "0.1.0" }
 serde_json.workspace = true
