@@ -233,10 +233,16 @@ impl Lane {
             .any(|variable| variable == runtime.as_bytes())
     }
 
-    /// A fresh profile directory for one `lt-app` instance.
+    /// An isolated profile with the first-run importer dismissed.
     fn profile(&self, name: &str) -> PathBuf {
         let profile = self.directory.path().join(name);
         fs::create_dir(&profile).unwrap();
+        lt_settings::neeview::apply::ProfileTarget::new(
+            profile.join("config/leafturn"),
+            profile.join("data/leafturn"),
+        )
+        .dismiss_first_run_import()
+        .unwrap();
         profile
     }
 

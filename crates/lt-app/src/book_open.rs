@@ -1749,7 +1749,11 @@ PresetPageReadOrder = "LeftToRight"
             app.update_window(window.into(), |view, window, cx| {
                 let reader = view.downcast::<ReaderView>().unwrap();
                 reader.update(cx, |reader, cx| {
-                    assert!(reader.dispatch_book(invocation, window, cx));
+                    assert!(
+                        reader.dispatch_book(invocation, window, cx),
+                        "{id:?} from {:?}",
+                        reader.book_setting()
+                    );
                 });
             })
             .unwrap();
@@ -1757,9 +1761,9 @@ PresetPageReadOrder = "LeftToRight"
         };
 
         // On Vol 1: change all five independently governed fields away from default.
+        run_book(&mut app, CommandId::ToggleDividePages); // false -> true
         run_book(&mut app, CommandId::TogglePageMode); // SinglePage -> WidePage
         run_book(&mut app, CommandId::ToggleReadOrder); // RightToLeft -> LeftToRight
-        run_book(&mut app, CommandId::ToggleDividePages); // false -> true
         run_book(&mut app, CommandId::ToggleWidePages); // true -> false
         app.simulate_keystrokes(window.into(), "1"); // SortMode -> Entry
         app.run_until_parked();
