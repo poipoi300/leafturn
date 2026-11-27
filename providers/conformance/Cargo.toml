@@ -22,9 +22,12 @@ wit-component = "0.263.0"
 workspace = true
 
 [dev-dependencies]
+lt-core.workspace = true
+lt-epub = { path = "../lt-epub", version = "0.1.0", features = ["builder"] }
 pdf-fixtures = { path = "../pdf-fixtures", version = "0.1.0" }
 lt-fault = { path = "../lt-fault", version = "0.1.0" }
 lt-png = { path = "../lt-png", version = "0.1.0" }
+lt-provider-zip.workspace = true
 lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
 lt-format-host = { path = "../../crates/lt-format-host", version = "0.1.0" }
 tempfile = "3.27.0"

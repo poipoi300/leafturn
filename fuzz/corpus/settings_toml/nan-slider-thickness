@@ -1,0 +1,5 @@
+schema_version = 1
+
+[Slider]
+default_source = "neeview-46.3-slider-config"
+Thickness = nan

@@ -42,6 +42,8 @@ const STDERR_TAIL: usize = 4 << 10;
 pub struct WorkerSpec {
     /// The worker executable.
     pub program: PathBuf,
+    /// Arguments the executable starts with, such as a mode a pack serves.
+    pub args: Vec<std::ffi::OsString>,
     /// Per-call deadlines.
     pub deadlines: CallDeadlines,
     /// Bytes in the shared output arena; the largest frame it can return.
@@ -67,6 +69,7 @@ impl WorkerSpec {
     pub fn new(program: PathBuf) -> Self {
         Self {
             program,
+            args: Vec::new(),
             deadlines: CallDeadlines::default(),
             arena_bytes: 256 << 20,
             memory_bytes: Some(1 << 30),
@@ -177,16 +180,18 @@ impl ChildProcess {
     /// affinity mask.
     pub(crate) fn spawn(
         program: &std::path::Path,
+        args: &[std::ffi::OsString],
         connection: &UnixStream,
         memory: Option<u64>,
         cpus: &[usize],
     ) -> std::io::Result<Self> {
-        Self::spawn_with(program, connection, memory, cpus, &[])
+        Self::spawn_with(program, args, connection, memory, cpus, &[])
     }
 
     /// As [`Self::spawn`], with extra environment variables.
     pub(crate) fn spawn_with(
         program: &std::path::Path,
+        args: &[std::ffi::OsString],
         connection: &UnixStream,
         memory: Option<u64>,
         cpus: &[usize],
@@ -196,6 +201,7 @@ impl ChildProcess {
         let mut command = Command::new(program);
         command.envs(env.iter().map(|(name, value)| (name, value)));
         command
+            .args(args)
             .env(WORKER_FD_ENV, WORKER_FD.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -413,6 +419,7 @@ impl Supervisor {
         let (ours, theirs) = UnixStream::pair()?;
         let child = ChildProcess::spawn_with(
             &self.spec.program,
+            &self.spec.args,
             &theirs,
             self.spec.memory_bytes,
             &[],

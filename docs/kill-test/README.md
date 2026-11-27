@@ -9,10 +9,12 @@ target/debug/lt-app fixtures/kill-test/sample.cbz
 target/debug/lt-app fixtures/kill-test/sample.cbr
 ```
 
-Substitute a comic path to try your own archive. **Left** and **Page Up** go back a frame.
-**Right** and **Page Down** advance a frame. Press **S** to switch between single and facing pages.
-Facing pages are laid out right to left. Hold **Shift** with a navigation key to shift the
-spread by one page. JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, DDS and QOI pages open in
+Substitute a comic path to try your own archive. Books read right to left by default,
+so **Left** and **Page Down** advance a frame.
+**Right** and **Page Up** go back a frame. Press **S** to switch between single and facing pages.
+Facing pages are laid out right to left. Hold **Shift** with **Left** or **Right** to shift the
+spread by one page towards that edge. JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, DDS and QOI
+pages open in
 **Entry** order. Press **O** to toggle between Entry and natural Filename order,
 or press **1** for Entry and **2** for Filename. Exact duplicate names keep
 separate positions and sorting keeps the current occurrence selected.

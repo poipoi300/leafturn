@@ -1,0 +1,187 @@
+@@ Bookmark.json
+{
+  "Format": "NeeView.Bookmark/38.3.0",
+  "Nodes": {
+    "Children": [
+      {
+        "Name": "Manga",
+        "Children": [
+          {
+            "Path": "D:\\Manga\\Vol 01.zip",
+            "EntryTime": "2021-01-05T10:00:00.0000000+09:00"
+          },
+          {
+            "Path": "D:\\Manga\\Vol 03.zip",
+            "EntryTime": "2021-02-01T10:00:00.0000000+09:00"
+          }
+        ]
+      }
+    ]
+  },
+  "Books": [
+    {
+      "Path": "D:\\Manga\\Vol 03.zip",
+      "Page": "002.jpg",
+      "PageMode": "SinglePage",
+      "IsSupportedWidePage": true,
+      "SortMode": "FileName"
+    }
+  ],
+  "QuickAccess": {
+    "Items": [
+      {
+        "Path": "D:\\Manga"
+      }
+    ]
+  }
+}
+@@ History.json
+{
+  "Format": "NeeView.History/38.3.0",
+  "Items": [
+    {
+      "Path": "D:\\Manga\\Vol 01.zip",
+      "LastAccessTime": "2021-03-02T21:00:00.0000000+09:00"
+    },
+    {
+      "Path": "D:\\Lists\\reading.nvpls",
+      "LastAccessTime": "2021-03-01T20:00:00.0000000+09:00"
+    },
+    {
+      "Path": "D:\\Manga\\Unsettled.zip",
+      "LastAccessTime": "2021-02-27T18:30:00.0000000+09:00"
+    }
+  ],
+  "Books": [
+    {
+      "Path": "D:\\Manga\\Vol 01.zip",
+      "Page": "030.jpg",
+      "PageMode": "WidePage",
+      "BookReadOrder": "RightToLeft",
+      "IsSupportedDividePage": false,
+      "IsSupportedSingleFirstPage": true,
+      "IsSupportedSingleLastPage": false,
+      "IsSupportedWidePage": false,
+      "IsRecursiveFolder": false,
+      "SortMode": "FileName",
+      "AutoRotate": "None",
+      "BaseScale": 1
+    },
+    {
+      "Path": "D:\\Lists\\reading.nvpls",
+      "Page": "D:\\Manga\\Vol 01.zip\\001.jpg",
+      "PageMode": "SinglePage",
+      "BookReadOrder": "RightToLeft",
+      "IsSupportedWidePage": true,
+      "IsRecursiveFolder": true,
+      "SortMode": "Entry"
+    }
+  ],
+  "SearchHistory": [
+    "vol"
+  ],
+  "Folders": {
+    "D:\\Manga": {
+      "FolderOrder": "TimeStamp"
+    }
+  }
+}
+@@ Pagemark.json
+{
+  "Format": "NeeView.Pagemark/38.0.0",
+  "Nodes": {
+    "Path": null,
+    "EntryName": null,
+    "DispName": null,
+    "IsExpanded": false,
+    "Children": [
+      {
+        "Path": "D:\\Manga\\Vol 01.zip",
+        "EntryName": null,
+        "DispName": null,
+        "IsExpanded": true,
+        "Children": [
+          {
+            "Path": "D:\\Manga\\Vol 01.zip",
+            "EntryName": "005.jpg",
+            "DispName": "the reveal",
+            "IsExpanded": false,
+            "Children": null
+          },
+          {
+            "Path": "D:\\Manga\\Vol 01.zip",
+            "EntryName": "ch2\\001.jpg",
+            "DispName": null,
+            "IsExpanded": false,
+            "Children": null
+          }
+        ]
+      }
+    ]
+  }
+}
+@@ Playlists\Old.nvpls
+{
+  "Format": "NeeViewPlaylist.1",
+  "Items": [
+    "D:\\Manga\\Vol 01.zip\\001.jpg",
+    "D:\\Manga\\Vol 01.zip\\002.jpg"
+  ]
+}
+@@ UserSetting.json
+{
+  "Format": "NeeView/38.3.0",
+  "Config": {
+    "System": {
+      "Language": "Japanese"
+    },
+    "BookSetting": {
+      "SortMode": "FileName"
+    },
+    "Command": {
+      "IsReversePageMoveWheel": true
+    },
+    "Panels": {
+      "IsVisibleItemsCount": true
+    },
+    "WindowTittle": {
+      "WindowTitleFormat1": "$Book ($Page / $PageMax)"
+    },
+    "Pagemark": "unused",
+    "Mystery": {
+      "Flag": true
+    }
+  },
+  "Commands": {
+    "ToggleVisiblePagemarkList": {
+      "ShortCutKey": "Ctrl+Alt+M",
+      "TouchGesture": "",
+      "MouseGesture": "",
+      "IsShowMessage": false
+    },
+    "ToggleVisibleTitleBar": {
+      "ShortCutKey": "",
+      "TouchGesture": "",
+      "MouseGesture": "",
+      "IsShowMessage": false
+    },
+    "ToggleMainViewFloating": {
+      "ShortCutKey": "",
+      "TouchGesture": "",
+      "MouseGesture": "",
+      "IsShowMessage": false
+    },
+    "PrevPage": {
+      "ShortCutKey": "Right,RightClick",
+      "TouchGesture": "TouchR1,TouchR2",
+      "MouseGesture": "R",
+      "IsShowMessage": false,
+      "Parameter": {
+        "Type": "ReversibleCommandParameter",
+        "Value": {
+          "IsReverse": false
+        }
+      }
+    }
+  }
+}
