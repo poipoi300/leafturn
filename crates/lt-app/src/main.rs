@@ -49,6 +49,7 @@ const MIB: u64 = 1 << 20;
 const STAGING_BYTES: u64 = 2 * MIB;
 
 mod adjacent;
+mod archive;
 mod book_open;
 mod bookmark;
 #[cfg(test)]
@@ -62,7 +63,7 @@ use book_open::{Opening, ReaderLaunch};
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.cbr>...")
+        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr>...")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, V flips vertically, = and - zoom, Shift+R resets the view, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
@@ -70,7 +71,7 @@ fn arguments() -> clap::Command {
                 .value_parser(value_parser!(OsString))
                 .help("Books to open. Put -- before one whose name starts with -")
                 .long_help(
-                    "Books to open: folders, images, ZIP, CBZ or CBR files, or file:// URIs. \
+                    "Books to open: folders, images, ZIP, CBZ, RAR or CBR files, or file:// URIs. \
                      The first opens in the running program's selected window, or in a new one \
                      with --new-window, and each other opens in a window of its own. Put -- \
                      before a name that starts with -.",
@@ -682,36 +683,25 @@ fn open_window_for(
 }
 
 fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, String> {
-    if path.is_dir() {
-        let mut archives = Registry::default();
-        archives
-            .register_zip(&options.zip)
-            .expect("fresh registry accepts ZIP");
-        let folder_options = FolderOptions {
-            recursion: options.recursion,
-            nested: options.zip.nested,
-            ..FolderOptions::default()
-        };
-        return Book::open_folder_with_archives(path, &mut archives, stills, &folder_options)
-            .map_err(|error| format!("Could not open folder — {error}"));
-    }
-    if options.zip.matches(path) {
-        return Book::open_zip(path, stills, &options.zip)
-            .map_err(|error| format!("Could not open book — {error}"));
-    }
     let mut archives = Registry::default();
-    if extension_is(path, "cbr") {
-        archives
-            .register_zip(&options.zip)
-            .expect("fresh registry accepts ZIP");
-        register(&mut archives, rar_worker()?, Executor::Worker);
-    }
+    archives
+        .register_zip(&options.zip)
+        .expect("fresh registry accepts ZIP");
+    archive::register_rar(&mut archives, path)?;
+    let nested = options.zip.nested;
     let book_options = lt_format_host::book::BookOptions {
-        nested: options.zip.nested,
+        folder: FolderOptions {
+            recursion: options.recursion,
+            nested,
+            ..FolderOptions::default()
+        },
+        nested,
         ..lt_format_host::book::BookOptions::default()
     };
-    Book::open_with_options(path, &mut archives, stills, &book_options)
-        .map_err(|error| format!("Could not open book — {error}"))
+    Book::open_with_options(path, &mut archives, stills, &book_options).map_err(|error| {
+        let item = if path.is_dir() { "folder" } else { "book" };
+        format!("Could not open {item} — {error}")
+    })
 }
 
 struct ReaderBook {
@@ -1217,53 +1207,6 @@ fn register(registry: &mut Registry, provider: Box<dyn FormatProvider>, executor
             priority: 0,
         })
         .expect("built-in providers have unique IDs");
-}
-
-#[cfg(target_os = "linux")]
-fn rar_worker() -> Result<Box<dyn FormatProvider>, String> {
-    use lt_format_host::{
-        book::MEMBER_BYTES,
-        worker::{WorkerProvider, WorkerSpec},
-    };
-
-    let program = rar_program(
-        std::env::var_os("LEAFTURN_RAR_WORKER"),
-        std::env::current_exe(),
-    )?;
-    let mut spec = WorkerSpec::new(program.clone());
-    spec.arena_bytes = u64::from(MEMBER_BYTES);
-    let worker = WorkerProvider::start(spec).map_err(|error| {
-        format!(
-            "Could not start archive pack at {} — {error}",
-            program.display()
-        )
-    })?;
-    Ok(Box::new(worker))
-}
-
-#[cfg(target_os = "linux")]
-fn rar_program(
-    configured: Option<std::ffi::OsString>,
-    current_exe: std::io::Result<PathBuf>,
-) -> Result<PathBuf, String> {
-    let program = match configured {
-        Some(path) => PathBuf::from(path),
-        None => current_exe
-            .map_err(|error| error.to_string())?
-            .with_file_name("lt-archive-worker"),
-    };
-    if !program.is_file() {
-        return Err(format!(
-            "CBR needs the archive pack at {}. Set LEAFTURN_RAR_WORKER to its path.",
-            program.display()
-        ));
-    }
-    std::fs::canonicalize(program).map_err(|error| error.to_string())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn rar_worker() -> Result<Box<dyn FormatProvider>, String> {
-    Err("The CBR archive worker currently supports Linux".into())
 }
 
 #[cfg(test)]
@@ -2109,20 +2052,6 @@ mod tests {
         for invalid in ["2", "0x4", "4x0"] {
             assert!(parse_size(invalid).is_err());
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_archive_pack_path_can_be_overridden_and_must_exist() {
-        let path = std::env::current_exe().unwrap();
-        let result = rar_program(Some(path.clone().into_os_string()), Ok(PathBuf::new()));
-        assert_eq!(result, Ok(path.canonicalize().unwrap()));
-        assert!(
-            rar_program(None, Ok(fixture("lt-app")))
-                .unwrap_err()
-                .contains("lt-archive-worker")
-        );
-        assert!(rar_program(None, Err(std::io::Error::other("no executable path"))).is_err());
     }
 
     #[cfg(target_os = "linux")]
