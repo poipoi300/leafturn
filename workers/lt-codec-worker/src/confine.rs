@@ -83,10 +83,10 @@ pub struct Allowances {
 }
 
 /// The allow-list, plus `clone` only for threads (`CLONE_THREAD` set),
-/// `tgkill` only within this process (`abort` signals itself), `prctl` only
-/// to name threads, `openat` only when Landlock guards the filesystem
-/// (libraries that probe files then fail with Landlock's `EACCES`), and
-/// whatever `allowances` grant.
+/// `tgkill` only within this process (`abort` signals itself), `prctl` for
+/// thread naming and profile writes in coverage builds, `openat` only when
+/// Landlock guards the filesystem (libraries that probe files then fail
+/// with Landlock's `EACCES`), and whatever `allowances` grant.
 fn allow_list(
     pid: u32,
     landlock: bool,
@@ -96,13 +96,32 @@ fn allow_list(
     let own_process =
         SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, u64::from(pid))?;
     rules.insert(libc::SYS_tgkill, vec![SeccompRule::new(vec![own_process])?]);
-    let set_name = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Dword,
-        SeccompCmpOp::Eq,
-        libc::PR_SET_NAME as u64,
-    )?;
-    rules.insert(libc::SYS_prctl, vec![SeccompRule::new(vec![set_name])?]);
+    let prctl_option =
+        |option| SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, option);
+    #[cfg(coverage)]
+    let parent_death_signal =
+        |signal| SeccompCondition::new(1, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, signal);
+    // LLVM's profile writer suspends the host's parent-death SIGKILL while
+    // flushing the profile. Keep these rules out of the shared serving rules
+    // used to build the installed plugin's pre-exec filter.
+    rules.insert(
+        libc::SYS_prctl,
+        vec![
+            SeccompRule::new(vec![prctl_option(libc::PR_SET_NAME as u64)?])?,
+            #[cfg(coverage)]
+            SeccompRule::new(vec![prctl_option(libc::PR_GET_PDEATHSIG as u64)?])?,
+            #[cfg(coverage)]
+            SeccompRule::new(vec![
+                prctl_option(libc::PR_SET_PDEATHSIG as u64)?,
+                parent_death_signal(0)?,
+            ])?,
+            #[cfg(coverage)]
+            SeccompRule::new(vec![
+                prctl_option(libc::PR_SET_PDEATHSIG as u64)?,
+                parent_death_signal(libc::SIGKILL as u64)?,
+            ])?,
+        ],
+    );
     if landlock {
         rules.insert(libc::SYS_openat, Vec::new());
     }
@@ -214,6 +233,59 @@ mod tests {
     }
 
     #[test]
+    fn parent_death_signal_can_be_suspended_and_restored_only_in_coverage_builds() {
+        std::thread::spawn(|| {
+            let result = |rc| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error().raw_os_error())
+                }
+            };
+            let set_signal = |signal: libc::c_ulong| {
+                // SAFETY: PR_SET_PDEATHSIG takes an integer signal for this thread.
+                result(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal) })
+            };
+            let get_signal = || {
+                let mut signal: libc::c_int = -1;
+                // SAFETY: signal is writable for the duration of the call.
+                result(unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &raw mut signal) })
+                    .map(|()| signal)
+            };
+            // Match the host's setting before a bundled worker confines itself.
+            assert_eq!(set_signal(libc::SIGKILL as libc::c_ulong), Ok(()));
+            let confinement = confine();
+            assert!(confinement.seccomp, "{confinement:?}");
+
+            let before = get_signal();
+            let suspend = set_signal(0);
+            let suspended = get_signal();
+            let restore = set_signal(libc::SIGKILL as libc::c_ulong);
+            let restored = get_signal();
+            let denied = Some(libc::EPERM);
+            assert_eq!(set_signal(libc::SIGTERM as libc::c_ulong), Err(denied));
+            assert_eq!(
+                set_signal((1 << 32) | libc::SIGKILL as libc::c_ulong),
+                Err(denied)
+            );
+
+            #[cfg(coverage)]
+            let expected = (Ok(libc::SIGKILL), Ok(()), Ok(0), Ok(()), Ok(libc::SIGKILL));
+            #[cfg(not(coverage))]
+            let expected = (
+                Err(denied),
+                Err(denied),
+                Err(denied),
+                Err(denied),
+                Err(denied),
+            );
+            assert_eq!((before, suspend, suspended, restore, restored), expected);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn a_confined_thread_cannot_open_connect_or_spawn() {
         let file = tempfile();
         let (confinement, open, socket, spawn, fork) = in_confined_thread(move |confinement| {
@@ -236,7 +308,7 @@ mod tests {
             assert_eq!(
                 dumpable,
                 (-1, Some(libc::EPERM)),
-                "prctl other than PR_SET_NAME is refused"
+                "PR_SET_DUMPABLE is refused"
             );
             (confinement, open, socket, spawn, fork)
         });

@@ -247,6 +247,18 @@ mod tests {
                 1
             );
             confinement.filter_current_thread().unwrap();
+            let mut parent_death_signal: libc::c_int = -1;
+            // SAFETY: The result pointer is valid for the query.
+            let get_signal =
+                unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &raw mut parent_death_signal) };
+            assert_eq!(get_signal, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            for signal in [0, libc::SIGKILL as libc::c_ulong] {
+                // SAFETY: This operation takes an integer signal for the calling thread.
+                let set_signal = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal) };
+                assert_eq!(set_signal, -1);
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            }
             assert_eq!(
                 File::open(&path).unwrap_err().raw_os_error(),
                 Some(libc::EACCES)
