@@ -39,6 +39,7 @@ const PLAYLIST_EXTENSION: &str = ".nvpls";
 /// Records being staged, with the report and the mapping they are checked against.
 pub(crate) struct Stage<'a> {
     pub records: Records,
+    pub search_histories: BTreeMap<String, Vec<String>>,
     pub report: Report,
     map: &'a PathMap,
 }
@@ -47,6 +48,7 @@ impl<'a> Stage<'a> {
     pub fn new(map: &'a PathMap) -> Self {
         Self {
             records: Records::default(),
+            search_histories: BTreeMap::new(),
             report: Report::default(),
             map,
         }
@@ -61,14 +63,8 @@ impl<'a> Stage<'a> {
         let resolution = self.map.resolve(&location);
         if resolution == Resolution::Unresolved {
             match &location.root {
-                Root::Drive(root) | Root::Share(root) => {
-                    *self
-                        .report
-                        .unresolved_roots
-                        .entry(root.clone())
-                        .or_default() += 1
-                }
-                Root::None => self.report.unresolvable.push(location.key.0.clone()),
+                Root::Drive(root) | Root::Share(root) => self.report.unresolved_root(root),
+                Root::None => self.report.unresolvable_path(&location.key.0),
             }
         }
         let located = Located {
@@ -138,6 +134,27 @@ fn is_folder(node: &Map<String, Value>, file: &str, at: &str, report: &mut Repor
     }
 }
 
+/// Reads a name the native catalog can use as a tree folder.
+fn tree_folder_name<'v>(
+    node: &'v Map<String, Value>,
+    file: &str,
+    at: &str,
+    report: &mut Report,
+) -> Option<&'v str> {
+    let value = node.get("Name").unwrap_or(&Value::Null);
+    let why = match value {
+        Value::String(name) if !name.trim().is_empty() => return Some(name),
+        Value::String(_) | Value::Null => Why::InvalidValue {
+            expected: "a nonblank folder name",
+        },
+        _ => Why::WrongType {
+            expected: "a folder name string",
+        },
+    };
+    report.unmapped(file, format!("{at}.Name"), value, why);
+    None
+}
+
 /// Reads an optional date property: absent is `default(DateTime)`, a date
 /// without offset is reported and treated the same.
 fn instant(
@@ -180,7 +197,7 @@ fn legacy_books(
         books.insert(location.key, memory);
     }
     if kept_wide_off > 0 {
-        stage.report.notes.push(format!(
+        stage.report.note(format!(
             "{file}: legacy book records with wide-page support off: {kept_wide_off}; kept, although NeeView 46.3 turns it back on when it converts them"
         ));
     }
@@ -275,8 +292,37 @@ pub(crate) fn read_history(
         "PageListSearchHistory",
         "SearchHistory",
     ] {
-        if let Some(words) = root.get(name).filter(|words| !words.is_null()) {
-            stage.report.unmapped(HISTORY, name, words, Why::NotStaged);
+        match root.get(name) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(entries)) => {
+                let mut words = Vec::new();
+                for (index, entry) in entries.iter().enumerate() {
+                    match entry.as_str() {
+                        Some(word) => {
+                            if !word.is_empty() && !words.iter().any(|seen| seen == word) {
+                                words.push(word.to_owned());
+                            }
+                        }
+                        None => stage.report.unmapped(
+                            HISTORY,
+                            format!("{name}[{index}]"),
+                            entry,
+                            Why::WrongType {
+                                expected: "a string",
+                            },
+                        ),
+                    }
+                }
+                if !words.is_empty() {
+                    stage.report.count("search history entries", words.len());
+                    stage.search_histories.insert(name.to_owned(), words);
+                }
+            }
+            Some(other) => {
+                stage
+                    .report
+                    .unmapped(HISTORY, name, other, Why::WrongType { expected: "a list" })
+            }
         }
     }
     Ok(root.get("Folders").and_then(Value::as_object).cloned())
@@ -302,7 +348,7 @@ pub(crate) fn read_bookmark(
     };
     let legacy = legacy_books(root, &format, BOOKMARK, stage);
     if format.before(44, 0, 0) {
-        stage.report.notes.push(format!(
+        stage.report.note(format!(
             "{BOOKMARK}: written before 44.0; file order is kept, where NeeView 46.3 would re-sort each folder by entry time"
         ));
     }
@@ -338,8 +384,11 @@ fn read_bookmark_children(
         let mut entry_time = instant(node, "EntryTime", BOOKMARK, &at, &mut stage.report);
 
         if is_folder(node, BOOKMARK, &at, &mut stage.report) {
+            let Some(name) = tree_folder_name(node, BOOKMARK, &at, &mut stage.report) else {
+                continue;
+            };
             let mut path = folder.to_vec();
-            path.push(text(node, "Name").unwrap_or_default().to_owned());
+            path.push(name.to_owned());
             let color = text(node, "Color").map(str::to_owned);
             if walk.folder_times_from_children {
                 entry_time = node
@@ -562,8 +611,11 @@ fn read_quick_access_children(
     for (index, node) in objects(parent, list, file, at, &mut stage.report) {
         let at = format!("{at}[{index}]");
         if is_folder(node, file, &at, &mut stage.report) {
+            let Some(name) = tree_folder_name(node, file, &at, &mut stage.report) else {
+                continue;
+            };
             let mut path = folder.to_vec();
-            path.push(text(node, "Name").unwrap_or_default().to_owned());
+            path.push(name.to_owned());
             if stage
                 .records
                 .quick_access_folders
@@ -644,11 +696,11 @@ pub(crate) fn read_playlist(
     };
     let format = &playlist.format;
     if format.name != FORMAT_NAME {
-        stage.report.notes.push(format!(
+        stage.report.note(format!(
             "{file}: format {format} is another kind of file; NeeView reads it as a playlist"
         ));
     } else if format.version > FORMAT_VERSION {
-        stage.report.notes.push(format!(
+        stage.report.note(format!(
             "{file}: format {format} is newer than 2.0.1; read as 2.0.1"
         ));
     }

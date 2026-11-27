@@ -33,6 +33,36 @@ impl PathStyle {
     }
 }
 
+const MAX_RULES: usize = 256;
+const MAX_PATH_BYTES: usize = 4096;
+
+fn clean_components(path: &str, separator: char) -> bool {
+    !path.contains('\0')
+        && !path
+            .split(separator)
+            .any(|part| part.trim_end_matches(' ') == "..")
+}
+
+fn native_target(path: &str, style: PathStyle) -> Option<String> {
+    let target = match style {
+        PathStyle::Posix => path.to_owned(),
+        PathStyle::Windows => path.replace('/', "\\"),
+    };
+    let absolute = match style {
+        PathStyle::Posix => target.starts_with('/'),
+        PathStyle::Windows => {
+            let drive = matches!(target.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic());
+            let share = target.strip_prefix("\\\\").is_some_and(|rest| {
+                let mut parts = rest.split('\\');
+                matches!((parts.next(), parts.next()), (Some(server), Some(share))
+                    if !matches!(server, "" | "." | "?" | "..") && !matches!(share, "" | "." | ".."))
+            });
+            drive || share
+        }
+    };
+    (absolute && clean_components(&target, style.separator())).then_some(target)
+}
+
 /// A mapping rule that cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PathMapError {
@@ -48,6 +78,17 @@ pub enum PathMapError {
         /// The Windows side of the rule.
         from: String,
     },
+    /// The target is not an absolute native path.
+    #[error("mapping target {to:?} must be a native absolute path without parent components")]
+    InvalidTarget {
+        /// The target as given.
+        to: String,
+    },
+    /// A rule or the rule list exceeds its size limit.
+    #[error(
+        "a path map accepts at most {MAX_RULES} rules of at most {MAX_PATH_BYTES} bytes per path"
+    )]
+    Limit,
     /// Two rules map the same prefix.
     #[error("mapping source {from:?} is given twice")]
     Duplicate {
@@ -76,6 +117,9 @@ impl PathMap {
 
     /// Adds a rule written as `D:\Manga=/mnt/manga`.
     pub fn add_rule(&mut self, rule: &str) -> Result<(), PathMapError> {
+        if rule.len() > 2 * MAX_PATH_BYTES + 1 {
+            return Err(PathMapError::Limit);
+        }
         let (from, to) = rule.split_once('=').ok_or_else(|| PathMapError::Syntax {
             rule: rule.to_owned(),
         })?;
@@ -84,34 +128,31 @@ impl PathMap {
 
     /// Adds a rule mapping a Windows drive or share prefix to a native path.
     pub fn add(&mut self, from: &str, to: &str) -> Result<(), PathMapError> {
+        if from.len() > MAX_PATH_BYTES || to.len() > MAX_PATH_BYTES {
+            return Err(PathMapError::Limit);
+        }
         let location = Location::parse(from)
             .filter(|location| {
                 location.scheme == Scheme::File
                     && location.root != Root::None
                     && location.search.is_none()
+                    && clean_components(&location.path, '\\')
             })
             .ok_or_else(|| PathMapError::NotAbsolute {
                 from: from.to_owned(),
             })?;
         let prefix = location.path.trim_end_matches('\\').to_lowercase();
-        let separator = self.style.separator();
-        // A root keeps its separator: `/` and `C:\` are absolute, while `C:`
-        // would mean the current directory of that drive.
-        let trimmed = to.trim_end_matches(separator);
-        let bare_drive = self.style == PathStyle::Windows
-            && trimmed.len() == 2
-            && trimmed.ends_with(':')
-            && trimmed.starts_with(|letter: char| letter.is_ascii_alphabetic());
-        let target = if trimmed.is_empty() || bare_drive {
-            format!("{trimmed}{separator}")
-        } else {
-            trimmed.to_owned()
-        };
-        if self.rules.insert(prefix, target).is_some() {
+        let target = native_target(to, self.style)
+            .ok_or_else(|| PathMapError::InvalidTarget { to: to.to_owned() })?;
+        if self.rules.contains_key(&prefix) {
             return Err(PathMapError::Duplicate {
                 from: from.to_owned(),
             });
         }
+        if self.rules.len() == MAX_RULES {
+            return Err(PathMapError::Limit);
+        }
+        self.rules.insert(prefix, target);
         Ok(())
     }
 
@@ -121,6 +162,9 @@ impl PathMap {
     pub fn resolve(&self, location: &Location) -> Resolution {
         if location.scheme != Scheme::File {
             return Resolution::Virtual;
+        }
+        if location.path.len() > MAX_PATH_BYTES || !clean_components(&location.path, '\\') {
+            return Resolution::Unresolved;
         }
         let lowered = location.path.to_lowercase();
         let matched = self
@@ -137,7 +181,13 @@ impl PathMap {
         };
 
         let separator = self.style.separator();
-        let mut native = target.clone();
+        let trimmed = target.trim_end_matches(separator);
+        let mut native =
+            if trimmed.is_empty() || (self.style == PathStyle::Windows && trimmed.ends_with(':')) {
+                format!("{trimmed}{separator}")
+            } else {
+                trimmed.to_owned()
+            };
         // Lower-casing can change a string's byte length, so the remainder is
         // counted in components, which it never changes.
         let consumed = prefix.split('\\').count();
@@ -147,10 +197,18 @@ impl PathMap {
             .skip(consumed)
             .filter(|component| !component.is_empty())
         {
+            if self.style == PathStyle::Windows
+                && (component.contains(':') || component.ends_with(['.', ' ']))
+            {
+                return Resolution::Unresolved;
+            }
             if !native.ends_with(separator) {
                 native.push(separator);
             }
             native.push_str(component);
+        }
+        if native.len() > MAX_PATH_BYTES {
+            return Resolution::Unresolved;
         }
         Resolution::Mapped(native)
     }
@@ -228,6 +286,23 @@ mod tests {
 
     fn key(raw: &str) -> String {
         Location::parse(raw).unwrap().key.0
+    }
+
+    #[test]
+    fn mapping_targets_have_to_be_absolute_in_the_chosen_style() {
+        let mut posix = PathMap::new(PathStyle::Posix);
+        assert!(matches!(
+            posix.add(r"D:\", "mnt/comics"),
+            Err(PathMapError::InvalidTarget { .. })
+        ));
+        assert!(posix.add(r"D:\", "/mnt/comics").is_ok());
+
+        let mut windows = PathMap::new(PathStyle::Windows);
+        assert!(matches!(
+            windows.add(r"D:\", r"E:Comics"),
+            Err(PathMapError::InvalidTarget { .. })
+        ));
+        assert!(windows.add(r"D:\", r"E:\Comics").is_ok());
     }
 
     #[test]

@@ -56,7 +56,7 @@ const EFFECT: &str = "Effect";
 const NONE: &str = "None";
 
 /// Every value of the table, defaults included.
-pub(super) fn full(profiles: &EffectProfiles) -> Table {
+pub(crate) fn full(profiles: &EffectProfiles) -> Table {
     Table::from_iter([
         (
             ID_COUNTER.into(),
@@ -110,7 +110,7 @@ pub(super) fn read(value: Option<Value>, issues: &mut Vec<SettingIssue>) -> Effe
 }
 
 /// Reads a complete table, as [`full`] writes it.
-pub(super) fn parse(table: &Table) -> Result<EffectProfiles, SettingIssue> {
+pub(crate) fn parse(table: &Table) -> Result<EffectProfiles, SettingIssue> {
     let mut keys = Keys::new(table, TABLE);
     let id_counter = id(keys.take(ID_COUNTER)?, ID_COUNTER)?;
     let entries = array(keys.take(PROFILES)?, PROFILES)?;

@@ -13,8 +13,10 @@ pub const LISTED_UNMAPPED: usize = 10_000;
 /// one is cut at a character boundary and ends in `…`.
 pub const LISTED_TEXT_BYTES: usize = 256;
 
+use serde::Serialize;
+
 /// Why a value from a save file is not carried into the staged import.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Why {
     /// NeeView 46.3 has no property of this name here.
     UnknownKey,
@@ -28,6 +30,11 @@ pub enum Why {
     /// deserialise a file that holds one.
     WrongType {
         /// What the property holds.
+        expected: &'static str,
+    },
+    /// The value cannot be represented as a valid native setting or record.
+    InvalidValue {
+        /// The valid values for this field.
         expected: &'static str,
     },
     /// Null for a string, object or collection that NeeView does not declare
@@ -47,8 +54,6 @@ pub enum Why {
     NoUtcOffset,
     /// A tree node or list entry without a target.
     EmptyTarget,
-    /// Understood, but this importer stages no record for it yet.
-    NotStaged,
 }
 
 impl fmt::Display for Why {
@@ -61,7 +66,9 @@ impl fmt::Display for Why {
                     "not a member of the enumeration; NeeView reads it as {fallback}"
                 )
             }
-            Self::WrongType { expected } => write!(formatter, "expected {expected}"),
+            Self::WrongType { expected } | Self::InvalidValue { expected } => {
+                write!(formatter, "expected {expected}")
+            }
             Self::NullReference => formatter.write_str("null where NeeView declares none"),
             Self::IgnoredByUpstream => formatter.write_str("obsolete; NeeView 46.3 ignores it"),
             Self::LegacyNotMigrated => {
@@ -76,13 +83,52 @@ impl fmt::Display for Why {
             }
             Self::NoUtcOffset => formatter.write_str("date has no UTC offset"),
             Self::EmptyTarget => formatter.write_str("entry has no target"),
-            Self::NotStaged => formatter.write_str("recognised, not staged by this importer yet"),
         }
     }
 }
 
+/// Category of a recognized item the importer explicitly declined to import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum DeclineCategory {
+    /// Windows-only integration or platform setting (task tray, ClearType, Aero snap, 7-Zip DLL paths).
+    WindowsOnly,
+    /// Susie image or archive plugin configuration or binary.
+    Susie,
+    /// Windows Imaging Component (WIC) setting.
+    Wic,
+    /// Disposable thumbnail cache database or executable plugin binary.
+    CacheOrBinary,
+    /// Recognized NeeView feature that Leafturn intentionally does not import.
+    UnsupportedFeature,
+}
+
+impl fmt::Display for DeclineCategory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WindowsOnly => formatter.write_str("Windows-only"),
+            Self::Susie => formatter.write_str("Susie plugin"),
+            Self::Wic => formatter.write_str("WIC"),
+            Self::CacheOrBinary => formatter.write_str("cache/binary"),
+            Self::UnsupportedFeature => formatter.write_str("unsupported feature"),
+        }
+    }
+}
+
+/// A recognized setting, section or artifact explicitly declined during import.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Declined {
+    /// Save file or profile path where the item appeared.
+    pub file: String,
+    /// Property path, top-level section name, or artifact path.
+    pub at: String,
+    /// Why this category is declined.
+    pub category: DeclineCategory,
+    /// Human-readable explanation.
+    pub reason: String,
+}
+
 /// A value left out of the staged import.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Unmapped {
     /// Save file the value came from.
     pub file: String,
@@ -95,7 +141,7 @@ pub struct Unmapped {
 }
 
 /// Two sources that disagree about one thing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Conflict {
     /// Save file, or files, involved.
     pub file: String,
@@ -106,7 +152,7 @@ pub struct Conflict {
 }
 
 /// One save file that was read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FileSummary {
     /// Name inside the profile.
     pub name: String,
@@ -117,26 +163,42 @@ pub struct FileSummary {
 }
 
 /// The result of a dry run.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Report {
     /// Files read, in reading order.
     pub files: Vec<FileSummary>,
+    /// Additional files beyond the listing limit.
+    pub files_not_listed: usize,
     /// Staged records per kind.
     pub counts: BTreeMap<&'static str, usize>,
+    /// Recognized settings, sections and artifacts explicitly declined.
+    pub declined: Vec<Declined>,
+    /// Additional declined beyond the listing limit.
+    pub declined_not_listed: usize,
     /// Values left out, the first [`LISTED_UNMAPPED`] of them.
     pub unmapped: Vec<Unmapped>,
     /// Values left out past those listed.
     pub unmapped_not_listed: usize,
     /// Disagreements inside the source.
     pub conflicts: Vec<Conflict>,
+    /// Additional conflicts beyond the listing limit.
+    pub conflicts_not_listed: usize,
     /// Drives and shares no mapping rule covers, with the number of locations on each.
     pub unresolved_roots: BTreeMap<String, usize>,
+    /// Additional unresolved roots beyond the listing limit.
+    pub unresolved_roots_not_listed: usize,
     /// Locations that are not absolute Windows paths and cannot be mapped at all.
     pub unresolvable: Vec<String>,
+    /// Additional unresolvable beyond the listing limit.
+    pub unresolvable_not_listed: usize,
     /// Mapped locations a probe did not find on disk.
     pub missing: Vec<String>,
+    /// Additional missing beyond the listing limit.
+    pub missing_not_listed: usize,
     /// Facts worth a line that are neither losses nor conflicts.
     pub notes: Vec<String>,
+    /// Additional notes beyond the listing limit.
+    pub notes_not_listed: usize,
     /// Files with a value of the wrong type, whether listed or not.
     mistyped: BTreeSet<String>,
 }
@@ -144,6 +206,25 @@ pub struct Report {
 impl Report {
     pub(crate) fn count(&mut self, kind: &'static str, amount: usize) {
         *self.counts.entry(kind).or_default() += amount;
+    }
+
+    pub(crate) fn decline(
+        &mut self,
+        file: &str,
+        at: impl Into<String>,
+        category: DeclineCategory,
+        reason: impl Into<String>,
+    ) {
+        if self.declined.len() >= LISTED_UNMAPPED {
+            self.declined_not_listed += 1;
+            return;
+        }
+        self.declined.push(Declined {
+            file: clip(file),
+            at: clip(&at.into()),
+            category,
+            reason: clip(&reason.into()),
+        });
     }
 
     pub(crate) fn unmapped(
@@ -191,11 +272,49 @@ impl Report {
         at: impl Into<String>,
         detail: impl Into<String>,
     ) {
+        if self.conflicts.len() >= LISTED_UNMAPPED {
+            self.conflicts_not_listed += 1;
+            return;
+        }
         self.conflicts.push(Conflict {
-            file: file.to_owned(),
-            at: at.into(),
-            detail: detail.into(),
+            file: clip(file),
+            at: clip(&at.into()),
+            detail: clip(&detail.into()),
         });
+    }
+
+    pub(crate) fn note(&mut self, text: String) {
+        list_text(&mut self.notes, &mut self.notes_not_listed, &text);
+    }
+
+    pub(crate) fn missing_path(&mut self, text: String) {
+        list_text(&mut self.missing, &mut self.missing_not_listed, &text);
+    }
+
+    pub(crate) fn unresolvable_path(&mut self, text: &str) {
+        list_text(
+            &mut self.unresolvable,
+            &mut self.unresolvable_not_listed,
+            text,
+        );
+    }
+
+    pub(crate) fn unresolved_root(&mut self, root: &str) {
+        let key = clip(root);
+        if self.unresolved_roots.len() < LISTED_UNMAPPED || self.unresolved_roots.contains_key(&key)
+        {
+            *self.unresolved_roots.entry(key).or_default() += 1;
+        } else {
+            self.unresolved_roots_not_listed += 1;
+        }
+    }
+}
+
+fn list_text(items: &mut Vec<String>, overflow: &mut usize, text: &str) {
+    if items.len() < LISTED_UNMAPPED {
+        items.push(clip(text));
+    } else {
+        *overflow += 1;
     }
 }
 
@@ -219,7 +338,7 @@ impl io::Write for Clipped {
     }
 }
 
-fn clip(text: &str) -> String {
+pub(super) fn clip(text: &str) -> String {
     clip_bytes(text.as_bytes())
 }
 
@@ -242,7 +361,11 @@ fn clip_bytes(bytes: &[u8]) -> String {
 
 impl fmt::Display for Report {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(formatter, "Files read: {}", self.files.len())?;
+        writeln!(
+            formatter,
+            "Files read: {}",
+            self.files.len() + self.files_not_listed
+        )?;
         for file in &self.files {
             let edited = if file.hand_edited {
                 " (hand-edited JSON)"
@@ -251,10 +374,24 @@ impl fmt::Display for Report {
             };
             writeln!(formatter, "  {}: {}{edited}", file.name, file.format)?;
         }
+        overflow(formatter, self.files_not_listed)?;
         writeln!(formatter, "Staged records:")?;
         for (kind, amount) in &self.counts {
             writeln!(formatter, "  {kind}: {amount}")?;
         }
+        writeln!(
+            formatter,
+            "Explicitly declined: {}",
+            self.declined.len() + self.declined_not_listed
+        )?;
+        for declined in &self.declined {
+            writeln!(
+                formatter,
+                "  [{}] {} {}: {}",
+                declined.category, declined.file, declined.at, declined.reason
+            )?;
+        }
+        overflow(formatter, self.declined_not_listed)?;
         writeln!(
             formatter,
             "Unmapped values: {}",
@@ -274,7 +411,11 @@ impl fmt::Display for Report {
                 self.unmapped_not_listed
             )?;
         }
-        writeln!(formatter, "Conflicts: {}", self.conflicts.len())?;
+        writeln!(
+            formatter,
+            "Conflicts: {}",
+            self.conflicts.len() + self.conflicts_not_listed
+        )?;
         for conflict in &self.conflicts {
             writeln!(
                 formatter,
@@ -282,6 +423,7 @@ impl fmt::Display for Report {
                 conflict.file, conflict.at, conflict.detail
             )?;
         }
+        overflow(formatter, self.conflicts_not_listed)?;
         writeln!(
             formatter,
             "Unresolved Windows roots: {}",
@@ -293,23 +435,38 @@ impl fmt::Display for Report {
                 "  {root} (locations: {amount}); add a mapping `{root}=<native path>`"
             )?;
         }
+        overflow(formatter, self.unresolved_roots_not_listed)?;
         writeln!(
             formatter,
             "Unresolvable locations: {}",
-            self.unresolvable.len()
+            self.unresolvable.len() + self.unresolvable_not_listed
         )?;
         for location in &self.unresolvable {
             writeln!(formatter, "  {location}")?;
         }
-        writeln!(formatter, "Mapped but not found: {}", self.missing.len())?;
+        overflow(formatter, self.unresolvable_not_listed)?;
+        writeln!(
+            formatter,
+            "Mapped but not found: {}",
+            self.missing.len() + self.missing_not_listed
+        )?;
         for location in &self.missing {
             writeln!(formatter, "  {location}")?;
         }
+        overflow(formatter, self.missing_not_listed)?;
         for note in &self.notes {
             writeln!(formatter, "Note: {note}")?;
         }
+        overflow(formatter, self.notes_not_listed)?;
         Ok(())
     }
+}
+
+fn overflow(formatter: &mut fmt::Formatter<'_>, amount: usize) -> fmt::Result {
+    if amount > 0 {
+        writeln!(formatter, "  … {amount} more not listed")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -321,6 +478,32 @@ mod tests {
     const OBJECT: Why = Why::WrongType {
         expected: "an object",
     };
+
+    #[test]
+    fn declines_keep_bounded_text_and_an_exact_item_count() {
+        let mut report = Report::default();
+        let label = "é".repeat(LISTED_TEXT_BYTES);
+        report.decline(
+            &label,
+            label.clone(),
+            DeclineCategory::UnsupportedFeature,
+            label.clone(),
+        );
+        for _ in 0..LISTED_UNMAPPED {
+            report.decline(
+                "UserSetting.json",
+                "Config.Field",
+                DeclineCategory::UnsupportedFeature,
+                "Unsupported field",
+            );
+        }
+        let first = &report.declined[0];
+        assert!(first.file.len() <= LISTED_TEXT_BYTES + "…".len());
+        assert_eq!(first.file, first.at);
+        assert_eq!(first.file, first.reason);
+        assert_eq!(report.declined.len(), LISTED_UNMAPPED);
+        assert_eq!(report.declined_not_listed, 1);
+    }
 
     #[test]
     fn a_flood_of_unmapped_values_is_listed_in_part_and_counted_whole() {
@@ -395,6 +578,7 @@ mod tests {
                 },
                 "expected a number",
             ),
+            (Why::NullReference, "null where NeeView declares none"),
             (Why::IgnoredByUpstream, "obsolete; NeeView 46.3 ignores it"),
             (
                 Why::LegacyNotMigrated,
@@ -414,13 +598,35 @@ mod tests {
             ),
             (Why::NoUtcOffset, "date has no UTC offset"),
             (Why::EmptyTarget, "entry has no target"),
-            (
-                Why::NotStaged,
-                "recognised, not staged by this importer yet",
-            ),
         ];
         for (why, text) in reasons {
             assert_eq!(why.to_string(), text);
         }
+    }
+
+    #[test]
+    fn decline_categories_and_report_display_are_readable() {
+        let categories = [
+            (DeclineCategory::WindowsOnly, "Windows-only"),
+            (DeclineCategory::Susie, "Susie plugin"),
+            (DeclineCategory::Wic, "WIC"),
+            (DeclineCategory::CacheOrBinary, "cache/binary"),
+            (DeclineCategory::UnsupportedFeature, "unsupported feature"),
+        ];
+        for (category, label) in categories {
+            assert_eq!(category.to_string(), label);
+        }
+        let mut report = Report::default();
+        report.decline(
+            "UserSetting.json",
+            "SusiePlugins",
+            DeclineCategory::Susie,
+            "Windows-only plugin",
+        );
+        let rendered = report.to_string();
+        assert!(rendered.contains("Explicitly declined: 1"));
+        assert!(
+            rendered.contains("[Susie plugin] UserSetting.json SusiePlugins: Windows-only plugin")
+        );
     }
 }
