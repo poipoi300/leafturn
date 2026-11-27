@@ -15,6 +15,7 @@ use lt_settings::{
         catalog::{self, SettingValue},
     },
     neeview::{
+        apply::{ProfileTarget, apply_to_profile},
         dry_run,
         paths::{PathMap, PathStyle},
         schema::Schema,
@@ -230,6 +231,31 @@ fn neeview_user_setting_import_maps_strip_and_slideshow_sections() {
             pause_on_interaction: false,
         }
     );
+
+    let target_directory = tempfile::tempdir().unwrap();
+    let target = ProfileTarget::single(target_directory.path());
+    let file = SettingsFile::new(target.settings_path());
+    let mut existing = NativeSettings::default();
+    existing.slide_show.direction = SlideshowDirection::Backward;
+    existing.scroll_overlap_cue = false;
+    file.save(&existing).unwrap();
+    assert!(apply_to_profile(&staged, &target).unwrap().settings_written);
+    let imported = file.load().unwrap();
+    assert_eq!(imported.settings().strip, staged.settings.strip());
+    assert_eq!(
+        imported.settings().slide_show,
+        SlideShowSettings {
+            direction: SlideshowDirection::Backward,
+            ..staged.settings.slide_show()
+        }
+    );
+    assert!(!imported.settings().scroll_overlap_cue);
+    assert!(
+        staged.report.declined.is_empty(),
+        "{:?}",
+        staged.report.declined
+    );
+    assert!(apply_to_profile(&staged, &target).unwrap().is_noop());
 
     // Negative FrameSpace (-1.0 upstream sentinel) maps to 0.0, out-of-range
     // interval clamps into [0.5, 3600.0], MouseMove maps to pause_on_interaction=true.

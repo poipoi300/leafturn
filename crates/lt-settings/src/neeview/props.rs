@@ -10,6 +10,14 @@ use serde_json::{Map, Value};
 
 use super::report::{Report, Why};
 
+pub(super) fn positive_number(number: f64) -> bool {
+    number.is_finite() && number > 0.0
+}
+
+const INVALID_SCALE: Why = Why::InvalidValue {
+    expected: "a finite positive scale",
+};
+
 /// A book's remembered settings and random-order seed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Memory {
@@ -129,7 +137,8 @@ pub fn from_props(
                 }),
             },
             ("Base", Some(number)) => match number.parse() {
-                Ok(scale) => setting.base_scale = scale,
+                Ok(scale) if positive_number(scale) => setting.base_scale = scale,
+                Ok(_) => reject(INVALID_SCALE),
                 Err(_) => reject(Why::WrongType {
                     expected: "a number",
                 }),
@@ -228,7 +237,8 @@ pub fn from_legacy_book(
                 }),
             },
             "BaseScale" => match value.as_f64() {
-                Some(scale) => setting.base_scale = scale,
+                Some(scale) if positive_number(scale) => setting.base_scale = scale,
+                Some(_) => reject(INVALID_SCALE),
                 None => reject(Why::WrongType {
                     expected: "a number",
                 }),
