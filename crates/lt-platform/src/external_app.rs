@@ -425,13 +425,13 @@ impl ExtractedTempFile {
             ExternalAppError::Io(io::Error::other(format!("getrandom failed: {err}")))
         })?;
         let dir = std::env::temp_dir().join(format!("leafturn-ext-{}", encode_hex(&random)));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
         }
-        builder.create(&dir)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&dir)?;
 
         let leaf = safe_extracted_leaf(ordinal, member_name);
         let path = dir.join(&leaf);
@@ -709,6 +709,10 @@ fn unlock_for_delete(path: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     {
         let mut perms = fs::metadata(path)?.permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows requires clearing the read-only attribute before deletion"
+        )]
         perms.set_readonly(false);
         fs::set_permissions(path, perms)
     }

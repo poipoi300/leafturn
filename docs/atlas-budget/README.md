@@ -604,10 +604,13 @@ device. That is a design constraint, not an oversight.
     (`make_room`, `crates/lt-sched/src/still.rs:1360-1371`).
   - **Leased tiles count against `Limits::decoded`.** Every non-background result counts
     in the decoded residency, which with in-flight output must fit `Limits::decoded`
-    (`shortage`, `still.rs:1343-1349`): 224 MiB by default and 84 MiB with
-    `--low-memory`. Thumbnails have their own `Limits::background` pool of 32 or 12 MiB.
+    (`shortage`): 224 MiB by default and 96 MiB with `--low-memory`. The
+    low-memory pool can use bytes freed by decode scratch to hold the visible
+    tiles of a full-resolution spread. Thumbnails have their own
+    `Limits::background` pool of 32 or 12 MiB.
     `Limits::bytes` (416 or 156 MiB) is input, scratch and decoded together.
-  - **The atlas cap alone would not fit.** It is 256 or 96 MiB, larger than `decoded`.
+  - **The atlas cap covers uploaded tiles.** Its 256 or 96 MiB limit leaves
+    source pyramids and fallback previews to the decoded pool.
   - **What keeps it inside.** A scheduled page prunes its window's atlas, and its model's
     sprites, on every paint to what the frame drew, the tiles it still wants over the
     visible area, and the top tile (`PageElement::paint`, `page.rs:1101-1122` and

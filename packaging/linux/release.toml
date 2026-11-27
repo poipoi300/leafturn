@@ -29,7 +29,7 @@ checksums = "SHA256SUMS"
 signature_suffix = ".asc"
 # The oldest system the tarball runs on. Its glibc floor is the build
 # host's, so a release must be built on the oldest supported base.
-compatibility = "x86_64 Linux with at least the build host's glibc (2.44 when built on Arch Linux in 2026-11), libxcb, libxkbcommon and libxkbcommon-x11, libarchive.so.13 for CBR, libvulkan.so.1 with a Vulkan driver, and libwayland-client.so.0 on Wayland; see docs/packaging/linux.md"
+compatibility = "x86_64 Linux with at least the build host's glibc (2.44 when built on Arch Linux in 2026-11), libxcb, libxkbcommon and libxkbcommon-x11, libarchive.so.13 for the archive worker, libvulkan.so.1 with a Vulkan driver, and libwayland-client.so.0 on Wayland; see docs/packaging/linux.md"
 
 [[tarball.files]]
 path = "bin/lt-app"
@@ -131,6 +131,16 @@ mime = ["application/vnd.comicbook+zip", "application/x-cbz"]
 kind = "archive-worker"
 extensions = ["cbr"]
 mime = ["application/vnd.comicbook-rar", "application/x-cbr"]
+
+[[formats]]
+kind = "archive-worker"
+extensions = ["7z"]
+mime = ["application/x-7z-compressed"]
+
+[[formats]]
+kind = "archive-worker"
+extensions = ["cb7"]
+mime = ["application/x-cb7"]
 
 [[formats]]
 kind = "still"

@@ -21,6 +21,11 @@
 //! subtitle forms; `Colour` agrees what the BGRA pixels mean. Bitmap subtitles
 //! arrive as [`BitmapCue`]s, and `SetRate` spans 0.25× to 4×.
 //!
+//! Revision 5 adds the scene backend and its `Tick` / `FrameReady` exchange,
+//! plus open-time buffer grants and bounds. Both the native frame header and
+//! stream hello require the current revision. Existing message tags retain
+//! their values, and timed-media workers continue to use their existing messages.
+//!
 //! The host owns the clock, the memory and every decision to show or drop a
 //! frame. Slots change owner only by message: the worker owns a slot until it
 //! sends `FrameReady`, and the host owns it until it sends `Release`. Every
@@ -41,6 +46,7 @@ pub mod pattern;
 mod pcm;
 mod video;
 
+pub use crate::scene::{SceneBounds, SceneTick};
 #[cfg(unix)]
 pub use arena::FrameArena;
 pub use layout::{FrameLayout, MAX_ARENA_BYTES, SLOTS};
@@ -57,5 +63,5 @@ pub use video::{
     TRANSFER_PQ, TRANSFER_SRGB, ToneMap, UNSPECIFIED, VideoDetails,
 };
 
-/// Bumped on any incompatible change to the messages, the arena or the ring.
-pub const STREAM_PROTOCOL: u16 = 4;
+/// Stream message and shared-memory revision, negotiated at hello.
+pub const STREAM_PROTOCOL: u16 = 5;

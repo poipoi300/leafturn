@@ -65,7 +65,7 @@ use book_open::{Opening, ReaderLaunch};
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr>...")
+        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7>...")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, V flips vertically, = and - zoom, Shift+R resets the view, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
@@ -73,7 +73,7 @@ fn arguments() -> clap::Command {
                 .value_parser(value_parser!(OsString))
                 .help("Books to open. Put -- before one whose name starts with -")
                 .long_help(
-                    "Books to open: folders, images, ZIP, CBZ, RAR or CBR files, or file:// URIs. \
+                    "Books to open: folders, images, ZIP, CBZ, RAR, CBR, 7z or CB7 files, or file:// URIs. \
                      The first opens in the running program's selected window, or in a new one \
                      with --new-window, and each other opens in a window of its own. Put -- \
                      before a name that starts with -.",
@@ -452,7 +452,7 @@ fn launch_refusal(
     for path in request.paths() {
         if !launch.supports(path) {
             reasons.push(format!(
-                "Expected a folder, supported still image, ZIP, CBZ or CBR archive: {}",
+                "Expected a folder, supported still image, or supported archive: {}",
                 path.display()
             ));
         }
@@ -799,11 +799,11 @@ fn open_window_for(
 fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, String> {
     let is_folder = path.is_dir();
     let mut archives = Registry::default();
-    if is_folder || options.zip.matches(path) || archive::is_rar(path) {
+    if is_folder || options.zip.matches(path) || archive::is_worker_archive(path) {
         archives
             .register_zip(&options.zip)
             .expect("fresh registry accepts ZIP");
-        archive::register_rar(&mut archives, path)?;
+        archive::register_workers(&mut archives, path, &options.zip)?;
     }
     let nested = options.zip.nested;
     let book_options = lt_format_host::book::BookOptions {
@@ -1942,7 +1942,7 @@ mod tests {
                 "--decode-workers",
                 "2",
                 "--decode-cache-mib",
-                "96",
+                "108",
                 "--prefetch-mib",
                 "0",
                 "--hide-page-loading",
@@ -1953,7 +1953,7 @@ mod tests {
             options.decode,
             Limits {
                 bytes: 168 * MIB,
-                decoded: 96 * MIB,
+                decoded: 108 * MIB,
                 prefetch: 0,
                 workers: 2,
                 ..Limits::low_memory()
