@@ -37,6 +37,11 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
 - `crates/lt-catalog/src/resume.rs` follows the start-page rules of `NeeView/Book/Book.cs`
   (`SetStartPage`, `CreateMemento`) and `NeeView/Book/BookMemento.cs`; `crates/lt-catalog/src/journal.rs`
   follows the save rules of `NeeView/SaveData/SaveData.cs` and `NeeView/Config/HistoryConfig.cs`.
+- `crates/lt-script/` follows the script surface of `NeeView/Script/` (`CommandHost.cs`,
+  `BookAccessor.cs`, `PageAccessor.cs`, `ViewPageAccessor.cs`, `CommandAccessor.cs`,
+  `ScriptUnit.cs`, `ScriptCommandSource.cs`, `JavascriptEngine.cs`) for the `nv` facade's names,
+  its obsolete-member messages and the `.nvjs` report, and its Luau test fixtures port the
+  behaviour of `SampleScripts/`; see `docs/rfcs/0009-luau-scripting.md`.
 - `crates/lt-settings/src/neeview/` reimplements the save-file readers and version migrations
   (`NeeView/SaveData/`, `NeeView/Config/`, `NeeView/Book/BookMemento.cs`, `NeeView/Playlist/`,
   `NeeView/Command/`); each module names the upstream files it follows.
@@ -51,8 +56,25 @@ release 39.5, commit bb4cb2a145d6cd97166f9f6dc3c8bfe3ffb24c91.
 - `crates/lt-layout/src/workspace.rs` follows the default side panels and auto-hide modes of
   `NeeView/SidePanels/CustomLayoutPanelManager.cs`, `NeeView/Config/WindowConfig.cs` and
   `NeeView/Config/PanelsConfig.cs` for the *NeeView Classic* workspace.
+- `crates/lt-i18n/locales/` holds NeeView's interface text in its nine languages (English,
+  Spanish, Italian, Japanese, Korean, Brazilian Portuguese, Russian, Simplified and Traditional
+  Chinese), converted to Fluent by `cargo run -p xtask -- restext2ftl` from
+  `NeeView/Languages/*.restext`, including the work of NeeView's translators. Each file carries
+  this provenance and the licence below. The 17 `shared.restext` entries that embed upstream
+  script files are left out. `xtask/src/i18n/` follows the resource loading and expansion of
+  `NeeView/NeeLaboratory/Resources/` and `NeeView/InputGesture/ModifierKeysExtensions.cs`.
+- `crates/lt-theme/data/neeview/` holds NeeView's five built-in themes from
+  `NeeView/Libraries/Themes/`, unmodified apart from trailing whitespace and final newlines,
+  so that a theme based on `themes://` imports.
+  `crates/lt-theme/src/neeview.rs` reimplements their reading and fallbacks
+  (`NeeView/Styles/ThemeColor.cs`, `ThemeProfile.cs` and `ThemeManager.cs`) and the WPF colour
+  names.
+- `crates/lt-theme/src/canvas.rs` takes the checkerboard colours and square size from
+  `NeeView/Styles/CheckBrushes.xaml` and the custom canvas brushes from
+  `NeeView/ContentCanvas/BrushSource.cs` and `CanvasBackgroundSource.cs`.
 
-No NeeView source file, translation, theme, icon or binary is included in this repository.
+Apart from those translations and five theme files, no NeeView source file, theme, icon or binary
+is included in this repository.
 
 NeeView is distributed under the following licence:
 
@@ -87,3 +109,19 @@ entries in crates/lt-theme/data/kit-palette.json are extracted from
 src/theme/default-colors.json in the same release. Upstream credits shadcn
 and records the palette source in that file. GPUI Kit is distributed under
 Apache-2.0; see crates/lt-theme/data/LICENSE-APACHE.
+
+PDF rendering
+-------------
+
+`providers/lt-pdf` binds PDFium at run time with the pdfium-render crate
+(MIT OR Apache-2.0) and does not ship it. The pinned build named in
+`packaging/pdfium/pin.txt` comes from bblanchon/pdfium-binaries (MIT) and
+contains PDFium (BSD-3-Clause; Apache-2.0 for parts) with FreeType, ICU,
+libjpeg-turbo, libpng, OpenJPEG, zlib, lcms and others under their own
+licences. A package that includes the library must include the `LICENSE` and
+`licenses/` of that archive, which `scripts/fetch-pdfium.sh` unpacks beside it.
+
+The pure-Rust backend uses hayro (MIT OR Apache-2.0). Its default features
+embed the fourteen standard PDF fonts as Foxit Type 1 fonts extracted from
+PDFium, Copyright 2014 PDFium Authors, Original code copyright 2014 Foxit
+Software Inc., under the BSD-3-Clause terms in hayro-font's `LICENSE_FOXIT`.

@@ -561,7 +561,7 @@ impl ReaderView {
                     div()
                         .id("filmstrip")
                         .role(Role::ListBox)
-                        .aria_label("Filmstrip")
+                        .aria_label(crate::i18n::FILMSTRIP.shared())
                         .aria_orientation(gpui_kit::Orientation::Horizontal)
                         .track_focus(&strip.focus)
                         .on_key_down(cx.listener(Self::filmstrip_key))

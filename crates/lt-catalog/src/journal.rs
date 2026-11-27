@@ -11,8 +11,9 @@
 //! never into the thumbnail cache, so purging the cache cannot forget a page.
 
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    collections::{HashMap, VecDeque, hash_map::Entry},
+    panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,8 +26,12 @@ use std::{
 use lt_core::{book_setting::BookSetting, locator::PageLocator, spread::Half};
 
 use crate::{
+    file_ops::{
+        Failure, FileError, FileOperation, FileOperationKind, FileOutcome, FileTarget, Finished,
+        Started, Trash,
+    },
     library::Timestamp,
-    store::{Catalog, ReadingMemory, RecentBook, SavedOccurrence, StoreError},
+    store::{Catalog, ReadingMemory, RecentBook, SavedOccurrence, StoreError, normalize},
 };
 
 /// When the journal writes, and whether it writes at all.
@@ -102,7 +107,27 @@ enum Message {
     Recent(mpsc::Sender<Result<Vec<RecentBook>, StoreError>>),
     Flush(mpsc::Sender<Result<(), StoreError>>),
     SaveHistory(bool, mpsc::Sender<()>),
+    FileOperation(Box<FileRequest>, FileReply),
+    FileDone(Box<FileDone>),
     Shutdown,
+}
+
+type FileReply = mpsc::Sender<Result<FileOutcome, JournalError>>;
+
+/// A file operation for the journal's thread to run.
+struct FileRequest {
+    target: FileTarget,
+    operation: FileOperation,
+    trash: Arc<dyn Trash + Send + Sync>,
+    /// Where the thread doing its filesystem work says it is done.
+    back: mpsc::Sender<Message>,
+}
+
+/// A started file operation whose filesystem work has ended, or panicked.
+struct FileDone {
+    started: Started,
+    done: thread::Result<Result<Finished, Failure>>,
+    reply: FileReply,
 }
 
 /// How a bookmark request changes the book's membership.
@@ -125,6 +150,13 @@ pub enum JournalError {
     /// The journal thread has stopped.
     #[error("the reading journal has stopped")]
     Stopped,
+    /// A file operation was refused or failed.
+    #[error(transparent)]
+    File(#[from] FileError),
+    /// A file operation's work stopped before it ended. Its journal row
+    /// stays pending, for recovery on the next start.
+    #[error("the file operation stopped before it ended")]
+    Interrupted,
 }
 
 struct Shared {
@@ -306,6 +338,41 @@ impl JournalHandle {
         Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
     }
 
+    /// Runs a journaled file operation, as [`Catalog::run_file_operation`]
+    /// does. The journal's thread, which owns the catalog's writer, checks
+    /// and journals it and settles it, writing every waiting report first
+    /// each time, so the memory of a book that moves follows it. The
+    /// filesystem work runs on a thread of its own meanwhile, so reports
+    /// are still written on time. Operations run one at a time, in the
+    /// order they were asked for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failed write of the waiting reports, which leaves the
+    /// file alone, the operation's refusal or failure, that its work
+    /// stopped before it ended, or that the journal stopped. Reports that
+    /// cannot be written once the work is done stay waiting, as after any
+    /// failed write, and the operation is settled all the same; those for
+    /// what a move or rename carried follow it.
+    pub fn file_operation(
+        &self,
+        target: FileTarget,
+        operation: FileOperation,
+        trash: Arc<dyn Trash + Send + Sync>,
+    ) -> Result<FileOutcome, JournalError> {
+        let (reply, answer) = mpsc::channel();
+        let request = FileRequest {
+            target,
+            operation,
+            trash,
+            back: self.sender.clone(),
+        };
+        self.sender
+            .send(Message::FileOperation(Box::new(request), reply))
+            .map_err(|_| JournalError::Stopped)?;
+        answer.recv().map_err(|_| JournalError::Stopped)?
+    }
+
     /// How many transactions the journal has committed.
     #[must_use]
     pub fn commits(&self) -> u64 {
@@ -342,6 +409,10 @@ fn run(
     // books read one after another keep that order in history when one
     // transaction writes them together, the clock is coarse or it stepped back.
     let mut clock = catalog.latest_access()?.map_or(i64::MIN, |latest| latest.0);
+    // A file operation runs while the next ones wait their turn.
+    let mut busy = false;
+    let mut waiting: VecDeque<(Box<FileRequest>, FileReply)> = VecDeque::new();
+    let mut stopping = false;
     loop {
         // Reports past their deadline are written before more messages are
         // read, so a steady stream of reports cannot starve the ceiling.
@@ -421,9 +492,81 @@ fn run(
             Ok(Message::Flush(reply)) => {
                 let _ = reply.send(write_all(&mut catalog, &mut pending, shared, |_| true));
             }
+            Ok(Message::FileOperation(request, reply)) => {
+                if busy {
+                    waiting.push_back((request, reply));
+                } else {
+                    busy = start_file(&mut catalog, &mut pending, shared, *request, reply);
+                }
+            }
+            Ok(Message::FileDone(file)) => {
+                let FileDone {
+                    started,
+                    done,
+                    reply,
+                } = *file;
+                let answer = match done {
+                    Ok(done) => {
+                        // The work is done, so it is settled even when the
+                        // reports cannot be written: they stay waiting,
+                        // following what moved, and the failed write is
+                        // reported as any other is.
+                        let _ = write_all(&mut catalog, &mut pending, shared, |_| true);
+                        let settled = catalog.finish_file_operation(&started, done);
+                        if let Ok(FileOutcome { record, .. }) = &settled
+                            && let (FileOperationKind::Move | FileOperationKind::Rename, Some(to)) =
+                                (record.kind, &record.destination)
+                        {
+                            follow(&mut pending, &record.source, to);
+                        }
+                        settled.map_err(JournalError::from)
+                    }
+                    Err(_) => Err(JournalError::Interrupted),
+                };
+                let _ = reply.send(answer);
+                busy = false;
+                if stopping {
+                    return write_all(&mut catalog, &mut pending, shared, |_| true);
+                }
+                while !busy && let Some((request, reply)) = waiting.pop_front() {
+                    busy = start_file(&mut catalog, &mut pending, shared, *request, reply);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                return write_all(&mut catalog, &mut pending, shared, |_| true);
+                // An operation in flight is settled before the thread stops;
+                // the ones still waiting are not started.
+                if !busy {
+                    return write_all(&mut catalog, &mut pending, shared, |_| true);
+                }
+                stopping = true;
+                waiting.clear();
+            }
+        }
+    }
+}
+
+/// Moves the reports still waiting for books at or below `from`, which a
+/// move or rename carried to `to`, to the paths those books went to, as the
+/// books were relinked there. Where a report already waits at a new path,
+/// the newer of the two stays.
+fn follow(pending: &mut HashMap<PathBuf, Pending>, from: &Path, to: &Path) {
+    let moved: Vec<PathBuf> = pending
+        .keys()
+        .filter(|path| path.starts_with(from))
+        .cloned()
+        .collect();
+    for path in moved {
+        let waiting = pending.remove(&path).expect("listed above");
+        let below = path.strip_prefix(from).expect("selected below `from`");
+        match pending.entry(normalize(&to.join(below))) {
+            Entry::Occupied(mut there) => {
+                if there.get().at < waiting.at {
+                    there.insert(waiting);
+                }
+            }
+            Entry::Vacant(there) => {
+                there.insert(waiting);
             }
         }
     }
@@ -544,7 +687,46 @@ fn stored_memory(
     Ok(catalog.book(id)?.and_then(|book| book.memory))
 }
 
-fn now() -> Timestamp {
+/// Starts a file operation. The reports waiting are written first, so the
+/// memory of a book that moves follows it; the operation is then checked
+/// and journaled here, and its filesystem work runs on a thread of its own,
+/// which reports back over `request.back`. Returns whether it started.
+fn start_file(
+    catalog: &mut Catalog,
+    pending: &mut HashMap<PathBuf, Pending>,
+    shared: &Shared,
+    request: FileRequest,
+    reply: FileReply,
+) -> bool {
+    let started = write_all(catalog, pending, shared, |_| true)
+        .map_err(JournalError::from)
+        .and_then(|()| {
+            Ok(catalog.start_file_operation(&request.target, &request.operation, self::now())?)
+        });
+    let started = match started {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return false;
+        }
+    };
+    let FileRequest { trash, back, .. } = request;
+    thread::Builder::new()
+        .name("file-operation".into())
+        .spawn(move || {
+            // A panic leaves the row pending, as a crash would.
+            let done = panic::catch_unwind(AssertUnwindSafe(|| started.perform(trash.as_ref())));
+            let _ = back.send(Message::FileDone(Box::new(FileDone {
+                started,
+                done,
+                reply,
+            })));
+        })
+        .expect("the OS can start a thread");
+    true
+}
+
+pub(crate) fn now() -> Timestamp {
     let ticks = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() / 100);
@@ -553,6 +735,8 @@ fn now() -> Timestamp {
 
 #[cfg(test)]
 mod tests {
+    use lt_core::locator::{FileStamp, OccurrenceLocator, PageEvidence, PageSelector, RootLocator};
+
     use super::*;
 
     #[test]
@@ -575,5 +759,71 @@ mod tests {
             last: at(14),
         };
         assert_eq!(reading.due(&config), at(15));
+    }
+
+    fn waiting(at: i64) -> Pending {
+        let now = Instant::now();
+        let stamp = FileStamp {
+            id: None,
+            links: None,
+            size: 0,
+            modified: None,
+            changed: None,
+        };
+        Pending {
+            reading: Reading {
+                page: PageLocator {
+                    root: RootLocator {
+                        path: PathBuf::from("book.cbz"),
+                        stamp,
+                    },
+                    occurrence: OccurrenceLocator {
+                        selector: PageSelector::Loose,
+                        evidence: PageEvidence::File(stamp),
+                    },
+                },
+                entry_name: "001.jpg".into(),
+                half: None,
+                setting: BookSetting::default(),
+            },
+            window: Window {
+                first: now,
+                last: now,
+            },
+            at: Timestamp(at),
+        }
+    }
+
+    #[test]
+    fn reports_waiting_for_what_moved_follow_it_and_the_newer_report_stays() {
+        let mut pending = HashMap::from([
+            (PathBuf::from("/books/series"), waiting(2)),
+            (PathBuf::from("/books/series/vol1.zip"), waiting(5)),
+            (PathBuf::from("/books/series/vol2.zip"), waiting(3)),
+            (PathBuf::from("/shelf/series/vol2.zip"), waiting(9)),
+            (PathBuf::from("/shelf/series/vol3.zip"), waiting(1)),
+            (PathBuf::from("/books/series/vol3.zip"), waiting(4)),
+            (PathBuf::from("/books/series-two/x.zip"), waiting(6)),
+        ]);
+        follow(
+            &mut pending,
+            Path::new("/books/series"),
+            Path::new("/shelf/series"),
+        );
+        let mut left: Vec<_> = pending
+            .iter()
+            .map(|(path, waiting)| (path.to_str().unwrap(), waiting.at.0))
+            .collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            [
+                ("/books/series-two/x.zip", 6),
+                ("/shelf/series", 2),
+                ("/shelf/series/vol1.zip", 5),
+                ("/shelf/series/vol2.zip", 9),
+                ("/shelf/series/vol3.zip", 4),
+            ]
+        );
     }
 }

@@ -1170,7 +1170,7 @@ fn files_that_disagree_are_reported_and_resolved_as_neeview_would() {
     let quick = json!({ "Format": "NeeView.QuickAccess/46.3.0", "Items": [
         { "Name": "Twice", "Children": [] }, { "Name": "Twice", "Children": [{ "Name": "no path" }] }, { "Path": "relative\\place" }
     ]});
-    let playlist = json!({ "Format": "NeeView.Playlist/3.0.0", "Items": [{ "Path": "D:\\a.zip\\001.jpg" }, 7] });
+    let playlist = json!({ "Format": "NeeView.Playlist/3.0.0", "Items": [{ "Path": "D:\\a.zip\\001.jpg" }, { "Path": "" }] });
     let pagemark = json!({ "Format": "NeeView.Pagemark/38.0.0", "Nodes": { "Children": [{ "Path": "", "EntryName": "x" }] } });
     let profile = Profile::from_files([
         ("History.json".to_owned(), history.to_string().into_bytes()),
@@ -1354,7 +1354,14 @@ fn a_file_neeview_would_refuse_stops_the_import_and_names_the_file() {
             "QuicAccess.json",
             r#"{ "Format": "NeeView.Folders/46.3.0" }"#,
         ),
-        ("Playlists\\Default.nvpls", r#"{ "Items": [] }"#),
+        (
+            "Playlists\\Default.nvpls",
+            r#"{ "Format": null, "Items": [] }"#,
+        ),
+        (
+            "Playlists\\Default.nvpls",
+            r#"{ "Format": "NeeView.Playlist/2.x" }"#,
+        ),
         ("Pagemark.json", r#"{ "Format": "NeeView/38.0.0" }"#),
     ] {
         let error = dry_run(&profile_with(&[(file, text)]), schema(), &no_map(), None).unwrap_err();
@@ -1458,6 +1465,8 @@ fn malformed_tables_and_lists_are_reported_not_skipped() {
     let bookmark = json!({ "Format": "NeeView.Bookmark/46.3.0", "Nodes": { "Children": { "Path": "D:\\a.zip" } } });
     let folders = json!({ "Format": "NeeView.Folders/46.3.0", "Folders": [null] });
     let playlist = json!({ "Format": "NeeView.Playlist/2.0.1", "Items": {} });
+    let broken =
+        json!({ "Format": "NeeView.Playlist/2.0.1", "Items": [{ "Path": "D:\\a.zip" }, 7] });
     let profile = Profile::from_files([
         (
             "UserSetting.json".to_owned(),
@@ -1473,8 +1482,16 @@ fn malformed_tables_and_lists_are_reported_not_skipped() {
             "Playlists\\Default.nvpls".to_owned(),
             playlist.to_string().into_bytes(),
         ),
+        (
+            "Playlists\\Broken.nvpls".to_owned(),
+            broken.to_string().into_bytes(),
+        ),
     ]);
     let plan = dry_run(&profile, &mini_schema(), &no_map(), None).unwrap();
+    assert!(
+        plan.records.playlists.is_empty(),
+        "a playlist NeeView cannot read stages nothing"
+    );
     let found: Vec<_> = plan
         .report
         .unmapped
@@ -1500,6 +1517,13 @@ fn malformed_tables_and_lists_are_reported_not_skipped() {
             ("History.json", "Items[0]", object.clone()),
             ("Foldres.json", "Folders[0]", object),
             ("Bookmark.json", "Nodes.Children", list.clone()),
+            (
+                "Playlists/Broken.nvpls",
+                "Items[1]",
+                Why::WrongType {
+                    expected: "an object"
+                }
+            ),
             ("Playlists/Default.nvpls", "Items", list),
         ]
     );
@@ -1648,4 +1672,55 @@ fn the_slider_section_is_staged_and_read_as_native_slider_settings() {
         plan.settings.values["Slider.IsHidePageSliderInAutoHideMode"],
         json!(false)
     );
+}
+
+#[test]
+fn playlists_stage_as_neeview_and_the_catalog_read_them() {
+    let old = json!({ "Format": "NeeView.Playlist/2.0.0", "Items": [
+        { "Path": "\\\\Nas\\Comics\\a.zip\\001.jpg", "Name": "001.jpg" },
+        { "Invalid": true, "Path": "\\\\nas\\COMICS\\b.zip" },
+        { "Path": "\\\\Nas\\Comics\\c.zip", "Name": "the cover", "Invalid": true }
+    ]});
+    let unstamped = json!({ "Items": [{ "Path": "D:\\a.zip" }] });
+    let foreign = json!({ "Format": "NeeView.History/46.3.0", "Items": [{ "Path": "D:\\b.zip" }] });
+    let profile = Profile::from_files([
+        (
+            "Playlists\\Old.nvpls".to_owned(),
+            old.to_string().into_bytes(),
+        ),
+        (
+            "Playlists\\Unstamped.nvpls".to_owned(),
+            unstamped.to_string().into_bytes(),
+        ),
+        (
+            "Playlists\\Foreign.nvpls".to_owned(),
+            foreign.to_string().into_bytes(),
+        ),
+    ]);
+    let plan = dry_run(&profile, &mini_schema(), &no_map(), None).unwrap();
+
+    let old: Vec<_> = plan.records.playlists["Old.nvpls"]
+        .iter()
+        .map(|item| (item.name.as_deref(), item.unlinked))
+        .collect();
+    assert_eq!(
+        old,
+        [(None, false), (None, false), (Some("the cover"), true)],
+        "a respelt root clears Invalid, one as first spelt keeps it, and a name that is the \
+         file name is none"
+    );
+    assert_eq!(
+        plan.records.locations[&plan.records.playlists["Old.nvpls"][1].target].original,
+        r"\\Nas\Comics\b.zip",
+        "the root takes the spelling first met in the file"
+    );
+    assert_eq!(plan.records.playlists["Unstamped.nvpls"].len(), 1);
+    assert_eq!(plan.records.playlists["Foreign.nvpls"].len(), 1);
+    assert!(
+        plan.report
+            .notes
+            .iter()
+            .any(|note| note.starts_with("Playlists/Foreign.nvpls: format NeeView.History/46.3.0"))
+    );
+    assert_eq!(plan.report.counts["playlists"], 3);
 }

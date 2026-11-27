@@ -1,0 +1,108 @@
+name: Release gates
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_secs:
+        description: Soak duration in seconds
+        default: "20"
+        type: string
+      checkpoint_interval_secs:
+        description: Checkpoint interval in seconds, at most 120
+        default: "120"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-gates-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gates:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: target/debug/lt-app
+          - os: macos-latest
+            binary: target/debug/lt-app
+          - os: windows-latest
+            binary: target/debug/lt-app.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      BINARY: ${{ matrix.binary }}
+    steps:
+      - name: Free runner disk space
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install GPUI Kit build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev mesa-vulkan-drivers libvulkan1 \
+            libheif-dev libheif-plugin-libde265 libarchive-dev pkg-config libclang-dev ffmpeg \
+            libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev libmpv-dev libpulse-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build lt-app
+        run: cargo build --locked -p lt-app
+      - name: Plan channels, soak, and verify the portable package
+        env:
+          DURATION: ${{ inputs.duration_secs || '20' }}
+          CHECKPOINT: ${{ inputs.checkpoint_interval_secs || '120' }}
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            PY=python3
+          else
+            PY=python
+          fi
+          command=verify-portable
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            command=verify-linux
+          fi
+          "$PY" -m tools.release_gates plan --all > channel-plan.json
+          "$PY" -m tools.release_gates soak \
+            --trace soak.jsonl \
+            --duration-secs "$DURATION" \
+            --checkpoint-interval-secs "$CHECKPOINT" \
+            --sample-interval-secs 1 \
+            --harness-launch-ms 1
+          "$PY" -m tools.release_gates bench-gate \
+            --trace soak.jsonl \
+            --allow-self-baseline \
+            --allow-synthetic \
+            --json-out bench.json
+          "$PY" -m tools.release_gates "$command" \
+            --binary "$BINARY" \
+            --prefix "$RUNNER_TEMP/leafturn-prefix" \
+            --work "$RUNNER_TEMP/leafturn-work" \
+            --upgrader rust \
+            --offline auto \
+            --check-probe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: release-gates-${{ runner.os }}
+          path: |
+            channel-plan.json
+            soak.jsonl
+            soak.jsonl.checkpoint
+            bench.json
+            ${{ runner.temp }}/leafturn-work
+          if-no-files-found: warn

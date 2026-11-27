@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, HeadlessAppContext, NoopTextSystem};
 use lt_core::geom::Rect;
+use lt_raster::source::Pattern;
 use lt_ui::probe::{
     Probe, ProbeConfig, Scenario, Summary, churn_camera, drag_angle, fit, huge_page, pan_camera,
     seam_page, seam_reference, seam_scene, sixteen_mp_page,
@@ -195,8 +196,15 @@ fn every_scenario_draws_and_records_one_line_per_window_per_second() {
                 "{scenario} never finished an open"
             );
         }
+        assert!(
+            records
+                .iter()
+                .all(|r| r["retained_mib"].as_f64() >= r["cache_mib"].as_f64()),
+            "{scenario}: what the cache holds is retained"
+        );
         if scenario == "seams" {
             assert!(records[0]["seam_scene"].is_object());
+            assert_eq!(records[0]["seam_scene"]["pattern"], "checker1px");
             assert_eq!(
                 records[0]["seam_scene"], records[1]["seam_scene"],
                 "both windows draw one scene"
@@ -262,22 +270,47 @@ fn the_seam_scene_snaps_and_pads_its_reference_to_whole_tiles() {
         "the page has partial tiles"
     );
     for (zoom, level) in [(1.37, 0), (0.4, 1)] {
-        let scene = seam_scene(viewport, zoom, 0.15);
+        let scene = seam_scene(viewport, zoom, 0.15, Pattern::Checker2px);
         assert_eq!(scene.level, level);
         let m = scene.view.source_to_device;
         let span = 510.0 * page.level_scale(level) * m.a;
         assert!((span - span.round()).abs() < 1e-9 && (m.e - m.e.round()).abs() < 1e-9);
         assert!(scene.clip.min.x >= 0.0 && scene.clip.max.x <= 2560.0);
         assert!(scene.dest.min.x <= scene.clip.min.x && scene.dest.max.x >= scene.clip.max.x);
-        let reference = seam_reference(level);
+        let reference = seam_reference(level, Pattern::Checker2px);
         let dims = page.level(level);
         assert_eq!(
             (reference.width(), reference.height()),
             (dims.cols * 510, dims.rows * 510)
+        );
+        // Level pixels point-sample level-0 centres: at level 1 the 2 px
+        // checkerboard is a 1 px one, where the 1 px one is flat.
+        let row = |pattern| -> Vec<_> {
+            let reference = seam_reference(level, pattern);
+            (0..4).map(|x| reference.pixel(x, 0)).collect()
+        };
+        let alternates = |pixels: &[[u8; 4]]| pixels.windows(2).all(|pair| pair[0] != pair[1]);
+        assert!(
+            alternates(&row(Pattern::Checker2px)) == (level == 1),
+            "level {level}"
+        );
+        assert!(
+            alternates(&row(Pattern::Checker1px)) == (level == 0),
+            "level {level}"
         );
     }
     assert_eq!(
         ProbeConfig::parse(args("--scenario seams --zoom 1.25 --windows 2")).map(|c| c.scenario),
         Ok(Scenario::Seams { zoom: 1.25 })
     );
+    let level_one = ProbeConfig::parse(args("--scenario seams --zoom 0.4 --pattern checker2px"))
+        .expect("valid flags");
+    assert_eq!(level_one.seam_pattern, Pattern::Checker2px);
+    for bad in [
+        "--scenario seams --pattern scene",
+        "--scenario churn --pattern checker2px",
+        "--scenario churn --pattern checker1px",
+    ] {
+        assert!(ProbeConfig::parse(args(bad)).is_err(), "{bad} was accepted");
+    }
 }

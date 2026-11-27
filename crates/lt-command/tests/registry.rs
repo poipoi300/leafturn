@@ -163,6 +163,8 @@ fn neeview_command_names_resolve_or_have_an_explicit_disposition() {
                     _ => panic!("unexpected script event {stem}"),
                 };
                 assert_eq!(script.event, Some(expected));
+                assert_eq!(expected.stem(), stem);
+                assert!(ScriptEvent::ALL.contains(&expected));
                 assert_eq!(script.clone, None);
                 assert_eq!(
                     resolve_neeview(&format!("{name}:1")),
@@ -333,7 +335,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 57);
+    assert_eq!(published.len(), 59);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -356,6 +358,8 @@ fn reading_command_roster_uses_unique_typed_ids() {
         }),
         ..ReaderState::default()
     };
+    let mut available_facing = available.clone();
+    available_facing.book.as_mut().unwrap().settings.page_mode = PageMode::WidePage;
     let empty = ReaderState::default();
     let mut ids = BTreeSet::new();
     let mut aliases = BTreeSet::new();
@@ -380,7 +384,12 @@ fn reading_command_roster_uses_unique_typed_ids() {
             names
         );
 
-        assert_eq!(spec.enabled(&available), Ok(()), "{dotted}");
+        let state = if spec.availability == Availability::PageMode(PageMode::WidePage) {
+            &available_facing
+        } else {
+            &available
+        };
+        assert_eq!(spec.enabled(state), Ok(()), "{dotted}");
         assert_eq!(
             spec.enabled(&empty),
             match spec.availability {
@@ -397,7 +406,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
         );
         assert_eq!(spec.checked(&empty), None, "{dotted}");
         assert_eq!(
-            spec.checked(&available).is_some(),
+            spec.checked(state).is_some(),
             !matches!(
                 spec.checked_state,
                 Checked::None | Checked::Background | Checked::ReadOrder
@@ -485,7 +494,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 62);
+    assert_eq!(aliases.len(), 66);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -616,6 +625,9 @@ fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
             "SetBackgroundBlack" => Background(lt_command::Background::Black),
             "SetBackgroundWhite" => Background(lt_command::Background::White),
             "SetBackgroundAuto" => Background(lt_command::Background::Auto),
+            "SetBackgroundCheck" => Background(lt_command::Background::Check),
+            "SetBackgroundCheckDark" => Background(lt_command::Background::CheckDark),
+            "SetBackgroundCustom" => Background(lt_command::Background::Custom),
             "SetFullScreen" => Toggle(ToggleMode::On),
             "CancelFullScreen" => Toggle(ToggleMode::Off),
             _ => return None,
@@ -1028,4 +1040,116 @@ fn view_and_transform_keys_bind_the_same_commands_in_all_six_presets() {
     ] {
         assert!(!id.repeats_when_held(), "{id}");
     }
+}
+
+#[test]
+fn every_neeview_canvas_command_resolves_and_the_inspector_reports_its_state() {
+    use CommandId::*;
+    for (name, color) in [
+        ("SetBackgroundCheck", Background::Check),
+        ("SetBackgroundCheckDark", Background::CheckDark),
+        ("SetBackgroundCustom", Background::Custom),
+    ] {
+        let invocation = resolve_neeview(name)
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(invocation.id(), SetBackground);
+        assert_eq!(invocation.argument(), Some(Argument::Background(color)));
+        let state = ReaderState {
+            window: Some(WindowState {
+                background: Some(color),
+                ..WindowState::default()
+            }),
+            ..ReaderState::default()
+        };
+        assert_eq!(invocation.checked(&state), Some(true));
+        assert_eq!(invocation.enabled(&state), Ok(()));
+    }
+    let toggle = resolve_neeview("ToggleBackground")
+        .unwrap()
+        .invocation(None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(toggle.id(), ToggleBackground);
+    assert_eq!(toggle.argument(), None);
+    assert_eq!(ToggleBackground.spec().osd, OsdPolicy::WhenChromeHidden);
+    assert_eq!(ToggleBackground.as_str(), "view.background.toggle");
+
+    // The inspector is Leafturn's: no NeeView name and no default key.
+    let inspector = TokenInspector.spec();
+    assert_eq!(inspector.id.as_str(), "app.token-inspector");
+    assert!(inspector.legacy.is_empty());
+    assert!(inspector.preset_shortcuts(Preset::default()).is_empty());
+    let mut state = ReaderState {
+        window: Some(WindowState::default()),
+        ..ReaderState::default()
+    };
+    assert_eq!(inspector.checked(&state), Some(false));
+    state.window.as_mut().unwrap().token_inspector = true;
+    assert_eq!(inspector.checked(&state), Some(true));
+    assert_eq!(
+        inspector.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoWindow)
+    );
+}
+
+#[test]
+fn wide_and_divide_page_commands_require_their_page_mode() {
+    let book_state = |page_mode, wide_page, divide_page| ReaderState {
+        book: Some(BookState {
+            settings: lt_core::book_setting::BookSetting {
+                page_mode,
+                wide_page,
+                divide_page,
+                ..lt_core::book_setting::BookSetting::default()
+            },
+            ..BookState::default()
+        }),
+        ..ReaderState::default()
+    };
+    let divide = CommandId::ToggleDividePages.spec();
+    let wide = CommandId::ToggleWidePages.spec();
+    assert_eq!(
+        divide.availability,
+        Availability::PageMode(PageMode::SinglePage)
+    );
+    assert_eq!(
+        wide.availability,
+        Availability::PageMode(PageMode::WidePage)
+    );
+
+    let single = book_state(PageMode::SinglePage, true, false);
+    assert_eq!(divide.enabled(&single), Ok(()));
+    assert_eq!(divide.checked(&single), Some(false));
+    assert_eq!(
+        wide.enabled(&single),
+        Err(DisabledReason::RequiresFacingPages)
+    );
+    assert_eq!(wide.checked(&single), Some(true));
+
+    let facing = book_state(PageMode::WidePage, false, true);
+    assert_eq!(wide.enabled(&facing), Ok(()));
+    assert_eq!(wide.checked(&facing), Some(false));
+    assert_eq!(
+        divide.enabled(&facing),
+        Err(DisabledReason::RequiresSinglePage)
+    );
+    assert_eq!(divide.checked(&facing), Some(true));
+
+    let loading = ReaderState {
+        loading: true,
+        ..single
+    };
+    assert_eq!(divide.enabled(&loading), Err(DisabledReason::Loading));
+    assert_eq!(wide.enabled(&loading), Err(DisabledReason::Loading));
+    assert_eq!(
+        divide.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoBook)
+    );
+    assert_eq!(
+        wide.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoBook)
+    );
 }

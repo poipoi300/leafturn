@@ -76,6 +76,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         },
         film_strip: lt_settings::native::FilmStripSettings::default(),
         slider: lt_settings::native::SliderSettings::default(),
+        look: lt_settings::native::LookSettings::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -490,6 +491,8 @@ fn native_theme_type_keeps_the_neeview_default_and_spellings() {
 
     // Without a previous copy, a rejected value fails the load.
     fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    // A Windows path makes `LoadError` larger than the lint allows.
+    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let theme = |body: &str| {
         fs::write(
             &path,
@@ -637,6 +640,8 @@ fn native_film_strip_size_is_sparse_and_reads_the_retired_thumbnail_size() {
         assert_eq!(file.load().unwrap().settings(), &settings);
     }
 
+    // A Windows path makes `LoadError` larger than the lint allows.
+    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let load = |table: &str| {
         fs::write(
             &path,
@@ -841,6 +846,8 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
     }
 
     // An integer thickness loads like a float, at both ends of the range.
+    // A Windows path makes `LoadError` larger than the lint allows.
+    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let load = |table: &str| {
         fs::write(
             &path,
@@ -936,5 +943,34 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
             source: DecodeError::Validation(issues),
             ..
         })) if matches!(&issues[..], [SettingIssue::RetiredKey(path)] if path == "Slider.IsHidePageSliderInFullscreen")
+    ));
+}
+
+#[test]
+fn settings_text_is_the_file_without_the_file_system() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let settings = NativeSettings {
+        history: HistorySettings {
+            is_save_history: false,
+        },
+        ..NativeSettings::default()
+    };
+    SettingsFile::new(&path).save(&settings).unwrap();
+    let text = settings.to_toml().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(NativeSettings::from_toml(&text).unwrap(), settings);
+
+    assert!(matches!(
+        NativeSettings::from_toml("schema_version = 2\n"),
+        Err(DecodeError::Version(_))
+    ));
+    assert!(matches!(
+        NativeSettings::from_toml("schema_version ="),
+        Err(DecodeError::Syntax(_))
+    ));
+    assert!(matches!(
+        NativeSettings::from_toml(&format!("{VERSION}[Unknown]\n")),
+        Err(DecodeError::Validation(_))
     ));
 }

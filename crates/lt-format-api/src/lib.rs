@@ -4,6 +4,7 @@
 //! [`WIT`] is the contract; every type and function here mirrors it, and
 //! `tests/wit_mirror.rs` fails when they drift.
 
+mod document;
 mod frame;
 mod provider;
 mod reader;
@@ -13,6 +14,10 @@ pub mod transport;
 mod types;
 pub mod wire;
 
+pub use document::{
+    MAX_OUTLINE_DEPTH, MAX_OUTLINE_PAGE, MAX_OUTLINE_TITLE_BYTES, OutlineEntry, OutlinePage,
+    PageGeometry, PageView, clamp_title,
+};
 pub use frame::{ExpectedSize, Frame, FrameBuf, OutputContract};
 pub use provider::{
     ByteSource, FormatProvider, FrameSink, MAX_PROBE_HEAD, MAX_READ_BYTES, RegionChunks,
@@ -57,6 +62,14 @@ mod tests {
         assert!(!v(1, 2).loads_on(v(1, 1)));
         assert!(!v(2, 0).loads_on(v(1, 9)));
         assert!(!v(0, 9).loads_on(v(1, 9)));
+    }
+
+    #[test]
+    fn the_plugin_sdk_ships_this_wit() {
+        assert!(
+            include_str!("../../../sdk/wit/lt-format@1/format.wit") == WIT,
+            "sdk/wit is stale; run `cargo run -p xtask -- plugin sync-wit`"
+        );
     }
 
     #[test]

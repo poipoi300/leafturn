@@ -1,0 +1,9 @@
+# cargo-fuzz build output, crash and timeout reproducers, coverage reports.
+/target/
+/artifacts/
+/coverage/
+# CI copies the workspace lockfile here before building; see docs/fuzzing.md.
+/Cargo.lock
+# libFuzzer names the inputs it adds to a corpus by their SHA-1. Seeds worth
+# keeping are renamed, registered in tests/seeds and checked in.
+/corpus/*/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]

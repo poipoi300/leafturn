@@ -1,0 +1,12 @@
+// @name Hand the book over
+// @description Moves the open book, then opens the page in another program.
+
+if (nv.ShowDialog("Move", "Move this book?", 1)) {
+    var source = nv.Book.Path
+    nv.Command.NextBook.Execute()
+    nv.MoveFile(source, "D:\\Done\\")
+}
+system("mspaint.exe", `"${nv.Book.ViewPages[0].Path}"`)
+log("moved " + source)
+sleep(100)
+include("helpers.js")
