@@ -47,6 +47,7 @@ pub(super) enum Owner {
     Book,
     Palette,
     Window,
+    Inspector,
 }
 
 impl Owner {
@@ -59,10 +60,11 @@ impl Owner {
             NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView,
             PreviousEffectProfile, PreviousOnePage, PreviousPage, PreviousScrollPage, RefitView,
             ResetView, RotateLeft, RotateRight, SetBackground, SetEffectProfile, SetFacingPages,
-            SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName, ToggleDividePages,
-            ToggleEffects, ToggleEffectsPanel, ToggleFilmstrip, ToggleHideFilmstrip, ToggleHistory,
-            TogglePageList, TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder,
-            ToggleWidePages, ZoomIn, ZoomOut,
+            SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName, ToggleBackground,
+            ToggleDividePages, ToggleEffects, ToggleEffectsPanel, ToggleFilmstrip,
+            ToggleHideFilmstrip, ToggleHidePageSlider, ToggleHistory, TogglePageList,
+            TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder, ToggleWidePages,
+            TokenInspector, ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -82,10 +84,11 @@ impl Owner {
             | PreviousEffectProfile
             | SetEffectProfile
             | ToggleEffectsPanel => Self::Effects,
-            TogglePageSlider => Self::PageSlider,
+            TogglePageSlider | ToggleHidePageSlider => Self::PageSlider,
             ToggleFilmstrip | ToggleHideFilmstrip => Self::Filmstrip,
             JumpPage => Self::Jump,
-            SetBackground => Self::Background,
+            SetBackground | ToggleBackground => Self::Background,
+            TokenInspector => Self::Inspector,
             OpenSettings => Self::Settings,
             TogglePageMode | SetSinglePage | SetFacingPages | ToggleReadOrder | SetReadOrder
             | ToggleWidePages | ToggleDividePages => Self::Book,
@@ -284,6 +287,7 @@ impl ReaderView {
             Owner::Book => self.dispatch_book(command, window, cx),
             Owner::Palette => self.dispatch_palette(command, window, cx),
             Owner::Window => self.dispatch_window(command, window, cx),
+            Owner::Inspector => self.dispatch_token_inspector(command, window, cx),
         }
     }
 

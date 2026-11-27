@@ -25,6 +25,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 | `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
 | `EffectProfiles` | Effect profiles and their layers ([RFC 0178](0178-image-effects.md)) | `neeview-46.3-effect-profile-collection-config` |
+| `Look` | Density and look pack | `leafturn-1-look-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -83,9 +84,9 @@ are session choices and are never written. A `--theme`, `--theme-file` or
 `BackgroundType` takes NeeView 46.3's `Black` and `White` and Leafturn's
 `Themed`, which paints the theme's viewer colour. `Themed` is the default
 where upstream's is `Black`, so the table names a Leafturn baseline.
-NeeView's `Check`, `CheckDark` and `Custom` have no Leafturn canvas yet and
-fail validation. `view.background.set` and the settings window write the
-table. Safe mode paints the themed canvas for its session without writing it.
+[#170](https://github.com/poipoi300/leafturn/issues/170) accepts NeeView's
+`Check`, `CheckDark` and `Custom` as well. `view.background.set` and the
+settings window write the table. Safe mode paints the themed canvas for its session without writing it.
 
 [#94](https://github.com/poipoi300/leafturn/issues/94) accepts NeeView's
 `Auto` and adds three Leafturn keys to the same table, all optional, so
@@ -102,12 +103,24 @@ out whatever case wrote it. Any other text, a short or long hex string, or an
 alpha channel fails validation, and so does an intensity outside 0 to 1 or
 not a number.
 
-`Auto` follows NeeView 46.3: the colour is the top-left pixel of the first
+NeeView 46.3 takes the `Auto` colour from the top-left pixel of the first
 pixels decoded for the first page of the frame on screen
 (`MainViewViewModel.SelectedPage`, `PictureInfo.SetPixelInfo`,
-`BitmapSourceExtension.GetOneColor`), made opaque, and later decodes of that
-page never replace it. Leafturn then moves `AutoIntensity` of the way from the
-theme's canvas towards that colour. While the toolbar, the page list or the
+`BitmapSourceExtension.GetOneColor`), made opaque. One corner pixel is
+fragile on scans, so Leafturn reads a band just inside the outer edge of the
+frame instead, from the coarsest pyramid level of the first pixels each page
+arrives with. A single page gives all four sides. A facing pair gives the
+sides away from the spine, in the order the pages are shown, and a divided
+page leaves out its cut. The band skips the two outermost rings of a crop
+nine or more coarse-level pixels across, one ring of a crop five to eight
+across and none of a smaller one, so a thin scanner or crop edge does not
+decide the colour. Each pixel weighs by its alpha, and when any pixel is at
+least half opaque, fainter ones count for nothing. The colours fall into a
+histogram of 16 levels per channel. The colour is the per-channel weighted
+median of the densest neighbourhood of bins, and ties go to the first bin.
+A frame whose border is wholly transparent keeps the theme's canvas. As in
+NeeView, later decodes never replace the colour. Leafturn then moves `AutoIntensity` of the
+way from the theme's canvas towards that colour. While the toolbar, the page list or the
 loading icon drawn on the canvas would fall below their WCAG minimums (4.5:1
 for text, 3:1 for indicators), it pulls the colour back along the same line to
 the furthest one that keeps them. The colour reaches the screen once the page
@@ -123,8 +136,10 @@ for `BlackColor` and light ones for `WhiteColor`.
 
 `BlackColor` and `WhiteColor` are distinct from NeeView's
 `Background.CustomBackground.Color`, which colours its `Custom` canvas along
-with a brush type and an image file, and defaults to light grey. Leafturn has
-no `Custom` canvas yet, so `CustomBackground` remains an unknown key.
+with a brush type and an image file, and defaults to light grey.
+[RFC 170](0170-canvases-look-packs-and-token-inspector.md) reads it as the
+nested `Background.CustomBackground` table, and adds the optional `Look`
+table.
 
 [#89](https://github.com/poipoi300/leafturn/issues/89) adds the optional `Book`
 table, which also keeps version 1 files readable. `PageEndAction` takes NeeView
@@ -189,9 +204,13 @@ baselines are NeeView 46.3's `SliderConfig` initialisers:
 | `IsSyncPageMode` | boolean | `false` | Whether a drag moves in whole spreads while two pages show |
 | `MouseWheelAction` | `MovePage`, `CommandDependent` | `MovePage` | What the wheel does over the slider |
 | `IsSliderLinkedFilmStrip` | boolean | `true` | Whether, while the filmstrip is shown, a drag moves only the strip and the page changes when the pointer is let go |
+| `IsHidePageSlider` | boolean | `false` | Whether the slider lies over the page and shows only when asked for |
+| `IsHidePageSliderInAutoHideMode` | boolean | `true` | Whether it does so while the window is in auto-hide mode |
+| `Opacity` | float, 0 to 1 | `1.0` | The opacity of the slider's background while it lies over the page |
 
 The spellings are case-sensitive. A `Thickness` outside 15 to 50 or not a
-number fails validation, where NeeView's setter clamps it. A `Slider` table
+number fails validation, where NeeView's setter clamps it. So does an
+`Opacity` outside 0 to 1. A `Slider` table
 written by the reader holds only the keys that differ, so a file that names
 nothing but its source reads as the defaults.
 
@@ -232,15 +251,41 @@ an edit at once:
   Without the filmstrip, or with the key off, each position asks for its page
   at once, as before. The keyboard always moves at once.
 
-Four upstream keys have no native setting. Each is unknown to the native
-schema, so a file that names one fails validation, and the importer stages the
-value under its NeeView path without applying it:
+[#164](https://github.com/poipoi300/leafturn/issues/164) adds the three
+overlay keys, as NeeView's `MainWindowModel.CanHidePageSlider` and
+`MainWindow.UpdatePageSliderLayout` use them:
+
+- An enabled slider hides when `IsHidePageSlider` is on, or when
+  `IsHidePageSliderInAutoHideMode` is on and the window is in auto-hide mode.
+  It then leaves the dock below the page, so the page takes its height back,
+  and lies over the page on the bottom edge's auto-hide layer with its
+  background at `Opacity`. Otherwise it docks, opaque, as before.
+- The overlaid slider shows while the pointer is within the bottom edge's hit
+  margin or over the slider or the filmstrip above it, while a drag holds it,
+  and while the track or the filmstrip has the keyboard, so `F6` brings it
+  up. It hides once none of these holds for the hide delay, which a key
+  press starts again. The edge is the reader's own bottom edge, wherever the
+  reader sits in its window. The timing is `AutoHideConfig`'s, ported in
+  `lt_layout::reveal`.
+- The filmstrip follows an overlaid slider onto the layer, as
+  `UpdateFilmStripLayout` has it, shows with it and has its `Opacity`. Both
+  take clicks and the wheel from the page under them.
+- The window is in auto-hide mode while it is fullscreen, which is NeeView's
+  default `Window.IsAutoHideInFullScreen`. A host that keeps a layout for each
+  window state ([RFC 0164](0164-layout-files.md)) says so instead.
+- `panel.page-slider.hide-toggle` flips and saves `IsHidePageSlider`. While
+  the slider hides, `panel.page-slider.toggle` enables it and shows, hides or
+  flips it once, as `SetPageSliderVisible` does, instead of turning it off.
+
+The importer takes the three keys as written, with `Opacity` clamped to 0 to 1
+and rounded to five places.
+
+One upstream key has no native setting. It is unknown to the native schema,
+so a file that names it fails validation, and the importer stages the value
+under its NeeView path without applying it:
 
 | Key | Why |
 | --- | --- |
-| `IsHidePageSlider` | Backs `cmd.ToggleHidePageSlider`, the auto-hiding slider that lies over the page and shows when the pointer reaches the bottom edge. Tracked in [#164](https://github.com/poipoi300/leafturn/issues/164) |
-| `IsHidePageSliderInAutoHideMode` | Hides the slider when the window enters NeeView's auto-hide mode (`cfg.AutoHide.*`). Tracked in [#164](https://github.com/poipoi300/leafturn/issues/164) |
-| `Opacity` | NeeView applies it to the background of chrome that lies over the page, not to a docked slider. Tracked with overlay chrome in [#164](https://github.com/poipoi300/leafturn/issues/164) |
 | `IsVisiblePlaylistMark` | Draws the playlist's marks along the track. Tracked with playlists in [#165](https://github.com/poipoi300/leafturn/issues/165) |
 
 The retired `IsHidePageSliderInFullscreen` is a retired key in

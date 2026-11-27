@@ -88,18 +88,15 @@ pub fn classic_layout(monitor: MonitorId) -> Layout {
         size,
         open: true,
     };
-    let reader = Reader {
-        center: tabs(&["viewer"]),
-        docks: BTreeMap::from([
-            (
-                DockSide::Left,
-                dock(tabs(&["bookshelf", "page-list"]), 260.0),
-            ),
-            (DockSide::Right, dock(tabs(&["settings"]), 300.0)),
-            (DockSide::Bottom, dock(tabs(&["info"]), 120.0)),
-        ]),
-        edges: BTreeMap::new(),
-    };
+    let mut reader = Reader::new(tabs(&["viewer"]));
+    reader.docks = BTreeMap::from([
+        (
+            DockSide::Left,
+            dock(tabs(&["bookshelf", "page-list"]), 260.0),
+        ),
+        (DockSide::Right, dock(tabs(&["settings"]), 300.0)),
+        (DockSide::Bottom, dock(tabs(&["info"]), 120.0)),
+    ]);
     Layout {
         windows: vec![WindowLayout {
             id: WindowId::new("main").expect("valid id"),
@@ -334,12 +331,7 @@ impl Probe {
         state: WindowState,
         cx: &mut Context<Self>,
     ) {
-        for panel in reader
-            .center
-            .panels()
-            .into_iter()
-            .chain(reader.docks.values().flat_map(|d| d.tree.panels()))
-        {
+        for panel in reader.panels() {
             self.panel_entity(panel, cx);
         }
         let (events, pool, edges) = (self.events.clone(), self.pool.clone(), reader.edges.clone());
@@ -461,7 +453,7 @@ impl Probe {
         };
         let first = |tree: Option<&DockTree>| tree.and_then(active_panel);
         let candidates = [
-            ("content", first(Some(&live.center))),
+            ("content", first(live.center.as_ref())),
             (
                 "dock.left",
                 first(live.docks.get(&DockSide::Left).map(|dock| &dock.tree)),
@@ -554,9 +546,7 @@ impl Probe {
         self.floats += 1;
         let window_id = WindowId::new(format!("float-{}", self.floats)).expect("valid id");
         let source = self.layout.windows.iter().find_map(|w| match &w.content {
-            WindowContent::Reader(r)
-                if r.center.contains(panel) || r.docks.values().any(|d| d.tree.contains(panel)) =>
-            {
+            WindowContent::Reader(r) if r.region_of(panel).is_some() => {
                 Some((w.id.clone(), w.placement.clone()))
             }
             _ => None,
@@ -676,9 +666,7 @@ impl Probe {
         self.layout
             .window(window)
             .is_some_and(|w| match &w.content {
-                WindowContent::Reader(r) => {
-                    r.center.contains(panel) || r.docks.values().any(|d| d.tree.contains(panel))
-                }
+                WindowContent::Reader(r) => r.region_of(panel).is_some(),
                 WindowContent::Panel(f) => &f.panel == panel,
             })
     }
@@ -687,7 +675,7 @@ impl Probe {
     fn moved_panel(&self, float: &OpenWindow, cx: &App) -> Option<Entity<ProbePanel>> {
         let state = float.area.read(cx).dump(cx);
         let reader = reader_from_state(&state).ok()?;
-        let panel = reader.center.panels().into_iter().next()?.clone();
+        let panel = reader.panels().into_iter().next()?.clone();
         self.pool.get(&panel).cloned()
     }
 
@@ -715,7 +703,7 @@ impl Probe {
                     }
                 }
                 (WindowContent::Panel(floating), WindowView::Float(_), Ok(live)) => {
-                    if live.center.panels() != [&floating.panel] || !live.docks.is_empty() {
+                    if live.panels() != [&floating.panel] || !live.docks.is_empty() {
                         mismatches.push(format!("{name}: does not host exactly its panel"));
                     }
                 }
@@ -965,11 +953,7 @@ impl Probe {
             return;
         }
         let tabs = |names: &[&str]| DockTree::tabs(names.iter().map(|name| id(name)));
-        let reader = Reader {
-            center: tabs(&["compare"]),
-            docks: BTreeMap::new(),
-            edges: BTreeMap::new(),
-        };
+        let reader = Reader::new(tabs(&["compare"]));
         let monitor = first_monitor(cx);
         self.layout.windows.push(WindowLayout {
             id: window_id.clone(),
@@ -1024,9 +1008,11 @@ pub fn apply_reader(
     window: &mut Window,
     cx: &mut App,
 ) {
-    match layout_from_tree(&reader.center, pool, cx) {
-        Ok(layout) => area.update(cx, |area, cx| area.set_center(layout, window, cx)),
-        Err(error) => eprintln!("cannot build the centre: {error}"),
+    if let Some(center) = &reader.center {
+        match layout_from_tree(center, pool, cx) {
+            Ok(layout) => area.update(cx, |area, cx| area.set_center(layout, window, cx)),
+            Err(error) => eprintln!("cannot build the centre: {error}"),
+        }
     }
     for (side, dock) in &reader.docks {
         match layout_from_tree(&dock.tree, pool, cx) {
@@ -1445,7 +1431,12 @@ mod tests {
             .map(|window| match &window.content {
                 WindowContent::Reader(reader) => (
                     window.id.clone(),
-                    reader.center.panels().into_iter().cloned().collect(),
+                    reader
+                        .center
+                        .iter()
+                        .flat_map(DockTree::panels)
+                        .cloned()
+                        .collect(),
                     reader
                         .docks
                         .iter()
@@ -1508,7 +1499,7 @@ mod tests {
             probe.update(cx, |probe, cx| {
                 probe.verify_consistency("clean", cx);
                 if let WindowContent::Reader(reader) = &mut probe.layout.windows[0].content {
-                    reader.center = DockTree::tabs([id("compare")]);
+                    reader.center = Some(DockTree::tabs([id("compare")]));
                 }
                 probe.verify_consistency("dock", cx);
                 probe.layout.windows[0].id = window_id("renamed");

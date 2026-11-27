@@ -11,9 +11,11 @@
 #[cfg(target_os = "linux")]
 mod confine;
 #[cfg(target_os = "linux")]
+mod coverage;
+#[cfg(target_os = "linux")]
 mod serve;
 
 #[cfg(target_os = "linux")]
-pub use confine::confine;
+pub use confine::{Allowances, confine, confine_with};
 #[cfg(target_os = "linux")]
 pub use serve::{handshake, run, serve};

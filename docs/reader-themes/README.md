@@ -19,8 +19,8 @@ the light theme.
 ![Light reader theme](light.png)
 
 A third reader starts in Dark with a `--settings` file that selects the Auto
-canvas (`Background.BackgroundType = "Auto"`). The page's top-left pixel is
-its paper colour, `#FFEDCA`. At the default intensity the canvas would take
+canvas (`Background.BackgroundType = "Auto"`). The page's margin is its
+paper colour, `#FFEDCA`. At the default intensity the canvas would take
 it whole, but the Dark ink drawn on the canvas, such as the small loading
 icon, would then fall below 3:1, so the clamp stops at `#8C8575`, the paper
 hue at the darkest tone that still reads.

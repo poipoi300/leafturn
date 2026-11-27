@@ -14,18 +14,27 @@ gstreamer = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-audio", "dep:g
 mpv = ["dep:libmpv2-sys"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ffmpeg-next = { version = "9.1.0", optional = true }
+# No libavdevice: the worker reads through its own IO and the LGPL build in
+# packaging/ffmpeg leaves devices out.
+ffmpeg-next = { version = "9.1.0", optional = true, default-features = false, features = ["codec", "filter", "format", "software-resampling", "software-scaling"] }
 gstreamer = { version = "0.25.4", optional = true }
 gstreamer-app = { version = "0.25.2", optional = true }
 gstreamer-audio = { version = "0.25.4", optional = true }
 gstreamer-video = { version = "0.25.4", optional = true }
 libc = "0.2.191"
 libmpv2-sys = { version = "4.0.1", optional = true }
+lt-codec-worker = { path = "../lt-codec-worker", version = "0.1.0" }
 lt-format-api = { path = "../../crates/lt-format-api", version = "0.1.0" }
 lt-source.workspace = true
 
 [lints]
 workspace = true
+
+# The lt:format worker that opens videos as pages; it needs FFmpeg.
+[[bin]]
+name = "lt-media-format"
+path = "src/bin/lt-media-format.rs"
+required-features = ["ffmpeg"]
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2.191"

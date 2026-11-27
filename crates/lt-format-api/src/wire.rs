@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::document::{OutlinePage, PageGeometry, PageView};
 use crate::types::{
     DecodeRequest, Description, FrameShape, ListPage, ProbeResult, ProviderError, ProviderInfo,
 };
@@ -24,7 +25,7 @@ pub const WORKER_FD: i32 = 3;
 pub const WORKER_FD_ENV: &str = "LT_WORKER_FD";
 
 /// Bumped on any incompatible message change.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Bytes before the payload.
 pub const HEADER_BYTES: usize = 6;
@@ -70,6 +71,30 @@ pub enum HostMessage {
         session: u32,
         /// The request.
         request: DecodeRequest,
+    },
+    /// `session.page_geometry` (RFC 0160).
+    PageGeometry {
+        /// Target session.
+        session: u32,
+        /// Page index.
+        index: u32,
+    },
+    /// `session.decode_view`; the worker answers with sink calls, then
+    /// [`WorkerMessage::Decoded`].
+    DecodeView {
+        /// Target session.
+        session: u32,
+        /// The page window to render.
+        view: PageView,
+    },
+    /// `session.outline`.
+    Outline {
+        /// Target session.
+        session: u32,
+        /// Outline cursor.
+        cursor: u64,
+        /// Maximum entries.
+        limit: u32,
     },
     /// `session.list`.
     List {
@@ -144,6 +169,10 @@ pub enum WorkerMessage {
     Decoded(Result<(), ProviderError>),
     /// Reply to [`HostMessage::List`].
     Listed(Result<ListPage, ProviderError>),
+    /// Reply to [`HostMessage::PageGeometry`].
+    Geometry(Result<PageGeometry, ProviderError>),
+    /// Reply to [`HostMessage::Outline`].
+    Outlined(Result<OutlinePage, ProviderError>),
     /// Reply to [`HostMessage::ReadMember`], naming the byte count in the arena.
     MemberRead(Result<u32, ProviderError>),
 }
@@ -253,6 +282,41 @@ mod tests {
         round_trip(&HostMessage::SinkReply(Err(ProviderError::OutputRejected(
             "bad".into(),
         ))));
+        round_trip(&HostMessage::PageGeometry {
+            session: 2,
+            index: 9,
+        });
+        round_trip(&HostMessage::DecodeView {
+            session: 2,
+            view: PageView {
+                index: 1,
+                edge: 8192,
+                window: crate::types::Region {
+                    x: 1,
+                    y: 2,
+                    width: 3,
+                    height: 4,
+                },
+            },
+        });
+        round_trip(&HostMessage::Outline {
+            session: 2,
+            cursor: 5,
+            limit: 6,
+        });
+        round_trip(&WorkerMessage::Geometry(Ok(PageGeometry {
+            width: 1,
+            height: 2,
+            max_edge: 3,
+        })));
+        round_trip(&WorkerMessage::Outlined(Ok(OutlinePage {
+            entries: vec![crate::OutlineEntry {
+                title: "Chapter".into(),
+                depth: 1,
+                page: Some(4),
+            }],
+            next: Some(8),
+        })));
         round_trip(&WorkerMessage::Reserve(FrameShape {
             width: 512,
             height: 512,

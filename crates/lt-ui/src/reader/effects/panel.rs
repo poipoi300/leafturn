@@ -13,7 +13,7 @@ use super::{
     Change, Control, Field, ReaderView, color, color_name, fields, format_number, kind_label,
     kinds, number, palette, points,
 };
-use crate::reader::{TOOLBAR_HEIGHT, page_list::RowColors, theme::alpha};
+use crate::reader::{page_list::RowColors, theme::alpha};
 
 /// The panel's width.
 pub(in crate::reader) const WIDTH: f32 = 312.0;
@@ -128,7 +128,7 @@ impl ReaderView {
                 .aria_label("Effects")
                 .on_key_down(cx.listener(Self::effects_key))
                 .absolute()
-                .top(px(TOOLBAR_HEIGHT))
+                .top(px(self.appearance.metrics().toolbar))
                 .right(px(right))
                 .bottom_0()
                 .w(px(WIDTH))

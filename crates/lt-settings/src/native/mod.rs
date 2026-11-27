@@ -13,7 +13,9 @@ use lt_core::{
     slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction},
     view_transform::TransformPreferences,
 };
-use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
+use std::path::PathBuf;
+
+use lt_theme::{BackgroundMode, CanvasColors, Density, OptIn, ThemeType};
 
 pub use schema::{DecodeError, EncodeError, SettingIssue};
 pub use store::{LoadError, LoadOutcome, SaveError, SettingsFile, UnreadableSettings};
@@ -36,8 +38,8 @@ pub struct NativeSettings {
     pub theme: ThemeType,
     /// The canvas behind the pages.
     pub background: BackgroundMode,
-    /// The colours of the Black and White canvases, and how strongly Auto
-    /// follows the page.
+    /// The colours of the Black, White and Custom canvases, and how strongly
+    /// Auto follows the page.
     pub canvas: CanvasColors,
     /// `Performance.IsLoadingPageVisible`: whether a page with nothing to
     /// show gets a placeholder. Upstream's default is on.
@@ -54,6 +56,21 @@ pub struct NativeSettings {
     /// `EffectProfileId` selects the one whose effects show, and the
     /// Effects panel edits that profile in place.
     pub effect_profiles: EffectProfiles,
+    /// How dense the chrome is, and the look pack the reader wears.
+    pub look: LookSettings,
+}
+
+/// Leafturn's `Look` table: the density preset and the look pack.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LookSettings {
+    /// `Look.Density`: how large the chrome and its pointer targets are.
+    pub density: Density,
+    /// `Look.Pack`: the look pack folder, if any.
+    pub pack: Option<PathBuf>,
+    /// `Look.ApplyLayout` and `Look.ApplyKeymap`: what of the pack's
+    /// behaviour the reader may use. Both are off until the user turns them
+    /// on.
+    pub opt_in: OptIn,
 }
 
 /// NeeView's `Config.Slider`, narrowed to what the reader honours.
@@ -77,6 +94,17 @@ pub struct SliderSettings {
     /// `Slider.IsSliderLinkedFilmStrip`: while the filmstrip is shown, a drag
     /// moves only the strip and the page changes when the pointer is let go.
     pub is_linked_film_strip: bool,
+    /// `Slider.IsHidePageSlider`: the slider lies over the page and shows
+    /// only while the pointer is at the bottom edge. The reader's
+    /// `panel.page-slider.hide-toggle` changes and saves it.
+    pub is_hide_page_slider: bool,
+    /// `Slider.IsHidePageSliderInAutoHideMode`: the slider lies over the page
+    /// in the same way while the window is in auto-hide mode, which a
+    /// fullscreen window is by default.
+    pub is_hide_page_slider_in_auto_hide_mode: bool,
+    /// `Slider.Opacity`: the opacity of the slider's background while it lies
+    /// over the page, from 0 to 1. A docked slider is always opaque.
+    pub opacity: f64,
 }
 
 impl Default for SliderSettings {
@@ -90,6 +118,9 @@ impl Default for SliderSettings {
             is_sync_page_mode: false,
             mouse_wheel_action: SliderMouseWheelAction::default(),
             is_linked_film_strip: true,
+            is_hide_page_slider: false,
+            is_hide_page_slider_in_auto_hide_mode: true,
+            opacity: 1.0,
         }
     }
 }
@@ -143,11 +174,32 @@ impl Default for NativeSettings {
             film_strip: FilmStripSettings::default(),
             slider: SliderSettings::default(),
             effect_profiles: EffectProfiles::default(),
+            look: LookSettings::default(),
         }
     }
 }
 
 impl NativeSettings {
+    /// Reads a `settings.toml` document the way [`SettingsFile::load`] reads
+    /// each file it opens, without touching the file system.
+    ///
+    /// # Errors
+    ///
+    /// Returns the syntax, schema version or validation failure.
+    pub fn from_toml(text: &str) -> Result<Self, DecodeError> {
+        schema::decode(text)
+    }
+
+    /// The sparse, versioned document [`SettingsFile::save`] writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the value that could not be read back, or the serializer's
+    /// failure.
+    pub fn to_toml(&self) -> Result<String, EncodeError> {
+        schema::encode(self)
+    }
+
     /// Resolves settings for a normal book open before ordering and layout.
     ///
     /// Supply the settings remembered for the target book, if any. A book

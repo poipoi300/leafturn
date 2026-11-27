@@ -1,0 +1,3 @@
+# Seeds are exact bytes: no line-ending conversion on any checkout.
+corpus/** -text
+dict/*.dict text eol=lf

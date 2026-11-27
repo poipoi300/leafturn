@@ -81,6 +81,8 @@ pub struct WindowState {
     pub page_list_visible: bool,
     /// The page slider is shown.
     pub slider_visible: bool,
+    /// The page slider is configured to hide (`Slider.IsHidePageSlider`).
+    pub slider_hidden: bool,
     /// The recent-books view is shown.
     pub history_visible: bool,
     /// The filmstrip is enabled in the layout.
@@ -93,6 +95,8 @@ pub struct WindowState {
     pub effects_enabled: bool,
     /// The Effects panel is shown.
     pub effects_panel_visible: bool,
+    /// The live token inspector is open.
+    pub token_inspector: bool,
 }
 
 /// State needed to query command presentation, supplied by the reader.
@@ -140,6 +144,12 @@ pub enum DisabledReason {
     NoFilmstrip,
     /// No effect profile has the requested id.
     NoEffectProfile,
+    /// The window's page slider is not enabled.
+    NoSlider,
+    /// The command applies only in single-page mode.
+    RequiresSinglePage,
+    /// The command applies only in facing-page mode.
+    RequiresFacingPages,
 }
 
 /// Requirement for a registered command to run.
@@ -154,8 +164,15 @@ pub enum Availability {
     /// The window's filmstrip must be enabled, as NeeView's
     /// `ToggleHideFilmStrip` asks before it runs.
     Filmstrip,
+    /// The window's page slider must be enabled, as NeeView's
+    /// `ToggleHidePageSlider` asks before it runs.
+    Slider,
     /// A book must be open and ready.
     Book,
+    /// A book must be open and in this page mode, as NeeView's
+    /// `CanPageModeSubSetting` and `CanPageSizeSubSetting` ask for divide
+    /// and wide-page settings.
+    PageMode(PageMode),
     /// A book must be ready with pages.
     Pages,
     /// The requested page must be in the current order.
@@ -204,6 +221,10 @@ impl Availability {
                     if state.effect_profiles.contains(&id));
                 return known.then_some(()).ok_or(Reason::NoEffectProfile);
             }
+            Self::Slider => {
+                let window = state.window.ok_or(Reason::NoWindow)?;
+                return window.slider_visible.then_some(()).ok_or(Reason::NoSlider);
+            }
             Self::Fullscreen => {
                 let window = state.window.ok_or(Reason::NoWindow)?;
                 return match argument {
@@ -241,6 +262,15 @@ impl Availability {
                 return Err(Reason::FolderGrantDenied);
             }
             Self::Book => return Ok(()),
+            Self::PageMode(required) => {
+                if book.settings.page_mode == required {
+                    return Ok(());
+                }
+                return Err(match required {
+                    PageMode::SinglePage => Reason::RequiresSinglePage,
+                    PageMode::WidePage => Reason::RequiresFacingPages,
+                });
+            }
             Self::Sibling(direction) => {
                 let exists = match direction {
                     BookDirection::Previous => book.has_previous_book,
@@ -315,12 +345,16 @@ pub enum Checked {
     Filmstrip,
     /// Filmstrip is configured to hide.
     HideFilmstrip,
+    /// Page slider is configured to hide.
+    HidePageSlider,
     /// Canvas color matches the argument supplied to the action.
     Background,
     /// The current profile's effects show.
     Effects,
     /// The Effects panel is visible.
     EffectsPanel,
+    /// The token inspector is open.
+    TokenInspector,
 }
 
 impl Checked {
@@ -353,6 +387,7 @@ impl Checked {
             Self::History => window?.history_visible,
             Self::Filmstrip => window?.filmstrip_visible,
             Self::HideFilmstrip => window?.filmstrip_hidden,
+            Self::HidePageSlider => window?.slider_hidden,
             Self::Background => {
                 let Some(Argument::Background(color)) = argument else {
                     return None;
@@ -361,6 +396,7 @@ impl Checked {
             }
             Self::Effects => window?.effects_enabled,
             Self::EffectsPanel => window?.effects_panel_visible,
+            Self::TokenInspector => window?.token_inspector,
         })
     }
 }

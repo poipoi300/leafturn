@@ -1,0 +1,172 @@
+name: GPUI Kit canary
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      kit_ref:
+        description: GPUI Kit git ref
+        default: main
+        type: string
+      include_gpui_fast:
+        description: Also run the gpui-fast canary leg
+        default: true
+        type: boolean
+      fast_ref:
+        description: Recorded on the summary. The fast leg does not patch this ref.
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kit-canary-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Choose canary legs
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INCLUDE_FAST: ${{ inputs.include_gpui_fast }}
+        run: |
+          set -euo pipefail
+          json=$(python3 -m tools.release_gates canary-matrix)
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+
+  canary:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      KIT_REF: ${{ inputs.kit_ref || 'main' }}
+      FAST_REF: ${{ inputs.fast_ref || 'main' }}
+      FAST: ${{ matrix.fast }}
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install GPUI Kit build dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev mesa-vulkan-drivers libvulkan1 \
+            libheif-dev libheif-plugin-libde265 libarchive-dev pkg-config libclang-dev ffmpeg \
+            libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev libmpv-dev libpulse-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Patch GPUI Kit without changing the branch pins
+        id: apply
+        run: |
+          set -euo pipefail
+          python3 -m tools.release_gates canary-apply \
+            --workspace "$GITHUB_WORKSPACE" \
+            --state "$RUNNER_TEMP/canary-state" \
+            --kit-ref "$KIT_REF" \
+            --fast "$FAST" \
+            --fast-ref "$FAST_REF"
+      - name: Require Kit's git source and the fast crates
+        id: resolve
+        if: success()
+        run: |
+          set +e
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          meta=$?
+          if [ "$meta" -ne 0 ]; then
+            echo "code=1" >> "$GITHUB_OUTPUT"
+          else
+            python3 -m tools.release_gates canary-verify \
+              --metadata "$RUNNER_TEMP/metadata.json" \
+              --kit-ref "$KIT_REF" \
+              --fast "$FAST" \
+              --fast-ref "$FAST_REF"
+            echo "code=$?" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check the workspace against the canary
+        id: check
+        if: success()
+        run: |
+          set +e
+          cargo check --workspace --all-targets
+          echo "code=$?" >> "$GITHUB_OUTPUT"
+      - name: Headless lt-ui and lt-app smoke
+        id: smoke
+        if: steps.check.outputs.code == '0'
+        run: |
+          set +e
+          cargo test -p lt-app --test startup --test media_probe --test render_probe
+          app=$?
+          cargo test -p lt-ui --test page_headless --test probe_headless --test media_probe_headless
+          ui=$?
+          if [ "$app" -ne 0 ] || [ "$ui" -ne 0 ]; then
+            echo "code=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=0" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore the pinned manifests
+        id: restore
+        if: always()
+        run: |
+          set +e
+          python3 -m tools.release_gates canary-restore --state "$RUNNER_TEMP/canary-state"
+          echo "code=$?" >> "$GITHUB_OUTPUT"
+      - name: Write the compatibility summary
+        id: summary
+        if: always()
+        env:
+          CHECK_CODE: ${{ steps.check.outputs.code }}
+          SMOKE_CODE: ${{ steps.smoke.outputs.code }}
+          RESTORED_CODE: ${{ steps.restore.outputs.code }}
+          RESOLVED_CODE: ${{ steps.resolve.outputs.code }}
+        run: |
+          set -euo pipefail
+          restored=false
+          if [ "${RESTORED_CODE:-1}" = "0" ]; then
+            restored=true
+          fi
+          resolved=false
+          if [ "${RESOLVED_CODE:-1}" = "0" ]; then
+            resolved=true
+          fi
+          python3 -m tools.release_gates canary-summary \
+            --kit-ref "$KIT_REF" \
+            --fast "$FAST" \
+            --fast-ref "$FAST_REF" \
+            --check-exit "${CHECK_CODE:-1}" \
+            --smoke-exit "${SMOKE_CODE:-1}" \
+            --restored "$restored" \
+            --resolved "$resolved" \
+            --output canary-summary.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: kit-canary-${{ matrix.id }}
+          path: canary-summary.json
+          if-no-files-found: error
+      - name: Fail the leg when the canary is incompatible
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 -c 'import json, pathlib, sys; report = json.loads(pathlib.Path("canary-summary.json").read_text()); sys.exit(0 if report["compatible"] else 1)'

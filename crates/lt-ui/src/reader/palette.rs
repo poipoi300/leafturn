@@ -34,13 +34,12 @@ use lt_theme::{BackgroundMode, ColorToken};
 
 use self::search::{Ask, Field, Hit};
 use super::{
-    ReaderView, TOOLBAR_HEIGHT, composition,
+    ReaderView, composition,
     page_list::RowColors,
     theme::{alpha, paint},
 };
 
 const WIDTH: f32 = 600.0;
-const ROW_HEIGHT: f32 = 36.0;
 /// Rows the list shows before it scrolls.
 const VISIBLE_ROWS: usize = 10;
 /// Width of the keyboard cursor's outline. Every row reserves it.
@@ -104,6 +103,9 @@ impl Unavailable {
                 DisabledReason::AlreadyInFullscreenState => "Already that way",
                 DisabledReason::NoFilmstrip => "The filmstrip is hidden",
                 DisabledReason::NoEffectProfile => "No effect profile has that id",
+                DisabledReason::NoSlider => "The page slider is hidden",
+                DisabledReason::RequiresSinglePage => "Only in single-page mode",
+                DisabledReason::RequiresFacingPages => "Only in facing-page mode",
             },
             Self::NotHere => "Not available here",
             Self::NotYet => "Not available yet",
@@ -130,10 +132,11 @@ pub struct PaletteRow {
 }
 
 impl PaletteRow {
-    /// The title, with an ellipsis when the command asks for a value.
+    /// The title in the interface language, with an ellipsis when the
+    /// command asks for a value.
     #[must_use]
     pub fn title(&self) -> String {
-        let title = self.id.spec().title;
+        let title = crate::i18n::command_title(self.id.spec());
         if self.asks {
             format!("{title}…")
         } else {
@@ -189,6 +192,9 @@ struct Session {
     refusal: Option<String>,
     prompt: Option<Prompt>,
     state: ReaderState,
+    /// [`lt_i18n::generation`] when the rows were ranked, so a language
+    /// switch ranks them again by the new names.
+    generation: u64,
 }
 
 /// The palette's field, its subscription and the open session, if any.
@@ -253,6 +259,9 @@ const fn background(mode: BackgroundMode) -> Background {
         BackgroundMode::Black => Background::Black,
         BackgroundMode::White => Background::White,
         BackgroundMode::Auto => Background::Auto,
+        BackgroundMode::Check => Background::Check,
+        BackgroundMode::CheckDark => Background::CheckDark,
+        BackgroundMode::Custom => Background::Custom,
     }
 }
 
@@ -322,6 +331,18 @@ impl ReaderView {
                 .map(|choice| choice.label),
             prompt.error.as_deref(),
         ))
+    }
+
+    /// The open palette's heading in the interface language: the title of
+    /// the command being given a value, else the palette's own.
+    #[must_use]
+    pub fn palette_heading(&self) -> Option<&'static str> {
+        let session = self.palette.session.as_ref()?;
+        let id = session
+            .prompt
+            .as_ref()
+            .map_or(CommandId::CommandPalette, |prompt| prompt.id);
+        Some(crate::i18n::command_title(id.spec()))
     }
 
     /// Why the last command chosen from the list did not run.
@@ -440,6 +461,7 @@ impl ReaderView {
             refusal: None,
             prompt: None,
             state,
+            generation: lt_i18n::generation(),
         });
         self.refresh_rows(cx);
         cx.notify();
@@ -531,6 +553,19 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// Ranks an open palette's rows again when the interface language or
+    /// direction changed since they were ranked, since the names did.
+    pub(super) fn relabel_palette(&mut self, cx: &App) {
+        if self
+            .palette
+            .session
+            .as_ref()
+            .is_some_and(|session| session.generation != lt_i18n::generation())
+        {
+            self.refresh_rows(cx);
+        }
+    }
+
     /// Ranks the commands for the session's query and states each one.
     fn refresh_rows(&mut self, cx: &App) {
         let keymap = self.input.keymap();
@@ -561,6 +596,7 @@ impl ReaderView {
             })
             .collect();
         let session = self.palette.session.as_mut().expect("checked above");
+        session.generation = lt_i18n::generation();
         session.rows = rows;
         session.cursor = 0;
         session.refusal = None;
@@ -688,7 +724,8 @@ impl ReaderView {
         };
         let spec = row.id.spec();
         if let Err(reason) = row.availability {
-            session.refusal = Some(format!("{} — {}", spec.title, reason.text()));
+            let title = crate::i18n::command_title(spec);
+            session.refusal = Some(format!("{title} — {}", reason.text()));
             cx.notify();
             return;
         }
@@ -706,7 +743,8 @@ impl ReaderView {
             .as_ref()
             .map_or(0, |book| book.page_count);
         let Some(ask) = Ask::new(kind, count) else {
-            session.refusal = Some(format!("{} — {}", spec.title, Unavailable::NotHere.text()));
+            let title = crate::i18n::command_title(spec);
+            session.refusal = Some(format!("{title} — {}", Unavailable::NotHere.text()));
             cx.notify();
             return;
         };
@@ -900,13 +938,15 @@ impl ReaderView {
         // The canvas choice is for pages, not chrome.
         let surface = paint(theme.osd_background(BackgroundMode::Themed));
         let colors = RowColors::new(theme);
+        let metrics = self.appearance.metrics();
+        let row = metrics.palette_row;
         let field = self.palette.field();
         let focused = field.read(cx).focus_handle(cx).is_focused(window);
         let reader = cx.entity().downgrade();
-        let (heading, list, detail, alert) = match &session.prompt {
+        let heading = self.palette_heading()?;
+        let (list, detail, alert) = match &session.prompt {
             Some(prompt) => (
-                prompt.id.spec().title,
-                choice_list(prompt, &session.state, reader, ink, colors).into_any_element(),
+                choice_list(prompt, &session.state, reader, ink, (colors, row)).into_any_element(),
                 prompt
                     .error
                     .clone()
@@ -914,8 +954,8 @@ impl ReaderView {
                 prompt.error.is_some(),
             ),
             None => (
-                "Command palette",
-                command_list(session, &self.palette.scroll, reader, ink, colors).into_any_element(),
+                command_list(session, &self.palette.scroll, reader, ink, (colors, row))
+                    .into_any_element(),
                 session
                     .refusal
                     .clone()
@@ -932,7 +972,7 @@ impl ReaderView {
                 .flex()
                 .justify_center()
                 .items_start()
-                .pt(px(TOOLBAR_HEIGHT + 16.0))
+                .pt(px(metrics.toolbar + 16.0))
                 .px_4()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1044,7 +1084,7 @@ fn command_list(
     scroll: &UniformListScrollHandle,
     reader: WeakEntity<ReaderView>,
     ink: Hsla,
-    colors: RowColors,
+    (colors, height): (RowColors, f32),
 ) -> impl IntoElement {
     let rows = session.rows.clone();
     let count = rows.len();
@@ -1053,14 +1093,20 @@ fn command_list(
     let list = uniform_list("command-palette-rows", count, move |range, _, _| {
         range
             .map(|index| {
-                let row = command_row(&rows[index], index, count, index == cursor, ink, colors);
+                let row = command_row(
+                    &rows[index],
+                    (index, count),
+                    index == cursor,
+                    ink,
+                    (colors, height),
+                );
                 activated(row, &reader, ReaderView::click_row, index)
             })
             .collect()
     })
     .track_scroll(scroll)
     .w_full()
-    .h(px(ROW_HEIGHT) * shown as f32);
+    .h(px(height) * shown as f32);
     div()
         .id("command-palette-list")
         .role(Role::ListBox)
@@ -1073,7 +1119,7 @@ fn choice_list(
     state: &ReaderState,
     reader: WeakEntity<ReaderView>,
     ink: Hsla,
-    colors: RowColors,
+    (colors, height): (RowColors, f32),
 ) -> impl IntoElement {
     let spec = prompt.id.spec();
     let choices = prompt.ask.choices();
@@ -1081,7 +1127,7 @@ fn choice_list(
     div()
         .id("command-palette-choices")
         .role(Role::ListBox)
-        .aria_label(spec.title)
+        .aria_label(crate::i18n::command_title(spec))
         .flex()
         .flex_col()
         .children(choices.iter().enumerate().map(|(index, choice)| {
@@ -1094,7 +1140,7 @@ fn choice_list(
             let mut row = row_frame(
                 ElementId::NamedInteger("command-palette-choice".into(), index as u64),
                 selected,
-                colors,
+                (colors, height),
             )
             .aria_label(if checked == Some(true) {
                 format!("{label}, current")
@@ -1192,14 +1238,16 @@ const fn toggled(checked: Option<bool>) -> Toggled {
 fn row_frame(
     id: ElementId,
     selected: bool,
-    colors: RowColors,
+    (colors, height): (RowColors, f32),
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let row = div()
+    // The checkmark leads and the shortcuts trail, mirrored for a
+    // right-to-left interface.
+    let row = crate::i18n::mirror_row(div())
         .id(id)
         .role(Role::ListBoxOption)
         .cursor(CursorStyle::PointingHand)
         .relative()
-        .h(px(ROW_HEIGHT))
+        .h(px(height))
         .w_full()
         .px_2()
         .gap_2()
@@ -1236,18 +1284,17 @@ fn check_mark(checked: Option<bool>, ink: Hsla) -> impl IntoElement {
 
 fn command_row(
     row: &PaletteRow,
-    index: usize,
-    count: usize,
+    (index, count): (usize, usize),
     selected: bool,
     ink: Hsla,
-    colors: RowColors,
+    rows: (RowColors, f32),
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let muted = ink.opacity(alpha::MUTED_TEXT);
     let available = row.availability.is_ok();
     let mut frame = row_frame(
         ElementId::NamedInteger("command-palette-row".into(), row.id as u64),
         selected,
-        colors,
+        rows,
     )
     .aria_label(row.spoken())
     .aria_position_in_set(index + 1)
@@ -1259,7 +1306,7 @@ fn command_row(
     if !row.bindings.is_empty() {
         frame = frame.aria_keyshortcuts(row.shortcuts());
     }
-    let mut title = div().flex_1().min_w_0().flex().gap_2().child(
+    let mut title = crate::i18n::mirror_row(div().flex_1().min_w_0().flex().gap_2()).child(
         div()
             .min_w_0()
             .truncate()

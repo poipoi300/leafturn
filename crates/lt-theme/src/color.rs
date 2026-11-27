@@ -119,15 +119,19 @@ pub(crate) fn parse(input: &str) -> Option<[u8; 4]> {
     parts.next().is_none().then_some(from)
 }
 
-/// Source-over onto an opaque sRGB surface.
-pub(crate) fn over(source: [u8; 4], base: [u8; 4]) -> [u8; 4] {
+/// `source` composited over an opaque sRGB `base`, as the reader paints
+/// translucent tokens over their surface.
+#[must_use]
+pub fn over(source: [u8; 4], base: [u8; 4]) -> [u8; 4] {
     let s = unpack(source);
     let b = unpack(base);
     let blend = |s_channel, b_channel| s_channel * s.a + b_channel * (1.0 - s.a);
     Color::new(blend(s.r, b.r), blend(s.g, b.g), blend(s.b, b.b), 1.0).to_rgba8()
 }
 
-pub(crate) fn contrast(a: [u8; 4], b: [u8; 4]) -> f32 {
+/// The WCAG 2 contrast ratio of two opaque sRGB colours, from 1 to 21.
+#[must_use]
+pub fn contrast(a: [u8; 4], b: [u8; 4]) -> f32 {
     let luminance = |rgba| {
         let [r, g, b, _] = unpack(rgba).to_linear_rgba();
         0.2126 * r + 0.7152 * g + 0.0722 * b
@@ -135,4 +139,14 @@ pub(crate) fn contrast(a: [u8; 4], b: [u8; 4]) -> f32 {
     let a = luminance(a);
     let b = luminance(b);
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `#RRGGBB` for an opaque colour, `#RRGGBBAA` otherwise.
+#[must_use]
+pub fn hex([r, g, b, a]: [u8; 4]) -> String {
+    if a == 255 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+    }
 }

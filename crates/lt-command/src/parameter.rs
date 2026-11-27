@@ -25,6 +25,12 @@ pub enum Background {
     White,
     /// A colour taken from the page on screen.
     Auto,
+    /// A light checkerboard, which shows where a page is transparent.
+    Check,
+    /// A dark checkerboard.
+    CheckDark,
+    /// The configured custom colour or image.
+    Custom,
 }
 
 /// A scroll-then-turn command's settings.

@@ -169,7 +169,8 @@ const ZOOM_IN: &str = "=,Plus,Shift+=";
 const ZOOM_OUT: &str = "Minus,_,Shift+Minus";
 
 use Availability::{
-    Always, Book, Close, Filmstrip, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Turn, Window,
+    Always, Book, Close, Filmstrip, Fullscreen, Jump, Pages, Parent, Reload, Sibling, Slider, Turn,
+    Window,
 };
 
 roster! {
@@ -270,13 +271,13 @@ roster! {
         parameters: ParameterSchema::Required(ArgumentKind::ReadOrder),
         checked_state: Checked::ReadOrder,
         osd: OsdPolicy::WhenChromeHidden;
-    ToggleWidePages => "page.wide.toggle", "Toggle wide pages", Book, &[
+    ToggleWidePages => "page.wide.toggle", "Toggle wide pages", Availability::PageMode(PageMode::WidePage), &[
         nv!("ToggleIsSupportedWidePage", show_message: true, parameter_type: Some("Toggle")),
     ],
         parameters: TOGGLE,
         checked_state: Checked::WidePage,
         osd: OsdPolicy::WhenChromeHidden;
-    ToggleDividePages => "page.divide.toggle", "Toggle divided pages", Book, &[
+    ToggleDividePages => "page.divide.toggle", "Toggle divided pages", Availability::PageMode(PageMode::SinglePage), &[
         nv!("ToggleIsSupportedDividePage", show_message: true, parameter_type: Some("Toggle")),
     ],
         parameters: TOGGLE,
@@ -404,6 +405,10 @@ roster! {
     ],
         parameters: TOGGLE,
         checked_state: Checked::Slider;
+    ToggleHidePageSlider => "panel.page-slider.hide-toggle", "Toggle page slider auto-hide", Slider, &[
+        nv!("ToggleHidePageSlider"),
+    ],
+        checked_state: Checked::HidePageSlider;
     ToggleHistory => "panel.history.toggle", "Toggle recent books", Window, &[
         nv!("ToggleVisibleHistoryList", shortcut: "H", parameter_type: Some("Toggle")),
     ],
@@ -423,10 +428,19 @@ roster! {
         nv!("SetBackgroundBlack", show_message: true, argument: Some(Argument::Background(Background::Black))),
         nv!("SetBackgroundWhite", show_message: true, argument: Some(Argument::Background(Background::White))),
         nv!("SetBackgroundAuto", show_message: true, argument: Some(Argument::Background(Background::Auto))),
+        nv!("SetBackgroundCheck", show_message: true, argument: Some(Argument::Background(Background::Check))),
+        nv!("SetBackgroundCheckDark", show_message: true, argument: Some(Argument::Background(Background::CheckDark))),
+        nv!("SetBackgroundCustom", show_message: true, argument: Some(Argument::Background(Background::Custom))),
     ],
         parameters: ParameterSchema::Required(ArgumentKind::Background),
         checked_state: Checked::Background,
         osd: OsdPolicy::WhenChromeHidden;
+    ToggleBackground => "view.background.toggle", "Next canvas background", Window, &[
+        nv!("ToggleBackground", show_message: true),
+    ],
+        osd: OsdPolicy::WhenChromeHidden;
+    TokenInspector => "app.token-inspector", "Toggle token inspector", Window, &[],
+        checked_state: Checked::TokenInspector;
     ToggleEffects => "effect.toggle", "Toggle effects", Window, &[
         nv!("ToggleEffect", shortcut: "Ctrl+E", show_message: true, parameter_type: Some("Toggle")),
     ],

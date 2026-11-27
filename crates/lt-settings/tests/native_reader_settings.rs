@@ -77,6 +77,7 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         film_strip: lt_settings::native::FilmStripSettings::default(),
         slider: lt_settings::native::SliderSettings::default(),
         effect_profiles: lt_core::effect::EffectProfiles::default(),
+        look: lt_settings::native::LookSettings::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -491,6 +492,8 @@ fn native_theme_type_keeps_the_neeview_default_and_spellings() {
 
     // Without a previous copy, a rejected value fails the load.
     fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    // A Windows path makes `LoadError` larger than the lint allows.
+    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let theme = |body: &str| {
         fs::write(
             &path,
@@ -638,6 +641,8 @@ fn native_film_strip_size_is_sparse_and_reads_the_retired_thumbnail_size() {
         assert_eq!(file.load().unwrap().settings(), &settings);
     }
 
+    // A Windows path makes `LoadError` larger than the lint allows.
+    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let load = |table: &str| {
         fs::write(
             &path,
@@ -725,6 +730,9 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         is_sync_page_mode: false,
         mouse_wheel_action: SliderMouseWheelAction::MovePage,
         is_linked_film_strip: true,
+        is_hide_page_slider: false,
+        is_hide_page_slider_in_auto_hide_mode: true,
+        opacity: 1.0,
     };
     assert_eq!(file.load().unwrap().settings().slider, defaults);
     assert_eq!(SliderSettings::default(), defaults);
@@ -751,7 +759,7 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         edit(&mut slider);
         slider
     };
-    let cases: [(SliderSettings, &str, Value); 7] = [
+    let cases: [(SliderSettings, &str, Value); 10] = [
         (
             changed(|s| s.is_enabled = false),
             "IsEnabled",
@@ -787,6 +795,17 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
             "IsSliderLinkedFilmStrip",
             Value::Boolean(false),
         ),
+        (
+            changed(|s| s.is_hide_page_slider = true),
+            "IsHidePageSlider",
+            Value::Boolean(true),
+        ),
+        (
+            changed(|s| s.is_hide_page_slider_in_auto_hide_mode = false),
+            "IsHidePageSliderInAutoHideMode",
+            Value::Boolean(false),
+        ),
+        (changed(|s| s.opacity = 0.5), "Opacity", Value::Float(0.5)),
     ];
     for (slider, key, written) in cases {
         let settings = NativeSettings {
@@ -828,6 +847,8 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
     }
 
     // An integer thickness loads like a float, at both ends of the range.
+    // A Windows path makes `LoadError` larger than the lint allows.
+    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let load = |table: &str| {
         fs::write(
             &path,
@@ -838,6 +859,9 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
     };
     assert_eq!(load("Thickness = 15\n").unwrap().thickness, 15.0);
     assert_eq!(load("Thickness = 50.0\n").unwrap().thickness, 50.0);
+    // So does an integer opacity, at both ends of its range.
+    assert_eq!(load("Opacity = 0\n").unwrap().opacity, 0.0);
+    assert_eq!(load("Opacity = 1\n").unwrap().opacity, 1.0);
 
     // Without the previous copy, a file that fails to load reports why.
     fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
@@ -855,6 +879,19 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         };
         assert!(
             matches!(&issues[..], [SettingIssue::InvalidValue { table: "Slider", reason }] if reason.contains("between 15 and 50")),
+            "{table:?}: {issues:?}"
+        );
+    }
+    for table in ["Opacity = -0.1\n", "Opacity = 1.01\n", "Opacity = nan\n"] {
+        let Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) = load(table)
+        else {
+            panic!("{table:?} loaded");
+        };
+        assert!(
+            matches!(&issues[..], [SettingIssue::InvalidValue { table: "Slider", reason }] if reason.contains("between 0 and 1")),
             "{table:?}: {issues:?}"
         );
     }
@@ -883,31 +920,58 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         ..NativeSettings::default()
     };
     assert!(file.save(&invalid).is_err());
+    let translucent = NativeSettings {
+        slider: SliderSettings {
+            opacity: 1.5,
+            ..defaults
+        },
+        ..NativeSettings::default()
+    };
+    assert!(file.save(&translucent).is_err());
 
-    // Keys without a native behaviour are unknown, and the retired alias is
+    // The key without a native behaviour is unknown, and the retired alias is
     // reported as retired.
-    for key in [
-        "IsHidePageSlider",
-        "IsHidePageSliderInAutoHideMode",
-        "Opacity",
-        "IsVisiblePlaylistMark",
-    ] {
-        assert!(
-            matches!(
-                load(&format!("{key} = true\n")),
-                Err(LoadError::Primary(UnreadableSettings::Decode {
-                    source: DecodeError::Validation(issues),
-                    ..
-                })) if matches!(&issues[..], [SettingIssue::UnknownKey(path)] if *path == format!("Slider.{key}"))
-            ),
-            "{key}"
-        );
-    }
+    assert!(matches!(
+        load("IsVisiblePlaylistMark = true\n"),
+        Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) if matches!(&issues[..], [SettingIssue::UnknownKey(path)] if path == "Slider.IsVisiblePlaylistMark")
+    ));
     assert!(matches!(
         load("IsHidePageSliderInFullscreen = true\n"),
         Err(LoadError::Primary(UnreadableSettings::Decode {
             source: DecodeError::Validation(issues),
             ..
         })) if matches!(&issues[..], [SettingIssue::RetiredKey(path)] if path == "Slider.IsHidePageSliderInFullscreen")
+    ));
+}
+
+#[test]
+fn settings_text_is_the_file_without_the_file_system() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let settings = NativeSettings {
+        history: HistorySettings {
+            is_save_history: false,
+        },
+        ..NativeSettings::default()
+    };
+    SettingsFile::new(&path).save(&settings).unwrap();
+    let text = settings.to_toml().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(NativeSettings::from_toml(&text).unwrap(), settings);
+
+    assert!(matches!(
+        NativeSettings::from_toml("schema_version = 2\n"),
+        Err(DecodeError::Version(_))
+    ));
+    assert!(matches!(
+        NativeSettings::from_toml("schema_version ="),
+        Err(DecodeError::Syntax(_))
+    ));
+    assert!(matches!(
+        NativeSettings::from_toml(&format!("{VERSION}[Unknown]\n")),
+        Err(DecodeError::Validation(_))
     ));
 }

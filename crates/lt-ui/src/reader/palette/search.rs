@@ -9,7 +9,8 @@ use lt_core::book_setting::ReadOrder;
 /// Which of a command's names a query matched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
-    /// The English title.
+    /// The title, in the interface language or in English, or NeeView's
+    /// English display name.
     Title,
     /// The dotted ID.
     Id,
@@ -30,8 +31,13 @@ pub(super) struct Hit {
 
 /// The commands `query` finds among `commands`, best first.
 ///
-/// A query matches a name when its letters occur there in order, ignoring
-/// case, spaces and punctuation, or when each of its words does. An exact name
+/// A command's names are its title in the interface language and in
+/// English, NeeView's English display name, its dotted ID, its NeeView
+/// command names, and NeeView's display names, in English and the interface
+/// language, for the commands that fix one of its arguments ("Full screen
+/// OFF" is `CancelFullScreen`). A query in either language, or a NeeView
+/// user's habit, finds it. A query matches a name when its letters occur there in order,
+/// ignoring case, spaces and punctuation, or when each of its words does. An exact name
 /// beats a prefix, a prefix beats a run inside a word, and that beats letters
 /// spread across the name, where word starts and runs count for more. Ties
 /// keep the commands in roster order, so a ranking never depends on anything
@@ -60,9 +66,21 @@ pub(super) fn search<'a>(
                     },
                 ));
             }
-            let fields = [(Field::Title, spec.title), (Field::Id, spec.id.as_str())]
-                .into_iter()
-                .chain(spec.aliases().map(|alias| (Field::Alias(alias), alias)));
+            let fields = [
+                (Field::Title, crate::i18n::command_title(spec)),
+                (Field::Title, spec.title),
+                (
+                    Field::Title,
+                    crate::i18n::neeview_title(spec).unwrap_or_default(),
+                ),
+                (Field::Id, spec.id.as_str()),
+            ]
+            .into_iter()
+            .chain(spec.aliases().map(|alias| (Field::Alias(alias), alias)))
+            .chain(
+                crate::i18n::neeview_fixed_names(spec)
+                    .map(|(alias, display)| (Field::Alias(alias), display)),
+            );
             let mut best: Option<Hit> = None;
             for (field, name) in fields {
                 if let Some(score) = name_score(&terms, name)
@@ -232,6 +250,18 @@ const BACKGROUNDS: &[Choice] = &[
     Choice {
         label: "Auto",
         argument: Argument::Background(Background::Auto),
+    },
+    Choice {
+        label: "Checkerboard",
+        argument: Argument::Background(Background::Check),
+    },
+    Choice {
+        label: "Dark checkerboard",
+        argument: Argument::Background(Background::CheckDark),
+    },
+    Choice {
+        label: "Custom",
+        argument: Argument::Background(Background::Custom),
     },
 ];
 

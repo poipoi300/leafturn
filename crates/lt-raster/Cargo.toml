@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-image = { workspace = true, features = ["jpeg"] }
+image = { workspace = true, features = ["jpeg", "png", "webp"] }
 # Portable sinf, cosf and exp, so every platform renders effects alike.
 libm = "0.2.16"
 lt-core.workspace = true

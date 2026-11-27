@@ -415,3 +415,178 @@ fn native_member_reads_fill_the_arena_only_within_the_agreed_budget() {
     assert_eq!(&bytes, b"Leafturn generated fixture\n");
     assert!(host.finish().is_ok());
 }
+
+/// A two-page document with an outline, for the document extension calls.
+struct Pages {
+    info: lt_format_api::ProviderInfo,
+}
+
+impl Pages {
+    fn new() -> Self {
+        Self {
+            info: lt_format_api::ProviderInfo {
+                id: "test.pages".into(),
+                version: "1".into(),
+                media: vec![lt_format_api::MediaClass::Document],
+                extensions: Vec::new(),
+            },
+        }
+    }
+}
+
+struct PagesSession;
+
+impl FormatProvider for Pages {
+    fn info(&self) -> &lt_format_api::ProviderInfo {
+        &self.info
+    }
+
+    fn probe(&mut self, _: &[u8], _: Option<&str>) -> Result<ProbeResult, ProviderError> {
+        Ok(ProbeResult::NOT_MINE)
+    }
+
+    fn open(&mut self, _: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+        Ok(Box::new(PagesSession))
+    }
+}
+
+impl Session for PagesSession {
+    fn describe(&mut self) -> Result<lt_format_api::Description, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    fn decode(&mut self, _: &DecodeRequest, _: &mut dyn FrameSink) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    fn page_geometry(&mut self, index: u32) -> Result<lt_format_api::PageGeometry, ProviderError> {
+        if index > 1 {
+            return Err(ProviderError::OutputRejected("no such page".into()));
+        }
+        Ok(lt_format_api::PageGeometry {
+            width: 4,
+            height: 2,
+            max_edge: 64,
+        })
+    }
+
+    fn decode_view(
+        &mut self,
+        view: &lt_format_api::PageView,
+        sink: &mut dyn FrameSink,
+    ) -> Result<(), ProviderError> {
+        sink.reserve(FrameShape {
+            width: view.window.width,
+            height: view.window.height,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Opaque,
+        })?;
+        sink.write_rows(
+            0,
+            &vec![9; (view.window.width * view.window.height * 4) as usize],
+        )?;
+        sink.commit()
+    }
+
+    fn outline(
+        &mut self,
+        cursor: u64,
+        limit: u32,
+    ) -> Result<lt_format_api::OutlinePage, ProviderError> {
+        let entries = (cursor..2)
+            .take(limit as usize)
+            .map(|n| lt_format_api::OutlineEntry {
+                title: format!("bookmark {n}"),
+                depth: 0,
+                page: Some(u32::try_from(n).unwrap()),
+            })
+            .collect::<Vec<_>>();
+        let end = cursor + entries.len() as u64;
+        let next = (end < 2).then_some(end);
+        Ok(lt_format_api::OutlinePage { entries, next })
+    }
+}
+
+#[test]
+fn document_calls_round_trip_and_a_view_lands_in_the_arena() {
+    let host = Host::start_provider(1 << 20, Pages::new());
+    host.open(3, Mode::Tile);
+    assert_eq!(
+        host.ask(&HostMessage::PageGeometry {
+            session: 3,
+            index: 1
+        }),
+        WorkerMessage::Geometry(Ok(lt_format_api::PageGeometry {
+            width: 4,
+            height: 2,
+            max_edge: 64
+        }))
+    );
+    assert!(matches!(
+        host.ask(&HostMessage::PageGeometry {
+            session: 3,
+            index: 2
+        }),
+        WorkerMessage::Geometry(Err(ProviderError::OutputRejected(_)))
+    ));
+    let WorkerMessage::Outlined(Ok(first)) = host.ask(&HostMessage::Outline {
+        session: 3,
+        cursor: 0,
+        limit: 1,
+    }) else {
+        panic!("outline failed")
+    };
+    assert_eq!((first.entries.len(), first.next), (1, Some(1)));
+    let WorkerMessage::Outlined(Ok(rest)) = host.ask(&HostMessage::Outline {
+        session: 3,
+        cursor: 1,
+        limit: 8,
+    }) else {
+        panic!("outline failed")
+    };
+    assert_eq!(
+        (rest.entries[0].title.as_str(), rest.next),
+        ("bookmark 1", None)
+    );
+    let view = lt_format_api::PageView {
+        index: 0,
+        edge: 16,
+        window: lt_format_api::Region {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        },
+    };
+    let WorkerMessage::Reserve(shape) = host.ask(&HostMessage::DecodeView { session: 3, view })
+    else {
+        panic!("expected a reservation")
+    };
+    assert_eq!((shape.width, shape.height), (2, 2));
+    assert!(matches!(
+        host.ask(&HostMessage::SinkReply(Ok(()))),
+        WorkerMessage::WriteRows {
+            first_row: 0,
+            bytes: 16
+        }
+    ));
+    assert_eq!(
+        host.ask(&HostMessage::SinkReply(Ok(()))),
+        WorkerMessage::Commit
+    );
+    assert_eq!(
+        host.ask(&HostMessage::SinkReply(Ok(()))),
+        WorkerMessage::Decoded(Ok(()))
+    );
+    let mut pixels = [0; 16];
+    host.arena.read_at(&mut pixels, 0).unwrap();
+    assert_eq!(pixels, [9; 16]);
+    assert_eq!(
+        host.ask(&HostMessage::PageGeometry {
+            session: 99,
+            index: 0
+        }),
+        WorkerMessage::Geometry(Err(ProviderError::SessionExpired))
+    );
+    host.finish().unwrap();
+}
