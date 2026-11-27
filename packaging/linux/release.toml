@@ -109,10 +109,6 @@ reason = "GPU rendering through Vulkan"
 arg = "--socket=pulseaudio"
 reason = "Sound for animated and media pages"
 
-[[flatpak.permissions]]
-arg = "--share=network"
-reason = "Each `flatpak run` gets its own network namespace, so a second launch can reach the running reader's loopback hand-off socket only with the host network. Dropped once the hand-off moves to a socket under $XDG_RUNTIME_DIR/app/<app id>"
-
 # What the reader opens, which the desktop entry and the AppStream metadata
 # advertise. `still` extensions are the image providers' own lists, and `zip`
 # extensions are the ZIP book defaults, so a new format cannot be missed here.
