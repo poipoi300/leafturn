@@ -68,7 +68,7 @@ use book_open::{Opening, ReaderLaunch};
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7>...")
+        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7|file.tar|file.cbt|file.lha|file.lzh>...")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, V flips vertically, = and - zoom, Shift+R resets the view, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
@@ -76,7 +76,7 @@ fn arguments() -> clap::Command {
                 .value_parser(value_parser!(OsString))
                 .help("Books to open. Put -- before one whose name starts with -")
                 .long_help(
-                    "Books to open: folders, images, ZIP, CBZ, RAR, CBR, 7z or CB7 files, or file:// URIs. \
+                    "Books to open: folders, images, ZIP, CBZ, RAR, CBR, 7z, CB7, TAR, CBT, LHA or LZH files, or file:// URIs. \
                      The first opens in the running program's selected window, or in a new one \
                      with --new-window, and each other opens in a window of its own. Put -- \
                      before a name that starts with -.",

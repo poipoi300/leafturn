@@ -12,8 +12,9 @@
   <description>
     <p>
       Leafturn is a fast reader for folders of images and comic archives. It opens
-      a folder, a single picture, or a ZIP, CBZ, CBR, 7z or CB7 book, shows one or two pages
-      at a time, and remembers where each book was left.
+      folders, single pictures, and ZIP/CBZ, RAR/CBR, 7z/CB7, TAR/CBT, and
+      LHA/LZH books. It shows one or two pages at a time and remembers where
+      each book was left.
     </p>
     <p>
       Opening a second book while Leafturn runs hands it to the window you are
@@ -39,6 +40,10 @@
     <mediatype>application/x-cbr</mediatype>
     <mediatype>application/x-7z-compressed</mediatype>
     <mediatype>application/x-cb7</mediatype>
+    <mediatype>application/x-tar</mediatype>
+    <mediatype>application/x-cbt</mediatype>
+    <mediatype>application/x-lha</mediatype>
+    <mediatype>application/x-lzh-compressed</mediatype>
     <mediatype>image/png</mediatype>
     <mediatype>image/jpeg</mediatype>
     <mediatype>image/gif</mediatype>
