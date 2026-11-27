@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use gpui_kit::{ScrollDelta, ScrollEvent, TestApp, px};
+use gpui_kit::{ScrollDelta, ScrollEvent, TestApp, TestAppContext, px};
 use lt_command::{Argument, CommandId, Direction, Invocation, ScrollPage, ToggleMode};
 use lt_core::{
     book_setting::{BookSetting, PageMode, ReadOrder},
@@ -238,6 +238,9 @@ fn strip_virtualises_large_book_and_preserves_anchor_on_lazy_resize() {
 
 struct StubStripBook {
     count: usize,
+    region_page: usize,
+    shown: Arc<std::sync::Mutex<Vec<usize>>>,
+    detail: Arc<std::sync::Mutex<Vec<usize>>>,
 }
 
 impl ScheduledBook for StubStripBook {
@@ -246,6 +249,11 @@ impl ScheduledBook for StubStripBook {
             index: 20,
             half: None,
         })
+    }
+
+    fn shown(&mut self, shown: super::Shown<'_>) {
+        assert_eq!(shown.half, None);
+        self.shown.lock().unwrap().push(shown.index);
     }
 
     fn finish_listing(&mut self, _: usize) -> Result<Option<(NonZeroUsize, usize)>, String> {
@@ -265,8 +273,12 @@ impl ScheduledBook for StubStripBook {
         if index >= self.count {
             return Err("out of range".into());
         }
-        let width = 400;
-        let height = 900;
+        let region_backed = index == self.region_page;
+        let (width, height) = match (quality, region_backed) {
+            (Quality::Preview, false) => (400, 900),
+            _ => (800, 1800),
+        };
+        let detail = self.detail.clone();
         let page = LoadedPage {
             pixel_aspect: 1.0,
             name: format!("strip-{index}.png"),
@@ -298,11 +310,22 @@ impl ScheduledBook for StubStripBook {
             },
             work: Work {
                 data: Arc::new(move |_| {
+                    if quality == Quality::Detail {
+                        detail.lock().unwrap().push(index);
+                    }
                     Ok(DecodeOutput {
                         page: page.clone(),
                         bytes: 0,
-                        display_size: (f64::from(width), f64::from(height)),
-                        detail: None,
+                        display_size: (800.0, 1800.0),
+                        detail: (quality == Quality::Preview && !region_backed).then_some(
+                            DetailHint {
+                                input: 1,
+                                oriented_size: (800, 1800),
+                                frame_bytes: 1,
+                                peak_output: TileGrid::DEFAULT.sprite_bytes(),
+                                scratch: 1,
+                            },
+                        ),
                     })
                 }),
                 device: Device::Local(0),
@@ -321,6 +344,14 @@ impl ScheduledBook for StubStripBook {
 #[test]
 fn strip_mode_works_through_scheduled_loader() {
     let mut app = TestApp::new();
+    let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let detail = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let book = StubStripBook {
+        count: 80,
+        region_page: 20,
+        shown: shown.clone(),
+        detail: detail.clone(),
+    };
     let options = ReaderOptions {
         strip: StripSettings {
             is_panorama: true,
@@ -334,7 +365,7 @@ fn strip_mode_works_through_scheduled_loader() {
             "Scheduled Strip".into(),
             options,
             lt_sched::still::Limits::default(),
-            || Ok((NonZeroUsize::new(80).unwrap(), StubStripBook { count: 80 })),
+            move || Ok((NonZeroUsize::new(80).unwrap(), book)),
             window,
             cx,
         )
@@ -346,6 +377,17 @@ fn strip_mode_works_through_scheduled_loader() {
         assert!(view.strip_resident_count() > 0);
         assert!(view.strip_resident_count() <= MAX_RESIDENT_STRIP_PAGES);
     });
+    window.update(|view, _, _| view.record_atlas());
+    window.draw();
+    let region_report = window.update(|view, _, _| view.take_atlas_report());
+    assert!(region_report.frames.iter().any(|frame| {
+        frame
+            .tag
+            .is_some_and(|tag| tag.slot == 20 && tag.native_edge == 1800)
+            && frame.source_edge == 1800
+            && frame.missing_detail == 0
+            && frame.draws > 0
+    }));
     window.update(|view, window, cx| {
         assert!(view.dispatch_registered(
             invoke(CommandId::JumpPage, Some(Argument::PageNumber(50))),
@@ -361,8 +403,249 @@ fn strip_mode_works_through_scheduled_loader() {
     });
     window.draw();
     window.read(|view, _| {
-        assert!(view.strip_active_page() >= 48 && view.strip_active_page() <= 51);
+        assert_eq!(view.strip_active_page(), 49);
         assert!(view.strip_resident_count() > 0);
+        assert!(view.strip_resident_count() <= MAX_RESIDENT_STRIP_PAGES);
+    });
+    assert_eq!(shown.lock().unwrap().last(), Some(&49));
+    let detail = detail.lock().unwrap();
+    assert!(
+        !detail.contains(&20),
+        "region-backed preview serves its native tiles"
+    );
+    assert!(detail.contains(&49));
+    assert!(!detail.contains(&48), "overscan only needs a preview");
+    let report = window.update(|view, _, _| view.take_atlas_report());
+    assert!(
+        report
+            .frames
+            .iter()
+            .any(|frame| frame.tag.is_some_and(|tag| tag.slot == 49))
+    );
+}
+
+#[test]
+fn opening_regression_strip_position_waits_for_the_loader() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::with_options(
+            "Short strip".into(),
+            ReaderOptions {
+                strip: StripSettings {
+                    is_panorama: true,
+                    orientation: StripOrientation::Vertical,
+                    gap: 0.0,
+                },
+                ..ReaderOptions::default()
+            },
+            || Ok((3.try_into().unwrap(), |index| Ok(picture(index, 800, 20)))),
+            window,
+            cx,
+        )
+    });
+    window.draw();
+    window.update(|view, window, cx| {
+        assert_eq!(view.strip_resident_count(), 3);
+        assert!(view.settled());
+        let intent = view.intent;
+        for number in [2, 3] {
+            assert!(view.dispatch_registered(
+                invoke(CommandId::JumpPage, Some(Argument::PageNumber(number))),
+                window,
+                cx,
+            ));
+        }
+        assert_eq!(view.strip_active_page(), 2);
+        assert_eq!(view.intent, intent, "the strip demand stayed the same");
+        assert!(
+            !view.settled(),
+            "the loader has not answered the strip position"
+        );
+    });
+    app.run_until_parked();
+    window.read(|view, _| assert!(view.settled()));
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_registered(invoke(CommandId::ToggleStripMode, None), window, cx));
+    });
+    window.draw();
+    window.read(|view, _| assert_eq!(indices(view), [2]));
+}
+
+#[test]
+fn opening_regression_strip_ignores_an_older_answer_and_releases_wait_on_exit() {
+    use super::LoaderUpdate;
+
+    let mut app = TestApp::new();
+    let (exit, wait) = async_channel::bounded(1);
+    let window = app.open_window(move |window, cx| {
+        let mut view = ReaderView::with_runner(
+            "Stopped strip loader".into(),
+            ReaderOptions::default(),
+            window,
+            cx,
+            move |input, completed| async move {
+                completed
+                    .send(LoaderUpdate::StripPositionRecorded(1))
+                    .await
+                    .unwrap();
+                wait.recv().await.unwrap();
+                drop(input);
+            },
+        );
+        view.strip_position_revision = 2;
+        view.pending_strip_position = Some(2);
+        view
+    });
+    app.run_until_parked();
+    window.read(|view, _| assert!(!view.settled()));
+
+    exit.try_send(()).unwrap();
+    app.run_until_parked();
+    window.read(|view, _| assert!(view.settled()));
+}
+
+#[gpui_kit::test]
+fn listed_strip_scrub_updates_the_displayed_page_and_reader_chrome(cx: &mut TestAppContext) {
+    let options = ReaderOptions {
+        strip: StripSettings {
+            is_panorama: true,
+            ..StripSettings::default()
+        },
+        ..ReaderOptions::default()
+    };
+    let (view, visual) = cx.add_window_view(move |window, cx| {
+        ReaderView::with_loader(
+            "Listed strip".into(),
+            options,
+            || Ok((NonZeroUsize::new(80).unwrap(), super::tests::listed(80))),
+            window,
+            cx,
+        )
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    view.update_in(visual, |view, window, cx| view.scrub_to(43, window, cx));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    view.read_with(visual, |view, cx| {
+        assert_eq!(view.strip_active_page(), 43);
+        assert_eq!(view.slider_position().unwrap().1, 43);
+        assert_eq!(view.progress, "44/80");
+        assert!(view.viewport_name.as_deref().unwrap().contains("44"));
+        assert_eq!(view.file_info(cx).len(), 1);
+    });
+    assert!(visual.window_title().unwrap().contains("44/80"));
+    view.update_in(visual, |view, window, cx| {
+        assert!(view.dispatch_registered(invoke(CommandId::LastPage, None), window, cx));
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    view.read_with(visual, |view, _| {
+        assert_eq!(view.strip_active_page(), 79);
+        assert_eq!(view.progress, "80/80");
+    });
+}
+
+#[test]
+fn strip_preserves_wheel_chords_overrides_and_shifted_page_keys() {
+    let mut app = TestApp::new();
+    let mut options = ReaderOptions {
+        strip: StripSettings {
+            is_panorama: true,
+            ..StripSettings::default()
+        },
+        ..ReaderOptions::default()
+    };
+    let settings = *options.input.settings();
+    let mut overrides = lt_input::Overrides::new(settings.preset);
+    overrides.set(
+        lt_input::Slot {
+            command: CommandId::LastPage,
+            variant: 0,
+        },
+        vec![lt_input::Assignment {
+            trigger: "WheelDown".parse().unwrap(),
+            argument: None,
+        }],
+    );
+    options.input.reconfigure(settings, &overrides).unwrap();
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Strip bindings".into(),
+            options,
+            || Ok((NonZeroUsize::new(80).unwrap(), super::tests::listed(80))),
+            window,
+            cx,
+        )
+    });
+    window.draw();
+    window.simulate_keystroke("shift-pagedown");
+    window.read(|view, _| assert!(view.strip_scroll_offset() > 0.0));
+    let point = gpui_kit::point(px(200.0), px(200.0));
+    let wheel = |vertical, modifiers| ScrollEvent {
+        position: point,
+        delta: ScrollDelta::Lines(gpui_kit::point(0.0, vertical)),
+        modifiers,
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    };
+    let before = window.read(|view, _| view.strip_scroll_offset());
+    window.simulate_event(wheel(
+        -3.0,
+        gpui_kit::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    ));
+    window.read(|view, _| assert_eq!(view.strip_scroll_offset(), before));
+
+    window.simulate_mouse_down(point, gpui_kit::MouseButton::Right);
+    window.simulate_event(wheel(3.0, gpui_kit::Modifiers::default()));
+    window.read(|view, _| assert!(view.strip_zoom() > 1.0));
+    window.simulate_mouse_up(point, gpui_kit::MouseButton::Right);
+    window.simulate_event(wheel(-3.0, gpui_kit::Modifiers::default()));
+    window.read(|view, _| assert_eq!(view.strip_active_page(), 79));
+}
+
+#[test]
+fn a_large_strip_glide_keeps_the_displayed_pages_within_the_resident_cap() {
+    let mut app = TestApp::new();
+    let options = ReaderOptions {
+        strip: StripSettings {
+            is_panorama: true,
+            ..StripSettings::default()
+        },
+        transforms: lt_core::view_transform::TransformPreferences {
+            scroll_duration: 1.0,
+            ..ReaderOptions::default().transforms
+        },
+        ..ReaderOptions::default()
+    };
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_loader(
+            "Strip glide".into(),
+            options,
+            || Ok((NonZeroUsize::new(120).unwrap(), super::tests::listed(120))),
+            window,
+            cx,
+        )
+    });
+    window.draw();
+    window.update(|view, window, cx| assert!(view.strip_scroll_by(40_000.0, window, cx)));
+    window.draw();
+    window.read(|view, cx| {
+        assert_eq!(view.strip_active_page(), 0);
+        assert_eq!(view.file_info(cx).len(), 1);
+        assert!(view.strip_resident_count() <= MAX_RESIDENT_STRIP_PAGES);
+    });
+    window.update(|view, window, cx| {
+        view.transforms.advance(Duration::from_secs(2));
+        view.sync_strip_window(window, cx);
+    });
+    window.draw();
+    window.read(|view, cx| {
+        assert!(view.strip_active_page() > 4);
+        assert_eq!(view.file_info(cx).len(), 1);
         assert!(view.strip_resident_count() <= MAX_RESIDENT_STRIP_PAGES);
     });
 }
@@ -623,6 +906,18 @@ fn slideshow_play_pause_advance_loop_stop_at_end_and_zero_timers() {
     window.draw();
     window.read(|view, _| assert_eq!(indices(view), [1]));
 
+    for key in ["n", "shift-["] {
+        window.update(|view, window, cx| {
+            assert!(view.dispatch_registered(invoke(CommandId::PlaySlideshow, None), window, cx));
+            assert!(view.has_active_slideshow_timer());
+        });
+        window.simulate_keystroke(key);
+        window.read(|view, _| {
+            assert_eq!(view.slideshow_state(), SlideshowState::Paused, "{key}");
+            assert!(!view.has_active_slideshow_timer());
+        });
+    }
+
     // Live edit SlideShow settings: stop-at-end + Backward direction.
     let model = app.update(|cx| {
         SettingsModel::install(
@@ -679,6 +974,89 @@ fn slideshow_play_pause_advance_loop_stop_at_end_and_zero_timers() {
         assert!(view.has_active_slideshow_timer());
         let _ = view.release_book(window, cx);
         assert!(!view.is_slideshow_playing());
+        assert!(!view.has_active_slideshow_timer());
+    });
+}
+
+#[test]
+fn slideshow_waits_for_a_slow_turn_before_wrapping_and_stops_on_loader_error() {
+    let mut app = TestApp::new();
+    let (release, wait) = async_channel::bounded(1);
+    let options = ReaderOptions {
+        slide_show: SlideShowSettings {
+            interval_secs: 0.5,
+            page_end_action: PageEndAction::Loop,
+            ..SlideShowSettings::default()
+        },
+        ..ReaderOptions::default()
+    };
+    let worker_options = options.clone();
+    let mut window = app.open_window(move |window, cx| {
+        ReaderView::with_runner(
+            "Slow slideshow".into(),
+            options,
+            window,
+            cx,
+            move |input, completed| async move {
+                let mut loader = super::FrameLoader {
+                    count: NonZeroUsize::new(2).unwrap(),
+                    options: worker_options,
+                    decode: |index| Ok(page(index)),
+                    cache: Default::default(),
+                    sortable: false,
+                    listing: None,
+                };
+                let first = loader.load(lt_core::spread::FrameAnchor::at(0));
+                completed
+                    .send(super::LoaderUpdate::frame(first))
+                    .await
+                    .unwrap();
+                let turn = input.recv().await.unwrap();
+                assert!(matches!(turn.command, Command::Turn(..)));
+                wait.recv().await.unwrap();
+                let mut last = loader.load(lt_core::spread::FrameAnchor::at(1));
+                last.answers = Some(turn.intent);
+                completed
+                    .send(super::LoaderUpdate::frame(last))
+                    .await
+                    .unwrap();
+                let wrap = input.recv().await.unwrap();
+                assert!(matches!(wrap.command, Command::Jump(0, None)));
+                completed
+                    .send(super::LoaderUpdate::Error(
+                        "loader failed during wrap".into(),
+                    ))
+                    .await
+                    .unwrap();
+            },
+        )
+    });
+
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_registered(invoke(CommandId::PlaySlideshow, None), window, cx));
+    });
+    for _ in 0..4 {
+        app.background_executor()
+            .advance_clock(Duration::from_millis(550));
+        window.draw();
+    }
+    window.read(|view, _| {
+        assert_eq!(view.intent, 1);
+        assert_eq!(indices(view), [0]);
+        assert!(view.is_slideshow_playing());
+        assert!(!view.has_active_slideshow_timer());
+    });
+    release.try_send(()).unwrap();
+    app.run_until_parked();
+    window.draw();
+    window.read(|view, _| assert_eq!(indices(view), [1]));
+
+    app.background_executor()
+        .advance_clock(Duration::from_millis(550));
+    window.draw();
+    window.read(|view, _| {
+        assert_eq!(view.status_message(), Some("loader failed during wrap"));
+        assert_eq!(view.slideshow_state(), SlideshowState::Stopped);
         assert!(!view.has_active_slideshow_timer());
     });
 }

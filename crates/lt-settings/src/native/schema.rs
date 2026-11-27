@@ -1,3 +1,4 @@
+use lt_core::archive_budget::NestedArchiveLimits;
 use lt_core::book_setting::{
     AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
     SelectMode,
@@ -16,7 +17,7 @@ use toml::{Table, Value};
 
 use super::{
     FilmStripSettings, HistorySettings, LookSettings, LoupeSettings, MouseSettings, NativeSettings,
-    SlideShowSettings, SliderSettings, StripSettings, effects,
+    NestedArchiveSettings, SlideShowSettings, SliderSettings, StripSettings, effects,
 };
 use crate::neeview::schema::Schema;
 
@@ -47,6 +48,8 @@ const THUMBNAIL_SIZE: &str = "ThumbnailSize";
 const IMAGE_WIDTH: &str = "ImageWidth";
 const SLIDER: &str = "Slider";
 const SLIDER_SOURCE: &str = "neeview-46.3-slider-config";
+const NESTED_ARCHIVE: &str = "NestedArchive";
+const NESTED_ARCHIVE_SOURCE: &str = "leafturn-1-nested-archive-config";
 const LOUPE: &str = "Loupe";
 const LOUPE_SOURCE: &str = "neeview-46.3-loupe-config";
 const MOUSE: &str = "Mouse";
@@ -56,7 +59,7 @@ const LOOK_SOURCE: &str = "leafturn-1-look-config";
 const SLIDE_SHOW: &str = "SlideShow";
 const SLIDE_SHOW_SOURCE: &str = "neeview-46.3-slide-show-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 17] = [
+pub(super) const TABLES: [&str; 18] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -69,6 +72,7 @@ pub(super) const TABLES: [&str; 17] = [
     HISTORY,
     FILM_STRIP,
     SLIDER,
+    NESTED_ARCHIVE,
     LOUPE,
     MOUSE,
     effects::TABLE,
@@ -176,6 +180,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     );
     let slider: SliderValues =
         read_table(document.remove(SLIDER), SLIDER, SLIDER_SOURCE, &mut issues);
+    let nested_archive: NestedArchiveValues = read_table(
+        document.remove(NESTED_ARCHIVE),
+        NESTED_ARCHIVE,
+        NESTED_ARCHIVE_SOURCE,
+        &mut issues,
+    );
     let loupe: LoupeValues = read_table(document.remove(LOUPE), LOUPE, LOUPE_SOURCE, &mut issues);
     let mouse: MouseValues = read_table(document.remove(MOUSE), MOUSE, MOUSE_SOURCE, &mut issues);
     let effect_profiles = effects::read(document.remove(effects::TABLE), &mut issues);
@@ -209,6 +219,9 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
     if let Err(issue) = validate_slider(&slider) {
         issues.push(issue);
     }
+    if let Err(issue) = validate_nested_archive(&nested_archive) {
+        issues.push(issue);
+    }
     if let Err(issue) = validate_loupe(&loupe) {
         issues.push(issue);
     }
@@ -239,6 +252,7 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
             image_width: film_strip.image_width,
         },
         slider: slider.settings(),
+        nested_archive: nested_archive.settings(),
         loupe: loupe.settings(),
         mouse: mouse.settings(),
         effect_profiles,
@@ -263,6 +277,8 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_film_strip(&film_strip)?;
     let slider = SliderValues::of(settings);
     validate_slider(&slider)?;
+    let nested_archive = NestedArchiveValues::of(settings);
+    validate_nested_archive(&nested_archive)?;
     let loupe = LoupeValues::of(settings);
     validate_loupe(&loupe)?;
     let mouse = MouseValues::of(settings);
@@ -350,6 +366,10 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             Value::Table(write_table(slider, SLIDER_SOURCE)?),
         ),
         (
+            NESTED_ARCHIVE.into(),
+            Value::Table(write_table(nested_archive, NESTED_ARCHIVE_SOURCE)?),
+        ),
+        (
             LOUPE.into(),
             Value::Table(write_table(loupe, LOUPE_SOURCE)?),
         ),
@@ -399,6 +419,7 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
             image_width: settings.film_strip.image_width,
         }),
         SLIDER => Table::try_from(SliderValues::of(settings)),
+        NESTED_ARCHIVE => Table::try_from(NestedArchiveValues::of(settings)),
         LOUPE => Table::try_from(LoupeValues::of(settings)),
         MOUSE => Table::try_from(MouseValues::of(settings)),
         effects::TABLE => Ok(effects::full(&settings.effect_profiles)),
@@ -492,6 +513,11 @@ pub(super) fn assign(
             let slider: SliderValues = full.try_into().map_err(invalid)?;
             validate_slider(&slider)?;
             settings.slider = slider.settings();
+        }
+        NESTED_ARCHIVE => {
+            let nested: NestedArchiveValues = full.try_into().map_err(invalid)?;
+            validate_nested_archive(&nested)?;
+            settings.nested_archive = nested.settings();
         }
         LOUPE => {
             let loupe: LoupeValues = full.try_into().map_err(invalid)?;
@@ -653,6 +679,17 @@ fn validate_slide_show(values: &SlideShowValues) -> Result<(), SettingIssue> {
             "SlideShowInterval must be finite and between {MIN_INTERVAL_SECS} and {MAX_INTERVAL_SECS}"
         ),
     })
+}
+
+fn validate_nested_archive(values: &NestedArchiveValues) -> Result<(), SettingIssue> {
+    values
+        .settings()
+        .limits
+        .validate()
+        .map_err(|reason| SettingIssue::InvalidValue {
+            table: NESTED_ARCHIVE,
+            reason: reason.into(),
+        })
 }
 
 /// Reads NeeView's retired `ThumbnailSize` as the `ImageWidth` it became:
@@ -1480,6 +1517,60 @@ enum ShowMessageStyleDef {
     NormalIconOnly,
     Tiny,
     TinyIconOnly,
+}
+
+/// Nested-archive ancestry budget values in `settings.toml`.
+#[derive(Serialize, Deserialize)]
+struct NestedArchiveValues {
+    #[serde(rename = "AllowRaisedLimits")]
+    allow_raised_limits: bool,
+    #[serde(rename = "MaxDepth")]
+    max_depth: u32,
+    #[serde(rename = "MaxEntries")]
+    max_entries: u64,
+    #[serde(rename = "MaxReadBytes")]
+    max_read_bytes: u64,
+    #[serde(rename = "MaxExpandedBytes")]
+    max_expanded_bytes: u64,
+    #[serde(rename = "MaxExpansionRatio")]
+    max_expansion_ratio: u32,
+    #[serde(rename = "MaxSpoolBytes")]
+    max_spool_bytes: u64,
+}
+
+impl NestedArchiveValues {
+    fn of(settings: &NativeSettings) -> Self {
+        let nested = settings.nested_archive;
+        Self {
+            allow_raised_limits: nested.allow_raised_limits,
+            max_depth: nested.limits.max_depth,
+            max_entries: nested.limits.max_entries,
+            max_read_bytes: nested.limits.max_read_bytes,
+            max_expanded_bytes: nested.limits.max_expanded_bytes,
+            max_expansion_ratio: nested.limits.max_expansion_ratio,
+            max_spool_bytes: nested.limits.max_spool_bytes,
+        }
+    }
+
+    const fn settings(&self) -> NestedArchiveSettings {
+        NestedArchiveSettings {
+            allow_raised_limits: self.allow_raised_limits,
+            limits: NestedArchiveLimits {
+                max_depth: self.max_depth,
+                max_entries: self.max_entries,
+                max_read_bytes: self.max_read_bytes,
+                max_expanded_bytes: self.max_expanded_bytes,
+                max_expansion_ratio: self.max_expansion_ratio,
+                max_spool_bytes: self.max_spool_bytes,
+            },
+        }
+    }
+}
+
+impl Default for NestedArchiveValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
 }
 
 /// The `LoupeConfig` values.

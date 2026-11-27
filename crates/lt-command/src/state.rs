@@ -157,6 +157,10 @@ pub enum DisabledReason {
     NoFilmstrip,
     /// Magnifying glass (loupe) mode is not active.
     LoupeInactive,
+    /// Continuous strips use their own zoom.
+    LoupeInStrip,
+    /// Slideshow playback is paused or stopped.
+    SlideshowInactive,
     /// No effect profile has the requested id.
     NoEffectProfile,
     /// The window's page slider is not enabled.
@@ -193,6 +197,12 @@ pub enum Availability {
     /// A book must be ready with pages and loupe mode active, as NeeView's
     /// `LoupeScaleUp` and `LoupeScaleDown` ask before they run.
     LoupeActive,
+    /// A book with pages displayed outside continuous strip mode.
+    Loupe,
+    /// Slideshow playback can be paused, including while a turn is loading.
+    SlideshowPause,
+    /// Slideshow can start on a ready book or pause during a turn.
+    SlideshowToggle,
     /// The requested page must be in the current order.
     Jump,
     /// A turn must be possible in this direction.
@@ -271,6 +281,21 @@ impl Availability {
             }
             _ => {}
         }
+        if matches!(self, Self::SlideshowPause | Self::SlideshowToggle) {
+            let book = state.book.as_ref().ok_or(Reason::NoBook)?;
+            if book.page_count == 0 {
+                return Err(Reason::NoPages);
+            }
+            if self == Self::SlideshowPause {
+                return book
+                    .slideshow_playing
+                    .then_some(())
+                    .ok_or(Reason::SlideshowInactive);
+            }
+            if book.slideshow_playing && argument != Some(Argument::Toggle(ToggleMode::On)) {
+                return Ok(());
+            }
+        }
         if state.loading {
             return Err(Reason::Loading);
         }
@@ -321,6 +346,7 @@ impl Availability {
             Self::Jump if matches!(argument, Some(Argument::PageNumber(number)) if number == 0 || number > book.page_count) => {
                 Err(Reason::PageOutOfRange)
             }
+            Self::Loupe | Self::LoupeActive if book.strip_mode => Err(Reason::LoupeInStrip),
             Self::LoupeActive => book.loupe_active.then_some(()).ok_or(Reason::LoupeInactive),
             _ => Ok(()),
         }

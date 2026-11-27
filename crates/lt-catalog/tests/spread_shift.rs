@@ -61,12 +61,11 @@ fn spread_shift_defaults_to_none_and_persists_across_reopen() {
 }
 
 #[test]
-fn spread_shift_survives_relink_and_journal_restarts_even_without_history() {
+fn the_journal_saves_spread_shift_only_with_history_and_preserves_it_on_relink() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("library.sqlite");
     let path = directory.path().join("manga.cbz");
 
-    // Journal persists spread.shift immediately even with save_history = false.
     let journal = Journal::start(
         Catalog::open(&database).unwrap(),
         JournalConfig {
@@ -76,8 +75,12 @@ fn spread_shift_survives_relink_and_journal_restarts_even_without_history() {
     );
     let handle = journal.handle();
     assert_eq!(handle.spread_shift(path.clone()).unwrap(), None);
+    handle.set_spread_shift(path.clone(), Some(true)).unwrap();
+    assert_eq!(handle.spread_shift(path.clone()).unwrap(), None);
+    handle.set_save_history(true);
     // Clearing an unseen book creates no row.
-    assert_eq!(handle.set_spread_shift(path.clone(), None).unwrap(), None);
+    handle.set_spread_shift(path.clone(), None).unwrap();
+    assert_eq!(handle.spread_shift(path.clone()).unwrap(), None);
     assert_eq!(
         Catalog::open(&database)
             .unwrap()
@@ -86,10 +89,7 @@ fn spread_shift_survives_relink_and_journal_restarts_even_without_history() {
         None
     );
 
-    assert_eq!(
-        handle.set_spread_shift(path.clone(), Some(true)).unwrap(),
-        Some(true)
-    );
+    handle.set_spread_shift(path.clone(), Some(true)).unwrap();
     assert_eq!(handle.spread_shift(path.clone()).unwrap(), Some(true));
     journal.close().unwrap();
 
@@ -97,10 +97,12 @@ fn spread_shift_survives_relink_and_journal_restarts_even_without_history() {
     let journal = Journal::start(Catalog::open(&database).unwrap(), NEVER);
     let handle = journal.handle();
     assert_eq!(handle.spread_shift(path.clone()).unwrap(), Some(true));
-    assert_eq!(
-        handle.set_spread_shift(path.clone(), Some(false)).unwrap(),
-        Some(false)
-    );
+    handle.set_save_history(false);
+    handle.set_spread_shift(path.clone(), Some(false)).unwrap();
+    assert_eq!(handle.spread_shift(path.clone()).unwrap(), Some(true));
+    handle.set_save_history(true);
+    handle.set_spread_shift(path.clone(), Some(false)).unwrap();
+    assert_eq!(handle.spread_shift(path.clone()).unwrap(), Some(false));
     journal.close().unwrap();
 
     // Relinking merges spread.shift onto the surviving record.

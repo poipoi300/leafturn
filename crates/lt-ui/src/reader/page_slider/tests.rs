@@ -1223,12 +1223,19 @@ fn a_linked_filmstrip_holds_the_page_until_the_pointer_is_let_go() {
     // pointer and the page waits for the release.
     let mut app = TestApp::new();
     let mut window = open_linked(&mut app, true, true);
+    window.update(|view, window, cx| {
+        let play = CommandId::PlaySlideshow.spec().invocation(None).unwrap();
+        assert!(view.dispatch_registered(play, window, cx));
+        assert!(view.is_slideshow_playing());
+    });
     let middle = mid_drag(&mut window);
     assert_eq!(thumb(&window), Some(4));
     window.read(|view, _| {
         assert_eq!(indices(view), [0], "the page has not moved");
         assert_eq!(view.filmstrip.selected, 4, "the strip has");
         assert_eq!(view.page_slider.held, Some(4));
+        assert!(!view.is_slideshow_playing());
+        assert!(!view.has_active_slideshow_timer());
     });
     window.simulate_mouse_up(middle, MouseButton::Left);
     window.draw();

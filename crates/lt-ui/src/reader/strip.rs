@@ -19,13 +19,14 @@ use lt_core::{
     geom::{Affine, Point, Rect},
     pan_zoom::Glide,
     reading::Turn,
+    spread::{PagePlacement, PagePortion},
     strip::{
         DEFAULT_ESTIMATED_EXTENT, StripAxis, StripLayout, StripOrientation, scaled_page_extent,
     },
 };
 use lt_settings::native::StripSettings;
 
-use crate::page::{AtlasReport, AtlasState, PageElement, PageModel, PageSettings};
+use crate::page::{AtlasReport, AtlasState, PageElement, PageModel, PageSettings, PageTag};
 
 use super::{Command, LoadedFrame, ReaderView};
 
@@ -46,12 +47,30 @@ const PAGE_STEP_FRACTION: f64 = 0.85;
 const MIN_ZOOM: f64 = 0.25;
 const MAX_ZOOM: f64 = 8.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StripDemand {
+    pub start: usize,
+    pub end: usize,
+    pub visible_start: usize,
+    pub visible_end: usize,
+}
+
+impl StripDemand {
+    pub fn range(self) -> Range<usize> {
+        self.start..self.end
+    }
+
+    pub fn visible(self, index: usize) -> bool {
+        (self.visible_start..self.visible_end).contains(&index)
+    }
+}
+
 struct StripPage {
     model: gpui_kit::Entity<PageModel>,
     atlas: Rc<RefCell<AtlasState>>,
     lease: Option<super::decode::PagePixels>,
-    detail_size: Option<(u32, u32)>,
-    display_size: (f64, f64),
+    name: String,
+    native_size: (u32, u32),
 }
 
 /// Virtualised strip / panorama state owned by [`ReaderView`].
@@ -70,7 +89,11 @@ pub(super) struct StripController {
     scale: f64,
     measured_sizes: HashMap<usize, (f64, f64)>,
     pages: HashMap<usize, StripPage>,
-    requested: Option<Range<usize>>,
+    page_errors: HashMap<usize, String>,
+    requested: Option<StripDemand>,
+    reported_page: Option<usize>,
+    jumped_to: Option<usize>,
+    pub navigation_pending: bool,
     active_page: usize,
     visible_indices: Vec<usize>,
 }
@@ -94,7 +117,11 @@ impl StripController {
             scale: 1.0,
             measured_sizes: HashMap::new(),
             pages: HashMap::new(),
+            page_errors: HashMap::new(),
             requested: None,
+            reported_page: None,
+            jumped_to: None,
+            navigation_pending: false,
             active_page: 0,
             visible_indices: Vec::new(),
         }
@@ -110,6 +137,7 @@ impl StripController {
         self.requested = None;
         if reposition {
             self.active_page = anchor;
+            self.jumped_to = Some(anchor);
             self.layout = StripLayout::new(0, DEFAULT_ESTIMATED_EXTENT, self.gap * self.scale);
         }
     }
@@ -164,7 +192,10 @@ impl StripController {
         self.viewport = Some(viewport);
         self.scale = scale;
         if count_changed {
-            let target_page = self.active_page.min(count.saturating_sub(1));
+            let target_page = self
+                .jumped_to
+                .unwrap_or(self.active_page)
+                .min(count.saturating_sub(1));
             self.measured_sizes.clear();
             self.requested = None;
             let estimated = self.estimated_extent(viewport, order);
@@ -174,7 +205,9 @@ impl StripController {
                 self.axis(order).main_extent(viewport),
             );
             self.scroll_glide.cancel();
-            self.active_page = target_page;
+            if self.jumped_to.is_some() {
+                self.jumped_to = Some(target_page);
+            }
         } else if geom_changed {
             self.reproject_preserving_anchor(order);
         }
@@ -197,21 +230,24 @@ impl StripController {
                 self.layout.set_page_extent(index, main);
             }
         }
-        if let Some(anchor) = anchor {
+        if let Some(page) = self.jumped_to {
+            self.scroll_offset = self
+                .layout
+                .clamp_scroll(self.layout.page_offset(page).unwrap_or(0.0), viewport_main);
+        } else if let Some(anchor) = anchor {
             self.scroll_offset = self.layout.scroll_for_anchor(anchor, viewport_main);
         } else {
             self.scroll_offset = self.layout.clamp_scroll(self.scroll_offset, viewport_main);
         }
         self.scroll_glide.cancel();
-        if let Some(page) = self.layout.page_at_offset(self.scroll_offset) {
-            self.active_page = page;
-        }
     }
 
     /// Records a page's real oriented display dimensions, compensating
     /// `scroll_offset` if the page lies before the viewport's leading edge.
     fn record_measured_page(&mut self, index: usize, display_size: (f64, f64), order: ReadOrder) {
-        self.measured_sizes.insert(index, display_size);
+        if self.measured_sizes.insert(index, display_size) == Some(display_size) {
+            return;
+        }
         let Some(viewport) = self.viewport else {
             return;
         };
@@ -225,40 +261,65 @@ impl StripController {
             self.scroll_offset,
             axis.main_extent(viewport),
         ) {
-            self.scroll_offset = adjusted;
+            self.scroll_offset = if let Some(page) = self.jumped_to {
+                self.layout.clamp_scroll(
+                    self.layout.page_offset(page).unwrap_or(0.0),
+                    axis.main_extent(viewport),
+                )
+            } else {
+                adjusted
+            };
         }
     }
 
-    /// Computes the bounded half-open window of pages that should be decoded
-    /// and kept resident around the current viewport.
-    fn desired_window(&self, order: ReadOrder) -> Option<Range<usize>> {
+    fn displayed_scroll(&self, order: ReadOrder, now: Duration) -> f64 {
+        self.layout.clamp_scroll(
+            self.scroll_offset - self.scroll_glide.residual(now).x,
+            self.viewport_main(order),
+        )
+    }
+
+    /// Includes the pages on screen and, when they fit, the glide destination.
+    fn desired_window(&self, order: ReadOrder, now: Duration) -> Option<StripDemand> {
         let count = self.layout.page_count();
         if count == 0 {
             return None;
         }
-        let viewport_main = self.viewport_main(order);
-        let overscan = viewport_main * OVERSCAN_FRACTION;
-        let range = self
+        let viewport = self.viewport_main(order);
+        let scroll = self.displayed_scroll(order, now);
+        let visible = self.layout.visible_range(scroll, viewport, 0.0);
+        let overscan = viewport * OVERSCAN_FRACTION;
+        let displayed = self.layout.visible_range(scroll, viewport, overscan);
+        let destination = self
             .layout
-            .visible_range(self.scroll_offset, viewport_main, overscan);
-        if range.is_empty() {
-            return Some(0..count.min(1));
-        }
-        if range.len() <= MAX_RESIDENT_STRIP_PAGES {
-            return Some(range);
-        }
-        let center = self
-            .layout
-            .page_at_offset(self.scroll_offset + viewport_main * 0.5)
-            .unwrap_or(range.start)
-            .clamp(range.start, range.end - 1);
-        let half = MAX_RESIDENT_STRIP_PAGES / 2;
-        let mut start = center.saturating_sub(half);
-        let end = (start + MAX_RESIDENT_STRIP_PAGES).min(count);
-        if end - start < MAX_RESIDENT_STRIP_PAGES {
-            start = end.saturating_sub(MAX_RESIDENT_STRIP_PAGES);
-        }
-        Some(start..end)
+            .visible_range(self.scroll_offset, viewport, overscan);
+        let displayed = if displayed.is_empty() {
+            self.active_page..self.active_page + 1
+        } else {
+            displayed
+        };
+        let combined = if destination.is_empty() {
+            displayed.clone()
+        } else {
+            displayed.start.min(destination.start)..displayed.end.max(destination.end)
+        };
+        let keep = if combined.len() <= MAX_RESIDENT_STRIP_PAGES {
+            combined
+        } else if displayed.len() <= MAX_RESIDENT_STRIP_PAGES {
+            displayed
+        } else {
+            // Give the visible pages first claim on the bounded window.
+            let start = visible
+                .start
+                .min(count.saturating_sub(MAX_RESIDENT_STRIP_PAGES));
+            start..(start + MAX_RESIDENT_STRIP_PAGES).min(count)
+        };
+        Some(StripDemand {
+            start: keep.start,
+            end: keep.end,
+            visible_start: visible.start.max(keep.start),
+            visible_end: visible.end.min(keep.end),
+        })
     }
 
     /// Scrolls by `delta` device pixels along the primary axis.
@@ -280,44 +341,24 @@ impl StripController {
             return false;
         }
         self.scroll_offset = after;
+        self.jumped_to = None;
         if glide_time.is_zero() {
             self.scroll_glide.cancel();
         } else {
             self.scroll_glide
                 .glide(Point::new(moved, 0.0), now, glide_time);
         }
-        if let Some(page) = self.layout.page_at_offset(self.scroll_offset) {
-            self.active_page = page;
-        }
         true
     }
 
-    /// Scrolls smoothly (or instantly when `glide_time` is zero) to `index`.
-    fn scroll_to_page(
-        &mut self,
-        index: usize,
-        order: ReadOrder,
-        now: Duration,
-        glide_time: Duration,
-    ) {
-        if self.layout.is_empty() {
-            return;
+    /// Selects the exact occurrence even at the end of a strip where its
+    /// leading edge cannot reach the top of the viewport.
+    fn scroll_to_page(&mut self, index: usize, order: ReadOrder) {
+        self.jumped_to = Some(index);
+        if let Some(offset) = self.layout.page_offset(index) {
+            self.scroll_offset = self.layout.clamp_scroll(offset, self.viewport_main(order));
         }
-        let target_index = index.min(self.layout.page_count() - 1);
-        let Some(offset) = self.layout.page_offset(target_index) else {
-            return;
-        };
-        let viewport_main = self.viewport_main(order);
-        let target = self.layout.clamp_scroll(offset, viewport_main);
-        let moved = target - self.scroll_offset;
-        self.scroll_offset = target;
-        self.active_page = target_index;
-        if glide_time.is_zero() || moved.abs() <= 1e-6 {
-            self.scroll_glide.cancel();
-        } else {
-            self.scroll_glide
-                .glide(Point::new(moved, 0.0), now, glide_time);
-        }
+        self.scroll_glide.cancel();
     }
 
     /// Releases every resident strip page outside `keep`.
@@ -328,6 +369,7 @@ impl StripController {
         retired: &mut AtlasReport,
         cx: &mut Context<ReaderView>,
     ) {
+        self.page_errors.retain(|index, _| keep.contains(index));
         let id = window.window_handle().window_id().as_u64();
         let drop_keys: Vec<usize> = self
             .pages
@@ -349,13 +391,21 @@ impl StripController {
         retired: &mut AtlasReport,
         cx: &mut Context<ReaderView>,
     ) {
+        self.page_errors.clear();
         let id = window.window_handle().window_id().as_u64();
         for (_, page) in self.pages.drain() {
             release_strip_page(page, id, window, retired, cx);
         }
         self.requested = None;
+        self.reported_page = None;
         self.visible_indices.clear();
         self.scroll_glide.cancel();
+    }
+
+    pub(super) fn active_error(&self) -> Option<String> {
+        self.page_errors
+            .get(&self.active_page)
+            .map(|error| format!("Page {} — {error}", self.active_page + 1))
     }
 }
 
@@ -375,9 +425,9 @@ fn release_strip_page(
     atlas.release(window);
 }
 
-fn strip_page_settings(resident_count: usize, pixel_aspect: f64) -> PageSettings {
+fn strip_page_settings(pixel_aspect: f64) -> PageSettings {
     let defaults = PageSettings::default();
-    let divisor = resident_count.clamp(1, MAX_RESIDENT_STRIP_PAGES);
+    let divisor = MAX_RESIDENT_STRIP_PAGES;
     let divisor_u64 = u64::try_from(divisor).unwrap_or(1);
     PageSettings {
         cpu_bytes: (defaults.cpu_bytes / divisor_u64).max(4 * 1024 * 1024),
@@ -452,6 +502,11 @@ impl ReaderView {
         if !self.strip.enabled {
             return false;
         }
+        self.pause_slideshow_on_interaction(window, cx);
+        self.scroll_strip(delta, window, cx)
+    }
+
+    fn scroll_strip(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.clear_overlap_cue();
         let reduced = self.transition(cx).is_zero();
         let glide_time = self.transforms.preferences.scroll_time(reduced);
@@ -538,32 +593,32 @@ impl ReaderView {
         self.clear_overlap_cue();
         self.strip.enabled = enable;
         if enable {
+            self.exit_loupe(window, cx);
+            self.loupe.cancel_hold();
             self.fade = None;
             self.clear_outgoing(window, cx);
             self.transforms.compositor.clear(window);
             self.transforms.glide.cancel();
             self.transforms.slide.cancel();
-            if let Some((frame, count)) = self.frame {
-                self.strip.active_page = frame.first();
-                let order = self.transforms.book.read_order;
-                if let Some(viewport) = self.strip.viewport {
-                    let scale = self.strip.scale;
-                    self.strip
-                        .sync_geometry(count.get(), viewport, scale, order);
-                    self.strip.scroll_to_page(
-                        frame.first(),
-                        order,
-                        self.transforms.now(),
-                        Duration::ZERO,
-                    );
-                }
+            self.fallback = None;
+            self.detailed = false;
+            for page in std::mem::take(&mut self.visible).into_iter().flatten() {
+                self.release_page(page, window, cx);
+            }
+            if let Some((frame, _)) = self.frame {
+                self.strip.follow_spread(frame.first(), true);
                 self.sync_strip_window(window, cx);
             }
         } else {
             let return_page = self.strip.active_page;
+            let occurrence = self
+                .page_list
+                .listing
+                .as_ref()
+                .and_then(|listing| listing.order().request(return_page));
             self.strip.release_all(window, &mut self.retired, cx);
             if self.frame.is_some() {
-                self.queue_navigation(Command::Jump(return_page, None), window, cx);
+                self.queue_navigation(Command::Jump(return_page, occurrence), window, cx);
             }
         }
     }
@@ -598,7 +653,7 @@ impl ReaderView {
             Turn::Next => step,
             Turn::Previous => -step,
         };
-        let moved = self.strip_scroll_by(delta, window, cx);
+        let moved = self.scroll_strip(delta, window, cx);
         if !moved {
             self.end_of_book(turn, cx);
         }
@@ -613,8 +668,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         let order = self.transforms.book.read_order;
-        let now = self.transforms.now();
-        self.strip.scroll_to_page(index, order, now, Duration::ZERO);
+        self.strip.scroll_to_page(index, order);
         self.sync_strip_window(window, cx);
         cx.notify();
     }
@@ -723,7 +777,6 @@ impl ReaderView {
         if primary_units == 0.0 {
             return false;
         }
-        self.pause_slideshow_on_interaction(window, cx);
         let delta = (primary_units / notch) * WHEEL_NOTCH_PX * self.strip.scale;
         self.strip_scroll_by(delta, window, cx);
         true
@@ -732,26 +785,116 @@ impl ReaderView {
     /// Requests the current desired strip window from the loader when it has
     /// changed, and evicts resident pages that left the window.
     pub(super) fn sync_strip_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.strip.enabled || self.frame.is_none() {
+        let Some((_, count)) = self.frame else {
+            return;
+        };
+        if !self.strip.enabled || self.strip.navigation_pending {
             return;
         }
         let order = self.transforms.book.read_order;
-        let Some(wanted) = self.strip.desired_window(order) else {
+        let viewport = self.viewport_rect(window);
+        let previous = self.strip.active_page;
+        self.strip.sync_geometry(
+            count.get(),
+            viewport,
+            f64::from(window.scale_factor()),
+            order,
+        );
+        if self.transition(cx).is_zero() {
+            self.strip.scroll_glide.cancel();
+        }
+        let now = self.transforms.now();
+        let displayed = self.strip.displayed_scroll(order, now);
+        let active = self
+            .strip
+            .jumped_to
+            .unwrap_or_else(|| self.strip.layout.page_at_offset(displayed).unwrap_or(0));
+        self.strip.active_page = active;
+        let wanted = self.strip.desired_window(order, now);
+        let had_error = self.strip.page_errors.contains_key(&active);
+        if let Some(wanted) = wanted {
+            self.strip
+                .evict_outside(&wanted.range(), window, &mut self.retired, cx);
+        }
+        if active != previous || (had_error && !self.strip.page_errors.contains_key(&active)) {
+            self.status = self.strip.active_error();
+        }
+        self.follow_strip_page(window);
+        let Some(wanted) = wanted else {
             return;
         };
-        self.strip
-            .evict_outside(&wanted, window, &mut self.retired, cx);
-        if self.strip.requested.as_ref() == Some(&wanted) {
-            return;
+        if self.strip.requested != Some(wanted) {
+            let occurrence = self
+                .page_list
+                .listing
+                .as_ref()
+                .and_then(|listing| listing.order().request(active));
+            if self.queue_navigation(
+                Command::StripWindow {
+                    demand: wanted,
+                    active,
+                    occurrence,
+                },
+                window,
+                cx,
+            ) {
+                self.strip.requested = Some(wanted);
+                self.strip.reported_page = Some(active);
+            }
+        } else if self.strip.reported_page != Some(active) {
+            let revision = self.strip_position_revision + 1;
+            if self
+                .commands
+                .try_send(super::Navigation {
+                    intent: self.intent,
+                    command: Command::StripPosition { active, revision },
+                })
+                .is_ok()
+            {
+                self.strip_position_revision = revision;
+                self.pending_strip_position = Some(revision);
+                self.strip.reported_page = Some(active);
+            }
         }
-        self.strip.requested = Some(wanted.clone());
-        let _ = self.queue_navigation(
-            Command::StripWindow {
-                start: wanted.start,
-                end: wanted.end,
-            },
-            window,
-            cx,
+    }
+
+    fn follow_strip_page(&mut self, window: &mut Window) {
+        let Some((_, count)) = self.frame else { return };
+        let index = self.strip.active_page;
+        let listing = self.page_list.listing.clone();
+        self.page_list.follow(listing.clone(), index);
+        if self.page_slider.held.is_none() {
+            self.filmstrip.follow(index, false);
+        }
+        let name = self
+            .strip
+            .pages
+            .get(&index)
+            .map(|page| page.name.clone())
+            .or_else(|| {
+                let listing = listing.as_deref()?;
+                let request = listing.order().request(index)?;
+                listing
+                    .label(request.handle())
+                    .map(|name| name.into_owned())
+            });
+        self.progress = format!("{}/{}", index + 1, count);
+        let mut title = format!("{} — {}", self.title, self.progress);
+        if let Some(name) = &name {
+            title.push_str(" — ");
+            title.push_str(&name.replace(char::is_control, "�"));
+        }
+        window.set_window_title(&title);
+        self.name_frame(
+            count,
+            listing.as_deref(),
+            &[(
+                PagePlacement {
+                    index,
+                    portion: PagePortion::Whole,
+                },
+                name,
+            )],
         );
     }
 
@@ -766,29 +909,36 @@ impl ReaderView {
             return;
         };
         let order = self.transforms.book.read_order;
-        if let Some(viewport) = self.strip.viewport {
-            let scale = self.strip.scale;
-            self.strip
-                .sync_geometry(loaded.count.get(), viewport, scale, order);
-        } else if self.strip.layout.page_count() != loaded.count.get() {
-            self.strip.layout = StripLayout::new(
-                loaded.count.get(),
-                DEFAULT_ESTIMATED_EXTENT * self.strip.scale,
-                self.strip.gap * self.strip.scale,
-            );
-        }
-        let keep = self.strip.desired_window(order).unwrap_or(window_range);
+        let now = self.transforms.now();
+        let keep = self
+            .strip
+            .desired_window(order, now)
+            .map_or(window_range, StripDemand::range);
         self.strip
             .evict_outside(&keep, window, &mut self.retired, cx);
+        let lag = self.strip.scroll_glide.residual(now).x;
+        let displayed_anchor = (lag != 0.0)
+            .then(|| {
+                self.strip
+                    .layout
+                    .anchor_at(self.strip.displayed_scroll(order, now))
+            })
+            .flatten();
 
         let window_id = window.window_handle().window_id().as_u64();
-        let resident_budget = keep.len().clamp(1, MAX_RESIDENT_STRIP_PAGES);
         for (index, result) in &loaded.strip_pages {
             if !keep.contains(index) {
                 continue;
             }
-            let Ok(page) = result else {
-                continue;
+            let page = match result {
+                Ok(page) => {
+                    self.strip.page_errors.remove(index);
+                    page
+                }
+                Err(error) => {
+                    self.strip.page_errors.insert(*index, error.clone());
+                    continue;
+                }
             };
             let seed = loaded.seeds.iter().find(|s| s.index == *index);
             let pyramid = page.sprites.pyramid();
@@ -800,21 +950,35 @@ impl ReaderView {
                 |s| s.display_size,
             );
             self.strip.record_measured_page(*index, display_size, order);
-            let settings = strip_page_settings(resident_budget, page.pixel_aspect);
-            let keep_existing = self.strip.pages.get(index).is_some_and(|existing| {
+            let settings = strip_page_settings(page.pixel_aspect);
+            let native_size = seed
+                .and_then(|s| s.detail_size)
+                .unwrap_or_else(|| (pyramid.width(), pyramid.height()));
+            let tag = PageTag {
+                generation: loaded.intent.or(loaded.answers).unwrap_or(0),
+                slot: *index,
+                native_edge: native_size.0.max(native_size.1),
+            };
+            if let Some(existing) = self.strip.pages.get(index) {
                 let model = existing.model.read(cx);
-                model.settings() == settings
-                    && (Arc::ptr_eq(model.source(), &page.sprites)
-                        || seed
-                            .zip(existing.lease.as_ref())
-                            .is_some_and(|(s, lease)| s.lease.ptr_eq(lease)))
-            });
-            if keep_existing {
-                if let Some(existing) = self.strip.pages.get_mut(index) {
-                    existing.display_size = display_size;
-                    existing.model.update(cx, |model, _| model.resume_tiles());
+                let keep_pixels = Arc::ptr_eq(model.source(), &page.sprites)
+                    || seed
+                        .zip(existing.lease.as_ref())
+                        .is_some_and(|(seed, lease)| {
+                            if seed.lease.ptr_eq(lease) {
+                                return true;
+                            }
+                            let mut key = lease.key().clone();
+                            if key.quality != super::Quality::Detail {
+                                return false;
+                            }
+                            key.quality = super::Quality::Preview;
+                            &key == seed.lease.key()
+                        });
+                if model.settings() == settings && keep_pixels {
+                    existing.atlas.borrow_mut().tag(tag);
+                    continue;
                 }
-                continue;
             }
             if let Some(old) = self.strip.pages.remove(index) {
                 release_strip_page(old, window_id, window, &mut self.retired, cx);
@@ -832,6 +996,7 @@ impl ReaderView {
             if self.recording {
                 state.record();
             }
+            state.tag(tag);
             let atlas = Rc::new(RefCell::new(state));
             self.strip.pages.insert(
                 *index,
@@ -839,18 +1004,58 @@ impl ReaderView {
                     model,
                     atlas,
                     lease: seed.map(|s| s.lease.clone()),
-                    detail_size: seed.and_then(|s| s.detail_size),
-                    display_size,
+                    name: page.name.clone(),
+                    native_size,
                 },
             );
         }
-        // Final clamp guarantee: never exceed MAX_RESIDENT_STRIP_PAGES.
-        self.strip
-            .evict_outside(&keep, window, &mut self.retired, cx);
-        if let Some(active) = self.strip.layout.page_at_offset(self.strip.scroll_offset) {
-            self.strip.active_page = active;
+        if let Some(anchor) = displayed_anchor {
+            let displayed = self
+                .strip
+                .layout
+                .scroll_for_anchor(anchor, self.strip.viewport_main(order));
+            let adjusted_lag = self.strip.scroll_offset - displayed;
+            if (adjusted_lag - lag).abs() > 1e-6 {
+                let time = self
+                    .transforms
+                    .preferences
+                    .scroll_time(self.transition(cx).is_zero());
+                self.strip
+                    .scroll_glide
+                    .glide(Point::new(adjusted_lag - lag, 0.0), now, time);
+            }
         }
-        self.progress = format!("{}/{}", self.strip.active_page + 1, loaded.count);
+        self.sync_strip_window(window, cx);
+    }
+
+    pub(super) fn strip_file_info(&self, cx: &gpui_kit::App) -> Vec<super::PageFileInfo> {
+        self.strip
+            .pages
+            .get(&self.strip.active_page)
+            .map(|page| {
+                let model = page.model.read(cx);
+                super::PageFileInfo {
+                    name: page.name.clone(),
+                    width: page.native_size.0,
+                    height: page.native_size.1,
+                    pixel_aspect: model.settings().pixel_aspect,
+                    color: model.source().color_diagnostics().cloned(),
+                }
+            })
+            .into_iter()
+            .collect()
+    }
+
+    pub(super) fn record_strip_atlas(&self) {
+        for page in self.strip.pages.values() {
+            page.atlas.borrow_mut().record();
+        }
+    }
+
+    pub(super) fn drain_strip_atlas(&self, report: &mut AtlasReport) {
+        for page in self.strip.pages.values() {
+            report.merge(page.atlas.borrow_mut().take_report());
+        }
     }
 
     /// Drops resident strip pages when the book is closed, replaced, or re-sorted.
@@ -867,38 +1072,43 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let mut content = div().id("strip-viewport").absolute().inset_0();
-        let Some((_, count)) = self.frame else {
+        if self.frame.is_none() {
             return content;
-        };
+        }
         let order = self.transforms.book.read_order;
-        self.strip
-            .sync_geometry(count.get(), viewport, scale, order);
-        if self.transition(cx).is_zero() {
-            self.strip.scroll_glide.cancel();
-        }
-        self.sync_strip_window(window, cx);
-
         let now = self.transforms.now();
-        let lag = self.strip.scroll_glide.residual(now).x;
         let axis = self.strip.axis(order);
-        let rendered_scroll = self
-            .strip
-            .layout
-            .clamp_scroll(self.strip.scroll_offset - lag, axis.main_extent(viewport));
-        if self.strip.scroll_glide.is_active(now) {
-            window.request_animation_frame();
+        let rendered_scroll = self.strip.displayed_scroll(order, now);
+        if !self.strip.navigation_pending
+            && (self.strip.viewport != Some(viewport) || self.strip.scale != scale)
+        {
+            cx.defer_in(window, |reader, window, cx| {
+                reader.sync_strip_window(window, cx);
+                cx.notify();
+            });
         }
-        if let Some(active) = self.strip.layout.page_at_offset(rendered_scroll) {
-            self.strip.active_page = active;
-            self.progress = format!("{}/{}", active + 1, count);
+        if self.strip.scroll_glide.is_active(now) {
+            cx.on_next_frame(window, |reader, window, cx| {
+                reader.sync_strip_window(window, cx);
+                cx.notify();
+            });
+            window.request_animation_frame();
         }
 
         let zoom = self.strip.zoom;
         let default_cross = axis.cross_extent(viewport) * zoom;
+        let viewport_main = axis.main_extent(viewport);
+        let mut range = self
+            .strip
+            .layout
+            .visible_range(rendered_scroll, viewport_main, 0.0);
+        range.end = range
+            .end
+            .min(range.start.saturating_add(MAX_RESIDENT_STRIP_PAGES));
         let placements =
             self.strip
                 .layout
-                .visible_pages(axis, viewport, rendered_scroll, 0.0, |index| {
+                .placements(axis, viewport, rendered_scroll, range, |index| {
                     self.strip
                         .measured_sizes
                         .get(&index)
@@ -930,8 +1140,6 @@ impl ReaderView {
                         )),
                         viewport: clipped,
                     };
-                    let _ = page.detail_size;
-                    let _ = page.display_size;
                     content = content.child(PageElement::positioned(
                         page.model.clone(),
                         page.atlas.clone(),
@@ -960,5 +1168,73 @@ impl ReaderView {
             }
         }
         content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::{ReaderOptions, tests::page};
+
+    #[test]
+    fn a_strip_page_error_follows_the_active_page_within_one_demand() {
+        let mut app = gpui_kit::TestApp::new();
+        let options = gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                gpui_kit::point(px(0.0), px(0.0)),
+                gpui_kit::size(px(200.0), px(1500.0)),
+            ))),
+            ..Default::default()
+        };
+        let mut window = app.open_window_with_options(options, |window, cx| {
+            ReaderView::with_options(
+                "Strip error".into(),
+                ReaderOptions {
+                    strip: StripSettings {
+                        is_panorama: true,
+                        orientation: StripOrientation::Vertical,
+                        ..StripSettings::default()
+                    },
+                    ..ReaderOptions::default()
+                },
+                || {
+                    Ok((3.try_into().unwrap(), |index| match index {
+                        1 => Err("page unavailable".into()),
+                        _ => Ok(page(index)),
+                    }))
+                },
+                window,
+                cx,
+            )
+        });
+        window.draw();
+        window.update(|view, window, cx| {
+            let demand = view.strip.requested.unwrap();
+            assert!(demand.range().contains(&1));
+            assert!(view.strip.page_errors.contains_key(&1));
+            assert_eq!(view.strip.active_page, 0);
+            assert!(view.status.is_none());
+            assert!(
+                view.dispatch_registered(
+                    CommandId::JumpPage
+                        .spec()
+                        .invocation(Some(Argument::PageNumber(2)))
+                        .unwrap(),
+                    window,
+                    cx,
+                )
+            );
+            assert_eq!(view.strip.requested, Some(demand));
+            assert_eq!(view.strip.active_page, 1);
+            assert_eq!(view.status.as_deref(), Some("Page 2 — page unavailable"));
+            assert!(view.dispatch_registered(
+                CommandId::FirstPage.spec().invocation(None).unwrap(),
+                window,
+                cx,
+            ));
+            assert_eq!(view.strip.requested, Some(demand));
+            assert_eq!(view.strip.active_page, 0);
+            assert!(view.status.is_none());
+        });
     }
 }

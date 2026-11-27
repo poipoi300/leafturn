@@ -1368,6 +1368,33 @@ fn scheduled_page_list_jumps_preserve_the_occurrence_across_a_queued_sort() {
 }
 
 #[test]
+fn leaving_strip_mode_preserves_the_occurrence_across_a_queued_sort() {
+    let mut app = TestApp::new();
+    let mut window = open_sortable_reader(&mut app, BookSetting::default(), Arc::default());
+    let toggle = CommandId::ToggleStripMode.spec().invocation(None).unwrap();
+    window.update(|view, window, cx| {
+        assert!(view.dispatch_strip(toggle, window, cx));
+    });
+    window.draw();
+    let request = window.update(|view, window, cx| {
+        assert!(view.is_strip_mode());
+        assert_eq!(view.strip_active_page(), 0);
+        let listing = view.page_list.listing.as_ref().unwrap();
+        let request = listing.order().request(0).unwrap();
+        assert!(view.dispatch_sort(sort_invocation(CommandId::SortPagesByName), window, cx));
+        assert!(view.dispatch_strip(toggle, window, cx));
+        request
+    });
+    window.draw();
+    window.read(|view, _| {
+        assert!(!view.is_strip_mode());
+        let order = view.page_list.listing.as_ref().unwrap().order();
+        assert_eq!(order.ordinal(request.handle()), Some(2));
+        assert_eq!(indices(view), [2]);
+    });
+}
+
+#[test]
 fn scheduled_sort_remaps_the_occurrence_and_ignores_the_old_frame() {
     use lt_core::locator::DecodeMember;
 
@@ -1527,7 +1554,7 @@ fn stretch_shortcuts_and_registered_presets_share_the_reader_selection() {
     });
     window.read(|view, _| {
         assert_eq!(view.sizing.selection.mode(), Fit);
-        assert_eq!(view.sizing.base_scale, 1.0);
+        assert_eq!(view.sizing.base_scale(view.book_setting()), 1.0);
     });
     for (key, expected) in [
         ("z", FitHeight),
@@ -1571,11 +1598,11 @@ fn stretch_shortcuts_and_registered_presets_share_the_reader_selection() {
 
 #[test]
 fn tracking_reapplies_stretch_without_changing_book_scale() {
+    let book = BookSetting {
+        base_scale: 2.0,
+        ..BookSetting::default()
+    };
     let mut sizing = ReaderSizing::new(&ReaderOptions {
-        book: BookSetting {
-            base_scale: 2.0,
-            ..BookSetting::default()
-        },
         stretch: ReaderStretch {
             tracking: true,
             ..ReaderStretch::default()
@@ -1597,7 +1624,10 @@ fn tracking_reapplies_stretch_without_changing_book_scale() {
     let frame = measure(150.0);
     let first = sizing.fit(frame, 0.0, 1.0, false, 0).unwrap();
     assert!(first.at_origin);
-    assert_eq!(frame.place(sizing.base_scale, first.scale).0.scale, 3.0);
+    assert_eq!(
+        frame.place(sizing.base_scale(&book), first.scale).0.scale,
+        3.0
+    );
     // Tracking waits for a change: a zoom the user made is not undone.
     assert_eq!(sizing.fit(frame, 0.0, 1.5, false, 0), None);
     // A rotation is not a change tracking follows.

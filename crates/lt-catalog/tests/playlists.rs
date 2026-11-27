@@ -16,8 +16,8 @@ use lt_catalog::{
     },
 };
 use lt_core::locator::{
-    FileId, FileStamp, OccurrenceLocator, PageEvidence, PageLocator, PageSelector, Resolution,
-    RootLocator,
+    ContainerStep, FileId, FileStamp, OccurrenceLocator, PageEvidence, PageLocator, PageSelector,
+    Resolution, RootLocator,
 };
 
 fn catalog() -> (tempfile::TempDir, Catalog) {
@@ -794,6 +794,66 @@ fn a_member_name_only_ever_names_a_place_inside_its_book() {
         Err(StoreError::PageName(_))
     ));
     assert_eq!(catalog.playlist_entries(playlist).unwrap().len(), 2);
+}
+
+#[test]
+fn nested_page_marks_preserve_each_container_and_stay_inside_the_book() {
+    let (_directory, mut catalog) = catalog();
+    let book = Opened::new(absolute("/books/series"), &["page.png"]);
+    let (playlist, book_id) = catalog
+        .write(|writer| {
+            Ok((
+                writer.create_playlist("Default.nvpls")?,
+                writer.native_book(&book.root.path)?,
+            ))
+        })
+        .unwrap();
+    let page = |chapter: &str| PageLocator {
+        root: book.root.clone(),
+        occurrence: OccurrenceLocator {
+            selector: PageSelector::Nested {
+                containers: Arc::from([
+                    ContainerStep::File("volume/one.cbz".into()),
+                    ContainerStep::Member {
+                        raw_name: Arc::from(chapter.as_bytes()),
+                        duplicate: 0,
+                    },
+                ]),
+                raw_name: Arc::from(&b"page.png"[..]),
+                duplicate: 0,
+            },
+            evidence: PageEvidence::NestedMember {
+                archive: Some(book.root.stamp),
+                size: Some(100),
+                digest: None,
+            },
+        },
+    };
+    let locator = page(r"parts\chapter.cbz");
+    assert!(
+        catalog
+            .write(|writer| writer.toggle_page(playlist, book_id, &locator, Timestamp(1)))
+            .unwrap()
+    );
+    for invalid in ["../chapter.cbz", ""] {
+        assert!(matches!(
+            catalog.write(|writer| writer.toggle_page(
+                playlist,
+                book_id,
+                &page(invalid),
+                Timestamp(2)
+            )),
+            Err(StoreError::PageName(_))
+        ));
+    }
+    let entries = catalog.playlist_entries(playlist).unwrap();
+    assert_eq!(
+        texts(&entries),
+        [spelled(
+            "/books/series/volume/one.cbz/parts/chapter.cbz/page.png"
+        )]
+    );
+    assert_eq!(entries[0].mark.as_ref().unwrap().locator, locator);
 }
 
 #[test]

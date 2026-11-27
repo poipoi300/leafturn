@@ -105,11 +105,7 @@ enum Message {
     ),
     IsBookmarked(PathBuf, mpsc::Sender<Result<bool, StoreError>>),
     SpreadShift(PathBuf, mpsc::Sender<Result<Option<bool>, StoreError>>),
-    SetSpreadShift(
-        PathBuf,
-        Option<bool>,
-        mpsc::Sender<Result<Option<bool>, StoreError>>,
-    ),
+    SetSpreadShift(PathBuf, Option<bool>),
     Recent(mpsc::Sender<Result<Vec<RecentBook>, StoreError>>),
     Flush(mpsc::Sender<Result<(), StoreError>>),
     SaveHistory(bool, mpsc::Sender<()>),
@@ -328,23 +324,23 @@ impl JournalHandle {
         Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
     }
 
-    /// Persists or clears the per-book `spread.shift` override for `path` in
-    /// one immediate transaction. Durable on return, even when history saving
-    /// is disabled. Clearing an unknown book creates no record.
+    /// Queues a per-book spread shift write while saving history is enabled.
+    /// The path must be the root carried by the book's page locators.
     ///
     /// # Errors
     ///
-    /// Returns the catalog failure, or that the journal stopped.
+    /// Returns an error if the journal has stopped.
     pub fn set_spread_shift(
         &self,
         path: PathBuf,
         shifted: Option<bool>,
-    ) -> Result<Option<bool>, JournalError> {
-        let (reply, answer) = mpsc::channel();
-        self.sender
-            .send(Message::SetSpreadShift(path, shifted, reply))
-            .map_err(|_| JournalError::Stopped)?;
-        Ok(answer.recv().map_err(|_| JournalError::Stopped)??)
+    ) -> Result<(), JournalError> {
+        if self.shared.save_history.load(Ordering::Acquire) {
+            self.sender
+                .send(Message::SetSpreadShift(path, shifted))
+                .map_err(|_| JournalError::Stopped)?;
+        }
+        Ok(())
     }
 
     /// The books in history, newest first, as [`Catalog::recent_books`]
@@ -530,8 +526,12 @@ fn run(
                 });
                 let _ = reply.send(answer);
             }
-            Ok(Message::SetSpreadShift(path, shifted, reply)) => {
-                let _ = reply.send(change_spread_shift(&mut catalog, &path, shifted));
+            Ok(Message::SetSpreadShift(path, shifted)) => {
+                if shared.save_history.load(Ordering::Acquire)
+                    && let Err(error) = change_spread_shift(&mut catalog, &path, shifted)
+                {
+                    eprintln!("Could not save spread.shift — {error}");
+                }
             }
             Ok(Message::Recent(reply)) => {
                 let answer = write_all(&mut catalog, &mut pending, shared, |_| true)
@@ -721,18 +721,14 @@ fn change_spread_shift(
     catalog: &mut Catalog,
     path: &std::path::Path,
     shifted: Option<bool>,
-) -> Result<Option<bool>, StoreError> {
+) -> Result<(), StoreError> {
     catalog.write(|writer| {
-        let Some(id) = writer.find_native(path)? else {
-            let Some(value) = shifted else {
-                return Ok(None);
-            };
-            let id = writer.native_book(path)?;
-            writer.set_spread_shift(id, Some(value))?;
-            return Ok(Some(value));
+        let id = match writer.find_native(path)? {
+            Some(id) => id,
+            None if shifted.is_some() => writer.native_book(path)?,
+            None => return Ok(()),
         };
-        writer.set_spread_shift(id, shifted)?;
-        Ok(shifted)
+        writer.set_spread_shift(id, shifted)
     })
 }
 

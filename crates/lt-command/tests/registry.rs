@@ -350,6 +350,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             has_parent: true,
             can_bookmark: true,
             loupe_active: true,
+            slideshow_playing: true,
             ..BookState::default()
         }),
         window: Some(WindowState {
@@ -1409,7 +1410,15 @@ fn strip_spread_shift_and_slideshow_commands_resolve_and_report_state() {
     book.strip_mode = true;
     book.strip_orientation = lt_command::StripOrientation::Vertical;
     book.settings.single_first_page = true;
-    book.slideshow_playing = true;
+    assert_eq!(
+        PauseSlideshow.spec().enabled(&state),
+        Err(DisabledReason::SlideshowInactive)
+    );
+    assert_eq!(
+        CommandId::LoupeOn.spec().enabled(&state),
+        Err(DisabledReason::LoupeInStrip)
+    );
+    state.book.as_mut().unwrap().slideshow_playing = true;
     assert_eq!(ToggleStripMode.spec().checked(&state), Some(true));
     assert_eq!(ToggleSpreadShift.spec().checked(&state), Some(true));
     assert_eq!(ToggleSlideshow.spec().checked(&state), Some(true));
@@ -1417,6 +1426,10 @@ fn strip_spread_shift_and_slideshow_commands_resolve_and_report_state() {
     assert_eq!(ToggleSlideshow.spec().enabled(&state), Ok(()));
     assert_eq!(PlaySlideshow.spec().enabled(&state), Ok(()));
     assert_eq!(PauseSlideshow.spec().enabled(&state), Ok(()));
+    state.loading = true;
+    assert_eq!(PauseSlideshow.spec().enabled(&state), Ok(()));
+    assert_eq!(ToggleSlideshow.spec().enabled(&state), Ok(()));
+    state.loading = false;
 
     let vert = SetStripOrientation
         .spec()

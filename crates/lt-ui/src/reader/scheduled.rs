@@ -18,12 +18,13 @@ use lt_core::{
 use lt_sched::still::{Demand, Group, Horizon, Limits};
 
 use super::{
-    Command, FAILED_PAGE_SIZE, LoadedFrame, Navigation, PageSeed, ReaderOptions,
+    Command, FAILED_PAGE_SIZE, LoadedFrame, LoaderUpdate, Navigation, PageSeed, ReaderOptions,
     decode::{
         Client, DecodeCredit, DecodeFailure, DecodeKey, DecodeUrgency, DetailHint, Fetch,
         PagePixels, Quality, Ready, ScheduledBook, Shown, StartPage,
     },
     jump_anchor,
+    strip::StripDemand,
 };
 
 type Pixels = Result<PagePixels, String>;
@@ -34,8 +35,8 @@ enum Navigated {
     Moved,
     /// Nothing changed. A turn names its direction.
     Stayed(Option<Turn>),
-    /// Only a book setting the reader already shows changed.
-    Kept,
+    /// The on-screen settings or strip position changed without a new frame.
+    Kept(Option<u64>),
 }
 
 struct PageDemand {
@@ -95,13 +96,16 @@ struct ReadState {
     /// What the book was last told is on screen.
     reported: Option<(usize, Option<Half>, BookSetting)>,
     /// Active virtualised strip window being decoded, when in strip mode.
-    strip_window: Option<std::ops::Range<usize>>,
+    strip_window: Option<StripDemand>,
     /// Per-page demands for the active strip window.
     strip_pages: Vec<PageDemand>,
 }
 
 impl ReadState {
     fn new(mut options: ReaderOptions, count: NonZeroUsize, book: &mut impl ScheduledBook) -> Self {
+        if let Some(setting) = book.initial_settings() {
+            options.book = setting;
+        }
         options.book.sort_mode = options.book.sort_mode.reader_mode();
         let start = book.start().map(|start| StartPage {
             index: start.index.min(count.get() - 1),
@@ -170,10 +174,15 @@ impl ReadState {
     }
 
     fn can_navigate(&self, command: Command) -> bool {
-        if matches!(
-            command,
-            Command::Jump(..) | Command::Profile(_) | Command::StripWindow { .. }
-        ) {
+        if self.strip_window.is_some()
+            || matches!(
+                command,
+                Command::Jump(..)
+                    | Command::Profile(_)
+                    | Command::StripWindow { .. }
+                    | Command::StripPosition { .. }
+            )
+        {
             return true;
         }
         // If unknown dimensions can still change pairing or a divided half,
@@ -193,17 +202,39 @@ impl ReadState {
         let frame = self.frame(self.anchor, false);
         self.intent = input.intent;
         match input.command {
-            Command::StripWindow { start, end } => {
-                let len = self.count.get();
-                let clamped_start = start.min(len);
-                let clamped_end = end
-                    .min(len)
-                    .min(clamped_start.saturating_add(super::strip::MAX_RESIDENT_STRIP_PAGES));
-                self.strip_window = Some(clamped_start..clamped_end);
-                if clamped_start < clamped_end {
-                    self.anchor = FrameAnchor::at(clamped_start);
+            Command::StripWindow {
+                mut demand,
+                active,
+                occurrence,
+            } => {
+                if let Some(order) = self.listing.as_deref().map(PageListing::order)
+                    && let Some(request) = occurrence
+                    && !order.owns(request)
+                {
+                    self.anchor = FrameAnchor::at(
+                        order
+                            .ordinal(request.handle())
+                            .unwrap_or(self.anchor.index()),
+                    );
+                    self.strip_window = None;
+                    return Navigated::Moved;
                 }
+                let len = self.count.get();
+                demand.start = demand.start.min(len);
+                demand.end = demand.end.min(len).min(
+                    demand
+                        .start
+                        .saturating_add(super::strip::MAX_RESIDENT_STRIP_PAGES),
+                );
+                self.strip_window = Some(demand);
+                self.anchor = FrameAnchor::at(active.min(len - 1));
                 return Navigated::Moved;
+            }
+            Command::StripPosition { active, revision } => {
+                if self.strip_window.is_some() {
+                    self.anchor = FrameAnchor::at(active.min(self.count.get() - 1));
+                }
+                return Navigated::Kept(Some(revision));
             }
             Command::Turn(direction, unit) => {
                 if let Some(anchor) = frame.step(direction, unit, self.count) {
@@ -235,13 +266,15 @@ impl ReadState {
             }
             Command::Book(edit) => {
                 if edit.apply(&mut self.options.book) {
-                    self.anchor = frame.restart();
+                    if self.strip_window.is_none() {
+                        self.anchor = frame.restart();
+                    }
                     return Navigated::Moved;
                 }
             }
             Command::Profile(id) => {
                 self.options.book.effect_profile_id = id;
-                return Navigated::Kept;
+                return Navigated::Kept(None);
             }
             Command::Sort(command) => {
                 let current = self.options.book.sort_mode;
@@ -282,25 +315,24 @@ impl ReadState {
         self.next = None;
         self.strip_pages.clear();
         let now = client.now();
-        if let Some(range) = self.strip_window.clone() {
+        if let Some(strip) = self.strip_window {
             let mut jobs = Vec::new();
-            for (offset, index) in range.enumerate() {
-                let urgency = if offset < 4 {
-                    DecodeUrgency::Visible
+            for index in strip.range() {
+                let visible = strip.visible(index);
+                let (urgency, group) = if visible {
+                    (DecodeUrgency::Visible, Group::VisiblePreview)
                 } else {
-                    DecodeUrgency::Prefetch
+                    (DecodeUrgency::Prefetch, Group::Imminent)
                 };
                 let preview = book.job(index, Quality::Preview, None, urgency, client.limits());
                 let (key, result) = match preview {
                     Ok(job) => {
                         let key = job.key.clone();
-                        let group = if offset < 4 {
-                            Group::VisiblePreview
+                        let distance = if visible {
+                            0
                         } else {
-                            Group::Imminent
+                            u8::try_from(index.abs_diff(self.anchor.index())).unwrap_or(u8::MAX)
                         };
-                        let distance =
-                            u8::try_from(offset.min(usize::from(u8::MAX))).unwrap_or(u8::MAX);
                         jobs.push(Fetch {
                             job,
                             demand: demand(group, now, distance),
@@ -314,6 +346,8 @@ impl ReadState {
                 };
                 self.strip_pages.push(PageDemand { index, key, result });
             }
+            self.dimensions
+                .retain(|index, _| strip.range().contains(index));
             client.submit(self.epoch, true, jobs);
             return;
         }
@@ -440,7 +474,16 @@ impl ReadState {
         if ready.epoch != self.epoch {
             return false;
         }
-        if self.strip_window.is_some() {
+        if let Some(strip) = self.strip_window {
+            if let Some(index) = self.detail.remove(ready.key.as_ref()) {
+                if let Ok(value) = ready.value
+                    && let Some(page) = self.strip_pages.iter_mut().find(|page| page.index == index)
+                {
+                    page.result = Some(Ok(value));
+                    return true;
+                }
+                return false;
+            }
             let Some(page) = self
                 .strip_pages
                 .iter_mut()
@@ -451,10 +494,33 @@ impl ReadState {
             match ready.value {
                 Ok(value) => {
                     self.dimensions.insert(page.index, value.dimensions());
+                    // Region-backed previews already expose their native
+                    // pyramid through the tile service and have no detail hint.
+                    if strip.visible(page.index)
+                        && let Some(hint) = value.detail()
+                        && let Ok(job) = book.job(
+                            page.index,
+                            Quality::Detail,
+                            Some(hint),
+                            DecodeUrgency::Visible,
+                            client.limits(),
+                        )
+                    {
+                        self.detail.insert(job.key.clone(), page.index);
+                        client.submit(
+                            self.epoch,
+                            false,
+                            vec![Fetch {
+                                job,
+                                demand: demand(Group::VisibleRefinement, client.now(), 0),
+                            }],
+                        );
+                    }
                     page.result = Some(Ok(value));
                 }
                 Err(error) => {
-                    if let DecodeFailure::Credit { bytes, .. } = &error
+                    if strip.visible(page.index)
+                        && let DecodeFailure::Credit { bytes, .. } = &error
                         && let Ok(job) = book.job(
                             page.index,
                             Quality::Preview,
@@ -463,6 +529,7 @@ impl ReadState {
                             client.limits(),
                         )
                     {
+                        page.key = Some(job.key.clone());
                         client.submit(
                             self.epoch,
                             false,
@@ -681,9 +748,12 @@ impl ReadState {
 
     /// Tells the book what settled on screen, once per change.
     fn remember(&mut self, book: &mut impl ScheduledBook) {
-        let (index, half) = self
-            .frame(self.anchor, false)
-            .remembered(self.options.book.read_order);
+        let (index, half) = if self.strip_window.is_some() {
+            (self.anchor.index(), None)
+        } else {
+            self.frame(self.anchor, false)
+                .remembered(self.options.book.read_order)
+        };
         let current = (index, half, self.options.book.clone());
         if self.reported.as_ref() != Some(&current) {
             book.shown(Shown {
@@ -706,7 +776,7 @@ impl ReadState {
     fn loaded(&self, client: &Client, refinement: bool) -> LoadedFrame {
         let frame = self.frame(self.anchor, false);
         let mut seeds = Vec::new();
-        if let Some(strip_window) = self.strip_window.clone() {
+        if let Some(strip_window) = self.strip_window {
             let mut strip_pages = Vec::new();
             for page in &self.strip_pages {
                 let Some(result) = page.result.as_ref() else {
@@ -747,7 +817,7 @@ impl ReadState {
                 epoch: self.epoch,
                 seeds,
                 detail_error: self.detail_error.clone(),
-                strip_window: Some(strip_window),
+                strip_window: Some(strip_window.range()),
                 strip_pages,
             };
         }
@@ -874,7 +944,7 @@ pub(super) async fn run(
     mut book: impl ScheduledBook,
     client: Client,
     commands: Receiver<Navigation>,
-    completed: Sender<Result<LoadedFrame, String>>,
+    completed: Sender<LoaderUpdate>,
 ) {
     let mut state = ReadState::new(options, count, &mut book);
     state.begin(&client, &book);
@@ -884,6 +954,7 @@ pub(super) async fn run(
         let mut moved = false;
         let mut stayed = false;
         let mut kept = false;
+        let mut strip_position = None;
         let mut edge = None;
         while pending
             .front()
@@ -902,13 +973,27 @@ pub(super) async fn run(
                     stayed = true;
                     edge = turn.or(edge);
                 }
-                Navigated::Kept => kept = true,
+                Navigated::Kept(revision) => {
+                    kept = true;
+                    strip_position = revision.or(strip_position);
+                }
             }
         }
-        if kept && !moved && state.preview_sent {
+        if (state.strip_window.is_some() && (moved || kept))
+            || (kept && !moved && state.preview_sent)
+        {
             // The book hears the frame it shows with the setting as it is
             // now; a frame still to come tells it then.
             state.remember(&mut book);
+        }
+        // The close command may flush as soon as it sees this answer.
+        if let Some(revision) = strip_position
+            && completed
+                .send(LoaderUpdate::StripPositionRecorded(revision))
+                .await
+                .is_err()
+        {
+            return;
         }
         if stayed && !moved && state.preview_sent && state.drawable() {
             // A turn that moved nowhere keeps the demands and pixels of the
@@ -918,7 +1003,7 @@ pub(super) async fn run(
             loaded.edge = edge;
             loaded.restated = true;
             loaded.refined = state.refined;
-            if completed.send(Ok(loaded)).await.is_err() {
+            if completed.send(LoaderUpdate::frame(loaded)).await.is_err() {
                 return;
             }
         } else if !moved && edge.is_some() {
@@ -943,7 +1028,7 @@ pub(super) async fn run(
             // The book hears what settled before the reader can say it has,
             // so a close that waits for the reader loses no position.
             state.remember(&mut book);
-            if completed.send(Ok(loaded)).await.is_err() {
+            if completed.send(LoaderUpdate::frame(loaded)).await.is_err() {
                 return;
             }
             state.preview_sent = true;
@@ -962,17 +1047,17 @@ pub(super) async fn run(
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        if completed.send(Err(error)).await.is_err() {
+                        if completed.send(LoaderUpdate::Error(error)).await.is_err() {
                             return;
                         }
                         continue;
                     }
                 }
             }
-            let refined = state.refine(&client, &book, frame);
+            let refined = state.strip_window.is_none() && state.refine(&client, &book, frame);
             if (refined || state.detail_error.is_some())
                 && completed
-                    .send(Ok(state.loaded(&client, true)))
+                    .send(LoaderUpdate::frame(state.loaded(&client, true)))
                     .await
                     .is_err()
             {
@@ -994,7 +1079,7 @@ pub(super) async fn run(
                 if state.accept(ready, &client, &book) && state.preview_sent {
                     state.remember(&mut book);
                     if completed
-                        .send(Ok(state.loaded(&client, true)))
+                        .send(LoaderUpdate::frame(state.loaded(&client, true)))
                         .await
                         .is_err()
                     {

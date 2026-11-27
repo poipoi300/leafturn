@@ -17,7 +17,10 @@ use lt_core::atlas_budget::AtlasLimits;
 #[cfg(test)]
 use lt_core::page_order::PageRequest;
 use lt_core::pyramid::{Pyramid, TileGrid};
-use lt_core::{book_setting::PageSortMode, page_order::PageListing};
+use lt_core::{
+    book_setting::{BookSetting, PageSortMode},
+    page_order::PageListing,
+};
 use lt_format_api::FormatProvider;
 use lt_format_host::{
     book::{
@@ -49,6 +52,7 @@ const MIB: u64 = 1 << 20;
 const STAGING_BYTES: u64 = 2 * MIB;
 
 mod adjacent;
+mod archive;
 mod book_open;
 mod bookmark;
 #[cfg(test)]
@@ -62,7 +66,7 @@ use book_open::{Opening, ReaderLaunch};
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.cbr>...")
+        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr>...")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, V flips vertically, = and - zoom, Shift+R resets the view, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
@@ -70,7 +74,7 @@ fn arguments() -> clap::Command {
                 .value_parser(value_parser!(OsString))
                 .help("Books to open. Put -- before one whose name starts with -")
                 .long_help(
-                    "Books to open: folders, images, ZIP, CBZ or CBR files, or file:// URIs. \
+                    "Books to open: folders, images, ZIP, CBZ, RAR or CBR files, or file:// URIs. \
                      The first opens in the running program's selected window, or in a new one \
                      with --new-window, and each other opens in a window of its own. Put -- \
                      before a name that starts with -.",
@@ -682,33 +686,36 @@ fn open_window_for(
 }
 
 fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, String> {
-    if path.is_dir() {
-        return Book::open_folder(
-            path,
-            stills,
-            &FolderOptions {
-                recursion: options.recursion,
-                ..FolderOptions::default()
-            },
-        )
-        .map_err(|error| format!("Could not open folder — {error}"));
-    }
-    if options.zip.matches(path) {
-        return Book::open_zip(path, stills, &options.zip)
-            .map_err(|error| format!("Could not open book — {error}"));
-    }
+    let is_folder = path.is_dir();
     let mut archives = Registry::default();
-    if extension_is(path, "cbr") {
-        register(&mut archives, rar_worker()?, Executor::Worker);
+    if is_folder || options.zip.matches(path) || archive::is_rar(path) {
+        archives
+            .register_zip(&options.zip)
+            .expect("fresh registry accepts ZIP");
+        archive::register_rar(&mut archives, path)?;
     }
-    Book::open(path, &mut archives, stills)
-        .map_err(|error| format!("Could not open book — {error}"))
+    let nested = options.zip.nested;
+    let book_options = lt_format_host::book::BookOptions {
+        folder: FolderOptions {
+            recursion: options.recursion,
+            nested,
+            ..FolderOptions::default()
+        },
+        nested,
+        ..lt_format_host::book::BookOptions::default()
+    };
+    Book::open_with_options(path, &mut archives, stills, &book_options).map_err(|error| {
+        let item = if is_folder { "folder" } else { "book" };
+        format!("Could not open {item} — {error}")
+    })
 }
 
 struct ReaderBook {
     book: Book,
     policy: StillPolicy,
     provider: Arc<str>,
+    /// The per-book options resolved after consulting the journal.
+    initial: Option<BookSetting>,
     /// Where a remembered book reopens.
     start: Option<StartPage>,
     /// Where reading is reported, if the library is open.
@@ -720,6 +727,10 @@ struct ReaderBook {
 }
 
 impl ScheduledBook for ReaderBook {
+    fn initial_settings(&mut self) -> Option<BookSetting> {
+        self.initial.take()
+    }
+
     fn start(&self) -> Option<StartPage> {
         self.start
     }
@@ -1210,53 +1221,6 @@ fn register(registry: &mut Registry, provider: Box<dyn FormatProvider>, executor
         .expect("built-in providers have unique IDs");
 }
 
-#[cfg(target_os = "linux")]
-fn rar_worker() -> Result<Box<dyn FormatProvider>, String> {
-    use lt_format_host::{
-        book::MEMBER_BYTES,
-        worker::{WorkerProvider, WorkerSpec},
-    };
-
-    let program = rar_program(
-        std::env::var_os("LEAFTURN_RAR_WORKER"),
-        std::env::current_exe(),
-    )?;
-    let mut spec = WorkerSpec::new(program.clone());
-    spec.arena_bytes = u64::from(MEMBER_BYTES);
-    let worker = WorkerProvider::start(spec).map_err(|error| {
-        format!(
-            "Could not start archive pack at {} — {error}",
-            program.display()
-        )
-    })?;
-    Ok(Box::new(worker))
-}
-
-#[cfg(target_os = "linux")]
-fn rar_program(
-    configured: Option<std::ffi::OsString>,
-    current_exe: std::io::Result<PathBuf>,
-) -> Result<PathBuf, String> {
-    let program = match configured {
-        Some(path) => PathBuf::from(path),
-        None => current_exe
-            .map_err(|error| error.to_string())?
-            .with_file_name("lt-archive-worker"),
-    };
-    if !program.is_file() {
-        return Err(format!(
-            "CBR needs the archive pack at {}. Set LEAFTURN_RAR_WORKER to its path.",
-            program.display()
-        ));
-    }
-    std::fs::canonicalize(program).map_err(|error| error.to_string())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn rar_worker() -> Result<Box<dyn FormatProvider>, String> {
-    Err("The CBR archive worker currently supports Linux".into())
-}
-
 #[cfg(test)]
 #[path = "../../../fixtures/large-stills/tiled_tiff.rs"]
 mod tiled_fixture;
@@ -1369,6 +1333,7 @@ mod tests {
             book,
             policy,
             provider,
+            initial: None,
             start: None,
             journal: None,
             position: adjacent::Position::default(),
@@ -1983,6 +1948,44 @@ mod tests {
     }
 
     #[test]
+    fn open_folder_expands_direct_archives_without_recursing_into_subdirectories() {
+        let temporary = tempfile::tempdir().unwrap();
+        let nested_dir = temporary.path().join("bonus");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let sample = fixture("sample.cbz");
+        std::fs::copy(&sample, temporary.path().join("Vol 10.cbz")).unwrap();
+        std::fs::copy(&sample, temporary.path().join("Vol 2.cbz")).unwrap();
+        std::fs::copy(&sample, nested_dir.join("hidden.cbz")).unwrap();
+        let png = include_bytes!("../../../providers/lt-png/tests/fixtures/rgba-41-adam7.png");
+        std::fs::write(nested_dir.join("hidden.png"), png).unwrap();
+
+        let defaults = OpenOptions::default();
+        assert_eq!(defaults.recursion, FolderRecursion::Unremembered);
+        let mut book = open(temporary.path(), &defaults, stills(StillPolicy::default())).unwrap();
+        // Each sample.cbz has 3 pages; bonus/ is NOT traversed under default Unremembered.
+        assert_eq!(book.count(), 6);
+        assert!(
+            book.name(0).as_deref().unwrap().starts_with("Vol 2.cbz/"),
+            "{:?}",
+            book.name(0)
+        );
+        assert!(
+            book.name(3).as_deref().unwrap().starts_with("Vol 10.cbz/"),
+            "{:?}",
+            book.name(3)
+        );
+        for index in 0..book.count() {
+            assert!(
+                !book.name(index).as_deref().unwrap().contains("bonus/"),
+                "subdirectories must not be pulled in without recursion: {:?}",
+                book.name(index)
+            );
+        }
+        let first = book.order().request(0).unwrap();
+        assert!(load_page(&mut book, first).is_ok());
+    }
+
+    #[test]
     fn recursion_and_still_policy_work_together_for_folder_and_loose_pages() {
         let temporary = tempfile::tempdir().unwrap();
         let nested = temporary.path().join("chapter");
@@ -2062,20 +2065,6 @@ mod tests {
         for invalid in ["2", "0x4", "4x0"] {
             assert!(parse_size(invalid).is_err());
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_archive_pack_path_can_be_overridden_and_must_exist() {
-        let path = std::env::current_exe().unwrap();
-        let result = rar_program(Some(path.clone().into_os_string()), Ok(PathBuf::new()));
-        assert_eq!(result, Ok(path.canonicalize().unwrap()));
-        assert!(
-            rar_program(None, Ok(fixture("lt-app")))
-                .unwrap_err()
-                .contains("lt-archive-worker")
-        );
-        assert!(rar_program(None, Err(std::io::Error::other("no executable path"))).is_err());
     }
 
     #[cfg(target_os = "linux")]

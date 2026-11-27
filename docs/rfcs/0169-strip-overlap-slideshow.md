@@ -27,8 +27,12 @@ real oriented image dimensions arrive:
 
 In `lt-ui`, strip mode virtualises page residency to the visible viewport plus a
 bounded prefetch overscan capped at `MAX_RESIDENT_STRIP_PAGES` (16 pages),
-evicting off-window pages and releasing their atlas tiles immediately so memory
-and GPU atlas budgets remain bounded. Existing single-page and two-page facing
+including the on-screen position during a glide. It prioritizes previews and
+detail for pages that intersect the viewport. Region-backed previews use
+their native tile pyramid directly. The reader evicts off-window pages and
+releases their atlas tiles so memory and GPU atlas budgets remain bounded.
+The active page drives the navigation controls, title, accessibility description
+and remembered reading position. Existing single-page and two-page facing
 spread modes are unchanged when strip mode is off.
 
 ## N-type smart-scroll overlap cue
@@ -58,9 +62,10 @@ ALTER TABLE book ADD COLUMN spread_shift INTEGER
 Existing v1, v2 and v3 databases upgrade automatically after writing their
 `.v<N>.previous` snapshot, preserving all books, origins, history, bookmarks and
 reading memory with `spread_shift = NULL` (inherit default/policy). Setting
-`spread.shift` (`Some(true)` or `Some(false)`) commits immediately through
-`Catalog` / `JournalHandle` independently of `History.IsSaveHistory` and is
-restored when reopening the same book.
+`spread.shift` (`Some(true)` or `Some(false)`) queues a library journal write
+when `History.IsSaveHistory` is enabled. On reopen, restore policies read that
+override for the same book on the loader thread. The Default and Continue
+policies use their configured sources.
 
 ## Slideshow playback
 
@@ -70,11 +75,12 @@ or backward direction, loop vs stop-at-end behaviour, and `pause_on_interaction`
 A monotonic `generation` counter invalidates stale wakes on every state or
 interval change.
 
-**Zero-timer invariant:** `lt-ui` arms a timer task only while
-`Slideshow::needs_timer()` is true. Stopping, pausing, reaching the end without
-looping, manual user interaction (when `pause_on_interaction` is on), or closing
-/ replacing the book drops the timer task (`None`) immediately so there are zero
-idle wakeups.
+**Zero-timer invariant:** `lt-ui` arms a timer task while playback is ready
+to advance. A pending page turn can finish before another interval starts.
+Stopping, pausing, reaching the end without looping, a loader error or
+closing the book drops the timer. With `PauseOnInteraction` enabled, page
+navigation, viewer clicks, and manual changes to the view or book layout also
+pause playback.
 
 ## Commands and settings
 

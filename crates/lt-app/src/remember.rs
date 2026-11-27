@@ -66,23 +66,14 @@ impl Library {
         }
     }
 
-    /// The per-book `spread.shift` override persisted for `path`, if any.
-    pub fn spread_shift(&self, path: &Path) -> Option<bool> {
-        let path = path.canonicalize().ok()?;
-        match self.journal.handle().spread_shift(path) {
+    /// The per-book shift persisted for the root used by the book's locators.
+    pub fn spread_shift(&self, root: &Path) -> Option<bool> {
+        match self.journal.handle().spread_shift(root.to_owned()) {
             Ok(shifted) => shifted,
             Err(error) => {
                 eprintln!("Could not read spread.shift — {error}");
                 None
             }
-        }
-    }
-
-    /// Persists the per-book `spread.shift` override for `path`.
-    pub fn set_spread_shift(&self, path: &Path, shifted: Option<bool>) {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if let Err(error) = self.journal.handle().set_spread_shift(path, shifted) {
-            eprintln!("Could not save spread.shift — {error}");
         }
     }
 

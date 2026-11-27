@@ -274,21 +274,19 @@ impl StripLayout {
         scroll_offset: f64,
         viewport_extent: f64,
     ) -> Option<f64> {
-        let (start, end_before) = self.page_span(index)?;
-        let delta = self.set_page_extent(index, extent)?;
-        let base = if scroll_offset.is_finite() {
-            scroll_offset
+        let anchor = self.page_at_offset(scroll_offset).unwrap_or(0);
+        let start = self.page_offset(anchor)?;
+        let within = (scroll_offset - start).max(0.0);
+        self.set_page_extent(index, extent)?;
+        let new_start = self.page_offset(anchor)?;
+        let within = if index == anchor {
+            within
+                .min((new_start + extent).next_down() - new_start)
+                .max(0.0)
         } else {
-            0.0
+            within
         };
-        // Only pages wholly before the viewport's leading edge shift on-screen
-        // pixels when their extent changes.
-        let adjusted = if end_before <= base || (start < base && end_before <= base + 1e-9) {
-            base + delta
-        } else {
-            base
-        };
-        Some(self.clamp_scroll(adjusted, viewport_extent))
+        Some(self.clamp_scroll(new_start + within, viewport_extent))
     }
 
     /// Captures the scroll anchor at `scroll_offset`.
@@ -317,7 +315,8 @@ impl StripLayout {
             0.0
         };
         let target = start + (end - start) * fraction;
-        self.clamp_scroll(target, viewport_extent)
+        let edge = self.page_offset(anchor.page + 1).unwrap_or(end);
+        self.clamp_scroll(target.min(edge.next_down().max(start)), viewport_extent)
     }
 
     /// Total extent of the strip, including inter-page gaps, in O(N / `BLOCK_SIZE`).
@@ -386,28 +385,26 @@ impl StripLayout {
         if offset <= 0.0 {
             return Some(0);
         }
-        let mut acc = 0.0;
-        let last_block = self.block_sums.len() - 1;
-        for (block_idx, &sum) in self.block_sums.iter().enumerate() {
-            let first = block_idx * BLOCK_SIZE;
-            let count = (len - first).min(BLOCK_SIZE);
-            let gap_count = if block_idx == last_block {
-                count - 1
-            } else {
-                count
-            };
-            let block_span = sum + count_to_f64(gap_count) * self.gap;
-            if offset < acc + block_span || block_idx == last_block {
-                for page in first..first + count {
-                    let trailing_gap = if page + 1 < len { self.gap } else { 0.0 };
-                    let next = acc + self.extents[page] + trailing_gap;
-                    if offset < next || page + 1 == len {
-                        return Some(page);
+        let mut prefix_blocks = 0.0;
+        for (block, &sum) in self.block_sums.iter().enumerate() {
+            let first = block * BLOCK_SIZE;
+            let end = (first + BLOCK_SIZE).min(len);
+            let next_block = prefix_blocks + sum;
+            if end == len || offset < next_block + count_to_f64(end) * self.gap {
+                // Compare against the exact same sums as page_offset. Adding
+                // gaps iteratively can put the same boundary on either side.
+                let mut in_block = 0.0;
+                for page in first..end {
+                    if page > first
+                        && offset < prefix_blocks + in_block + count_to_f64(page) * self.gap
+                    {
+                        return Some(page - 1);
                     }
-                    acc = next;
+                    in_block += self.extents[page];
                 }
+                return Some(end - 1);
             }
-            acc += block_span;
+            prefix_blocks = next_block;
         }
         Some(len - 1)
     }
@@ -473,14 +470,28 @@ impl StripLayout {
         viewport: Rect,
         scroll_offset: f64,
         overscan: f64,
+        cross_extent: impl FnMut(usize) -> f64,
+    ) -> Vec<StripPlacement> {
+        let scroll = self.clamp_scroll(scroll_offset, axis.main_extent(viewport));
+        let range = self.visible_range(scroll, axis.main_extent(viewport), overscan);
+        self.placements(axis, viewport, scroll, range, cross_extent)
+    }
+
+    /// Places a bounded subset of the visible range supplied by the reader.
+    #[must_use]
+    pub fn placements(
+        &self,
+        axis: StripAxis,
+        viewport: Rect,
+        scroll: f64,
+        mut range: Range<usize>,
         mut cross_extent: impl FnMut(usize) -> f64,
     ) -> Vec<StripPlacement> {
         let viewport_main = axis.main_extent(viewport);
         if viewport_main <= 0.0 || !viewport.width().is_finite() || !viewport.height().is_finite() {
             return Vec::new();
         }
-        let scroll = self.clamp_scroll(scroll_offset, viewport_main);
-        let range = self.visible_range(scroll, viewport_main, overscan);
+        range.end = range.end.min(self.page_count());
         if range.is_empty() {
             return Vec::new();
         }
@@ -615,6 +626,20 @@ mod tests {
             running += layout.page_extent(i).unwrap() + 12.0;
         }
         assert_eq!(layout.page_offset(n), None);
+    }
+
+    #[test]
+    fn fractional_page_starts_round_trip_across_blocks() {
+        let mut layout = StripLayout::new(200, 51.17, 0.13);
+        layout.set_page_extent(5, 19.4).unwrap();
+        layout.set_page_extent(71, 31.25).unwrap();
+        for index in 0..200 {
+            assert_eq!(
+                layout.page_at_offset(layout.page_offset(index).unwrap()),
+                Some(index),
+                "page {index}",
+            );
+        }
     }
 
     #[test]

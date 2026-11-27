@@ -79,7 +79,11 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let page_count = self.frame.map_or(0, |(_, count)| count.get());
+        let page_count = if self.commands.is_closed() {
+            0
+        } else {
+            self.frame.map_or(0, |(_, count)| count.get())
+        };
         let generation = self.slideshow.model.generation();
         match (command.id(), command.argument()) {
             (CommandId::ToggleSlideshow, Some(Argument::Toggle(ToggleMode::Off)))
@@ -150,7 +154,10 @@ impl ReaderView {
     /// Arms a single one-shot timer if and only if `model.needs_timer()` is
     /// true; drops any existing timer otherwise.
     fn sync_slideshow_timer(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.slideshow.model.needs_timer() {
+        if !self.slideshow.model.needs_timer()
+            || (!self.strip.enabled && self.completed_intent != self.intent)
+            || self.strip.navigation_pending
+        {
             self.slideshow.timer = None;
             return;
         }
@@ -168,6 +175,12 @@ impl ReaderView {
         }));
     }
 
+    pub(super) fn resume_slideshow_after_turn(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.slideshow.timer.is_none() && self.slideshow.model.needs_timer() {
+            self.sync_slideshow_timer(window, cx);
+        }
+    }
+
     fn on_slideshow_tick(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.slideshow.model.generation() != generation || !self.slideshow.model.is_playing() {
             if !self.slideshow.model.needs_timer() {
@@ -177,6 +190,11 @@ impl ReaderView {
         }
         // Clear the finished handle before deciding whether to re-arm.
         self.slideshow.timer = None;
+        if (!self.strip.enabled && self.completed_intent != self.intent)
+            || self.strip.navigation_pending
+        {
+            return;
+        }
         let Some((_, count)) = self.frame else {
             self.slideshow.model.stop();
             self.restate_palette(window, cx);

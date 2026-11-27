@@ -464,6 +464,10 @@ pub const HIDDEN: &[(&str, &str)] = &[
         "Look.Pack",
         "The settings window has no folder field yet; settings.toml names the look pack.",
     ),
+    (
+        "NestedArchive.*",
+        "Nested-archive safety limits are opt-in overrides in settings.toml.",
+    ),
 ];
 
 const fn choice(value: &'static str, label: &'static str) -> Choice {

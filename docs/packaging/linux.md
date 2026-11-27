@@ -68,17 +68,16 @@ The sandbox holds only these permissions:
 | `--socket=fallback-x11` | X11 only when no Wayland compositor runs |
 | `--device=dri` | Vulkan rendering |
 | `--socket=pulseaudio` | Sound for animated and media pages |
-| `--share=network` | Warm activation (see below) |
 
 There is no `--filesystem` grant. A book opened from a file manager arrives as a document-portal path.
 The file and folder dialogs are the portal's file chooser (GPUI's `prompt_for_paths`). A picture's
 sibling folder is asked for through `lt_platform::grant`.
 
-`--share=network` is the one broad permission. A second launch hands its arguments to the running
-reader over a loopback TCP socket (`lt_platform::instance`). Each `flatpak run` gets its own network
-namespace, so without the host network the two launches cannot reach each other, and the second one
-starts its own reader. The permission can go once the hand-off moves to a socket under
-`$XDG_RUNTIME_DIR/app/io.github.poipoi300.Leafturn`, which every instance of the app shares.
+Warm activation uses a Unix-domain socket under
+`$XDG_RUNTIME_DIR/app/io.github.poipoi300.Leafturn`. Flatpak mounts that app-specific runtime
+directory into each invocation, so launches of the same profile can hand arguments to the
+running reader while keeping separate network namespaces. The manifest grants no host
+network access.
 
 ## Signed tarball
 
@@ -222,5 +221,4 @@ dir>` runs everything below on the release binaries of build C. Sway runs in a p
   and portal backends. Only wlroots (sway) was tested.
 - **A release build host** on the oldest supported glibc, and the tarball's floor measured there.
 - **The release signing key** and its published fingerprint.
-- **Flathub metadata**: screenshots in the metainfo, and review of `--share=network` until the
-  hand-off moves to a runtime-directory socket.
+- **Flathub metadata**: screenshots in the metainfo.

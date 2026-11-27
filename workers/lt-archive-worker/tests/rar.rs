@@ -1,16 +1,20 @@
 //! Open RAR through the same confined process and shared arena as the reader.
 #![cfg(target_os = "linux")]
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use lt_format_api::{ByteSource, FormatProvider, Limit, ProviderError};
 use lt_format_host::{
-    book::{Book, MEMBER_BYTES},
+    book::{Book, MEMBER_BYTES, ZipOptions},
     registry::{Executor, Registration, Registry},
     source::FileSource,
     worker::{WorkerProvider, WorkerSpec},
 };
 use lt_png::PngProvider;
+use lt_provider_zip::builder::{MemberSpec, Storage, Zip64, ZipBuilder};
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbr")
@@ -22,24 +26,34 @@ fn worker() -> WorkerProvider {
     WorkerProvider::start(spec).expect("confined archive worker starts")
 }
 
-#[test]
-fn confined_cbr_preserves_entry_order_across_forward_and_backward_turns() {
-    let mut archives = Registry::default();
-    archives
+fn archives() -> Registry {
+    let mut registry = Registry::default();
+    registry
         .register(Registration {
             provider: Box::new(worker()),
             executor: Executor::Worker,
             priority: 0,
         })
         .unwrap();
-    let mut stills = Registry::default();
-    stills
+    registry
+}
+
+fn stills() -> Registry {
+    let mut registry = Registry::default();
+    registry
         .register(Registration {
             provider: Box::new(PngProvider::default()),
             executor: Executor::Builtin,
             priority: 0,
         })
         .unwrap();
+    registry
+}
+
+#[test]
+fn confined_cbr_preserves_entry_order_across_forward_and_backward_turns() {
+    let mut archives = archives();
+    let stills = stills();
     let mut book = Book::open(&fixture(), &mut archives, stills).unwrap();
     assert_eq!(book.count(), 3);
     for (index, name, pixel) in [
@@ -51,6 +65,56 @@ fn confined_cbr_preserves_entry_order_across_forward_and_backward_turns() {
     ] {
         assert_eq!(book.name(index).as_deref(), Some(name));
         assert_eq!(book.decode(index).unwrap().frame.pixels[..4], pixel);
+    }
+}
+
+#[test]
+fn rar_chapters_inside_zip_use_the_worker_and_reopen_the_same_occurrence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rar = fs::read(fixture()).unwrap();
+    let mut archives = archives();
+    archives.register_zip(&ZipOptions::default()).unwrap();
+
+    for storage in [Storage::Stored, Storage::Deflated] {
+        let path = tmp.path().join("book.cbz");
+        let mut zip = ZipBuilder::new(fs::File::create(&path).unwrap());
+        zip.add(
+            MemberSpec {
+                storage,
+                ..MemberSpec::stored(b"chapter.cbr")
+            },
+            &rar,
+        )
+        .unwrap();
+        zip.finish(b"", Zip64::Auto).unwrap();
+
+        let mut book = Book::open(&path, &mut archives, stills()).unwrap();
+        assert_eq!(book.count(), 3);
+        assert_eq!(
+            book.name(1).as_deref(),
+            Some("chapter.cbr/chapter/page 2.PNG")
+        );
+        let handle = book.order().request(2).unwrap().handle();
+        let locator = book.locator(handle).unwrap();
+        assert_eq!(
+            book.decode(2).unwrap().frame.pixels[..4],
+            [0xed, 0xdc, 0xcf, 0xff]
+        );
+        assert_eq!(
+            book.decode(0).unwrap().frame.pixels[..4],
+            [0xff, 0xed, 0xca, 0xff]
+        );
+        assert_eq!(
+            book.spool_file_count(),
+            usize::from(storage == Storage::Deflated)
+        );
+        drop(book);
+
+        let book = Book::open(&path, &mut archives, stills()).unwrap();
+        let reopened = book
+            .locator(book.order().request(2).unwrap().handle())
+            .unwrap();
+        assert_eq!(reopened, locator);
     }
 }
 

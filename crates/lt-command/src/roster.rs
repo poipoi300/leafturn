@@ -170,8 +170,8 @@ const ZOOM_IN: &str = "=,Plus,Shift+=";
 const ZOOM_OUT: &str = "Minus,_,Shift+Minus";
 
 use Availability::{
-    Always, Book, Close, Filmstrip, Fullscreen, Jump, LoupeActive, Pages, Parent, Reload, Sibling,
-    Slider, Turn, Window,
+    Always, Book, Close, Filmstrip, Fullscreen, Jump, Loupe, LoupeActive, Pages, Parent, Reload,
+    Sibling, Slider, SlideshowPause, SlideshowToggle, Turn, Window,
 };
 
 roster! {
@@ -475,14 +475,14 @@ roster! {
         native_shortcut: Some("Ctrl+G,Ctrl+K O");
     BindingInspector => "app.binding-inspector", "Binding inspector", Window, &[],
         native_shortcut: Some("Ctrl+K I");
-    ToggleLoupe => "view.loupe.toggle", "Toggle loupe", Pages, &[
+    ToggleLoupe => "view.loupe.toggle", "Toggle loupe", Loupe, &[
         nv!("ToggleIsLoupe", parameter_type: Some("Toggle")),
     ],
         parameters: TOGGLE,
         checked_state: Checked::Loupe;
-    LoupeOn => "view.loupe.on", "Enable loupe", Pages, &[nv!("LoupeOn")],
+    LoupeOn => "view.loupe.on", "Enable loupe", Loupe, &[nv!("LoupeOn")],
         checked_state: Checked::Loupe;
-    LoupeOff => "view.loupe.off", "Disable loupe", Pages, &[nv!("LoupeOff")];
+    LoupeOff => "view.loupe.off", "Disable loupe", Loupe, &[nv!("LoupeOff")];
     LoupeScaleUp => "view.loupe.zoom.in", "Loupe zoom in", LoupeActive, &[nv!("LoupeScaleUp")];
     LoupeScaleDown => "view.loupe.zoom.out", "Loupe zoom out", LoupeActive, &[nv!("LoupeScaleDown")];
     ToggleStripMode => "view.strip.toggle", "Continuous strip mode", Book, &[
@@ -507,7 +507,7 @@ roster! {
         parameters: TOGGLE,
         checked_state: Checked::SpreadShift,
         osd: OsdPolicy::WhenChromeHidden;
-    ToggleSlideshow => "slideshow.toggle", "Toggle slideshow", Pages, &[
+    ToggleSlideshow => "slideshow.toggle", "Toggle slideshow", SlideshowToggle, &[
         nv!("ToggleSlideShow", shortcut: "F5", show_message: true, parameter_type: Some("Toggle"), reader_drop: "F5"),
     ],
         parameters: TOGGLE,
@@ -516,6 +516,6 @@ roster! {
     PlaySlideshow => "slideshow.play", "Play slideshow", Pages, &[],
         checked_state: Checked::Slideshow,
         osd: OsdPolicy::Always;
-    PauseSlideshow => "slideshow.pause", "Pause slideshow", Pages, &[],
+    PauseSlideshow => "slideshow.pause", "Pause slideshow", SlideshowPause, &[],
         osd: OsdPolicy::Always;
 }

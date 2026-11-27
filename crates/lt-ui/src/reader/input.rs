@@ -12,7 +12,10 @@ use gpui_kit::{
 };
 use lt_command::{Argument, CommandId, Invocation, TurnDirection};
 use lt_core::{reading::Turn, spread::TurnUnit, stretch::StretchCycle};
-use lt_input::{Button, Chord, InputRouter, Outcome, Scene, mouse::Point};
+use lt_input::{
+    Button, Chord, InputRouter, MouseAction, MouseTrigger, Outcome, Scene, Trigger, Wheel,
+    mouse::Point,
+};
 
 use super::{Command, ReaderView};
 
@@ -289,6 +292,12 @@ impl ReaderView {
             // closing itself, for the reader.
             return self.dispatch_hosted(command, window, cx);
         };
+        if matches!(
+            owner,
+            Owner::Cycle | Owner::Stretch | Owner::Book | Owner::Strip | Owner::Loupe
+        ) {
+            self.pause_slideshow_on_interaction(window, cx);
+        }
         match owner {
             Owner::Turn => self.dispatch_turn(command, window, cx),
             Owner::View => self.dispatch_view(command, window, cx),
@@ -443,6 +452,7 @@ impl ReaderView {
         if scene.context.in_viewer() {
             // A click on the page puts the keyboard there, as NeeView does.
             self.focus.focus(window, cx);
+            self.pause_slideshow_on_interaction(window, cx);
         }
         let logical = point(event.position);
         let scale = f64::from(window.scale_factor());
@@ -534,23 +544,49 @@ impl ReaderView {
         let modifiers = modifiers(event.modifiers);
         let vertical = wheel_units(event.delta, setting);
         let horizontal = tilt_units(event.delta, tilt_setting);
-        if self.strip.enabled
+        let plain_strip = self.strip.enabled
             && scene.context == lt_input::Context::Viewer
-            && !modifiers.ctrl
-            && !modifiers.alt
-            && !modifiers.meta
-            && self.strip_wheel(vertical, horizontal, window, cx)
-        {
-            cx.stop_propagation();
-            return;
-        }
+            && modifiers == lt_input::Modifiers::default()
+            && self.input.held().is_empty();
         let mut handled = false;
-        for (is_horizontal, units) in [(false, vertical), (true, horizontal)] {
-            if units != 0.0 {
-                let outcome = self.input.wheel(scene, modifiers, is_horizontal, units);
+        let mut strip = [0.0; 2];
+        for (axis, units) in [vertical, horizontal].into_iter().enumerate() {
+            if units == 0.0 {
+                continue;
+            }
+            let is_horizontal = axis == 1;
+            let wheel = match (is_horizontal, units > 0.0) {
+                (false, true) => Wheel::Up,
+                (false, false) => Wheel::Down,
+                (true, true) => Wheel::Right,
+                (true, false) => Wheel::Left,
+            };
+            let trigger = Trigger::Mouse(MouseTrigger {
+                modifiers,
+                held: self.input.held(),
+                action: MouseAction::Wheel(wheel),
+            });
+            let binding = self.input.keymap().lookup(&trigger).copied();
+            let continuous = plain_strip
+                && binding.map_or(is_horizontal, |binding| {
+                    !self.input.keymap().is_overridden(binding.slot)
+                });
+            let outcome = self.input.wheel(scene, modifiers, is_horizontal, units);
+            if continuous {
+                let reversed = match (binding, outcome) {
+                    (Some(binding), Outcome::Run { invocation, .. }) => {
+                        binding.invocation.id() != invocation.id()
+                            || binding.invocation.argument() != invocation.argument()
+                    }
+                    _ => false,
+                };
+                strip[axis] = if reversed { -units } else { units };
+                self.sync_which_key(window, cx);
+            } else {
                 handled |= self.apply_input(outcome, window, cx);
             }
         }
+        handled |= self.strip_wheel(strip[0], strip[1], window, cx);
         if handled {
             self.loupe.cancel_hold();
             cx.stop_propagation();

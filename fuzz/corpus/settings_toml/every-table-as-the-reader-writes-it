@@ -45,6 +45,9 @@ default_source = "neeview-46.3-loupe-config"
 [Mouse]
 default_source = "neeview-46.3-mouse-config"
 
+[NestedArchive]
+default_source = "leafturn-1-nested-archive-config"
+
 [Notice]
 NowLoadingShowMessageStyle = "TinyIconOnly"
 default_source = "neeview-46.3-notice-config"
@@ -52,6 +55,9 @@ default_source = "neeview-46.3-notice-config"
 [Performance]
 IsLoadingPageVisible = false
 default_source = "neeview-46.3-performance-config"
+
+[SlideShow]
+default_source = "neeview-46.3-slide-show-config"
 
 [Slider]
 IsEnabled = false

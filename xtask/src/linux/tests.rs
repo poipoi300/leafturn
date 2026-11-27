@@ -105,6 +105,7 @@ fn linux_release_inventory_matches_signed_reader_artifacts() {
         permissions.contains(&"--socket=wayland") && permissions.contains(&"--socket=fallback-x11")
     );
     assert!(!permissions.iter().any(|p| p.starts_with("--filesystem")));
+    assert!(!permissions.contains(&"--share=network"));
 
     let notices = notices::render(&notices::metadata(&root).unwrap(), &release::SHIPPED).unwrap();
     let version = &package_info.version;

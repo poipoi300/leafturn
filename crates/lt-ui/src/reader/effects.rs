@@ -454,6 +454,8 @@ pub(super) struct Effects {
     /// The profile the book uses. Until the reader follows the settings it
     /// is the book's own choice, which may name a profile they lack.
     profile_id: i32,
+    /// The user chose or edited a profile before the book opened.
+    chosen_while_opening: bool,
     /// Whether the panel is shown.
     pub open: bool,
     /// The layer the panel edits, top first.
@@ -471,6 +473,7 @@ impl Effects {
         Self {
             profiles: EffectProfiles::default(),
             profile_id,
+            chosen_while_opening: false,
             open: false,
             layer: 0,
             cache: EffectCache::default(),
@@ -615,18 +618,30 @@ impl ReaderView {
     pub(super) fn follow_effects(&mut self, profiles: EffectProfiles) {
         let before = self.effects.profile_id;
         let id = self.effects.follow(profiles);
-        if id != before {
-            self.use_effect_profile(id);
+        self.transforms.book.effect_profile_id = id;
+        // The opener may still recall a different profile. Resolve the
+        // provisional choice locally until the book or the user chooses it.
+        if id != before && (self.frame.is_some() || self.effects.chosen_while_opening) {
+            self.record_effect_profile(id);
         }
     }
 
-    /// Makes `id` the book's profile: the reader shows it, and the loader
-    /// records it, so the book remembers it with its page.
-    fn use_effect_profile(&mut self, id: i32) {
+    pub(super) fn follow_opened_effect_profile(&mut self, id: i32) {
+        if self.effects.chosen_while_opening {
+            return;
+        }
         self.effects.profile_id = id;
+        if self.settings.is_some() {
+            self.effects.profile_id = self.effects.profile().id;
+        }
         self.effects.clamp_layer();
-        self.transforms.book.effect_profile_id = id;
-        // The setting answers no command, so it takes no intent of its own.
+        if self.effects.profile_id != id {
+            self.record_effect_profile(self.effects.profile_id);
+        }
+    }
+
+    /// The setting answers no command, so it takes no intent of its own.
+    fn record_effect_profile(&self, id: i32) {
         // Sending fails only once the loader has stopped.
         let _ = self.commands.try_send(Navigation {
             intent: self.intent,
@@ -636,8 +651,13 @@ impl ReaderView {
 
     /// Shows the profile with `id`, which exists.
     pub(super) fn select_effect_profile(&mut self, id: i32, cx: &mut Context<Self>) {
-        if id != self.effects.profile_id {
-            self.use_effect_profile(id);
+        let first_choice =
+            self.frame.is_none() && !mem::replace(&mut self.effects.chosen_while_opening, true);
+        if first_choice || id != self.effects.profile_id {
+            self.effects.profile_id = id;
+            self.effects.clamp_layer();
+            self.transforms.book.effect_profile_id = id;
+            self.record_effect_profile(id);
         }
         cx.notify();
     }
@@ -729,10 +749,15 @@ impl ReaderView {
         change: impl FnOnce(&mut EffectStack, &mut EffectCache, usize) -> bool,
     ) -> bool {
         let layer = self.effects.layer;
-        self.edit_profiles(window, cx, |profiles, cache, id| {
-            change(&mut profiles.resolve(id).effects, cache, layer).then_some(())
-        })
-        .is_some()
+        let changed = self
+            .edit_profiles(window, cx, |profiles, cache, id| {
+                change(&mut profiles.resolve(id).effects, cache, layer).then_some(())
+            })
+            .is_some();
+        if changed && self.frame.is_none() {
+            self.select_effect_profile(self.effects.profile_id, cx);
+        }
+        changed
     }
 
     /// Turns the book's profile's effects on or off.

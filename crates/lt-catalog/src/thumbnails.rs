@@ -22,7 +22,7 @@ use std::{
 };
 
 use lt_core::locator::{
-    FileId, FileStamp, OccurrenceLocator, PageEvidence, PageLocator, PageSelector,
+    ContainerStep, FileId, FileStamp, OccurrenceLocator, PageEvidence, PageLocator, PageSelector,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -326,6 +326,48 @@ fn page_digest(selector: &PageSelector) -> [u8; 32] {
             hash.update(raw_name);
             hash.update(duplicate.to_le_bytes());
         }
+        PageSelector::Nested {
+            containers,
+            raw_name,
+            duplicate,
+        } => {
+            hash.update([3]);
+            hash.update(
+                u64::try_from(containers.len())
+                    .expect("fits u64")
+                    .to_le_bytes(),
+            );
+            for step in containers.iter() {
+                match step {
+                    ContainerStep::File(path) => {
+                        let bytes = path.as_os_str().as_encoded_bytes();
+                        hash.update([1]);
+                        hash.update(u64::try_from(bytes.len()).expect("fits u64").to_le_bytes());
+                        hash.update(bytes);
+                    }
+                    ContainerStep::Member {
+                        raw_name,
+                        duplicate,
+                    } => {
+                        hash.update([2]);
+                        hash.update(
+                            u64::try_from(raw_name.len())
+                                .expect("fits u64")
+                                .to_le_bytes(),
+                        );
+                        hash.update(raw_name);
+                        hash.update(duplicate.to_le_bytes());
+                    }
+                }
+            }
+            hash.update(
+                u64::try_from(raw_name.len())
+                    .expect("fits u64")
+                    .to_le_bytes(),
+            );
+            hash.update(raw_name);
+            hash.update(duplicate.to_le_bytes());
+        }
     }
     hash.finalize().into()
 }
@@ -377,6 +419,28 @@ fn hash_evidence(hash: &mut Sha256, occurrence: &OccurrenceLocator) {
         }
         PageEvidence::Member { size, digest } => {
             hash.update([2]);
+            hash.update(size.unwrap_or(u64::MAX).to_le_bytes());
+            match digest {
+                Some(digest) => {
+                    hash.update([1]);
+                    hash.update(digest);
+                }
+                None => hash.update([0]),
+            }
+        }
+        PageEvidence::NestedMember {
+            archive,
+            size,
+            digest,
+        } => {
+            hash.update([3]);
+            match archive {
+                Some(stamp) => {
+                    hash.update([1]);
+                    hash_stamp(hash, stamp);
+                }
+                None => hash.update([0]),
+            }
             hash.update(size.unwrap_or(u64::MAX).to_le_bytes());
             match digest {
                 Some(digest) => {

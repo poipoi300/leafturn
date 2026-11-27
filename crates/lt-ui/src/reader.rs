@@ -220,7 +220,6 @@ struct Fit {
 struct ReaderSizing {
     preferences: ReaderStretch,
     selection: StretchSelection,
-    base_scale: f64,
     refit_requested: bool,
     /// A stretch preset was chosen: the zoom starts again from 100%.
     zoom_reset: bool,
@@ -233,14 +232,17 @@ impl ReaderSizing {
         Self {
             preferences,
             selection: StretchSelection::new(preferences.policy.mode),
-            base_scale: if preferences.base_scale_enabled {
-                options.book.base_scale
-            } else {
-                1.0
-            },
             refit_requested: false,
             zoom_reset: false,
             last_fit: None,
+        }
+    }
+
+    fn base_scale(&self, book: &BookSetting) -> f64 {
+        if self.preferences.base_scale_enabled {
+            book.base_scale
+        } else {
+            1.0
         }
     }
 
@@ -343,8 +345,13 @@ enum Command {
     /// with its page.
     Profile(i32),
     StripWindow {
-        start: usize,
-        end: usize,
+        demand: strip::StripDemand,
+        active: usize,
+        occurrence: Option<PageRequest>,
+    },
+    StripPosition {
+        active: usize,
+        revision: u64,
     },
 }
 
@@ -582,6 +589,18 @@ struct LoadedFrame {
     strip_pages: Vec<(usize, PageResult)>,
 }
 
+enum LoaderUpdate {
+    Frame(Box<LoadedFrame>),
+    Error(String),
+    StripPositionRecorded(u64),
+}
+
+impl LoaderUpdate {
+    fn frame(frame: LoadedFrame) -> Self {
+        Self::Frame(Box::new(frame))
+    }
+}
+
 #[derive(Clone)]
 struct PageSeed {
     index: usize,
@@ -660,7 +679,12 @@ impl<F: PageLoader> FrameLoader<F> {
         }
     }
 
-    fn load_strip(&mut self, range: std::ops::Range<usize>, last: &LoadedFrame) -> LoadedFrame {
+    fn load_strip(
+        &mut self,
+        range: std::ops::Range<usize>,
+        anchor: FrameAnchor,
+        last: &LoadedFrame,
+    ) -> LoadedFrame {
         let len = self.count.get();
         let start = range.start.min(len);
         let end = range
@@ -673,7 +697,7 @@ impl<F: PageLoader> FrameLoader<F> {
         LoadedFrame {
             frame: last.frame,
             book: self.options.book.clone(),
-            anchor: start.min(len - 1),
+            anchor: anchor.index(),
             count: self.count,
             pages: Vec::new(),
             sort_mode: self.sortable.then_some(self.options.book.sort_mode),
@@ -724,7 +748,7 @@ impl<F: PageLoader> FrameLoader<F> {
                 self.listing = self.decode.listing();
                 Some(anchor.with_index(index))
             }
-            Command::StripWindow { .. } => None,
+            Command::StripWindow { .. } | Command::StripPosition { .. } => None,
         }
     }
 }
@@ -883,6 +907,9 @@ pub struct ReaderView {
     commands: async_channel::Sender<Navigation>,
     intent: u64,
     completed_intent: u64,
+    /// Strip positions within an unchanged demand are answered without a frame.
+    strip_position_revision: u64,
+    pending_strip_position: Option<u64>,
     loading: bool,
     show_loading: bool,
     loading_style: ShowMessageStyle,
@@ -1028,7 +1055,7 @@ impl ReaderView {
                 let (count, mut decode) = match open() {
                     Ok(opened) => opened,
                     Err(error) => {
-                        let _ = completed.send(Err(error)).await;
+                        let _ = completed.send(LoaderUpdate::Error(error)).await;
                         return;
                     }
                 };
@@ -1048,7 +1075,7 @@ impl ReaderView {
                 let preview = loader.load(anchor);
                 let mut frame = preview.frame;
                 let mut last = preview.clone();
-                if completed.send(Ok(preview)).await.is_err() {
+                if completed.send(LoaderUpdate::frame(preview)).await.is_err() {
                     return;
                 }
                 match loader.decode.finish_listing() {
@@ -1060,18 +1087,19 @@ impl ReaderView {
                         let loaded = loader.load(anchor);
                         frame = loaded.frame;
                         last = loaded.clone();
-                        if completed.send(Ok(loaded)).await.is_err() {
+                        if completed.send(LoaderUpdate::frame(loaded)).await.is_err() {
                             return;
                         }
                     }
                     Ok(None) => {}
                     Err(error) => {
                         loader.cache.clear();
-                        if completed.send(Err(error)).await.is_err() {
+                        if completed.send(LoaderUpdate::Error(error)).await.is_err() {
                             return;
                         }
                     }
                 }
+                let mut in_strip = false;
                 loop {
                     let Ok(command) = input.recv().await else {
                         return;
@@ -1088,7 +1116,15 @@ impl ReaderView {
                     let mut edge = None;
                     let mut answers = None;
                     let mut strip_window = None;
+                    let mut strip_position = None;
                     for Navigation { intent, command } in batch {
+                        if let Command::StripPosition { active, revision } = command {
+                            if in_strip {
+                                anchor = FrameAnchor::at(active.min(loader.count.get() - 1));
+                            }
+                            strip_position = Some(revision);
+                            continue;
+                        }
                         if let Command::Profile(_) = command {
                             // A setting the reader already shows: no frame
                             // answers it.
@@ -1096,11 +1132,31 @@ impl ReaderView {
                             continue;
                         }
                         answers = Some(intent);
-                        if let Command::StripWindow { start, end } = command {
-                            strip_window = Some(start..end);
+                        if let Command::StripWindow {
+                            demand,
+                            active,
+                            occurrence,
+                        } = command
+                        {
+                            if let Some(order) = loader.listing.as_deref().map(PageListing::order)
+                                && let Some(request) = occurrence
+                                && !order.owns(request)
+                            {
+                                anchor = FrameAnchor::at(
+                                    order.ordinal(request.handle()).unwrap_or(anchor.index()),
+                                );
+                                strip_window = None;
+                                in_strip = false;
+                                moved = true;
+                            } else {
+                                strip_window = Some(demand.range());
+                                in_strip = true;
+                                anchor = FrameAnchor::at(active.min(loader.count.get() - 1));
+                            }
                             continue;
                         }
                         strip_window = None;
+                        let was_strip = std::mem::take(&mut in_strip);
                         // Every step uses the result of the previous command. This
                         // matters when a shift or a direction change regroups a spread.
                         if moved && matches!(command, Command::Turn(..) | Command::Book(_)) {
@@ -1110,13 +1166,23 @@ impl ReaderView {
                         }
                         match (loader.command(frame, anchor, command), command) {
                             (Some(next), _) => {
-                                anchor = next;
+                                if !was_strip || !matches!(command, Command::Book(_)) {
+                                    anchor = next;
+                                }
                                 moved = true;
                                 edge = None;
                             }
                             (None, Command::Turn(turn, _)) => edge = Some(turn),
-                            (None, _) => {}
+                            (None, _) => moved |= was_strip,
                         }
+                    }
+                    if let Some(revision) = strip_position
+                        && completed
+                            .send(LoaderUpdate::StripPositionRecorded(revision))
+                            .await
+                            .is_err()
+                    {
+                        return;
                     }
                     let Some(answers) = answers else {
                         continue;
@@ -1124,7 +1190,7 @@ impl ReaderView {
                     // Nothing moved since the last frame: that frame answers,
                     // with the pages it already decoded.
                     let mut loaded = if let Some(range) = strip_window {
-                        loader.load_strip(range, &last)
+                        loader.load_strip(range, anchor, &last)
                     } else if moved {
                         loader.load(anchor)
                     } else {
@@ -1136,7 +1202,7 @@ impl ReaderView {
                         frame = loaded.frame;
                         last = loaded.clone();
                     }
-                    if completed.send(Ok(loaded)).await.is_err() {
+                    if completed.send(LoaderUpdate::frame(loaded)).await.is_err() {
                         return;
                     }
                 }
@@ -1166,7 +1232,7 @@ impl ReaderView {
                         scheduled::run(count, options, book, client, commands, completed).await
                     }
                     Err(error) => {
-                        let _ = completed.send(Err(error)).await;
+                        let _ = completed.send(LoaderUpdate::Error(error)).await;
                     }
                 }
             },
@@ -1200,10 +1266,7 @@ impl ReaderView {
         options: ReaderOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
-        run: impl FnOnce(
-            async_channel::Receiver<Navigation>,
-            async_channel::Sender<Result<LoadedFrame, String>>,
-        ) -> F,
+        run: impl FnOnce(async_channel::Receiver<Navigation>, async_channel::Sender<LoaderUpdate>) -> F,
     ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         focus.focus(window, cx);
@@ -1246,12 +1309,32 @@ impl ReaderView {
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(update) = updates.recv().await {
                 if view
-                    .update_in(cx, |view, window, cx| view.apply(update, window, cx))
+                    .update_in(cx, |view, window, cx| match update {
+                        LoaderUpdate::Frame(frame) => view.apply(Ok(*frame), window, cx),
+                        LoaderUpdate::Error(error) => view.apply(Err(error), window, cx),
+                        LoaderUpdate::StripPositionRecorded(revision) => {
+                            if view.pending_strip_position == Some(revision) {
+                                view.pending_strip_position = None;
+                                if view.settled() && !view.page_slider.dragging() {
+                                    view.announcer.settle();
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    })
                     .is_err()
                 {
                     return;
                 }
             }
+            let _ = view.update_in(cx, |view, window, cx| {
+                // A stopped loader cannot record positions still in its queue.
+                view.commands.close();
+                view.pending_strip_position = None;
+                view.stop_slideshow_for_close();
+                view.restate_palette(window, cx);
+                cx.notify();
+            });
         })
         .detach();
         let mut view = Self {
@@ -1271,6 +1354,8 @@ impl ReaderView {
             sort_mode: None,
             intent: 0,
             completed_intent: 0,
+            strip_position_revision: 0,
+            pending_strip_position: None,
             loading: false,
             show_loading: options.show_loading,
             loading_style: options.loading_style,
@@ -1473,6 +1558,7 @@ impl ReaderView {
     /// page, for measurement probes; drain it with [`Self::take_atlas_report`].
     pub fn record_atlas(&mut self) {
         self.recording = true;
+        self.record_strip_atlas();
         for page in self.visible.iter().flatten() {
             page.atlas.borrow_mut().record();
         }
@@ -1498,6 +1584,7 @@ impl ReaderView {
         for page in self.visible.iter().flatten().chain(leaving) {
             report.merge(page.atlas.borrow_mut().take_report());
         }
+        self.drain_strip_atlas(&mut report);
         report
     }
 
@@ -1572,7 +1659,9 @@ impl ReaderView {
 
     /// Dispatch a registered command that controls the reader's page sizing.
     pub fn dispatch_stretch(&mut self, command: Invocation, cx: &mut Context<Self>) -> bool {
-        if self.visible.is_empty() || !self.sizing.run(command) {
+        if (self.visible.is_empty() && (!self.strip.enabled || self.frame.is_none()))
+            || !self.sizing.run(command)
+        {
             return false;
         }
         if std::mem::take(&mut self.sizing.zoom_reset) {
@@ -1608,8 +1697,16 @@ impl ReaderView {
         };
         self.pause_slideshow_on_interaction(window, cx);
         number.checked_sub(1).is_some_and(|index| {
-            if self.strip.enabled && occurrence.is_none() {
-                self.strip_jump_to(index, window, cx);
+            if self.strip.enabled && !self.strip.navigation_pending {
+                let Some((_, count)) = self.frame else {
+                    return false;
+                };
+                let Some(anchor) =
+                    jump_anchor(count, self.page_list.listing.as_deref(), index, occurrence)
+                else {
+                    return false;
+                };
+                self.strip_jump_to(anchor.index(), window, cx);
                 true
             } else {
                 self.queue_navigation(Command::Jump(index, occurrence), window, cx)
@@ -1640,6 +1737,7 @@ impl ReaderView {
         {
             return true;
         }
+        self.pause_slideshow_on_interaction(window, cx);
         self.queue_navigation(Command::Sort(command), window, cx)
     }
 
@@ -1666,10 +1764,11 @@ impl ReaderView {
                 return true;
             }
         }
-        if matches!(edit, BookEdit::SpreadShift(_)) {
-            self.spread_shift_dirty = true;
+        if !self.queue_navigation(Command::Book(edit), window, cx) {
+            return false;
         }
-        self.queue_navigation(Command::Book(edit), window, cx)
+        self.spread_shift_dirty |= matches!(edit, BookEdit::SpreadShift(_));
+        true
     }
 
     fn sort_button(
@@ -1717,6 +1816,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         self.apply_update(update, window, cx);
+        self.resume_slideshow_after_turn(window, cx);
         // Pixels, or an error, may have ended the wait.
         self.sync_placeholder(cx);
         // An open palette states its commands for the frame that arrived.
@@ -1732,6 +1832,8 @@ impl ReaderView {
         let mut loaded = match update {
             Ok(loaded) => loaded,
             Err(error) => {
+                self.stop_slideshow_for_close();
+                self.strip.navigation_pending = false;
                 self.loading = false;
                 self.transforms.awaiting_turn = false;
                 self.page_slider.abandon();
@@ -1764,6 +1866,7 @@ impl ReaderView {
         }
         if !loaded.refinement {
             self.transforms.awaiting_turn = false;
+            self.strip.navigation_pending = false;
         }
         // The notice is shown once, and not again when the frame is a fallback.
         if let Some(turn) = loaded.edge.take() {
@@ -1775,20 +1878,15 @@ impl ReaderView {
         if !loaded.refinement {
             self.sort_mode = loaded.sort_mode;
             self.transforms.book.clone_from(&loaded.book);
-            // The reader decides the profile; the loader only records it.
+            if opening {
+                self.follow_opened_effect_profile(loaded.book.effect_profile_id);
+            }
+            // After opening, the reader decides the profile.
             self.transforms.book.effect_profile_id = self.effects.profile_id();
             if std::mem::take(&mut self.spread_shift_dirty) {
                 cx.emit(SpreadShiftChanged(loaded.book.single_first_page));
             }
         }
-        if loaded.strip_window.is_some() {
-            self.frame_drawable = loaded.strip_pages.iter().any(|(_, page)| page.is_ok())
-                || self.strip_resident_count() > 0;
-            self.apply_strip_pages(&loaded, window, cx);
-            cx.notify();
-            return;
-        }
-        self.frame_drawable = loaded.pages.iter().any(|(_, page)| page.is_ok());
         if !loaded.refinement {
             let reordered = match (&self.page_list.listing, &loaded.listing) {
                 (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
@@ -1796,16 +1894,43 @@ impl ReaderView {
             };
             self.page_list.follow(loaded.listing.clone(), loaded.anchor);
             self.follow_pending_layout();
-            self.filmstrip.follow(loaded.frame.first(), reordered);
+            if !self.strip.enabled || reordered {
+                self.filmstrip.follow(
+                    if self.strip.enabled {
+                        loaded.anchor
+                    } else {
+                        loaded.frame.first()
+                    },
+                    reordered,
+                );
+            }
             self.thumbnails.follow(loaded.thumbnails.clone(), window);
-            if self.strip.enabled {
+            if self.strip.enabled && (opening || reordered || loaded.strip_window.is_none()) {
                 if reordered {
                     self.release_strip_pages(window, cx);
                 }
                 self.strip
                     .follow_spread(loaded.anchor, opening || reordered);
+                if !opening && !reordered && loaded.anchor != self.strip_active_page() {
+                    self.strip_jump_to(loaded.anchor, window, cx);
+                }
             }
         }
+        if self.strip.enabled {
+            if loaded.strip_window.is_some() {
+                self.apply_strip_pages(&loaded, window, cx);
+            } else if !loaded.refinement {
+                self.sync_strip_window(window, cx);
+            }
+            self.frame_drawable = self.strip_resident_count() > 0;
+            self.status = self.strip.active_error();
+            cx.notify();
+            return;
+        }
+        if loaded.strip_window.is_some() {
+            return;
+        }
+        self.frame_drawable = loaded.pages.iter().any(|(_, page)| page.is_ok());
         if loaded.intent.is_some()
             && self.visible.iter().any(Option::is_some)
             && loaded.pages.iter().all(|(_, result)| result.is_err())
@@ -2141,6 +2266,7 @@ impl ReaderView {
             return;
         }
         if !typing && !event.is_held && self.transform_key(key, modifiers.shift, cx) {
+            self.pause_slideshow_on_interaction(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -2212,7 +2338,13 @@ impl ReaderView {
             _ => return,
         };
         self.pause_slideshow_on_interaction(window, cx);
-        self.queue_navigation(command, window, cx);
+        if self.strip.enabled
+            && let Command::Turn(turn, _) = command
+        {
+            self.strip_step(turn, window, cx);
+        } else {
+            self.queue_navigation(command, window, cx);
+        }
         cx.stop_propagation();
     }
 
@@ -2233,7 +2365,9 @@ impl ReaderView {
             self.end_of_book(turn, cx);
             return false;
         }
-        if self.detailed
+        let strip_window = matches!(command, Command::StripWindow { .. });
+        if !self.strip.enabled
+            && self.detailed
             && let Some(mut fallback) = self.fallback.clone()
         {
             fallback.intent = Some(self.intent);
@@ -2241,7 +2375,7 @@ impl ReaderView {
             self.apply(Ok(fallback), window, cx);
             self.detailed = false;
         }
-        if self.scheduled {
+        if self.scheduled && !self.strip.enabled {
             // A command that will move the page keeps the frame's decoded
             // tiles and atlas images for the frame it becomes while it leaves.
             let keeps = !self
@@ -2263,15 +2397,19 @@ impl ReaderView {
             Command::Turn(turn, _) => turn,
             _ => Turn::Next,
         };
-        self.intent += 1;
+        let intent = self.intent + 1;
         let queued = self
             .commands
-            .try_send(Navigation {
-                intent: self.intent,
-                command,
-            })
+            .try_send(Navigation { intent, command })
             .is_ok();
-        if queued && self.recording {
+        if !queued {
+            return false;
+        }
+        self.intent = intent;
+        if self.strip.enabled && !strip_window {
+            self.strip.navigation_pending = true;
+        }
+        if self.recording {
             self.log.inputs.push(probe::Input {
                 generation: self.intent,
                 at: std::time::Instant::now(),
@@ -2281,16 +2419,17 @@ impl ReaderView {
                     Command::Book(_)
                     | Command::Sort(_)
                     | Command::Profile(_)
-                    | Command::StripWindow { .. } => probe::InputKind::Other,
+                    | Command::StripWindow { .. }
+                    | Command::StripPosition { .. } => probe::InputKind::Other,
                 },
             });
         }
-        if queued && self.scheduled {
+        if self.scheduled && !strip_window {
             self.loading = true;
             self.restart_grace(cx);
             cx.notify();
         }
-        queued
+        true
     }
 
     /// Acts on a turn that has no page to go to, as `BookConfig.PageEndAction`
@@ -2533,7 +2672,8 @@ impl Render for ReaderView {
         );
         let mode = self.sizing.selection.mode();
         let native_pixels = mode == StretchMode::ActualSize;
-        let pixel_exact = native_pixels && self.sizing.base_scale == 1.0;
+        let base_scale = self.sizing.base_scale(&self.transforms.book);
+        let pixel_exact = native_pixels && base_scale == 1.0;
         let [left, right] = [0, 1].map(|slot| {
             self.visible_page(slot)
                 .map(|page| page.geometry(self.frames, native_pixels, cx))
@@ -2601,8 +2741,7 @@ impl Render for ReaderView {
                         self.transforms.pan_zoom.detach();
                     }
                 }
-                let (left_fit, right_fit) =
-                    frame.place(self.sizing.base_scale, self.transforms.manual.scale());
+                let (left_fit, right_fit) = frame.place(base_scale, self.transforms.manual.scale());
                 if self.transition(cx).is_zero() {
                     // Reduced motion ends whatever is still gliding.
                     self.transforms.glide.cancel();

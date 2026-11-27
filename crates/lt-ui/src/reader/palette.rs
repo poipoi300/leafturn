@@ -103,6 +103,8 @@ impl Unavailable {
                 DisabledReason::AlreadyInFullscreenState => "Already that way",
                 DisabledReason::NoFilmstrip => "The filmstrip is hidden",
                 DisabledReason::LoupeInactive => "Loupe is not active",
+                DisabledReason::LoupeInStrip => "Loupe is unavailable in strip mode",
+                DisabledReason::SlideshowInactive => "Slideshow is paused or stopped",
                 DisabledReason::NoEffectProfile => "No effect profile has that id",
                 DisabledReason::NoSlider => "The page slider is hidden",
                 DisabledReason::RequiresSinglePage => "Only in single-page mode",
@@ -789,7 +791,14 @@ impl ReaderView {
             .and_then(|source| source.argument)
             .and_then(|argument| ask.label(argument));
         let start = match ask {
-            Ask::Page { .. } => self.frame.map(|(frame, _)| (frame.first() + 1).to_string()),
+            Ask::Page { .. } => self.frame.map(|(frame, _)| {
+                let index = if self.strip.enabled {
+                    self.strip_active_page()
+                } else {
+                    frame.first()
+                };
+                (index + 1).to_string()
+            }),
             Ask::Choice(choices) => Some(
                 named
                     .or_else(|| {

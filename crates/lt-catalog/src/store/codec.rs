@@ -10,7 +10,8 @@ use std::{
 use lt_core::{
     book_setting::{AutoRotate, BookSetting, PageMode, PageSortMode, ReadOrder},
     locator::{
-        FileId, FileStamp, OccurrenceLocator, PageEvidence, PageLocator, PageSelector, RootLocator,
+        ContainerStep, FileId, FileStamp, OccurrenceLocator, PageEvidence, PageLocator,
+        PageSelector, RootLocator,
     },
     spread::Half,
 };
@@ -142,11 +143,73 @@ struct Occurrence {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(remote = "ContainerStep")]
+enum ContainerStepData {
+    File(#[serde(with = "native_path")] PathBuf),
+    Member { raw_name: Arc<[u8]>, duplicate: u32 },
+}
+
+#[derive(Serialize, Deserialize)]
+struct ContainerStepValue(#[serde(with = "ContainerStepData")] ContainerStep);
+
+mod container_steps {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Arc<[ContainerStep]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let items: Vec<ContainerStepValue> =
+            value.iter().cloned().map(ContainerStepValue).collect();
+        items.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<[ContainerStep]>, D::Error> {
+        let items = Vec::<ContainerStepValue>::deserialize(deserializer)?;
+        Ok(items
+            .into_iter()
+            .map(|ContainerStepValue(step)| step)
+            .collect())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(remote = "PageSelector")]
 enum Selector {
     Loose,
     File(#[serde(with = "native_path")] PathBuf),
-    Member { raw_name: Arc<[u8]>, duplicate: u32 },
+    Member {
+        raw_name: Arc<[u8]>,
+        duplicate: u32,
+    },
+    Nested {
+        #[serde(with = "container_steps")]
+        containers: Arc<[ContainerStep]>,
+        raw_name: Arc<[u8]>,
+        duplicate: u32,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StampValue(#[serde(with = "Stamp")] FileStamp);
+
+mod optional_stamp {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<FileStamp>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.map(StampValue).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<FileStamp>, D::Error> {
+        Ok(Option::<StampValue>::deserialize(deserializer)?.map(|StampValue(stamp)| stamp))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,6 +217,12 @@ enum Selector {
 enum Evidence {
     File(#[serde(with = "Stamp")] FileStamp),
     Member {
+        size: Option<u64>,
+        digest: Option<[u8; 32]>,
+    },
+    NestedMember {
+        #[serde(with = "optional_stamp")]
+        archive: Option<FileStamp>,
         size: Option<u64>,
         digest: Option<[u8; 32]>,
     },

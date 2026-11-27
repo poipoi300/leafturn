@@ -225,6 +225,9 @@ impl ReaderView {
     /// Structured file info and colour diagnostics for every visible page.
     #[must_use]
     pub fn file_info(&self, cx: &App) -> Vec<PageFileInfo> {
+        if self.strip.enabled {
+            return self.strip_file_info(cx);
+        }
         self.visible
             .iter()
             .flatten()
