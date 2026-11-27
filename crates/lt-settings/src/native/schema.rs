@@ -3,23 +3,25 @@ use lt_core::book_setting::{
     AutoRotate, BookSetting, BookSettingPolicy, PageMode, PageSelectMode, PageSortMode, ReadOrder,
     SelectMode,
 };
+use lt_core::loupe::LongButtonDownMode;
 use lt_core::notice::ShowMessageStyle;
 use lt_core::pan_zoom::{HorizontalOrigin, MovementConstraint, PageMoveType, VerticalOrigin};
 use lt_core::reading::PageEndAction;
 use lt_core::slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction};
 use lt_core::view_transform::{AutoRotatePolicy, TransformCenter, TransformPreferences};
-use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
+use lt_theme::{BackgroundMode, BrushType, CanvasColors, CustomBackground, Density, ThemeType};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 
 use super::{
-    FilmStripSettings, HistorySettings, NativeSettings, NestedArchiveSettings, SliderSettings,
+    FilmStripSettings, HistorySettings, LookSettings, LoupeSettings, MouseSettings, NativeSettings,
+    NestedArchiveSettings, SliderSettings, effects,
 };
 use crate::neeview::schema::Schema;
 
 const VERSION: i64 = 1;
 const VERSION_KEY: &str = "schema_version";
-const SOURCE_KEY: &str = "default_source";
+pub(super) const SOURCE_KEY: &str = "default_source";
 const CURRENT: &str = "BookSetting";
 const DEFAULT: &str = "BookSettingDefault";
 const POLICY: &str = "BookSettingPolicy";
@@ -46,8 +48,14 @@ const SLIDER: &str = "Slider";
 const SLIDER_SOURCE: &str = "neeview-46.3-slider-config";
 const NESTED_ARCHIVE: &str = "NestedArchive";
 const NESTED_ARCHIVE_SOURCE: &str = "leafturn-1-nested-archive-config";
+const LOUPE: &str = "Loupe";
+const LOUPE_SOURCE: &str = "neeview-46.3-loupe-config";
+const MOUSE: &str = "Mouse";
+const MOUSE_SOURCE: &str = "neeview-46.3-mouse-config";
+const LOOK: &str = "Look";
+const LOOK_SOURCE: &str = "leafturn-1-look-config";
 /// Every native table, in file order.
-pub(super) const TABLES: [&str; 13] = [
+pub(super) const TABLES: [&str; 17] = [
     CURRENT,
     DEFAULT,
     POLICY,
@@ -61,6 +69,10 @@ pub(super) const TABLES: [&str; 13] = [
     FILM_STRIP,
     SLIDER,
     NESTED_ARCHIVE,
+    LOUPE,
+    MOUSE,
+    effects::TABLE,
+    LOOK,
 ];
 const BOOK_SOURCE: &str = "neeview-46.3-book-setting-config";
 const POLICY_SOURCE: &str = "neeview-46.3-book-setting-policy-config";
@@ -169,6 +181,10 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         NESTED_ARCHIVE_SOURCE,
         &mut issues,
     );
+    let loupe: LoupeValues = read_table(document.remove(LOUPE), LOUPE, LOUPE_SOURCE, &mut issues);
+    let mouse: MouseValues = read_table(document.remove(MOUSE), MOUSE, MOUSE_SOURCE, &mut issues);
+    let effect_profiles = effects::read(document.remove(effects::TABLE), &mut issues);
+    let look: LookValues = read_table(document.remove(LOOK), LOOK, LOOK_SOURCE, &mut issues);
     for (key, value) in document {
         report_unknown(key, value, &mut issues);
     }
@@ -190,6 +206,12 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         issues.push(issue);
     }
     if let Err(issue) = validate_nested_archive(&nested_archive) {
+        issues.push(issue);
+    }
+    if let Err(issue) = validate_loupe(&loupe) {
+        issues.push(issue);
+    }
+    if let Err(issue) = validate_mouse(&mouse) {
         issues.push(issue);
     }
     if !issues.is_empty() {
@@ -214,6 +236,10 @@ pub(super) fn decode(text: &str) -> Result<NativeSettings, DecodeError> {
         },
         slider: slider.settings(),
         nested_archive: nested_archive.settings(),
+        loupe: loupe.settings(),
+        mouse: mouse.settings(),
+        effect_profiles,
+        look: look.settings(),
     })
 }
 
@@ -231,6 +257,11 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
     validate_slider(&slider)?;
     let nested_archive = NestedArchiveValues::of(settings);
     validate_nested_archive(&nested_archive)?;
+    let loupe = LoupeValues::of(settings);
+    validate_loupe(&loupe)?;
+    let mouse = MouseValues::of(settings);
+    validate_mouse(&mouse)?;
+    effects::parse(&effects::full(&settings.effect_profiles))?;
     let document = Table::from_iter([
         (VERSION_KEY.into(), Value::Integer(VERSION)),
         (
@@ -322,6 +353,22 @@ pub(super) fn encode(settings: &NativeSettings) -> Result<String, EncodeError> {
             NESTED_ARCHIVE.into(),
             Value::Table(write_table(nested_archive, NESTED_ARCHIVE_SOURCE)?),
         ),
+        (
+            LOUPE.into(),
+            Value::Table(write_table(loupe, LOUPE_SOURCE)?),
+        ),
+        (
+            MOUSE.into(),
+            Value::Table(write_table(mouse, MOUSE_SOURCE)?),
+        ),
+        (
+            effects::TABLE.into(),
+            Value::Table(effects::sparse(&settings.effect_profiles)),
+        ),
+        (
+            LOOK.into(),
+            Value::Table(write_table(LookValues::of(settings), LOOK_SOURCE)?),
+        ),
     ]);
     Ok(toml::to_string_pretty(&document)?)
 }
@@ -355,6 +402,10 @@ pub(super) fn full_table(settings: &NativeSettings, table: &str) -> Option<Table
         }),
         SLIDER => Table::try_from(SliderValues::of(settings)),
         NESTED_ARCHIVE => Table::try_from(NestedArchiveValues::of(settings)),
+        LOUPE => Table::try_from(LoupeValues::of(settings)),
+        MOUSE => Table::try_from(MouseValues::of(settings)),
+        effects::TABLE => Ok(effects::full(&settings.effect_profiles)),
+        LOOK => Table::try_from(LookValues::of(settings)),
         _ => return None,
     };
     Some(full.expect("native settings serialize to a TOML table"))
@@ -370,7 +421,18 @@ pub(super) fn assign(
 ) -> Result<(), SettingIssue> {
     let unknown = || SettingIssue::UnknownKey(format!("{table}.{key}"));
     let mut full = full_table(settings, table).ok_or_else(unknown)?;
-    *full.get_mut(key).ok_or_else(unknown)? = value;
+    // A key such as `CustomBackground.Color` names a value in a nested table.
+    let mut parts = key.split('.');
+    let mut slot = full
+        .get_mut(parts.next().unwrap_or_default())
+        .ok_or_else(unknown)?;
+    for part in parts {
+        slot = slot
+            .as_table_mut()
+            .and_then(|nested| nested.get_mut(part))
+            .ok_or_else(unknown)?;
+    }
+    *slot = value;
     let name = TABLES
         .into_iter()
         .find(|name| *name == table)
@@ -435,10 +497,26 @@ pub(super) fn assign(
             validate_nested_archive(&nested)?;
             settings.nested_archive = nested.settings();
         }
-        _ => {
+        LOUPE => {
+            let loupe: LoupeValues = full.try_into().map_err(invalid)?;
+            validate_loupe(&loupe)?;
+            settings.loupe = loupe.settings();
+        }
+        MOUSE => {
+            let mouse: MouseValues = full.try_into().map_err(invalid)?;
+            validate_mouse(&mouse)?;
+            settings.mouse = mouse.settings();
+        }
+        effects::TABLE => settings.effect_profiles = effects::parse(&full)?,
+        LOOK => {
+            let look: LookValues = full.try_into().map_err(invalid)?;
+            settings.look = look.settings();
+        }
+        HISTORY => {
             let history: HistoryValues = full.try_into().map_err(invalid)?;
             settings.history.is_save_history = history.is_save_history;
         }
+        _ => unreachable!("TABLES matches every native table"),
     }
     Ok(())
 }
@@ -473,13 +551,19 @@ fn validate_view(values: TransformPreferences) -> Result<(), SettingIssue> {
 }
 
 fn validate_background(values: &BackgroundValues) -> Result<(), SettingIssue> {
-    if (0.0..=1.0).contains(&values.auto_intensity) {
-        return Ok(());
+    if !(0.0..=1.0).contains(&values.auto_intensity) {
+        return Err(SettingIssue::InvalidValue {
+            table: BACKGROUND,
+            reason: "AutoIntensity must be between 0 and 1".into(),
+        });
     }
-    Err(SettingIssue::InvalidValue {
-        table: BACKGROUND,
-        reason: "AutoIntensity must be between 0 and 1".into(),
-    })
+    if values.custom.image_file_name.contains('\0') {
+        return Err(SettingIssue::InvalidValue {
+            table: BACKGROUND,
+            reason: "CustomBackground.ImageFileName must not contain NUL".into(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_film_strip(values: &FilmStripValues) -> Result<(), SettingIssue> {
@@ -493,12 +577,56 @@ fn validate_film_strip(values: &FilmStripValues) -> Result<(), SettingIssue> {
 }
 
 fn validate_slider(values: &SliderValues) -> Result<(), SettingIssue> {
-    if (15.0..=50.0).contains(&values.thickness) {
+    let reason = if !(15.0..=50.0).contains(&values.thickness) {
+        "Thickness must be between 15 and 50"
+    } else if !(0.0..=1.0).contains(&values.opacity) {
+        "Opacity must be between 0 and 1"
+    } else {
+        return Ok(());
+    };
+    Err(SettingIssue::InvalidValue {
+        table: SLIDER,
+        reason: reason.into(),
+    })
+}
+
+fn validate_loupe(values: &LoupeValues) -> Result<(), SettingIssue> {
+    use lt_core::loupe::{
+        MAX_SCALE, MAX_SCALE_STEP, MAX_SPEED, MIN_SCALE, MIN_SCALE_STEP, MIN_SPEED,
+    };
+
+    let reason = if !(MIN_SCALE..=MAX_SCALE).contains(&values.minimum_scale) {
+        "MinimumScale must be between 1 and 20"
+    } else if !(MIN_SCALE..=MAX_SCALE).contains(&values.maximum_scale) {
+        "MaximumScale must be between 1 and 20"
+    } else if values.minimum_scale > values.maximum_scale {
+        "MinimumScale must not exceed MaximumScale"
+    } else if !(values.minimum_scale..=values.maximum_scale).contains(&values.default_scale) {
+        "DefaultScale must be between MinimumScale and MaximumScale"
+    } else if !(MIN_SCALE_STEP..=MAX_SCALE_STEP).contains(&values.scale_step) {
+        "ScaleStep must be between 0.1 and 5"
+    } else if !(MIN_SPEED..=MAX_SPEED).contains(&values.speed) {
+        "Speed must be between 0 and 10"
+    } else {
+        return Ok(());
+    };
+    Err(SettingIssue::InvalidValue {
+        table: LOUPE,
+        reason: reason.into(),
+    })
+}
+
+fn validate_mouse(values: &MouseValues) -> Result<(), SettingIssue> {
+    use lt_core::loupe::{MAX_LONG_BUTTON_DOWN_TIME_SECS, MIN_LONG_BUTTON_DOWN_TIME_SECS};
+
+    if (MIN_LONG_BUTTON_DOWN_TIME_SECS..=MAX_LONG_BUTTON_DOWN_TIME_SECS)
+        .contains(&values.long_button_down_time)
+    {
         return Ok(());
     }
     Err(SettingIssue::InvalidValue {
-        table: SLIDER,
-        reason: "Thickness must be between 15 and 50".into(),
+        table: MOUSE,
+        reason: "LongButtonDownTime must be between 0.1 and 2".into(),
     })
 }
 
@@ -534,7 +662,7 @@ fn image_width_alias(table: Option<Value>) -> Option<Value> {
     Some(Value::Table(table))
 }
 
-fn report_unknown(path: String, value: Value, issues: &mut Vec<SettingIssue>) {
+pub(super) fn report_unknown(path: String, value: Value, issues: &mut Vec<SettingIssue>) {
     let upstream = Schema::neeview_46_3();
     if upstream
         .config
@@ -582,13 +710,7 @@ fn read_table<T: Default + Serialize + DeserializeOwned>(
         });
     }
     let mut resolved = baseline::<T>();
-    for (key, value) in overrides {
-        if let Some(field) = resolved.get_mut(&key) {
-            *field = value;
-        } else {
-            report_unknown(format!("{name}.{key}"), value, issues);
-        }
-    }
+    merge_overrides(&mut resolved, overrides, name, issues);
     resolved
         .try_into()
         .unwrap_or_else(|error: toml::de::Error| {
@@ -600,6 +722,40 @@ fn read_table<T: Default + Serialize + DeserializeOwned>(
         })
 }
 
+/// Replaces baseline values with the file's, descending into nested tables
+/// such as `Background.CustomBackground`, so a nested table may be sparse too.
+fn merge_overrides(
+    target: &mut Table,
+    overrides: Table,
+    path: &str,
+    issues: &mut Vec<SettingIssue>,
+) {
+    for (key, value) in overrides {
+        match (target.get_mut(&key), value) {
+            (Some(Value::Table(nested)), Value::Table(values)) => {
+                merge_overrides(nested, values, &format!("{path}.{key}"), issues);
+            }
+            (Some(field), value) => *field = value,
+            (None, value) => report_unknown(format!("{path}.{key}"), value, issues),
+        }
+    }
+}
+
+/// The values of `value` that differ from `defaults`, keeping only the
+/// nested tables that still hold something.
+fn sparse(value: Table, defaults: &Table) -> Table {
+    value
+        .into_iter()
+        .filter_map(|(key, value)| match (value, defaults.get(&key)) {
+            (Value::Table(nested), Some(Value::Table(base))) => {
+                let nested = sparse(nested, base);
+                (!nested.is_empty()).then_some((key, Value::Table(nested)))
+            }
+            (value, base) => (base != Some(&value)).then_some((key, value)),
+        })
+        .collect()
+}
+
 fn baseline<T: Default + Serialize>() -> Table {
     Table::try_from(T::default()).expect("settings defaults serialize to a TOML table")
 }
@@ -609,8 +765,7 @@ fn write_table<T: Default + Serialize>(
     source: &'static str,
 ) -> Result<Table, toml::ser::Error> {
     let defaults = baseline::<T>();
-    let mut sparse = Table::try_from(value)?;
-    sparse.retain(|key, value| defaults.get(key) != Some(value));
+    let mut sparse = sparse(Table::try_from(value)?, &defaults);
     sparse.insert(SOURCE_KEY.into(), Value::String(source.into()));
     Ok(sparse)
 }
@@ -907,15 +1062,39 @@ struct BackgroundValues {
     black_color: [u8; 4],
     #[serde(rename = "WhiteColor", with = "hex")]
     white_color: [u8; 4],
+    #[serde(rename = "CustomBackground")]
+    custom: CustomValues,
+}
+
+/// NeeView's `Background.CustomBackground`, a `BrushSource`.
+#[derive(Serialize, Deserialize)]
+struct CustomValues {
+    #[serde(rename = "Type", with = "BrushTypeDef")]
+    brush: BrushType,
+    #[serde(rename = "Color", with = "hex")]
+    color: [u8; 4],
+    /// NeeView's `null` is empty here: TOML has no null.
+    #[serde(rename = "ImageFileName")]
+    image_file_name: String,
 }
 
 impl BackgroundValues {
     fn of(settings: &NativeSettings) -> Self {
+        let custom = &settings.canvas.custom;
         Self {
             background_type: settings.background,
             auto_intensity: settings.canvas.auto_intensity,
             black_color: settings.canvas.black,
             white_color: settings.canvas.white,
+            custom: CustomValues {
+                brush: custom.brush,
+                color: custom.color,
+                image_file_name: custom
+                    .image
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            },
         }
     }
 
@@ -924,6 +1103,12 @@ impl BackgroundValues {
             black: self.black_color,
             white: self.white_color,
             auto_intensity: self.auto_intensity,
+            custom: CustomBackground {
+                brush: self.custom.brush,
+                color: self.custom.color,
+                image: (!self.custom.image_file_name.is_empty())
+                    .then(|| self.custom.image_file_name.clone().into()),
+            },
         }
     }
 }
@@ -942,6 +1127,74 @@ enum BackgroundModeDef {
     Black,
     White,
     Auto,
+    Check,
+    CheckDark,
+    Custom,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "BrushType")]
+enum BrushTypeDef {
+    SolidColor,
+    ImageTile,
+    ImageFill,
+    ImageUniform,
+    ImageUniformToFill,
+}
+
+/// Leafturn's look: how dense the chrome is, and which look pack it wears.
+#[derive(Serialize, Deserialize)]
+struct LookValues {
+    #[serde(rename = "Density", with = "DensityDef")]
+    density: Density,
+    /// The look pack folder; empty for none.
+    #[serde(rename = "Pack")]
+    pack: String,
+    #[serde(rename = "ApplyLayout")]
+    apply_layout: bool,
+    #[serde(rename = "ApplyKeymap")]
+    apply_keymap: bool,
+}
+
+impl LookValues {
+    fn of(settings: &NativeSettings) -> Self {
+        let look = &settings.look;
+        Self {
+            density: look.density,
+            pack: look
+                .pack
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            apply_layout: look.opt_in.layout,
+            apply_keymap: look.opt_in.keymap,
+        }
+    }
+
+    fn settings(&self) -> LookSettings {
+        LookSettings {
+            density: self.density,
+            pack: (!self.pack.is_empty()).then(|| self.pack.clone().into()),
+            opt_in: lt_theme::OptIn {
+                layout: self.apply_layout,
+                keymap: self.apply_keymap,
+            },
+        }
+    }
+}
+
+impl Default for LookValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Density")]
+enum DensityDef {
+    Compact,
+    Comfortable,
+    Touch,
 }
 
 /// An opaque colour as `#RRGGBB`. Either case loads; saving writes upper case.
@@ -1004,6 +1257,12 @@ struct SliderValues {
     mouse_wheel_action: SliderMouseWheelAction,
     #[serde(rename = "IsSliderLinkedFilmStrip")]
     is_linked_film_strip: bool,
+    #[serde(rename = "IsHidePageSlider")]
+    is_hide_page_slider: bool,
+    #[serde(rename = "IsHidePageSliderInAutoHideMode")]
+    is_hide_page_slider_in_auto_hide_mode: bool,
+    #[serde(rename = "Opacity")]
+    opacity: f64,
 }
 
 impl SliderValues {
@@ -1017,6 +1276,9 @@ impl SliderValues {
             is_sync_page_mode: slider.is_sync_page_mode,
             mouse_wheel_action: slider.mouse_wheel_action,
             is_linked_film_strip: slider.is_linked_film_strip,
+            is_hide_page_slider: slider.is_hide_page_slider,
+            is_hide_page_slider_in_auto_hide_mode: slider.is_hide_page_slider_in_auto_hide_mode,
+            opacity: slider.opacity,
         }
     }
 
@@ -1029,6 +1291,9 @@ impl SliderValues {
             is_sync_page_mode: self.is_sync_page_mode,
             mouse_wheel_action: self.mouse_wheel_action,
             is_linked_film_strip: self.is_linked_film_strip,
+            is_hide_page_slider: self.is_hide_page_slider,
+            is_hide_page_slider_in_auto_hide_mode: self.is_hide_page_slider_in_auto_hide_mode,
+            opacity: self.opacity,
         }
     }
 }
@@ -1147,4 +1412,114 @@ impl Default for NestedArchiveValues {
     fn default() -> Self {
         Self::of(&NativeSettings::default())
     }
+}
+
+/// The `LoupeConfig` values.
+#[derive(Serialize, Deserialize)]
+struct LoupeValues {
+    #[serde(rename = "IsLoupeCenter")]
+    is_loupe_center: bool,
+    #[serde(rename = "MinimumScale")]
+    minimum_scale: f64,
+    #[serde(rename = "MaximumScale")]
+    maximum_scale: f64,
+    #[serde(rename = "DefaultScale")]
+    default_scale: f64,
+    #[serde(rename = "ScaleStep")]
+    scale_step: f64,
+    #[serde(rename = "IsResetByRestart")]
+    is_reset_by_restart: bool,
+    #[serde(rename = "IsResetByPageChanged")]
+    is_reset_by_page_changed: bool,
+    #[serde(rename = "IsWheelScalingEnabled")]
+    is_wheel_scaling_enabled: bool,
+    #[serde(rename = "Speed")]
+    speed: f64,
+    #[serde(rename = "IsEscapeKeyEnabled")]
+    is_escape_key_enabled: bool,
+    #[serde(rename = "IsVisibleLoupeInfo")]
+    is_visible_loupe_info: bool,
+    #[serde(rename = "IsBaseOnOriginal")]
+    is_base_on_original: bool,
+}
+
+impl LoupeValues {
+    fn of(settings: &NativeSettings) -> Self {
+        let loupe = settings.loupe;
+        Self {
+            is_loupe_center: loupe.is_loupe_center,
+            minimum_scale: loupe.minimum_scale,
+            maximum_scale: loupe.maximum_scale,
+            default_scale: loupe.default_scale,
+            scale_step: loupe.scale_step,
+            is_reset_by_restart: loupe.is_reset_by_restart,
+            is_reset_by_page_changed: loupe.is_reset_by_page_changed,
+            is_wheel_scaling_enabled: loupe.is_wheel_scaling_enabled,
+            speed: loupe.speed,
+            is_escape_key_enabled: loupe.is_escape_key_enabled,
+            is_visible_loupe_info: loupe.is_visible_loupe_info,
+            is_base_on_original: loupe.is_base_on_original,
+        }
+    }
+
+    fn settings(&self) -> LoupeSettings {
+        LoupeSettings {
+            is_loupe_center: self.is_loupe_center,
+            minimum_scale: self.minimum_scale,
+            maximum_scale: self.maximum_scale,
+            default_scale: self.default_scale,
+            scale_step: self.scale_step,
+            is_reset_by_restart: self.is_reset_by_restart,
+            is_reset_by_page_changed: self.is_reset_by_page_changed,
+            is_wheel_scaling_enabled: self.is_wheel_scaling_enabled,
+            speed: self.speed,
+            is_escape_key_enabled: self.is_escape_key_enabled,
+            is_visible_loupe_info: self.is_visible_loupe_info,
+            is_base_on_original: self.is_base_on_original,
+        }
+    }
+}
+
+impl Default for LoupeValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
+
+/// The `MouseConfig` long-press values the reader acts on.
+#[derive(Serialize, Deserialize)]
+struct MouseValues {
+    #[serde(rename = "LongButtonDownMode", with = "LongButtonDownModeDef")]
+    long_button_down_mode: LongButtonDownMode,
+    #[serde(rename = "LongButtonDownTime")]
+    long_button_down_time: f64,
+}
+
+impl MouseValues {
+    fn of(settings: &NativeSettings) -> Self {
+        Self {
+            long_button_down_mode: settings.mouse.long_button_down_mode,
+            long_button_down_time: settings.mouse.long_button_down_time,
+        }
+    }
+
+    fn settings(&self) -> MouseSettings {
+        MouseSettings {
+            long_button_down_mode: self.long_button_down_mode,
+            long_button_down_time: self.long_button_down_time,
+        }
+    }
+}
+
+impl Default for MouseValues {
+    fn default() -> Self {
+        Self::of(&NativeSettings::default())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LongButtonDownMode")]
+enum LongButtonDownModeDef {
+    None,
+    Loupe,
 }

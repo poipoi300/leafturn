@@ -102,7 +102,7 @@ impl<W: Write + Seek> ZipBuilder<W> {
         let body: &[u8] = match spec.storage {
             Storage::Stored => data,
             Storage::Deflated => {
-                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
                 encoder.write_all(data)?;
                 stored = encoder.finish()?;
                 &stored

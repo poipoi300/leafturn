@@ -110,11 +110,16 @@ impl ReaderView {
     }
 
     /// Whether `handle` is a panel that is on screen, or not a panel at all.
-    fn on_screen(&self, handle: &FocusHandle) -> bool {
+    /// One of the Effects panel's controls counts when the panel draws it.
+    pub(super) fn on_screen(&self, handle: &FocusHandle) -> bool {
         if *handle == self.page_list.focus {
             self.page_list.open
         } else if *handle == self.history.focus {
             self.history.open
+        } else if *handle == self.file_info.focus {
+            self.file_info.open
+        } else if self.effects.owns(handle) {
+            self.effects.active_controls().contains(handle)
         } else if *handle == self.page_slider.focus {
             self.page_slider.visible
         } else if *handle == self.filmstrip.focus {
@@ -146,6 +151,8 @@ impl ReaderView {
         if close_panels {
             self.page_list.open = false;
             self.history.open = false;
+            self.file_info.open = false;
+            self.effects.open = false;
         }
         self.focus_return = from
             .filter(|handle| self.on_screen(handle))

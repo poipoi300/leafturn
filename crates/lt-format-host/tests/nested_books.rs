@@ -230,6 +230,171 @@ impl Session for MockArchiveSession {
 }
 
 #[test]
+fn nested_zip_indexes_spill_in_the_configured_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spill = tmp.path().join("indexes");
+    let path = tmp.path().join("outer.cbz");
+    let inner = build_zip([(MemberSpec::stored(b"page.png"), PNG_A)]);
+    let mut builder = ZipBuilder::new(Cursor::new(Vec::new()));
+    builder
+        .add(MemberSpec::stored(b"chapter.cbz"), &inner)
+        .unwrap();
+    for n in 0..30_000 {
+        let name = format!("meta/{n:05}.txt");
+        builder
+            .add(MemberSpec::stored(name.as_bytes()), b"x")
+            .unwrap();
+    }
+    fs::write(
+        &path,
+        builder.finish(b"", Zip64::Auto).unwrap().into_inner(),
+    )
+    .unwrap();
+    let options = ZipOptions {
+        index_budget: 1 << 20,
+        spill_dir: spill.clone(),
+        ..ZipOptions::default()
+    };
+    assert!(matches!(
+        Book::open_zip(&path, stills(), &options),
+        Err(BookError::Zip(lt_provider_zip::ZipError::Io(error)))
+            if error.kind() == std::io::ErrorKind::NotFound
+    ));
+    fs::create_dir(&spill).unwrap();
+    let mut book = Book::open_zip(&path, stills(), &options).unwrap();
+    assert_eq!(book.name(0).as_deref(), Some("chapter.cbz/page.png"));
+    assert_eq!(book.decode(0).unwrap().frame.shape.width, 41);
+    drop(book);
+    assert!(fs::read_dir(&spill).unwrap().next().is_none());
+}
+
+struct HintedArchive {
+    info: ProviderInfo,
+    entries: Vec<Entry>,
+}
+
+impl FormatProvider for HintedArchive {
+    fn info(&self) -> &ProviderInfo {
+        &self.info
+    }
+
+    fn probe(&mut self, _: &[u8], name: Option<&str>) -> Result<ProbeResult, ProviderError> {
+        Ok(if name == Some("book.epub") {
+            ProbeResult {
+                score: 100,
+                media: MediaClass::Archive,
+                access: AccessClass::Forward,
+            }
+        } else {
+            ProbeResult::NOT_MINE
+        })
+    }
+
+    fn open(&mut self, _: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
+        Ok(Box::new(ListingOnly(self.entries.clone())))
+    }
+}
+
+struct ListingOnly(Vec<Entry>);
+
+impl Session for ListingOnly {
+    fn describe(&mut self) -> Result<Description, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    fn decode(&mut self, _: &DecodeRequest, _: &mut dyn FrameSink) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    fn list(&mut self, _: u64, _: u32) -> Result<ListPage, ProviderError> {
+        Ok(ListPage {
+            entries: std::mem::take(&mut self.0),
+            next: None,
+        })
+    }
+}
+
+#[test]
+fn nested_provider_keeps_chapters_and_reads_through_its_zip_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("book.epub");
+    let inner = build_zip([(MemberSpec::stored(b"leaf.png"), PNG_A)]);
+    fs::write(
+        &path,
+        build_zip([
+            (MemberSpec::stored(b"inner.cbz"), inner.as_slice()),
+            (MemberSpec::stored(b"direct.png"), PNG_B),
+        ]),
+    )
+    .unwrap();
+
+    let entry = |token, name: &[u8], kind, hint: Option<&str>, size| Entry {
+        token,
+        raw_name: name.to_vec(),
+        encoding_hint: hint.map(str::to_owned),
+        kind,
+        size,
+        packed_size: None,
+        access: AccessClass::Forward,
+    };
+    let mut archives = zip_archives(NestedArchiveLimits::DEFAULT);
+    archives
+        .register(Registration {
+            provider: Box::new(HintedArchive {
+                info: ProviderInfo {
+                    id: "org.leafturn.test-hinted".into(),
+                    version: "1.0.0".into(),
+                    media: vec![MediaClass::Archive],
+                    extensions: vec!["epub".into()],
+                },
+                entries: vec![
+                    entry(
+                        0,
+                        b"inner.cbz",
+                        EntryKind::File,
+                        None,
+                        Some(inner.len() as u64),
+                    ),
+                    entry(
+                        1,
+                        b"direct.png",
+                        EntryKind::File,
+                        None,
+                        Some(PNG_B.len() as u64),
+                    ),
+                    entry(
+                        2,
+                        b"rtl",
+                        EntryKind::Directory,
+                        Some("lt:epub-direction"),
+                        None,
+                    ),
+                    entry(
+                        3,
+                        b"Direct",
+                        EntryKind::Directory,
+                        Some("lt:epub-toc"),
+                        Some(1),
+                    ),
+                ],
+            }),
+            executor: Executor::Wasm,
+            priority: 0,
+        })
+        .unwrap();
+    archives.pin("epub", "org.leafturn.test-hinted");
+    let mut book = Book::open(&path, &mut archives, stills()).unwrap();
+    assert_eq!(
+        book.direction(),
+        lt_core::book_setting::ReadOrder::RightToLeft
+    );
+    assert_eq!(book.chapters()[0].page_index, 1);
+    assert_eq!(book.name(0).as_deref(), Some("inner.cbz/leaf.png"));
+    assert_eq!(book.name(1).as_deref(), Some("direct.png"));
+    assert_eq!(book.decode(1).unwrap().frame.shape.width, 64);
+}
+
+#[test]
 fn folder_containing_archives_and_loose_images_opens_sorts_and_reconciles() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("series");

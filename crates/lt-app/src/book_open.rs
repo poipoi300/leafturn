@@ -16,7 +16,7 @@ use lt_command::InputSettings;
 use lt_command::{CommandId, DisabledReason, ToggleMode};
 use lt_format_host::{
     adjacent::{AdjacentBooks, AdjacentError, AdjacentLimits},
-    book::{FolderOptions, is_still},
+    book::{FolderOptions, is_page},
     still::StillPolicy,
 };
 use lt_input::{InputRouter, Overrides, ShortcutEditor};
@@ -180,7 +180,7 @@ impl ReaderLaunch {
     }
 
     pub fn supports(&self, path: &Path) -> bool {
-        path.is_dir() || self.is_archive(path) || is_still(&stills(self.still.clone()), path)
+        path.is_dir() || self.is_archive(path) || is_page(&stills(self.still.clone()), path)
     }
 
     /// Whether `path` opens as an archive book.
@@ -332,7 +332,7 @@ impl ReaderLaunch {
             &FolderOptions::default().exclusions,
             AdjacentLimits::default(),
             |path| self.is_archive(path),
-            |path| is_still(&stills, path),
+            |path| is_page(&stills, path),
         )
     }
 
@@ -385,12 +385,14 @@ impl ReaderLaunch {
             book: self.settings.settings_for_open(remembered, false),
             transforms: self.settings.view_transforms,
             background: self.settings.background,
-            canvas: self.settings.canvas,
+            canvas: self.settings.canvas.clone(),
+            look: self.settings.look.clone(),
             page_end_action: self.settings.page_end_action,
             show_loading: self.settings.loading_page_visible,
             loading_style: self.settings.loading_style,
             film_strip: self.settings.film_strip,
             slider: self.settings.slider,
+            loupe: self.settings.loupe_config(),
             input: InputRouter::new(
                 InputSettings {
                     preset: self.keymap.base,

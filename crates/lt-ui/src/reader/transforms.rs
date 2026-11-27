@@ -104,13 +104,11 @@ impl Transforms {
         self.epoch = self.epoch.checked_sub(by).expect("the clock has room");
     }
 
-    /// The listing's handle for the frame's first page in book order, which
-    /// survives a sort that moves it to another ordinal.
-    pub fn first_handle(&self) -> Option<PageHandle> {
-        self.frame_pages
-            .iter()
-            .min_by_key(|(placement, _)| placement.index)
-            .and_then(|(_, handle)| *handle)
+    /// The frame's placements left to right, each with the listing's
+    /// handle for its page, which survives a sort that moves it to another
+    /// ordinal.
+    pub fn frame_pages(&self) -> &[(PagePlacement, Option<PageHandle>)] {
+        &self.frame_pages
     }
 
     /// Follows a newly published frame, returning whether it is a different
@@ -317,6 +315,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> (BookSetting, ViewTransform) {
         let id = window.window_handle().window_id().as_u64();
+        self.loupe.exit();
         self.transforms.compositor.clear(window);
         self.fade = None;
         self.clear_outgoing(window, cx);
@@ -328,6 +327,8 @@ impl ReaderView {
             page.atlas.borrow_mut().release(window);
         }
         self.thumbnails.follow(None, window);
+        // A repeated canvas tile belongs to this window's atlas.
+        self.appearance.tiles.release(window);
         (self.transforms.book.clone(), self.transforms.manual)
     }
 

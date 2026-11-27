@@ -5,13 +5,18 @@
 //! fps=30 duration=10 audio=48000x2`). It exists to test the protocol, the
 //! host's clock and scheduler, and the cost of the shared-memory path itself
 //! without a codec.
+//!
+//! A playback rate is honoured the cheap way: the tone is resampled rather
+//! than time-stretched, but every chunk is labelled with the media time it
+//! covers, which is what the host's clock follows.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{
-    FrameMeta, MediaInfo, SeekMode, StreamCaps, TrackInfo, TrackKind, pattern,
+    ColourInfo, FrameMeta, MediaDetails, MediaInfo, Orientation, SeekMode, StreamCaps, TrackInfo,
+    TrackKind, VideoDetails, pattern,
 };
 use lt_source::ByteSource;
 
@@ -106,6 +111,8 @@ struct Control {
     generation: u32,
     start_us: i64,
     stop: bool,
+    /// Playback rate times 1000 for this generation.
+    milli: u32,
 }
 
 #[derive(Debug)]
@@ -133,11 +140,23 @@ impl Shared {
 }
 
 /// The synthetic backend.
-#[derive(Default)]
 pub struct Synthetic {
     spec: Option<Spec>,
     shared: Option<Arc<Shared>>,
     threads: Vec<JoinHandle<()>>,
+    /// Playback rate times 1000, applied from the next restart.
+    rate: u32,
+}
+
+impl Default for Synthetic {
+    fn default() -> Self {
+        Self {
+            spec: None,
+            shared: None,
+            threads: Vec::new(),
+            rate: 1000,
+        }
+    }
 }
 
 impl Drop for Synthetic {
@@ -226,13 +245,15 @@ fn audio(spec: Spec, rate: u32, channels: u16, output: &Output, shared: &Shared)
         let mut frame =
             u64::try_from(control.start_us.max(0)).unwrap_or(0) * u64::from(rate) / 1_000_000;
         let total = u64::from(spec.duration_s) * u64::from(rate);
-        while frame + chunk as u64 <= total {
+        // Media sample frames one chunk of output covers at this rate.
+        let step = (chunk as u64 * u64::from(control.milli) / 1000).max(1);
+        while frame + step <= total {
             let pts = i64::try_from(frame * 1_000_000 / u64::from(rate)).unwrap_or(i64::MAX);
             let pcm = tone(rate, channels, frame, chunk);
             if let Err(Cancelled) = output.write_audio(control.generation, pts, &pcm) {
                 break;
             }
-            frame += chunk as u64;
+            frame += step;
         }
     }
 }
@@ -296,6 +317,7 @@ impl Backend for Synthetic {
                 generation: 0,
                 start_us: 0,
                 stop: false,
+                milli: self.rate,
             }),
             changed: Condvar::new(),
         });
@@ -323,12 +345,36 @@ impl Backend for Synthetic {
         let mut control = shared.lock();
         control.generation = generation;
         control.start_us = pts_us;
+        control.milli = self.rate;
         shared.changed.notify_all();
         Ok(())
     }
 
-    fn set_rate(&mut self, _milli: u32) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported)
+    fn set_rate(&mut self, milli: u32) -> Result<(), ProviderError> {
+        self.rate = milli;
+        Ok(())
+    }
+
+    fn confinable(&self) -> bool {
+        true
+    }
+
+    fn details(&self) -> Result<MediaDetails, ProviderError> {
+        let spec = self.spec.ok_or(ProviderError::SessionExpired)?;
+        Ok(MediaDetails {
+            video: Some(VideoDetails {
+                track: 0,
+                coded_width: spec.width,
+                coded_height: spec.height,
+                sample_aspect: (1, 1),
+                orientation: Orientation::UPRIGHT,
+                display_width: spec.width,
+                display_height: spec.height,
+                colour: ColourInfo::SRGB,
+                hdr: None,
+            }),
+            subtitles: Vec::new(),
+        })
     }
 
     fn select_track(

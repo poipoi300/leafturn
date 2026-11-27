@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use lt_command::{
     Argument, ArgumentError, ArgumentKind, Availability, Background, BookState, Checked, CommandId,
     DeferredPhase, Direction, DisabledReason, Disposition, InputScheme, LegacyName,
-    LegacyResolution, LineBreakStop, NameError, OsdPolicy, ParameterSchema, Preset, ReaderState,
-    RetiredAlias, ScriptEvent, ScrollPattern, Stretch, ToggleMode, TurnDirection, WindowState,
-    resolve_neeview,
+    LegacyResolution, LineBreakStop, NameError, OsdPolicy, PageReadOrder, ParameterSchema, Preset,
+    ReaderState, RetiredAlias, ScriptEvent, ScrollPattern, Stretch, ToggleMode, TurnDirection,
+    WindowState, resolve_neeview,
 };
 use lt_core::{
     book_setting::{PageMode, ReadOrder},
@@ -163,6 +163,8 @@ fn neeview_command_names_resolve_or_have_an_explicit_disposition() {
                     _ => panic!("unexpected script event {stem}"),
                 };
                 assert_eq!(script.event, Some(expected));
+                assert_eq!(expected.stem(), stem);
+                assert!(ScriptEvent::ALL.contains(&expected));
                 assert_eq!(script.clone, None);
                 assert_eq!(
                     resolve_neeview(&format!("{name}:1")),
@@ -333,7 +335,7 @@ fn published_roster() -> Vec<(&'static str, Vec<&'static str>)> {
 fn reading_command_roster_uses_unique_typed_ids() {
     let published = published_roster();
     let roster = CommandId::all();
-    assert_eq!(published.len(), 56);
+    assert_eq!(published.len(), 72);
     assert_eq!(roster.len(), published.len());
 
     let ledger = ledger();
@@ -347,14 +349,19 @@ fn reading_command_roster_uses_unique_typed_ids() {
             has_next_book: true,
             has_parent: true,
             can_bookmark: true,
+            loupe_active: true,
             ..BookState::default()
         }),
         window: Some(WindowState {
             filmstrip_visible: true,
+            slider_visible: true,
             ..WindowState::default()
         }),
+        effect_profiles: vec![0],
         ..ReaderState::default()
     };
+    let mut available_facing = available.clone();
+    available_facing.book.as_mut().unwrap().settings.page_mode = PageMode::WidePage;
     let empty = ReaderState::default();
     let mut ids = BTreeSet::new();
     let mut aliases = BTreeSet::new();
@@ -379,21 +386,28 @@ fn reading_command_roster_uses_unique_typed_ids() {
             names
         );
 
-        assert_eq!(spec.enabled(&available), Ok(()), "{dotted}");
+        let state = if spec.availability == Availability::PageMode(PageMode::WidePage) {
+            &available_facing
+        } else {
+            &available
+        };
+        assert_eq!(spec.enabled(state), Ok(()), "{dotted}");
         assert_eq!(
             spec.enabled(&empty),
             match spec.availability {
                 Availability::Always => Ok(()),
-                Availability::Window | Availability::Fullscreen | Availability::Filmstrip => {
-                    Err(DisabledReason::NoWindow)
-                }
+                Availability::Window
+                | Availability::Fullscreen
+                | Availability::Filmstrip
+                | Availability::Slider
+                | Availability::EffectProfile => Err(DisabledReason::NoWindow),
                 _ => Err(DisabledReason::NoBook),
             },
             "{dotted}"
         );
         assert_eq!(spec.checked(&empty), None, "{dotted}");
         assert_eq!(
-            spec.checked(&available).is_some(),
+            spec.checked(state).is_some(),
             !matches!(
                 spec.checked_state,
                 Checked::None | Checked::Background | Checked::ReadOrder
@@ -481,7 +495,7 @@ fn reading_command_roster_uses_unique_typed_ids() {
             }
         }
     }
-    assert_eq!(aliases.len(), 61);
+    assert_eq!(aliases.len(), 77);
     assert_eq!(CommandId::from_dotted("Page.Next"), None);
     assert_eq!(CommandId::from_dotted("page.next:1"), None);
     for (trigger, id) in [
@@ -496,6 +510,13 @@ fn reading_command_roster_uses_unique_typed_ids() {
         // Shortcut lists separate with commas, so the key keeps NeeView's name.
         ("Ctrl+OemComma", CommandId::OpenSettings),
         ("Ctrl+Shift+P", CommandId::CommandPalette),
+        // Quick open goes to a book or page; the Ctrl+K family of key
+        // sequences gathers the discoverability tools.
+        ("Ctrl+G", CommandId::QuickOpen),
+        ("Ctrl+K O", CommandId::QuickOpen),
+        ("Ctrl+K I", CommandId::BindingInspector),
+        ("Ctrl+K P", CommandId::CommandPalette),
+        ("Ctrl+K S", CommandId::OpenSettings),
         // Leafturn's book commands, which the reader runs from the keymap.
         ("Ctrl+O", CommandId::OpenBook),
         ("Ctrl+D", CommandId::BookmarkToggle),
@@ -519,8 +540,9 @@ fn reading_command_roster_uses_unique_typed_ids() {
         ("Shift+R", CommandId::ResetView),
         // R reapplies the stretch mode, so Shift keeps reset apart from it.
         ("R", CommandId::RefitView),
-        // NeeView gives H to the history panel in every preset.
+        // NeeView gives H to the history panel and I to file info in every preset.
         ("H", CommandId::ToggleHistory),
+        ("I", CommandId::ToggleFileInfo),
     ] {
         assert_eq!(shortcuts[trigger], id);
     }
@@ -605,6 +627,9 @@ fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
             close_panels: boolean("NeedClosePanels"),
             toggle: boolean("IsToggle"),
         },
+        Some("SetEffectProfile") => {
+            EffectProfile(i32::try_from(value("Id").as_integer().unwrap()).unwrap())
+        }
         Some(other) => panic!("Unexpected upstream parameter {other}"),
         None => match name {
             "SetBookReadOrderLeft" => ReadOrder(lt_core::book_setting::ReadOrder::LeftToRight),
@@ -612,6 +637,9 @@ fn expected_argument(name: &str, row: &Table) -> Option<Argument> {
             "SetBackgroundBlack" => Background(lt_command::Background::Black),
             "SetBackgroundWhite" => Background(lt_command::Background::White),
             "SetBackgroundAuto" => Background(lt_command::Background::Auto),
+            "SetBackgroundCheck" => Background(lt_command::Background::Check),
+            "SetBackgroundCheckDark" => Background(lt_command::Background::CheckDark),
+            "SetBackgroundCustom" => Background(lt_command::Background::Custom),
             "SetFullScreen" => Toggle(ToggleMode::On),
             "CancelFullScreen" => Toggle(ToggleMode::Off),
             _ => return None,
@@ -942,6 +970,92 @@ fn filmstrip_commands_report_the_strip_and_need_it_for_auto_hide() {
 }
 
 #[test]
+fn effect_commands_report_the_effects_and_need_a_known_profile() {
+    let state = |enabled, panel, profiles: Vec<i32>| ReaderState {
+        window: Some(WindowState {
+            effects_enabled: enabled,
+            effects_panel_visible: panel,
+            ..WindowState::default()
+        }),
+        effect_profiles: profiles,
+        ..ReaderState::default()
+    };
+    let toggle = CommandId::ToggleEffects.spec();
+    let panel = CommandId::ToggleEffectsPanel.spec();
+    let set = CommandId::SetEffectProfile.spec();
+    assert_eq!(toggle.checked(&state(false, false, vec![0])), Some(false));
+    assert_eq!(toggle.checked(&state(true, false, vec![0])), Some(true));
+    assert_eq!(panel.checked(&state(false, true, vec![0])), Some(true));
+    for spec in [toggle, panel, CommandId::NextEffectProfile.spec()] {
+        assert_eq!(spec.enabled(&state(false, false, vec![0])), Ok(()));
+        assert_eq!(
+            spec.enabled(&ReaderState::default()),
+            Err(DisabledReason::NoWindow)
+        );
+    }
+    // NeeView's `SetEffectProfile` runs only for an id some profile has.
+    let to = |id| {
+        set.invocation(Some(Argument::EffectProfile(id)))
+            .expect("the command takes a profile id")
+    };
+    let profiles = state(false, false, vec![0, 3]);
+    assert_eq!(
+        set.enabled(&profiles),
+        Ok(()),
+        "the default asks for profile 0"
+    );
+    assert_eq!(to(3).enabled(&profiles), Ok(()));
+    assert_eq!(
+        to(4).enabled(&profiles),
+        Err(DisabledReason::NoEffectProfile)
+    );
+    assert_eq!(
+        set.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoWindow)
+    );
+    assert_eq!(set.osd, OsdPolicy::Always);
+    assert_eq!(panel.osd, OsdPolicy::Never);
+}
+
+#[test]
+fn the_slider_auto_hide_toggle_needs_the_slider_and_reports_its_setting() {
+    let state = |visible, hidden| ReaderState {
+        window: Some(WindowState {
+            slider_visible: visible,
+            slider_hidden: hidden,
+            ..WindowState::default()
+        }),
+        ..ReaderState::default()
+    };
+    let hide = CommandId::ToggleHidePageSlider.spec();
+    assert_eq!(hide.id.as_str(), "panel.page-slider.hide-toggle");
+    assert_eq!(hide.availability, Availability::Slider);
+    assert_eq!(hide.parameters, ParameterSchema::None);
+    // NeeView's `CanExecute` is `Slider.IsEnabled`.
+    assert_eq!(
+        hide.enabled(&state(false, false)),
+        Err(DisabledReason::NoSlider)
+    );
+    assert_eq!(hide.enabled(&state(true, false)), Ok(()));
+    assert_eq!(hide.checked(&state(true, false)), Some(false));
+    assert_eq!(hide.checked(&state(true, true)), Some(true));
+    assert_eq!(
+        hide.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoWindow)
+    );
+    assert!(matches!(
+        resolve_neeview("ToggleHidePageSlider").unwrap(),
+        LegacyResolution::Command {
+            base: LegacyName::Registered {
+                id: CommandId::ToggleHidePageSlider,
+                ..
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
 fn view_and_transform_keys_bind_the_same_commands_in_all_six_presets() {
     for preset in Preset::ALL {
         let mut holders: BTreeMap<String, CommandId> = BTreeMap::new();
@@ -986,4 +1100,247 @@ fn view_and_transform_keys_bind_the_same_commands_in_all_six_presets() {
     ] {
         assert!(!id.repeats_when_held(), "{id}");
     }
+}
+
+#[test]
+fn loupe_commands_resolve_and_check_active_state() {
+    use CommandId::{LoupeOff, LoupeOn, LoupeScaleDown, LoupeScaleUp, ToggleLoupe};
+
+    for (name, id) in [
+        ("ToggleIsLoupe", ToggleLoupe),
+        ("LoupeOn", LoupeOn),
+        ("LoupeOff", LoupeOff),
+        ("LoupeScaleUp", LoupeScaleUp),
+        ("LoupeScaleDown", LoupeScaleDown),
+    ] {
+        let invocation = resolve_neeview(name)
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(invocation.id(), id, "{name}");
+    }
+
+    assert!(LoupeScaleUp.repeats_when_held());
+    assert!(LoupeScaleDown.repeats_when_held());
+    assert!(!ToggleLoupe.repeats_when_held());
+    assert!(!LoupeOn.repeats_when_held());
+    assert!(!LoupeOff.repeats_when_held());
+
+    let mut state = ReaderState {
+        book: Some(BookState {
+            page_count: 3,
+            loupe_active: false,
+            ..BookState::default()
+        }),
+        window: Some(WindowState::default()),
+        ..ReaderState::default()
+    };
+    assert_eq!(ToggleLoupe.spec().enabled(&state), Ok(()));
+    assert_eq!(ToggleLoupe.spec().checked(&state), Some(false));
+    assert_eq!(LoupeOn.spec().enabled(&state), Ok(()));
+    assert_eq!(LoupeOff.spec().enabled(&state), Ok(()));
+    assert_eq!(
+        LoupeScaleUp.spec().enabled(&state),
+        Err(DisabledReason::LoupeInactive)
+    );
+    assert_eq!(
+        LoupeScaleDown.spec().enabled(&state),
+        Err(DisabledReason::LoupeInactive)
+    );
+
+    state.book.as_mut().unwrap().loupe_active = true;
+    assert_eq!(ToggleLoupe.spec().checked(&state), Some(true));
+    assert_eq!(LoupeOn.spec().checked(&state), Some(true));
+    assert_eq!(LoupeScaleUp.spec().enabled(&state), Ok(()));
+    assert_eq!(LoupeScaleDown.spec().enabled(&state), Ok(()));
+}
+
+#[test]
+fn gestures_and_tap_zones_follow_neeviews_presets() {
+    let gestures = |preset: Preset| -> BTreeMap<String, (CommandId, u8)> {
+        let mut gestures = BTreeMap::new();
+        for spec in CommandId::all() {
+            for gesture in spec.preset_gestures(preset) {
+                assert!(!gesture.native);
+                assert!(
+                    gestures
+                        .insert(gesture.trigger.clone(), (spec.id, gesture.variant))
+                        .is_none(),
+                    "{preset:?}: {} is bound twice",
+                    gesture.trigger
+                );
+            }
+        }
+        gestures
+    };
+    let base = Preset::default();
+    let swapped = Preset {
+        order: PageReadOrder::LeftToRight,
+        ..base
+    };
+    let right_to_left = gestures(base);
+    assert_eq!(right_to_left["UD"], (CommandId::ReloadBook, 0));
+    assert_eq!(right_to_left["L"], (CommandId::NextPage, 0));
+    assert_eq!(right_to_left["R"], (CommandId::PreviousPage, 0));
+    assert_eq!(right_to_left["UR"], (CommandId::FirstPage, 0));
+    assert_eq!(right_to_left["U"], (CommandId::Fullscreen, 0));
+    assert_eq!(
+        right_to_left.len(),
+        12,
+        "every NeeView gesture of the roster"
+    );
+    // The input scheme leaves gestures alone, and a left-to-right preset
+    // swaps those of the page pairs only.
+    for scheme in [InputScheme::TypeB, InputScheme::TypeC] {
+        assert_eq!(gestures(Preset { scheme, ..base }), right_to_left);
+    }
+    let left_to_right = gestures(swapped);
+    assert_eq!(left_to_right["L"], (CommandId::PreviousPage, 0));
+    assert_eq!(left_to_right["R"], (CommandId::NextPage, 0));
+    assert_eq!(left_to_right["UR"], (CommandId::LastPage, 0));
+    assert_eq!(left_to_right["UD"], (CommandId::ReloadBook, 0));
+    assert_eq!(left_to_right["RU"], (CommandId::SetSinglePage, 0));
+
+    // Touch stays with its command in every preset.
+    let mut zones = BTreeMap::new();
+    for spec in CommandId::all() {
+        for zone in spec.preset_touches() {
+            assert!(!zone.native);
+            assert!(zones.insert(zone.trigger.clone(), spec.id).is_none());
+        }
+    }
+    assert_eq!(
+        zones.into_iter().collect::<Vec<_>>(),
+        [
+            ("TouchL1".to_owned(), CommandId::NextPage),
+            ("TouchL2".to_owned(), CommandId::NextPage),
+            ("TouchR1".to_owned(), CommandId::PreviousPage),
+            ("TouchR2".to_owned(), CommandId::PreviousPage),
+        ]
+    );
+
+    // Native shortcuts say so, and come before the upstream ones.
+    let first = CommandId::FirstPage.spec().preset_shortcuts(base);
+    assert_eq!(
+        first
+            .iter()
+            .map(|shortcut| (shortcut.trigger.as_str(), shortcut.native))
+            .collect::<Vec<_>>(),
+        [("Home", true), ("Ctrl+Right", false)]
+    );
+    let palette = CommandId::CommandPalette.spec().preset_shortcuts(base);
+    assert!(palette.iter().all(|shortcut| shortcut.native));
+}
+
+#[test]
+fn every_neeview_canvas_command_resolves_and_the_inspector_reports_its_state() {
+    use CommandId::*;
+    for (name, color) in [
+        ("SetBackgroundCheck", Background::Check),
+        ("SetBackgroundCheckDark", Background::CheckDark),
+        ("SetBackgroundCustom", Background::Custom),
+    ] {
+        let invocation = resolve_neeview(name)
+            .unwrap()
+            .invocation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(invocation.id(), SetBackground);
+        assert_eq!(invocation.argument(), Some(Argument::Background(color)));
+        let state = ReaderState {
+            window: Some(WindowState {
+                background: Some(color),
+                ..WindowState::default()
+            }),
+            ..ReaderState::default()
+        };
+        assert_eq!(invocation.checked(&state), Some(true));
+        assert_eq!(invocation.enabled(&state), Ok(()));
+    }
+    let toggle = resolve_neeview("ToggleBackground")
+        .unwrap()
+        .invocation(None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(toggle.id(), ToggleBackground);
+    assert_eq!(toggle.argument(), None);
+    assert_eq!(ToggleBackground.spec().osd, OsdPolicy::WhenChromeHidden);
+    assert_eq!(ToggleBackground.as_str(), "view.background.toggle");
+
+    // The inspector is Leafturn's: no NeeView name and no default key.
+    let inspector = TokenInspector.spec();
+    assert_eq!(inspector.id.as_str(), "app.token-inspector");
+    assert!(inspector.legacy.is_empty());
+    assert!(inspector.preset_shortcuts(Preset::default()).is_empty());
+    let mut state = ReaderState {
+        window: Some(WindowState::default()),
+        ..ReaderState::default()
+    };
+    assert_eq!(inspector.checked(&state), Some(false));
+    state.window.as_mut().unwrap().token_inspector = true;
+    assert_eq!(inspector.checked(&state), Some(true));
+    assert_eq!(
+        inspector.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoWindow)
+    );
+}
+
+#[test]
+fn wide_and_divide_page_commands_require_their_page_mode() {
+    let book_state = |page_mode, wide_page, divide_page| ReaderState {
+        book: Some(BookState {
+            settings: lt_core::book_setting::BookSetting {
+                page_mode,
+                wide_page,
+                divide_page,
+                ..lt_core::book_setting::BookSetting::default()
+            },
+            ..BookState::default()
+        }),
+        ..ReaderState::default()
+    };
+    let divide = CommandId::ToggleDividePages.spec();
+    let wide = CommandId::ToggleWidePages.spec();
+    assert_eq!(
+        divide.availability,
+        Availability::PageMode(PageMode::SinglePage)
+    );
+    assert_eq!(
+        wide.availability,
+        Availability::PageMode(PageMode::WidePage)
+    );
+
+    let single = book_state(PageMode::SinglePage, true, false);
+    assert_eq!(divide.enabled(&single), Ok(()));
+    assert_eq!(divide.checked(&single), Some(false));
+    assert_eq!(
+        wide.enabled(&single),
+        Err(DisabledReason::RequiresFacingPages)
+    );
+    assert_eq!(wide.checked(&single), Some(true));
+
+    let facing = book_state(PageMode::WidePage, false, true);
+    assert_eq!(wide.enabled(&facing), Ok(()));
+    assert_eq!(wide.checked(&facing), Some(false));
+    assert_eq!(
+        divide.enabled(&facing),
+        Err(DisabledReason::RequiresSinglePage)
+    );
+    assert_eq!(divide.checked(&facing), Some(true));
+
+    let loading = ReaderState {
+        loading: true,
+        ..single
+    };
+    assert_eq!(divide.enabled(&loading), Err(DisabledReason::Loading));
+    assert_eq!(wide.enabled(&loading), Err(DisabledReason::Loading));
+    assert_eq!(
+        divide.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoBook)
+    );
+    assert_eq!(
+        wide.enabled(&ReaderState::default()),
+        Err(DisabledReason::NoBook)
+    );
 }

@@ -77,6 +77,10 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         film_strip: lt_settings::native::FilmStripSettings::default(),
         slider: lt_settings::native::SliderSettings::default(),
         nested_archive: lt_settings::native::NestedArchiveSettings::default(),
+        loupe: lt_settings::native::LoupeSettings::default(),
+        mouse: lt_settings::native::MouseSettings::default(),
+        effect_profiles: lt_core::effect::EffectProfiles::default(),
+        look: lt_settings::native::LookSettings::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,
@@ -491,6 +495,8 @@ fn native_theme_type_keeps_the_neeview_default_and_spellings() {
 
     // Without a previous copy, a rejected value fails the load.
     fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    // A Windows path makes `LoadError` larger than the lint allows.
+    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let theme = |body: &str| {
         fs::write(
             &path,
@@ -638,6 +644,8 @@ fn native_film_strip_size_is_sparse_and_reads_the_retired_thumbnail_size() {
         assert_eq!(file.load().unwrap().settings(), &settings);
     }
 
+    // A Windows path makes `LoadError` larger than the lint allows.
+    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let load = |table: &str| {
         fs::write(
             &path,
@@ -725,6 +733,9 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         is_sync_page_mode: false,
         mouse_wheel_action: SliderMouseWheelAction::MovePage,
         is_linked_film_strip: true,
+        is_hide_page_slider: false,
+        is_hide_page_slider_in_auto_hide_mode: true,
+        opacity: 1.0,
     };
     assert_eq!(file.load().unwrap().settings().slider, defaults);
     assert_eq!(SliderSettings::default(), defaults);
@@ -751,7 +762,7 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         edit(&mut slider);
         slider
     };
-    let cases: [(SliderSettings, &str, Value); 7] = [
+    let cases: [(SliderSettings, &str, Value); 10] = [
         (
             changed(|s| s.is_enabled = false),
             "IsEnabled",
@@ -787,6 +798,17 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
             "IsSliderLinkedFilmStrip",
             Value::Boolean(false),
         ),
+        (
+            changed(|s| s.is_hide_page_slider = true),
+            "IsHidePageSlider",
+            Value::Boolean(true),
+        ),
+        (
+            changed(|s| s.is_hide_page_slider_in_auto_hide_mode = false),
+            "IsHidePageSliderInAutoHideMode",
+            Value::Boolean(false),
+        ),
+        (changed(|s| s.opacity = 0.5), "Opacity", Value::Float(0.5)),
     ];
     for (slider, key, written) in cases {
         let settings = NativeSettings {
@@ -828,6 +850,8 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
     }
 
     // An integer thickness loads like a float, at both ends of the range.
+    // A Windows path makes `LoadError` larger than the lint allows.
+    #[cfg_attr(windows, expect(clippy::result_large_err))]
     let load = |table: &str| {
         fs::write(
             &path,
@@ -838,6 +862,9 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
     };
     assert_eq!(load("Thickness = 15\n").unwrap().thickness, 15.0);
     assert_eq!(load("Thickness = 50.0\n").unwrap().thickness, 50.0);
+    // So does an integer opacity, at both ends of its range.
+    assert_eq!(load("Opacity = 0\n").unwrap().opacity, 0.0);
+    assert_eq!(load("Opacity = 1\n").unwrap().opacity, 1.0);
 
     // Without the previous copy, a file that fails to load reports why.
     fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
@@ -855,6 +882,19 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         };
         assert!(
             matches!(&issues[..], [SettingIssue::InvalidValue { table: "Slider", reason }] if reason.contains("between 15 and 50")),
+            "{table:?}: {issues:?}"
+        );
+    }
+    for table in ["Opacity = -0.1\n", "Opacity = 1.01\n", "Opacity = nan\n"] {
+        let Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) = load(table)
+        else {
+            panic!("{table:?} loaded");
+        };
+        assert!(
+            matches!(&issues[..], [SettingIssue::InvalidValue { table: "Slider", reason }] if reason.contains("between 0 and 1")),
             "{table:?}: {issues:?}"
         );
     }
@@ -883,26 +923,24 @@ fn native_slider_settings_are_sparse_and_keep_neeview_defaults_and_spellings() {
         ..NativeSettings::default()
     };
     assert!(file.save(&invalid).is_err());
+    let translucent = NativeSettings {
+        slider: SliderSettings {
+            opacity: 1.5,
+            ..defaults
+        },
+        ..NativeSettings::default()
+    };
+    assert!(file.save(&translucent).is_err());
 
-    // Keys without a native behaviour are unknown, and the retired alias is
+    // The key without a native behaviour is unknown, and the retired alias is
     // reported as retired.
-    for key in [
-        "IsHidePageSlider",
-        "IsHidePageSliderInAutoHideMode",
-        "Opacity",
-        "IsVisiblePlaylistMark",
-    ] {
-        assert!(
-            matches!(
-                load(&format!("{key} = true\n")),
-                Err(LoadError::Primary(UnreadableSettings::Decode {
-                    source: DecodeError::Validation(issues),
-                    ..
-                })) if matches!(&issues[..], [SettingIssue::UnknownKey(path)] if *path == format!("Slider.{key}"))
-            ),
-            "{key}"
-        );
-    }
+    assert!(matches!(
+        load("IsVisiblePlaylistMark = true\n"),
+        Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) if matches!(&issues[..], [SettingIssue::UnknownKey(path)] if path == "Slider.IsVisiblePlaylistMark")
+    ));
     assert!(matches!(
         load("IsHidePageSliderInFullscreen = true\n"),
         Err(LoadError::Primary(UnreadableSettings::Decode {
@@ -1002,4 +1040,252 @@ fn nested_archive_settings_enforce_opt_in_and_save_sparsely() {
         ..NativeSettings::default()
     };
     assert!(file.save(&invalid).is_err());
+}
+
+#[test]
+fn native_loupe_and_mouse_settings_are_sparse_and_validate_bounds() {
+    use lt_core::loupe::{LongButtonDownMode, LoupeConfig};
+    use lt_settings::native::{LoupeSettings, MouseSettings};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let file = SettingsFile::new(&path);
+    fs::write(&path, VERSION).unwrap();
+
+    // Missing tables read as NeeView 46.3 defaults.
+    let loaded = file.load().unwrap();
+    assert_eq!(loaded.settings().loupe, LoupeSettings::default());
+    assert_eq!(loaded.settings().mouse, MouseSettings::default());
+    assert_eq!(loaded.settings().loupe_config(), LoupeConfig::default());
+
+    // Saving defaults writes only default_source in [Loupe] and [Mouse].
+    file.save(&NativeSettings::default()).unwrap();
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(
+        document["Loupe"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["default_source"]
+    );
+    assert_eq!(
+        document["Loupe"]["default_source"].as_str(),
+        Some("neeview-46.3-loupe-config")
+    );
+    assert_eq!(
+        document["Mouse"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["default_source"]
+    );
+    assert_eq!(
+        document["Mouse"]["default_source"].as_str(),
+        Some("neeview-46.3-mouse-config")
+    );
+
+    // Every changed key writes sparsely and round-trips cleanly.
+    let custom = NativeSettings {
+        loupe: LoupeSettings {
+            is_loupe_center: true,
+            minimum_scale: 1.5,
+            maximum_scale: 12.0,
+            default_scale: 3.0,
+            scale_step: 0.5,
+            is_reset_by_restart: true,
+            is_reset_by_page_changed: false,
+            is_wheel_scaling_enabled: false,
+            speed: 2.0,
+            is_escape_key_enabled: false,
+            is_visible_loupe_info: false,
+            is_base_on_original: true,
+        },
+        mouse: MouseSettings {
+            long_button_down_mode: LongButtonDownMode::None,
+            long_button_down_time: 0.4,
+        },
+        ..NativeSettings::default()
+    };
+    file.save(&custom).unwrap();
+    let round_tripped = file.load().unwrap().settings().clone();
+    assert_eq!(round_tripped, custom);
+    let config = round_tripped.loupe_config();
+    assert_eq!(config.default_scale, 3.0);
+    assert_eq!(config.long_button_down_mode, LongButtonDownMode::None);
+    assert_eq!(config.long_button_down_time_ms, 400.0);
+
+    let document: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+    let loupe_table = document["Loupe"].as_table().unwrap();
+    assert_eq!(loupe_table["DefaultScale"].as_float(), Some(3.0));
+    assert_eq!(loupe_table["IsBaseOnOriginal"].as_bool(), Some(true));
+    let mouse_table = document["Mouse"].as_table().unwrap();
+    assert_eq!(mouse_table["LongButtonDownMode"].as_str(), Some("None"));
+    assert_eq!(mouse_table["LongButtonDownTime"].as_float(), Some(0.4));
+
+    // Invalid bounds are rejected on load and save.
+    fs::remove_file(directory.path().join("settings.toml.previous")).unwrap();
+    for (section, source, body, needle) in [
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "DefaultScale = 0.0\n",
+            "DefaultScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "DefaultScale = 1e200\nMaximumScale = 1e200\n",
+            "MaximumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = -1.0\n",
+            "MinimumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = 0.5\n",
+            "MinimumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = 8.0\nMaximumScale = 2.0\n",
+            "MinimumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MinimumScale = 4.0\nDefaultScale = 2.0\nMaximumScale = 8.0\n",
+            "DefaultScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "DefaultScale = 12.0\n",
+            "DefaultScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MaximumScale = 25.0\n",
+            "MaximumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "MaximumScale = nan\n",
+            "MaximumScale",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "ScaleStep = inf\n",
+            "ScaleStep",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "ScaleStep = 0.05\n",
+            "ScaleStep",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "ScaleStep = 6.0\n",
+            "ScaleStep",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "Speed = -0.1\n",
+            "Speed",
+        ),
+        (
+            "Loupe",
+            "neeview-46.3-loupe-config",
+            "Speed = 10.5\n",
+            "Speed",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = 0.0\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = 0.05\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = 2.5\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownTime = nan\n",
+            "LongButtonDownTime",
+        ),
+        (
+            "Mouse",
+            "neeview-46.3-mouse-config",
+            "LongButtonDownMode = 'AutoScroll'\n",
+            "AutoScroll",
+        ),
+    ] {
+        fs::write(
+            &path,
+            format!("{VERSION}[{section}]\ndefault_source = '{source}'\n{body}"),
+        )
+        .unwrap();
+        let Err(LoadError::Primary(UnreadableSettings::Decode {
+            source: DecodeError::Validation(issues),
+            ..
+        })) = file.load()
+        else {
+            panic!("{section} {body:?} loaded");
+        };
+        assert!(
+            matches!(&issues[..], [SettingIssue::InvalidValue { table, reason }] if *table == section && reason.contains(needle)),
+            "{section} {body:?}: {issues:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_text_is_the_file_without_the_file_system() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let settings = NativeSettings {
+        history: HistorySettings {
+            is_save_history: false,
+        },
+        ..NativeSettings::default()
+    };
+    SettingsFile::new(&path).save(&settings).unwrap();
+    let text = settings.to_toml().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(NativeSettings::from_toml(&text).unwrap(), settings);
+
+    assert!(matches!(
+        NativeSettings::from_toml("schema_version = 2\n"),
+        Err(DecodeError::Version(_))
+    ));
+    assert!(matches!(
+        NativeSettings::from_toml("schema_version ="),
+        Err(DecodeError::Syntax(_))
+    ));
+    assert!(matches!(
+        NativeSettings::from_toml(&format!("{VERSION}[Unknown]\n")),
+        Err(DecodeError::Validation(_))
+    ));
 }

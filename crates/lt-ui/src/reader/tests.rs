@@ -45,7 +45,7 @@ pub(super) fn page(index: usize) -> LoadedPage {
     picture(index, 400, 560)
 }
 
-pub(super) fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
+pub(crate) fn picture(index: usize, width: u32, height: u32) -> LoadedPage {
     LoadedPage {
         pixel_aspect: 1.0,
         name: format!("page {index}"),
@@ -63,6 +63,40 @@ pub(super) fn indices(view: &ReaderView) -> Vec<usize> {
         .flatten()
         .map(|p| p.placement.index)
         .collect()
+}
+
+/// A book of `count` pages that lists them, so the page list, the slider and
+/// the filmstrip have a book to show.
+pub(super) fn listed(count: u32) -> impl PageLoader {
+    struct Listed(PageOrder);
+
+    impl PageListing for Listed {
+        fn order(&self) -> &PageOrder {
+            &self.0
+        }
+
+        fn label(&self, _: PageHandle) -> Option<Cow<'_, str>> {
+            Some("page".into())
+        }
+    }
+
+    struct Book(Arc<Listed>);
+
+    impl PageLoader for Book {
+        fn decode(&mut self, index: usize) -> Result<LoadedPage, String> {
+            Ok(page(index))
+        }
+
+        fn listing(&self) -> Option<Arc<dyn PageListing>> {
+            Some(self.0.clone())
+        }
+    }
+
+    let generation = PageGeneration::fresh();
+    Book(Arc::new(Listed(PageOrder::new(
+        generation,
+        (0..count).collect(),
+    ))))
 }
 
 /// Hides the page slider, for pixel tests that measure the page against the
@@ -371,6 +405,134 @@ fn theme_hot_reload_keeps_the_last_valid_theme_and_reader_position() {
     window.simulate_keystrokes("t t t t");
     await_theme(&mut window, |view| {
         view.appearance.choice == Choice::File && canvas(view) == [17, 28, 37, 255]
+    });
+}
+
+/// Issue #170: a watched NeeView theme may be based on a file beside it,
+/// which may itself be based on a bundled NeeView theme, and the inspector
+/// names the file and line each colour came from.
+#[test]
+fn a_watched_neeview_theme_reads_its_based_on_beside_it_and_names_its_lines() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("base.json"),
+        r##"{"Format": "NeeView.Theme/1.0.0", "BasedOn": "themes://DarkTheme.json",
+"Colors": {"Window.Background": "#FF101820"}}"##,
+    )
+    .unwrap();
+    let path = directory.path().join("custom.json");
+    fs::write(
+        &path,
+        r#"{"Format": "NeeView.Theme/1.0.0", "BasedOn": "base.json", "Colors": {}}"#,
+    )
+    .unwrap();
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((NonZeroUsize::MIN, |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.update(|view, window, cx| {
+        view.select_theme(ThemeSource::File(path.clone()), window, cx);
+    });
+    await_theme(&mut window, |view| {
+        view.appearance.origin.file.ends_with("custom.json")
+    });
+    window.read(|view, _| {
+        let appearance = &view.appearance;
+        assert_eq!(
+            appearance
+                .theme
+                .color(lt_theme::ColorToken::ViewerBackground),
+            [0x10, 0x18, 0x20, 255]
+        );
+        let traced =
+            token_inspector::source(lt_theme::ColorToken::ViewerBackground, &appearance.origin);
+        assert!(
+            traced.contains("Window.Background = #101820 (base.json:2)"),
+            "{traced}"
+        );
+        let panel =
+            token_inspector::source(lt_theme::ColorToken::OsdBackground, &appearance.origin);
+        assert!(panel.contains("themes://DarkTheme.json"), "{panel}");
+    });
+    // A BasedOn outside the theme's folder is refused, and the theme stays.
+    fs::write(
+        &path,
+        r#"{"Format": "NeeView.Theme/1.0.0", "BasedOn": "../base.json"}"#,
+    )
+    .unwrap();
+    await_theme(&mut window, |view| view.appearance.diagnostic.is_some());
+    window.read(|view, _| {
+        let diagnostic = view.appearance.diagnostic.as_deref().unwrap();
+        assert!(diagnostic.contains("custom.json"), "{diagnostic}");
+        assert_eq!(
+            view.appearance
+                .theme
+                .color(lt_theme::ColorToken::ViewerBackground),
+            [0x10, 0x18, 0x20, 255]
+        );
+    });
+}
+
+/// Issue #170: NeeView's three other canvases are commands of their own, the
+/// palette reports which one is on, and `ToggleBackground` steps through
+/// every canvas in NeeView's order.
+#[test]
+fn every_neeview_canvas_command_selects_its_canvas_and_the_toggle_steps_through_them() {
+    let mut app = TestApp::new();
+    let mut window = app.open_window(|window, cx| {
+        ReaderView::new(
+            "Sample".into(),
+            || Ok((NonZeroUsize::MIN, |index| Ok(page(index)))),
+            window,
+            cx,
+        )
+    });
+    window.update(|view, window, cx| {
+        for (name, mode, color) in [
+            (
+                "SetBackgroundCheck",
+                BackgroundMode::Check,
+                Background::Check,
+            ),
+            (
+                "SetBackgroundCheckDark",
+                BackgroundMode::CheckDark,
+                Background::CheckDark,
+            ),
+            (
+                "SetBackgroundCustom",
+                BackgroundMode::Custom,
+                Background::Custom,
+            ),
+        ] {
+            assert!(view.dispatch_registered(background(name), window, cx));
+            assert_eq!(view.appearance.background, mode);
+            let state = view.command_state(window, cx);
+            assert_eq!(state.window.unwrap().background, Some(color));
+        }
+        let toggle = background("ToggleBackground");
+        let mut seen = Vec::new();
+        for _ in 0..BackgroundMode::ALL.len() {
+            assert!(view.dispatch_registered(toggle, window, cx));
+            seen.push(view.appearance.background);
+        }
+        assert_eq!(
+            seen,
+            [
+                BackgroundMode::Themed,
+                BackgroundMode::Black,
+                BackgroundMode::White,
+                BackgroundMode::Auto,
+                BackgroundMode::Check,
+                BackgroundMode::CheckDark,
+                BackgroundMode::Custom,
+            ]
+        );
     });
 }
 
@@ -4437,7 +4599,7 @@ mod book_edge {
                                 }
                                 window.read(|view, _| {
                                     assert_eq!(
-                                        view.notice.as_ref().map(|notice| notice.text),
+                                        view.notice.as_ref().map(|notice| notice.text.as_ref()),
                                         Some(notice),
                                         "{case}"
                                     );
@@ -4484,7 +4646,10 @@ mod book_edge {
             assert!(!view.placeholder_visible());
             assert_eq!(view.status, None);
             assert_eq!(view.completed_intent, view.intent);
-            assert_eq!(view.notice.as_ref().map(|n| n.text), Some("Last page"));
+            assert_eq!(
+                view.notice.as_ref().map(|n| n.text.as_ref()),
+                Some("Last page")
+            );
         });
         assert_eq!(decodes(), decoded, "the same page decoded again");
     }
@@ -4505,7 +4670,10 @@ mod book_edge {
                 assert_eq!(indices(view), [1], "{loader:?}");
                 assert!(!view.loading);
                 assert_eq!(view.completed_intent, view.intent);
-                assert_eq!(view.notice.as_ref().map(|n| n.text), Some("Last page"));
+                assert_eq!(
+                    view.notice.as_ref().map(|n| n.text.as_ref()),
+                    Some("Last page")
+                );
             });
             // Moving away, even from the detailed frame the scheduled reader
             // falls back from, does not say it again.
@@ -4593,13 +4761,14 @@ mod book_edge {
             BookSetting::default(),
         );
         let text = |window: &TestAppWindow<ReaderView>| {
-            window.read(|view, _| view.notice.as_ref().map(|notice| notice.text))
+            window.read(|view, _| view.notice.as_ref().map(|notice| notice.text.clone()))
         };
         assert_eq!(text(&window), None);
         window.simulate_keystroke("pagedown");
         window.draw();
-        assert_eq!(text(&window), Some("Last page"));
-        let toast = notice_toast("Last page", gpui_kit::white(), gpui_kit::black()).into_element();
+        assert_eq!(text(&window).as_deref(), Some("Last page"));
+        let toast =
+            notice_toast("Last page".into(), gpui_kit::white(), gpui_kit::black()).into_element();
         assert_eq!(toast.a11y_role(), Some(Role::Status));
         let mut node = Default::default();
         toast.write_a11y_info(&mut node);
@@ -4608,9 +4777,9 @@ mod book_edge {
         // Another notice restarts the time rather than ending with the first.
         app.advance_clock(NOTICE_TIME / 2);
         window.simulate_keystroke("pageup");
-        assert_eq!(text(&window), Some("First page"));
+        assert_eq!(text(&window).as_deref(), Some("First page"));
         app.advance_clock(NOTICE_TIME * 3 / 4);
-        assert_eq!(text(&window), Some("First page"));
+        assert_eq!(text(&window).as_deref(), Some("First page"));
         app.advance_clock(NOTICE_TIME / 2);
         assert_eq!(text(&window), None);
     }
@@ -5800,7 +5969,7 @@ mod transition {
 mod auto_canvas {
     use super::*;
     use crate::reader::{
-        canvas::{auto_color, chrome_failure, contrast, over, sample},
+        canvas::{Shown, auto_color, chrome_failure, contrast, over, sample},
         theme::{Choice, chrome_contrast::theme},
     };
     use lt_core::{pan_zoom::PageMoveType, view_transform::TransformPreferences};
@@ -5815,16 +5984,15 @@ mod auto_canvas {
     /// Long enough that no test runs past a move on the real clock.
     const SECONDS: f64 = 5.0;
 
-    /// A page whose top-left pixel is `corner` and whose every other pixel
-    /// is mid grey, so only that one pixel can give its colour.
-    fn cornered(width: u32, height: u32, corner: [u8; 4]) -> Arc<dyn SpriteSource> {
-        let [r, g, b, _] = corner;
+    /// A page of straight RGBA pixels.
+    fn painted(
+        width: u32,
+        height: u32,
+        rgba: impl Fn(u32, u32) -> [u8; 4],
+    ) -> Arc<dyn SpriteSource> {
         let image = Bgra8Image::from_fn(width, height, |x, y| {
-            if (x, y) == (0, 0) {
-                [b, g, r, 255]
-            } else {
-                [0x80, 0x80, 0x80, 255]
-            }
+            let [r, g, b, a] = rgba(x, y);
+            [b, g, r, a]
         });
         Arc::new(LevelSprites::new(
             image,
@@ -5832,12 +6000,34 @@ mod auto_canvas {
         ))
     }
 
-    fn cornered_page(index: usize, corner: [u8; 4]) -> LoadedPage {
+    /// A page whose 8 px margin is `margin`, whose inside is mid grey, and
+    /// whose top-left pixel is a cyan marker, so only the margin can give
+    /// its colour.
+    fn bordered(width: u32, height: u32, margin: [u8; 4]) -> Arc<dyn SpriteSource> {
+        painted(width, height, move |x, y| {
+            if (x, y) == (0, 0) {
+                [0x00, 0xFF, 0xFF, 255]
+            } else if x < 8 || y < 8 || x + 8 >= width || y + 8 >= height {
+                margin
+            } else {
+                [0x80, 0x80, 0x80, 255]
+            }
+        })
+    }
+
+    fn bordered_page(index: usize, margin: [u8; 4]) -> LoadedPage {
         LoadedPage {
             pixel_aspect: 1.0,
             name: format!("page {index}"),
-            sprites: cornered(40, 56, corner),
+            sprites: bordered(40, 56, margin),
         }
+    }
+
+    /// The colour of a whole page on its own.
+    fn page_colour(sprites: &dyn SpriteSource) -> Option<[u8; 4]> {
+        let pyramid = sprites.pyramid();
+        let crop = Rect::from_size(f64::from(pyramid.width()), f64::from(pyramid.height()));
+        sample(&Shown::frame([Some((sprites, crop, PagePortion::Whole))]))
     }
 
     fn canvas(window: &TestAppWindow<ReaderView>) -> [u8; 4] {
@@ -5923,8 +6113,8 @@ mod auto_canvas {
         assert_eq!(auto_color(&theme(Choice::Light), Some(LIGHT), 1.0), LIGHT);
     }
 
-    /// In a reader: the top-left pixel of the first page, at the configured
-    /// intensity, changed once each page settles and never during a move.
+    /// In a reader: the margin of the page, at the configured intensity,
+    /// changed once each page settles and never during a move.
     fn check_turns_and_moves(kind: PageMoveType) {
         let colors = [LIGHT, DARK, SATURATED, LIGHT];
         let mut app = TestApp::new();
@@ -5947,7 +6137,7 @@ mod auto_canvas {
                 options,
                 move || {
                     Ok((colors.len().try_into().unwrap(), move |index| {
-                        Ok(cornered_page(index, colors[index]))
+                        Ok(bordered_page(index, colors[index]))
                     }))
                 },
                 window,
@@ -6018,7 +6208,7 @@ mod auto_canvas {
         assert_eq!(canvas(&window), expected(2, 0.5));
     }
 
-    /// A scheduled book whose detail decode has another top-left colour than
+    /// A scheduled book whose detail decode has another margin colour than
     /// its preview.
     struct RefinedBook {
         requests: Arc<Mutex<Vec<(usize, Quality)>>>,
@@ -6069,7 +6259,7 @@ mod auto_canvas {
                             page: LoadedPage {
                                 pixel_aspect: 1.0,
                                 name: format!("page {index}"),
-                                sprites: cornered(size.0, size.1, corner),
+                                sprites: bordered(size.0, size.1, corner),
                             },
                             bytes: 0,
                             display_size: (f64::from(size.0), f64::from(size.1)),
@@ -6127,14 +6317,14 @@ mod auto_canvas {
             }
             let refined = window.read(|view, cx| {
                 view.detailed
-                    && sample(
+                    && page_colour(
                         view.visible_page(0)
                             .unwrap()
                             .model
                             .read(cx)
                             .source()
                             .as_ref(),
-                    ) == LIGHT
+                    ) == Some(LIGHT)
             });
             if refined {
                 break;
@@ -6182,6 +6372,127 @@ mod auto_canvas {
         window.read(|view, _| assert_eq!(view.appearance.auto.samples, samples + 1));
     }
 
+    /// Opens an Auto reader at full intensity over `pages`, settled.
+    fn open_auto(
+        app: &mut TestApp,
+        book: BookSetting,
+        pages: Vec<Arc<dyn SpriteSource>>,
+    ) -> TestAppWindow<ReaderView> {
+        let mut window = app.open_window(move |window, cx| {
+            ReaderView::with_options(
+                "Auto".into(),
+                ReaderOptions {
+                    background: BackgroundMode::Auto,
+                    book,
+                    ..ReaderOptions::default()
+                },
+                move || {
+                    Ok((pages.len().try_into().unwrap(), move |index: usize| {
+                        Ok(LoadedPage {
+                            pixel_aspect: 1.0,
+                            name: format!("page {index}"),
+                            sprites: Arc::clone(&pages[index]),
+                        })
+                    }))
+                },
+                window,
+                cx,
+            )
+        });
+        settle(app, &mut window);
+        window
+    }
+
+    fn shown(window: &TestAppWindow<ReaderView>) -> Option<[u8; 4]> {
+        window.read(|view, _| view.appearance.auto.shown())
+    }
+
+    /// A tall page whose left and right margins are `left` and `right`, and
+    /// whose top and bottom margins, shorter than the sides, are `rows`.
+    fn margins(left: [u8; 4], right: [u8; 4], rows: [u8; 4]) -> Arc<dyn SpriteSource> {
+        painted(24, 120, move |x, y| {
+            if !(6..114).contains(&y) {
+                rows
+            } else if x < 6 {
+                left
+            } else if x >= 18 {
+                right
+            } else {
+                [0x80, 0x80, 0x80, 255]
+            }
+        })
+    }
+
+    /// A facing pair takes the colour of its outer sides, in either reading
+    /// order, and never of the sides against the spine. Page 0 is red on
+    /// the left and dark on the right; page 1 the other way round.
+    fn check_spreads() {
+        for (order, rows, outer, pages) in [
+            (ReadOrder::LeftToRight, DARK, SATURATED, [0, 1]),
+            (ReadOrder::RightToLeft, SATURATED, DARK, [1, 0]),
+        ] {
+            // The rows are the colour of the inner sides, so reading the
+            // spine would give that colour.
+            let mut app = TestApp::new();
+            let window = open_auto(
+                &mut app,
+                BookSetting {
+                    page_mode: PageMode::WidePage,
+                    read_order: order,
+                    ..BookSetting::default()
+                },
+                vec![
+                    margins(SATURATED, DARK, rows),
+                    margins(DARK, SATURATED, rows),
+                ],
+            );
+            window.read(|view, _| assert_eq!(indices(view), pages, "{order:?}"));
+            assert_eq!(shown(&window), Some(outer), "{order:?}");
+        }
+    }
+
+    /// A divided wide page takes each half's own outer margin, not the
+    /// middle at the cut.
+    fn check_divided_halves() {
+        let wide = painted(120, 100, |x, y| {
+            if !(8..92).contains(&y) {
+                if (30..90).contains(&x) {
+                    SATURATED
+                } else {
+                    DARK
+                }
+            } else if x < 8 {
+                LIGHT
+            } else if x >= 112 {
+                DARK
+            } else if (52..68).contains(&x) {
+                SATURATED
+            } else {
+                [0x80, 0x80, 0x80, 255]
+            }
+        });
+        let mut app = TestApp::new();
+        let mut window = open_auto(
+            &mut app,
+            BookSetting {
+                divide_page: true,
+                read_order: ReadOrder::LeftToRight,
+                ..BookSetting::default()
+            },
+            vec![wide],
+        );
+        let portion = |window: &TestAppWindow<ReaderView>| {
+            window.read(|view, _| view.visible_page(0).unwrap().placement.portion)
+        };
+        assert_eq!(portion(&window), PagePortion::Left);
+        assert_eq!(shown(&window), Some(LIGHT));
+        window.simulate_keystroke("pagedown");
+        window.update(|view, window, cx| view.end_outgoing(window, cx));
+        settle(&mut app, &mut window);
+        assert_eq!(portion(&window), PagePortion::Right);
+        assert_eq!(shown(&window), Some(DARK));
+    }
+
     #[test]
     fn auto_canvas_follows_the_page_at_the_configured_intensity() {
         check_the_colour_and_its_clamp();
@@ -6189,6 +6500,8 @@ mod auto_canvas {
         check_turns_and_moves(PageMoveType::Fade);
         check_refinement();
         check_a_sort_keeps_the_page();
+        check_spreads();
+        check_divided_halves();
     }
 }
 

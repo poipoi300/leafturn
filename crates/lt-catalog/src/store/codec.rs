@@ -106,6 +106,15 @@ pub(super) mod displayed_half {
     }
 }
 
+/// A page locator as a page mark stores it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredLocator(#[serde(with = "Locator")] pub(crate) PageLocator);
+
+/// Filesystem evidence as a verified location and the file-operation journal
+/// store it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredStamp(#[serde(with = "Stamp")] pub(crate) FileStamp);
+
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "PageLocator")]
 pub(super) struct Locator {

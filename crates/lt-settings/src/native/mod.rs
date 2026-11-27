@@ -1,18 +1,26 @@
 //! Leafturn's versioned native reader settings.
 
 pub mod catalog;
+mod effects;
 mod schema;
 pub(crate) mod store;
 
 use lt_core::{
     archive_budget::NestedArchiveLimits,
     book_setting::{BookSetting, BookSettingPolicy},
+    effect::EffectProfiles,
+    loupe::{
+        DEFAULT_LONG_BUTTON_DOWN_TIME_MS, DEFAULT_MAXIMUM_SCALE, DEFAULT_MINIMUM_SCALE,
+        DEFAULT_SCALE, DEFAULT_SCALE_STEP, DEFAULT_SPEED, LongButtonDownMode, LoupeConfig,
+    },
     notice::ShowMessageStyle,
     reading::PageEndAction,
     slider::{SliderDirection, SliderIndexLayout, SliderMouseWheelAction},
     view_transform::TransformPreferences,
 };
-use lt_theme::{BackgroundMode, CanvasColors, ThemeType};
+use std::path::PathBuf;
+
+use lt_theme::{BackgroundMode, CanvasColors, Density, OptIn, ThemeType};
 
 pub use schema::{DecodeError, EncodeError, SettingIssue};
 pub use store::{LoadError, LoadOutcome, SaveError, SettingsFile, UnreadableSettings};
@@ -35,8 +43,8 @@ pub struct NativeSettings {
     pub theme: ThemeType,
     /// The canvas behind the pages.
     pub background: BackgroundMode,
-    /// The colours of the Black and White canvases, and how strongly Auto
-    /// follows the page.
+    /// The colours of the Black, White and Custom canvases, and how strongly
+    /// Auto follows the page.
     pub canvas: CanvasColors,
     /// `Performance.IsLoadingPageVisible`: whether a page with nothing to
     /// show gets a placeholder. Upstream's default is on.
@@ -51,6 +59,97 @@ pub struct NativeSettings {
     pub slider: SliderSettings,
     /// Cumulative ancestry budgets for nested books and archives (RFC 0161).
     pub nested_archive: NestedArchiveSettings,
+    /// Magnifying glass (loupe) magnification, panning, indicator and reset rules.
+    pub loupe: LoupeSettings,
+    /// Long-press mouse button activation settings.
+    pub mouse: MouseSettings,
+    /// `EffectProfiles`: every effect profile. The current book's
+    /// `EffectProfileId` selects the one whose effects show, and the
+    /// Effects panel edits that profile in place.
+    pub effect_profiles: EffectProfiles,
+    /// How dense the chrome is, and the look pack the reader wears.
+    pub look: LookSettings,
+}
+
+/// Leafturn's `Look` table: the density preset and the look pack.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LookSettings {
+    /// `Look.Density`: how large the chrome and its pointer targets are.
+    pub density: Density,
+    /// `Look.Pack`: the look pack folder, if any.
+    pub pack: Option<PathBuf>,
+    /// `Look.ApplyLayout` and `Look.ApplyKeymap`: what of the pack's
+    /// behaviour the reader may use. Both are off until the user turns them
+    /// on.
+    pub opt_in: OptIn,
+}
+
+/// NeeView's `Config.Loupe`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoupeSettings {
+    /// `Loupe.IsLoupeCenter`: centre the point under the pointer on entry.
+    pub is_loupe_center: bool,
+    /// `Loupe.MinimumScale`: lowest magnification allowed.
+    pub minimum_scale: f64,
+    /// `Loupe.MaximumScale`: highest magnification allowed.
+    pub maximum_scale: f64,
+    /// `Loupe.DefaultScale`: starting magnification when loupe activates.
+    pub default_scale: f64,
+    /// `Loupe.ScaleStep`: magnification step per wheel notch or scale command.
+    pub scale_step: f64,
+    /// `Loupe.IsResetByRestart`: reset scale to `DefaultScale` each time loupe starts.
+    pub is_reset_by_restart: bool,
+    /// `Loupe.IsResetByPageChanged`: exit loupe when the visible page changes.
+    pub is_reset_by_page_changed: bool,
+    /// `Loupe.IsWheelScalingEnabled`: let the wheel scale loupe magnification.
+    pub is_wheel_scaling_enabled: bool,
+    /// `Loupe.Speed`: pointer movement multiplier while panning in loupe mode.
+    pub speed: f64,
+    /// `Loupe.IsEscapeKeyEnabled`: let Escape exit loupe mode.
+    pub is_escape_key_enabled: bool,
+    /// `Loupe.IsVisibleLoupeInfo`: show the `×` magnification indicator badge.
+    pub is_visible_loupe_info: bool,
+    /// `Loupe.IsBaseOnOriginal`: interpret magnification relative to original pixels.
+    pub is_base_on_original: bool,
+}
+
+impl Default for LoupeSettings {
+    /// NeeView 46.3's `LoupeConfig` initialiser.
+    fn default() -> Self {
+        Self {
+            is_loupe_center: false,
+            minimum_scale: DEFAULT_MINIMUM_SCALE,
+            maximum_scale: DEFAULT_MAXIMUM_SCALE,
+            default_scale: DEFAULT_SCALE,
+            scale_step: DEFAULT_SCALE_STEP,
+            is_reset_by_restart: false,
+            is_reset_by_page_changed: true,
+            is_wheel_scaling_enabled: true,
+            speed: DEFAULT_SPEED,
+            is_escape_key_enabled: true,
+            is_visible_loupe_info: true,
+            is_base_on_original: false,
+        }
+    }
+}
+
+/// NeeView's `Config.Mouse`, narrowed to the long-press settings the reader honours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseSettings {
+    /// `Mouse.LongButtonDownMode`: what holding a mouse button activates.
+    pub long_button_down_mode: LongButtonDownMode,
+    /// `Mouse.LongButtonDownTime`: hold duration in seconds before activation.
+    pub long_button_down_time: f64,
+}
+
+impl Default for MouseSettings {
+    /// NeeView 46.3's `MouseConfig` initialiser for long-press settings.
+    fn default() -> Self {
+        Self {
+            long_button_down_mode: LongButtonDownMode::Loupe,
+            long_button_down_time: DEFAULT_LONG_BUTTON_DOWN_TIME_MS / 1_000.0,
+        }
+    }
 }
 
 /// Cumulative ancestry budgets for nested books and archives (RFC 0161).
@@ -108,6 +207,17 @@ pub struct SliderSettings {
     /// `Slider.IsSliderLinkedFilmStrip`: while the filmstrip is shown, a drag
     /// moves only the strip and the page changes when the pointer is let go.
     pub is_linked_film_strip: bool,
+    /// `Slider.IsHidePageSlider`: the slider lies over the page and shows
+    /// only while the pointer is at the bottom edge. The reader's
+    /// `panel.page-slider.hide-toggle` changes and saves it.
+    pub is_hide_page_slider: bool,
+    /// `Slider.IsHidePageSliderInAutoHideMode`: the slider lies over the page
+    /// in the same way while the window is in auto-hide mode, which a
+    /// fullscreen window is by default.
+    pub is_hide_page_slider_in_auto_hide_mode: bool,
+    /// `Slider.Opacity`: the opacity of the slider's background while it lies
+    /// over the page, from 0 to 1. A docked slider is always opaque.
+    pub opacity: f64,
 }
 
 impl Default for SliderSettings {
@@ -121,6 +231,9 @@ impl Default for SliderSettings {
             is_sync_page_mode: false,
             mouse_wheel_action: SliderMouseWheelAction::default(),
             is_linked_film_strip: true,
+            is_hide_page_slider: false,
+            is_hide_page_slider_in_auto_hide_mode: true,
+            opacity: 1.0,
         }
     }
 }
@@ -174,11 +287,57 @@ impl Default for NativeSettings {
             film_strip: FilmStripSettings::default(),
             slider: SliderSettings::default(),
             nested_archive: NestedArchiveSettings::default(),
+            loupe: LoupeSettings::default(),
+            mouse: MouseSettings::default(),
+            effect_profiles: EffectProfiles::default(),
+            look: LookSettings::default(),
         }
     }
 }
 
 impl NativeSettings {
+    /// Combines the `[Loupe]` and `[Mouse]` long-press settings into the pure
+    /// reader model's [`LoupeConfig`].
+    #[must_use]
+    pub fn loupe_config(&self) -> LoupeConfig {
+        LoupeConfig {
+            default_scale: self.loupe.default_scale,
+            minimum_scale: self.loupe.minimum_scale,
+            maximum_scale: self.loupe.maximum_scale,
+            scale_step: self.loupe.scale_step,
+            speed: self.loupe.speed,
+            is_loupe_center: self.loupe.is_loupe_center,
+            is_wheel_scaling_enabled: self.loupe.is_wheel_scaling_enabled,
+            is_visible_loupe_info: self.loupe.is_visible_loupe_info,
+            is_escape_key_enabled: self.loupe.is_escape_key_enabled,
+            is_reset_by_page_changed: self.loupe.is_reset_by_page_changed,
+            is_reset_by_restart: self.loupe.is_reset_by_restart,
+            is_base_on_original: self.loupe.is_base_on_original,
+            long_button_down_mode: self.mouse.long_button_down_mode,
+            long_button_down_time_ms: self.mouse.long_button_down_time * 1_000.0,
+        }
+    }
+
+    /// Reads a `settings.toml` document the way [`SettingsFile::load`] reads
+    /// each file it opens, without touching the file system.
+    ///
+    /// # Errors
+    ///
+    /// Returns the syntax, schema version or validation failure.
+    pub fn from_toml(text: &str) -> Result<Self, DecodeError> {
+        schema::decode(text)
+    }
+
+    /// The sparse, versioned document [`SettingsFile::save`] writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the value that could not be read back, or the serializer's
+    /// failure.
+    pub fn to_toml(&self) -> Result<String, EncodeError> {
+        schema::encode(self)
+    }
+
     /// Resolves settings for a normal book open before ordering and layout.
     ///
     /// Supply the settings remembered for the target book, if any. A book

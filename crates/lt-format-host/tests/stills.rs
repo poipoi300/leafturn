@@ -270,9 +270,11 @@ fn large_jpeg_preview_is_readable_before_full_refinement() {
         )
     };
     let (preview_budget, detail_budget) = (
+        // The low-memory scratch share: enough for the scaled preview, not
+        // for the 16 MP page's native samples.
         DecodeBudget {
             frame: 4 << 20,
-            scratch: 112 << 20,
+            scratch: 48 << 20,
             ..DecodeBudget::default()
         },
         DecodeBudget::default(),

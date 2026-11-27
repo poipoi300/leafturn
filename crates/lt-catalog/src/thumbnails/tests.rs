@@ -181,7 +181,7 @@ fn a_corrupt_or_outdated_cache_is_recreated_but_another_database_is_not() {
     let library_path = library_dir.path().join(FILE_NAME);
     let mut library = crate::store::Catalog::open(&library_path).unwrap();
     library
-        .write(|w| w.native_book(Path::new("/books/a.cbz")).map(|_| ()))
+        .write(|w| w.native_book(&library_dir.path().join("a.cbz")).map(|_| ()))
         .unwrap();
     drop(library);
     let before = fs::read(&library_path).unwrap();

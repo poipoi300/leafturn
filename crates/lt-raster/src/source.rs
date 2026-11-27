@@ -11,6 +11,7 @@ use lt_core::{
 };
 use lt_format_api::RegionChunks;
 
+use crate::color::ColorDiagnostics;
 use crate::image::Bgra8Image;
 use crate::levels::{build_levels, cut_sprite, sprite_from_fn};
 
@@ -32,6 +33,12 @@ pub trait SpriteSource: Send + Sync {
     /// What a watchdog sees of the reads behind source-backed tiles, if a
     /// mount can stop answering them.
     fn read_guard(&self) -> Option<Arc<dyn ReadGuard>> {
+        None
+    }
+
+    /// Colour management diagnostics for this page, when decoded through the
+    /// colour pipeline.
+    fn color_diagnostics(&self) -> Option<&ColorDiagnostics> {
         None
     }
 
@@ -67,6 +74,7 @@ pub struct TileRead {
 pub struct LevelSprites {
     pyramid: Pyramid,
     levels: Vec<Bgra8Image>,
+    color: Option<ColorDiagnostics>,
 }
 
 impl LevelSprites {
@@ -74,7 +82,46 @@ impl LevelSprites {
     #[must_use]
     pub fn new(level0: Bgra8Image, pyramid: Pyramid) -> Self {
         let levels = build_levels(level0, &pyramid);
-        Self { pyramid, levels }
+        Self {
+            pyramid,
+            levels,
+            color: None,
+        }
+    }
+
+    /// Wraps pre-built pyramid levels (e.g. downsampled in premultiplied linear
+    /// light before a single presentation encode).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `levels` does not match every level of `pyramid`.
+    #[must_use]
+    pub fn from_levels(pyramid: Pyramid, levels: Vec<Bgra8Image>) -> Self {
+        assert_eq!(
+            levels.len(),
+            usize::from(pyramid.top_level()) + 1,
+            "level count must match pyramid"
+        );
+        for (level, image) in levels.iter().enumerate() {
+            let dims = pyramid.level(u8::try_from(level).expect("level fits u8"));
+            assert_eq!(
+                (image.width(), image.height()),
+                (dims.width, dims.height),
+                "level {level} dimensions must match pyramid"
+            );
+        }
+        Self {
+            pyramid,
+            levels,
+            color: None,
+        }
+    }
+
+    /// Attaches colour management diagnostics to this sprite pyramid.
+    #[must_use]
+    pub fn with_color_diagnostics(mut self, diagnostics: ColorDiagnostics) -> Self {
+        self.color = Some(diagnostics);
+        self
     }
 
     /// One decoded level.
@@ -92,6 +139,10 @@ impl SpriteSource for LevelSprites {
     fn sprite(&self, key: TileKey) -> Bgra8Image {
         cut_sprite(self.level(key.level), &self.pyramid, key)
     }
+
+    fn color_diagnostics(&self) -> Option<&ColorDiagnostics> {
+        self.color.as_ref()
+    }
 }
 
 /// Source-backed tiles over a resident preview. The nominal pyramid uses
@@ -105,6 +156,7 @@ pub struct RegionSprites {
     chunks: Option<RegionChunks>,
     decode: Box<DecodeRegion>,
     guard: Option<Arc<dyn ReadGuard>>,
+    color: Option<ColorDiagnostics>,
 }
 
 type DecodeRegion =
@@ -132,7 +184,15 @@ impl RegionSprites {
             chunks,
             decode,
             guard: None,
+            color: None,
         }
+    }
+
+    /// Attaches colour management diagnostics to this lazy tile source.
+    #[must_use]
+    pub fn with_color_diagnostics(mut self, diagnostics: ColorDiagnostics) -> Self {
+        self.color = Some(diagnostics);
+        self
     }
 
     /// Reports the reads behind the tiles to `guard`, so a watchdog can tell
@@ -154,7 +214,10 @@ impl RegionSprites {
         let grid = self.pyramid.grid();
         (0..grid.sprite_edge())
             .map(|local| {
-                let point = u64::from((start + local).saturating_sub(grid.gutter()))
+                // A tile at the far edge of a level near `u32::MAX` wide
+                // reaches past `u32` once its gutter is added.
+                let point = (u64::from(start) + u64::from(local))
+                    .saturating_sub(u64::from(grid.gutter()))
                     .min(u64::from(extent).div_ceil(scale) - 1);
                 let centre = (point * scale + scale / 2).min(u64::from(extent - 1));
                 centre_sample(centre, extent, native)
@@ -174,8 +237,9 @@ pub const fn oriented_size((width, height): (u32, u32), orientation: u8) -> (u32
 }
 
 fn centre_sample(index: u64, extent: u32, source: u32) -> u32 {
-    u32::try_from((index * 2 + 1) * u64::from(source) / (2 * u64::from(extent)))
-        .expect("sample is within source")
+    // u128 holds the doubled centre times any u32 source.
+    let sample = (2 * u128::from(index) + 1) * u128::from(source) / (2 * u128::from(extent));
+    u32::try_from(sample).expect("sample is within source")
 }
 
 impl SpriteSource for RegionSprites {
@@ -199,6 +263,10 @@ impl SpriteSource for RegionSprites {
 
     fn read_guard(&self) -> Option<Arc<dyn ReadGuard>> {
         self.guard.clone()
+    }
+
+    fn color_diagnostics(&self) -> Option<&ColorDiagnostics> {
+        self.color.as_ref()
     }
 
     fn decode_sprite(
@@ -481,6 +549,39 @@ mod tests {
     use lt_core::pyramid::TileGrid;
 
     use super::*;
+
+    #[test]
+    fn source_tiles_of_the_widest_images_sample_inside_the_source() {
+        let edge = u32::MAX;
+        let sprites = RegionSprites::new(
+            (edge, edge),
+            (edge, edge),
+            Bgra8Image::filled(1, 1, [0; 4]),
+            6,
+            TileRead {
+                input: 1,
+                scratch: 1,
+                volume: 0,
+                serial: false,
+            },
+            None,
+            Box::new(move |xs, ys, _| {
+                assert!(xs.iter().chain(ys).all(|&sample| sample < edge));
+                Ok(vec![0; xs.len() * ys.len() * 4])
+            }),
+        );
+        let level = sprites.pyramid().level(0);
+        let corner = TileKey {
+            level: 0,
+            col: level.cols - 1,
+            row: level.rows - 1,
+        };
+        let sprite = sprites
+            .decode_sprite(corner, &Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(sprite.width(), TileGrid::DEFAULT.sprite_edge());
+        assert_eq!(centre_sample(u64::from(edge - 1), edge, edge), edge - 1);
+    }
 
     #[test]
     fn compressed_interior_can_fall_back_to_one_native_chunk() {

@@ -5,12 +5,12 @@ use std::{
     collections::HashMap,
     io::{self, Read as _},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
 };
 
 use encoding_rs::Encoding;
 use lt_core::{
-    archive_budget::{BudgetLimit, NestedArchiveLimits},
+    archive_budget::BudgetLimit,
     locator::{
         ContainerStep, DecodeMember, FileStamp, OccurrenceLocator, PageEvidence, PageSelector,
         RootLocator,
@@ -27,7 +27,7 @@ use lt_source::{
 };
 use regex::RegexSet;
 
-use super::{BookError, BookOptions, LIST_BATCH, NAME_BYTES, Page, is_still, zip};
+use super::{BookError, BookOptions, LIST_BATCH, NAME_BYTES, Page, is_page, zip};
 use crate::{
     registry::{Executor, OpenAttempt, OpenFailure, Registry},
     source::FileSource,
@@ -50,8 +50,33 @@ pub(super) enum Container {
     Provider {
         session: Arc<Mutex<Box<dyn Session>>>,
         budget_hit: Option<Arc<Mutex<Option<BudgetLimit>>>>,
+        fallback: Option<ProviderZipFallback>,
         folder_slot: Option<usize>,
     },
+}
+
+pub(super) struct ProviderZipFallback {
+    source: Arc<FileSource>,
+    index: super::ZipFallbackIndex,
+}
+
+impl ProviderZipFallback {
+    pub(super) fn read(
+        &self,
+        budget: &Arc<AncestryBudget>,
+        raw_name: &[u8],
+        cap: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>, BookError> {
+        super::decode::read_zip_fallback(
+            &self.source,
+            &self.index,
+            raw_name,
+            cap,
+            cancelled,
+            Some(budget),
+        )
+    }
 }
 
 impl Container {
@@ -74,6 +99,7 @@ pub(super) enum NestedPageSource {
     ProviderMember {
         container: usize,
         token: u64,
+        raw_name: Arc<[u8]>,
         declared_size: Option<u64>,
     },
 }
@@ -224,7 +250,7 @@ pub(super) fn open_folder(
                 Err(error) => return Err(error),
             }
         }
-        if is_still(expander.stills, rel) {
+        if is_page(expander.stills, rel) {
             let page_index = expander.nested_pages.len() as u64;
             let name = rel
                 .file_name()
@@ -320,20 +346,20 @@ pub(super) fn open_archive_file(
 }
 
 /// Expands an already-indexed outer ZIP that discovered nested ZIP entries after its prefix.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "outer ZIP promotion preserves limits and spool_root"
-)]
 pub(super) fn open_zip_index(
     root: RootLocator,
-    source: Arc<FileSource>,
-    index: ZipIndex,
-    policy: NamePolicy,
-    zip_extensions: Vec<String>,
+    promoted: zip::PromotedZip,
     stills: &Registry,
-    limits: NestedArchiveLimits,
-    spool_root: Option<std::path::PathBuf>,
 ) -> Result<(Arc<NestedBook>, Vec<Page>), BookError> {
+    let zip::PromotedZip {
+        source,
+        index,
+        indexing,
+        policy,
+        zip_extensions,
+        nested: limits,
+        spool_root,
+    } = promoted;
     let mut archives = Registry::default();
     archives
         .register_zip(&super::ZipOptions {
@@ -342,6 +368,8 @@ pub(super) fn open_zip_index(
             names: policy,
             medium: None,
             nested: limits,
+            index_budget: indexing.budget,
+            spill_dir: indexing.spill_dir,
         })
         .expect("fresh registry accepts ZIP");
     let budget = Arc::new(AncestryBudget::new(limits));
@@ -433,6 +461,10 @@ pub(super) fn open_provider_listed(
         provider,
         listed,
         Some(meter.budget_hit()),
+        Some(ProviderZipFallback {
+            source: Arc::clone(&source),
+            index: OnceLock::new(),
+        }),
         0,
         None,
         &root,
@@ -505,6 +537,7 @@ impl Expander<'_> {
     ) -> Result<(), BookError> {
         self.budget.check_depth(depth)?;
         let zip_names = self.archives.zip_names;
+        let zip_indexing = self.archives.zip_indexing.clone().unwrap_or_default();
         let budget_hit: Arc<Mutex<Option<BudgetLimit>>> = Arc::new(Mutex::new(None));
         let budget = Arc::clone(&self.budget);
         let source_for_open = Arc::clone(&source);
@@ -527,14 +560,18 @@ impl Expander<'_> {
                 {
                     let metered =
                         BudgetSource::new(Arc::clone(&source_for_open), Arc::clone(&budget), false);
-                    let index = ZipIndex::open(&metered, lt_provider_zip::DEFAULT_INDEX_BUDGET)
-                        .map_err(from_zip_error)
-                        .map_err(|error| match error {
-                            BookError::Zip(ZipError::NotZip) => {
-                                OpenAttempt::Provider(ProviderError::Unsupported)
-                            }
-                            other => OpenAttempt::Terminal(other),
-                        })?;
+                    let index = ZipIndex::open_paged(
+                        &metered,
+                        zip_indexing.budget,
+                        &zip_indexing.spill_dir,
+                    )
+                    .map_err(from_zip_error)
+                    .map_err(|error| match error {
+                        BookError::Zip(ZipError::NotZip) => {
+                            OpenAttempt::Provider(ProviderError::Unsupported)
+                        }
+                        other => OpenAttempt::Terminal(other),
+                    })?;
                     return Ok(OpenedArchive::Zip {
                         index: Arc::new(index),
                         policy,
@@ -692,7 +729,7 @@ impl Expander<'_> {
                     Err(error) if is_skippable_non_archive(&error) => {}
                     Err(error) => return Err(error),
                 }
-            } else if super::archive_image(self.stills, self.exclusions, &member_label) {
+            } else if super::archive_page(self.stills, self.exclusions, &member_label) {
                 let page_index = self.nested_pages.len() as u64;
                 let (selector, evidence) = make_locator(
                     &container_steps,
@@ -802,6 +839,7 @@ impl Expander<'_> {
             provider,
             listed,
             budget_hit,
+            None,
             depth,
             folder_slot,
             decode_root,
@@ -822,6 +860,7 @@ impl Expander<'_> {
         provider: Arc<str>,
         listed: Vec<ListedEntry>,
         budget_hit: Option<Arc<Mutex<Option<BudgetLimit>>>>,
+        fallback: Option<ProviderZipFallback>,
         depth: u32,
         folder_slot: Option<usize>,
         decode_root: &RootLocator,
@@ -835,6 +874,7 @@ impl Expander<'_> {
         self.containers.push(Container::Provider {
             session: Arc::clone(&shared_session),
             budget_hit: budget_hit.clone(),
+            fallback,
             folder_slot,
         });
 
@@ -877,6 +917,16 @@ impl Expander<'_> {
                     .read_member(token, cap)
                 {
                     Ok(bytes) => bytes,
+                    Err(ProviderError::Unsupported) => {
+                        let Container::Provider {
+                            fallback: Some(fallback),
+                            ..
+                        } = &self.containers[container_id]
+                        else {
+                            return Err(ProviderError::Unsupported.into());
+                        };
+                        fallback.read(&self.budget, &raw_name, cap, &AtomicBool::new(false))?
+                    }
                     Err(ProviderError::LimitExceeded(Limit::OutputBytes)) => {
                         if size.is_some_and(|declared| declared <= budget_cap) {
                             return Err(ProviderError::OutputRejected(
@@ -940,7 +990,7 @@ impl Expander<'_> {
                     Err(error) if is_skippable_non_archive(&error) => {}
                     Err(error) => return Err(error),
                 }
-            } else if super::archive_image(self.stills, self.exclusions, &name) {
+            } else if super::archive_page(self.stills, self.exclusions, &name) {
                 let page_index = self.nested_pages.len() as u64;
                 let leaf_selector = PageSelector::Member {
                     raw_name: Arc::clone(&raw_name),
@@ -948,7 +998,7 @@ impl Expander<'_> {
                 };
                 let (selector, evidence) = make_locator(
                     &container_steps,
-                    raw_name,
+                    Arc::clone(&raw_name),
                     duplicate,
                     outer_archive_stamp,
                     size,
@@ -969,6 +1019,7 @@ impl Expander<'_> {
                     source: NestedPageSource::ProviderMember {
                         container: container_id,
                         token,
+                        raw_name,
                         declared_size: size,
                     },
                     decode_root: decode_root.clone(),

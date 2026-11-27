@@ -1,19 +1,18 @@
-//! Media inside an archive: the seam between `lt-source`, the ZIP reader and a
-//! media worker's descriptor-and-range source.
+//! Media inside an archive: ZIP books for tests, and their members as the
+//! sources a media worker reads, through the host's own
+//! [`lt_format_host::media`].
 //!
 //! A stored member is a span of the archive file, so a worker reads it in
 //! place and nothing is copied. A deflated member has no byte range: it is
-//! decompressed once into an anonymous file, which the worker then reads like
-//! any other.
+//! decompressed once into a sealed anonymous file, which the worker then
+//! reads like any other.
 
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use lt_format_host::stream::StreamSource;
 use lt_provider_zip::builder::{MemberSpec, Storage, ZipBuilder};
-use lt_provider_zip::{DEFAULT_INDEX_BUDGET, Method, ZipIndex};
-use lt_source::FileSource;
 
 /// Writes a ZIP holding `members` as `(name, bytes, storage)` into `dir`.
 ///
@@ -40,46 +39,15 @@ pub fn write_zip(
     Ok(path)
 }
 
-/// The member named `name` of the ZIP at `zip`, as a source a worker reads.
+/// The member named `name` of the ZIP at `zip`, as a source a worker reads:
+/// the host's own [`lt_format_host::media::zip_member`], without a cap.
 ///
 /// # Errors
 ///
 /// `NotFound` for a missing member, `InvalidData` for an archive the reader
 /// rejects, and IO failures.
 pub fn member_source(zip: &Path, name: &str) -> io::Result<StreamSource> {
-    let invalid =
-        |error: lt_provider_zip::ZipError| io::Error::new(io::ErrorKind::InvalidData, error);
-    let source = FileSource::open(zip)?;
-    let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).map_err(invalid)?;
-    let ordinal = index
-        .iter()
-        .find(|view| view.entry.name == name.as_bytes())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
-        .ordinal;
-    let location = index.locate_member(&source, ordinal).map_err(invalid)?;
-    let hint = Some(name.rsplit('/').next().unwrap_or(name).to_owned());
-    match location.method {
-        Method::Stored => StreamSource::from_span(
-            File::open(zip)?,
-            location.data_offset,
-            location.uncompressed_size,
-            hint,
-        ),
-        Method::Deflate => {
-            let mut spooled = tempfile_in_memory()?;
-            let mut reader = index.open_member(&source, ordinal).map_err(invalid)?;
-            io::copy(&mut reader, &mut spooled)?;
-            spooled.flush()?;
-            let len = spooled.seek(SeekFrom::End(0))?;
-            StreamSource::from_span(spooled, 0, len, hint)
-        }
-    }
-}
-
-/// An anonymous file the worker can be handed.
-fn tempfile_in_memory() -> io::Result<File> {
-    let fd = rustix::fs::memfd_create("lt-media-spool", rustix::fs::MemfdFlags::CLOEXEC)?;
-    Ok(File::from(fd))
+    lt_format_host::media::zip_member(zip, name, u64::MAX)
 }
 
 #[cfg(test)]

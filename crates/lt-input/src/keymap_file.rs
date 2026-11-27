@@ -25,8 +25,13 @@
 //! A trigger carries no parameter of its own: one the preset gives that slot
 //! keeps the preset's, and any other runs with the upstream name's.
 
+use std::collections::BTreeMap;
+
 use lt_command::{CommandId, InputScheme, PageReadOrder, Preset};
-use toml::{Table, Value};
+use toml::{
+    Table, Value,
+    de::{DeTable, DeValue},
+};
 
 use crate::{
     keymap::{Assignment, Keymap, KeymapError, Overrides, Slot},
@@ -260,6 +265,54 @@ pub fn decode(text: &str) -> Result<Overrides, DecodeError> {
     Ok(overrides.pruned(&defaults))
 }
 
+/// The line, counted from one, where a document lists each slot it changes,
+/// so the binding inspector can say where a user's binding is written. Text
+/// that is not TOML locates nothing, and keys that name no command or
+/// upstream name are skipped: [`decode`] is what reports those.
+pub fn locate(text: &str) -> BTreeMap<Slot, usize> {
+    let mut lines = BTreeMap::new();
+    let Ok(document) = DeTable::parse(text) else {
+        return lines;
+    };
+    let line = |offset: usize| text[..offset].matches('\n').count() + 1;
+    let shortcuts = document
+        .get_ref()
+        .iter()
+        .find(|(key, _)| key.get_ref() == SHORTCUTS)
+        .map(|(_, value)| value.get_ref());
+    let Some(DeValue::Table(shortcuts)) = shortcuts else {
+        return lines;
+    };
+    for (id, entry) in shortcuts.iter() {
+        let Some(command) = CommandId::from_dotted(id.get_ref()) else {
+            continue;
+        };
+        match (upstream_names(command), entry.get_ref()) {
+            (None, DeValue::Array(_)) => {
+                let slot = Slot {
+                    command,
+                    variant: 0,
+                };
+                lines.insert(slot, line(id.span().start));
+            }
+            (Some(names), DeValue::Table(slots)) => {
+                for (name, _) in slots.iter() {
+                    if let Some(variant) = names.iter().position(|known| *known == name.get_ref()) {
+                        let slot = Slot {
+                            command,
+                            variant: u8::try_from(variant)
+                                .expect("a command has few upstream names"),
+                        };
+                        lines.insert(slot, line(name.span().start));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
 /// The assignment a document's trigger stands for in `slot`.
 fn restored(defaults: &Keymap, slot: Slot, trigger: Trigger) -> Assignment {
     defaults
@@ -355,6 +408,65 @@ mod tests {
 
     fn trigger(text: &str) -> Trigger {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn located_slots_are_the_lines_that_list_them() {
+        let text = "schema_version = 1
+
+[Command]
+PresetInputScheme = \"TypeA\"
+
+[Shortcuts]
+\"view.rotate.right\" = [\"Shift+r\"]
+\"view.refit\" = []
+\"page.nope\" = []
+\"view.zoom.in\" = { x = 1 }
+
+[Shortcuts.\"view.pan\"]
+ViewScrollUp = [\"w\"]
+ViewScrollSideways = []
+";
+        let slot = |command, variant| Slot { command, variant };
+        assert_eq!(
+            locate(text).into_iter().collect::<Vec<_>>(),
+            [
+                (slot(CommandId::RefitView, 0), 8),
+                (slot(CommandId::PanView, 0), 13),
+                (slot(CommandId::RotateRight, 0), 7),
+            ]
+        );
+        for nothing in ["= nope", "schema_version = 1", "Shortcuts = 1"] {
+            assert!(locate(nothing).is_empty(), "{nothing}");
+        }
+        // The writer's document locates every slot it wrote.
+        let mut overrides = Overrides::new(Preset::default());
+        overrides.unbind(slot(CommandId::RefitView, 0));
+        overrides.set(
+            slot(CommandId::PanView, 2),
+            vec![Assignment {
+                trigger: trigger("A"),
+                argument: None,
+            }],
+        );
+        overrides.set(
+            slot(CommandId::FirstPage, 0),
+            vec![Assignment {
+                trigger: trigger("Ctrl+Home"),
+                argument: None,
+            }],
+        );
+        let written = encode(&overrides).unwrap();
+        let lines = locate(&written);
+        for (slot, _) in overrides.iter() {
+            let line = lines[&slot];
+            let listed = written.lines().nth(line - 1).unwrap();
+            assert!(
+                listed.contains(slot.command.as_str()) || listed.starts_with("ViewScrollLeft"),
+                "{slot:?} is at line {line}: {listed:?}"
+            );
+        }
+        assert_eq!(lines.len(), 3);
     }
 
     #[test]

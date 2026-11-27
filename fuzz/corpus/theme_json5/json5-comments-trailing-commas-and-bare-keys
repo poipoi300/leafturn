@@ -1,0 +1,17 @@
+// A theme set edited by hand.
+{
+  name: 'Sepia',
+  author: null,
+  themes: [
+    {
+      name: "Sepia Light", mode: 'light',
+      colors: { background: '#F4ECD8', foreground: '#5B4636', },
+      leafturn: {
+        'osd.background': '#EFE6D0',
+        'list.current.indicator': '$osd.foreground',
+        'viewer.gutter': 0x10,
+        'motion.transition': +120,
+      },
+    },
+  ],
+}

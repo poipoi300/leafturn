@@ -23,3 +23,33 @@ def test_palette_latency_test_runs_alone_and_first_in_nextest():
     # cannot silently drop isolation.
     source = (ROOT / "crates/lt-ui/src/reader/palette/tests.rs").read_text()
     assert re.search(rf"\bfn\s+{re.escape(PALETTE_TEST_NAME)}\s*\(", source)
+
+
+QUICK_OPEN_BUDGETS = (
+    (
+        "reader::quick_open::tests::a_keystroke_over_thousands_of_entries_answers_inside_the_budget",
+        "crates/lt-ui/src/reader/quick_open/tests.rs",
+    ),
+    (
+        "reader::quick_open::search::tests::a_query_over_a_large_library_answers_inside_the_budget",
+        "crates/lt-ui/src/reader/quick_open/search/tests.rs",
+    ),
+)
+
+
+def test_quick_open_latency_tests_run_alone_in_nextest():
+    config = tomllib.loads((ROOT / ".config/nextest.toml").read_text())
+    overrides = config["profile"]["default"]["overrides"]
+    for path, source_file in QUICK_OPEN_BUDGETS:
+        (entry,) = (
+            entry
+            for entry in overrides
+            if entry.get("filter") == f"package(lt-ui) & test(={path})"
+        )
+        assert entry["test-group"] == "wall-clock-budget"
+        assert entry["threads-required"] == "num-test-threads"
+        assert entry["priority"] == 100
+        # The exact-name filter stays pinned to the test definition.
+        name = path.rsplit("::", 1)[1]
+        source = (ROOT / source_file).read_text()
+        assert re.search(rf"\bfn\s+{re.escape(name)}\s*\(", source)
