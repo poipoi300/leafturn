@@ -323,21 +323,23 @@ impl FormatProvider for ImageProvider {
                         decoder.color_type().has_alpha(),
                     )
                 };
-                describe(
-                    dimensions,
-                    bytes * 2
-                        // Up to 16,384 stored samples per row, 64 channels
-                        // and eight bytes per sample in the TIFF fallback.
-                        + if format == ImageFormat::Tiff { 8 << 20 } else { 0 }
-                        + if format == ImageFormat::Ico {
-                            source
+                let working = match format {
+                    // Up to 16,384 stored samples per row, 64 channels and
+                    // eight bytes per sample in the TIFF fallback.
+                    ImageFormat::Tiff => bytes * 2 + (8 << 20),
+                    ImageFormat::Ico => {
+                        bytes * 2
+                            + source
                                 .len()
                                 .unwrap_or(u64::MAX)
                                 .min(u64::from(ico::MAX_ENTRY_BYTES))
-                                + MAX_METADATA_BYTES as u64
-                        } else {
-                            0
-                        },
+                            + MAX_METADATA_BYTES as u64
+                    }
+                    _ => raster_working_set(&*source, format, &*decoder)?,
+                };
+                describe(
+                    dimensions,
+                    working,
                     pixel_format,
                     has_alpha,
                     orientation,
@@ -362,6 +364,118 @@ impl FormatProvider for ImageProvider {
                 .then_some(head[12])
                 .filter(|&aspect| aspect != 0),
         }))
+    }
+}
+
+/// What image's BMP, QOI and DDS decoders hold besides the image and a row
+/// of palette indices or blocks: 192 bytes measured for BMP, 112 for QOI
+/// and 104 for DDS, and BMP's palette of 256 colours, 768 bytes.
+const RASTER_STATE_BYTES: u64 = 2 << 10;
+
+/// What gif 0.14 holds while it decodes a frame besides the frame's
+/// buffers, 37,810 bytes measured: its LZW tables and read buffers.
+const GIF_STATE_BYTES: u64 = 48 << 10;
+
+/// What decoding a BMP, QOI, DDS or GIF through `image` holds beyond its
+/// output, at the worse of two moments. While it decodes, the provider's
+/// source reader and the decoder's state sit beside the image in the
+/// decoder's layout, and a BMP's row of palette indices or a DDS's row of
+/// blocks, at most four bytes a column. Once the decoder is gone, the image
+/// sits beside the RGBA it becomes, unless it is RGBA already. A GIF's first
+/// frame decodes through palette indices, and into a frame of its own unless
+/// it spans the screen's width from its left edge, beside the XMP and ICC
+/// data gif gathers while it reads the header into one buffer that doubles,
+/// so that buffer peaks below three times that data and keeps below twice
+/// it.
+fn raster_working_set(
+    source: &dyn ByteSource,
+    format: ImageFormat,
+    decoder: &dyn ImageDecoder,
+) -> Result<u64, ProviderError> {
+    let (width, height) = decoder.dimensions();
+    let rgba = rgba_bytes((width, height))?;
+    let native = decoder.total_bytes();
+    let converted = if decoder.color_type() == ColorType::Rgba8 {
+        native
+    } else {
+        native + rgba
+    };
+    if format != ImageFormat::Gif {
+        let decoding = u64::from(CHUNK) + RASTER_STATE_BYTES + native + 4 * u64::from(width);
+        return Ok(decoding.max(converted));
+    }
+    let start = gif_start(source)?;
+    let (left, top, frame_width, frame_height) = start.frame;
+    let frame = u64::from(frame_width) * u64::from(frame_height);
+    let spans = left == 0
+        && u32::from(frame_width) == width
+        && u32::from(top) + u32::from(frame_height) <= height;
+    let decoding = 2 * start.kept + native + frame + if spans { 0 } else { 4 * frame };
+    Ok((u64::from(CHUNK) + GIF_STATE_BYTES + decoding.max(3 * start.kept)).max(converted))
+}
+
+/// Where a GIF's first frame lies, `(left, top, width, height)`, and the
+/// bytes gif 0.14 gathers from the extensions before it: XMP application
+/// extensions with their sub-block lengths, and ICC profiles without.
+struct GifStart {
+    frame: (u16, u16, u16, u16),
+    kept: u64,
+}
+
+/// Reads a GIF's blocks up to its first image descriptor.
+fn gif_start(source: &dyn ByteSource) -> Result<GifStart, ProviderError> {
+    let mut input = SourceReader::new(source, CHUNK);
+    let mut header = [0; 13];
+    input.read_exact(&mut header).map_err(io_error)?;
+    if header[10] & 0x80 != 0 {
+        let table = 3 << ((header[10] & 7) + 1);
+        let skipped =
+            std::io::copy(&mut (&mut input).take(table), &mut std::io::sink()).map_err(io_error)?;
+        if skipped < table {
+            return Err(ProviderError::Truncated);
+        }
+    }
+    let mut block = [0; 255];
+    let mut kept = 0;
+    loop {
+        let mut kind = [0; 2];
+        input.read_exact(&mut kind[..1]).map_err(io_error)?;
+        match kind[0] {
+            b',' => {
+                let mut descriptor = [0; 8];
+                input.read_exact(&mut descriptor).map_err(io_error)?;
+                let word = |at: usize| u16::from_le_bytes([descriptor[at], descriptor[at + 1]]);
+                return Ok(GifStart {
+                    frame: (word(0), word(2), word(4), word(6)),
+                    kept,
+                });
+            }
+            0x21 => {
+                input.read_exact(&mut kind[1..]).map_err(io_error)?;
+                let mut first = true;
+                let mut gathered = None;
+                loop {
+                    let mut size = [0];
+                    input.read_exact(&mut size).map_err(io_error)?;
+                    let size = usize::from(size[0]);
+                    if size == 0 {
+                        break;
+                    }
+                    input.read_exact(&mut block[..size]).map_err(io_error)?;
+                    if first && kind[1] == 0xff {
+                        gathered = match &block[..size] {
+                            b"XMP DataXMP" => Some(1),
+                            b"ICCRGBG1012" => Some(0),
+                            _ => None,
+                        };
+                    } else if let Some(length) = gathered {
+                        kept += size as u64 + length;
+                    }
+                    first = false;
+                }
+            }
+            _ => return Err(ProviderError::Corrupt("no GIF image".into())),
+        }
     }
 }
 
