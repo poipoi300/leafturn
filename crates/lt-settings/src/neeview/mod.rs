@@ -375,18 +375,11 @@ pub fn dry_run(
             };
             let keymap =
                 commands::read_keymap(root, &settings, &scripts, schema, &mut stage.report);
-            let mistyped = stage.report.unmapped.iter().any(|unmapped| {
-                unmapped.file == USER_SETTING && matches!(unmapped.why, Why::WrongType { .. })
-            });
-            if mistyped {
+            if stage.report.mistyped(USER_SETTING) {
                 // What was read is dropped, counts included; what the file
                 // got wrong stays in the report.
-                let mut read = std::mem::replace(&mut stage.report, before);
-                let reported = stage.report.unmapped.len();
-                stage
-                    .report
-                    .unmapped
-                    .extend(read.unmapped.drain(reported..));
+                let read = std::mem::replace(&mut stage.report, before);
+                stage.report.keep_unmapped_of(read);
                 stage.report.notes.push(format!(
                     "{USER_SETTING} holds a value of the wrong type, and NeeView loads nothing from a file it cannot deserialise; nothing from it is staged"
                 ));

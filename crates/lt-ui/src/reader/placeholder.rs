@@ -35,7 +35,7 @@ use gpui_kit::{
 };
 use lt_core::notice::ShowMessageStyle;
 
-use super::{ReaderView, TOOLBAR_HEIGHT};
+use super::ReaderView;
 
 /// How long a page may have nothing to show before the placeholder appears.
 pub(super) const GRACE: Duration = Duration::from_millis(500);
@@ -159,11 +159,16 @@ impl ReaderView {
         } else {
             (ICON_SIZE, 18.0)
         };
+        // A look pack may replace the spinner and the token that tints it.
+        let (icon, tint) = appearance.icon(
+            lt_theme::Icon::Loading,
+            include_bytes!("../../data/icons/loading.svg"),
+        );
         let icon = svg()
-            .data(include_bytes!("../../data/icons/loading.svg"))
+            .data(icon)
             .size(px(icon_size))
             .flex_shrink_0()
-            .text_color(ink);
+            .text_color(super::theme::paint(appearance.theme.color(tint)));
         let icon = if still {
             icon.into_any_element()
         } else {
@@ -200,7 +205,7 @@ impl ReaderView {
             .role(Role::Status)
             .aria_label(self.placeholder_message())
             .absolute()
-            .top(px(TOOLBAR_HEIGHT))
+            .top(px(appearance.metrics().toolbar))
             .left_0()
             .right_0()
             .bottom_0()

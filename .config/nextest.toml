@@ -9,3 +9,15 @@ filter = 'package(lt-ui) & test(=reader::palette::tests::palette_restores_focus_
 priority = 100
 test-group = "wall-clock-budget"
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = 'package(lt-ui) & test(=reader::quick_open::tests::a_keystroke_over_thousands_of_entries_answers_inside_the_budget)'
+priority = 100
+test-group = "wall-clock-budget"
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = 'package(lt-ui) & test(=reader::quick_open::search::tests::a_query_over_a_large_library_answers_inside_the_budget)'
+priority = 100
+test-group = "wall-clock-budget"
+threads-required = "num-test-threads"

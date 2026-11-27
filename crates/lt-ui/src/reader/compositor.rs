@@ -1,13 +1,15 @@
-//! A viewport-sized raster presented through the GPUI atlas at device 1:1.
+//! A viewport-sized raster presented through the GPUI atlas at device 1:1,
+//! with the image effects of the book's profile run over it.
 
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use gpui_kit::{
     AppContext as _, ContentMask, Context, Corners, RenderImage, Styled as _, Task, Window, canvas,
 };
-use lt_core::geom::Rect;
+use lt_core::{effect::EffectChain, geom::Rect};
 use lt_raster::{
     compose::Filter,
+    effect::{self, RenderScale},
     viewport::{self, Layer, Resolution},
 };
 
@@ -18,15 +20,36 @@ use super::ReaderView;
 const REST: Duration = Duration::from_millis(100);
 const THREADS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
+/// Image effects to run over a composite.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Effects {
+    /// The passes, first to run first; never empty.
+    pub chain: EffectChain,
+    /// The window's device pixels per logical pixel, which effect radii
+    /// scale with.
+    pub device: f32,
+}
+
 #[derive(Clone)]
 pub(super) struct Scene {
     layers: Vec<Layer>,
     extent: Rect,
     filter: Filter,
+    effects: Option<Effects>,
 }
 
 impl Scene {
-    pub fn new(layers: Vec<Layer>, canvas: Rect, filter: Filter) -> Option<Self> {
+    /// The composite of `layers` within `canvas`. With effects it covers the
+    /// whole canvas, since NeeView runs them over the entire view
+    /// (`PageFrames.EffectPanel` wraps the scroll viewer): their coordinates
+    /// span the view, and a blur spreads into the margins.
+    pub fn new(
+        layers: Vec<Layer>,
+        canvas: Rect,
+        filter: Filter,
+        effects: Option<Effects>,
+    ) -> Option<Self> {
+        let canvas = canvas.round_edges();
         let extent = layers
             .iter()
             .map(|layer| layer.source_to_device.map_rect_bounds(&layer.crop))
@@ -40,23 +63,29 @@ impl Scene {
             })?;
         // Include every device pixel centre on the transformed edge. The
         // inverse map clips each sample to its exact source crop.
-        let extent = Rect::new(
-            extent.min.x.floor(),
-            extent.min.y.floor(),
-            extent.max.x.ceil(),
-            extent.max.y.ceil(),
-        )
-        .intersect(&canvas.round_edges());
+        let extent = if effects.is_some() {
+            canvas
+        } else {
+            Rect::new(
+                extent.min.x.floor(),
+                extent.min.y.floor(),
+                extent.max.x.ceil(),
+                extent.max.y.ceil(),
+            )
+            .intersect(&canvas)
+        };
         (!extent.is_empty()).then_some(Self {
             layers,
             extent,
             filter,
+            effects,
         })
     }
 
     fn matches(&self, next: &Self) -> bool {
         self.extent == next.extent
             && self.filter == next.filter
+            && self.effects == next.effects
             && self.layers.len() == next.layers.len()
             && self.layers.iter().zip(&next.layers).all(|(old, new)| {
                 Arc::ptr_eq(&old.source, &new.source)
@@ -180,8 +209,18 @@ impl Compositor {
             let extent = scene.extent;
             let image = cx
                 .background_spawn(async move {
-                    let image =
+                    let mut image =
                         viewport::render(&scene.layers, extent, scene.filter, resolution, THREADS);
+                    if let Some(effects) = &scene.effects {
+                        let scale = RenderScale {
+                            device: effects.device,
+                            resolution: match resolution {
+                                Resolution::Preview => 1.0 / 3.0,
+                                Resolution::Full => 1.0,
+                            },
+                        };
+                        image = effect::apply_chain(&effects.chain, &image, scale, THREADS);
+                    }
                     Arc::new(render_image(image))
                 })
                 .await;
@@ -293,6 +332,7 @@ mod tests {
             ],
             Rect::from_size(40.0, 13.0),
             Filter::Bilinear,
+            None,
         )
         .unwrap();
         assert_eq!(scene.extent, Rect::new(0.0, 1.0, 39.0, 13.0));

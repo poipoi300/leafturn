@@ -17,13 +17,19 @@ workflow parity. Roadmap, milestones and open work live in GitHub issues and the
   binary. See [the spike template](docs/spikes/README.md).
 - `workers/lt-codec-worker` holds the worker-side library. `workers/lt-media-worker`
   serves `lt:stream@1` and hosts the FFmpeg, GStreamer and libmpv backends behind
-  features; `providers/media-fixtures` makes the test clips. `xtask` holds
-  developer tooling. Their executable interfaces arrive with the first users.
+  features; its `lt-media-format` executable serves video pages over `lt:format`.
+  `providers/media-fixtures` makes the test clips. `packaging/ffmpeg/` holds the
+  LGPL FFmpeg build recipe and SBOM template, and `docs/media/` the media design.
+  `xtask` holds developer tooling. Their executable interfaces arrive with the
+  first users.
 - `ledger/` defines the parity row contract. `ledger/neeview-46.3.toml` and
   `crates/lt-settings/data/neeview-46.3-schema.json` are generated from the
   NeeView source; edit `ledger/seed-46.3.toml` or the generator in `xtask`,
-  never the generated files. `docs/spikes/` holds measurement reports, and
-  `docs/rfcs/` holds the public API and schema contracts.
+  never the generated files. `crates/lt-i18n/locales/` is NeeView's nine
+  languages converted to Fluent by `xtask restext2ftl`; change the converter
+  in `xtask/src/i18n/`, not the `.ftl` files. `docs/spikes/` holds
+  measurement reports, and `docs/rfcs/` holds the public API and schema
+  contracts.
 - `oracle/` holds the capture tooling, cases and traces for the Windows
   reference runs described in `docs/oracle/`. `NOTICE` credits upstream;
   extend it when translating more NeeView material.
@@ -45,10 +51,17 @@ both lockfiles. See the README setup section for dependencies and hook installat
 | Audit dependencies | `cargo deny check` |
 | Regenerate the ledger | `scripts/fetch-neeview-ref.sh && cargo run -p xtask -- ledger generate` |
 | Check ledger rules | `cargo run -p xtask -- ledger validate` |
+| Regenerate the language bundles | `scripts/fetch-neeview-ref.sh && cargo run -p xtask -- restext2ftl` |
+| Check the language bundles | `cargo run -p xtask -- restext2ftl --check` |
 | Check ledger tests against the harness | `bash tools/ledger_tests_gate.sh` |
+| Check release builds are bit-reproducible | `cargo run --locked -p xtask -- repro-check --jobs 4 --work-dir <tmpfs dir>` |
+| Print the reproducible-build environment | `cargo run -q --locked -p xtask -- repro-env` |
 | Dry-run a NeeView import | `cargo run -p xtask -- import-dry-run <profile dir or backup> [--map 'D:\=/mnt/d']` |
+| Check Linux packaging metadata | `cargo run -p xtask -- linux-check` |
+| Smoke a signed Linux release | `scripts/check-linux-release.sh target/release <empty dir>` |
 | Run commit gates | `uv run --locked pre-commit run --all-files` |
 | Run push gates | `uv run --locked pre-commit run --hook-stage pre-push --all-files` |
+| Build the LGPL FFmpeg for the media pack | `packaging/ffmpeg/build-lgpl.sh <prefix>` |
 
 ## Gate registry and review
 
@@ -76,8 +89,8 @@ lints because page geometry and byte budgets cross integer widths. Other
 pedantic lints need a demonstrated benefit before becoming workspace policy.
 
 Open small PRs with the test evidence a reviewer can reproduce. Sign off commits
-for the DCO. A change to WIT, theme tokens, command IDs or the config schema
-requires a lightweight RFC under `docs/rfcs/`.
+for the DCO. A change to WIT, theme tokens, command IDs, the config schema or
+the script API requires a lightweight RFC under `docs/rfcs/`.
 
 ## Working rules from forge
 

@@ -669,10 +669,11 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
         &[
             (CommandId::RotateLeft, "Q"),
             (CommandId::FlipHorizontal, "W"),
-            (CommandId::ZoomIn, "E"),
+            // E is the Effects panel's and I is File info's in every preset, as in NeeView.
+            (CommandId::ZoomIn, "J"),
             (CommandId::ResetView, "Y"),
             (CommandId::RotateRight, "U"),
-            (CommandId::FlipVertical, "J"),
+            (CommandId::FlipVertical, "O"),
             (CommandId::ZoomOut, "K"),
         ],
     );
@@ -692,7 +693,7 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
         field.focus(window, cx);
         field
     });
-    for key in ["q", "w", "e", "y", "u", "j", "k"] {
+    for key in ["q", "w", "j", "y", "u", "o", "k"] {
         window.simulate_keystroke(key);
         assert_eq!(view_state(&window), untouched, "{key} types");
     }
@@ -704,15 +705,15 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
     assert_eq!(view_state(&window).0, -45.0, "Q rotates left");
     window.simulate_keystroke("w");
     assert!(view_state(&window).2, "W flips horizontally");
-    window.simulate_keystroke("e");
+    window.simulate_keystroke("j");
     let zoomed = view_state(&window).1;
-    assert!(zoomed > 1.0, "E zooms in");
+    assert!(zoomed > 1.0, "J zooms in");
     window.simulate_keystroke("k");
     assert!(view_state(&window).1 < zoomed, "K zooms out");
     window.simulate_keystroke("u");
-    window.simulate_keystroke("j");
+    window.simulate_keystroke("o");
     let (angle, _, _, vertical) = view_state(&window);
-    assert!(vertical, "J flips vertically");
+    assert!(vertical, "O flips vertically");
     assert_ne!(angle, -45.0, "U rotates right");
     // Shift+R reset the view before the edit. It must not now.
     let before = view_state(&window);
@@ -720,4 +721,245 @@ fn rebound_rotate_flip_zoom_and_reset_answer_to_their_new_keys_only() {
     assert_eq!(view_state(&window), before, "Shift+R is retired");
     window.simulate_keystroke("y");
     assert_eq!(view_state(&window), untouched, "Y resets");
+}
+
+#[test]
+fn page_setting_commands_run_from_default_and_rebound_shortcuts() {
+    use CommandId::{
+        SetReadOrder, SetSinglePage, ToggleDividePages, ToggleReadOrder, ToggleWidePages,
+    };
+    use lt_core::spread::PagePortion;
+    use lt_input::{Resolution, ShortcutEditor};
+
+    let open_mixed = |app: &mut TestApp, overrides: &Overrides| {
+        app.update(|cx| cx.set_reduce_motion(true));
+        let opts = options(ReadOrder::RightToLeft, InputSettings::default(), overrides);
+        let mut window = app.open_window(|window, cx| {
+            ReaderView::with_options(
+                "Mixed".into(),
+                opts,
+                || {
+                    Ok((4.try_into().unwrap(), |index| {
+                        Ok(if index == 0 {
+                            super::tests::picture(0, 800, 560)
+                        } else {
+                            page(index)
+                        })
+                    }))
+                },
+                window,
+                cx,
+            )
+        });
+        settle(app, &mut window);
+        window
+    };
+    let placements = |window: &TestAppWindow<ReaderView>| {
+        window.read(|view, _| {
+            view.visible
+                .iter()
+                .flatten()
+                .map(|p| (p.placement.index, p.placement.portion))
+                .collect::<Vec<_>>()
+        })
+    };
+    let book =
+        |window: &TestAppWindow<ReaderView>| window.read(|view, _| view.transforms.book.clone());
+
+    // Default preset shortcuts: Ctrl+2 enters facing mode, Ctrl+1 returns to single-page mode.
+    let mut app = TestApp::new();
+    let mut window = open_mixed(&mut app, &Overrides::new(Preset::default()));
+    window.simulate_keystroke("pagedown");
+    settle(&mut app, &mut window);
+    assert_eq!(placements(&window), [(1, PagePortion::Whole)]);
+    window.simulate_keystroke("ctrl-2");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).page_mode, PageMode::WidePage);
+    assert_eq!(book(&window).read_order, ReadOrder::RightToLeft);
+    assert_eq!(
+        placements(&window),
+        [(2, PagePortion::Whole), (1, PagePortion::Whole)]
+    );
+    window.simulate_keystroke("ctrl-1");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).page_mode, PageMode::SinglePage);
+    assert_eq!(placements(&window), [(1, PagePortion::Whole)]);
+
+    // Rebind SetPageModeOne (retiring Ctrl+1) and bind the five remaining commands through
+    // ShortcutEditor, including both SetReadOrder variant slots.
+    let mut editor = ShortcutEditor::new(&Overrides::new(Preset::default())).unwrap();
+    let single_slot = Slot {
+        command: SetSinglePage,
+        variant: 0,
+    };
+    let ltr_slot = Slot {
+        command: SetReadOrder,
+        variant: 0,
+    };
+    let rtl_slot = Slot {
+        command: SetReadOrder,
+        variant: 1,
+    };
+    assert_eq!(
+        editor.shortcut(ltr_slot).upstream,
+        Some("SetBookReadOrderLeft")
+    );
+    assert_eq!(
+        editor.shortcut(rtl_slot).upstream,
+        Some("SetBookReadOrderRight")
+    );
+    for old in editor.shortcut(single_slot).triggers {
+        editor.unbind(single_slot, old).unwrap();
+    }
+    for (slot, key) in [
+        (single_slot, "Q"),
+        (
+            Slot {
+                command: ToggleReadOrder,
+                variant: 0,
+            },
+            "W",
+        ),
+        (ltr_slot, "T"),
+        (rtl_slot, "Y"),
+        (
+            Slot {
+                command: ToggleDividePages,
+                variant: 0,
+            },
+            "U",
+        ),
+        (
+            Slot {
+                command: ToggleWidePages,
+                variant: 0,
+            },
+            "O",
+        ),
+    ] {
+        editor
+            .bind(slot, key.parse().unwrap(), Resolution::Refuse)
+            .unwrap();
+    }
+
+    let mut window = open_mixed(&mut app, editor.overrides());
+    let initial = book(&window);
+    assert_eq!(initial.page_mode, PageMode::SinglePage);
+    assert_eq!(initial.read_order, ReadOrder::RightToLeft);
+    assert!(initial.wide_page);
+    assert!(!initial.divide_page);
+
+    // A focused text field owns typing, so none of the six shortcuts fire while typing.
+    let field = window.update(|view, window, cx| {
+        let field = cx.focus_handle();
+        view.track_text_input(field.clone());
+        field.focus(window, cx);
+        field
+    });
+    for key in ["q", "w", "t", "y", "u", "o"] {
+        window.simulate_keystroke(key);
+        settle(&mut app, &mut window);
+        assert_eq!(book(&window), initial, "{key} types into the text field");
+    }
+    window.update(|view, window, cx| view.focus.focus(window, cx));
+    drop(field);
+
+    // Wide-page toggle is ignored while in single-page mode.
+    window.simulate_keystroke("o");
+    settle(&mut app, &mut window);
+    assert!(book(&window).wide_page, "O is disabled in single-page mode");
+
+    // Divide wide page 0, then verify ToggleBookReadOrder, SetBookReadOrderRight and
+    // SetBookReadOrderLeft update both leading halves and physical arrow directions.
+    window.simulate_keystroke("u");
+    settle(&mut app, &mut window);
+    assert!(book(&window).divide_page);
+    assert_eq!(placements(&window), [(0, PagePortion::Right)]);
+
+    window.simulate_keystroke("w");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).read_order, ReadOrder::LeftToRight);
+    assert_eq!(placements(&window), [(0, PagePortion::Left)]);
+    window.simulate_keystroke("right");
+    settle(&mut app, &mut window);
+    assert_eq!(
+        placements(&window),
+        [(0, PagePortion::Right)],
+        "Right arrow advances in LTR"
+    );
+
+    window.simulate_keystroke("y");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).read_order, ReadOrder::RightToLeft);
+    assert_eq!(placements(&window), [(0, PagePortion::Right)]);
+    window.simulate_keystroke("left");
+    settle(&mut app, &mut window);
+    assert_eq!(
+        placements(&window),
+        [(0, PagePortion::Left)],
+        "Left arrow advances in RTL"
+    );
+
+    window.simulate_keystroke("t");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).read_order, ReadOrder::LeftToRight);
+    assert_eq!(placements(&window), [(0, PagePortion::Left)]);
+
+    window.simulate_keystroke("u");
+    settle(&mut app, &mut window);
+    assert!(!book(&window).divide_page);
+    assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
+
+    // Enter facing mode with Ctrl+2 (kept), confirm U (divide) is ignored in facing mode,
+    // toggle wide-as-two off and back on with O, flip back to RTL with Y, confirm retired
+    // Ctrl+1 does nothing, and return to single-page mode with Q.
+    window.simulate_keystroke("ctrl-2");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).page_mode, PageMode::WidePage);
+    assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
+
+    window.simulate_keystroke("u");
+    settle(&mut app, &mut window);
+    assert!(
+        !book(&window).divide_page,
+        "U is disabled in facing-page mode"
+    );
+
+    window.simulate_keystroke("o");
+    settle(&mut app, &mut window);
+    assert!(!book(&window).wide_page);
+    assert_eq!(
+        placements(&window),
+        [(0, PagePortion::Whole), (1, PagePortion::Whole)]
+    );
+
+    window.simulate_keystroke("y");
+    settle(&mut app, &mut window);
+    assert_eq!(book(&window).read_order, ReadOrder::RightToLeft);
+    assert_eq!(
+        placements(&window),
+        [(1, PagePortion::Whole), (0, PagePortion::Whole)]
+    );
+
+    window.simulate_keystroke("o");
+    settle(&mut app, &mut window);
+    assert!(book(&window).wide_page);
+    assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
+
+    window.simulate_keystroke("ctrl-1");
+    settle(&mut app, &mut window);
+    assert_eq!(
+        book(&window).page_mode,
+        PageMode::WidePage,
+        "Ctrl+1 is retired"
+    );
+
+    window.simulate_keystroke("q");
+    settle(&mut app, &mut window);
+    assert_eq!(
+        book(&window).page_mode,
+        PageMode::SinglePage,
+        "Q sets single page"
+    );
+    assert_eq!(placements(&window), [(0, PagePortion::Whole)]);
 }

@@ -5,6 +5,7 @@
 //! worker providers all write through the same checks, so a bad stride, a
 //! wrong size or a missing commit fails identically everywhere.
 
+use crate::document::{PageGeometry, PageView};
 use crate::provider::FrameSink;
 use crate::types::{
     AlphaMode, DecodeTarget, Description, FrameShape, Limit, PixelFormat, ProviderError, Region,
@@ -62,25 +63,100 @@ impl OutputContract {
         if !description.modes.supports(&target) {
             return Err(ProviderError::Unsupported);
         }
-        let frames = u32::try_from(description.frames.len())
-            .map_err(|_| ProviderError::OutputRejected("frame count exceeds u32".into()))?;
-        let indices = frames.max(description.page_count).max(1);
-        if index >= indices {
+        check_index(description, index)?;
+        let geometry = PageGeometry {
+            width: description.width,
+            height: description.height,
+            max_edge: description.width.max(description.height),
+        };
+        Self::for_geometry(description, &geometry, target, max_bytes)
+    }
+
+    /// Like [`Self::for_request`] for a document page, whose size and
+    /// ceiling come from [`PageGeometry`] rather than the description: `Full`
+    /// is the page's baseline size, `Scaled` may exceed it up to the ceiling,
+    /// and a region lies in baseline coordinates.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] for a mode the session lacks, and
+    /// [`ProviderError::OutputRejected`] for an index or region outside the page.
+    pub fn for_page(
+        description: &Description,
+        geometry: &PageGeometry,
+        index: u32,
+        target: DecodeTarget,
+        max_bytes: u64,
+    ) -> Result<Self, ProviderError> {
+        if !description.modes.supports(&target) {
+            return Err(ProviderError::Unsupported);
+        }
+        check_index(description, index)?;
+        Self::for_geometry(description, geometry, target, max_bytes)
+    }
+
+    /// The contract for a [`PageView`]: exactly the window, in the scaled
+    /// page's coordinates.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] when the session lacks region decode, and
+    /// [`ProviderError::OutputRejected`] for an index, edge or window outside
+    /// the page.
+    pub fn for_view(
+        description: &Description,
+        geometry: &PageGeometry,
+        view: &PageView,
+        max_bytes: u64,
+    ) -> Result<Self, ProviderError> {
+        if !description.modes.region {
+            return Err(ProviderError::Unsupported);
+        }
+        check_index(description, view.index)?;
+        if view.edge == 0 || view.edge > geometry.max_edge {
             return Err(ProviderError::OutputRejected(format!(
-                "index {index} outside {indices} frames or pages"
+                "view edge {} outside 1..={}",
+                view.edge, geometry.max_edge
             )));
         }
-        let (width, height) = (description.width, description.height);
+        let (width, height) = geometry.scaled(view.edge);
+        check_region(view.window, width, height)?;
+        Ok(Self {
+            size: ExpectedSize::Exact {
+                width: view.window.width,
+                height: view.window.height,
+            },
+            format: description.format,
+            alpha: description.alpha,
+            max_bytes,
+        })
+    }
+
+    fn for_geometry(
+        description: &Description,
+        geometry: &PageGeometry,
+        target: DecodeTarget,
+        max_bytes: u64,
+    ) -> Result<Self, ProviderError> {
+        let (width, height) = (geometry.width, geometry.height);
+        if width == 0 || height == 0 {
+            return Err(ProviderError::OutputRejected(
+                "the page has no pixels".into(),
+            ));
+        }
         let size = match target {
             DecodeTarget::Full => ExpectedSize::Exact { width, height },
             DecodeTarget::Scaled(0) => {
                 return Err(ProviderError::OutputRejected("scaled edge of 0".into()));
             }
-            DecodeTarget::Scaled(max_edge) => ExpectedSize::Within {
-                max_edge,
-                width,
-                height,
-            },
+            DecodeTarget::Scaled(max_edge) => {
+                let (width, height) = geometry.ceiling();
+                ExpectedSize::Within {
+                    max_edge,
+                    width: width.max(geometry.width),
+                    height: height.max(geometry.height),
+                }
+            }
             DecodeTarget::Region(region) => {
                 check_region(region, width, height)?;
                 ExpectedSize::Exact {
@@ -136,6 +212,18 @@ impl OutputContract {
         }
         Ok(bytes)
     }
+}
+
+fn check_index(description: &Description, index: u32) -> Result<(), ProviderError> {
+    let frames = u32::try_from(description.frames.len())
+        .map_err(|_| ProviderError::OutputRejected("frame count exceeds u32".into()))?;
+    let indices = frames.max(description.page_count).max(1);
+    if index >= indices {
+        return Err(ProviderError::OutputRejected(format!(
+            "index {index} outside {indices} frames or pages"
+        )));
+    }
+    Ok(())
 }
 
 fn check_region(region: Region, width: u32, height: u32) -> Result<(), ProviderError> {
@@ -455,6 +543,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_page_without_pixels_has_no_contract() {
+        let mut document = description(0, 0);
+        document.page_count = 1;
+        let page = PageGeometry {
+            width: 0,
+            height: 0,
+            max_edge: 100,
+        };
+        for target in [DecodeTarget::Full, DecodeTarget::Scaled(50)] {
+            assert!(OutputContract::for_page(&document, &page, 0, target, u64::MAX).is_err());
+            assert!(OutputContract::for_request(&document, 0, target, u64::MAX).is_err());
+        }
+    }
+
     fn description(width: u32, height: u32) -> Description {
         Description {
             width,
@@ -674,5 +777,108 @@ mod tests {
         document.page_count = 3;
         assert!(OutputContract::for_request(&document, 2, DecodeTarget::Full, 1).is_ok());
         assert!(OutputContract::for_request(&document, 3, DecodeTarget::Full, 1).is_err());
+    }
+    #[test]
+    fn document_pages_render_to_their_own_baseline_and_up_to_their_ceiling() {
+        let mut document = description(10, 10);
+        document.page_count = 2;
+        let page = PageGeometry {
+            width: 300,
+            height: 400,
+            max_edge: 1600,
+        };
+        let size = |target| {
+            OutputContract::for_page(&document, &page, 1, target, u64::MAX)
+                .unwrap()
+                .size
+        };
+        assert_eq!(
+            size(DecodeTarget::Full),
+            ExpectedSize::Exact {
+                width: 300,
+                height: 400
+            }
+        );
+        assert_eq!(
+            size(DecodeTarget::Scaled(900)),
+            ExpectedSize::Within {
+                max_edge: 900,
+                width: 1200,
+                height: 1600
+            }
+        );
+        assert_eq!(
+            size(DecodeTarget::Region(Region {
+                x: 100,
+                y: 0,
+                width: 200,
+                height: 400
+            })),
+            ExpectedSize::Exact {
+                width: 200,
+                height: 400
+            }
+        );
+        let beyond = DecodeTarget::Region(Region {
+            x: 101,
+            y: 0,
+            width: 200,
+            height: 1,
+        });
+        assert!(OutputContract::for_page(&document, &page, 1, beyond, 1).is_err());
+        assert!(OutputContract::for_page(&document, &page, 2, DecodeTarget::Full, 1).is_err());
+        let mut frame = FrameBuf::new(
+            OutputContract::for_page(&document, &page, 0, DecodeTarget::Scaled(900), u64::MAX)
+                .unwrap(),
+        );
+        assert!(frame.reserve(shape(675, 900)).is_ok());
+    }
+
+    #[test]
+    fn views_must_name_a_reachable_window_of_the_scaled_page() {
+        let mut document = description(10, 10);
+        document.page_count = 1;
+        let page = PageGeometry {
+            width: 300,
+            height: 400,
+            max_edge: 1600,
+        };
+        let view = |edge, x, width| PageView {
+            index: 0,
+            edge,
+            window: Region {
+                x,
+                y: 0,
+                width,
+                height: 10,
+            },
+        };
+        let contract = |view| OutputContract::for_view(&document, &page, &view, u64::MAX);
+        assert_eq!(
+            contract(view(1600, 1200, 0)).map(|c| c.size).ok(),
+            None,
+            "an empty window is refused"
+        );
+        assert_eq!(
+            contract(view(1600, 1000, 200)).unwrap().size,
+            ExpectedSize::Exact {
+                width: 200,
+                height: 10
+            }
+        );
+        assert!(
+            contract(view(1600, 1001, 200)).is_err(),
+            "past the right edge"
+        );
+        assert!(
+            contract(view(1601, 0, 1)).is_err(),
+            "beyond the DPI ceiling"
+        );
+        assert!(contract(view(0, 0, 1)).is_err());
+        document.modes.region = false;
+        assert_eq!(
+            OutputContract::for_view(&document, &page, &view(10, 0, 1), 1),
+            Err(ProviderError::Unsupported)
+        );
     }
 }

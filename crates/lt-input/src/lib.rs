@@ -13,15 +13,22 @@
 //! - [`router`]: one place that turns key, mouse and wheel events into commands.
 //! - [`focus`]: the ring of focus regions that F6 cycles, and the binding
 //!   scopes each region contributes.
+//! - [`sequence`]: key sequences such as `Ctrl+K I`, which wait after a prefix.
+//! - [`gesture`]: mouse gestures and tap zones in NeeView's spelling.
+//! - [`inspect`]: any input in one spelling, and the router's explanation of
+//!   what it does, for the binding inspector and the which-key overlay.
 
 pub mod chord;
 pub mod compose;
 pub mod editor;
 pub mod focus;
+pub mod gesture;
+pub mod inspect;
 pub mod keymap;
 pub mod keymap_file;
 pub mod mouse;
 pub mod router;
+pub mod sequence;
 pub mod trigger;
 pub mod wheel;
 
@@ -29,6 +36,12 @@ pub use chord::{Chord, ChordError, Key, Modifiers, NamedKey};
 pub use compose::{Composition, Ime};
 pub use editor::{EditError, Proposal, Resolution, Shortcut, ShortcutEditor};
 pub use focus::{Direction, FocusError, FocusRing, RegionId, RegionSpec};
+pub use gesture::{Gesture, GestureBuilder, GestureError, Stroke, TapZone, TapZoneError};
+pub use inspect::{
+    Bound, Continuation, Explanation, Input, InputError, Next, Origin, Scope, ScopeReport,
+    ScopeState, Shadowed, ShadowedBy, Verdict,
+};
 pub use keymap::{Assignment, Binding, Conflict, Keymap, KeymapError, Overrides, Slot};
 pub use router::{Context, InputRouter, Outcome, Scene};
+pub use sequence::{KeySequence, SequenceError};
 pub use trigger::{Button, Buttons, MouseAction, MouseTrigger, Trigger, TriggerError, Wheel};

@@ -30,6 +30,12 @@ const MAX_EDGE: u32 = 65_536;
 const MAX_SCALED_EDGE: u32 = 2048;
 const SAMPLE_EDGE: usize = 512;
 const MAX_COMPRESSED_PREVIEW_WORK: u64 = 128 << 20;
+// A raw preview reads one span per sampled row of each tile column it crosses.
+// From a cold file each span costs one storage round trip whatever its length,
+// about 0.1 ms on NVMe (docs/atlas-budget), so the read count bounds the
+// latency: 8192 reads take about 0.8 s where 1024 × 683 of a 24k × 16k page
+// took 32,101 reads and 3.1 s (#105).
+const MAX_PREVIEW_READS: u64 = 8 << 10;
 const DECODE_READ_BYTES: u64 = 192 << 20;
 const MAX_CHUNK_BYTES: usize = 4 << 20;
 // Tile tables (including transient tag values), codec workspace and one chunk.
@@ -172,16 +178,26 @@ impl Layout {
         if decoder.get_chunk_type() != ChunkType::Tile {
             return Ok(None);
         }
-        let channels = match decoder.colortype().map_err(error)? {
-            ColorType::Gray(8) => 1,
-            ColorType::RGB(8) => 3,
-            _ => return Ok(None),
-        };
         let tag = |decoder: &mut Decoder<_>, tag, default| {
             decoder
                 .find_tag_unsigned::<u16>(tag)
                 .map(|value| value.unwrap_or(default))
                 .map_err(error)
+        };
+        let size = decoder.dimensions().map_err(error)?;
+        let tile = decoder.chunk_dimensions();
+        // tiff 0.11 asserts, and so panics, reading a partial bottom tile of
+        // separate sample planes. The full-image adapter would reach it.
+        if tag(decoder, Tag::PlanarConfiguration, 1)? == 2
+            && tag(decoder, Tag::SamplesPerPixel, 1)? > 1
+            && !size.1.is_multiple_of(tile.1)
+        {
+            return Err(ProviderError::Unsupported);
+        }
+        let channels = match decoder.colortype().map_err(error)? {
+            ColorType::Gray(8) => 1,
+            ColorType::RGB(8) => 3,
+            _ => return Ok(None),
         };
         let samples = decoder
             .find_tag_unsigned_vec::<u16>(Tag::SampleFormat)
@@ -202,8 +218,6 @@ impl Layout {
             | CompressionMethod::PackBits => {}
             _ => return Ok(None),
         }
-        let size = decoder.dimensions().map_err(error)?;
-        let tile = decoder.chunk_dimensions();
         if size.0 == 0 || size.1 == 0 {
             return Err(ProviderError::Corrupt("empty TIFF".into()));
         }
@@ -294,13 +308,16 @@ impl Session for TiledTiff {
         };
         rgba_bytes(size)?;
         let (mut decoder, layout) = self.layout()?;
+        let preview = matches!(request.target, DecodeTarget::Scaled(_));
         loop {
             let xs = sample_positions(region.x, region.width, size.0);
             let ys = sample_positions(region.y, region.height, size.1);
-            if layout.fits_sample_budget(&xs, &ys) {
+            if layout.fits_sample_budget(&xs, &ys)
+                && (!preview || layout.fits_preview_reads(&xs, &ys))
+            {
                 return self.write_samples(&mut decoder, &layout, &xs, &ys, sink);
             }
-            if !matches!(request.target, DecodeTarget::Scaled(_)) {
+            if !preview {
                 return Err(ProviderError::LimitExceeded(Limit::ReadBytes));
             }
             size = scaled_size(native, size.0.max(size.1) / 2);
@@ -432,6 +449,13 @@ impl Layout {
             return row * ys.len() as u64 * self.channels as u64 <= DECODE_READ_BYTES - (8 << 20);
         }
         self.chunk_limit().fits(xs, ys)
+    }
+
+    /// Whether `sample_raw` reads this grid in at most [`MAX_PREVIEW_READS`]
+    /// spans. Compressed tiles are bounded by their decode work instead.
+    fn fits_preview_reads(&self, xs: &[u32], ys: &[u32]) -> bool {
+        !self.raw
+            || tile_runs(xs, self.tile.0).count() as u64 * ys.len() as u64 <= MAX_PREVIEW_READS
     }
 
     fn chunk_limit(&self) -> RegionChunks {
@@ -641,5 +665,321 @@ mod tests {
         let desc = session.describe().unwrap();
         assert_eq!(desc.color.model, ColorModel::Gray);
         assert!(desc.modes.region && desc.modes.scaled);
+    }
+
+    /// Every span the provider fetched, after the directory.
+    struct Counted {
+        fixture: GeneratedTiff,
+        reads: std::sync::Arc<std::sync::Mutex<Vec<(u64, usize)>>>,
+    }
+
+    impl ByteSource for Counted {
+        fn len(&self) -> Option<u64> {
+            Some(self.fixture.len())
+        }
+
+        fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<usize, ReadError> {
+            let read = self.fixture.read(offset, data);
+            self.reads.lock().unwrap().push((offset, read));
+            Ok(read)
+        }
+    }
+
+    fn decode(session: &mut dyn Session, target: DecodeTarget) -> lt_format_api::Frame {
+        let description = session.describe().unwrap();
+        let contract = OutputContract::for_request(&description, 0, target, 4 << 20).unwrap();
+        let mut sink = FrameBuf::new(contract);
+        session
+            .decode(&DecodeRequest { index: 0, target }, &mut sink)
+            .unwrap();
+        sink.finish().unwrap()
+    }
+
+    #[test]
+    fn a_raw_preview_is_bounded_by_its_read_count() {
+        let size = (24_000, 16_000);
+        let reads = std::sync::Arc::default();
+        let mut session = ImageProvider::reader()
+            .open(Box::new(Counted {
+                fixture: GeneratedTiff::new(size.0, size.1, 512, 1),
+                reads: std::sync::Arc::clone(&reads),
+            }))
+            .unwrap();
+        let frame = decode(&mut *session, DecodeTarget::Scaled(1024));
+        // 1024 × 683 would read 683 rows from each of 47 tile columns: 32,101 spans.
+        assert_eq!((frame.shape.width, frame.shape.height), (256, 171));
+        let xs = sample_positions(0, size.0, 256);
+        let ys = sample_positions(0, size.1, 171);
+        for (pixel, (x, y)) in frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(ys.iter().flat_map(|&y| xs.iter().map(move |&x| (x, y))))
+        {
+            let [r, g, b] = pixel_at(x, y);
+            assert_eq!(*pixel, [r, g, b, 255], "sample ({x}, {y})");
+        }
+        let reads = reads.lock().unwrap();
+        let bytes: usize = reads.iter().map(|&(_, read)| read).sum();
+        let pages: std::collections::HashSet<_> = reads
+            .iter()
+            .filter(|&&(_, read)| read != 0)
+            .flat_map(|&(offset, read)| offset >> 12..=(offset + read as u64 - 1) >> 12)
+            .collect();
+        // The directory takes a few reads; the rest is one span per tile row sample.
+        assert!(
+            reads.len() as u64 <= MAX_PREVIEW_READS + 8,
+            "{} reads",
+            reads.len()
+        );
+        assert!(bytes < 12 << 20, "{bytes} bytes");
+        // The page cache keeps whole pages: under 4% of the 1.1 GiB file.
+        assert!(pages.len() << 12 < 48 << 20, "{} pages", pages.len());
+    }
+
+    /// An uncompressed little-endian tiled TIFF whose sample `channel` at
+    /// (x, y) is [`sample`], widened to 16 bits by repeating the byte.
+    fn tiled(width: u32, height: u32, tile: u32, config: Config) -> Vec<u8> {
+        let Config {
+            photometric,
+            samples,
+            bits,
+            planar,
+        } = config;
+        let depth = u32::from(bits / 8);
+        let (planes, interleaved) = if planar {
+            (u32::from(samples), 1)
+        } else {
+            (1, u32::from(samples))
+        };
+        let cols = width.div_ceil(tile);
+        let grid = cols * height.div_ceil(tile);
+        let tile_bytes = tile * tile * interleaved * depth;
+        let count = usize::try_from(grid * planes).unwrap();
+        let mut fields: Vec<(u16, u16, Vec<u32>)> = vec![
+            (256, 4, vec![width]),
+            (257, 4, vec![height]),
+            (258, 3, vec![u32::from(bits); usize::from(samples)]),
+            (259, 3, vec![1]),
+            (262, 3, vec![u32::from(photometric)]),
+            (277, 3, vec![u32::from(samples)]),
+            (284, 3, vec![if planar { 2 } else { 1 }]),
+            (322, 4, vec![tile]),
+            (323, 4, vec![tile]),
+            (324, 4, vec![0; count]),
+            (325, 4, vec![tile_bytes; count]),
+        ];
+        if photometric != 5 && samples % 2 == 0 {
+            fields.push((338, 3, vec![2]));
+        }
+        let width_of = |kind: u16| if kind == 3 { 2 } else { 4 };
+        let outside = |(_, kind, values): &(u16, u16, Vec<u32>)| {
+            let len = values.len() * width_of(*kind);
+            if len > 4 { len } else { 0 }
+        };
+        let directory = 8 + 2 + 12 * fields.len() + 4;
+        let data = directory + fields.iter().map(outside).sum::<usize>();
+        let data = u32::try_from(data).unwrap();
+        fields[9].2 = (0..grid * planes).map(|i| data + i * tile_bytes).collect();
+        let mut head = b"II\x2a\0\x08\0\0\0".to_vec();
+        let mut values = Vec::new();
+        head.extend(u16::try_from(fields.len()).unwrap().to_le_bytes());
+        for (tag, kind, field) in &fields {
+            let mut bytes: Vec<u8> = field
+                .iter()
+                .flat_map(|&value| match kind {
+                    3 => u16::try_from(value).unwrap().to_le_bytes().to_vec(),
+                    _ => value.to_le_bytes().to_vec(),
+                })
+                .collect();
+            head.extend(tag.to_le_bytes());
+            head.extend(kind.to_le_bytes());
+            head.extend(u32::try_from(field.len()).unwrap().to_le_bytes());
+            if bytes.len() > 4 {
+                let at = u32::try_from(directory + values.len()).unwrap();
+                head.extend(at.to_le_bytes());
+                values.append(&mut bytes);
+            } else {
+                bytes.resize(4, 0);
+                head.extend(bytes);
+            }
+        }
+        head.extend([0; 4]);
+        head.extend(values);
+        assert_eq!(head.len(), data as usize);
+        for plane in 0..planes {
+            for ty in 0..height.div_ceil(tile) {
+                for tx in 0..cols {
+                    for y in ty * tile..(ty + 1) * tile {
+                        for x in tx * tile..(tx + 1) * tile {
+                            for channel in 0..interleaved {
+                                let channel = u16::try_from(plane + channel).unwrap();
+                                let value = if x < width && y < height {
+                                    sample(x, y, channel)
+                                } else {
+                                    0
+                                };
+                                head.extend(&[value, value][..depth as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        head
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Config {
+        photometric: u16,
+        samples: u16,
+        bits: u16,
+        planar: bool,
+    }
+
+    fn sample(x: u32, y: u32, channel: u16) -> u8 {
+        let [r, g, b] = pixel_at(x, y);
+        [r, g, b, u8::try_from((x + 2 * y) % 256).unwrap()][usize::from(channel)]
+    }
+
+    #[test]
+    fn raw_tiled_layouts_sample_exact_pixels_and_others_fall_back() {
+        let (width, height, tile) = (300, 200, 64);
+        let config = |photometric, samples, bits, planar| Config {
+            photometric,
+            samples,
+            bits,
+            planar,
+        };
+        // The sampled path, with partial tiles along the right and bottom.
+        for (config, expected) in [
+            (
+                config(2, 3, 8, false),
+                (|x, y| {
+                    let [r, g, b] = pixel_at(x, y);
+                    [r, g, b, 255]
+                }) as fn(u32, u32) -> [u8; 4],
+            ),
+            (config(1, 1, 8, false), |x, y| {
+                let gray = sample(x, y, 0);
+                [gray, gray, gray, 255]
+            }),
+            (config(0, 1, 8, false), |x, y| {
+                let gray = 255 - sample(x, y, 0);
+                [gray, gray, gray, 255]
+            }),
+        ] {
+            let bytes = tiled(width, height, tile, config);
+            let mut session = ImageProvider::reader()
+                .open(Box::new(crate::tests::Bytes(bytes)))
+                .unwrap();
+            assert!(session.sampled_region_limits().is_some(), "{config:?}");
+            let full = decode(&mut *session, DecodeTarget::Full);
+            let all = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+            for (pixel, (x, y)) in full.pixels.as_chunks::<4>().0.iter().zip(all) {
+                assert_eq!(*pixel, expected(x, y), "{config:?} ({x}, {y})");
+            }
+            let scaled = decode(&mut *session, DecodeTarget::Scaled(100));
+            assert_eq!((scaled.shape.width, scaled.shape.height), (100, 67));
+            let xs = sample_positions(0, width, 100);
+            let ys = sample_positions(0, height, 67);
+            let grid = ys.iter().flat_map(|&y| xs.iter().map(move |&x| (x, y)));
+            for (pixel, (x, y)) in scaled.pixels.as_chunks::<4>().0.iter().zip(grid) {
+                assert_eq!(*pixel, expected(x, y), "{config:?} ({x}, {y})");
+            }
+            let (xs, ys) = ([0, 63, 64, 255, 256, 299], [1, 127, 128, 199]);
+            let mut sink = FrameBuf::new(OutputContract {
+                size: lt_format_api::ExpectedSize::Exact {
+                    width: 6,
+                    height: 4,
+                },
+                format: lt_format_api::PixelFormat::Rgba8,
+                alpha: lt_format_api::AlphaMode::Opaque,
+                max_bytes: 1 << 10,
+            });
+            session.decode_samples(&xs, &ys, &mut sink).unwrap();
+            let frame = sink.finish().unwrap();
+            let grid = ys.iter().flat_map(|&y| xs.iter().map(move |&x| (x, y)));
+            for (pixel, (x, y)) in frame.pixels.as_chunks::<4>().0.iter().zip(grid) {
+                assert_eq!(*pixel, expected(x, y), "{config:?} ({x}, {y})");
+            }
+        }
+        // Alpha, 16-bit and planar layouts keep the full-image adapter,
+        // which must agree with the image crate's own decode.
+        for config in [
+            config(2, 4, 8, false),
+            config(2, 3, 16, false),
+            config(1, 1, 16, false),
+        ] {
+            let bytes = tiled(width, height, tile, config);
+            let expected = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            let mut session = ImageProvider::reader()
+                .open(Box::new(crate::tests::Bytes(bytes)))
+                .unwrap();
+            assert!(session.sampled_region_limits().is_none(), "{config:?}");
+            let full = decode(&mut *session, DecodeTarget::Full);
+            assert_eq!((full.shape.width, full.shape.height), (width, height));
+            assert_eq!(full.pixels, expected.into_raw(), "{config:?}");
+        }
+        // Tiled CMYK also keeps the full-image path, preserving raw Cmyk8 channels
+        // for downstream ICC / colour management rather than naive RGBA expansion.
+        {
+            let config = config(5, 4, 8, false);
+            let bytes = tiled(width, height, tile, config);
+            let mut session = ImageProvider::reader()
+                .open(Box::new(crate::tests::Bytes(bytes)))
+                .unwrap();
+            assert!(session.sampled_region_limits().is_none(), "{config:?}");
+            let full = decode(&mut *session, DecodeTarget::Full);
+            assert_eq!(full.shape.format, lt_format_api::PixelFormat::Cmyk8);
+            assert_eq!((full.shape.width, full.shape.height), (width, height));
+            let all = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+            for (pixel, (x, y)) in full.pixels.as_chunks::<4>().0.iter().zip(all) {
+                assert_eq!(
+                    *pixel,
+                    [
+                        sample(x, y, 0),
+                        sample(x, y, 1),
+                        sample(x, y, 2),
+                        sample(x, y, 3),
+                    ],
+                    "{config:?} ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn planar_tiles_with_a_partial_bottom_row_are_refused_not_panicked_on() {
+        let planar = |height| {
+            tiled(
+                300,
+                height,
+                64,
+                Config {
+                    photometric: 2,
+                    samples: 3,
+                    bits: 8,
+                    planar: true,
+                },
+            )
+        };
+        let bytes = planar(200);
+        assert!(std::panic::catch_unwind(|| image::load_from_memory(&bytes)).is_err());
+        assert!(matches!(
+            ImageProvider::reader().open(Box::new(crate::tests::Bytes(bytes))),
+            Err(ProviderError::Unsupported)
+        ));
+        // Whole tile rows (with a partial right column) still decode.
+        let bytes = planar(192);
+        let expected = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        let mut session = ImageProvider::reader()
+            .open(Box::new(crate::tests::Bytes(bytes)))
+            .unwrap();
+        let full = decode(&mut *session, DecodeTarget::Full);
+        assert_eq!(full.pixels, expected.into_raw());
+        let [r, g, b] = pixel_at(299, 191);
+        assert_eq!(full.pixels[full.pixels.len() - 4..], [r, g, b, 255]);
     }
 }

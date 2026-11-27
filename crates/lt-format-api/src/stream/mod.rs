@@ -14,6 +14,13 @@
 //!    the host; `FrameReady`, `Flushed`, `Subtitle`, `Ended` and `Failed` flow
 //!    back, and audio travels through the ring without a message.
 //!
+//! Revision 4 adds three optional exchanges before `Bind`: `Confine` (directly
+//! after the hello) asks the worker to confine itself and is answered with
+//! what is in force; `Describe` (after `Open`) returns the [`MediaDetails`] of
+//! a video page: orientation, square-pixel size, colour, HDR metadata and
+//! subtitle forms; `Colour` agrees what the BGRA pixels mean. Bitmap subtitles
+//! arrive as [`BitmapCue`]s, and `SetRate` spans 0.25× to 4×.
+//!
 //! The host owns the clock, the memory and every decision to show or drop a
 //! frame. Slots change owner only by message: the worker owns a slot until it
 //! sends `FrameReady`, and the host owns it until it sends `Release`. Every
@@ -32,6 +39,7 @@ mod message;
 pub mod pattern;
 #[cfg(unix)]
 mod pcm;
+mod video;
 
 #[cfg(unix)]
 pub use arena::FrameArena;
@@ -42,6 +50,12 @@ pub use message::{
 };
 #[cfg(unix)]
 pub use pcm::{PcmChunk, PcmReader, PcmRing, PcmWriter, RingCorrupt, RingFull};
+pub use video::{
+    BitmapCue, BitmapRect, ColourInfo, ColourOutput, ColourTarget, DynamicRange, HdrMetadata,
+    MATRIX_IDENTITY, MAX_BITMAP_CUE_BYTES, MAX_RATE_MILLI, MIN_RATE_MILLI, MediaDetails,
+    Orientation, PRIMARIES_BT709, PRIMARIES_BT2020, SubtitleDetails, SubtitleForm, TRANSFER_HLG,
+    TRANSFER_PQ, TRANSFER_SRGB, ToneMap, UNSPECIFIED, VideoDetails,
+};
 
 /// Bumped on any incompatible change to the messages, the arena or the ring.
-pub const STREAM_PROTOCOL: u16 = 3;
+pub const STREAM_PROTOCOL: u16 = 4;

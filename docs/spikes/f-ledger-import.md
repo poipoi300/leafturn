@@ -357,8 +357,9 @@ These are estimates from the counts above, not measurements.
   remaining 230 or so members (panel accessors, node trees, the media player, effect layers)
   need the panels first and are about 6–8 engineer-weeks inside Phase 3. CLR interop is on by
   default upstream, so "every script runs" is not a reachable target; the decline with a
-  line-level diagnostic in PLAN §8.6 stands, and one sample (`OnPageChanged.nvjs`,
-  `System.IO.File.Exists`) needs the authorised file-exists replacement.
+  line-level diagnostic stands (RFC 0009 reports every line that uses the script surface), and
+  one sample (`OnPageChanged.nvjs`, `System.IO.File.Exists`) needs the authorised file-exists
+  replacement.
 - **Importer.** Phase 2 lists "NeeView import". The file readers, version steps, path mapping
   and idempotent merge exist with tests; what remains is the storage engine, Leafturn's own
   settings schema to map onto, and the conversions listed below. About 3 engineer-weeks, down

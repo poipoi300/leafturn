@@ -1,0 +1,13 @@
+schema_version = 1
+
+[BookSetting]
+default_source = "neeview-46.3-book-setting-config"
+BaseScale = 1.7976931348623157e308
+
+[FilmStrip]
+default_source = "neeview-46.3-film-strip-config"
+ImageWidth = 5e-324
+
+[Slider]
+default_source = "neeview-46.3-slider-config"
+Thickness = -0.0

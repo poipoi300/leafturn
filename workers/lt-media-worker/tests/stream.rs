@@ -23,9 +23,11 @@ fn spec() -> StreamSpec {
     )
 }
 
+/// `text` in a file the worker gets read-only, as every stream source is.
 fn source(text: &str) -> StreamSource {
-    let mut file = tempfile::tempfile().unwrap();
-    file.write_all(text.as_bytes()).unwrap();
+    let mut named = tempfile::NamedTempFile::new().unwrap();
+    named.write_all(text.as_bytes()).unwrap();
+    let file = std::fs::File::open(named.path()).unwrap();
     StreamSource::from_span(file, 0, text.len() as u64, None).unwrap()
 }
 
@@ -96,7 +98,8 @@ fn frames_arrive_in_order_and_the_audio_clock_paces_them() {
     assert!(scheduler.due_drop_ratio() < 0.05, "{scheduler:?}");
     let worker = session.worker_stats(Duration::from_secs(2)).unwrap();
     assert!(worker.delivered >= worker.decoded.min(3));
-    assert!(session.close().is_empty());
+    let stderr = session.close();
+    assert!(stderr.is_empty(), "{stderr:?}");
 }
 
 #[test]
@@ -221,7 +224,11 @@ fn a_killed_worker_is_reported_instead_of_hanging_the_host() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(session.error(), Some(ProviderError::WorkerGone));
-    assert!(matches!(session.play(), Err(StreamError::Closed)));
+    // Later calls say why the stream ended, not just that it did.
+    assert!(matches!(
+        session.play(),
+        Err(StreamError::Worker(ProviderError::WorkerGone))
+    ));
 }
 
 #[test]
@@ -246,13 +253,35 @@ fn a_backend_this_build_lacks_fails_the_start_naming_it() {
 }
 
 #[test]
-fn speed_changes_the_synthetic_backend_refuses_end_the_stream_loudly() {
+fn a_playback_rate_speeds_the_clock_and_a_rate_out_of_range_is_clamped() {
     let session = MediaSession::start(&spec(), &source(CLIP), caps(false), None).unwrap();
-    session.set_rate(1500).unwrap();
+    assert_eq!(session.set_playback_rate(2000).unwrap(), 2000);
+    assert_eq!(session.rate_milli(), 2000);
+    session.play().unwrap();
+    let (start, began) = (session.clock_us(), Instant::now());
+    std::thread::sleep(Duration::from_millis(300));
+    let advanced = session.clock_us() - start;
+    let wall = i64::try_from(began.elapsed().as_micros()).unwrap();
+    assert!(
+        (advanced - 2 * wall).abs() < 60_000,
+        "{advanced} us of media in {wall} us"
+    );
+    assert_eq!(session.set_playback_rate(10_000).unwrap(), 4000);
+    assert_eq!(session.set_playback_rate(1).unwrap(), 250);
+    assert!(session.error().is_none(), "{:?}", session.error());
+}
+
+#[test]
+fn a_raw_rate_outside_the_protocol_range_ends_the_worker() {
+    let session = MediaSession::start(&spec(), &source(CLIP), caps(false), None).unwrap();
+    session.set_rate(8000).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     while session.error().is_none() {
-        assert!(Instant::now() < until, "the refusal never arrived");
+        assert!(
+            Instant::now() < until,
+            "the violation never ended the stream"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(session.error(), Some(ProviderError::Unsupported));
+    assert_eq!(session.error(), Some(ProviderError::WorkerGone));
 }

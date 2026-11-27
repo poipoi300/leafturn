@@ -486,8 +486,7 @@ impl FormatProvider for HeifProvider {
                 scaled: false,
                 region: true,
             },
-            // The decoded RGBA image plus libheif's YCbCr planes.
-            peak_working_set: u64::from(width) * u64::from(height) * 6,
+            peak_working_set: peak_working_set(width, height),
         };
         Ok(Box::new(HeifSession {
             heif: Arc::clone(&self.heif),
@@ -495,6 +494,15 @@ impl FormatProvider for HeifProvider {
             description,
         }))
     }
+}
+
+/// The decoded RGBA image plus libheif's YCbCr planes, which every decode
+/// makes whole, a region's too. The host refuses a decode whose working set
+/// exceeds its budget, so a canvas too large to count stays undecoded.
+fn peak_working_set(width: u32, height: u32) -> u64 {
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(6)
 }
 
 struct HeifSession {
@@ -575,6 +583,13 @@ mod tests {
     use lt_format_api::ReadError;
 
     use super::*;
+
+    #[test]
+    fn the_working_set_of_any_canvas_is_counted_without_overflow() {
+        assert_eq!(peak_working_set(16, 12), 16 * 12 * 6);
+        assert_eq!(peak_working_set(32_768, 32_768), 6 << 30);
+        assert_eq!(peak_working_set(u32::MAX, u32::MAX), u64::MAX);
+    }
 
     struct Bytes(Vec<u8>);
 

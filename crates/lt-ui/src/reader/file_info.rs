@@ -12,7 +12,7 @@ use gpui_kit::{
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_raster::color::ColorDiagnostics;
 
-use super::{ReaderView, TOOLBAR_HEIGHT, theme::alpha};
+use super::{ReaderView, theme::alpha};
 
 pub(super) const WIDTH: f32 = 296.0;
 
@@ -86,6 +86,7 @@ impl FileInfoPanel {
         ink: Hsla,
         surface: Hsla,
         right_offset: f32,
+        toolbar_height: f32,
         cx: &Context<ReaderView>,
     ) -> Option<impl IntoElement> {
         if !self.open {
@@ -159,7 +160,7 @@ impl FileInfoPanel {
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(ReaderView::file_info_key))
                 .absolute()
-                .top(px(TOOLBAR_HEIGHT))
+                .top(px(toolbar_height))
                 .right(px(right_offset))
                 .bottom_0()
                 .w(px(WIDTH))

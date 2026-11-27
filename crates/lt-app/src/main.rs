@@ -38,6 +38,7 @@ use lt_raster::{
     source::{RegionSprites, TileRead},
 };
 use lt_sched::still::{Bytes, Device, Limits, Work};
+use lt_ui::pacing::{WindowRole, inactive_frame_interval};
 use lt_ui::reader::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
     LoadedPage, Quality, ReaderOptions, ReaderView, ScheduledBook, Shown, StartPage, ThemeSource,
@@ -50,6 +51,8 @@ const STAGING_BYTES: u64 = 2 * MIB;
 mod adjacent;
 mod book_open;
 mod bookmark;
+#[cfg(test)]
+mod reader_benchmark_tests;
 mod remember;
 mod routing;
 mod session;
@@ -484,6 +487,10 @@ fn single_instance(
 }
 
 fn main() -> ExitCode {
+    lt_platform::allocator::fix_mmap_threshold();
+    // The probe times the open from here, as close to the launch as the
+    // program can see.
+    let launched = std::time::Instant::now();
     let args = arguments().get_matches();
     let profile = match selected_profile(&args) {
         Ok(profile) => profile,
@@ -513,6 +520,7 @@ fn main() -> ExitCode {
                 .expect("--probe requires --probe-out")
                 .clone(),
             windows: usize::from(*args.get_one::<u8>("probe-windows").expect("defaulted")),
+            launched,
         });
     let blank = args.get_flag("blank");
     if let Some(reasons) = launch_refusal(&request, &launch, blank, probe.is_some()) {
@@ -537,6 +545,8 @@ struct Probing {
     config: ReaderProbeConfig,
     out: PathBuf,
     windows: usize,
+    /// When the program started.
+    launched: std::time::Instant,
 }
 
 fn extension_is(path: &Path, extension: &str) -> bool {
@@ -590,7 +600,9 @@ fn run(
                 }
             };
             let flag = Arc::clone(&window_failed);
-            let task = ReaderProbe::new(windows, probe.config, sink, cx).run(cx);
+            let task = ReaderProbe::new(windows, probe.config, sink, cx)
+                .launched_at(probe.launched)
+                .run(cx);
             cx.spawn(async move |_| {
                 if let Err(error) = task.await {
                     eprintln!("Recording failed: {error}");
@@ -629,9 +641,11 @@ fn open_window_with(
     open_window_for(Opening::book(path), launch, probing, cx)
 }
 
-/// Opens a reader window. A probe window keeps drawing at the display rate
-/// while it is not the active window, as the spike B probe did, because a
-/// headless compositor never focuses it and GPUI would cap it at 30 fps.
+/// Opens a reader window. An inactive reader is capped at GPUI's 30 fps; a
+/// probe window keeps the display rate, as the spike B probe did, because a
+/// headless compositor never focuses it (see `lt_ui::pacing`). It also opens
+/// at its display's size, so a compositor that makes it fullscreen does not
+/// resize it while the probe times its first frames.
 fn open_window_for(
     opening: Opening,
     launch: ReaderLaunch,
@@ -639,15 +653,18 @@ fn open_window_for(
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::Result<gpui_kit::WindowHandle<ReaderView>> {
     gpui_kit::init(cx);
-    let bounds = Bounds::centered(None, size(px(900.0), px(720.0)), cx);
+    let display = probing
+        .then(|| cx.displays().first().map(|display| display.bounds()))
+        .flatten();
+    let bounds = display.unwrap_or_else(|| Bounds::centered(None, size(px(900.0), px(720.0)), cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(570.0), px(240.0))),
-        inactive_frame_interval: if probing {
-            None
+        inactive_frame_interval: inactive_frame_interval(if probing {
+            WindowRole::Probe
         } else {
-            WindowOptions::default().inactive_frame_interval
-        },
+            WindowRole::Reader
+        }),
         titlebar: Some(TitlebarOptions {
             title: Some(if opening.path.as_os_str().is_empty() {
                 "Leafturn".into()
@@ -656,6 +673,7 @@ fn open_window_for(
             }),
             ..Default::default()
         }),
+        app_id: Some(lt_platform::APP_ID.to_owned()),
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
@@ -975,7 +993,62 @@ fn stills(policy: StillPolicy) -> Registry {
         Box::new(lt_image::ImageProvider::reader()),
         Executor::Builtin,
     );
+    #[cfg(target_os = "linux")]
+    if let Some(worker) = video_pages() {
+        register(&mut stills, Box::new(worker), Executor::Worker);
+    }
     stills
+}
+
+/// The media pack's page worker, started on first use and shared by every
+/// still registry, so a video is a page that shows its poster. `None` when
+/// the pack is not installed or does not start; videos are then not pages.
+#[cfg(target_os = "linux")]
+fn video_pages() -> Option<lt_format_host::worker::WorkerProvider> {
+    static WORKER: std::sync::OnceLock<Option<lt_format_host::worker::WorkerProvider>> =
+        std::sync::OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            media_program(
+                std::env::var_os("LEAFTURN_MEDIA_WORKER"),
+                std::env::current_exe(),
+            )
+            .and_then(start_video_pages)
+        })
+        .clone()
+}
+
+/// Starts the page worker at `program`, reading videos in place.
+#[cfg(target_os = "linux")]
+fn start_video_pages(program: PathBuf) -> Option<lt_format_host::worker::WorkerProvider> {
+    use lt_format_host::worker::{WorkerProvider, WorkerSpec};
+
+    let mut spec = WorkerSpec::new(program.clone());
+    spec.large_sources = true;
+    WorkerProvider::start(spec)
+        .inspect_err(|error| {
+            eprintln!(
+                "Videos are not pages: the media pack at {} did not start — {error}",
+                program.display()
+            );
+        })
+        .ok()
+}
+
+/// The page worker's executable: `LEAFTURN_MEDIA_WORKER`, or
+/// `lt-media-format` beside this one, when the file exists.
+#[cfg(target_os = "linux")]
+fn media_program(
+    configured: Option<std::ffi::OsString>,
+    current_exe: std::io::Result<PathBuf>,
+) -> Option<PathBuf> {
+    let program = match configured {
+        Some(path) => PathBuf::from(path),
+        None => current_exe.ok()?.with_file_name("lt-media-format"),
+    };
+    std::fs::canonicalize(program)
+        .ok()
+        .filter(|program| program.is_file())
 }
 
 #[cfg(test)]
@@ -1492,6 +1565,104 @@ mod tests {
     }
 
     #[test]
+    fn a_6_mp_comic_page_refines_to_full_resolution_under_low_memory() {
+        use lt_provider_zip::builder::{MemberSpec, Zip64, ZipBuilder};
+        use lt_sched::still::{Demand, Group, Scheduler, Subscriber, Subscription};
+        use std::time::Duration;
+
+        let (width, height) = (1988_u32, 3056_u32);
+        let pixels: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| [x, y, x ^ y].map(|v| v.to_le_bytes()[0] | 7))
+            })
+            .collect();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .encode(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("manga.cbz");
+        let mut zip = ZipBuilder::new(std::fs::File::create(&path).unwrap());
+        zip.add(MemberSpec::stored(b"001.jpg"), &jpeg).unwrap();
+        zip.finish(b"", Zip64::Auto).unwrap();
+
+        let book = scheduled_book(&path);
+        let limits = Limits::low_memory();
+        let run = |job: &DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        // Learn the preview's input and scratch credit the way the reader does.
+        let mut urgency = DecodeUrgency::Visible;
+        let preview = loop {
+            let job = book
+                .job(0, Quality::Preview, None, urgency, limits)
+                .unwrap();
+            match run(&job) {
+                Err(DecodeFailure::Credit { bytes, .. }) => urgency = DecodeUrgency::Retry(bytes),
+                _ => break job,
+            }
+        };
+
+        let mut scheduler: Scheduler<_, _, DecodeOutput> = Scheduler::new(limits);
+        let reader = Subscriber { owner: 1, epoch: 0 };
+        scheduler.advance(reader);
+        let demand = |group| Demand {
+            group,
+            deadline: Duration::ZERO,
+            earliest: Duration::ZERO,
+            after: vec![],
+            distance: 0,
+        };
+        let subscription = scheduler.subscribe(
+            reader,
+            preview.key,
+            demand(Group::VisiblePreview),
+            preview.work,
+        );
+        assert!(matches!(subscription, Subscription::Waiting));
+        let work = scheduler.dispatch(Duration::ZERO).unwrap();
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+            panic!("the preview decodes");
+        };
+        let hint = output.detail.expect("a scaled preview offers detail");
+        let bytes = output.bytes;
+        scheduler
+            .complete(work.attempt, Duration::ZERO, Some((output, bytes)))
+            .unwrap();
+
+        // The provider's 46.35 MiB full-frame workspace plus 2 MiB staging
+        // once exceeded the 48 MiB scratch share and was refused as too large.
+        let detail = book
+            .job(
+                0,
+                Quality::Detail,
+                Some(hint),
+                DecodeUrgency::Visible,
+                limits,
+            )
+            .unwrap();
+        let scratch = detail.work.bytes.scratch;
+        let subscription = scheduler.subscribe(
+            reader,
+            detail.key,
+            demand(Group::VisibleRefinement),
+            detail.work,
+        );
+        assert!(matches!(subscription, Subscription::Waiting));
+        assert!(scratch < 22 * MIB);
+        let work = scheduler.dispatch(Duration::ZERO).unwrap();
+        // The resident preview and the detail reservation together stay
+        // within the decode share of the 192 MiB host profile.
+        assert!(scheduler.charged_bytes() <= limits.bytes);
+        assert!(limits.bytes < 192 * MIB);
+        let Ok(output) = (work.data)(Arc::new(AtomicBool::new(false))) else {
+            panic!("the detail decodes");
+        };
+        let pyramid = output.page.sprites.pyramid();
+        assert_eq!((pyramid.width(), pyramid.height()), (width, height));
+        assert_eq!(output.display_size, (f64::from(width), f64::from(height)));
+        assert!(output.detail.is_none());
+    }
+
+    #[test]
     fn jpeg_input_retry_can_fit_low_memory_prefetch() {
         use image::ImageEncoder as _;
 
@@ -1905,6 +2076,33 @@ mod tests {
                 .contains("lt-archive-worker")
         );
         assert!(rar_program(None, Err(std::io::Error::other("no executable path"))).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_media_pack_is_optional_and_a_broken_one_leaves_videos_out() {
+        let path = std::env::current_exe().unwrap();
+        assert_eq!(
+            media_program(Some(path.clone().into_os_string()), Ok(PathBuf::new())),
+            Some(path.canonicalize().unwrap())
+        );
+        assert_eq!(media_program(None, Ok(fixture("lt-app"))), None);
+        assert_eq!(
+            media_program(None, Err(std::io::Error::other("no executable path"))),
+            None
+        );
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+        assert_eq!(
+            media_program(Some(directory.into_os_string()), Ok(PathBuf::new())),
+            None
+        );
+        // A program that is not a worker never says hello.
+        assert!(start_video_pages(PathBuf::from("/bin/true")).is_none());
+        // Without a pack beside the test binary, stills have no video provider.
+        assert!(
+            !stills(StillPolicy::default())
+                .supports_extension(lt_format_api::MediaClass::Video, "mp4")
+        );
     }
 
     fn portable_launch(program: &Path) -> (ReaderLaunch, clap::ArgMatches) {

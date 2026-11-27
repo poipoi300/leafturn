@@ -69,7 +69,9 @@ pub struct Monitor {
 }
 
 /// How a window is shown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowState {
     /// An ordinary window at its saved size.
@@ -81,8 +83,30 @@ pub enum WindowState {
     Fullscreen,
 }
 
+impl WindowState {
+    /// Every state, in the order a workspace lists them.
+    pub const ALL: [Self; 3] = [Self::Normal, Self::Maximized, Self::Fullscreen];
+
+    /// The spelling in layout files and their names.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Maximized => "maximized",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+
+    /// Whether NeeView 46.3 treats this state as its auto-hide mode by
+    /// default: `Window.IsAutoHideInNormal` and `IsAutoHideInMaximized` are
+    /// off and `IsAutoHideInFullScreen` is on.
+    pub const fn default_auto_hide(self) -> bool {
+        matches!(self, Self::Fullscreen)
+    }
+}
+
 /// Where a window was when the layout was saved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowPlacement {
     /// The monitor the window was on.
     pub monitor: MonitorId,
@@ -138,6 +162,23 @@ pub enum RestoreError {
     /// The saved window bounds are empty or not finite.
     #[error("the saved window bounds are unusable")]
     InvalidSavedBounds,
+}
+
+/// The connected monitor that shows most of a window at `bounds`, for
+/// remembering where the window is; `None` when no monitor shows any of it.
+/// Monitors showing as much of it as each other go by name.
+pub fn monitor_for<'a>(bounds: &Rect, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
+    monitors
+        .iter()
+        .filter_map(|monitor| {
+            let shared = bounds.intersection(&monitor.bounds)?;
+            Some((shared.size.width * shared.size.height, monitor))
+        })
+        .max_by(|(area, monitor), (other_area, other)| {
+            area.total_cmp(other_area)
+                .then_with(|| other.id.cmp(&monitor.id))
+        })
+        .map(|(_, monitor)| monitor)
 }
 
 /// Choose where to open a window saved at `saved`.
@@ -384,9 +425,45 @@ mod tests {
     }
 
     #[test]
+    fn window_states_spell_as_in_files_and_only_fullscreen_auto_hides_by_default() {
+        let spelled: Vec<_> = WindowState::ALL.map(WindowState::as_str).to_vec();
+        assert_eq!(spelled, ["normal", "maximized", "fullscreen"]);
+        for state in WindowState::ALL {
+            let text = toml::Value::try_from(state).unwrap();
+            assert_eq!(text.as_str(), Some(state.as_str()));
+            assert_eq!(
+                state.default_auto_hide(),
+                state == WindowState::Fullscreen,
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
     fn monitor_ids_must_not_be_empty() {
         assert_eq!(MonitorId::new(""), Err(EmptyMonitorId));
         assert!(EmptyMonitorId.to_string().contains("empty"));
         assert_eq!(MonitorId::new("HEADLESS-2").unwrap().as_str(), "HEADLESS-2");
+    }
+
+    #[test]
+    fn a_window_belongs_to_the_monitor_that_shows_most_of_it() {
+        let monitor = |name: &str, x: f32| Monitor {
+            id: MonitorId::new(name).unwrap(),
+            bounds: Rect::new(Point::new(x, 0.0), Size::new(1920.0, 1080.0)),
+            scale: 1.0,
+            primary: x == 0.0,
+        };
+        let monitors = [monitor("DP-2", 1920.0), monitor("DP-1", 0.0)];
+        let at = |x: f32| Rect::new(Point::new(x, 100.0), Size::new(400.0, 300.0));
+        let name = |bounds: Rect| monitor_for(&bounds, &monitors).map(|m| m.id.as_str().to_owned());
+        assert_eq!(name(at(2_000.0)).as_deref(), Some("DP-2"));
+        assert_eq!(name(at(100.0)).as_deref(), Some("DP-1"));
+        // Straddling the seam, the larger share wins, and an even split goes
+        // by name.
+        assert_eq!(name(at(1_800.0)).as_deref(), Some("DP-2"));
+        assert_eq!(name(at(1_600.0)).as_deref(), Some("DP-1"));
+        assert_eq!(name(at(1_720.0)).as_deref(), Some("DP-1"));
+        assert_eq!(name(at(9_000.0)), None);
     }
 }

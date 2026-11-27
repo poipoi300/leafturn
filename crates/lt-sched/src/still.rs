@@ -339,15 +339,26 @@ struct Resident<K, V> {
     background: bool,
     /// Its content changed. A lease may still read it; nothing new may.
     stale: bool,
+    /// The demand generations that asked for it, at most one per owner, each
+    /// with the reading distance it asked at. A current one that asked from
+    /// beyond the view makes it a forecast: the next spread a reader expects.
+    /// Once every one is superseded, it is what a reader left behind, and
+    /// goes before any forecast, however speculative.
+    wanted: Vec<(Subscriber, u8)>,
 }
 
 impl<K, V> Resident<K, V> {
+    /// Eviction order among residents alike in staleness and forecast.
+    /// Speculative detail goes before speculative preview: a turn that finds
+    /// its preview missing shows nothing until it decodes again, and one that
+    /// finds only its detail missing shows the preview meanwhile.
     fn tier(&self) -> u8 {
         match (self.protected, self.speculative, self.detail) {
-            (true, _, _) => 3,
-            (_, true, _) => 0,
-            (_, _, true) => 1,
-            _ => 2,
+            (true, _, _) => 4,
+            (false, true, true) => 0,
+            (false, true, false) => 1,
+            (false, false, true) => 2,
+            (false, false, false) => 3,
         }
     }
 }
@@ -521,6 +532,8 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 let entry = &mut self.cache[row];
                 entry.stale = true;
                 entry.protected = false;
+                // Nobody may ask for it again, so nobody forecasts it.
+                entry.wanted.clear();
                 row += 1;
             }
         }
@@ -690,7 +703,12 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                 return Subscription::Stale;
             }
             let now = self.next_serial();
+            let epochs = &self.epochs;
             let entry = &mut self.cache[row];
+            entry.wanted.retain(|(id, _)| {
+                id.owner != subscriber.owner && epochs.get(&id.owner) == Some(&id.epoch)
+            });
+            entry.wanted.push((subscriber, demand.distance));
             if demand.group.foreground() && !entry.background {
                 if entry.speculative {
                     self.speculative_resident -= entry.bytes;
@@ -900,6 +918,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             let interest = &self.jobs[row].subscribers[index];
             let bytes = interest.work.bytes;
             let keep = interest.demand.after.clone();
+            let distance = interest.demand.distance;
             let speculative = !group.foreground();
             // A background job waits for room. It never evicts a decoded page
             // or imminent prefetch to start, and its output is bounded by the
@@ -916,7 +935,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                             .background
                             .saturating_sub(self.background_output)
             } else {
-                self.make_room(bytes, speculative, &keep)
+                self.make_room(bytes, speculative.then_some(distance), &keep)
             };
             if !admitted {
                 continue;
@@ -1056,6 +1075,12 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
             return None;
         }
         let job = self.remove_job(row);
+        let wanted: Vec<(Subscriber, u8)> = job
+            .subscribers
+            .iter()
+            .map(|interest| (interest.id, interest.demand.distance))
+            .collect();
+        let subscribers: Vec<Subscriber> = wanted.iter().map(|&(id, _)| id).collect();
         let demand = job
             .subscribers
             .iter()
@@ -1077,7 +1102,7 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                                     scratch: 0,
                                     output: *bytes,
                                 },
-                                !demand.group.foreground(),
+                                (!demand.group.foreground()).then_some(demand.distance),
                                 &demand.after,
                             )))
             })
@@ -1111,17 +1136,11 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
                     protected: false,
                     background,
                     stale: false,
+                    wanted,
                 });
                 value
             });
-        Some(Publication {
-            subscribers: job
-                .subscribers
-                .into_iter()
-                .map(|interest| interest.id)
-                .collect(),
-            value,
-        })
+        Some(Publication { subscribers, value })
     }
 
     /// Quarantines the mount of an execution stuck inside a read.
@@ -1357,23 +1376,55 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         (total_short, output_short, prefetch_short)
     }
 
-    fn make_room(&mut self, bytes: Bytes, speculative: bool, keep: &[K]) -> bool {
-        let (total_short, output_short, prefetch_short) = self.shortage(bytes, speculative);
+    /// The nearest reading distance beyond the view at which a current demand
+    /// generation asked for it ahead of need, if one did: its forecast. A
+    /// page on screen is kept by its lease instead, a tile client never
+    /// changes generation and asks from distance 0, and a stale page cannot
+    /// be asked for again, so none of them is forecast.
+    fn forecast(&self, entry: &Resident<K, V>) -> Option<u8> {
+        if entry.stale {
+            return None;
+        }
+        entry
+            .wanted
+            .iter()
+            .filter(|&&(id, distance)| distance > 0 && self.is_current(id))
+            .map(|&(_, distance)| distance)
+            .min()
+    }
+
+    /// Whether eviction may take `entry` to admit work. `speculation` is the
+    /// reading distance of speculative work, and `None` for a turn's own.
+    fn evictable(&self, entry: &Resident<K, V>, speculation: Option<u8>, keep: &[K]) -> bool {
+        // Lease does not expose Weak handles, so once the table is the
+        // only owner, no other thread can acquire a new pin.
+        Arc::strong_count(&entry.value.0) == 1
+            && !entry.background
+            && !keep.contains(&entry.key)
+            // Speculation never displaces a forecast at least as near as its
+            // own: a farther spread must not evict the next one.
+            && speculation.is_none_or(|distance| {
+                self.forecast(entry).is_none_or(|forecast| forecast > distance)
+            })
+    }
+
+    /// Makes room for an execution, or for a result that needs room after
+    /// all. What no current demand forecasts goes first, so a page the
+    /// reader left gives way to the next spread; among forecasts, the
+    /// farthest from the reader goes first. Room beyond the shortage is
+    /// taken only from what is not forecast, so the margin that spares the
+    /// next admission an eviction never costs the next spread its pixels.
+    fn make_room(&mut self, bytes: Bytes, speculation: Option<u8>, keep: &[K]) -> bool {
+        let (total_short, output_short, prefetch_short) =
+            self.shortage(bytes, speculation.is_some());
         let required = total_short.max(output_short);
         if required == 0 && prefetch_short == 0 {
             return true;
         }
-        let evictable = |entry: &Resident<K, V>| {
-            // Lease does not expose Weak handles, so once the table is the
-            // only owner, no other thread can acquire a new pin.
-            Arc::strong_count(&entry.value.0) == 1
-                && !entry.background
-                && !keep.contains(&entry.key)
-        };
         let (available, speculative_available) = self
             .cache
             .iter()
-            .filter(|entry| evictable(entry))
+            .filter(|entry| self.evictable(entry, speculation, keep))
             .fold((0, 0), |(all, prefetch), entry| {
                 (
                     all + entry.bytes,
@@ -1393,21 +1444,29 @@ impl<K: Clone + Eq + Hash, W: Clone, V> Scheduler<K, W, V> {
         let mut reclaimed = 0;
         let mut reclaimed_prefetch = 0;
         while reclaimed < target || reclaimed_prefetch < prefetch_short {
-            let Some((row, _)) = self
+            let short = reclaimed < required || reclaimed_prefetch < prefetch_short;
+            let Some(row) = self
                 .cache
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| {
-                    evictable(entry) && (reclaimed_prefetch >= prefetch_short || entry.speculative)
+                .filter_map(|(row, entry)| {
+                    let forecast = self.forecast(entry);
+                    (self.evictable(entry, speculation, keep)
+                        && (reclaimed_prefetch >= prefetch_short || entry.speculative)
+                        && (short || forecast.is_none()))
+                    .then_some((row, entry, forecast))
                 })
-                .min_by_key(|(_, entry)| {
+                .min_by_key(|(_, entry, forecast)| {
                     (
                         !entry.stale,
+                        forecast.is_some(),
+                        forecast.map(Reverse),
                         entry.tier(),
                         Reverse(entry.distance),
                         entry.touched,
                     )
                 })
+                .map(|(row, ..)| row)
             else {
                 break;
             };

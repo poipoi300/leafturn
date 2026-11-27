@@ -4,8 +4,12 @@
 //! rotation units. The router applies the keymap, the reading-order reversal,
 //! key repeat, access keys and the wheel rules, and answers with what the
 //! reader should do. It owns the state those rules need: the buttons held, the
-//! click in progress and the two wheel counters. It holds no clock, window or
-//! focus: the caller says where focus is and what time it is.
+//! click in progress, the two wheel counters and the chords of a key sequence
+//! that is waiting for its next chord. It holds no clock, window or focus: the
+//! caller says where focus is and what time it is.
+//!
+//! [`InputRouter::explain`] answers what any input would do, with the same
+//! rules and without changing that state, for the binding inspector.
 
 use std::time::Duration;
 
@@ -14,8 +18,13 @@ use lt_core::book_setting::ReadOrder;
 
 use crate::{
     chord::{Chord, Key, Modifiers, NamedKey},
-    keymap::{Keymap, KeymapError, Overrides},
+    gesture::{Gesture, TapZone},
+    inspect::{
+        Bound, Continuation, Explanation, Input, Scope, Shadowed, ShadowedBy, Verdict, reports,
+    },
+    keymap::{Binding, Keymap, KeymapError, Overrides, Slot},
     mouse::{MouseRecognizer, Point},
+    sequence::{self, KeySequence},
     trigger::{Button, MouseAction, MouseTrigger, Trigger, Wheel},
     wheel::{MAX_NOTCHES, WheelCounter},
 };
@@ -67,6 +76,13 @@ pub enum Outcome {
         /// How many times.
         times: u32,
     },
+    /// The chords so far start a key sequence: the router waits for the next
+    /// chord, and [`InputRouter::continuations`] lists what can follow.
+    Pending(KeySequence),
+    /// The key sequence that was waiting ended without a command: Escape or a
+    /// chord that continues nothing. The chord that ended it does nothing
+    /// else. A chord pressed after the wait timed out starts afresh instead.
+    Cancelled,
     /// The key is a repeat of one that runs once. Consume it and do nothing.
     Held,
     /// A focused text field owns the event.
@@ -92,6 +108,27 @@ impl Outcome {
     }
 }
 
+/// The chords of a sequence that wait for the next one, and since when.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    sequence: KeySequence,
+    since: Duration,
+}
+
+/// Where a key goes when no sequence waits.
+enum KeyRoute {
+    /// A text field or an input method takes it.
+    Captured(Scope),
+    /// The binding runs. In a text field only an application command does.
+    Binding(Binding),
+    /// It starts a key sequence.
+    Prefix,
+    /// Access keys are off and the Alt chord is consumed.
+    AccessKey,
+    /// Nothing answers it.
+    Unbound,
+}
+
 /// The keymap and the state of the devices that feed it.
 #[derive(Clone, Debug)]
 pub struct InputRouter {
@@ -100,6 +137,11 @@ pub struct InputRouter {
     mouse: MouseRecognizer,
     vertical: WheelCounter,
     horizontal: WheelCounter,
+    pending: Option<Pending>,
+    /// The chord that last completed or ended a key sequence. The router
+    /// has no key-up event, so its repeats are told apart from new presses
+    /// until another chord is pressed.
+    spent: Option<Chord>,
 }
 
 impl InputRouter {
@@ -111,6 +153,8 @@ impl InputRouter {
             mouse: MouseRecognizer::default(),
             vertical: WheelCounter::default(),
             horizontal: WheelCounter::default(),
+            pending: None,
+            spent: None,
         })
     }
 
@@ -124,8 +168,9 @@ impl InputRouter {
         &self.keymap
     }
 
-    /// Replaces the settings and overrides, keeping the buttons held. The
-    /// router is unchanged if the keymap cannot be built.
+    /// Replaces the settings and overrides, keeping the buttons held. A key
+    /// sequence that was waiting ends, since its bindings may have changed.
+    /// The router is unchanged if the keymap cannot be built.
     pub fn reconfigure(
         &mut self,
         settings: InputSettings,
@@ -133,52 +178,123 @@ impl InputRouter {
     ) -> Result<(), KeymapError> {
         self.keymap = Keymap::new(settings.preset, overrides)?;
         self.settings = settings;
+        self.pending = None;
+        self.spent = None;
         Ok(())
     }
 
     /// A key went down, or repeated.
     pub fn key(&mut self, scene: Scene, chord: Chord, repeat: bool) -> Outcome {
-        let binding = self.keymap.lookup(&Trigger::Key(chord));
-        if scene.context == Context::Composing {
-            // Escape, Enter, Space, the arrows and Backspace belong to the
-            // engine's candidate window while it composes.
-            return Outcome::Captured;
+        if scene.context != Context::Viewer {
+            // A text field or an input method has the keyboard now: no
+            // sequence waits across it, and a composition's keys are its own.
+            self.pending = None;
         }
-        if scene.context == Context::TextInput {
-            return match binding {
-                // Only application commands, on a chord that is not typing or
-                // moving the caret, reach past a text field.
-                Some(binding)
-                    if binding.invocation.id().spec().availability
-                        == lt_command::Availability::Always
-                        && !chord.leaves_to_text() =>
-                {
-                    if repeat && !binding.invocation.id().repeats_when_held() {
-                        Outcome::Held
-                    } else {
-                        Outcome::once(binding.invocation)
-                    }
-                }
-                _ => Outcome::Captured,
-            };
+        if let Some(pending) = self.pending {
+            if scene.at.saturating_sub(pending.since) < sequence::TIMEOUT {
+                return self.continue_sequence(scene, pending.sequence, chord, repeat);
+            }
+            // Timed out: the chord starts afresh.
+            self.pending = None;
         }
-        let Some(binding) = binding else {
-            return if !self.settings.access_key_enabled && is_access_key(&chord) {
-                Outcome::AccessKey
-            } else {
-                Outcome::Unbound
-            };
-        };
-        if repeat && !binding.invocation.id().repeats_when_held() {
+        // The key that ended a sequence, held down, does not run as a
+        // plain key of its own.
+        if repeat && self.spent == Some(chord) {
             return Outcome::Held;
         }
-        Outcome::once(
-            self.settings
-                .resolve(binding.invocation, Source::Discrete, scene.book),
-        )
+        if !repeat {
+            self.spent = None;
+        }
+        match self.route_key(scene.context, chord) {
+            KeyRoute::Captured(_) => Outcome::Captured,
+            KeyRoute::Binding(binding) => {
+                if repeat && !binding.invocation.id().repeats_when_held() {
+                    Outcome::Held
+                } else {
+                    Outcome::once(self.resolve(binding, Source::Discrete, scene.book))
+                }
+            }
+            // Only a new press starts a sequence.
+            KeyRoute::Prefix if repeat => Outcome::Held,
+            KeyRoute::Prefix => {
+                let sequence = KeySequence::single(chord);
+                self.pending = Some(Pending {
+                    sequence,
+                    since: scene.at,
+                });
+                Outcome::Pending(sequence)
+            }
+            KeyRoute::AccessKey => Outcome::AccessKey,
+            KeyRoute::Unbound => Outcome::Unbound,
+        }
     }
 
-    /// A button went down over the page.
+    /// The next chord of a waiting sequence: it completes the sequence,
+    /// extends it or ends it.
+    fn continue_sequence(
+        &mut self,
+        scene: Scene,
+        sequence: KeySequence,
+        chord: Chord,
+        repeat: bool,
+    ) -> Outcome {
+        // A key held since the prefix repeats; only a new press continues.
+        if repeat {
+            return Outcome::Held;
+        }
+        self.pending = None;
+        // Escape cancels, and a full sequence takes no more chords.
+        let next = sequence
+            .then(chord)
+            .filter(|_| !sequence::is_escape(&chord));
+        self.spent = Some(chord);
+        if let Some(binding) = next.and_then(|next| self.keymap.sequence(&next).copied()) {
+            return Outcome::once(self.resolve(binding, Source::Discrete, scene.book));
+        }
+        match next.filter(|next| self.keymap.is_prefix(next.chords())) {
+            Some(sequence) => {
+                self.pending = Some(Pending {
+                    sequence,
+                    since: scene.at,
+                });
+                Outcome::Pending(sequence)
+            }
+            None => Outcome::Cancelled,
+        }
+    }
+
+    /// The chords of the key sequence that waits for its next chord.
+    pub fn pending(&self) -> Option<KeySequence> {
+        self.pending.map(|pending| pending.sequence)
+    }
+
+    /// What can follow the waiting sequence, in display order. Empty when
+    /// none waits.
+    pub fn continuations(&self) -> Vec<Continuation> {
+        self.pending.map_or_else(Vec::new, |pending| {
+            self.keymap.continuations(pending.sequence.chords())
+        })
+    }
+
+    /// Ends the waiting sequence, as when its overlay is dismissed. Returns
+    /// whether one was waiting.
+    pub fn cancel_sequence(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
+    /// Ends the waiting sequence if it has waited out [`sequence::TIMEOUT`]
+    /// by `at`. Returns whether it ended.
+    pub fn expire(&mut self, at: Duration) -> bool {
+        let expired = self
+            .pending
+            .is_some_and(|pending| at.saturating_sub(pending.since) >= sequence::TIMEOUT);
+        if expired {
+            self.pending = None;
+        }
+        expired
+    }
+
+    /// A button went down over the page. It ends a waiting key sequence.
     pub fn press(
         &mut self,
         scene: Scene,
@@ -187,6 +303,7 @@ impl InputRouter {
         modifiers: Modifiers,
         click_count: usize,
     ) -> Outcome {
+        self.pending = None;
         if scene.context.in_text() {
             return Outcome::Captured;
         }
@@ -222,9 +339,12 @@ impl InputRouter {
         self.mouse.moved(at);
     }
 
-    /// The window lost focus, or the page was replaced: no button is down.
+    /// The window lost focus, or the page was replaced: no button is down,
+    /// and no key sequence waits.
     pub fn reset(&mut self) {
         self.mouse.reset();
+        self.pending = None;
+        self.spent = None;
     }
 
     /// The buttons that are down, for the reader's own chords.
@@ -234,7 +354,8 @@ impl InputRouter {
 
     /// A wheel turned. `units` is the rotation in 120-unit notches' worth:
     /// positive for WheelUp on the vertical wheel and for a tilt to the right
-    /// on the horizontal wheel, as Windows reports them.
+    /// on the horizontal wheel, as Windows reports them. It ends a waiting
+    /// key sequence.
     pub fn wheel(
         &mut self,
         scene: Scene,
@@ -242,6 +363,7 @@ impl InputRouter {
         horizontal: bool,
         units: f64,
     ) -> Outcome {
+        self.pending = None;
         if scene.context.in_text() {
             return Outcome::Captured;
         }
@@ -259,11 +381,7 @@ impl InputRouter {
             held: self.mouse.held(),
             action: MouseAction::Wheel(direction),
         };
-        let source = if horizontal {
-            Source::HorizontalWheel
-        } else {
-            Source::Wheel
-        };
+        let source = wheel_source(direction);
         let Outcome::Run { invocation, .. } = self.mouse_binding(scene, trigger, source) else {
             return Outcome::Unbound;
         };
@@ -284,16 +402,292 @@ impl InputRouter {
         }
     }
 
+    /// A recognised mouse gesture. Gestures are discrete, so reversal always
+    /// applies; a text field takes them as it takes the mouse.
+    pub fn gesture(&mut self, scene: Scene, gesture: Gesture) -> Outcome {
+        let binding = self.keymap.gesture(&gesture).copied();
+        self.discrete(scene, binding)
+    }
+
+    /// A touch recognised in `zone`, which works as a gesture does.
+    pub fn tap(&mut self, scene: Scene, zone: TapZone) -> Outcome {
+        let binding = self.keymap.tap(zone).copied();
+        self.discrete(scene, binding)
+    }
+
+    fn discrete(&mut self, scene: Scene, binding: Option<Binding>) -> Outcome {
+        self.pending = None;
+        if scene.context.in_text() {
+            return Outcome::Captured;
+        }
+        binding.map_or(Outcome::Unbound, |binding| {
+            Outcome::once(self.resolve(binding, Source::Discrete, scene.book))
+        })
+    }
+
     fn mouse_binding(&self, scene: Scene, trigger: MouseTrigger, source: Source) -> Outcome {
         self.keymap
             .lookup(&Trigger::Mouse(trigger))
             .map_or(Outcome::Unbound, |binding| {
-                Outcome::once(
-                    self.settings
-                        .resolve(binding.invocation, source, scene.book),
-                )
+                Outcome::once(self.resolve(*binding, source, scene.book))
             })
     }
+
+    fn resolve(&self, binding: Binding, source: Source, book: ReadOrder) -> Invocation {
+        self.settings.resolve(binding.invocation, source, book)
+    }
+
+    /// Where `chord` goes in `context` when no sequence waits: the rules
+    /// [`Self::key`] follows and [`Self::explain`] reports.
+    fn route_key(&self, context: Context, chord: Chord) -> KeyRoute {
+        let binding = self.keymap.lookup(&Trigger::Key(chord)).copied();
+        match context {
+            // Escape, Enter, Space, the arrows and Backspace belong to the
+            // engine's candidate window while it composes.
+            Context::Composing => KeyRoute::Captured(Scope::Composition),
+            Context::TextInput => match binding {
+                // Only application commands, on a chord that is not typing or
+                // moving the caret, reach past a text field.
+                Some(binding) if reaches_past_text(&binding, &chord) => KeyRoute::Binding(binding),
+                _ => KeyRoute::Captured(Scope::TextInput),
+            },
+            Context::Viewer => match binding {
+                Some(binding) => KeyRoute::Binding(binding),
+                None if self.keymap.is_prefix(&[chord]) => KeyRoute::Prefix,
+                None if !self.settings.access_key_enabled && is_access_key(&chord) => {
+                    KeyRoute::AccessKey
+                }
+                None => KeyRoute::Unbound,
+            },
+        }
+    }
+
+    /// What `input` would do in `scene`, with no sequence waiting, and why.
+    /// Nothing changes: no sequence starts, no click is armed and no wheel
+    /// counts.
+    pub fn explain(&self, scene: Scene, input: Input) -> Explanation {
+        match input {
+            Input::Trigger(Trigger::Key(chord)) => self.explain_key(scene, chord),
+            Input::Trigger(Trigger::Mouse(trigger)) => {
+                let source = match trigger.action {
+                    MouseAction::Wheel(wheel) => wheel_source(wheel),
+                    MouseAction::Click(_) | MouseAction::DoubleClick(_) => Source::Discrete,
+                };
+                let binding = self.keymap.lookup(&Trigger::Mouse(trigger)).copied();
+                self.explain_pointer(scene, input, binding, source)
+            }
+            Input::Gesture(gesture) => {
+                let binding = self.keymap.gesture(&gesture).copied();
+                self.explain_pointer(scene, input, binding, Source::Discrete)
+            }
+            Input::Tap(zone) => {
+                let binding = self.keymap.tap(zone).copied();
+                self.explain_pointer(scene, input, binding, Source::Discrete)
+            }
+            Input::Sequence(sequence) => self.explain_sequence(scene, sequence),
+        }
+    }
+
+    fn explain_key(&self, scene: Scene, chord: Chord) -> Explanation {
+        let input = Input::Trigger(Trigger::Key(chord));
+        let binding = self.keymap.lookup(&Trigger::Key(chord)).copied();
+        let mut shadowed = Vec::new();
+        let verdict = match self.route_key(scene.context, chord) {
+            KeyRoute::Captured(scope) => {
+                shadowed.extend(binding.map(|binding| Shadowed {
+                    bound: self.bound(input, binding.slot),
+                    by: ShadowedBy::Scope(scope),
+                }));
+                Verdict::Captured(scope)
+            }
+            KeyRoute::Binding(binding) => self.runs(input, binding, Source::Discrete, scene),
+            KeyRoute::Prefix => Verdict::Waits(self.keymap.continuations(&[chord])),
+            KeyRoute::AccessKey => Verdict::AccessKey,
+            KeyRoute::Unbound => Verdict::Unbound,
+        };
+        if let Some(binding) = binding {
+            shadowed.extend(self.losers(input, Trigger::Key(chord), binding.slot));
+        }
+        let viewer = binding.is_some() || self.keymap.is_prefix(&[chord]);
+        let text = matches!(
+            self.route_key(Context::TextInput, chord),
+            KeyRoute::Captured(_)
+        );
+        self.explanation(scene, input, verdict, 1, shadowed, |scope| match scope {
+            Scope::Composition => true,
+            Scope::TextInput => text,
+            Scope::Viewer => viewer,
+        })
+    }
+
+    /// A click, wheel turn, gesture or tap: a text field takes it, and the
+    /// viewer runs its binding.
+    fn explain_pointer(
+        &self,
+        scene: Scene,
+        input: Input,
+        binding: Option<Binding>,
+        source: Source,
+    ) -> Explanation {
+        let mut shadowed = Vec::new();
+        let verdict = match (scene.context, binding) {
+            (Context::Composing, _) => Verdict::Captured(Scope::Composition),
+            (Context::TextInput, _) => Verdict::Captured(Scope::TextInput),
+            (Context::Viewer, Some(binding)) => self.runs(input, binding, source, scene),
+            (Context::Viewer, None) => Verdict::Unbound,
+        };
+        if let (Verdict::Captured(scope), Some(binding)) = (&verdict, binding) {
+            shadowed.push(Shadowed {
+                bound: self.bound(input, binding.slot),
+                by: ShadowedBy::Scope(*scope),
+            });
+        }
+        if let (Input::Trigger(trigger), Some(binding)) = (input, binding) {
+            shadowed.extend(self.losers(input, trigger, binding.slot));
+        }
+        self.explanation(scene, input, verdict, 1, shadowed, |scope| {
+            scope != Scope::Viewer || binding.is_some()
+        })
+    }
+
+    /// The chords one by one, as the router would take them with nothing
+    /// waiting.
+    fn explain_sequence(&self, scene: Scene, sequence: KeySequence) -> Explanation {
+        let input = Input::Sequence(sequence);
+        let chords = sequence.chords();
+        let first = sequence.first();
+        let exact = self.keymap.sequence(&sequence).copied();
+        let mut shadowed = Vec::new();
+        let mut used = 1;
+        let verdict = match self.route_key(scene.context, first) {
+            KeyRoute::Captured(scope) => {
+                shadowed.extend(exact.map(|binding| Shadowed {
+                    bound: self.bound(input, binding.slot),
+                    by: ShadowedBy::Scope(scope),
+                }));
+                Verdict::Captured(scope)
+            }
+            KeyRoute::Binding(runner) => {
+                // The first chord runs on its own, and the sequence never
+                // starts.
+                shadowed.extend(exact.map(|binding| Shadowed {
+                    bound: self.bound(input, binding.slot),
+                    by: ShadowedBy::FirstChord(runner.slot),
+                }));
+                self.runs(
+                    Input::Trigger(Trigger::Key(first)),
+                    runner,
+                    Source::Discrete,
+                    scene,
+                )
+            }
+            KeyRoute::AccessKey => Verdict::AccessKey,
+            KeyRoute::Unbound => Verdict::Unbound,
+            KeyRoute::Prefix => {
+                let mut verdict = Verdict::Waits(self.keymap.continuations(&chords[..1]));
+                for end in 2..=chords.len() {
+                    used = end;
+                    let prefix = KeySequence::new(&chords[..end]).expect("a shorter sequence");
+                    if sequence::is_escape(&chords[end - 1]) {
+                        verdict = Verdict::Cancelled;
+                        break;
+                    }
+                    if let Some(binding) = self.keymap.sequence(&prefix).copied() {
+                        verdict =
+                            self.runs(Input::Sequence(prefix), binding, Source::Discrete, scene);
+                        break;
+                    }
+                    if !self.keymap.is_prefix(prefix.chords()) {
+                        verdict = Verdict::Cancelled;
+                        break;
+                    }
+                    verdict = Verdict::Waits(self.keymap.continuations(prefix.chords()));
+                }
+                verdict
+            }
+        };
+        let viewer = exact.is_some()
+            || self.keymap.is_prefix(&chords[..1])
+            || self.keymap.lookup(&Trigger::Key(first)).is_some();
+        let text = matches!(
+            self.route_key(Context::TextInput, first),
+            KeyRoute::Captured(_)
+        );
+        self.explanation(scene, input, verdict, used, shadowed, |scope| match scope {
+            Scope::Composition => true,
+            Scope::TextInput => text,
+            Scope::Viewer => viewer,
+        })
+    }
+
+    fn runs(&self, input: Input, binding: Binding, source: Source, scene: Scene) -> Verdict {
+        Verdict::Runs {
+            invocation: self.resolve(binding, source, scene.book),
+            bound: self.bound(input, binding.slot),
+        }
+    }
+
+    fn bound(&self, input: Input, slot: Slot) -> Bound {
+        Bound {
+            input,
+            slot,
+            origin: self.keymap.origin(slot, input),
+        }
+    }
+
+    /// The other slots that list `trigger`, which lose it to `runner`.
+    fn losers(&self, input: Input, trigger: Trigger, runner: Slot) -> Vec<Shadowed> {
+        self.keymap
+            .holders(trigger)
+            .filter(|slot| *slot != runner)
+            .map(|slot| Shadowed {
+                bound: self.bound(input, slot),
+                by: ShadowedBy::Binding(runner),
+            })
+            .collect()
+    }
+
+    fn explanation(
+        &self,
+        scene: Scene,
+        input: Input,
+        verdict: Verdict,
+        used: usize,
+        shadowed: Vec<Shadowed>,
+        answers: impl Fn(Scope) -> bool,
+    ) -> Explanation {
+        let deciding = match verdict {
+            Verdict::Captured(scope) => Some(scope),
+            Verdict::Runs { .. } | Verdict::Waits(_) | Verdict::Cancelled | Verdict::AccessKey => {
+                Some(Scope::Viewer)
+            }
+            Verdict::Unbound => None,
+        };
+        Explanation {
+            input,
+            context: scene.context,
+            verdict,
+            used,
+            scopes: reports(scene.context, deciding, answers),
+            shadowed,
+        }
+    }
+}
+
+/// Which wheel a turn came from, as far as reversal is concerned.
+const fn wheel_source(wheel: Wheel) -> Source {
+    if wheel.is_horizontal() {
+        Source::HorizontalWheel
+    } else {
+        Source::Wheel
+    }
+}
+
+/// Whether a text field lets `binding` run on `chord`: an application
+/// command, on a chord that neither types nor moves the caret.
+fn reaches_past_text(binding: &Binding, chord: &Chord) -> bool {
+    binding.invocation.id().spec().availability == lt_command::Availability::Always
+        && !chord.leaves_to_text()
 }
 
 /// Plain Alt with a key, which the interface would take for an access key.
@@ -305,4 +699,120 @@ fn is_access_key(chord: &Chord) -> bool {
             ..Modifiers::default()
         }
         && chord.key != Key::Named(NamedKey::Function(4))
+}
+
+#[cfg(test)]
+mod tests {
+    use lt_command::{CommandId, Preset};
+
+    use super::*;
+
+    fn scene(at_ms: u64) -> Scene {
+        Scene {
+            context: Context::Viewer,
+            book: ReadOrder::RightToLeft,
+            at: Duration::from_millis(at_ms),
+        }
+    }
+
+    fn chord(text: &str) -> Chord {
+        text.parse().unwrap()
+    }
+
+    fn input(text: &str) -> Input {
+        text.parse().unwrap()
+    }
+
+    /// A router whose keymap also has a group under `Ctrl+K G`, which the
+    /// roster does not use yet.
+    fn grouped() -> InputRouter {
+        let mut router =
+            InputRouter::new(InputSettings::default(), &Overrides::new(Preset::default())).unwrap();
+        router.keymap = router
+            .keymap
+            .with_sequence("Ctrl+K G F", CommandId::FirstPage)
+            .with_sequence("Ctrl+K G L", CommandId::LastPage);
+        router
+    }
+
+    #[test]
+    fn a_sequence_of_three_chords_waits_twice() {
+        let mut router = grouped();
+        router.key(scene(0), chord("Ctrl+K"), false);
+        assert_eq!(
+            router.key(scene(10), chord("g"), false),
+            Outcome::Pending("Ctrl+K G".parse().unwrap())
+        );
+        let next: Vec<String> = router
+            .continuations()
+            .iter()
+            .map(|continuation| continuation.chord.to_string())
+            .collect();
+        assert_eq!(next, ["f", "l"]);
+        assert!(matches!(
+            router.key(scene(20), chord("l"), false),
+            Outcome::Run { invocation, times: 1 } if invocation.id() == CommandId::LastPage
+        ));
+        // Escape cancels the group as it cancels the prefix.
+        router.key(scene(30), chord("Ctrl+K"), false);
+        router.key(scene(40), chord("g"), false);
+        assert_eq!(
+            router.key(scene(50), chord("Escape"), false),
+            Outcome::Cancelled
+        );
+        assert_eq!(router.pending(), None);
+    }
+
+    #[test]
+    fn the_key_that_ended_a_sequence_does_not_run_as_a_plain_key_while_held() {
+        let mut router = grouped();
+        let plain = chord("Right");
+        let runs = router.key(scene(0), plain, false);
+        assert!(matches!(runs, Outcome::Run { .. }), "{runs:?}");
+        // A chord that continues nothing ends the sequence, and its repeats
+        // are not the key's own binding.
+        router.key(scene(10), chord("Ctrl+K"), false);
+        assert_eq!(router.key(scene(20), plain, false), Outcome::Cancelled);
+        assert_eq!(router.key(scene(30), plain, true), Outcome::Held);
+        assert_eq!(router.key(scene(40), plain, true), Outcome::Held);
+        // A new press is an ordinary key again.
+        assert!(matches!(
+            router.key(scene(50), plain, false),
+            Outcome::Run { .. }
+        ));
+        assert!(matches!(
+            router.key(scene(60), plain, true),
+            Outcome::Run { .. } | Outcome::Held
+        ));
+        // So are the repeats of the key that completed a sequence.
+        router.key(scene(70), chord("Ctrl+K"), false);
+        router.key(scene(80), chord("g"), false);
+        router.key(scene(90), chord("l"), false);
+        assert_eq!(router.key(scene(100), chord("l"), true), Outcome::Held);
+        // Resetting forgets it.
+        router.reset();
+        assert_ne!(router.key(scene(110), chord("l"), true), Outcome::Held);
+    }
+
+    #[test]
+    fn the_inspector_waits_through_a_group_and_cancels_on_a_stray_chord() {
+        let router = grouped();
+        let waits = router.explain(scene(0), input("Ctrl+K G"));
+        assert!(matches!(&waits.verdict, Verdict::Waits(next) if next.len() == 2));
+        assert_eq!(waits.used, 2);
+        let broken = router.explain(scene(0), input("Ctrl+K G X"));
+        assert_eq!((broken.verdict, broken.used), (Verdict::Cancelled, 3));
+        let first = router.explain(scene(0), input("Ctrl+K G F"));
+        assert_eq!(
+            (first.runs().map(Invocation::id), first.used),
+            (Some(CommandId::FirstPage), 3)
+        );
+        // A one-chord sequence is explained as its chord is.
+        let single = router.explain(
+            scene(0),
+            Input::Sequence(KeySequence::single(chord("Ctrl+K"))),
+        );
+        assert!(matches!(single.verdict, Verdict::Waits(_)));
+        assert_eq!(single.used, 1);
+    }
 }

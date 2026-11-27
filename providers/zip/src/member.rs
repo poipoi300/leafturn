@@ -1,3 +1,4 @@
+use crate::directory::RawEntry;
 use crate::error::ZipError;
 use crate::index::ZipIndex;
 use crc32fast::Hasher;
@@ -8,6 +9,12 @@ use std::io::{self, BufReader, Read};
 const LOCAL_SIGNATURE: [u8; 4] = *b"PK\x03\x04";
 const LOCAL_FIXED_LEN: usize = 30;
 const COMPRESSED_BUFFER: usize = 64 * 1024;
+/// How far past its expected end the first read of a remote member may reach.
+/// A local extra field often runs longer than the central one (more
+/// timestamps, alignment padding); reading this much more keeps a member that
+/// fits one read to one read, at the cost of at most this many bytes of the
+/// next record.
+pub const LOCAL_EXTRA_SLACK: u64 = 1024;
 
 /// Bytes one read takes from a source where every read costs a round trip.
 ///
@@ -60,6 +67,20 @@ impl ZipIndex {
         source: &S,
         ordinal: usize,
     ) -> Result<MemberLocation, ZipError> {
+        let (entry, method, length) = self.member_entry(source, ordinal)?;
+        let mut header = [0_u8; LOCAL_FIXED_LEN];
+        read_exact_at(source, entry.header_offset, &mut header)
+            .map_err(|error| ZipError::from_io(error, "local file header"))?;
+        local_location(&header, &entry, method, length)
+    }
+
+    /// The directory's view of entry `ordinal`, checked before its local
+    /// header is read: its method, and the source length its spans must fit.
+    fn member_entry<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        ordinal: usize,
+    ) -> Result<(RawEntry<'_>, Method, u64), ZipError> {
         let view = self.get(ordinal).expect("ordinal is within the index");
         let entry = view.entry;
         if view.is_encrypted() || entry.method == 99 {
@@ -87,36 +108,7 @@ impl ZipIndex {
                 "local file header lies past the end of the archive",
             ));
         }
-        let mut header = [0_u8; LOCAL_FIXED_LEN];
-        read_exact_at(source, entry.header_offset, &mut header)
-            .map_err(|error| ZipError::from_io(error, "local file header"))?;
-        if header[..4] != LOCAL_SIGNATURE {
-            return Err(ZipError::Corrupt("local file header signature missing"));
-        }
-        if u16::from_le_bytes([header[8], header[9]]) != entry.method {
-            return Err(ZipError::Corrupt("local and central methods differ"));
-        }
-        let name_len = u64::from(u16::from_le_bytes([header[26], header[27]]));
-        let extra_len = u64::from(u16::from_le_bytes([header[28], header[29]]));
-        let data_end = entry
-            .header_offset
-            .checked_add(LOCAL_FIXED_LEN as u64 + name_len + extra_len)
-            .and_then(|data_offset| {
-                data_offset
-                    .checked_add(entry.compressed_size)
-                    .map(|end| (data_offset, end))
-            });
-        let Some((data_offset, _)) = data_end.filter(|&(_, end)| end <= length) else {
-            return Err(ZipError::Corrupt(
-                "member data lies past the end of the archive",
-            ));
-        };
-        Ok(MemberLocation {
-            data_offset,
-            compressed_size: entry.compressed_size,
-            uncompressed_size: entry.uncompressed_size,
-            method,
-        })
+        Ok((entry, method, length))
     }
 
     /// Opens entry `ordinal` as a reader of its uncompressed bytes.
@@ -130,6 +122,9 @@ impl ZipIndex {
     /// read asks the source again. [`ZipError::from_member_io`] recovers the
     /// cause.
     ///
+    /// On a [`SeekClass::Sequential`] source the member is read in blocks of
+    /// [`REMOTE_READ`]; see [`Self::open_member_in_blocks`].
+    ///
     /// # Errors
     ///
     /// As [`Self::locate_member`].
@@ -142,27 +137,68 @@ impl ZipIndex {
         source: &'s S,
         ordinal: usize,
     ) -> Result<MemberReader<'s, S>, ZipError> {
-        let location = self.locate_member(source, ordinal)?;
-        let crc32 = self
-            .get(ordinal)
-            .expect("ordinal is within the index")
-            .entry
-            .crc32;
-        let stored = Window::new(source, location.data_offset, location.compressed_size)
-            .map_err(|error| ZipError::from_io(error, "member data"))?;
-        let cursor = ReadAtCursor::new(stored);
-        let buffer = if source.seek_class() == SeekClass::Sequential {
-            REMOTE_READ
+        self.open_member_in_blocks(source, ordinal, REMOTE_READ)
+    }
+
+    /// [`Self::open_member`], reading a [`SeekClass::Sequential`] source in
+    /// blocks of `block` bytes (at least one).
+    ///
+    /// Blocks start at the member's local header, so the header arrives with
+    /// the first of them instead of costing a round trip of its own, and every
+    /// read of the source is one block, stored or deflated, whatever sizes the
+    /// caller reads in. The first block may reach [`LOCAL_EXTRA_SLACK`] bytes
+    /// past the member, in case the local extra field is longer than the
+    /// directory's. Other sources are read as the caller asks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::locate_member`].
+    ///
+    /// # Panics
+    ///
+    /// If `ordinal` is not an entry of this index.
+    pub fn open_member_in_blocks<'s, S: ByteSource + ?Sized>(
+        &self,
+        source: &'s S,
+        ordinal: usize,
+        block: usize,
+    ) -> Result<MemberReader<'s, S>, ZipError> {
+        let (entry, method, length) = self.member_entry(source, ordinal)?;
+        let (location, stored) = if source.seek_class() == SeekClass::Sequential {
+            // Every read costs a round trip, so the local header arrives with
+            // the first block of data instead of costing a read of its own.
+            let expected_end =
+                (LOCAL_FIXED_LEN as u64 + entry.name.len() as u64 + LOCAL_EXTRA_SLACK)
+                    .checked_add(entry.compressed_size)
+                    .and_then(|span| entry.header_offset.checked_add(span))
+                    .map_or(length, |end| end.min(length));
+            let mut blocks = Blocks::new(source, block.max(1), entry.header_offset, expected_end);
+            let mut header = [0_u8; LOCAL_FIXED_LEN];
+            blocks
+                .read_exact(&mut header)
+                .map_err(|error| ZipError::from_io(error, "local file header"))?;
+            let location = local_location(&header, &entry, method, length)?;
+            blocks.narrow(
+                location.data_offset,
+                location.data_offset + location.compressed_size,
+            );
+            (location, Stored::Blocks(blocks))
         } else {
-            COMPRESSED_BUFFER
+            let mut header = [0_u8; LOCAL_FIXED_LEN];
+            read_exact_at(source, entry.header_offset, &mut header)
+                .map_err(|error| ZipError::from_io(error, "local file header"))?;
+            let location = local_location(&header, &entry, method, length)?;
+            let window = Window::new(source, location.data_offset, location.compressed_size)
+                .map_err(|error| ZipError::from_io(error, "member data"))?;
+            (location, Stored::Cursor(ReadAtCursor::new(window)))
         };
         let body = match location.method {
-            Method::Stored => Body::Stored(cursor),
-            Method::Deflate => Body::Deflate(DeflateDecoder::new(BufReader::with_capacity(
-                buffer,
-                TagSource(cursor),
+            Method::Stored => Body::Stored(stored),
+            Method::Deflate => Body::Deflate(Box::new(DeflateDecoder::new(
+                BufReader::with_capacity(COMPRESSED_BUFFER, TagSource(stored)),
             ))),
         };
+        let crc32 = entry.crc32;
         Ok(MemberReader {
             body,
             hasher: Hasher::new(),
@@ -174,9 +210,142 @@ impl ZipIndex {
     }
 }
 
+type Compressed<'s, S> = DeflateDecoder<BufReader<TagSource<Stored<'s, S>>>>;
+
+/// Validates a local header against its directory entry and the source
+/// length, and returns where the member's data lies.
+fn local_location(
+    header: &[u8; LOCAL_FIXED_LEN],
+    entry: &RawEntry<'_>,
+    method: Method,
+    length: u64,
+) -> Result<MemberLocation, ZipError> {
+    if header[..4] != LOCAL_SIGNATURE {
+        return Err(ZipError::Corrupt("local file header signature missing"));
+    }
+    if u16::from_le_bytes([header[8], header[9]]) != entry.method {
+        return Err(ZipError::Corrupt("local and central methods differ"));
+    }
+    let name_len = u64::from(u16::from_le_bytes([header[26], header[27]]));
+    let extra_len = u64::from(u16::from_le_bytes([header[28], header[29]]));
+    let data_end = entry
+        .header_offset
+        .checked_add(LOCAL_FIXED_LEN as u64 + name_len + extra_len)
+        .and_then(|data_offset| {
+            data_offset
+                .checked_add(entry.compressed_size)
+                .map(|end| (data_offset, end))
+        });
+    let Some((data_offset, _)) = data_end.filter(|&(_, end)| end <= length) else {
+        return Err(ZipError::Corrupt(
+            "member data lies past the end of the archive",
+        ));
+    };
+    Ok(MemberLocation {
+        data_offset,
+        compressed_size: entry.compressed_size,
+        uncompressed_size: entry.uncompressed_size,
+        method,
+    })
+}
+
 enum Body<'s, S: ?Sized> {
-    Stored(ReadAtCursor<Window<&'s S>>),
-    Deflate(DeflateDecoder<BufReader<TagSource<ReadAtCursor<Window<&'s S>>>>>),
+    Stored(Stored<'s, S>),
+    // Boxed: with flate2's zlib-rs backend, which the PDF provider's hayro
+    // enables for the whole workspace, the decoder is a few hundred bytes.
+    Deflate(Box<Compressed<'s, S>>),
+}
+
+/// The stored bytes of a member, as the source's seek class reads them best.
+enum Stored<'s, S: ?Sized> {
+    /// Each read asks the source for what the caller asked.
+    Cursor(ReadAtCursor<Window<&'s S>>),
+    /// Reads of one block each, from the local header on.
+    Blocks(Blocks<'s, S>),
+}
+
+impl<S: ByteSource + ?Sized> Read for Stored<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Cursor(cursor) => cursor.read(buf),
+            Self::Blocks(blocks) => blocks.read(buf),
+        }
+    }
+}
+
+/// A span of the source read in fixed blocks, each one read of the source. Started at a member's local header, the header and the start
+/// of the data arrive together, and later blocks keep that grid whatever
+/// sizes the caller reads in.
+struct Blocks<'s, S: ?Sized> {
+    source: &'s S,
+    /// Bytes per read.
+    size: usize,
+    block: Vec<u8>,
+    /// Source offset of `block[0]`.
+    block_start: u64,
+    /// Bytes of `block` already returned.
+    used: usize,
+    /// Source offset where the span ends.
+    end: u64,
+}
+
+impl<'s, S: ByteSource + ?Sized> Blocks<'s, S> {
+    const fn new(source: &'s S, size: usize, start: u64, end: u64) -> Self {
+        Self {
+            source,
+            size,
+            block: Vec::new(),
+            block_start: start,
+            used: 0,
+            end,
+        }
+    }
+
+    /// Continues at `start`, no earlier than the bytes already returned, and
+    /// ends at `end`. Buffered bytes outside the new span are dropped unread;
+    /// a gap past the buffer is skipped without reading it.
+    fn narrow(&mut self, start: u64, end: u64) {
+        let buffered_end = self.block_start + self.block.len() as u64;
+        if start <= buffered_end {
+            self.used = usize::try_from(start - self.block_start).expect("within one block");
+        } else {
+            self.block.clear();
+            self.block_start = start;
+            self.used = 0;
+        }
+        let keep = usize::try_from(end.saturating_sub(self.block_start)).unwrap_or(usize::MAX);
+        self.block.truncate(keep);
+        self.end = end;
+    }
+}
+
+impl<S: ByteSource + ?Sized> Read for Blocks<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.used == self.block.len() {
+            let next = self.block_start + self.block.len() as u64;
+            let take = usize::try_from(self.end.saturating_sub(next))
+                .map_or(self.size, |left| left.min(self.size));
+            // An empty block at `next` keeps a failed read repeatable.
+            self.block_start = next;
+            self.block.clear();
+            self.used = 0;
+            if take == 0 {
+                return Ok(0);
+            }
+            self.block.resize(take, 0);
+            match self.source.read_at(next, &mut self.block) {
+                Ok(count) => self.block.truncate(count),
+                Err(error) => {
+                    self.block.clear();
+                    return Err(error);
+                }
+            }
+        }
+        let count = buf.len().min(self.block.len() - self.used);
+        buf[..count].copy_from_slice(&self.block[self.used..self.used + count]);
+        self.used += count;
+        Ok(count)
+    }
 }
 
 /// Marks an error as coming from the byte source, not from the decoder above it.
