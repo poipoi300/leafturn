@@ -54,3 +54,13 @@ header. Its level-2 entries store `日本語2.txt` in filename extension
 UTF-16LE filename extension `0x44`. Both level-2 headers use creator
 `M`, an epoch timestamp, and a CRC-16/IBM in header extension `0x00`.
 Each archive member contains one line of `Leafturn archive test page.`.
+
+## RAR fixtures
+
+These are unmodified archives decoded from libarchive v3.8.1's uuencoded tests.
+See [libarchive's license](LICENSE-libarchive).
+
+| Fixture | Upstream input | Contents |
+| --- | --- | --- |
+| `rar4-encrypted-headers.rar` | [test_read_format_rar_encryption_header.rar.uu](https://github.com/libarchive/libarchive/blob/v3.8.1/libarchive/test/test_read_format_rar_encryption_header.rar.uu) | Two files with encrypted headers |
+| `rar4-encrypted-members.rar` | [test_read_format_rar4_encrypted.rar.uu](https://github.com/libarchive/libarchive/blob/v3.8.1/libarchive/test/test_read_format_rar4_encrypted.rar.uu) | Alternating clear and encrypted files |
