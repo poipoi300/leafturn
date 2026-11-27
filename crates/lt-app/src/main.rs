@@ -683,11 +683,14 @@ fn open_window_for(
 }
 
 fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, String> {
+    let is_folder = path.is_dir();
     let mut archives = Registry::default();
-    archives
-        .register_zip(&options.zip)
-        .expect("fresh registry accepts ZIP");
-    archive::register_rar(&mut archives, path)?;
+    if is_folder || options.zip.matches(path) || archive::is_rar(path) {
+        archives
+            .register_zip(&options.zip)
+            .expect("fresh registry accepts ZIP");
+        archive::register_rar(&mut archives, path)?;
+    }
     let nested = options.zip.nested;
     let book_options = lt_format_host::book::BookOptions {
         folder: FolderOptions {
@@ -699,7 +702,7 @@ fn open(path: &Path, options: &OpenOptions, stills: Registry) -> Result<Book, St
         ..lt_format_host::book::BookOptions::default()
     };
     Book::open_with_options(path, &mut archives, stills, &book_options).map_err(|error| {
-        let item = if path.is_dir() { "folder" } else { "book" };
+        let item = if is_folder { "folder" } else { "book" };
         format!("Could not open {item} — {error}")
     })
 }
