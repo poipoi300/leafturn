@@ -144,12 +144,19 @@ impl Setting {
         self.choice_label_in(choice, lt_i18n::ui())
     }
 
-    /// NeeView's text key for this setting's label: its config class and
-    /// property, `ViewConfig.RotateCenter` for `View.RotateCenter`.
+    /// NeeView's text key for this setting's label: its owning config class and
+    /// property, `ViewConfig.RotateCenter` for `View.RotateCenter` or
+    /// `BrushSource.Type` for `Background.CustomBackground.Type`.
     #[must_use]
     pub fn upstream_label_key(&self) -> Option<String> {
-        let (table, key) = self.neeview?.split_once('.')?;
-        let class = &Schema::neeview_46_3().config.get(table)?.type_name;
+        let path = self.neeview?;
+        // NeeView embeds `BrushSource.Color` inside `CustomBackgroundControl`
+        // without a dedicated `BrushSource.Color` resource key.
+        if path == "Background.CustomBackground.Color" {
+            return None;
+        }
+        let (owner, key) = path.rsplit_once('.')?;
+        let class = &Schema::neeview_46_3().config.get(owner)?.type_name;
         Some(format!("{class}.{key}"))
     }
 

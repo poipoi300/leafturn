@@ -225,6 +225,30 @@ pub fn serve(
                 }
                 WorkerMessage::Decoded(decoded)
             }
+            HostMessage::DecodeView { session, view } => {
+                let mut sink = ArenaSink {
+                    channel,
+                    arena,
+                    row_bytes: None,
+                    broken: None,
+                };
+                let decoded = lookup(&mut sessions, session)
+                    .and_then(|session| session.decode_view(&view, &mut sink));
+                if let Some(error) = sink.broken {
+                    return Err(error);
+                }
+                WorkerMessage::Decoded(decoded)
+            }
+            HostMessage::PageGeometry { session, index } => WorkerMessage::Geometry(
+                lookup(&mut sessions, session).and_then(|session| session.page_geometry(index)),
+            ),
+            HostMessage::Outline {
+                session,
+                cursor,
+                limit,
+            } => WorkerMessage::Outlined(
+                lookup(&mut sessions, session).and_then(|session| session.outline(cursor, limit)),
+            ),
             HostMessage::List {
                 session,
                 cursor,

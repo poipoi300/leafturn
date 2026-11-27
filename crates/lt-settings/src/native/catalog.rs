@@ -75,6 +75,12 @@ impl Page {
     pub fn settings(self) -> impl Iterator<Item = &'static Setting> {
         SETTINGS.iter().filter(move |setting| setting.page == self)
     }
+
+    /// The page's rows, in display order: its settings less those shown
+    /// with the choice they refine.
+    pub fn rows(self) -> impl Iterator<Item = &'static Setting> {
+        self.settings().filter(|setting| setting.refines.is_none())
+    }
 }
 
 /// One setting: where it lives, what it is called and how it is edited.
@@ -92,6 +98,18 @@ pub struct Setting {
     pub control: Control,
     /// NeeView 46.3's config path for the same setting, if it has one.
     pub neeview: Option<&'static str>,
+    /// The choice this setting refines, which shows and edits it.
+    pub refines: Option<Refines>,
+}
+
+/// A choice of another setting that a setting refines, as the Black canvas
+/// colour refines the Black canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refines {
+    /// The `settings.toml` path of the choice setting.
+    pub setting: &'static str,
+    /// The spelling of the choice.
+    pub choice: &'static str,
 }
 
 /// How a setting is edited.
@@ -225,7 +243,15 @@ impl Setting {
     #[must_use]
     pub fn value(&self, settings: &NativeSettings) -> SettingValue {
         let table = schema::full_table(settings, self.table()).expect("catalogued table");
-        SettingValue::from_toml(table.get(self.key()).expect("catalogued key"))
+        // A dotted key, such as `CustomBackground.Color`, is in a nested table.
+        let mut parts = self.key().split('.');
+        let first = table
+            .get(parts.next().expect("a key has a part"))
+            .expect("catalogued key");
+        let value = parts.fold(first, |value, part| {
+            value.get(part).expect("catalogued nested key")
+        });
+        SettingValue::from_toml(value)
     }
 
     /// The value a sparse file leaves out.
@@ -295,6 +321,42 @@ impl Setting {
         let text = text.to_lowercase();
         let mut terms = query.split_whitespace().peekable();
         terms.peek().is_some() && terms.all(|term| text.contains(&term.to_lowercase()))
+    }
+
+    /// The setting whose row shows this one: the setting it refines, or
+    /// itself.
+    #[must_use]
+    pub fn row(&'static self) -> &'static Setting {
+        self.refines.map_or(self, |refines| {
+            find(refines.setting).expect("a refined setting is catalogued")
+        })
+    }
+
+    /// The settings that refine one of this setting's choices, in catalogue
+    /// order.
+    pub fn refinements(&self) -> impl Iterator<Item = &'static Setting> {
+        SETTINGS.iter().filter(move |setting| {
+            setting
+                .refines
+                .is_some_and(|refines| refines.setting == self.path)
+        })
+    }
+
+    /// The setting that refines `choice` of this one, if any.
+    #[must_use]
+    pub fn refinement(&self, choice: &str) -> Option<&'static Setting> {
+        self.refinements().find(|setting| {
+            setting
+                .refines
+                .is_some_and(|refines| refines.choice == choice)
+        })
+    }
+
+    /// Whether `query` matches this setting's row: the setting or one that
+    /// refines it.
+    #[must_use]
+    pub fn row_matches(&self, query: &str) -> bool {
+        self.matches(query) || self.refinements().any(|setting| setting.matches(query))
     }
 
     /// Whether `query` names this setting exactly, ignoring case: by its
@@ -379,6 +441,14 @@ pub const HIDDEN: &[(&str, &str)] = &[
         "BookSettingPolicy.EffectProfileId",
         "Leafturn has no effect profiles yet.",
     ),
+    (
+        "Background.CustomBackground.ImageFileName",
+        "The settings window has no file field yet; settings.toml sets the image.",
+    ),
+    (
+        "Look.Pack",
+        "The settings window has no folder field yet; settings.toml names the look pack.",
+    ),
 ];
 
 const fn choice(value: &'static str, label: &'static str) -> Choice {
@@ -399,6 +469,18 @@ const fn setting(
         description,
         control,
         neeview: Some(path),
+        refines: None,
+    }
+}
+
+impl Setting {
+    /// The same setting, shown and edited with `choice` of the setting at
+    /// `setting`.
+    const fn refining(self, setting: &'static str, choice: &'static str) -> Self {
+        Self {
+            refines: Some(Refines { setting, choice }),
+            ..self
+        }
     }
 }
 
@@ -426,6 +508,27 @@ const CANVAS: &[Choice] = &[
     choice("Black", "Black"),
     choice("White", "White"),
     choice("Auto", "Match page"),
+    choice("Check", "Checkerboard"),
+    choice("CheckDark", "Dark checkerboard"),
+    choice("Custom", "Custom"),
+];
+const BRUSH: &[Choice] = &[
+    choice("SolidColor", "Colour"),
+    choice("ImageTile", "Tiled image"),
+    choice("ImageFill", "Stretched image"),
+    choice("ImageUniform", "Whole image"),
+    choice("ImageUniformToFill", "Filling image"),
+];
+const CUSTOM_CANVASES: &[Choice] = &[
+    choice("#D3D3D3", "Light grey"),
+    choice("#808080", "Grey"),
+    choice("#2B2B2B", "Dark grey"),
+    choice("#F4F1EA", "Paper"),
+];
+const DENSITY: &[Choice] = &[
+    choice("Compact", "Compact"),
+    choice("Comfortable", "Comfortable"),
+    choice("Touch", "Touch, 44 px targets"),
 ];
 const DARK_CANVASES: &[Choice] = &[
     choice("#000000", "Black"),
@@ -550,8 +653,8 @@ static SETTINGS: &[Setting] = &[
         Page::Appearance,
         "Background.BackgroundType",
         "Canvas",
-        "The colour behind the pages. Match page takes it from the top-left pixel of the \
-         first page on screen.",
+        "The colour behind the pages. Black and White paint the shade picked from their \
+         menus, and Match page takes the main colour of the outer border of the pages on screen.",
         Control::Choice(CANVAS),
     ),
     leafturn(
@@ -573,13 +676,55 @@ static SETTINGS: &[Setting] = &[
         "Black canvas colour",
         "What the Black canvas paints.",
         Control::Color(DARK_CANVASES),
-    ),
+    )
+    .refining("Background.BackgroundType", "Black"),
     leafturn(
         Page::Appearance,
         "Background.WhiteColor",
         "White canvas colour",
         "What the White canvas paints.",
         Control::Color(LIGHT_CANVASES),
+    )
+    .refining("Background.BackgroundType", "White"),
+    setting(
+        Page::Appearance,
+        "Background.CustomBackground.Type",
+        "Custom canvas",
+        "What the Custom canvas paints: its colour alone, or the image settings.toml names \
+         over it.",
+        Control::Choice(BRUSH),
+    ),
+    setting(
+        Page::Appearance,
+        "Background.CustomBackground.Color",
+        "Custom canvas colour",
+        "The Custom canvas's colour, under its image.",
+        Control::Color(CUSTOM_CANVASES),
+    )
+    .refining("Background.BackgroundType", "Custom"),
+    leafturn(
+        Page::Appearance,
+        "Look.Density",
+        "Density",
+        "How large the toolbar, lists and their targets are. Touch makes every target at \
+         least 44 pixels.",
+        Control::Choice(DENSITY),
+    ),
+    leafturn(
+        Page::Appearance,
+        "Look.ApplyLayout",
+        "Use the look pack's layout",
+        "A look pack's layout.toml chooses the panels a book opens with only while this is \
+         on.",
+        Control::Toggle,
+    ),
+    leafturn(
+        Page::Appearance,
+        "Look.ApplyKeymap",
+        "Use the look pack's shortcuts",
+        "A look pack's keymap.toml changes shortcuts only while this is on. Your own \
+         changes still apply over it.",
+        Control::Toggle,
     ),
     // Book defaults
     setting(
@@ -989,18 +1134,23 @@ mod tests {
     use super::*;
     use crate::neeview::schema::Schema;
 
+    /// Every leaf of a table, nested tables flattened into dotted keys.
+    fn leaves(prefix: &str, table: &toml::Table) -> Vec<String> {
+        table
+            .iter()
+            .flat_map(|(key, value)| match value {
+                Value::Table(nested) => leaves(&format!("{prefix}.{key}"), nested),
+                _ => vec![format!("{prefix}.{key}")],
+            })
+            .collect()
+    }
+
     #[test]
     fn the_catalogue_covers_every_native_setting_once() {
         let defaults = NativeSettings::default();
         let native: BTreeSet<String> = schema::TABLES
             .into_iter()
-            .flat_map(|table| {
-                schema::full_table(&defaults, table)
-                    .unwrap()
-                    .keys()
-                    .map(|key| format!("{table}.{key}"))
-                    .collect::<Vec<_>>()
-            })
+            .flat_map(|table| leaves(table, &schema::full_table(&defaults, table).unwrap()))
             .collect();
         let mut catalogued = BTreeSet::new();
         for setting in all() {
@@ -1075,10 +1225,13 @@ mod tests {
     }
 
     /// Catalogued settings with no NeeView 46.3 config path.
-    const LEAFTURN_ONLY: [&str; 3] = [
+    const LEAFTURN_ONLY: [&str; 6] = [
         "Background.AutoIntensity",
         "Background.BlackColor",
         "Background.WhiteColor",
+        "Look.Density",
+        "Look.ApplyLayout",
+        "Look.ApplyKeymap",
     ];
 
     #[test]
@@ -1104,6 +1257,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn refinements_name_a_choice_on_their_page_and_show_in_its_row() {
+        let canvas = find("Background.BackgroundType").unwrap();
+        let shades: Vec<_> = canvas.refinements().map(|setting| setting.path).collect();
+        assert_eq!(
+            shades,
+            [
+                "Background.BlackColor",
+                "Background.WhiteColor",
+                "Background.CustomBackground.Color",
+            ]
+        );
+        assert_eq!(
+            canvas.refinement("White").map(|setting| setting.path),
+            Some("Background.WhiteColor")
+        );
+        assert_eq!(canvas.refinement("Auto"), None);
+        for setting in all() {
+            let Some(refines) = setting.refines else {
+                // The window shows a colour only beside the choice it refines.
+                assert!(
+                    !matches!(setting.control, Control::Color(_)),
+                    "{} refines no choice",
+                    setting.path
+                );
+                assert!(std::ptr::eq(setting.row(), setting));
+                assert_eq!(setting.refinements().count() > 0, *setting == *canvas);
+                continue;
+            };
+            let owner = setting.row();
+            assert_eq!(owner.path, refines.setting);
+            assert_eq!(owner.page, setting.page, "{}", setting.path);
+            assert!(
+                owner.refines.is_none(),
+                "{} refines a refinement",
+                setting.path
+            );
+            let Control::Choice(choices) = owner.control else {
+                panic!("{} refines a setting without choices", setting.path);
+            };
+            assert!(
+                choices.iter().any(|choice| choice.value == refines.choice),
+                "{} refines a choice {} lacks",
+                setting.path,
+                owner.path
+            );
+            assert!(matches!(setting.control, Control::Color(_)));
+        }
+        // The page lists the canvas row once, and its row answers for its shades.
+        let rows: Vec<_> = Page::Appearance
+            .rows()
+            .map(|setting| setting.path)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "Theme.ThemeType",
+                "Background.BackgroundType",
+                "Background.AutoIntensity",
+                "Background.CustomBackground.Type",
+                "Look.Density",
+                "Look.ApplyLayout",
+                "Look.ApplyKeymap",
+            ]
+        );
+        for query in [
+            "BlackColor",
+            "whitecolor",
+            "charcoal",
+            "night blue",
+            "shade",
+            "Paper",
+        ] {
+            assert!(canvas.row_matches(query), "{query}");
+        }
+        assert!(!canvas.row_matches("slider"));
+        // The catalogue's builders make the entries it lists.
+        let black = find("Background.BlackColor").unwrap();
+        let built = leafturn(
+            black.page,
+            black.path,
+            black.label,
+            black.description,
+            black.control,
+        )
+        .refining("Background.BackgroundType", "Black");
+        assert_eq!(&built, black);
+        assert!(!find("Theme.ThemeType").unwrap().row_matches("charcoal"));
     }
 
     #[test]

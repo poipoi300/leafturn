@@ -207,6 +207,12 @@ impl ReaderView {
     /// The toolbar's settings icon, last on the toolbar.
     pub(super) fn settings_button(&self, cx: &Context<Self>) -> impl IntoElement {
         let ink = self.appearance.foreground();
+        let metrics = self.appearance.metrics();
+        // A look pack may replace the icon and the token that tints it.
+        let (icon, tint) = self.appearance.icon(
+            lt_theme::Icon::Settings,
+            include_bytes!("../../data/icons/settings.svg"),
+        );
         let (shortcut, aria) = if cfg!(target_os = "macos") {
             ("Cmd+,", "Meta+,")
         } else {
@@ -224,7 +230,7 @@ impl ReaderView {
             )))
             .cursor(CursorStyle::PointingHand)
             .flex_shrink_0()
-            .size(px(30.0))
+            .size(px(metrics.control))
             .flex()
             .items_center()
             .justify_center()
@@ -238,9 +244,9 @@ impl ReaderView {
             }))
             .child(
                 svg()
-                    .data(include_bytes!("../../data/icons/settings.svg"))
-                    .size(px(16.0))
-                    .text_color(ink),
+                    .data(icon)
+                    .size(px(metrics.icon))
+                    .text_color(super::theme::paint(self.appearance.theme.color(tint))),
             )
     }
 }

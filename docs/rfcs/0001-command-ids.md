@@ -148,8 +148,9 @@ resolves to it with the `Auto` canvas, which takes its colour from the page on
 screen, where it was deferred before. A fourth value, `Themed`, selects the
 theme's canvas and has no NeeView name. The toolbar no longer holds canvas
 buttons, so the settings window and this command, through the palette, are
-how a reader changes the canvas. `ToggleBackground`, `SetBackgroundCheck`,
-`SetBackgroundCheckDark` and `SetBackgroundCustom` are tracked in [#170](https://github.com/poipoi300/leafturn/issues/170).
+how a reader changes the canvas. [#170](https://github.com/poipoi300/leafturn/issues/170)
+adds the rest of NeeView's canvases to the same ID, as
+[RFC 170](0170-canvases-look-packs-and-token-inspector.md) records.
 
 [#38](https://github.com/poipoi300/leafturn/issues/38) gives `book.open`,
 `book.reload` and `book.close` their behaviour, and keeps their IDs. Every way
@@ -264,6 +265,14 @@ answered, so the library has the position when the wait ends. It then writes
 the reading memory to the library and quits. The quit hook
 that flushes the library stays, for a window closed by its title bar.
 
+[#151](https://github.com/poipoi300/leafturn/issues/151) gates `page.divide.toggle`
+and `page.wide.toggle` on the active page mode, matching NeeView's
+`CanPageModeSubSetting(SinglePage)` and `CanPageSizeSubSetting(2)`. Both keep
+their IDs and toggle parameters, and gain `Availability::PageMode(PageMode)`,
+reporting `DisabledReason::RequiresSinglePage` when divide is queried outside
+single-page mode and `DisabledReason::RequiresFacingPages` when wide-page
+pairing is queried outside facing mode.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |
@@ -321,4 +330,6 @@ that flushes the library stays, for a window closed by its title bar.
 | `panel.history.toggle` | `ToggleVisibleHistoryList` |
 | `panel.filmstrip.toggle` | `ToggleVisibleFilmStrip` |
 | `panel.filmstrip.hide-toggle` | `ToggleHideFilmStrip` |
-| `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite`, `SetBackgroundAuto` |
+| `view.background.set` | `SetBackgroundBlack`, `SetBackgroundWhite`, `SetBackgroundAuto`, `SetBackgroundCheck`, `SetBackgroundCheckDark`, `SetBackgroundCustom` |
+| `view.background.toggle` | `ToggleBackground` |
+| `app.token-inspector` | Leafturn |

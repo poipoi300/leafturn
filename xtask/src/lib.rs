@@ -2,10 +2,14 @@
 //! May use headless format and model crates. Product crates must not depend on xtask.
 
 pub mod csharp;
+pub mod gates;
 pub mod i18n;
 pub mod import;
 pub mod ledger;
+pub mod linux;
 pub mod oracle;
+pub mod plugin;
+pub mod repro;
 
 use std::fs;
 use std::io::Write;
@@ -24,16 +28,42 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- oracle-fixtures [output directory]
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
        cargo run -p xtask -- restext2ftl [--check] [--ref <NeeView checkout>]
+       cargo run -p xtask -- plugin validate <dir> [--key <minisign.pub>]...
+       cargo run -p xtask -- plugin conformance <dir> <sample>[=<frame sha256>]...
+       cargo run -p xtask -- plugin componentize <core.wasm> <component.wasm>
+       cargo run -p xtask -- plugin sync-wit
+       cargo run -p xtask -- gates seed --library <path> --book <path>
+       cargo run -p xtask -- gates upgrade --library <path> --book <path>
+       cargo run -p xtask -- linux-check
+       cargo run -p xtask -- linux-package --bin-dir <dir> --out <dir> [--gpg-home <dir>] [--key <id>] [--mtime <unix time>]
+       cargo run -p xtask -- linux-verify <release dir> --fingerprint <fpr> [--gpg-home <dir>] [--install <empty prefix>]
+       cargo run -p xtask -- linux-notices <output file>
+       cargo run -p xtask -- linux-flatpak-sources
+       cargo run -p xtask -- repro-check [--rev <git rev>] [--work-dir <dir>] [--jobs <n>] [--bin <name>]... [--keep] [--rustc-wrapper <path>]
+       cargo run -p xtask -- repro-env [--target-dir <dir>] [--epoch <seconds>]
 
-  ledger generate   extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
-  ledger check      regenerate in memory and fail if the checked-in files differ
-  ledger validate   check the checked-in ledger against the rules in ledger/README.md
-  ledger registered check the ledger's test IDs against `cargo nextest list --message-format json`
-  import-dry-run    stage a NeeView profile or backup and print what an import would do
-  oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
-  oracle-decode     check capture fingerprints and decode the visible pages to decoded.json
-  restext2ftl       convert NeeView's nine .restext languages into crates/lt-i18n/locales;
-                    --check regenerates in memory and fails if the checked-in bundles differ
+  ledger generate      extract ledger/neeview-46.3.toml and the importer schema from the reference checkout
+  ledger check         regenerate in memory and fail if the checked-in files differ
+  ledger validate      check the checked-in ledger against the rules in ledger/README.md
+  ledger registered    check the ledger's test IDs against `cargo nextest list --message-format json`
+  import-dry-run       stage a NeeView profile or backup and print what an import would do
+  oracle-fixtures      generate the synthetic books and their manifest (default: fixtures/oracle)
+  oracle-decode        check capture fingerprints and decode the visible pages to decoded.json
+  restext2ftl          convert NeeView's nine .restext languages into crates/lt-i18n/locales;
+                       --check regenerates in memory and fails if the checked-in bundles differ
+  plugin validate      check a plugin directory as Leafturn's discovery and review would
+  plugin conformance   run the conformance checks on the plugin's sample files
+  plugin componentize  wrap a wasm32-unknown-unknown build as an lt:format component
+  plugin sync-wit      copy wit/lt-format@1 to the SDK
+  gates seed           write a version-1 library using the catalog's native path key
+  gates upgrade        open a library with the catalog and require history and bookmarks to survive
+  linux-check          hold the desktop entry, AppStream metadata and Flatpak manifest to packaging/linux/release.toml
+  linux-package        build the signed Linux tarball, SHA256SUMS and their detached signatures
+  linux-verify         check a Linux release's signatures, checksums and members, optionally installing it
+  linux-notices        write the third-party notices for the shipped programs
+  linux-flatpak-sources  write the offline crate sources flatpak-builder needs from Cargo.lock
+  repro-check          build the release binaries from two clean checkouts of different path lengths and compare their bytes
+  repro-env            print the variables a reproducible release build runs under, as NAME=value lines
 
 The reference checkout defaults to ref/NeeView (scripts/fetch-neeview-ref.sh).";
 
@@ -78,6 +108,35 @@ pub enum TaskError {
     /// The language bundles could not be converted.
     #[error(transparent)]
     I18n(#[from] i18n::ConvertError),
+    /// A plugin task failed.
+    #[error(transparent)]
+    Plugin(#[from] plugin::PluginCliError),
+    /// A release-gate task failed.
+    #[error(transparent)]
+    Gate(#[from] gates::Error),
+    /// A reproducible-build task failed.
+    #[error(transparent)]
+    Repro(#[from] repro::Error),
+    /// A Linux release task failed.
+    #[error(transparent)]
+    Linux(#[from] linux::Error),
+}
+
+/// The lower-case hexadecimal SHA-256 of `bytes`.
+pub(crate) fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Writes `bytes` to `path`, creating the directories that hold it.
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> TaskError + '_ {
@@ -123,10 +182,26 @@ fn drift(path: &str, generated: &str, checked_in: &str) -> Option<String> {
 
 /// Runs the task named by `args` against the workspace at `root`, reporting to `out`.
 pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), TaskError> {
+    match args.split_first() {
+        Some((task, rest)) if task == "import-dry-run" => return Ok(import::run(rest, out)?),
+        Some((task, rest)) if task == "plugin" => return Ok(plugin::run(rest, root, out)?),
+        _ => {}
+    }
     if let Some((task, rest)) = args.split_first()
-        && task == "import-dry-run"
+        && task == "gates"
     {
-        return Ok(import::run(rest, out)?);
+        return Ok(gates::run(rest, out)?);
+    }
+    if let Some((task, rest)) = args.split_first()
+        && matches!(task.as_str(), "repro-check" | "repro-env")
+    {
+        return Ok(repro::run(task, rest, root, out)?);
+    }
+    if let Some((task, rest)) = args.split_first()
+        && task.starts_with("linux-")
+    {
+        let done = linux::run(task, rest, root, out)?;
+        return writeln!(out, "{done}").map_err(io(Path::new("<output>")));
     }
     let mut reference = root.join("ref/NeeView");
     let mut words = Vec::new();

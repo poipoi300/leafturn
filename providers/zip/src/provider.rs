@@ -78,7 +78,8 @@ impl FormatProvider for ZipProvider {
 
     fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
         let source = Positional::new(source);
-        let index = ZipIndex::open(&source, DEFAULT_INDEX_BUDGET).map_err(zip_error)?;
+        let index = ZipIndex::open_paged(&source, DEFAULT_INDEX_BUDGET, &std::env::temp_dir())
+            .map_err(zip_error)?;
         let encoding = self.policy.resolve_index(&index);
         Ok(Box::new(ZipSession {
             source,

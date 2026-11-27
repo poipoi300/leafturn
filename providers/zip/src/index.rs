@@ -2,8 +2,11 @@ use crate::directory::{EntryIter, RawEntry};
 use crate::error::ZipError;
 use crate::location::{DirectoryLocation, MIN_ENTRY_LEN, locate_directory};
 use crate::name::{NameEncoding, decode_name};
+use crate::spill::{NameKey, RowWriter, SortedOrdinals, SpilledRows, check_cache_fits, sort_keys};
 use lt_source::ByteSource;
+use std::cmp::Ordering;
 use std::mem::size_of;
+use std::path::Path;
 
 /// Resident bytes an index may use unless the caller says otherwise (PLAN §4.4: 64 MiB of index, names and sort data).
 pub const DEFAULT_INDEX_BUDGET: usize = 64 * 1024 * 1024;
@@ -25,15 +28,26 @@ struct Wide {
     uncompressed_size: u64,
 }
 
-/// Central-directory entries in dense columns, in archive order.
+/// Central-directory entries in archive order.
 ///
 /// The ordinal of an entry is its position in the central directory. It is
 /// the entry's identity: duplicate names are kept and keep distinct ordinals.
 ///
-/// Offsets and sizes are 32-bit columns; the rare entry past 4 GiB keeps its
-/// 64-bit values in a side table ordered by ordinal, so an index costs 28
-/// bytes a row plus the names.
+/// An index that fits its budget keeps dense columns in memory: offsets and
+/// sizes are 32-bit columns, and the rare entry past 4 GiB keeps its 64-bit
+/// values in a side table ordered by ordinal, so a row costs 28 bytes plus
+/// its name. [`Self::open_paged`] spills a directory that does not fit to a
+/// private temporary file and reads it back through a bounded page cache.
 pub struct ZipIndex {
+    storage: Storage,
+}
+
+enum Storage {
+    Resident(Columns),
+    Spilled(SpilledRows),
+}
+
+struct Columns {
     names: Vec<u8>,
     name_ends: Vec<u32>,
     header_offsets: Vec<u32>,
@@ -139,9 +153,14 @@ fn a_prefix_preserves_directory_ordinals_without_charging_for_unread_rows() {
 
 impl std::fmt::Debug for ZipIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let wide = match &self.storage {
+            Storage::Resident(columns) => columns.wide.len(),
+            Storage::Spilled(_) => 0,
+        };
         f.debug_struct("ZipIndex")
             .field("entries", &self.len())
-            .field("wide_entries", &self.wide.len())
+            .field("wide_entries", &wide)
+            .field("spilled", &self.is_spilled())
             .field("resident_bytes", &self.resident_bytes())
             .finish()
     }
@@ -193,9 +212,10 @@ impl ZipIndex {
     /// The finished index never exceeds `budget` bytes ([`Self::resident_bytes`]):
     /// when the next entry would cross it the build stops with
     /// [`ZipError::LimitExceeded`], and the caller can stream the directory
-    /// with [`EntryIter`] instead. Names are reserved once at their largest
-    /// possible size within the budget, so they are never copied by growth;
-    /// the rare table of 64-bit values may briefly hold twice its size.
+    /// with [`EntryIter`] instead or call [`Self::open_paged`]. Names are
+    /// reserved once at their largest possible size within the budget, so
+    /// they are never copied by growth; the rare table of 64-bit values may
+    /// briefly hold twice its size.
     ///
     /// # Errors
     ///
@@ -203,6 +223,33 @@ impl ZipIndex {
     /// `LimitExceeded` as above.
     pub fn open<S: ByteSource + ?Sized>(source: &S, budget: usize) -> Result<Self, ZipError> {
         Self::open_prefix(source, budget, usize::MAX).map(|(index, _)| index)
+    }
+
+    /// Reads the whole central directory, like [`Self::open`], but spills a
+    /// directory that does not fit `budget` instead of refusing it.
+    ///
+    /// A directory that fits is read exactly as [`Self::open`] reads it. One
+    /// that does not is written, in the same single pass over the source, to
+    /// private temporary files in `spill_dir` (owner-only, unlinked, removed
+    /// when the index is dropped) and read back through a page cache: a
+    /// quarter of `budget`, at most 8 MiB. [`Self::resident_bytes`] stays
+    /// within `budget` either way. `spill_dir` should be disk-backed: the
+    /// files are about as large as the central directory, and on tmpfs they
+    /// would occupy memory however little of them is mapped.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ZipError`] from locating or reading the directory, an IO error
+    /// from the temporary files, or `LimitExceeded` for a budget smaller
+    /// than the smallest page cache.
+    pub fn open_paged<S: ByteSource + ?Sized>(
+        source: &S,
+        budget: usize,
+        spill_dir: &Path,
+    ) -> Result<Self, ZipError> {
+        let location = locate_directory(source)?;
+        Self::read_prefix(source, location, budget, usize::MAX, Some(spill_dir))
+            .map(|(index, _)| index)
     }
 
     /// Materializes at most `limit` leading directory rows, in archive order.
@@ -217,7 +264,7 @@ impl ZipIndex {
         limit: usize,
     ) -> Result<(Self, bool), ZipError> {
         let location = locate_directory(source)?;
-        Self::read_prefix(source, location, budget, limit)
+        Self::read_prefix(source, location, budget, limit, None)
     }
 
     /// Streams directory rows through `ready` until the minimum number has
@@ -255,7 +302,7 @@ impl ZipIndex {
             }
         }
         drop(entries);
-        Self::read_prefix(source, location, budget, rows)
+        Self::read_prefix(source, location, budget, rows, None)
     }
 
     fn read_prefix<S: ByteSource + ?Sized>(
@@ -263,13 +310,21 @@ impl ZipIndex {
         location: DirectoryLocation,
         budget: usize,
         limit: usize,
+        spill_dir: Option<&Path>,
     ) -> Result<(Self, bool), ZipError> {
         let rows = usize::try_from(location.entry_count)
             .unwrap_or(usize::MAX)
             .min(limit);
         let complete = rows as u64 == location.entry_count;
+        let mut entries = EntryIter::new(source, location)?;
         let row_bytes = rows.checked_mul(ROW_BYTES).filter(|&bytes| bytes <= budget);
         let Some(row_bytes) = row_bytes else {
+            if let Some(dir) = spill_dir {
+                check_cache_fits(budget)?;
+                let spilled =
+                    spill_rest(&mut entries, RowWriter::new(dir)?, rows, complete, budget)?;
+                return Ok((Self::spilled(spilled), complete));
+            }
             return Err(ZipError::LimitExceeded(format!(
                 "{rows} entries need more than the {budget}-byte index budget"
             )));
@@ -281,7 +336,7 @@ impl ZipIndex {
             .saturating_sub(location.entry_count.saturating_mul(MIN_ENTRY_LEN as u64));
         let names_bound = names_bound.min((rows as u64).saturating_mul(u64::from(u16::MAX)));
         let names_room = budget - row_bytes;
-        let mut index = Self {
+        let mut index = Columns {
             names: Vec::with_capacity(
                 usize::try_from(names_bound).map_or(names_room, |bound| bound.min(names_room)),
             ),
@@ -295,14 +350,26 @@ impl ZipIndex {
             methods: Vec::with_capacity(rows),
             flags: Vec::with_capacity(rows),
         };
-        let mut entries = EntryIter::new(source, location)?;
-        for _ in 0..rows {
+        for read in 0..rows {
             let entry = entries
                 .next_entry()?
                 .expect("the iterator has announced rows");
             let wide_after = index.wide.len() + usize::from(narrow_values(&entry).is_none());
             if index.names.len() + entry.name.len() + wide_after * size_of::<Wide>() > names_room {
-                return Err(budget_error(budget));
+                let Some(dir) = spill_dir else {
+                    return Err(budget_error(budget));
+                };
+                check_cache_fits(budget)?;
+                // Move the rows read so far to disk and carry on from here,
+                // so the source is still read once.
+                let mut writer = RowWriter::new(dir)?;
+                for ordinal in 0..index.len() {
+                    writer.push(&index.view(ordinal).entry)?;
+                }
+                writer.push(&entry)?;
+                drop(index);
+                let spilled = spill_rest(&mut entries, writer, rows - read - 1, complete, budget)?;
+                return Ok((Self::spilled(spilled), complete));
             }
             index.push(&entry)?;
         }
@@ -311,11 +378,143 @@ impl ZipIndex {
         }
         index.names.shrink_to_fit();
         index.wide.shrink_to_fit();
-        Ok((index, complete))
+        Ok((
+            Self {
+                storage: Storage::Resident(index),
+            },
+            complete,
+        ))
+    }
+
+    fn spilled(rows: SpilledRows) -> Self {
+        Self {
+            storage: Storage::Spilled(rows),
+        }
+    }
+
+    /// Whether the rows live in a temporary file behind a page cache.
+    pub fn is_spilled(&self) -> bool {
+        matches!(self.storage, Storage::Spilled(_))
     }
 
     /// The original name of a directory row, without looking up wide fields.
     pub fn raw_name(&self, ordinal: usize) -> Option<&[u8]> {
+        match &self.storage {
+            Storage::Resident(columns) => columns.raw_name(ordinal),
+            Storage::Spilled(rows) => (ordinal < rows.len()).then(|| rows.name(ordinal)),
+        }
+    }
+
+    /// Number of entries, directories included.
+    pub fn len(&self) -> usize {
+        match &self.storage {
+            Storage::Resident(columns) => columns.len(),
+            Storage::Spilled(rows) => rows.len(),
+        }
+    }
+
+    /// Whether the archive has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Heap bytes the columns hold, the figure to charge against a budget.
+    /// A spilled index counts its bookkeeping and the most mapped bytes its
+    /// page cache lets stay resident.
+    pub fn resident_bytes(&self) -> usize {
+        match &self.storage {
+            Storage::Resident(columns) => columns.resident_bytes(),
+            Storage::Spilled(rows) => rows.resident_bytes(),
+        }
+    }
+
+    /// The entry at `ordinal`, or `None` past the end.
+    pub fn get(&self, ordinal: usize) -> Option<EntryView<'_>> {
+        (ordinal < self.len()).then(|| self.view(ordinal))
+    }
+
+    fn view(&self, ordinal: usize) -> EntryView<'_> {
+        match &self.storage {
+            Storage::Resident(columns) => columns.view(ordinal),
+            Storage::Spilled(rows) => EntryView {
+                ordinal,
+                entry: rows.entry(ordinal),
+            },
+        }
+    }
+
+    /// Every entry in archive order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = EntryView<'_>> {
+        (0..self.len()).map(|ordinal| self.view(ordinal))
+    }
+
+    /// The ordinals of the entries `keep` accepts, ordered by `compare`.
+    ///
+    /// The sort is stable: entries `compare` finds equal stay in archive
+    /// order. Apart from this index it holds about `budget` resident bytes
+    /// (the list of runs and the merge heap, a few bytes per run, are not
+    /// charged). Keys that fit are sorted in memory; otherwise sorted runs of
+    /// them are written to a private temporary file in `spill_dir` and
+    /// merged, and the result is read back through a page cache. `keep` sees the entries
+    /// once each, in archive order, so a spilled index reads its file in
+    /// sequence.
+    ///
+    /// # Errors
+    ///
+    /// An IO error from the temporary files, or `LimitExceeded` for a budget
+    /// smaller than the smallest page cache and run buffer.
+    pub fn sorted_ordinals(
+        &self,
+        budget: usize,
+        spill_dir: &Path,
+        mut keep: impl FnMut(EntryView<'_>) -> bool,
+        compare: impl FnMut(NameKey<'_>, NameKey<'_>) -> Ordering,
+    ) -> Result<SortedOrdinals, ZipError> {
+        let names = match &self.storage {
+            Storage::Resident(columns) => columns.names.len(),
+            Storage::Spilled(rows) => rows.names_len(),
+        };
+        let keys = self.iter().filter(|&view| keep(view)).map(|view| NameKey {
+            ordinal: view.ordinal,
+            name: view.entry.name,
+            flags: view.entry.flags,
+        });
+        sort_keys(keys, (self.len(), names), budget, spill_dir, compare)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spilled_rows(&self) -> Option<&SpilledRows> {
+        match &self.storage {
+            Storage::Resident(_) => None,
+            Storage::Spilled(rows) => Some(rows),
+        }
+    }
+}
+
+/// Streams the `left` rows after those already in `writer` to disk, checks
+/// the directory end when the whole directory was announced, and maps the result.
+fn spill_rest<S: ByteSource + ?Sized>(
+    entries: &mut EntryIter<'_, S>,
+    mut writer: RowWriter,
+    left: usize,
+    complete: bool,
+    budget: usize,
+) -> Result<SpilledRows, ZipError> {
+    for _ in 0..left {
+        let entry = entries
+            .next_entry()?
+            .expect("the iterator has announced rows");
+        writer.push(&entry)?;
+    }
+    if complete {
+        entries.next_entry()?;
+    }
+    writer.finish(budget)
+}
+
+impl Columns {
+    /// The original name of a directory row, without looking up wide fields.
+    fn raw_name(&self, ordinal: usize) -> Option<&[u8]> {
         let &end = self.name_ends.get(ordinal)?;
         let start = ordinal.checked_sub(1).map_or(0, |i| self.name_ends[i]);
         Some(&self.names[start as usize..end as usize])
@@ -353,18 +552,11 @@ impl ZipIndex {
         Ok(())
     }
 
-    /// Number of entries, directories included.
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.name_ends.len()
     }
 
-    /// Whether the archive has no entries.
-    pub fn is_empty(&self) -> bool {
-        self.name_ends.is_empty()
-    }
-
-    /// Heap bytes the columns hold, the figure to charge against a budget.
-    pub fn resident_bytes(&self) -> usize {
+    fn resident_bytes(&self) -> usize {
         self.names.capacity()
             + self.name_ends.capacity() * size_of::<u32>()
             + self.header_offsets.capacity() * size_of::<u32>()
@@ -375,11 +567,6 @@ impl ZipIndex {
             + self.dos_datetimes.capacity() * size_of::<u32>()
             + self.methods.capacity() * size_of::<u16>()
             + self.flags.capacity() * size_of::<u16>()
-    }
-
-    /// The entry at `ordinal`, or `None` past the end.
-    pub fn get(&self, ordinal: usize) -> Option<EntryView<'_>> {
-        (ordinal < self.len()).then(|| self.view(ordinal))
     }
 
     fn view(&self, ordinal: usize) -> EntryView<'_> {
@@ -416,11 +603,6 @@ impl ZipIndex {
                 header_offset,
             },
         }
-    }
-
-    /// Every entry in archive order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = EntryView<'_>> {
-        (0..self.len()).map(|ordinal| self.view(ordinal))
     }
 }
 

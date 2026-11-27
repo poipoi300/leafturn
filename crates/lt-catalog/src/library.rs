@@ -215,10 +215,35 @@ impl MergeReport {
     }
 }
 
-enum Verdict {
+/// How an incoming record that differs from the existing one is merged.
+pub(crate) enum Verdict {
+    /// The incoming record replaces the existing one.
     Replace,
+    /// The incoming record is older and is left out.
     Stale,
+    /// Nothing picks a winner; the existing record is kept.
     Conflict,
+}
+
+/// A location: an unresolved incoming location never clears a resolution,
+/// and a new mapping or virtual scheme replaces the old one.
+pub(crate) fn location_verdict(new: &Located) -> Verdict {
+    match new.resolution {
+        Resolution::Unresolved => Verdict::Stale,
+        Resolution::Mapped(_) | Resolution::Virtual => Verdict::Replace,
+    }
+}
+
+/// A book: the more recent reading wins; history outranks memory known only
+/// through a bookmark; the same instant with different contents conflicts.
+pub(crate) fn book_verdict(old: &BookRecord, new: &BookRecord) -> Verdict {
+    match (old.last_access, new.last_access) {
+        (Some(old), Some(new)) if new > old => Verdict::Replace,
+        (Some(old), Some(new)) if new < old => Verdict::Stale,
+        (None, Some(_)) => Verdict::Replace,
+        (Some(_), None) => Verdict::Stale,
+        (Some(_), Some(_)) | (None, None) => Verdict::Conflict,
+    }
 }
 
 /// Library state: the records plus the sources already merged into them.
@@ -263,23 +288,14 @@ impl Library {
             &mut records.locations,
             locations,
             &mut report,
-            |_, new| match new.resolution {
-                Resolution::Unresolved => Verdict::Stale,
-                Resolution::Mapped(_) | Resolution::Virtual => Verdict::Replace,
-            },
+            |_, new| location_verdict(new),
         );
         merge_table(
             RecordKind::Book,
             &mut records.books,
             incoming.books,
             &mut report,
-            |old, new| match (old.last_access, new.last_access) {
-                (Some(old), Some(new)) if new > old => Verdict::Replace,
-                (Some(old), Some(new)) if new < old => Verdict::Stale,
-                (None, Some(_)) => Verdict::Replace,
-                (Some(_), None) => Verdict::Stale,
-                (Some(_), Some(_)) | (None, None) => Verdict::Conflict,
-            },
+            book_verdict,
         );
         merge_table(
             RecordKind::BookmarkFolder,

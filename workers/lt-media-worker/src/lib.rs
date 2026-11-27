@@ -12,6 +12,12 @@
 //! the worker owns it, and a frame or audio chunk of a superseded generation
 //! is discarded before it is sent. Backends are the thin layer over a media
 //! library; [`synthetic`] is the one without a library.
+//!
+//! The FFmpeg backend also serves `lt:format` through
+//! [`ffmpeg::VideoProvider`], so a video opens as a page showing its poster
+//! without starting playback; the `lt-media-format` executable runs it
+//! under `lt-codec-worker`'s confinement. [`sniff`] recognises the
+//! containers it opens without IO.
 //! Linux only, like the other native workers.
 
 #[cfg(target_os = "linux")]
@@ -26,6 +32,10 @@ pub mod mpv;
 mod output;
 #[cfg(target_os = "linux")]
 mod runtime;
+#[cfg(target_os = "linux")]
+pub mod sniff;
+#[cfg(target_os = "linux")]
+pub mod source;
 #[cfg(target_os = "linux")]
 pub mod synthetic;
 

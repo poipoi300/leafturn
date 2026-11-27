@@ -89,6 +89,8 @@ pub struct WindowState {
     pub filmstrip_hidden: bool,
     /// A canvas color selected by a background command.
     pub background: Option<Background>,
+    /// The live token inspector is open.
+    pub token_inspector: bool,
 }
 
 /// State needed to query command presentation, supplied by the reader.
@@ -132,6 +134,10 @@ pub enum DisabledReason {
     AlreadyInFullscreenState,
     /// The window's filmstrip is not enabled.
     NoFilmstrip,
+    /// The command applies only in single-page mode.
+    RequiresSinglePage,
+    /// The command applies only in facing-page mode.
+    RequiresFacingPages,
 }
 
 /// Requirement for a registered command to run.
@@ -148,6 +154,10 @@ pub enum Availability {
     Filmstrip,
     /// A book must be open and ready.
     Book,
+    /// A book must be open and in this page mode, as NeeView's
+    /// `CanPageModeSubSetting` and `CanPageSizeSubSetting` ask for divide
+    /// and wide-page settings.
+    PageMode(PageMode),
     /// A book must be ready with pages.
     Pages,
     /// The requested page must be in the current order.
@@ -224,6 +234,15 @@ impl Availability {
                 return Err(Reason::FolderGrantDenied);
             }
             Self::Book => return Ok(()),
+            Self::PageMode(required) => {
+                if book.settings.page_mode == required {
+                    return Ok(());
+                }
+                return Err(match required {
+                    PageMode::SinglePage => Reason::RequiresSinglePage,
+                    PageMode::WidePage => Reason::RequiresFacingPages,
+                });
+            }
             Self::Sibling(direction) => {
                 let exists = match direction {
                     BookDirection::Previous => book.has_previous_book,
@@ -300,6 +319,8 @@ pub enum Checked {
     HideFilmstrip,
     /// Canvas color matches the argument supplied to the action.
     Background,
+    /// The token inspector is open.
+    TokenInspector,
 }
 
 impl Checked {
@@ -338,6 +359,7 @@ impl Checked {
                 };
                 window?.background == Some(color)
             }
+            Self::TokenInspector => window?.token_inspector,
         })
     }
 }

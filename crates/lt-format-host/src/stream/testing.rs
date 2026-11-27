@@ -3,7 +3,9 @@
 //!
 //! It answers the handshake, then delivers the conformance picture frame by
 //! frame into the slots the host releases, and restarts at the right frame on
-//! a seek, under the seek's generation.
+//! a seek, under the seek's generation. It reports square-pixel sRGB video
+//! details and agrees to sRGB frames, like a backend without colour
+//! management.
 
 use std::os::unix::net::UnixStream;
 use std::sync::{Mutex, PoisonError};
@@ -12,8 +14,9 @@ use std::time::Duration;
 
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{
-    BoundInfo, FrameArena, FrameLayout, FrameMeta, MediaInfo, SLOTS, STREAM_PROTOCOL, StreamHost,
-    StreamWorker, pattern,
+    BoundInfo, ColourInfo, ColourOutput, ColourTarget, FrameArena, FrameLayout, FrameMeta,
+    MediaDetails, MediaInfo, Orientation, SLOTS, STREAM_PROTOCOL, StreamHost, StreamWorker,
+    VideoDetails, pattern,
 };
 use lt_format_api::transport::Channel;
 
@@ -99,6 +102,34 @@ impl Script {
     }
 }
 
+/// Answers the host's `Describe` with `details` and its `Colour` the way a
+/// backend without colour management does: sRGB, and no source colour.
+///
+/// # Panics
+///
+/// When the host sends anything else first, or the connection fails.
+pub fn answer_preparation(channel: &Channel, details: Result<MediaDetails, ProviderError>) {
+    let (describe, _) = channel.recv::<StreamHost>(None).expect("describe arrives");
+    assert_eq!(describe, StreamHost::Describe, "describe expected");
+    channel
+        .send(&StreamWorker::Described(details), &[])
+        .expect("details send");
+    let (colour, _) = channel.recv::<StreamHost>(None).expect("colour arrives");
+    let StreamHost::Colour(target) = colour else {
+        panic!("colour expected, got {colour:?}");
+    };
+    let chosen = match target {
+        ColourTarget::Srgb(_) => Ok(ColourOutput {
+            colour: ColourInfo::SRGB,
+            tone_map: None,
+        }),
+        ColourTarget::Source => Err(ProviderError::Unsupported),
+    };
+    channel
+        .send(&StreamWorker::ColourSet(chosen), &[])
+        .expect("colour sends");
+}
+
 /// Serves `script` on `theirs` until the host closes the connection.
 pub fn scripted_worker(theirs: UnixStream, script: Script) -> JoinHandle<()> {
     std::thread::spawn(move || {
@@ -126,6 +157,23 @@ pub fn scripted_worker(theirs: UnixStream, script: Script) -> JoinHandle<()> {
         channel
             .send(&StreamWorker::Opened(Ok(info)), &[])
             .expect("info sends");
+        answer_preparation(
+            &channel,
+            Ok(MediaDetails {
+                video: Some(VideoDetails {
+                    track: 0,
+                    coded_width: script.width,
+                    coded_height: script.height,
+                    sample_aspect: (1, 1),
+                    orientation: Orientation::UPRIGHT,
+                    display_width: script.width,
+                    display_height: script.height,
+                    colour: ColourInfo::SRGB,
+                    hdr: None,
+                }),
+                subtitles: Vec::new(),
+            }),
+        );
         let (bind, mut fds) = channel.recv::<StreamHost>(None).expect("bind arrives");
         let StreamHost::Bind(caps) = bind else {
             panic!("bind expected");
@@ -228,7 +276,8 @@ mod tests {
             audio_lead_ms: 0,
             clock: ClockMaster::Host,
         };
-        let source = StreamSource::from_span(tempfile::tempfile().unwrap(), 0, 0, None).unwrap();
+        let source =
+            StreamSource::from_span(std::fs::File::open("/dev/null").unwrap(), 0, 0, None).unwrap();
         let spec = StreamSpec::new(PathBuf::from("unused"), BackendKind::Synthetic);
         (
             MediaSession::attach(&spec, ours, &source, caps, None).unwrap(),
@@ -258,6 +307,12 @@ mod tests {
         let script = Script::new(300);
         let (session, worker) = start(script);
         assert_eq!(session.info().duration_us, Some(10_000_000));
+        let video = session.details().and_then(|details| details.video).unwrap();
+        assert_eq!((video.display_width, video.display_height), (640, 360));
+        assert_eq!(
+            session.colour().map(|colour| colour.colour),
+            Some(ColourInfo::SRGB)
+        );
         session.play().unwrap();
         let first = counter(&session);
         assert!(first < 3);

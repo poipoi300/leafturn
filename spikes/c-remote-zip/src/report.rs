@@ -2,12 +2,13 @@
 
 use crate::{
     blocked::{BlockedRun, Wait, blocked_mount},
-    fixture::{Archive, ArchiveSpec, build, distant_ordinals},
+    fixture::{Archive, ArchiveSpec, Target, build, distant_ordinals},
     measure::{
-        Cancel, FIRST_PREVIEW_P95, Seek, cancel_during_member, direct_seek, distant_seek,
-        distant_seek_chunked, percentile,
+        Cancel, FIRST_PREVIEW_P95, FirstPage, Listing, Phase, Seek, cancel_during_member,
+        direct_seek, distant_seek, distant_seek_chunked, first_page, percentile,
     },
 };
+use lt_format_host::book::PageOrdering;
 use lt_provider_zip::REMOTE_READ;
 use lt_source::LinkProfile;
 use std::{
@@ -75,8 +76,13 @@ impl Config {
                 other => return Err(format!("unknown argument {other}")),
             }
         }
-        if config.samples == 0 || config.edge == 0 || config.entries.contains(&0) {
-            return Err("--samples, --edge and every --entries value must be at least 1".into());
+        if config.samples == 0 || config.edge == 0 {
+            return Err("--samples and --edge must be at least 1".into());
+        }
+        if config.entries.iter().any(|&n| n < 2) || config.gate_entries == 1 {
+            return Err(
+                "every --entries value must be at least 2 and --gate-entries cannot be 1".into(),
+            );
         }
         Ok(config)
     }
@@ -91,6 +97,8 @@ pub struct SeekRow {
     pub archive: Archive,
     /// One seek per sampled page, cold.
     pub seeks: Vec<Seek>,
+    /// Repeated cold opens to the first page, for each order and listing of [`FIRST_PAGE_LANES`].
+    pub first_pages: Vec<(PageOrdering, Listing, Vec<FirstPage>)>,
 }
 
 impl SeekRow {
@@ -134,16 +142,39 @@ fn workdir(config: &Config) -> io::Result<tempfile::TempDir> {
         .tempdir_in(&config.scratch)
 }
 
+/// The first-page opens measured on every fixture: what the reader does in
+/// entry and file-name order, and a file-name order that waits for every name.
+pub const FIRST_PAGE_LANES: [(PageOrdering, Listing); 3] = [
+    (PageOrdering::Entry, Listing::Prefix),
+    (PageOrdering::FileName, Listing::Prefix),
+    (PageOrdering::FileName, Listing::Complete),
+];
+
+/// The sampled distant pages and, first, page 0 at full size for the first-page lane.
+fn targets(entries: usize, config: &Config) -> Vec<usize> {
+    let mut targets = distant_ordinals(entries, config.samples, 7);
+    targets.insert(0, 0);
+    targets
+}
+
+/// The targets of `archive` past its first page.
+fn distant(archive: &Archive) -> impl Iterator<Item = Target> + '_ {
+    archive
+        .targets
+        .iter()
+        .copied()
+        .filter(|target| target.ordinal > 0)
+}
+
 fn png_archive(dir: &Path, config: &Config, entries: usize) -> io::Result<Archive> {
-    let targets = distant_ordinals(entries, config.samples, 7);
     build(
         &dir.join(format!("png-{entries}.zip")),
-        &ArchiveSpec::png(entries, targets, config.edge),
+        &ArchiveSpec::png(entries, targets(entries, config), config.edge),
     )
 }
 
 fn gate_archive(dir: &Path, config: &Config) -> io::Result<Archive> {
-    let targets = distant_ordinals(config.gate_entries, config.samples, 7);
+    let targets = targets(config.gate_entries, config);
     let spec = ArchiveSpec {
         filler: config.gate_filler,
         ..ArchiveSpec::gate(config.gate_entries, targets)
@@ -155,16 +186,29 @@ fn run_seeks(
     label: &'static str,
     archive: Archive,
     profile: LinkProfile,
+    runs: usize,
 ) -> Result<SeekRow, String> {
-    let seeks = archive
-        .targets
-        .iter()
-        .map(|&target| distant_seek(&archive, profile, target).map_err(|e| e.to_string()))
+    let seeks = distant(&archive)
+        .map(|target| distant_seek(&archive, profile, target).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let page = archive.targets[0];
+    let first_pages = FIRST_PAGE_LANES
+        .into_iter()
+        .map(|(ordering, listing)| {
+            let opens = (0..runs)
+                .map(|_| {
+                    first_page(&archive, profile, ordering, listing, page)
+                        .map_err(|e| e.to_string())
+                })
+                .collect::<Result<_, _>>()?;
+            Ok::<_, String>((ordering, listing, opens))
+        })
         .collect::<Result<_, _>>()?;
     Ok(SeekRow {
         label,
         archive,
         seeks,
+        first_pages,
     })
 }
 
@@ -179,12 +223,22 @@ pub fn seek_rows(config: &Config, profile: LinkProfile) -> Result<Vec<SeekRow>, 
     let mut rows = Vec::new();
     if config.gate_entries > 0 {
         let archive = gate_archive(dir.path(), config).map_err(|error| error.to_string())?;
-        rows.push(run_seeks("PLAN §12: stored JPEG pages", archive, profile)?);
+        rows.push(run_seeks(
+            "PLAN §12: stored JPEG pages",
+            archive,
+            profile,
+            config.samples,
+        )?);
         let _ = std::fs::remove_file(&rows[0].archive.path);
     }
     for &entries in &config.entries {
         let archive = png_archive(dir.path(), config, entries).map_err(|e| e.to_string())?;
-        rows.push(run_seeks("scaling: stored PNG pages", archive, profile)?);
+        rows.push(run_seeks(
+            "scaling: stored PNG pages",
+            archive,
+            profile,
+            config.samples,
+        )?);
         let _ = std::fs::remove_file(&rows.last().expect("just pushed").archive.path);
     }
     Ok(rows)
@@ -192,6 +246,10 @@ pub fn seek_rows(config: &Config, profile: LinkProfile) -> Result<Vec<SeekRow>, 
 
 fn ms(duration: Duration) -> String {
     format!("{:.0}", duration.as_secs_f64() * 1000.0)
+}
+
+fn ms1(duration: Duration) -> String {
+    format!("{:.1}", duration.as_secs_f64() * 1000.0)
 }
 
 fn kib(bytes: u64) -> String {
@@ -262,6 +320,116 @@ pub fn render_seeks(rows: &[SeekRow], profile: LinkProfile) -> String {
                 "over 1.5 s"
             },
         );
+    }
+    out
+}
+
+/// The seek at the median time to first preview.
+fn median_seek(seeks: &[Seek]) -> &Seek {
+    let mut sorted: Vec<_> = seeks.iter().collect();
+    sorted.sort_by_key(|seek| seek.first_preview());
+    sorted[(sorted.len() - 1) / 2]
+}
+
+fn reads_time(phase: Phase, profile: LinkProfile) -> String {
+    format!(
+        "{} / {} / {}",
+        phase.reads,
+        ms(phase.round_trips(profile)),
+        ms(phase.transfer(profile))
+    )
+}
+
+/// Renders where the median cold distant seek of each fixture spent its time:
+/// round trips and transfer for each phase on the link, then the wall-clock work.
+#[must_use]
+pub fn render_breakdown(rows: &[SeekRow], profile: LinkProfile) -> String {
+    let mut out = String::from(
+        "Median cold seek of each fixture. Link phases are `reads / round-trip ms / transfer ms`; CPU columns are wall-clock.\n\n\
+         | fixture | entries | open | directory | member | round trips ms | transfer ms | open CPU ms | listing CPU ms | decode ms | total ms |\n\
+         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for row in rows {
+        let seek = median_seek(&row.seeks);
+        let phases = [seek.open, seek.directory, seek.member];
+        let round_trips: Duration = phases.iter().map(|p| p.round_trips(profile)).sum();
+        let transfer: Duration = phases.iter().map(|p| p.transfer(profile)).sum();
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            row.label,
+            row.archive.directory.entry_count,
+            reads_time(seek.open, profile),
+            reads_time(seek.directory, profile),
+            reads_time(seek.member, profile),
+            ms(round_trips),
+            ms(transfer),
+            ms1(seek.open_wall),
+            ms1(seek.listing_wall),
+            ms1(seek.decode_wall),
+            ms(seek.first_preview()),
+        );
+    }
+    out
+}
+
+fn lane_label(ordering: PageOrdering, listing: Listing) -> String {
+    let order = match ordering {
+        PageOrdering::Entry => "entry",
+        PageOrdering::FileName => "file name",
+        PageOrdering::FileNameDescending => "file name, descending",
+    };
+    let wait = match listing {
+        Listing::Prefix => "opening prefix",
+        Listing::Complete => "whole directory",
+    };
+    format!("{order} ({wait})")
+}
+
+/// Renders the cold first-page opens of [`FIRST_PAGE_LANES`].
+#[must_use]
+pub fn render_first_pages(rows: &[SeekRow], profile: LinkProfile) -> String {
+    let mut out = String::from(
+        "| fixture | entries | order | opens | reads (open/dir/member) | read KiB | round trips ms | transfer ms | CPU ms (open/listing/decode, median) | cold p50 ms | cold p95 ms | same page once listed | cold p95 |\n\
+         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for row in rows {
+        for (ordering, listing, opens) in &row.first_pages {
+            let seeks: Vec<_> = opens.iter().map(|open| open.seek).collect();
+            let seek = median_seek(&seeks);
+            let phases = [seek.open, seek.directory, seek.member];
+            let cold: Vec<_> = seeks.iter().map(Seek::first_preview).collect();
+            let p95 = percentile(&cold, 95);
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {}/{}/{} | {} | {} | {} | {} / {} / {} | {} | {} | {} | {} |",
+                row.label,
+                row.archive.directory.entry_count,
+                lane_label(*ordering, *listing),
+                opens.len(),
+                seek.open.reads,
+                seek.directory.reads,
+                seek.member.reads,
+                kib(seek.bytes()),
+                ms(phases.iter().map(|p| p.round_trips(profile)).sum()),
+                ms(phases.iter().map(|p| p.transfer(profile)).sum()),
+                ms1(seek.open_wall),
+                ms1(seek.listing_wall),
+                ms1(seek.decode_wall),
+                ms(percentile(&cold, 50)),
+                ms(p95),
+                if opens.iter().all(|open| open.settled) {
+                    "yes"
+                } else {
+                    "NO"
+                },
+                if p95 <= FIRST_PREVIEW_P95 {
+                    "pass"
+                } else {
+                    "over 1.5 s"
+                },
+            );
+        }
     }
     out
 }
@@ -417,7 +585,7 @@ pub fn render_direct(config: &Config) -> Result<String, String> {
     let mut times = Vec::new();
     let mut bytes = 0;
     let mut evicted = true;
-    for &target in &archive.targets {
+    for target in distant(&archive) {
         let seek = direct_seek(&archive, target).map_err(|error| error.to_string())?;
         evicted &= seek.evicted;
         bytes = bytes.max(seek.bytes);
@@ -445,14 +613,19 @@ pub fn render_direct(config: &Config) -> Result<String, String> {
 /// A fixture, book or write failure.
 pub fn run(config: &Config) -> Result<String, String> {
     let profile = LinkProfile::SHARE_40MS_20MIB;
+    let rows = seek_rows(config, profile)?;
     let mut out = String::from("## Distant seek on the shaped share\n\n");
-    out.push_str(&render_seeks(&seek_rows(config, profile)?, profile));
+    out.push_str(&render_seeks(&rows, profile));
+    out.push_str("\n## Where a cold distant seek's time goes\n\n");
+    out.push_str(&render_breakdown(&rows, profile));
+    out.push_str("\n## First page on the shaped share\n\n");
+    out.push_str(&render_first_pages(&rows, profile));
     out.push_str("\n## Cancellation acknowledgement on a source that returns\n\n");
     let dir = workdir(config).map_err(|error| error.to_string())?;
     let chunks = [64 << 10, 128 << 10, 256 << 10, 512 << 10];
     let mut cancels = cancel_rows(dir.path(), profile, &chunks, config.edge, false)?;
-    // A deflated member is read through the decoder's own buffer, so the
-    // chunk does not apply: one row, at the shipped read size.
+    // Deflated members also follow the configured read size; sample one row
+    // at the shipped remote read size.
     cancels.extend(cancel_rows(
         dir.path(),
         profile,
@@ -536,10 +709,24 @@ mod tests {
                 .unwrap_err()
                 .contains("needs a value")
         );
-        for zero in ["--samples", "--edge", "--entries"] {
+        for zero in ["--samples", "--edge"] {
             let error = Config::parse(args(&[zero, "0"])).unwrap_err();
             assert!(error.contains("at least 1"), "{zero}: {error}");
         }
+        for small in [
+            ["--entries", "0"],
+            ["--entries", "1"],
+            ["--gate-entries", "1"],
+        ] {
+            let error = Config::parse(args(&small)).unwrap_err();
+            assert!(error.contains("at least 2"), "{small:?}: {error}");
+        }
+        assert_eq!(distant_ordinals(2, 1, 7), [1]);
+        assert!(
+            distant_ordinals(3, 1, 7)
+                .into_iter()
+                .all(|ordinal| ordinal > 0)
+        );
     }
 
     #[test]
@@ -570,6 +757,85 @@ mod tests {
         }
         assert_eq!(rows.len(), 2, "the PNG scaling row follows the gate row");
         assert!(rows[1].bytes_within_bound(), "{table}");
+        // Page 0 is the first-page lanes' and not a distant seek.
+        assert!(rows.iter().all(|row| row.seeks.len() == 3));
+        assert!(gate.seeks.iter().all(|seek| seek.target.ordinal > 0));
+        for row in &rows {
+            assert_eq!(row.first_pages.len(), FIRST_PAGE_LANES.len());
+            for (ordering, listing, opens) in &row.first_pages {
+                assert_eq!(opens.len(), 3);
+                for open in opens {
+                    assert!(open.settled, "{ordering:?} {listing:?}");
+                    assert_eq!(open.seek.target.ordinal, 0);
+                    assert!(open.seek.link_time() <= FIRST_PREVIEW_P95);
+                    if *listing == Listing::Prefix {
+                        assert_eq!(open.seek.directory.reads, 0);
+                    }
+                }
+            }
+        }
+        let breakdown = render_breakdown(&rows, profile);
+        assert!(
+            breakdown.contains("| PLAN §12: stored JPEG pages | 3600 | 3 / 120 / "),
+            "{breakdown}"
+        );
+        let first = render_first_pages(&rows, profile);
+        for lane in [
+            "| entry (opening prefix) | 3 | 3/0/",
+            "| file name (opening prefix) | 3 |",
+            "| file name (whole directory) | 3 |",
+        ] {
+            assert!(first.contains(lane), "{lane}\n{first}");
+        }
+        assert!(
+            !first.contains("| NO |") && !first.contains("over 1.5 s"),
+            "{first}"
+        );
+    }
+
+    #[test]
+    fn a_slow_or_unsettled_first_page_is_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = png_archive(dir.path(), &config(dir.path()), 600).unwrap();
+        let profile = LinkProfile::SHARE_40MS_20MIB;
+        let slow = Phase {
+            bytes: 1 << 20,
+            reads: 60,
+            time: Duration::from_secs(6),
+        };
+        let seek = Seek {
+            target: archive.targets[0],
+            open: Phase::default(),
+            directory: slow,
+            member: Phase::default(),
+            open_wall: Duration::ZERO,
+            listing_wall: Duration::from_millis(1),
+            decode_wall: Duration::ZERO,
+        };
+        let row = SeekRow {
+            label: "synthetic",
+            archive,
+            seeks: vec![seek],
+            first_pages: vec![(
+                PageOrdering::FileNameDescending,
+                Listing::Complete,
+                vec![FirstPage {
+                    seek,
+                    settled: false,
+                }],
+            )],
+        };
+        let table = render_first_pages(std::slice::from_ref(&row), profile);
+        assert!(
+            table.contains("| file name, descending (whole directory) | 1 | 0/60/0 |"),
+            "{table}"
+        );
+        assert!(
+            table.contains("| 2400 | 3600 | 0.0 / 1.0 / 0.0 | 6001 | 6001 | NO | over 1.5 s |"),
+            "{table}"
+        );
+        let breakdown = render_breakdown(&[row], profile);
+        assert!(breakdown.contains("| 60 / 2400 / 3600 |"), "{breakdown}");
     }
 
     #[test]
@@ -642,6 +908,8 @@ mod tests {
         let report = run(&config(dir.path())).unwrap();
         for heading in [
             "## Distant seek on the shaped share",
+            "## Where a cold distant seek's time goes",
+            "## First page on the shaped share",
             "## Cancellation acknowledgement",
             "## Blocked mount",
             "## Straight from the local disk",

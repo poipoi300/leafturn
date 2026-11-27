@@ -16,7 +16,7 @@ use std::{
 
 use gpui_kit::{App, AsyncApp, Global, PathPromptOptions, WindowHandle, WindowId};
 use lt_command::{BookState, CommandId, DisabledReason, ReaderState, WindowState};
-use lt_format_host::book::is_still;
+use lt_format_host::book::is_page;
 use lt_platform::{
     OpenRequest,
     grant::{Begin, BoxFuture, FileSystem, Grants, PortalError, Sandbox, Siblings},
@@ -331,7 +331,7 @@ impl ReaderLaunch {
         }
         cx.update(|cx| match outcome {
             Ok(Siblings::Folder(folder)) => {
-                let picture = !active.is_dir() && is_still(&stills(self.still.clone()), &active);
+                let picture = !active.is_dir() && is_page(&stills(self.still.clone()), &active);
                 if id == CommandId::ParentBook && picture {
                     let opening = Opening {
                         focus: active.file_name().map(OsString::from),

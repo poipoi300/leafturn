@@ -49,7 +49,7 @@ fn label(element: impl IntoElement) -> String {
 
 fn toolbar_direction(window: &mut TestAppWindow<ReaderView>) -> Option<FlexDirection> {
     window.update(|view, _, cx| {
-        let mut toolbar = view.appearance.toolbar("Book", "1 / 3", px(900.0), cx);
+        let mut toolbar = view.appearance.toolbar("Book", "1 / 3", px(900.0), None, cx);
         toolbar.style().flex_direction
     })
 }

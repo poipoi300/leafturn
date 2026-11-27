@@ -58,7 +58,12 @@ fn every_neeview_setting_has_a_neeview_label_in_english() {
     let mut labelled = 0;
     for setting in SETTINGS {
         let Some(key) = setting.upstream_label_key() else {
-            assert!(setting.neeview.is_none(), "{}", setting.path);
+            assert!(
+                setting.neeview.is_none()
+                    || setting.neeview == Some("Background.CustomBackground.Color"),
+                "{}",
+                setting.path
+            );
             continue;
         };
         assert!(

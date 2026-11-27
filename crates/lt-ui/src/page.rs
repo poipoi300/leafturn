@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -108,10 +109,46 @@ pub struct SpriteTiming {
     pub produce: Duration,
 }
 
+/// A sprite as the model and the window atlases hold it. GPUI keeps an
+/// image's CPU bytes for as long as anything holds it, including after the
+/// upload (#156), so a sprite counts towards [`PageModel::retained_bytes`]
+/// until its last holder lets go.
 #[derive(Clone)]
 struct RenderSprite {
     image: Arc<RenderImage>,
     _lease: Option<Arc<TilePixels>>,
+    _retained: Arc<Retained>,
+}
+
+impl RenderSprite {
+    fn new(
+        image: Arc<RenderImage>,
+        lease: Option<Arc<TilePixels>>,
+        gauge: &Arc<AtomicU64>,
+    ) -> Self {
+        let bytes = image_bytes(&image);
+        gauge.fetch_add(bytes, Ordering::Relaxed);
+        Self {
+            image,
+            _lease: lease,
+            _retained: Arc::new(Retained {
+                bytes,
+                gauge: gauge.clone(),
+            }),
+        }
+    }
+}
+
+/// One sprite's bytes in its page's gauge, removed when the last clone goes.
+struct Retained {
+    bytes: u64,
+    gauge: Arc<AtomicU64>,
+}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        self.gauge.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 impl std::ops::Deref for RenderSprite {
@@ -137,6 +174,8 @@ pub struct PageModel {
     settings: PageSettings,
     sprites: HashMap<TileKey, RenderSprite>,
     cache: Residency<TileKey>,
+    /// Bytes of every live sprite handle this model made, wherever it is held.
+    retained: Arc<AtomicU64>,
     in_flight: HashSet<TileKey>,
     cancelled: HashSet<TileKey>,
     failed: HashSet<TileKey>,
@@ -155,6 +194,7 @@ impl PageModel {
             settings,
             sprites: HashMap::new(),
             cache: Residency::new(settings.cpu_bytes),
+            retained: Arc::new(AtomicU64::new(0)),
             in_flight: HashSet::new(),
             cancelled: HashSet::new(),
             failed: HashSet::new(),
@@ -179,13 +219,8 @@ impl PageModel {
             paused: false,
             held: false,
         });
-        self.keep(
-            top,
-            RenderSprite {
-                image,
-                _lease: None,
-            },
-        );
+        let sprite = RenderSprite::new(image, None, &self.retained);
+        self.keep(top, sprite);
     }
 
     /// Stops tile work and keeps the sprites decoded so far, for a frame that
@@ -259,6 +294,17 @@ impl PageModel {
         self.cache.used_bytes()
     }
 
+    /// Bytes of the sprites this model handed out that are still alive: those
+    /// the cache holds and those any window's atlas still holds after the
+    /// cache let them go. GPUI 0.3.12 cannot free an image's CPU bytes after
+    /// the upload (#156), so the second part duplicates atlas texels in RAM.
+    /// Scheduled tiles share lt-sched's image, so two models of one page
+    /// count it twice, and a tile only lt-sched still caches counts nowhere.
+    #[must_use]
+    pub fn retained_bytes(&self) -> u64 {
+        self.retained.load(Ordering::Relaxed)
+    }
+
     /// Sprite jobs currently running.
     #[must_use]
     pub fn in_flight(&self) -> usize {
@@ -329,6 +375,7 @@ impl PageModel {
         let started = Instant::now();
         // The scheduled worker owns its source until it finishes. The reply
         // task needs no source and can outlive a page turn.
+        let gauge = self.retained.clone();
         let job = match &self.scheduled {
             Some(tiles) => Ok((
                 tiles.revision,
@@ -340,10 +387,8 @@ impl PageModel {
             let (revision, result) = match job {
                 Ok((revision, pending)) => {
                     let result = pending.recv().await.ok().map(|lease| {
-                        let sprite = RenderSprite {
-                            image: lease.image().clone(),
-                            _lease: Some(Arc::new(lease)),
-                        };
+                        let image = lease.image().clone();
+                        let sprite = RenderSprite::new(image, Some(Arc::new(lease)), &gauge);
                         (sprite, started.elapsed())
                     });
                     (Some(revision), result)
@@ -353,13 +398,7 @@ impl PageModel {
                         .background_spawn(async move {
                             let begun = Instant::now();
                             let image = Arc::new(render_image(source.sprite(key)));
-                            (
-                                RenderSprite {
-                                    image,
-                                    _lease: None,
-                                },
-                                begun.elapsed(),
-                            )
+                            (RenderSprite::new(image, None, &gauge), begun.elapsed())
                         })
                         .await;
                     (None, Some(result))
@@ -454,6 +493,9 @@ pub struct SharedAtlas {
     budget: Rc<RefCell<AtlasBudget>>,
     start: Instant,
     holders: Rc<Cell<u64>>,
+    /// The most bytes every window's atlas tracked at once since a probe
+    /// last took it.
+    tracked_peak: Rc<Cell<u64>>,
 }
 
 impl Global for SharedAtlas {}
@@ -469,6 +511,7 @@ impl SharedAtlas {
             budget: Rc::new(RefCell::new(AtlasBudget::new(limits))),
             start: Instant::now(),
             holders: Rc::new(Cell::new(1)),
+            tracked_peak: Rc::new(Cell::new(0)),
         };
         cx.set_global(shared.clone());
         shared
@@ -478,6 +521,13 @@ impl SharedAtlas {
     #[must_use]
     pub fn tracked_bytes(&self) -> u64 {
         self.budget.borrow().tracked_bytes()
+    }
+
+    /// The most bytes every window's atlas tracked at once since the last
+    /// call, counting what they track now.
+    pub fn take_tracked_peak(&self) -> u64 {
+        let now = self.tracked_bytes();
+        self.tracked_peak.replace(now).max(now)
     }
 
     /// The limits in force.
@@ -528,8 +578,23 @@ pub struct AtlasState {
     opened: Instant,
     first_preview: Option<Duration>,
     first_complete: Option<Duration>,
+    /// Which reader frame and page this state paints, for probes.
+    tag: Option<PageTag>,
     /// Per-frame measurements, kept only while a caller records them.
     recording: Option<Recording>,
+}
+
+/// Which reader frame a page's paints belong to, so a probe can tell the
+/// frame on screen from one a later command replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageTag {
+    /// The navigation intent the frame answers.
+    pub generation: u64,
+    /// The page's place in its frame: 0, or 1 for a spread's second page.
+    pub slot: usize,
+    /// The long edge of the page's native pixels, which a preview may be
+    /// smaller than.
+    pub native_edge: u32,
 }
 
 /// What a recording window keeps until it is drained.
@@ -586,6 +651,7 @@ impl AtlasState {
             opened: Instant::now(),
             first_preview: None,
             first_complete: None,
+            tag: None,
             recording: None,
         }
     }
@@ -607,6 +673,11 @@ impl AtlasState {
     /// [`Self::take_frames`] and [`Self::take_latencies`].
     pub fn record(&mut self) {
         self.recording.get_or_insert_with(Recording::default);
+    }
+
+    /// Marks the frame and page this state paints from now on.
+    pub fn tag(&mut self, tag: PageTag) {
+        self.tag = Some(tag);
     }
 
     /// Drops every sprite this state put in the window's atlas, as when the
@@ -747,6 +818,13 @@ pub struct FrameReport {
     /// clips in the fragment shader, so this, not the visible area, is what
     /// a slow GPU pays for.
     pub raster_pixels: u64,
+    /// The frame and page the paint belongs to, if the reader tagged it.
+    pub tag: Option<PageTag>,
+    /// The long edge of the coarsest pyramid level the paint drew from, or
+    /// 0 when it drew nothing.
+    pub source_edge: u32,
+    /// That level's pixels per device pixel: below 1, they are magnified.
+    pub source_per_device: f64,
 }
 
 /// Paints one page through a window's atlas.
@@ -1103,6 +1181,20 @@ impl Element for PageElement {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         // A sum of non-negative areas, far below 2^64.
         let raster_pixels = raster_pixels.round() as u64;
+        // A frame is only as sharp as its coarsest draw: a stand-in from a
+        // seed tile is not the preview, nor a clamped level the detail.
+        let (source_edge, source_per_device) = plan
+            .draws
+            .iter()
+            .map(|draw| draw.key.level)
+            .max()
+            .map_or((0, 0.0), |level| {
+                let size = pyramid.level(level);
+                (
+                    size.width.max(size.height),
+                    view.source_per_device() / pyramid.level_scale(level),
+                )
+            });
         let report = FrameReport {
             at: started,
             paint: started.elapsed(),
@@ -1117,6 +1209,9 @@ impl Element for PageElement {
             uncovered_detail: plan.uncovered_detail,
             atlas_bytes: state.residency.used_bytes(),
             raster_pixels,
+            tag: state.tag,
+            source_edge,
+            source_per_device,
         };
         if let Some(recording) = &mut state.recording {
             recording.frames.push(report);
@@ -1127,6 +1222,8 @@ impl Element for PageElement {
             let mut budget = membership.shared.budget.borrow_mut();
             budget.report(membership.holder, state.residency.used_bytes());
             budget.spent_upload(upload_bytes);
+            let peak = &membership.shared.tracked_peak;
+            peak.set(peak.get().max(budget.tracked_bytes()));
         }
         drop(atlas);
         self.model.update(cx, |model, cx| {
@@ -1547,6 +1644,19 @@ mod scheduled_tests {
         window
             .read_with(&cx, |view, _| view.atlas().borrow_mut().record())
             .unwrap();
+        // The first paint has only the seed: it reports the seed's level, not
+        // level 0, so no probe takes a stand-in for the page.
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let seeded = window
+            .read_with(&cx, |view, _| {
+                view.atlas().borrow_mut().take_frames().pop().unwrap()
+            })
+            .unwrap();
+        let level = pyramid_top(24_000, 16_000);
+        assert!(seeded.missing_detail > 0);
+        assert_eq!(seeded.source_edge, level.width.max(level.height));
+        assert!(seeded.source_per_device < 0.1, "{seeded:?}");
 
         for index in 0..40 {
             let centre = Point::new(
@@ -1576,8 +1686,14 @@ mod scheduled_tests {
                 report.missing_detail, 0,
                 "view failed to refine after move {index}"
             );
+            assert!((report.source_per_device - 1.0).abs() < 1e-6, "{report:?}");
             assert!(report.atlas_bytes < 32 << 20);
         }
+    }
+
+    fn pyramid_top(width: u32, height: u32) -> lt_core::pyramid::Level {
+        let pyramid = Pyramid::new(width, height, TileGrid::DEFAULT);
+        pyramid.level(pyramid.top_level())
     }
 
     /// One budgeted page in one headless window; `draw` runs the frames.
@@ -1594,6 +1710,16 @@ mod scheduled_tests {
         }
 
         fn sized(limits: AtlasLimits, page: u32, camera: Camera, edge: f32) -> Self {
+            Self::with_settings(limits, PageSettings::default(), page, camera, edge)
+        }
+
+        fn with_settings(
+            limits: AtlasLimits,
+            settings: PageSettings,
+            page: u32,
+            camera: Camera,
+            edge: f32,
+        ) -> Self {
             let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
             let pyramid = Pyramid::new(page, page, TileGrid::DEFAULT);
             let top = TileKey {
@@ -1605,7 +1731,7 @@ mod scheduled_tests {
             let shared = cx.update(|cx| SharedAtlas::shared(cx, limits));
             let window = cx
                 .open_window(size(px(edge), px(edge)), |_, cx| {
-                    let model = cx.new(|_| PageModel::new(source, PageSettings::default()));
+                    let model = cx.new(|_| PageModel::new(source, settings));
                     let shared = shared.clone();
                     cx.new(|cx| {
                         PageView::new(model, 0, camera, gpui_kit::black().into(), cx)
@@ -1647,6 +1773,16 @@ mod scheduled_tests {
         fn report(&mut self) -> AtlasReport {
             self.window
                 .read_with(&self.cx, |view, _| view.atlas().borrow_mut().take_report())
+                .unwrap()
+        }
+
+        /// The model's cached and retained sprite bytes.
+        fn model_bytes(&self) -> (u64, u64) {
+            self.window
+                .read_with(&self.cx, |view, cx| {
+                    let model = view.model.read(cx);
+                    (model.cached_bytes(), model.retained_bytes())
+                })
                 .unwrap()
         }
 
@@ -1708,6 +1844,47 @@ mod scheduled_tests {
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert!(shared.tracked_bytes() > 0);
+    }
+
+    #[test]
+    fn atlas_sprites_keep_their_cpu_bytes_after_the_cache_lets_them_go() {
+        // GPUI 0.3.12 frees an image's CPU bytes only with its last `Arc`
+        // (#156), so what a window's atlas holds stays in RAM after the CPU
+        // cache, here two sprites, has let it go.
+        let limits = AtlasLimits {
+            tracked_bytes: 64 << 20,
+            upload_bytes_per_frame: 32 << 20,
+        };
+        let settings = PageSettings {
+            cpu_bytes: 2 * TileGrid::DEFAULT.sprite_bytes(),
+            ..PageSettings::default()
+        };
+        let mut page =
+            Budgeted::with_settings(limits, settings, 2040, camera_at(400.0, 400.0), 300.0);
+        page.draw(20);
+        page.look(camera_at(1640.0, 1640.0));
+        page.draw(20);
+        assert_eq!(page.report().frames.last().unwrap().missing_detail, 0);
+        let (cached, retained) = page.model_bytes();
+        let atlas = page.shared.tracked_bytes();
+        assert!(
+            atlas > cached,
+            "the atlas holds sprites the cache let go: {atlas} > {cached}"
+        );
+        assert!(
+            retained >= atlas && retained > cached,
+            "each of them keeps its bytes: {retained} ≥ {atlas}"
+        );
+        assert!(retained <= cached + atlas, "nothing else holds sprites");
+        let Budgeted { mut cx, window, .. } = page;
+        let (cached, retained) = window
+            .update(&mut cx, |view, window, cx| {
+                view.atlas().borrow_mut().release(window);
+                let model = view.model.read(cx);
+                (model.cached_bytes(), model.retained_bytes())
+            })
+            .unwrap();
+        assert_eq!(retained, cached, "dropping the atlas images frees them");
     }
 
     #[test]

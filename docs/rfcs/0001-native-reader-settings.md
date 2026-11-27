@@ -24,6 +24,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `History` | Whether reading memory is written | `neeview-46.3-history-config` |
 | `FilmStrip` | The filmstrip's thumbnail size | `neeview-46.3-film-strip-config` |
 | `Slider` | Whether the page slider shows and how it behaves | `neeview-46.3-slider-config` |
+| `Look` | Density and look pack | `leafturn-1-look-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -82,9 +83,9 @@ are session choices and are never written. A `--theme`, `--theme-file` or
 `BackgroundType` takes NeeView 46.3's `Black` and `White` and Leafturn's
 `Themed`, which paints the theme's viewer colour. `Themed` is the default
 where upstream's is `Black`, so the table names a Leafturn baseline.
-NeeView's `Check`, `CheckDark` and `Custom` have no Leafturn canvas yet and
-fail validation. `view.background.set` and the settings window write the
-table. Safe mode paints the themed canvas for its session without writing it.
+[#170](https://github.com/poipoi300/leafturn/issues/170) accepts NeeView's
+`Check`, `CheckDark` and `Custom` as well. `view.background.set` and the
+settings window write the table. Safe mode paints the themed canvas for its session without writing it.
 
 [#94](https://github.com/poipoi300/leafturn/issues/94) accepts NeeView's
 `Auto` and adds three Leafturn keys to the same table, all optional, so
@@ -101,12 +102,24 @@ out whatever case wrote it. Any other text, a short or long hex string, or an
 alpha channel fails validation, and so does an intensity outside 0 to 1 or
 not a number.
 
-`Auto` follows NeeView 46.3: the colour is the top-left pixel of the first
+NeeView 46.3 takes the `Auto` colour from the top-left pixel of the first
 pixels decoded for the first page of the frame on screen
 (`MainViewViewModel.SelectedPage`, `PictureInfo.SetPixelInfo`,
-`BitmapSourceExtension.GetOneColor`), made opaque, and later decodes of that
-page never replace it. Leafturn then moves `AutoIntensity` of the way from the
-theme's canvas towards that colour. While the toolbar, the page list or the
+`BitmapSourceExtension.GetOneColor`), made opaque. One corner pixel is
+fragile on scans, so Leafturn reads a band just inside the outer edge of the
+frame instead, from the coarsest pyramid level of the first pixels each page
+arrives with. A single page gives all four sides. A facing pair gives the
+sides away from the spine, in the order the pages are shown, and a divided
+page leaves out its cut. The band skips the two outermost rings of a crop
+nine or more coarse-level pixels across, one ring of a crop five to eight
+across and none of a smaller one, so a thin scanner or crop edge does not
+decide the colour. Each pixel weighs by its alpha, and when any pixel is at
+least half opaque, fainter ones count for nothing. The colours fall into a
+histogram of 16 levels per channel. The colour is the per-channel weighted
+median of the densest neighbourhood of bins, and ties go to the first bin.
+A frame whose border is wholly transparent keeps the theme's canvas. As in
+NeeView, later decodes never replace the colour. Leafturn then moves `AutoIntensity` of the
+way from the theme's canvas towards that colour. While the toolbar, the page list or the
 loading icon drawn on the canvas would fall below their WCAG minimums (4.5:1
 for text, 3:1 for indicators), it pulls the colour back along the same line to
 the furthest one that keeps them. The colour reaches the screen once the page
@@ -122,8 +135,10 @@ for `BlackColor` and light ones for `WhiteColor`.
 
 `BlackColor` and `WhiteColor` are distinct from NeeView's
 `Background.CustomBackground.Color`, which colours its `Custom` canvas along
-with a brush type and an image file, and defaults to light grey. Leafturn has
-no `Custom` canvas yet, so `CustomBackground` remains an unknown key.
+with a brush type and an image file, and defaults to light grey.
+[RFC 170](0170-canvases-look-packs-and-token-inspector.md) reads it as the
+nested `Background.CustomBackground` table, and adds the optional `Look`
+table.
 
 [#89](https://github.com/poipoi300/leafturn/issues/89) adds the optional `Book`
 table, which also keeps version 1 files readable. `PageEndAction` takes NeeView
