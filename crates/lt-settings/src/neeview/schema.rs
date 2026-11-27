@@ -152,6 +152,8 @@ pub struct CommandAlias {
 pub struct DragAction {
     /// Action name.
     pub name: String,
+    /// Source parameter class, if the action accepts parameters.
+    pub parameter: Option<String>,
 }
 
 /// An enumeration member.
@@ -172,6 +174,7 @@ struct Raw {
     input_schemes: BTreeMap<String, BTreeMap<String, String>>,
     command_aliases: Vec<CommandAlias>,
     drag_actions: Vec<DragAction>,
+    drag_parameters: BTreeMap<String, Parameter>,
 }
 
 /// The whole schema, indexed for lookup.
@@ -189,8 +192,10 @@ pub struct Schema {
     pub input_schemes: BTreeMap<String, BTreeMap<String, String>>,
     /// Retired command names by old name.
     pub command_aliases: BTreeMap<String, Option<String>>,
-    /// Drag action names.
-    pub drag_actions: Vec<String>,
+    /// Parameter classes by drag action name.
+    pub drag_actions: BTreeMap<String, Option<String>>,
+    /// Drag-action parameter types by discriminator.
+    pub drag_parameters: BTreeMap<String, Parameter>,
 }
 
 static NEEVIEW_46_3: LazyLock<Schema> = LazyLock::new(|| {
@@ -230,8 +235,9 @@ impl Schema {
             drag_actions: raw
                 .drag_actions
                 .into_iter()
-                .map(|action| action.name)
+                .map(|action| (action.name, action.parameter))
                 .collect(),
+            drag_parameters: raw.drag_parameters,
         })
     }
 
@@ -292,7 +298,21 @@ mod tests {
         );
         assert_eq!(schema.command_aliases["ToggleVisibleTitleBar"], None);
         assert_eq!(schema.input_schemes["TypeB"]["NextPage"], "Left,WheelDown");
-        assert!(schema.drag_actions.contains(&"Move".to_owned()));
+        assert!(schema.drag_actions.contains_key("Move"));
+        assert_eq!(
+            schema.drag_parameters["MoveScale"].class,
+            "MoveScaleDragActionParameter"
+        );
+        let generated = Schema::neeview_46_3();
+        assert_eq!(generated.drag_parameters.len(), 3);
+        assert_eq!(
+            generated.drag_parameters["Move"].class,
+            "MoveDragActionParameter"
+        );
+        assert_eq!(
+            generated.drag_parameters["Sensitive"].class,
+            "SensitiveDragActionParameter"
+        );
     }
 
     #[test]

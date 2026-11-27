@@ -38,6 +38,7 @@ use lt_raster::{
     source::{RegionSprites, TileRead},
 };
 use lt_sched::still::{Bytes, Device, Limits, Work};
+use lt_ui::import_wizard::{ImportWizardEvent, ImportWizardView};
 use lt_ui::pacing::{WindowRole, inactive_frame_interval};
 use lt_ui::reader::{
     DecodeCredit, DecodeFailure, DecodeJob, DecodeKey, DecodeOutput, DecodeUrgency, DetailHint,
@@ -52,6 +53,7 @@ mod adjacent;
 mod archive;
 mod book_open;
 mod bookmark;
+mod import;
 #[cfg(test)]
 mod reader_benchmark_tests;
 mod remember;
@@ -63,7 +65,7 @@ use book_open::{Opening, ReaderLaunch};
 fn arguments() -> clap::Command {
     use clap::{Arg, ArgAction, Command, value_parser};
     Command::new("lt-app")
-        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7>...")
+        .override_usage("lt-app [OPTIONS] [--] <folder|image|file.zip|file.cbz|file.rar|file.cbr|file.7z|file.cb7|file.tar|file.cbt|file.lha|file.lzh>...")
         .after_help("Left or Page Up: previous frame. Right or Page Down: next frame.\nHold Shift to step one page. Press S to switch between single and facing pages.\nPress O to toggle page order, 1 for Entry, or 2 for Filename.\nPress P to open or close the page list. Use arrows to browse and Enter to jump.\nPress F6 to move between the reader and an open page list.\n[ and ] rotate, Shift+[ and Shift+] turn 90°, V flips vertically, = and - zoom, Shift+R resets the view, and N toggles nearest-neighbour sampling.\nCtrl+O opens a file, Ctrl+Shift+O opens a folder and Ctrl+, opens the searchable settings (use Cmd on macOS).\nPress T to cycle themes, Tab to move between controls, or Ctrl+Alt+Shift+T for the safe theme.")
         .arg(
             Arg::new("path")
@@ -71,7 +73,7 @@ fn arguments() -> clap::Command {
                 .value_parser(value_parser!(OsString))
                 .help("Books to open. Put -- before one whose name starts with -")
                 .long_help(
-                    "Books to open: folders, images, ZIP, CBZ, RAR, CBR, 7z or CB7 files, or file:// URIs. \
+                    "Books to open: folders, images, ZIP, CBZ, RAR, CBR, 7z, CB7, TAR, CBT, LHA or LZH files, or file:// URIs. \
                      The first opens in the running program's selected window, or in a new one \
                      with --new-window, and each other opens in a window of its own. Put -- \
                      before a name that starts with -.",
@@ -100,6 +102,13 @@ fn arguments() -> clap::Command {
                 .long("blank")
                 .action(ArgAction::SetTrue)
                 .help("Start with an empty window when no book is given"),
+        )
+        .arg(
+            Arg::new("import-wizard")
+                .long("import-wizard")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["probe", "settings", "library"])
+                .help("Open the NeeView import wizard for this profile"),
         )
         .arg(
             Arg::new("settings")
@@ -258,6 +267,7 @@ fn arguments() -> clap::Command {
                 .action(ArgAction::SetTrue)
                 .help("Start with the high-contrast, motion-free theme"),
         )
+        .subcommand(import::command())
 }
 
 fn parse_code_page(label: &str) -> Result<&'static Encoding, String> {
@@ -395,18 +405,25 @@ fn command_line_request(args: &clap::ArgMatches, base: &Path) -> OpenRequest {
     OpenRequest::new(OpenSource::CommandLine, queue, new_window)
 }
 
-/// The profile `--portable` or the user's own directories select. A native
-/// profile that cannot be found is reported and the launch goes on with the
-/// files its command line names; `--portable` has no such fallback.
+/// Selects the profile for launches that use its settings, keymap or library.
+/// A native profile that cannot be found is reported and the launch goes on
+/// with the files its command line names; `--portable` has no such fallback.
 fn selected_profile(args: &clap::ArgMatches) -> Result<Option<Profile>, ExitCode> {
+    selected_profile_in(args, &Environment::from_process())
+}
+
+fn selected_profile_in(
+    args: &clap::ArgMatches,
+    environment: &Environment,
+) -> Result<Option<Profile>, ExitCode> {
     let portable = args.get_flag("portable");
     let mode = if portable {
         ProfileMode::Portable
     } else {
         ProfileMode::Native
     };
-    match Profile::resolve(mode, &Environment::from_process()) {
-        Ok(profile) => Ok(Some(profile)),
+    match Profile::resolve(mode, environment) {
+        Ok(profile) => Ok(import::uses_profile_files(args, &profile).then_some(profile)),
         Err(error) if portable => {
             eprintln!("{error}");
             Err(ExitCode::from(2))
@@ -493,6 +510,9 @@ fn main() -> ExitCode {
     // program can see.
     let launched = std::time::Instant::now();
     let args = arguments().get_matches();
+    if let Some(("import", sub)) = args.subcommand() {
+        return import::run(sub);
+    }
     let profile = match selected_profile(&args) {
         Ok(profile) => profile,
         Err(code) => return code,
@@ -524,9 +544,29 @@ fn main() -> ExitCode {
             launched,
         });
     let blank = args.get_flag("blank");
-    if let Some(reasons) = launch_refusal(&request, &launch, blank, probe.is_some()) {
+    let explicit_import = args.get_flag("import-wizard");
+    let target = profile.as_ref().map(import::profile_target);
+    if explicit_import && target.is_none() {
+        eprintln!("The import wizard needs a Leafturn profile.");
+        return ExitCode::from(2);
+    }
+    if let Some(reasons) =
+        launch_refusal(&request, &launch, blank || explicit_import, probe.is_some())
+    {
         eprintln!("{reasons}\n{}", arguments().render_usage());
         return ExitCode::from(2);
+    }
+    // An explicit import needs the profile before participating in the
+    // ordinary hand-off. Keep that hand-off available when the reader opens.
+    let mut _profile_lock = None;
+    if explicit_import {
+        match import::session_lock(target.as_ref().expect("explicit import requires a profile")) {
+            Ok(lock) => _profile_lock = Some(lock),
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     // A measurement run is its own program, never the one a book is sent to.
     let primary = if probe.is_some() {
@@ -537,8 +577,33 @@ fn main() -> ExitCode {
             None => return ExitCode::SUCCESS,
         }
     };
-    // Only the program that will run opens the library, which has one writer.
-    run(request, launch.with_library(), probe, primary)
+    if !explicit_import && let Some(target) = &target {
+        match import::session_lock(target) {
+            Ok(lock) => _profile_lock = Some(lock),
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let reload_profile = target.is_some();
+    let wizard = target.filter(|target| {
+        explicit_import
+            || (probe.is_none()
+                && args.get_one::<PathBuf>("settings").is_none()
+                && args.get_one::<PathBuf>("library").is_none()
+                && target.needs_first_run_import())
+    });
+    // Re-read the profile under its lock. When the wizard runs, wait to load
+    // the reader settings and library until the import has finished.
+    let load = move || {
+        if reload_profile {
+            ReaderLaunch::from_args_with(&args, profile.as_ref())
+        } else {
+            Ok(launch)
+        }
+    };
+    run(request, load, wizard, probe, primary)
 }
 
 /// A hidden measurement run: the reader windows, scripted and recorded.
@@ -558,13 +623,14 @@ fn extension_is(path: &Path, extension: &str) -> bool {
 
 fn run(
     request: OpenRequest,
-    launch: ReaderLaunch,
+    load: impl FnOnce() -> Result<ReaderLaunch, book_open::LaunchError> + 'static,
+    wizard: Option<lt_settings::neeview::apply::ProfileTarget>,
     probe: Option<Probing>,
     primary: Option<Primary>,
 ) -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let window_failed = Arc::clone(&failed);
-    let library = launch.library();
+    let wizard_failed = Arc::clone(&failed);
     // Requests that arrive while the program runs: a second launch's
     // hand-off, and the open events a macOS shell sends.
     let (outgoing, incoming) = async_channel::unbounded::<OpenRequest>();
@@ -578,50 +644,98 @@ fn run(
     let app = gpui_kit::application().with_quit_mode(QuitMode::LastWindowClosed);
     app.on_open_urls(move |urls| session::open_urls(&urls, &outgoing));
     app.run(move |cx| {
-        launch.bind_open(cx);
-        let opened = session::start(&launch, &request, probe.as_ref().map(|p| p.windows), cx);
-        let windows = match opened {
-            Ok(windows) => windows,
-            Err(error) => {
-                eprintln!("Could not open the reader window: {error}");
+        let start = move |cx: &mut gpui_kit::App| {
+            let result = load()
+                .map_err(|error| error.to_string())
+                .and_then(|launch| {
+                    start_reader(launch, &request, incoming, probe, &window_failed, cx)
+                });
+            if let Err(error) = result {
+                eprintln!("Could not start the reader: {error}");
                 window_failed.store(true, Ordering::Relaxed);
                 cx.quit();
-                return;
             }
         };
-        session::serve(launch.clone(), incoming, cx);
-        if let Some(probe) = probe {
-            let sink = match std::fs::File::create(&probe.out) {
-                Ok(file) => Box::new(std::io::BufWriter::new(file)),
-                Err(error) => {
-                    eprintln!("Could not create {}: {error}", probe.out.display());
-                    window_failed.store(true, Ordering::Relaxed);
-                    cx.quit();
-                    return;
-                }
-            };
-            let flag = Arc::clone(&window_failed);
-            let task = ReaderProbe::new(windows, probe.config, sink, cx)
-                .launched_at(probe.launched)
-                .run(cx);
-            cx.spawn(async move |_| {
-                if let Err(error) = task.await {
-                    eprintln!("Recording failed: {error}");
-                    flag.store(true, Ordering::Relaxed);
-                }
-            })
-            .detach();
+        if let Some(target) = wizard {
+            if let Err(error) = start_import_wizard(target, start, cx) {
+                eprintln!("Could not open the import wizard: {error}");
+                wizard_failed.store(true, Ordering::Relaxed);
+                cx.quit();
+            }
+        } else {
+            start(cx);
         }
     });
-    // The last window closing ends the run; the library writes what waits.
-    if let Some(library) = library {
-        library.flush();
-    }
     if failed.load(Ordering::Relaxed) {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn start_import_wizard(
+    target: lt_settings::neeview::apply::ProfileTarget,
+    start: impl FnOnce(&mut gpui_kit::App) + 'static,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Result<()> {
+    let window = ImportWizardView::open(target, ImportWizardView::default_theme(), cx)?;
+    let root = window.update(cx, |_, _, cx| cx.entity())?;
+    let proceed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let finish = proceed.clone();
+    cx.subscribe(&root, move |_, event: &ImportWizardEvent, cx| {
+        finish.set(true);
+        if matches!(event, ImportWizardEvent::Skipped) {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    })
+    .detach();
+    let mut start = Some(start);
+    cx.on_window_closed(move |cx, id| {
+        if id == window.window_id()
+            && proceed.get()
+            && let Some(start) = start.take()
+        {
+            start(cx);
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+fn start_reader(
+    launch: ReaderLaunch,
+    request: &OpenRequest,
+    incoming: async_channel::Receiver<OpenRequest>,
+    probe: Option<Probing>,
+    failed: &Arc<AtomicBool>,
+    cx: &mut gpui_kit::App,
+) -> Result<(), String> {
+    let launch = launch.with_library();
+    launch.bind_open(cx);
+    let windows = session::start(&launch, request, probe.as_ref().map(|p| p.windows), cx)
+        .map_err(|error| error.to_string())?;
+    session::serve(launch, incoming, cx);
+    if let Some(probe) = probe {
+        let file = std::fs::File::create(&probe.out)
+            .map_err(|error| format!("Could not create {}: {error}", probe.out.display()))?;
+        let flag = Arc::clone(failed);
+        let task = ReaderProbe::new(
+            windows,
+            probe.config,
+            Box::new(std::io::BufWriter::new(file)),
+            cx,
+        )
+        .launched_at(probe.launched)
+        .run(cx);
+        cx.spawn(async move |_| {
+            if let Err(error) = task.await {
+                eprintln!("Recording failed: {error}");
+                flag.store(true, Ordering::Relaxed);
+            }
+        })
+        .detach();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1224,6 +1338,32 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/kill-test")
             .join(name)
+    }
+
+    #[test]
+    fn skipping_first_run_closes_the_wizard_and_starts_the_reader() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = lt_settings::neeview::apply::ProfileTarget::single(directory.path());
+        assert!(target.needs_first_run_import());
+        let started = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ready = started.clone();
+        let app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            start_import_wizard(target.clone(), move |_| ready.set(true), cx).unwrap();
+            cx.windows()
+                .into_iter()
+                .next()
+                .unwrap()
+                .downcast::<ImportWizardView>()
+                .unwrap()
+        });
+        app.run_until_parked();
+        assert!(!started.get());
+        app.update(|cx| window.update(cx, |wizard, _, cx| wizard.skip(cx)).unwrap());
+        app.run_until_parked();
+        assert!(started.get());
+        assert!(!target.needs_first_run_import());
+        assert!(app.update(|cx| cx.windows().is_empty()));
     }
 
     #[test]
@@ -2145,6 +2285,102 @@ mod tests {
             let outcome = single_instance(&launch, &args, &request, true, directory.path());
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert!(matches!(outcome, Some(None)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_routing_tests {
+    use super::*;
+    use lt_platform::profile::Os;
+
+    #[test]
+    fn only_independent_dual_overrides_are_standalone() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            os: Os::Linux,
+            home: None,
+            xdg_config_home: Some(dir.path().join("config")),
+            xdg_data_home: Some(dir.path().join("data")),
+            app_data: None,
+            executable_directory: Some(dir.path().join("program")),
+        };
+        let native = Profile::resolve(ProfileMode::Native, &environment).unwrap();
+        let settings = dir.path().join("session/settings.toml");
+        let library = dir.path().join("session/library.sqlite");
+        let beside_live_keymap = native.settings_path().with_file_name("session.toml");
+        let select = |flags: &[&str], settings: Option<&Path>, library: Option<&Path>| {
+            let mut args = vec![OsString::from("lt-app"), OsString::from("--blank")];
+            args.extend(flags.iter().map(OsString::from));
+            for (flag, path) in [("--settings", settings), ("--library", library)] {
+                if let Some(path) = path {
+                    args.extend([OsString::from(flag), path.as_os_str().to_owned()]);
+                }
+            }
+            selected_profile_in(
+                &arguments().try_get_matches_from(args).unwrap(),
+                &environment,
+            )
+            .unwrap()
+        };
+        assert_eq!(select(&[], Some(&settings), Some(&library)), None);
+        assert_eq!(
+            select(&["--portable"], Some(&settings), Some(&library)),
+            None
+        );
+        for (settings, library) in [
+            (None, None),
+            (Some(settings.as_path()), None),
+            (None, Some(library.as_path())),
+            (Some(beside_live_keymap.as_path()), Some(library.as_path())),
+            (
+                Some(settings.as_path()),
+                Some(native.library_path().as_path()),
+            ),
+        ] {
+            assert_eq!(select(&[], settings, library), Some(native.clone()));
+        }
+        assert_eq!(
+            select(&["--import-wizard"], None, None),
+            Some(native.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target = import::profile_target(&native);
+            let _lock = import::session_lock(&target).unwrap();
+            let linked_config = dir.path().join("linked-config");
+            symlink(&target.config_dir, &linked_config).unwrap();
+            let via_link = linked_config.join("session.toml");
+            assert_eq!(
+                select(&[], Some(&via_link), Some(&library)),
+                Some(native.clone())
+            );
+            assert!(import::session_lock(&target).is_err());
+
+            let data_parent = target.data_dir.parent().unwrap();
+            std::fs::create_dir_all(data_parent).unwrap();
+            let linked_data = dir.path().join("linked-data");
+            symlink(data_parent, &linked_data).unwrap();
+            let via_uncreated_dir = linked_data
+                .join(target.data_dir.file_name().unwrap())
+                .join(target.library_path().file_name().unwrap());
+            assert!(!target.data_dir.exists());
+            assert_eq!(
+                select(&[], Some(&settings), Some(&via_uncreated_dir)),
+                Some(native.clone())
+            );
+
+            std::fs::create_dir_all(&target.data_dir).unwrap();
+            std::fs::write(target.library_path(), []).unwrap();
+            let linked_library = dir.path().join("linked-library.sqlite");
+            std::fs::hard_link(target.library_path(), &linked_library).unwrap();
+            assert_eq!(
+                select(&[], Some(&settings), Some(&linked_library)),
+                Some(native)
+            );
         }
     }
 }
