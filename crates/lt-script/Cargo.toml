@@ -5,5 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+lt-command = { version = "0.1.0", path = "../lt-command" }
+lt-core.workspace = true
+# Interpreted Luau only (RFC 0009): no `luau-jit`, so every loop reaches the
+# interrupt, and no `send`, so a VM stays on the thread that runs its script.
+mlua = { version = "0.12.3", features = ["luau"] }
+sha2 = "0.11.1"
+thiserror = "2"
+
 [lints]
 workspace = true

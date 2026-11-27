@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+use super::video::{BitmapCue, ColourOutput, ColourTarget, MediaDetails};
 use crate::types::ProviderError;
+use crate::wire::Confinement;
 
 /// Which media library a worker drives. The host picks it at start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -157,7 +159,11 @@ pub enum StreamHost {
         /// How the first frame is chosen.
         mode: SeekMode,
     },
-    /// Playback speed times 1000, in `500..=2000`.
+    /// Playback speed times 1000, in
+    /// [`MIN_RATE_MILLI`](super::MIN_RATE_MILLI)`..=`[`MAX_RATE_MILLI`](super::MAX_RATE_MILLI).
+    /// Audio decoded from the next restart on is time-stretched to it with
+    /// its pitch kept; the host restarts at the current position so no PCM
+    /// at the old rate stays queued.
     SetRate {
         /// 1000 is normal speed.
         milli: u32,
@@ -181,6 +187,17 @@ pub enum StreamHost {
     },
     /// Requests a [`StreamWorker::Stats`] reply.
     StatsRequest,
+    /// Asks the worker to confine itself before it reads any media. Allowed
+    /// only directly after `HelloAck`; answered with
+    /// [`StreamWorker::Confined`].
+    Confine,
+    /// Asks for [`MediaDetails`] after a successful `Open`; answered with
+    /// [`StreamWorker::Described`].
+    Describe,
+    /// Chooses what the BGRA pixels mean, after `Open` and before `Bind`;
+    /// answered with [`StreamWorker::ColourSet`]. Without it a worker
+    /// produces [`ColourTarget::default`].
+    Colour(ColourTarget),
 }
 
 /// The arena the worker may write, as `Bind` was answered.
@@ -290,6 +307,15 @@ pub enum StreamWorker {
         /// The generation allowed to advance without PCM.
         generation: u32,
     },
+    /// Reply to `Confine`: the mechanisms in force. A backend that loads
+    /// plugins from disk cannot be confined and reports none.
+    Confined(Confinement),
+    /// Reply to `Describe`.
+    Described(Result<MediaDetails, ProviderError>),
+    /// Reply to `Colour`.
+    ColourSet(Result<ColourOutput, ProviderError>),
+    /// A bitmap subtitle event.
+    BitmapSubtitle(BitmapCue),
 }
 
 #[cfg(test)]
@@ -360,6 +386,72 @@ mod tests {
             media_us: 77,
         });
         round_trip(&StreamWorker::AudioEnded { generation: 5 });
+    }
+
+    #[test]
+    fn revision_four_messages_round_trip() {
+        use crate::stream::{
+            BitmapRect, ColourInfo, HdrMetadata, Orientation, SubtitleDetails, SubtitleForm,
+            ToneMap, VideoDetails,
+        };
+        round_trip(&StreamHost::Confine);
+        round_trip(&StreamHost::Describe);
+        round_trip(&StreamHost::Colour(ColourTarget::Source));
+        round_trip(&StreamHost::Colour(ColourTarget::Srgb(ToneMap::Hable)));
+        round_trip(&StreamWorker::Confined(Confinement {
+            no_new_privs: true,
+            landlock_abi: 6,
+            seccomp: true,
+        }));
+        round_trip(&StreamWorker::Described(Ok(MediaDetails {
+            video: Some(VideoDetails {
+                track: 0,
+                coded_width: 1920,
+                coded_height: 1080,
+                sample_aspect: (1, 1),
+                orientation: Orientation {
+                    quarter_turns: 1,
+                    mirrored: false,
+                },
+                display_width: 1080,
+                display_height: 1920,
+                colour: ColourInfo {
+                    primaries: 9,
+                    transfer: 16,
+                    matrix: 9,
+                    full_range: false,
+                },
+                hdr: Some(HdrMetadata {
+                    mastering_max_nits: Some(1000),
+                    mastering_min: Some(50),
+                    max_cll: Some(800),
+                    max_fall: None,
+                }),
+            }),
+            subtitles: vec![SubtitleDetails {
+                track: 3,
+                form: SubtitleForm::Bitmap,
+            }],
+        })));
+        round_trip(&StreamWorker::Described(Err(ProviderError::SessionExpired)));
+        round_trip(&StreamWorker::ColourSet(Ok(ColourOutput {
+            colour: ColourInfo::SRGB,
+            tone_map: Some(ToneMap::Bt2390),
+        })));
+        round_trip(&StreamWorker::BitmapSubtitle(BitmapCue {
+            generation: 2,
+            start_us: 1_000_000,
+            end_us: i64::MAX,
+            canvas_width: 720,
+            canvas_height: 480,
+            rects: vec![BitmapRect {
+                x: 10,
+                y: 400,
+                width: 2,
+                height: 1,
+                bgra: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            }],
+        }));
     }
 
     #[test]

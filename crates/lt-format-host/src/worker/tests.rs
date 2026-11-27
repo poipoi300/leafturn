@@ -196,6 +196,10 @@ fn the_default_spec_follows_the_plan() {
     let spec = WorkerSpec::new("worker".into());
     assert_eq!(spec.backoff, [100, 400, 1600].map(Duration::from_millis));
     assert!(spec.confine);
+    assert!(
+        !spec.large_sources,
+        "a worker stages large sources unless trusted not to"
+    );
 }
 
 #[test]

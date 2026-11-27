@@ -102,12 +102,24 @@ out whatever case wrote it. Any other text, a short or long hex string, or an
 alpha channel fails validation, and so does an intensity outside 0 to 1 or
 not a number.
 
-`Auto` follows NeeView 46.3: the colour is the top-left pixel of the first
+NeeView 46.3 takes the `Auto` colour from the top-left pixel of the first
 pixels decoded for the first page of the frame on screen
 (`MainViewViewModel.SelectedPage`, `PictureInfo.SetPixelInfo`,
-`BitmapSourceExtension.GetOneColor`), made opaque, and later decodes of that
-page never replace it. Leafturn then moves `AutoIntensity` of the way from the
-theme's canvas towards that colour. While the toolbar, the page list or the
+`BitmapSourceExtension.GetOneColor`), made opaque. One corner pixel is
+fragile on scans, so Leafturn reads a band just inside the outer edge of the
+frame instead, from the coarsest pyramid level of the first pixels each page
+arrives with. A single page gives all four sides. A facing pair gives the
+sides away from the spine, in the order the pages are shown, and a divided
+page leaves out its cut. The band skips the two outermost rings of a crop
+nine or more coarse-level pixels across, one ring of a crop five to eight
+across and none of a smaller one, so a thin scanner or crop edge does not
+decide the colour. Each pixel weighs by its alpha, and when any pixel is at
+least half opaque, fainter ones count for nothing. The colours fall into a
+histogram of 16 levels per channel. The colour is the per-channel weighted
+median of the densest neighbourhood of bins, and ties go to the first bin.
+A frame whose border is wholly transparent keeps the theme's canvas. As in
+NeeView, later decodes never replace the colour. Leafturn then moves `AutoIntensity` of the
+way from the theme's canvas towards that colour. While the toolbar, the page list or the
 loading icon drawn on the canvas would fall below their WCAG minimums (4.5:1
 for text, 3:1 for indicators), it pulls the colour back along the same line to
 the furthest one that keeps them. The colour reaches the screen once the page

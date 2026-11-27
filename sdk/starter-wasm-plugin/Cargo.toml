@@ -1,0 +1,18 @@
+[package]
+name = "starter-wasm-plugin"
+version = "0.1.0"
+edition = "2024"
+# wit-bindgen's dependencies and slice::as_chunks need 1.88.
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "A Leafturn format plugin for binary PGM and PPM images, as a starting point"
+
+# A plugin is its own project, not part of Leafturn's workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.63.0", default-features = false, features = ["bitflags", "macros", "realloc", "std"] }

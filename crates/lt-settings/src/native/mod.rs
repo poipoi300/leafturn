@@ -159,6 +159,26 @@ impl Default for NativeSettings {
 }
 
 impl NativeSettings {
+    /// Reads a `settings.toml` document the way [`SettingsFile::load`] reads
+    /// each file it opens, without touching the file system.
+    ///
+    /// # Errors
+    ///
+    /// Returns the syntax, schema version or validation failure.
+    pub fn from_toml(text: &str) -> Result<Self, DecodeError> {
+        schema::decode(text)
+    }
+
+    /// The sparse, versioned document [`SettingsFile::save`] writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the value that could not be read back, or the serializer's
+    /// failure.
+    pub fn to_toml(&self) -> Result<String, EncodeError> {
+        schema::encode(self)
+    }
+
     /// Resolves settings for a normal book open before ordering and layout.
     ///
     /// Supply the settings remembered for the target book, if any. A book

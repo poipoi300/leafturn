@@ -1,6 +1,9 @@
 use std::fs;
 
-use crate::store::Catalog;
+use crate::{
+    library::Timestamp,
+    store::{BookmarkEntry, BookmarkNodeKind, Catalog},
+};
 
 use super::*;
 
@@ -10,13 +13,30 @@ fn version(connection: &Connection) -> i32 {
         .unwrap()
 }
 
+/// A library exactly as a build that knew only the first `steps` migrations
+/// left it.
+fn library_at(path: &Path, steps: usize) -> Connection {
+    let mut connection = Connection::open(path).unwrap();
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .unwrap();
+    migrate(path, &mut connection, &MIGRATIONS[..steps]).unwrap();
+    assert_eq!(version(&connection), i32::try_from(steps).unwrap());
+    connection
+}
+
+#[test]
+fn the_schema_version_counts_the_migrations() {
+    assert_eq!(MIGRATIONS.len(), usize::try_from(SCHEMA_VERSION).unwrap());
+}
+
 #[test]
 fn migration_versions_and_backup_remain_consistent_after_rollback() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("library.sqlite");
     let mut catalog = Catalog::open(&path).unwrap();
     let connection = &mut catalog.connection;
-    assert_eq!(version(connection), 2);
+    assert_eq!(version(connection), SCHEMA_VERSION);
     connection
         .execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -25,21 +45,25 @@ fn migration_versions_and_backup_remain_consistent_after_rollback() {
         )
         .unwrap();
 
-    let migrations = [
-        MIGRATIONS[0],
-        MIGRATIONS[1],
+    let mut migrations = MIGRATIONS.to_vec();
+    migrations.extend([
         "CREATE TABLE new_data (id INTEGER);",
         "CREATE TABLE new_data (id TEXT);",
-    ];
+    ]);
     assert!(migrate(&path, connection, &migrations).is_err());
-    assert_eq!(version(connection), 2);
+    assert_eq!(version(connection), SCHEMA_VERSION);
     assert!(connection.prepare("SELECT * FROM new_data").is_err());
 
-    migrate(&path, connection, &migrations[..3]).unwrap();
-    assert_eq!(version(connection), 3);
+    migrate(&path, connection, &migrations[..=MIGRATIONS.len()]).unwrap();
+    assert_eq!(version(connection), SCHEMA_VERSION + 1);
     assert!(connection.prepare("SELECT * FROM new_data").is_ok());
-    let backup = Catalog::open(&directory.path().join("library.sqlite.v2.previous")).unwrap();
-    assert_eq!(version(&backup.connection), 2);
+    let backup = Catalog::open(
+        &directory
+            .path()
+            .join(format!("library.sqlite.v{SCHEMA_VERSION}.previous")),
+    )
+    .unwrap();
+    assert_eq!(version(&backup.connection), SCHEMA_VERSION);
     let resolution: String = backup
         .connection
         .query_row("SELECT resolution FROM book", [], |row| row.get(0))
@@ -48,33 +72,94 @@ fn migration_versions_and_backup_remain_consistent_after_rollback() {
 }
 
 #[test]
-fn a_version_one_library_gains_bookmarks_and_keeps_its_books() {
+fn a_version_one_library_gains_the_library_tables_and_keeps_its_books() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("library.sqlite");
-    // What the first release wrote: a book in history and no bookmark table.
-    let mut first = Catalog::open(&path).unwrap();
+    let first = library_at(&path, 1);
     first
-        .write(|writer| {
-            let id = writer.native_book(Path::new("/books/a"))?;
-            writer.set_history(id, Some(crate::library::Timestamp(7)))
-        })
-        .unwrap();
-    first
-        .connection
-        .execute_batch("DROP TABLE bookmark; PRAGMA user_version = 1;")
+        .execute_batch(
+            "INSERT INTO book (id, resolution) VALUES (1, 'unresolved');
+             INSERT INTO history (book_id, last_access) VALUES (1, 7);",
+        )
         .unwrap();
     drop(first);
 
     let mut catalog = Catalog::open(&path).unwrap();
-    assert_eq!(version(&catalog.connection), 2);
-    let id = catalog.find_native(Path::new("/books/a")).unwrap().unwrap();
+    assert_eq!(version(&catalog.connection), SCHEMA_VERSION);
+    let previous = Connection::open(directory.path().join("library.sqlite.v1.previous")).unwrap();
+    assert_eq!(version(&previous), 1);
     assert_eq!(catalog.history().unwrap().len(), 1);
+    let id = catalog.history().unwrap()[0].book;
     assert!(!catalog.is_bookmarked(id).unwrap());
     catalog
-        .write(|writer| writer.set_bookmark(id, Some(crate::library::Timestamp(9))))
+        .write(|writer| writer.set_bookmark(id, Some(Timestamp(9))))
         .unwrap();
     assert!(catalog.is_bookmarked(id).unwrap());
-    assert!(directory.path().join("library.sqlite.v1.previous").exists());
+    assert_eq!(catalog.bookmark_places(id).unwrap().len(), 1);
+}
+
+#[test]
+fn version_two_bookmarks_become_root_places_in_the_order_they_were_made() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite");
+    let second = library_at(&path, 2);
+    second
+        .execute_batch(
+            "INSERT INTO book (id, resolution) VALUES (1, 'unresolved'), (2, 'unresolved'),
+                 (3, 'unresolved');
+             INSERT INTO bookmark (book_id, created_at) VALUES (1, 30), (2, 10), (3, 10);",
+        )
+        .unwrap();
+    drop(second);
+
+    let catalog = Catalog::open(&path).unwrap();
+    let places: Vec<_> = catalog
+        .bookmark_children(None)
+        .unwrap()
+        .into_iter()
+        .map(|node| match node.kind {
+            BookmarkNodeKind::Book {
+                book, entry_time, ..
+            } => (node.position, book.get(), entry_time),
+            BookmarkNodeKind::Folder { .. } => panic!("no folders before version 3"),
+        })
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (0, 2, Some(Timestamp(10))),
+            (1, 3, Some(Timestamp(10))),
+            (2, 1, Some(Timestamp(30)))
+        ]
+    );
+    let bookmarks: Vec<_> = catalog
+        .bookmarks()
+        .unwrap()
+        .into_iter()
+        .map(|BookmarkEntry { book, created_at }| (book.get(), created_at))
+        .collect();
+    assert_eq!(
+        bookmarks,
+        [(1, Timestamp(30)), (2, Timestamp(10)), (3, Timestamp(10))],
+        "the membership list keeps its version 2 order"
+    );
+    let previous = Connection::open(directory.path().join("library.sqlite.v2.previous")).unwrap();
+    assert_eq!(version(&previous), 2);
+}
+
+#[test]
+fn reopening_a_current_library_migrates_nothing_and_writes_no_backup() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite");
+    drop(Catalog::open(&path).unwrap());
+    let created = fs::read(&path).unwrap();
+    drop(Catalog::open(&path).unwrap());
+    assert_eq!(fs::read(&path).unwrap(), created);
+    let names: Vec<_> = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["library.sqlite"]);
 }
 
 #[test]

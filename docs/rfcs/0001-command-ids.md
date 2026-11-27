@@ -265,6 +265,14 @@ answered, so the library has the position when the wait ends. It then writes
 the reading memory to the library and quits. The quit hook
 that flushes the library stays, for a window closed by its title bar.
 
+[#151](https://github.com/poipoi300/leafturn/issues/151) gates `page.divide.toggle`
+and `page.wide.toggle` on the active page mode, matching NeeView's
+`CanPageModeSubSetting(SinglePage)` and `CanPageSizeSubSetting(2)`. Both keep
+their IDs and toggle parameters, and gain `Availability::PageMode(PageMode)`,
+reporting `DisabledReason::RequiresSinglePage` when divide is queried outside
+single-page mode and `DisabledReason::RequiresFacingPages` when wide-page
+pairing is queried outside facing mode.
+
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
 | `book.open` | `LoadAs` |

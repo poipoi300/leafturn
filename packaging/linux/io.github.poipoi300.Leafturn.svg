@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Leafturn</title>
+  <rect x="8" y="12" width="112" height="104" rx="18" fill="#24433a"/>
+  <path d="M24 34c14-6 26-6 38 2v66c-12-8-24-8-38-2z" fill="#f3efe4"/>
+  <path d="M104 34c-14-6-26-6-38 2v66c12-8 24-8 38-2z" fill="#e4dcc8"/>
+  <path d="M66 36c10-14 26-20 40-18-2 16-12 30-28 34-5 1-9 0-12-2z" fill="#7fbf6a"/>
+  <path d="M68 50c8-8 18-14 30-24" fill="none" stroke="#24433a" stroke-width="3" stroke-linecap="round"/>
+</svg>

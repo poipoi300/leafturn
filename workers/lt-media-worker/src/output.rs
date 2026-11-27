@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{
-    FrameArena, FrameLayout, FrameMeta, PcmWriter, RingFull, StreamStats, StreamWorker,
+    BitmapCue, FrameArena, FrameLayout, FrameMeta, PcmWriter, RingFull, StreamStats, StreamWorker,
 };
 use lt_format_api::transport::Channel;
 
@@ -431,6 +431,14 @@ impl Output {
         self.audio_clock_event(generation, StreamWorker::AudioGap { generation });
     }
 
+    /// Sends a bitmap subtitle cue, unless its generation is stale.
+    pub fn bitmap_subtitle(&self, cue: BitmapCue) {
+        let generation = cue.generation;
+        self.audio_clock_event(generation, StreamWorker::BitmapSubtitle(cue));
+    }
+
+    /// Sends `event` of `generation` once the stream is open, unless the
+    /// generation is stale by then.
     fn audio_clock_event(&self, generation: u32, event: StreamWorker) {
         if !self.wait_open() {
             return;

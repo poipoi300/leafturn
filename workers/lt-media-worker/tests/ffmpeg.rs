@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{AUDIO, Under, clip, counter, play_for, plays_tone, present};
+use common::{AUDIO, Under, clip, counter, ffmpeg, play_for, plays_tone, present};
 use lt_format_api::ProviderError;
 use lt_format_api::stream::{BackendKind, ClockMaster, SeekMode, StreamCaps, pattern};
 use lt_format_host::stream::{MediaSession, StreamSource};
@@ -19,19 +19,6 @@ const UNDER: Under = Under {
     kind: BackendKind::Ffmpeg,
     master: ClockMaster::Host,
 };
-
-/// Runs `ffmpeg` to make a clip the fixtures crate cannot.
-fn ffmpeg(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
-    let out = dir.join(name);
-    let status = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(args)
-        .arg(&out)
-        .status()
-        .expect("ffmpeg must be installed to run the media suite");
-    assert!(status.success(), "ffmpeg {args:?}");
-    out
-}
 
 /// A picture-only clip whose keyframes are exactly `gop` frames apart: the
 /// fixture clips let the encoder add one at every flash.
@@ -154,10 +141,6 @@ fn unsupported_requests_end_the_stream_with_a_typed_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = clip(dir.path(), Container::Mkv, |clip| clip.seconds = 4);
     let (session, _) = UNDER.start_file(&path, 640, 360, true);
-    session.set_rate(1500).unwrap();
-    assert_eq!(wait_for_error(&session), ProviderError::Unsupported);
-
-    let (session, _) = UNDER.start_file(&path, 640, 360, true);
     session
         .select_track(lt_format_api::stream::TrackKind::Audio, Some(77))
         .unwrap();
@@ -264,6 +247,7 @@ fn video_crosses_gaps_and_resumes_pcm_when_audio_duration_is_unknown() {
         ],
     );
     let probe = Command::new("ffprobe")
+        .env_remove("LD_LIBRARY_PATH")
         .args([
             "-v",
             "error",

@@ -1,5 +1,11 @@
 //! The audio decoder thread: packets in, interleaved `s16` chunks of at most
 //! 20 ms in the host's PCM ring out.
+//!
+//! At a playback rate other than 1× the resampled PCM goes through a
+//! pitch-preserving time stretch ([`Tempo`]) after exact-seek trimming, and
+//! each chunk is labelled with the media time it starts at: a chunk of `n`
+//! frames then covers `n * rate / sample_rate` seconds of media. The rate
+//! changes only at a restart, so every chunk of a generation shares it.
 
 use ffmpeg_next::codec::decoder;
 use ffmpeg_next::{Error as FfError, Rational, codec, frame};
@@ -7,6 +13,7 @@ use lt_format_api::ProviderError;
 use lt_format_api::stream::AudioFormat;
 
 use super::convert::Resampler;
+use super::tempo::Tempo;
 use super::units::{chunk_frames, frame_time_us, frames_before, to_us};
 use super::{Flush, Item, Shared, Track};
 
@@ -41,6 +48,17 @@ struct Opened {
     time_base: (i32, i32),
 }
 
+/// The time stretch in force and where its output starts in media time.
+struct Stretch {
+    tempo: Tempo,
+    /// Rate times 1000.
+    milli: u32,
+    /// Media time of the first sample pushed, once one was.
+    origin_us: Option<i64>,
+    /// Stretched sample frames written since the origin.
+    emitted: u64,
+}
+
 struct Pipeline {
     format: AudioFormat,
     start_us: i64,
@@ -50,6 +68,10 @@ struct Pipeline {
     epoch: Epoch,
     run: Option<Run>,
     pcm: Vec<u8>,
+    /// Rate times 1000 for this epoch.
+    milli: u32,
+    stretch: Option<Stretch>,
+    stretched: Vec<u8>,
 }
 
 pub(super) fn run(shared: &Shared, format: AudioFormat, start_us: i64) {
@@ -67,6 +89,9 @@ pub(super) fn run(shared: &Shared, format: AudioFormat, start_us: i64) {
         },
         run: None,
         pcm: Vec::new(),
+        milli: 1000,
+        stretch: None,
+        stretched: Vec::new(),
     };
     while let Some(item) = shared.audio.pop() {
         if shared.stopping() {
@@ -106,6 +131,11 @@ impl Pipeline {
         self.run = None;
         // The resampler's tail belongs to the old position.
         self.resampler = None;
+        self.milli = shared.rate_milli();
+        if let Err(error) = self.restretch() {
+            shared.output.fail(error);
+            return Flow::Stop;
+        }
         match &flush.track {
             None => self.track = None,
             Some(track) => match &mut self.track {
@@ -161,6 +191,9 @@ impl Pipeline {
                     return Flow::Stop;
                 }
             }
+            if self.finish_stretch(shared) == Flow::Stop {
+                return Flow::Stop;
+            }
         }
         // Everything this generation holds has been written; the host must
         // not wait for PCM that cannot come, as after a seek past the end.
@@ -206,7 +239,7 @@ impl Pipeline {
             .decoded
             .timestamp()
             .and_then(|ts| to_us(ts, track.time_base.0, track.time_base.1))
-            .map(|us| us - self.start_us);
+            .map(|us| us.saturating_sub(self.start_us));
         let rate = self.format.sample_rate;
         // Where the previous output ended, or the frame's own time at the
         // start of a run.
@@ -214,16 +247,16 @@ impl Pipeline {
             .run
             .as_ref()
             .map(|run| frame_time_us(run.start_us, run.produced, rate));
-        let continues = match (pts_us, expected) {
-            (Some(pts), Some(expected)) => (pts - expected).abs() <= DISCONTINUITY_US,
-            (None, Some(_)) => true,
-            (_, None) => false,
-        };
-        if !continues {
+        if !continues(pts_us, expected) {
             self.run = Some(Run {
                 start_us: pts_us.unwrap_or(self.epoch.target_us),
                 produced: 0,
             });
+            // A stretch carries samples of the old run in its window.
+            if let Err(error) = self.restretch() {
+                shared.output.fail(error);
+                return Flow::Stop;
+            }
         }
         // SAFETY: `raw` is the frame the decoder just filled, and an
         // existing resampler is only reused for frames it fits.
@@ -250,8 +283,23 @@ impl Pipeline {
         self.emit(shared)
     }
 
+    /// Builds the time stretch for the epoch's rate, dropping any old one.
+    fn restretch(&mut self) -> Result<(), ProviderError> {
+        self.stretch =
+            Tempo::new(self.format.sample_rate, self.format.channels, self.milli)?.map(|tempo| {
+                Stretch {
+                    tempo,
+                    milli: self.milli,
+                    origin_us: None,
+                    emitted: 0,
+                }
+            });
+        Ok(())
+    }
+
     /// Writes `self.pcm` to the ring in chunks, after dropping what falls
-    /// before the target of an exact seek.
+    /// before the target of an exact seek, through the time stretch when the
+    /// rate is not 1×.
     fn emit(&mut self, shared: &Shared) -> Flow {
         let Some(run) = &mut self.run else {
             return Flow::Continue;
@@ -270,26 +318,158 @@ impl Pipeline {
                 self.epoch.trimming = false;
             }
         }
+        let first_us = frame_time_us(
+            run.start_us,
+            run.produced.saturating_add(offset as u64),
+            rate,
+        );
+        run.produced = run.produced.saturating_add(total as u64);
+        if offset >= total {
+            return Flow::Continue;
+        }
+        let pcm = std::mem::take(&mut self.pcm);
+        let kept = &pcm[offset * per_frame..total * per_frame];
+        let flow = match &mut self.stretch {
+            None => self.write(shared, kept, first_us, 1000),
+            Some(stretch) => {
+                let origin = *stretch.origin_us.get_or_insert(first_us);
+                let mut stretched = std::mem::take(&mut self.stretched);
+                stretched.clear();
+                let pushed = stretch.tempo.push(kept, &mut stretched);
+                let flow = match pushed {
+                    Ok(()) => self.write_stretched(shared, &stretched, origin),
+                    Err(error) => {
+                        shared.output.fail(error);
+                        Flow::Stop
+                    }
+                };
+                self.stretched = stretched;
+                flow
+            }
+        };
+        self.pcm = pcm;
+        flow
+    }
+
+    /// Ends the stretch at the end of the stream and writes its tail.
+    fn finish_stretch(&mut self, shared: &Shared) -> Flow {
+        let Some(stretch) = &mut self.stretch else {
+            return Flow::Continue;
+        };
+        let Some(origin) = stretch.origin_us else {
+            return Flow::Continue;
+        };
+        let mut stretched = std::mem::take(&mut self.stretched);
+        stretched.clear();
+        let flow = match stretch.tempo.finish(&mut stretched) {
+            Ok(()) => self.write_stretched(shared, &stretched, origin),
+            Err(error) => {
+                shared.output.fail(error);
+                Flow::Stop
+            }
+        };
+        self.stretched = stretched;
+        flow
+    }
+
+    /// Writes stretched PCM that continues the stretch's output.
+    fn write_stretched(&mut self, shared: &Shared, pcm: &[u8], origin_us: i64) -> Flow {
+        let Some(stretch) = &self.stretch else {
+            return Flow::Continue;
+        };
+        let milli = stretch.milli;
+        let start_us = origin_us.saturating_add(media_span_us(
+            stretch.emitted,
+            self.format.sample_rate,
+            milli,
+        ));
+        let frames = (pcm.len() / (usize::from(self.format.channels) * 2)) as u64;
+        let flow = self.write(shared, pcm, start_us, milli);
+        if let Some(stretch) = &mut self.stretch {
+            stretch.emitted += frames;
+        }
+        flow
+    }
+
+    /// Writes `pcm` to the ring in chunks of at most 20 ms; the first sample
+    /// plays media time `start_us`, and each sample frame covers
+    /// `milli / 1000` of a sample period of media.
+    fn write(&self, shared: &Shared, pcm: &[u8], start_us: i64, milli: u32) -> Flow {
+        let rate = self.format.sample_rate;
+        let per_frame = usize::from(self.format.channels) * 2;
+        let total = pcm.len() / per_frame;
         let generation = self.epoch.generation;
         let chunk = chunk_frames(rate);
-        let mut at_end = Flow::Continue;
+        let mut offset = 0;
         while offset < total {
             let frames = chunk.min(total - offset);
-            let pts_us = frame_time_us(run.start_us, run.produced + offset as u64, rate);
-            let bytes = &self.pcm[offset * per_frame..(offset + frames) * per_frame];
+            let pts_us = start_us.saturating_add(media_span_us(offset as u64, rate, milli));
+            let bytes = &pcm[offset * per_frame..(offset + frames) * per_frame];
             if shared
                 .output
                 .write_audio(generation, pts_us, bytes)
                 .is_err()
             {
-                if shared.stopping() {
-                    at_end = Flow::Stop;
-                }
-                break;
+                return if shared.stopping() {
+                    Flow::Stop
+                } else {
+                    Flow::Continue
+                };
             }
             offset += frames;
         }
-        run.produced += total as u64;
-        at_end
+        Flow::Continue
+    }
+}
+
+/// Media time covered by `frames` sample frames at `rate` Hz played at
+/// `milli` thousandths of normal speed.
+fn media_span_us(frames: u64, rate: u32, milli: u32) -> i64 {
+    let span =
+        u128::from(frames) * 1_000_000 * u128::from(milli) / (u128::from(rate.max(1)) * 1000);
+    i64::try_from(span).unwrap_or(i64::MAX)
+}
+
+/// Whether a frame at `pts_us` carries on the run that should be at
+/// `expected_us`: within [`DISCONTINUITY_US`] of it, or without a time of
+/// its own. Never overflows, whatever the timestamps.
+fn continues(pts_us: Option<i64>, expected_us: Option<i64>) -> bool {
+    match (pts_us, expected_us) {
+        (Some(pts), Some(expected)) => pts.abs_diff(expected) <= DISCONTINUITY_US.unsigned_abs(),
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_continue_within_the_gap_and_never_overflow() {
+        assert!(continues(
+            Some(1_000_000),
+            Some(1_000_000 + DISCONTINUITY_US)
+        ));
+        assert!(!continues(
+            Some(1_000_000),
+            Some(1_000_001 + DISCONTINUITY_US)
+        ));
+        assert!(continues(None, Some(5)));
+        assert!(!continues(Some(5), None) && !continues(None, None));
+        assert!(!continues(Some(i64::MIN), Some(i64::MAX)));
+        assert!(!continues(Some(i64::MAX), Some(i64::MIN)));
+        assert!(continues(Some(i64::MAX), Some(i64::MAX)));
+        assert!(continues(Some(i64::MIN), Some(i64::MIN + DISCONTINUITY_US)));
+    }
+
+    #[test]
+    fn stretched_frames_cover_media_in_proportion_to_the_rate() {
+        assert_eq!(media_span_us(48_000, 48_000, 1000), 1_000_000);
+        assert_eq!(media_span_us(48_000, 48_000, 2000), 2_000_000);
+        assert_eq!(media_span_us(960, 48_000, 250), 5_000);
+        assert_eq!(media_span_us(0, 48_000, 4000), 0);
+        assert_eq!(media_span_us(1, 0, 1000), 1_000_000);
+        assert_eq!(media_span_us(u64::MAX, 1, 4000), i64::MAX);
     }
 }
