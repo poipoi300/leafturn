@@ -10,7 +10,7 @@ image = { workspace = true, features = ["png"] }
 flate2 = "1.1.11"
 lt-catalog = { version = "0.1.0", path = "../crates/lt-catalog" }
 lt-format-api = { version = "0.1.0", path = "../crates/lt-format-api" }
-lt-format-host = { version = "0.1.0", path = "../crates/lt-format-host", default-features = false }
+lt-format-host = { version = "0.1.0", path = "../crates/lt-format-host" }
 lt-image = { version = "0.1.0", path = "../providers/lt-image" }
 lt-platform = { version = "0.1.0", path = "../crates/lt-platform" }
 lt-png = { version = "0.1.0", path = "../providers/lt-png" }
@@ -24,8 +24,10 @@ sha2 = "0.11.1"
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 thiserror = "2.0.18"
 toml = "1.1.2"
+wit-component = "0.263.0"
 
 [dev-dependencies]
+conformance = { path = "../providers/conformance", version = "0.1.0" }
 tempfile = "3"
 
 [lints]

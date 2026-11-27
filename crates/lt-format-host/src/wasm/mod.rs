@@ -301,6 +301,17 @@ impl WasmRuntime {
         })
     }
 
+    /// Compiles `wasm` and checks its imports and exports against the
+    /// `lt:format` world, without instantiating it: none of its code runs.
+    ///
+    /// # Errors
+    ///
+    /// The [`LoadError`] naming what failed.
+    pub fn check(&self, wasm: &[u8]) -> Result<(), LoadError> {
+        let (component, _) = self.compile(wasm)?;
+        check_world(&self.engine, &component)
+    }
+
     fn compile(&self, wasm: &[u8]) -> Result<(Component, bool), LoadError> {
         let failed = |error: wasmtime::Error| LoadError::Compile(error.to_string());
         let Some(dir) = &self.cache_dir else {

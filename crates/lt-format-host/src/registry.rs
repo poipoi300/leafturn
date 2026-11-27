@@ -37,6 +37,18 @@ pub struct Registration {
     pub priority: i32,
 }
 
+/// Which "Open with" choice ranks a candidate, strongest last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Pin {
+    /// No choice names it.
+    #[default]
+    None,
+    /// The user picked it for the source's extension.
+    Extension,
+    /// The user picked it for this book.
+    Book,
+}
+
 /// A provider that claimed the bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -44,8 +56,8 @@ pub struct Candidate {
     pub id: String,
     /// Its verdict.
     pub probe: ProbeResult,
-    /// Whether the user pinned it for this extension.
-    pub pinned: bool,
+    /// The user's choice that names it, which outranks any score.
+    pub pinned: Pin,
     /// User priority.
     pub priority: i32,
     /// How it runs.
@@ -104,6 +116,7 @@ pub struct Registry {
     pub still_policy: crate::still::StillPolicy,
     entries: BTreeMap<String, Registration>,
     pins: BTreeMap<String, String>,
+    book_pin: Option<String>,
     probe_failures: Vec<(String, ProviderError)>,
     pub(crate) zip_names: Option<NamePolicy>,
     pub(crate) zip_medium: Option<crate::source::Medium>,
@@ -158,6 +171,21 @@ impl Registry {
         self.pins.insert(extension.to_ascii_lowercase(), id.into());
     }
 
+    /// Replaces every extension pin with `pins`, as `(extension, id)`.
+    pub fn set_pins<'a>(&mut self, pins: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        self.pins.clear();
+        for (extension, id) in pins {
+            self.pin(extension, id);
+        }
+    }
+
+    /// Pins `id` for every source this registry opens, ahead of the
+    /// extension pin: the user's "Open with" choice for one book. `None`
+    /// clears it.
+    pub fn pin_book(&mut self, id: Option<&str>) {
+        self.book_pin = id.map(str::to_owned);
+    }
+
     /// The registered provider with `id`.
     pub fn provider_mut(&mut self, id: &str) -> Option<&mut Registration> {
         self.entries.get_mut(id)
@@ -194,9 +222,7 @@ impl Registry {
             .and_then(|name| name.rsplit_once('.'))
             .map(|(_, ext)| ext);
         let exclude_still = extension.is_some_and(|ext| self.still_policy.excluded(ext));
-        let pinned = extension
-            .and_then(|ext| self.pins.get(&ext.to_ascii_lowercase()))
-            .cloned();
+        let extension_pin = extension.and_then(|ext| self.pins.get(&ext.to_ascii_lowercase()));
         let mut candidates = Vec::new();
         for (id, registration) in &mut self.entries {
             match registration.provider.probe(head, name_hint) {
@@ -206,7 +232,13 @@ impl Registry {
                     candidates.push(Candidate {
                         id: id.clone(),
                         probe,
-                        pinned: pinned.as_ref() == Some(id),
+                        pinned: if self.book_pin.as_ref() == Some(id) {
+                            Pin::Book
+                        } else if extension_pin == Some(id) {
+                            Pin::Extension
+                        } else {
+                            Pin::None
+                        },
                         priority: registration.priority,
                         executor: registration.executor,
                     })
@@ -422,6 +454,37 @@ mod tests {
             order(&mut registry, Some("noextension")),
             ["org.builtin", "user.plugin"]
         );
+    }
+
+    #[test]
+    fn a_book_pin_comes_first_then_the_extension_pin_then_scores() {
+        let mut registry = Registry::default();
+        for (id, score) in [("org.builtin", 100), ("ext.plugin", 10), ("book.plugin", 5)] {
+            registry
+                .register(fake(id, score, Executor::Wasm, 0))
+                .unwrap();
+        }
+        registry.pin("png", "ext.plugin");
+        registry.pin_book(Some("book.plugin"));
+        // The extension pin still applies when the book's provider does
+        // not open a page.
+        assert_eq!(
+            order(&mut registry, Some("page.PNG")),
+            ["book.plugin", "ext.plugin", "org.builtin"]
+        );
+        assert_eq!(
+            order(&mut registry, None),
+            ["book.plugin", "org.builtin", "ext.plugin"]
+        );
+        registry.pin_book(None);
+        assert_eq!(order(&mut registry, Some("page.png"))[0], "ext.plugin");
+
+        // Replacing the pins drops those not given again.
+        registry.set_pins([("JPG", "ext.plugin")]);
+        assert_eq!(order(&mut registry, Some("page.png"))[0], "org.builtin");
+        assert_eq!(order(&mut registry, Some("page.jpg"))[0], "ext.plugin");
+        registry.set_pins([]);
+        assert_eq!(order(&mut registry, Some("page.jpg"))[0], "org.builtin");
     }
 
     #[test]

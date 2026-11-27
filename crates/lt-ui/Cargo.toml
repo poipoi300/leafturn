@@ -20,6 +20,8 @@ lt-input = { path = "../lt-input", version = "0.1.0" }
 lt-platform = { path = "../lt-platform", version = "0.1.0" }
 lt-theme = { path = "../lt-theme", version = "0.1.0" }
 lt-format-api = { path = "../lt-format-api", version = "0.1.0" }
+# The plugin manager window; plugins run in the host, not here.
+lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false }
 lt-settings = { path = "../lt-settings", version = "0.1.0" }
 lt-raster.workspace = true
 notify = "8.2.2"
@@ -27,7 +29,6 @@ serde_json.workspace = true
 
 # Media workers are Linux-only for now (spike D).
 [target.'cfg(target_os = "linux")'.dependencies]
-lt-format-host = { path = "../lt-format-host", version = "0.1.0", default-features = false }
 rustix = { version = "1.1.6", features = ["time"] }
 
 [dev-dependencies]

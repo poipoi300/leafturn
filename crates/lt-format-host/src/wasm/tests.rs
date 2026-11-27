@@ -134,3 +134,25 @@ fn the_frame_sink_is_unreachable_outside_decode() {
         Err(wit::ProviderError::OutputRejected(_))
     ));
 }
+
+#[test]
+fn checking_a_component_compiles_it_without_running_it() {
+    let runtime = WasmRuntime::new(None).unwrap();
+    // The component would trap on instantiation if anything in it ran.
+    let start_traps = r#"(component
+        (core module $m (func $start unreachable) (start $start))
+        (core instance (instantiate $m)))"#;
+    assert!(matches!(
+        runtime.check(start_traps.as_bytes()),
+        Err(LoadError::MissingExport)
+    ));
+    let wasi = r#"(component (import "wasi:cli/environment@0.2.0" (instance)))"#;
+    assert!(matches!(
+        runtime.check(wasi.as_bytes()),
+        Err(LoadError::ForbiddenImport(name)) if name == "wasi:cli/environment@0.2.0"
+    ));
+    assert!(matches!(
+        runtime.check(b"\0asm garbage"),
+        Err(LoadError::Compile(_))
+    ));
+}
