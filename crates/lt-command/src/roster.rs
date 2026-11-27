@@ -8,6 +8,7 @@ use std::fmt;
 use lt_core::{
     book_setting::{PageMode, PageSortMode, ReadOrder},
     stretch::StretchCycle,
+    strip::StripOrientation,
 };
 
 use crate::{
@@ -169,8 +170,8 @@ const ZOOM_IN: &str = "=,Plus,Shift+=";
 const ZOOM_OUT: &str = "Minus,_,Shift+Minus";
 
 use Availability::{
-    Always, Book, Close, Filmstrip, Fullscreen, Jump, LoupeActive, Pages, Parent, Reload, Sibling,
-    Slider, Turn, Window,
+    Always, Book, Close, Filmstrip, Fullscreen, Jump, Loupe, LoupeActive, Pages, Parent, Reload,
+    Sibling, Slider, SlideshowPause, SlideshowToggle, Turn, Window,
 };
 
 roster! {
@@ -474,14 +475,14 @@ roster! {
         native_shortcut: Some("Ctrl+G,Ctrl+K O");
     BindingInspector => "app.binding-inspector", "Binding inspector", Window, &[],
         native_shortcut: Some("Ctrl+K I");
-    ToggleLoupe => "view.loupe.toggle", "Toggle loupe", Pages, &[
+    ToggleLoupe => "view.loupe.toggle", "Toggle loupe", Loupe, &[
         nv!("ToggleIsLoupe", parameter_type: Some("Toggle")),
     ],
         parameters: TOGGLE,
         checked_state: Checked::Loupe;
-    LoupeOn => "view.loupe.on", "Enable loupe", Pages, &[nv!("LoupeOn")],
+    LoupeOn => "view.loupe.on", "Enable loupe", Loupe, &[nv!("LoupeOn")],
         checked_state: Checked::Loupe;
-    LoupeOff => "view.loupe.off", "Disable loupe", Pages, &[nv!("LoupeOff")];
+    LoupeOff => "view.loupe.off", "Disable loupe", Loupe, &[nv!("LoupeOff")];
     LoupeScaleUp => "view.loupe.zoom.in", "Loupe zoom in", LoupeActive, &[nv!("LoupeScaleUp")];
     LoupeScaleDown => "view.loupe.zoom.out", "Loupe zoom out", LoupeActive, &[nv!("LoupeScaleDown")];
     SceneOrbitLeft => "scene.orbit.left", "Orbit left", Pages, &[];
@@ -495,4 +496,37 @@ roster! {
     SceneZoomIn => "scene.zoom.in", "Zoom scene in", Pages, &[];
     SceneZoomOut => "scene.zoom.out", "Zoom scene out", Pages, &[];
     SceneCameraReset => "scene.camera.reset", "Reset scene camera", Pages, &[];
+    ToggleStripMode => "view.strip.toggle", "Continuous strip mode", Book, &[
+        nv!("ToggleIsPanorama", show_message: true),
+    ],
+        checked_state: Checked::StripMode,
+        osd: OsdPolicy::WhenChromeHidden;
+    ToggleStripOrientation => "view.strip.orientation.toggle", "Toggle strip orientation", Book, &[
+        nv!("TogglePageOrientation", show_message: true),
+    ],
+        osd: OsdPolicy::WhenChromeHidden;
+    SetStripOrientation => "view.strip.orientation.set", "Set strip orientation", Book, &[
+        nv!("SetPageOrientationHorizontal", show_message: true, argument: Some(Argument::StripOrientation(StripOrientation::Horizontal))),
+        nv!("SetPageOrientationVertical", show_message: true, argument: Some(Argument::StripOrientation(StripOrientation::Vertical))),
+    ],
+        parameters: ParameterSchema::Required(ArgumentKind::StripOrientation),
+        checked_state: Checked::StripOrientation,
+        osd: OsdPolicy::WhenChromeHidden;
+    ToggleSpreadShift => "spread.shift", "Shift spread alignment", Book, &[
+        nv!("ToggleIsSupportedSingleFirstPage", show_message: true, parameter_type: Some("Toggle")),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::SpreadShift,
+        osd: OsdPolicy::WhenChromeHidden;
+    ToggleSlideshow => "slideshow.toggle", "Toggle slideshow", SlideshowToggle, &[
+        nv!("ToggleSlideShow", shortcut: "F5", show_message: true, parameter_type: Some("Toggle"), reader_drop: "F5"),
+    ],
+        parameters: TOGGLE,
+        checked_state: Checked::Slideshow,
+        osd: OsdPolicy::Always;
+    PlaySlideshow => "slideshow.play", "Play slideshow", Pages, &[],
+        checked_state: Checked::Slideshow,
+        osd: OsdPolicy::Always;
+    PauseSlideshow => "slideshow.pause", "Pause slideshow", SlideshowPause, &[],
+        osd: OsdPolicy::Always;
 }

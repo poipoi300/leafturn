@@ -103,6 +103,8 @@ impl Unavailable {
                 DisabledReason::AlreadyInFullscreenState => "Already that way",
                 DisabledReason::NoFilmstrip => "The filmstrip is hidden",
                 DisabledReason::LoupeInactive => "Loupe is not active",
+                DisabledReason::LoupeInStrip => "Loupe is unavailable in strip mode",
+                DisabledReason::SlideshowInactive => "Slideshow is paused or stopped",
                 DisabledReason::NoEffectProfile => "No effect profile has that id",
                 DisabledReason::NoSlider => "The page slider is hidden",
                 DisabledReason::RequiresSinglePage => "Only in single-page mode",
@@ -369,15 +371,25 @@ impl ReaderView {
     /// The state the registry decides availability and checkmarks from: what
     /// this reader shows, and what the application adds.
     pub fn command_state(&self, window: &Window, cx: &App) -> ReaderState {
+        let can_turn = |turn| {
+            if self.strip.enabled {
+                self.strip.can_step(turn, self.transforms.book.read_order)
+            } else {
+                self.can_turn(turn, self.turn_unit)
+            }
+        };
         let book = self.frame.map(|(_, count)| BookState {
             settings: self.transforms.book.clone(),
             page_count: count.get(),
-            can_turn_next: self.can_turn(Turn::Next, self.turn_unit),
-            can_turn_previous: self.can_turn(Turn::Previous, self.turn_unit),
+            can_turn_next: can_turn(Turn::Next),
+            can_turn_previous: can_turn(Turn::Previous),
             stretch: self.sizing.selection.mode(),
             flipped_horizontal: self.transforms.manual.flipped(FlipAxis::Horizontal),
             flipped_vertical: self.transforms.manual.flipped(FlipAxis::Vertical),
             loupe_active: self.loupe.is_active(),
+            strip_mode: self.strip.enabled,
+            strip_orientation: self.strip.orientation,
+            slideshow_playing: self.slideshow.is_playing(),
             ..BookState::default()
         });
         let mut state = ReaderState {
@@ -779,7 +791,14 @@ impl ReaderView {
             .and_then(|source| source.argument)
             .and_then(|argument| ask.label(argument));
         let start = match ask {
-            Ask::Page { .. } => self.frame.map(|(frame, _)| (frame.first() + 1).to_string()),
+            Ask::Page { .. } => self.frame.map(|(frame, _)| {
+                let index = if self.strip.enabled {
+                    self.strip_active_page()
+                } else {
+                    frame.first()
+                };
+                (index + 1).to_string()
+            }),
             Ask::Choice(choices) => Some(
                 named
                     .or_else(|| {

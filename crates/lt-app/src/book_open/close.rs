@@ -71,6 +71,111 @@ mod tests {
     }
 
     #[test]
+    fn opening_regression_close_flushes_the_last_position_in_an_unchanged_strip() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite3");
+        let book = directory.path().join("strip");
+        std::fs::create_dir(&book).unwrap();
+        for index in 1..=3 {
+            image::RgbaImage::from_pixel(800, 20, image::Rgba([40, 80, 120, 255]))
+                .save(book.join(format!("{index}.png")))
+                .unwrap();
+        }
+        let args = crate::arguments()
+            .try_get_matches_from(["lt-app".as_ref(), book.as_os_str()])
+            .unwrap();
+        let mut launch = ReaderLaunch::from_args(&args).unwrap();
+        launch.settings.strip.is_panorama = true;
+        launch.settings.strip.orientation = lt_core::strip::StripOrientation::Vertical;
+        launch.settings.strip.gap = 0.0;
+        let hour = Duration::from_secs(3600);
+        launch.library = Library::open_with(
+            &library,
+            JournalConfig {
+                quiet: hour,
+                ceiling: hour,
+                save_history: true,
+            },
+        );
+        let journal = launch.library().unwrap().handle();
+        let mut app = TestAppContext::single();
+        let window = app.update(|cx| {
+            launch.bind_open(cx);
+            crate::open_window(book.clone(), launch.clone(), cx).unwrap()
+        });
+        app.update_window(window.into(), |_, window, _| {
+            window.activate_window();
+        })
+        .unwrap();
+        for _ in 0..10_000 {
+            app.run_until_parked();
+            app.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            let ready = window
+                .update(&mut app, |reader, _, _| {
+                    reader.strip_resident_count() == 3 && reader.settled()
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let commits = journal.commits();
+        window
+            .update(&mut app, |reader, window, cx| {
+                assert_eq!(
+                    reader.strip_resident_count(),
+                    3,
+                    "extent: {}, visible: {:?}, status: {:?}, settled: {}",
+                    reader.strip_total_extent(),
+                    reader.strip_visible_indices(),
+                    reader.status_message(),
+                    reader.settled()
+                );
+                assert_eq!(reader.strip_active_page(), 0);
+                assert_eq!(reader.strip_visible_indices(), [0, 1, 2]);
+                assert!(reader.settled());
+                for number in [2, 3] {
+                    let jump = CommandId::JumpPage
+                        .spec()
+                        .invocation(Some(lt_command::Argument::PageNumber(number)))
+                        .unwrap();
+                    assert!(reader.dispatch_registered(jump, window, cx));
+                }
+                assert_eq!(reader.strip_active_page(), 2);
+                assert!(reader.strip_scroll_offset().abs() < f64::EPSILON);
+                assert!(
+                    !reader.settled(),
+                    "the final strip position needs an answer"
+                );
+                assert!(reader.dispatch_registered(
+                    invocation(CommandId::CloseApplication),
+                    window,
+                    cx,
+                ));
+            })
+            .unwrap();
+        for _ in 0..10_000 {
+            app.run_until_parked();
+            app.executor().advance_clock(POLL);
+            if journal.commits() > commits {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(journal.commits() > commits, "the close wrote the memory");
+        assert_eq!(journal.failed_writes(), 0);
+        let reader = Library::open(&library, true).unwrap();
+        let memory = reader.recall(&book).unwrap();
+        assert_eq!(memory.setting.page, "3.png");
+        assert!(matches!(memory.occurrence, Some(SavedOccurrence::Exact(_))));
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
     fn close_command_flushes_the_readers_current_position() {
         let directory = tempfile::tempdir().unwrap();
         let library = directory.path().join("library.sqlite3");

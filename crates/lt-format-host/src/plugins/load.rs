@@ -3,12 +3,12 @@
 //! A plugin starts only from the approved-payload store, re-hashed on the
 //! way: a Wasm component with its granted memory as the instance cap, or a
 //! native worker, run from a sealed copy of the checked bytes, with its
-//! granted address-space cap and refused unless it confines itself. The
+//! granted address-space cap and host-enforced pre-exec confinement. The
 //! started provider must report the manifest's ID and only granted media
 //! classes, and a probe that claims another media class is refused. It
 //! lists the manifest's extensions, not its own.
 
-#[cfg(any(feature = "wasm", target_os = "linux"))]
+#[cfg(feature = "wasm")]
 use std::sync::Arc;
 
 use lt_format_api::{
@@ -49,7 +49,7 @@ pub enum PluginError {
     /// The component did not compile, link or instantiate.
     #[error("the component did not load: {0}")]
     Wasm(String),
-    /// The worker did not start or confine itself.
+    /// The worker could not start under host confinement.
     #[error("the worker did not start: {0}")]
     Worker(String),
     /// The payload reports another provider ID.
@@ -195,14 +195,19 @@ impl Loader {
     }
 
     /// The plugin kinds this build can run: Wasm with the `wasm` feature,
-    /// native workers where they are confined (Linux).
+    /// installed native workers on 64-bit little-endian x86 and Arm Linux.
     #[must_use]
     pub fn runnable_kinds() -> Vec<PluginKind> {
         let mut kinds = Vec::new();
         if cfg!(feature = "wasm") {
             kinds.push(PluginKind::Wasm);
         }
-        if cfg!(target_os = "linux") {
+        if cfg!(all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
             kinds.push(PluginKind::Native);
         }
         kinds
@@ -263,36 +268,34 @@ impl Loader {
         Err(PluginError::NoExecutor(PluginKind::Wasm))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn start_native(
         &self,
         store: &Store,
         hash: PayloadHash,
         grant: &Grant,
     ) -> Result<Box<dyn FormatProvider>, PluginError> {
-        use std::os::fd::AsRawFd as _;
-        use std::path::PathBuf;
-
-        use crate::worker::{WorkerProvider, WorkerSpec};
-
-        // The worker starts, and restarts, from a sealed copy of the bytes
-        // just checked, so no later change to the store reaches it. Each
-        // child resolves this path to its own inherited descriptor before
-        // exec closes it.
-        let payload = Arc::new(store.sealed(hash)?);
-        let program = PathBuf::from(format!("/proc/self/fd/{}", payload.as_raw_fd()));
-        let spec = WorkerSpec {
-            deadlines: self.deadlines,
-            memory_bytes: Some(grant.memory_bytes()),
-            confine: true,
-            ..WorkerSpec::new(program)
-        };
-        let worker =
-            WorkerProvider::start(spec).map_err(|error| PluginError::Worker(error.to_string()))?;
-        Ok(Box::new(SealedWorker { worker, payload }))
+        let payload = store.sealed(hash)?;
+        let worker = crate::worker::WorkerProvider::start_sealed(
+            payload,
+            grant.memory_bytes(),
+            self.deadlines,
+        )
+        .map_err(|error| PluginError::Worker(error.to_string()))?;
+        Ok(Box::new(worker))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     fn start_native(
         &self,
         _: &Store,
@@ -300,95 +303,6 @@ impl Loader {
         _: &Grant,
     ) -> Result<Box<dyn FormatProvider>, PluginError> {
         Err(PluginError::NoExecutor(PluginKind::Native))
-    }
-}
-
-/// A native worker and the sealed payload it starts from, which must
-/// outlive it. The worker drops first.
-#[cfg(target_os = "linux")]
-struct SealedWorker {
-    worker: crate::worker::WorkerProvider,
-    payload: Arc<std::os::fd::OwnedFd>,
-}
-
-#[cfg(target_os = "linux")]
-impl FormatProvider for SealedWorker {
-    fn info(&self) -> &ProviderInfo {
-        self.worker.info()
-    }
-
-    fn probe(
-        &mut self,
-        head: &[u8],
-        name_hint: Option<&str>,
-    ) -> Result<ProbeResult, ProviderError> {
-        self.worker.probe(head, name_hint)
-    }
-
-    fn supports_large_source(&self, head: &[u8]) -> bool {
-        self.worker.supports_large_source(head)
-    }
-
-    fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
-        let inner = self.worker.open(source)?;
-        Ok(Box::new(SealedSession {
-            inner,
-            _payload: Arc::clone(&self.payload),
-        }))
-    }
-}
-
-/// A session on a [`SealedWorker`]. It can restart the worker by itself
-/// after the provider is gone, by the descriptor number of the sealed copy,
-/// so it keeps that copy open: once closed, the number could name any file
-/// the host opens next. The session drops first.
-#[cfg(target_os = "linux")]
-struct SealedSession {
-    inner: Box<dyn Session>,
-    _payload: Arc<std::os::fd::OwnedFd>,
-}
-
-#[cfg(target_os = "linux")]
-impl Session for SealedSession {
-    fn describe(&mut self) -> Result<lt_format_api::Description, ProviderError> {
-        self.inner.describe()
-    }
-
-    fn working_set(&self, target: lt_format_api::DecodeTarget) -> Option<u64> {
-        self.inner.working_set(target)
-    }
-
-    fn sampled_region_limits(&self) -> Option<lt_format_api::SampledRegionLimits> {
-        self.inner.sampled_region_limits()
-    }
-
-    fn decode_samples(
-        &mut self,
-        xs: &[u32],
-        ys: &[u32],
-        sink: &mut dyn lt_format_api::FrameSink,
-    ) -> Result<(), ProviderError> {
-        self.inner.decode_samples(xs, ys, sink)
-    }
-
-    fn pixel_aspect(&self) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
-        self.inner.pixel_aspect()
-    }
-
-    fn decode(
-        &mut self,
-        request: &lt_format_api::DecodeRequest,
-        sink: &mut dyn lt_format_api::FrameSink,
-    ) -> Result<(), ProviderError> {
-        self.inner.decode(request, sink)
-    }
-
-    fn list(&mut self, cursor: u64, limit: u32) -> Result<lt_format_api::ListPage, ProviderError> {
-        self.inner.list(cursor, limit)
-    }
-
-    fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
-        self.inner.read_member(token, max_bytes)
     }
 }
 
@@ -582,139 +496,18 @@ mod tests {
         assert!(format!("{honest:?}").contains("org.example.a"));
     }
 
-    /// A session whose every answer is its own, and a sink it never
-    /// writes to, to show what wraps the session passes each call on.
-    #[cfg(target_os = "linux")]
-    struct Answers;
-
-    #[cfg(target_os = "linux")]
-    struct NoSink;
-
-    #[cfg(target_os = "linux")]
-    impl lt_format_api::FrameSink for NoSink {
-        fn reserve(&mut self, _: lt_format_api::FrameShape) -> Result<(), ProviderError> {
-            unreachable!("the answers write nothing")
-        }
-
-        fn write_rows(&mut self, _: u32, _: &[u8]) -> Result<(), ProviderError> {
-            unreachable!("the answers write nothing")
-        }
-
-        fn commit(&mut self) -> Result<(), ProviderError> {
-            unreachable!("the answers write nothing")
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Session for Answers {
-        fn describe(&mut self) -> Result<lt_format_api::Description, ProviderError> {
-            Err(ProviderError::Corrupt("describe".into()))
-        }
-
-        fn working_set(&self, _: lt_format_api::DecodeTarget) -> Option<u64> {
-            Some(7)
-        }
-
-        fn sampled_region_limits(&self) -> Option<lt_format_api::SampledRegionLimits> {
-            Some(lt_format_api::SampledRegionLimits {
-                workspace: 11,
-                chunks: None,
-            })
-        }
-
-        fn decode_samples(
-            &mut self,
-            _: &[u32],
-            _: &[u32],
-            _: &mut dyn lt_format_api::FrameSink,
-        ) -> Result<(), ProviderError> {
-            Err(ProviderError::Corrupt("samples".into()))
-        }
-
-        fn pixel_aspect(&self) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
-            Some((std::num::NonZeroU32::MIN, std::num::NonZeroU32::MAX))
-        }
-
-        fn decode(
-            &mut self,
-            _: &lt_format_api::DecodeRequest,
-            _: &mut dyn lt_format_api::FrameSink,
-        ) -> Result<(), ProviderError> {
-            Err(ProviderError::Corrupt("decode".into()))
-        }
-
-        fn list(&mut self, _: u64, _: u32) -> Result<lt_format_api::ListPage, ProviderError> {
-            Err(ProviderError::Corrupt("list".into()))
-        }
-
-        fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
-            Ok(vec![
-                u8::try_from(token).unwrap(),
-                u8::try_from(max_bytes).unwrap(),
-            ])
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_sealed_session_passes_every_call_on_and_keeps_the_copy_open() {
-        use std::os::fd::AsRawFd as _;
-
-        let copy = Arc::new(std::os::fd::OwnedFd::from(
-            std::fs::File::open("/dev/null").unwrap(),
-        ));
-        let number = copy.as_raw_fd();
-        let mut session = SealedSession {
-            inner: Box::new(Answers),
-            _payload: Arc::clone(&copy),
-        };
-        drop(copy);
-        assert!(
-            std::fs::read_link(format!("/proc/self/fd/{number}")).is_ok(),
-            "the session alone keeps the copy open"
-        );
-        let full = lt_format_api::DecodeTarget::Full;
-        assert_eq!(
-            session.describe().err(),
-            Some(ProviderError::Corrupt("describe".into()))
-        );
-        assert_eq!(session.working_set(full), Some(7));
-        assert_eq!(
-            session
-                .sampled_region_limits()
-                .map(|limits| limits.workspace),
-            Some(11)
-        );
-        assert_eq!(
-            session.decode_samples(&[0], &[0], &mut NoSink).err(),
-            Some(ProviderError::Corrupt("samples".into()))
-        );
-        assert_eq!(
-            session.pixel_aspect(),
-            Some((std::num::NonZeroU32::MIN, std::num::NonZeroU32::MAX))
-        );
-        let request = lt_format_api::DecodeRequest {
-            index: 0,
-            target: full,
-        };
-        assert_eq!(
-            session.decode(&request, &mut NoSink).err(),
-            Some(ProviderError::Corrupt("decode".into()))
-        );
-        assert_eq!(
-            session.list(0, 1).err(),
-            Some(ProviderError::Corrupt("list".into()))
-        );
-        assert_eq!(session.read_member(3, 4), Ok(vec![3, 4]));
-    }
-
     #[test]
     fn the_loader_runs_what_this_build_can_run() {
         let kinds = Loader::runnable_kinds();
         assert_eq!(kinds.contains(&PluginKind::Wasm), cfg!(feature = "wasm"));
         assert_eq!(
             kinds.contains(&PluginKind::Native),
-            cfg!(target_os = "linux")
+            cfg!(all(
+                target_os = "linux",
+                target_pointer_width = "64",
+                target_endian = "little",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))
         );
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());

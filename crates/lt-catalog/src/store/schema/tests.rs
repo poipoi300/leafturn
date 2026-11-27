@@ -91,6 +91,7 @@ fn a_version_one_library_gains_the_library_tables_and_keeps_its_books() {
     assert_eq!(catalog.history().unwrap().len(), 1);
     let id = catalog.history().unwrap()[0].book;
     assert!(!catalog.is_bookmarked(id).unwrap());
+    assert_eq!(catalog.spread_shift(id).unwrap(), None);
     catalog
         .write(|writer| writer.set_bookmark(id, Some(Timestamp(9))))
         .unwrap();
@@ -145,6 +146,50 @@ fn version_two_bookmarks_become_root_places_in_the_order_they_were_made() {
     );
     let previous = Connection::open(directory.path().join("library.sqlite.v2.previous")).unwrap();
     assert_eq!(version(&previous), 2);
+    let mut catalog = catalog;
+    let id = catalog.bookmarks().unwrap()[0].book;
+    assert_eq!(catalog.spread_shift(id).unwrap(), None);
+    catalog
+        .write(|writer| writer.set_spread_shift(id, Some(true)))
+        .unwrap();
+    assert_eq!(catalog.spread_shift(id).unwrap(), Some(true));
+}
+
+#[test]
+fn a_version_three_library_gains_spread_shift_and_keeps_its_library_tree() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.sqlite");
+    let third = library_at(&path, 3);
+    third
+        .execute_batch(
+            "INSERT INTO book (id, resolution) VALUES (1, 'unresolved');
+             INSERT INTO history (book_id, last_access) VALUES (1, 7);
+             INSERT INTO bookmark (book_id, created_at) VALUES (1, 8);
+             INSERT INTO bookmark_node (id, position, name) VALUES (1, 0, 'Comics');
+             INSERT INTO bookmark_node (parent_id, position, book_id) VALUES (1, 0, 1);",
+        )
+        .unwrap();
+    drop(third);
+
+    let mut catalog = Catalog::open(&path).unwrap();
+    assert_eq!(version(&catalog.connection), SCHEMA_VERSION);
+    let previous = Connection::open(directory.path().join("library.sqlite.v3.previous")).unwrap();
+    assert_eq!(version(&previous), 3);
+    assert!(has_schema(&previous, 3).unwrap());
+    assert!(previous.prepare("SELECT spread_shift FROM book").is_err());
+    let book = catalog.history().unwrap()[0].book;
+    let places = catalog.bookmark_places(book).unwrap();
+    let root = catalog.bookmark_children(None).unwrap();
+    assert_eq!(root.len(), 1);
+    assert_eq!(places.len(), 1);
+    let children = catalog.bookmark_children(Some(root[0].id)).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, places[0]);
+    assert_eq!(catalog.spread_shift(book).unwrap(), None);
+    catalog
+        .write(|writer| writer.set_spread_shift(book, Some(false)))
+        .unwrap();
+    assert_eq!(catalog.spread_shift(book).unwrap(), Some(false));
 }
 
 #[test]

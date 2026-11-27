@@ -26,7 +26,7 @@ use lt_settings::{
     native::{LoadError, LoadOutcome, NativeSettings, SettingsFile},
 };
 use lt_ui::reader::{
-    PathsDropped, ReaderOptions, ReaderView, ThemeSource,
+    PathsDropped, ReaderOptions, ReaderView, SpreadShiftChanged, ThemeSource,
     settings::{SettingEdited, SettingsModel},
 };
 
@@ -371,18 +371,9 @@ impl ReaderLaunch {
         })
     }
 
-    #[cfg(test)]
     fn options(&self) -> ReaderOptions {
-        self.options_for(None)
-    }
-
-    /// The options for a book with `remembered` settings, if any.
-    fn options_for(
-        &self,
-        remembered: Option<&lt_core::book_setting::BookSetting>,
-    ) -> ReaderOptions {
         ReaderOptions {
-            book: self.settings.settings_for_open(remembered, false),
+            book: self.settings.settings_for_open(None, false),
             transforms: self.settings.view_transforms,
             background: self.settings.background,
             canvas: self.settings.canvas.clone(),
@@ -393,6 +384,9 @@ impl ReaderLaunch {
             film_strip: self.settings.film_strip,
             slider: self.settings.slider,
             loupe: self.settings.loupe_config(),
+            strip: self.settings.strip,
+            scroll_overlap_cue: self.settings.scroll_overlap_cue,
+            slide_show: self.settings.slide_show,
             input: InputRouter::new(
                 InputSettings {
                     preset: self.keymap.base,
@@ -455,14 +449,18 @@ impl ReaderLaunch {
         let (progress, position) = ActiveBooks::record(id, &path, cx);
         let this = self.edited(cx);
         let theme = this.theme.clone();
-        let remembered = this
-            .library
-            .as_ref()
-            .and_then(|library| library.recall(&path));
-        let options = this.options_for(remembered.as_ref().map(|memory| &memory.setting));
-        let policy = this.settings.book_policy.clone();
-        let opened = options.book.clone();
+        let options = this.options();
         let journal = this.library.as_ref().map(remember::Library::handle);
+        if let Some(journal) = journal.clone() {
+            cx.subscribe_self(move |_, SpreadShiftChanged(shifted), cx| {
+                if let Some(Status::Open(root)) = ActiveBooks::status(id, cx)
+                    && let Err(error) = journal.set_spread_shift(root, Some(*shifted))
+                {
+                    eprintln!("Could not save spread.shift — {error}");
+                }
+            })
+            .detach();
+        }
         let title = if path.as_os_str().is_empty() {
             "Leafturn".to_owned()
         } else {
@@ -480,6 +478,28 @@ impl ReaderLaunch {
                         this.openable(&path).map_err(|error| error.to_string())?;
                         let provider = still_version(&this.still);
                         let mut book = open(&path, &this.book, stills(this.still.clone()))?;
+                        let root = remember::root(&book).ok_or("The book has no first page")?;
+                        let remembered = this
+                            .library
+                            .as_ref()
+                            .and_then(|library| library.recall(&root));
+                        let policy = &this.settings.book_policy;
+                        let mut opened = this.settings.settings_for_open(
+                            remembered.as_ref().map(|memory| &memory.setting),
+                            false,
+                        );
+                        if matches!(
+                            policy.single_first_page,
+                            lt_core::book_setting::SelectMode::RestoreOrDefault
+                                | lt_core::book_setting::SelectMode::RestoreOrDefaultReset
+                                | lt_core::book_setting::SelectMode::RestoreOrContinue
+                        ) && let Some(shifted) = this
+                            .library
+                            .as_ref()
+                            .and_then(|library| library.spread_shift(&root))
+                        {
+                            opened.single_first_page = shifted;
+                        }
                         let start = match (reload, focus) {
                             (Some(reload), _) => {
                                 // The page was counted in the order of a
@@ -489,12 +509,11 @@ impl ReaderLaunch {
                             }
                             (None, Some(name)) => remember::focus(&mut book, &name, &opened)?,
                             (None, None) => {
-                                remember::start(&mut book, remembered.as_ref(), &policy, &opened)?
+                                remember::start(&mut book, remembered.as_ref(), policy, &opened)?
                             }
                         };
                         let count = NonZeroUsize::new(book.count())
                             .ok_or("This folder has no supported image pages")?;
-                        let root = remember::root(&book).ok_or("The book has no first page")?;
                         Ok((
                             count,
                             root,
@@ -502,6 +521,7 @@ impl ReaderLaunch {
                                 book,
                                 policy: this.still,
                                 provider,
+                                initial: Some(opened),
                                 start,
                                 journal,
                                 position,
@@ -1684,6 +1704,193 @@ PresetPageReadOrder = "LeftToRight"
         app.run_until_parked();
         app.update(|cx| cx.shutdown());
         assert_eq!(live.library().unwrap().recall(&book).unwrap(), before);
+    }
+
+    #[test]
+    fn opening_regression_book_replacement_follows_scale_and_effect_policies() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let book_a = directory.path().join("alpha.cbz");
+        let book_b = directory.path().join("beta.cbz");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
+        std::fs::copy(&fixture, &book_a).unwrap();
+        std::fs::copy(&fixture, &book_b).unwrap();
+
+        for (policy, from, to) in [
+            (SelectMode::RestoreOrDefault, (1.5, 2), (0.75, 1)),
+            (SelectMode::Default, (1.25, 0), (1.25, 0)),
+            (SelectMode::Continue, (2.0, 1), (2.0, 2)),
+        ] {
+            let args = crate::arguments()
+                .try_get_matches_from([
+                    "lt-app".as_ref(),
+                    "--library".as_ref(),
+                    library.as_os_str(),
+                    book_a.as_os_str(),
+                ])
+                .unwrap();
+            let mut launch = ReaderLaunch::from_args(&args).unwrap();
+            assert_eq!(launch.settings.effect_profiles.create(), Some(1));
+            assert_eq!(launch.settings.effect_profiles.create(), Some(2));
+            launch.settings.book_policy.base_scale = policy;
+            launch.settings.book_policy.effect_profile_id = policy;
+            launch.settings.current_book.base_scale = 2.0;
+            launch.settings.current_book.effect_profile_id = 1;
+            launch.settings.default_book.base_scale = 1.25;
+            let library = launch.library().unwrap();
+            for (path, base_scale, effect_profile_id) in [(&book_a, 1.5, 2), (&book_b, 0.75, 1)] {
+                let book = open(path, &launch.book, stills(launch.still.clone())).unwrap();
+                let setting = lt_core::book_setting::BookSetting {
+                    base_scale,
+                    effect_profile_id,
+                    ..Default::default()
+                };
+                let shown = lt_ui::reader::Shown {
+                    index: 0,
+                    half: None,
+                    setting: &setting,
+                };
+                library
+                    .handle()
+                    .record(remember::reading(&book, &shown).unwrap());
+            }
+            library.flush();
+
+            let mut app = gpui_kit::TestAppContext::single();
+            let window = app.update(|cx| {
+                launch.bind_open(cx);
+                crate::open_window(book_a.clone(), launch.clone(), cx).unwrap()
+            });
+            let assert_book = |app: &mut gpui_kit::TestAppContext, (scale, profile): (f64, i32)| {
+                app.run_until_parked();
+                window
+                    .update(app, |view, _, _| {
+                        let setting = view.book_setting();
+                        assert!(
+                            (setting.base_scale - scale).abs() < f64::EPSILON,
+                            "{policy:?}"
+                        );
+                        assert_eq!(setting.effect_profile_id, profile, "{policy:?}");
+                    })
+                    .unwrap();
+            };
+            assert_book(&mut app, from);
+            if policy == SelectMode::Continue {
+                window
+                    .update(&mut app, |reader, window, cx| {
+                        let select = CommandId::SetEffectProfile
+                            .spec()
+                            .invocation(Some(lt_command::Argument::EffectProfile(2)))
+                            .unwrap();
+                        assert!(reader.dispatch_registered(select, window, cx));
+                    })
+                    .unwrap();
+            }
+            app.update(|cx| launch.replace(book_b.clone(), window, cx).unwrap());
+            assert_book(&mut app, to);
+            app.update(|cx| cx.shutdown());
+        }
+    }
+
+    #[test]
+    fn per_book_spread_shift_persists_across_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        let book_a = directory.path().join("alpha.cbz");
+        let book_b = directory.path().join("beta.cbz");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kill-test/sample.cbz");
+        std::fs::copy(&fixture, &book_a).unwrap();
+        std::fs::copy(&fixture, &book_b).unwrap();
+
+        let make_launch = |target: &Path| {
+            let args = super::super::arguments()
+                .try_get_matches_from([
+                    "lt-app".as_ref(),
+                    "--library".as_ref(),
+                    library.as_os_str(),
+                    target.as_os_str(),
+                ])
+                .unwrap();
+            ReaderLaunch::from_args(&args).unwrap()
+        };
+
+        // Session 1: open book_a, toggle spread.shift on, verify persisted in SQLite.
+        let launch_a = make_launch(&book_a);
+        let mut app = gpui_kit::TestAppContext::single();
+        let window = app.update(|cx| {
+            launch_a.bind_open(cx);
+            super::super::open_window(book_a.clone(), launch_a.clone(), cx).unwrap()
+        });
+        app.run_until_parked();
+        app.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        let initial = app.update(|cx| {
+            window
+                .update(cx, |view, _, _| view.book_setting().single_first_page)
+                .unwrap()
+        });
+        assert!(!initial);
+
+        let toggle_shift = CommandId::ToggleSpreadShift
+            .spec()
+            .invocation(Some(lt_command::Argument::Toggle(ToggleMode::Toggle)))
+            .unwrap();
+        app.update(|cx| {
+            window
+                .update(cx, |reader, window, cx| {
+                    assert!(reader.dispatch_registered(toggle_shift, window, cx));
+                })
+                .unwrap();
+        });
+        app.run_until_parked();
+        let after = app.update(|cx| {
+            window
+                .update(cx, |view, _, _| view.book_setting().single_first_page)
+                .unwrap()
+        });
+        assert!(after);
+        app.update(|cx| cx.shutdown());
+        assert_eq!(
+            launch_a.library().unwrap().spread_shift(&book_a),
+            Some(true)
+        );
+        drop(launch_a);
+
+        for (book, policy, expected) in [
+            (
+                &book_a,
+                lt_core::book_setting::SelectMode::RestoreOrDefault,
+                true,
+            ),
+            (&book_a, lt_core::book_setting::SelectMode::Default, false),
+            (&book_a, lt_core::book_setting::SelectMode::Continue, false),
+            (
+                &book_b,
+                lt_core::book_setting::SelectMode::RestoreOrDefault,
+                false,
+            ),
+        ] {
+            let mut launch = make_launch(book);
+            launch.settings.book_policy.single_first_page = policy;
+            let app = gpui_kit::TestAppContext::single();
+            let window = app.update(|cx| {
+                launch.bind_open(cx);
+                super::super::open_window(book.clone(), launch.clone(), cx).unwrap()
+            });
+            app.run_until_parked();
+            let current = app.update(|cx| {
+                window
+                    .update(cx, |view, _, _| view.book_setting().single_first_page)
+                    .unwrap()
+            });
+            assert_eq!(current, expected, "{book:?} with {policy:?}");
+            app.update(|cx| cx.shutdown());
+        }
     }
 
     #[test]

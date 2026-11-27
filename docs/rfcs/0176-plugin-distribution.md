@@ -125,9 +125,9 @@ Every plugin gets the default grant (PLAN §6.3): positional reads of the
 source it is handed, its output sink and rate-limited logging. No path,
 directory listing, second file, environment, network, process or clipboard.
 A Wasm plugin can reach nothing more, because its world links nothing more.
-A native worker is held to the grant only by the confinement it applies to
-itself (below): it starts as a process of the user, with Leafturn's
-environment. Anything more is a named capability in `capabilities.request`:
+For installed native workers, the Linux host applies confinement before
+execution. It passes only the worker descriptor setting in the environment.
+Anything more is a named capability in `capabilities.request`:
 
 | Name | Grants | Kinds | Provided in API 1.0 |
 | --- | --- | --- | --- |
@@ -159,20 +159,30 @@ plugin runs inside the approved grant:
 - a native worker starts from a sealed in-memory copy of the approved
   payload, made and re-hashed at load, and a restart after a crash reuses
   that copy, so replacing the stored file changes nothing that runs. The
-  payload must therefore be a binary the kernel runs directly; a `#!`
-  script cannot be started from such a copy. Its
-  address space is capped at the granted ceiling (`RLIMIT_AS`). It must
-  confine itself with Landlock and seccomp (PLAN §6.3) before it takes work,
-  and is refused unless its report says so and the kernel shows
-  no-new-privileges and a seccomp filter. The worker writes its own filters,
-  so the host checks that confinement is in place, not what it allows:
-  native code is trusted code, which is why its exact hash needs approval
-  and its page says so;
-- native workers are off by default. The host cannot yet confine a worker
-  before it runs, so until it can, `ManagerConfig::new` runs Wasm plugins
-  only: a native plugin is listed as blocked ("This Leafturn does not run
-  native plugins"), cannot be enabled, and an approval made earlier starts
-  nothing. An application opts in with `ManagerConfig::with_native`;
+  payload must be a little-endian x86-64 or AArch64 ELF64 executable for its
+  Linux host. Before loading it, the host caps its address space (`RLIMIT_AS`),
+  sets no-new-privileges and applies Landlock and seccomp. The worker starts with
+  stdio, the protocol connection and only its descriptor setting in the
+  environment. The host requires Landlock ABI V1 filesystem rights and applies
+  newer restrictions where supported. A setup error prevents execution. The
+  launch reserves a temporary descriptor numbered at least 512, which the
+  host's descriptor limit must accommodate.
+  The hello exchange uses the existing `confine = false` setting because the
+  host has already applied confinement. Bundled workers still apply and
+  report their own confinement during hello;
+- statically linked payloads start with no filesystem grants. For dynamic
+  GNU SDK payloads the host grants execute and read access to the exact
+  system ELF interpreter, plus read access to individual system files for
+  libc, libgcc, libm, libdl, libpthread and librt in standard library roots.
+  A read-only `/usr` runtime supplied by the host namespace can provide these
+  same files when the namespace maps away root's UID. Custom interpreters,
+  other shared libraries and libraries in nonstandard locations can prevent
+  startup. Reload a plugin after system runtime files change so the host can
+  rebuild its file rules. Landlock still allows some path metadata operations,
+  such as `stat`;
+- `ManagerConfig::new` runs Wasm plugins only. An application opts in to
+  native plugins with `ManagerConfig::with_native`. An installed native
+  payload still requires approval for its exact hash;
 - a provider whose `info` reports another ID or an ungranted media class is
   not registered, and a probe that claims an ungranted media class is
   refused as `output-rejected`.
@@ -405,8 +415,8 @@ that leave the provider working.
 - Wiring the manager into `lt-app`: the `--plugin-dir` option, startup
   discovery, and sharing loaded providers across the registries a reader
   builds.
-- Confining a native worker from the host before it runs (in `worker.rs`),
-  which is what lets native workers be on by default.
+- Enabling native workers by default after confinement is available on the
+  other supported platforms (#175).
 - An HTTPS index source and download staging.
 - Delivering setting values to providers (#174).
 - Confined Wasm workers (#174) and native workers on macOS and Windows

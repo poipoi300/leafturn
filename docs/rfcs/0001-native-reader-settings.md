@@ -29,6 +29,7 @@ matching NeeView config names and case-sensitive enum spellings.
 | `Mouse` | Long-press mouse button activation mode and delay | `neeview-46.3-mouse-config` |
 | `EffectProfiles` | Effect profiles and their layers ([RFC 0178](0178-image-effects.md)) | `neeview-46.3-effect-profile-collection-config` |
 | `Look` | Density and look pack | `leafturn-1-look-config` |
+| `SlideShow` | Slideshow interval, boundary action, direction and interaction pause | `neeview-46.3-slide-show-config` |
 
 A missing table uses its version 1 source. Each present table names its source.
 The writer includes all source declarations and writes only values that
@@ -429,3 +430,13 @@ implemented and staged as `None` on import) and `LongButtonDownTime` (finite
 seconds within `0.1..=2.0`, default `1.0`). Both tables write sparsely, appear
 on the settings window's Loupe page and apply live to every open reader. See
 [RFC 0150](0150-loupe-mode.md).
+
+[#169](https://github.com/poipoi300/leafturn/issues/169) adds three optional
+setting groups specified in [RFC 0169](0169-strip-overlap-slideshow.md):
+continuous strip layout keys under `Book` (`IsPanorama`, `Orientation`,
+`StripGap`), the N-type scroll overlap cue toggle under `View`
+(`ShowScrollOverlapCue`, default `true`), and the `SlideShow` table
+(`SlideShowInterval` in `0.5..=3600.0`, `PageEndAction`, `Direction`,
+`PauseOnInteraction`). Per-book `spread.shift` overrides are not stored in
+`settings.toml`; they persist in the library database alongside each book's
+reading state.

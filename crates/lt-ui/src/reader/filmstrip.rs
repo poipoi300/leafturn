@@ -507,7 +507,13 @@ impl ReaderView {
         let focused = strip.focus.is_focused(window);
         let shown: Vec<usize> = self
             .frame
-            .map(|(frame, _)| (frame.first()..=frame.last()).collect())
+            .map(|(frame, _)| {
+                if self.strip.enabled {
+                    vec![self.strip_active_page()]
+                } else {
+                    (frame.first()..=frame.last()).collect()
+                }
+            })
             .unwrap_or_default();
         let cells = layout.cells.iter().map(|&(index, request, _)| {
             let name = listing

@@ -169,6 +169,9 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.strip.enabled {
+            return false;
+        }
         let changed = match (command.id(), command.argument()) {
             (CommandId::ToggleLoupe, Some(Argument::Toggle(mode))) => {
                 let target = match mode {
@@ -209,7 +212,8 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         self.loupe.last_pointer = Some(device);
-        if button != Button::Left
+        if self.strip.enabled
+            || button != Button::Left
             || self.loupe.is_active()
             || !self.loupe.config.hold_to_zoom_enabled()
             || !self.frame_drawable
@@ -264,7 +268,7 @@ impl ReaderView {
         anchor: Option<Point>,
         window: &Window,
     ) -> bool {
-        if !self.frame_drawable || self.visible.is_empty() {
+        if self.strip.enabled || !self.frame_drawable || self.visible.is_empty() {
             return false;
         }
         self.loupe.cancel_hold();

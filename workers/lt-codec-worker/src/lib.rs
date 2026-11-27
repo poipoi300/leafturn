@@ -12,10 +12,24 @@
 mod confine;
 #[cfg(target_os = "linux")]
 mod coverage;
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod pre_exec;
 #[cfg(target_os = "linux")]
 mod serve;
 
 #[cfg(target_os = "linux")]
 pub use confine::{Allowances, confine, confine_with};
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use pre_exec::{ExecConfinement, SEALED_EXEC_FLAGS};
 #[cfg(target_os = "linux")]
 pub use serve::{handshake, run, serve, single_threaded};
