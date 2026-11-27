@@ -183,11 +183,11 @@ impl ReaderView {
         true
     }
 
-    /// Whether every page command the reader was given has been answered, so
-    /// the page on screen is the one reported as read.
+    /// Whether the loader has answered the reader's page commands and holds
+    /// no unacknowledged strip position.
     #[must_use]
     pub fn settled(&self) -> bool {
-        self.completed_intent >= self.intent
+        self.completed_intent >= self.intent && self.pending_strip_position.is_none()
     }
 }
 

@@ -81,6 +81,9 @@ fn native_reader_settings_preserve_current_and_default_book_values() {
         mouse: lt_settings::native::MouseSettings::default(),
         effect_profiles: lt_core::effect::EffectProfiles::default(),
         look: lt_settings::native::LookSettings::default(),
+        strip: lt_settings::native::StripSettings::default(),
+        scroll_overlap_cue: true,
+        slide_show: lt_settings::native::SlideShowSettings::default(),
         current_book: BookSetting {
             read_order: ReadOrder::LeftToRight,
             wide_page: false,

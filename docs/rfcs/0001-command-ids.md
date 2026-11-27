@@ -341,6 +341,16 @@ reader enters the `viewer.loupe` input context; when
 `Loupe.IsWheelScalingEnabled` is on, vertical wheel notches run
 `view.loupe.zoom.in` and `view.loupe.zoom.out` directly, preempting normal
 wheel page-turn, scroll or chord bindings. See [RFC 0150](0150-loupe-mode.md).
+[#169](https://github.com/poipoi300/leafturn/issues/169) adds continuous strip
+(panorama) mode, per-book spread alignment shifting, and slideshow playback
+commands: `view.strip.toggle` (`ToggleIsPanorama`),
+`view.strip.orientation.toggle` (`TogglePageOrientation`),
+`view.strip.orientation.set` (`SetPageOrientationHorizontal`,
+`SetPageOrientationVertical`), `spread.shift`
+(`ToggleIsSupportedSingleFirstPage`), `slideshow.toggle` (`ToggleSlideShow`),
+`slideshow.play` and `slideshow.pause`. `ToggleSlideShow` keeps NeeView's `F5`
+metadata for replay but drops `F5` from Leafturn's presets because
+`book.reload` owns `F5`. See [RFC 0169](0169-strip-overlap-slideshow.md).
 
 | Leafturn ID | NeeView 46.3 names |
 | --- | --- |
@@ -427,3 +437,10 @@ wheel page-turn, scroll or chord bindings. See [RFC 0150](0150-loupe-mode.md).
 | `scene.zoom.in` | Leafturn |
 | `scene.zoom.out` | Leafturn |
 | `scene.camera.reset` | Leafturn |
+| `view.strip.toggle` | `ToggleIsPanorama` |
+| `view.strip.orientation.toggle` | `TogglePageOrientation` |
+| `view.strip.orientation.set` | `SetPageOrientationHorizontal`, `SetPageOrientationVertical` |
+| `spread.shift` | `ToggleIsSupportedSingleFirstPage` |
+| `slideshow.toggle` | `ToggleSlideShow` |
+| `slideshow.play` | Leafturn |
+| `slideshow.pause` | Leafturn |

@@ -498,6 +498,8 @@ fn map_settings(
     }
 
     let slider = staged.slider();
+    let mut slide_show = staged.slide_show();
+    slide_show.direction = base.slide_show.direction;
 
     let canvas = visual_settings::canvas(staged, &base.canvas, report);
     let effect_profiles = visual_settings::profiles(staged, &base.effect_profiles, report);
@@ -516,6 +518,8 @@ fn map_settings(
         history,
         film_strip,
         slider,
+        strip: staged.strip(),
+        slide_show,
         loupe: staged.loupe(),
         mouse: staged.mouse(),
         ..base.clone()
@@ -727,7 +731,14 @@ fn mapped_setting(path: &str) -> bool {
                     | "EffectProfileId"
             ) || (section == "BookSettingPolicy" && field == "Page")
         }
-        "Book" => field == "PageEndAction",
+        "Book" => matches!(
+            field,
+            "PageEndAction" | "IsPanorama" | "Orientation" | "FrameSpace"
+        ),
+        "SlideShow" => matches!(
+            field,
+            "SlideShowInterval" | "PageEndAction" | "TimerResetGesture"
+        ),
         "View" => matches!(
             field,
             "RotateCenter"

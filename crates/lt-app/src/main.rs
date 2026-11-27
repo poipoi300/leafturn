@@ -17,7 +17,10 @@ use lt_core::atlas_budget::AtlasLimits;
 #[cfg(test)]
 use lt_core::page_order::PageRequest;
 use lt_core::pyramid::{Pyramid, TileGrid};
-use lt_core::{book_setting::PageSortMode, page_order::PageListing};
+use lt_core::{
+    book_setting::{BookSetting, PageSortMode},
+    page_order::PageListing,
+};
 use lt_format_api::FormatProvider;
 use lt_format_host::{
     book::{
@@ -825,6 +828,8 @@ struct ReaderBook {
     book: Book,
     policy: StillPolicy,
     provider: Arc<str>,
+    /// The per-book options resolved after consulting the journal.
+    initial: Option<BookSetting>,
     /// Where a remembered book reopens.
     start: Option<StartPage>,
     /// Where reading is reported, if the library is open.
@@ -836,6 +841,10 @@ struct ReaderBook {
 }
 
 impl ScheduledBook for ReaderBook {
+    fn initial_settings(&mut self) -> Option<BookSetting> {
+        self.initial.take()
+    }
+
     fn start(&self) -> Option<StartPage> {
         self.start
     }
@@ -1464,6 +1473,7 @@ mod tests {
             book,
             policy,
             provider,
+            initial: None,
             start: None,
             journal: None,
             position: adjacent::Position::default(),

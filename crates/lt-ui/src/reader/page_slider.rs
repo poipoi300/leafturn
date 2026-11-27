@@ -275,7 +275,7 @@ pub(super) struct PageSlider {
     wheel: WheelNotches,
     /// The page a drag has reached while the filmstrip is linked: the page
     /// changes when the pointer is let go.
-    held: Option<usize>,
+    pub(super) held: Option<usize>,
     pub focus: FocusHandle,
     /// Where the track was last laid out, for pointer positions.
     pub(super) track: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -710,6 +710,7 @@ impl ReaderView {
             {
                 pending.index
             }
+            _ if self.strip.enabled => self.strip_active_page(),
             _ => frame.first(),
         };
         Some((scale, index.min(scale.last)))
@@ -841,8 +842,12 @@ impl ReaderView {
             requested,
             current,
             scale.last,
-            frame.last() - frame.first() + 1,
-            book.page_mode == PageMode::WidePage,
+            if self.strip.enabled {
+                1
+            } else {
+                frame.last() - frame.first() + 1
+            },
+            !self.strip.enabled && book.page_mode == PageMode::WidePage,
             book.single_last_page,
             self.page_slider.config.is_sync_page_mode,
         )
@@ -980,6 +985,7 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pause_slideshow_on_interaction(window, cx);
         // As in NeeView, using the slider leaves the keyboard on the page.
         window.prevent_default();
         self.focus.focus(window, cx);

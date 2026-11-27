@@ -570,6 +570,29 @@ impl AutoCentre {
     }
 }
 
+/// Which edge of an [`OverlapBand`] separates already-read content from newly
+/// revealed content after a smart-scroll step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlapEdge {
+    /// Bottom of the newly revealed region borders the top of the overlap band.
+    Top,
+    /// Newly revealed content lies below the bottom edge of the overlap band.
+    Bottom,
+    /// Newly revealed content lies to the left of the overlap band.
+    Left,
+    /// Newly revealed content lies to the right of the overlap band.
+    Right,
+}
+
+/// The viewport region that remained visible across an N-type smart-scroll step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlapBand {
+    /// Overlap rectangle in viewport device coordinates.
+    pub rect: Rect,
+    /// The edge of `rect` bordering the newly revealed content.
+    pub frontier: OverlapEdge,
+}
+
 /// The step of a scroll-then-turn command.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollStep {
@@ -592,6 +615,45 @@ impl ScrollStep {
             || (self.pattern != ScrollPattern::Diagonal
                 && self.delta.x != 0.0
                 && self.delta.y != 0.0)
+    }
+
+    /// Computes the viewport overlap band retained after applying this step to
+    /// `content` inside `view`.
+    ///
+    /// Returns `None` when the step is terminated, jumps across a line break
+    /// (both axes moved), moves at least one full viewport extent (no overlap),
+    /// or has non-finite geometry.
+    #[must_use]
+    pub fn overlap_band(self, content: Rect, view: Rect) -> Option<OverlapBand> {
+        let dx = self.delta.x;
+        let dy = self.delta.y;
+        if self.is_terminated()
+            || !dx.is_finite()
+            || !dy.is_finite()
+            || !view.width().is_finite()
+            || !view.height().is_finite()
+            || view.is_empty()
+        {
+            return None;
+        }
+        // Only single-axis viewport advances define a linear reading overlap band.
+        let frontier = match (dx == 0.0, dy == 0.0) {
+            (true, false) if dy < 0.0 => OverlapEdge::Bottom,
+            (true, false) => OverlapEdge::Top,
+            (false, true) if dx < 0.0 => OverlapEdge::Right,
+            (false, true) => OverlapEdge::Left,
+            _ => return None,
+        };
+        let retained = view
+            .intersect(&view.translate(dx, dy))
+            .intersect(&content.translate(dx, dy));
+        if retained.is_empty() || retained.width() < 0.5 || retained.height() < 0.5 {
+            return None;
+        }
+        Some(OverlapBand {
+            rect: retained,
+            frontier,
+        })
     }
 }
 
@@ -1165,6 +1227,20 @@ impl PanZoom {
         params: &ScrollPageParams,
         now: Duration,
     ) -> ScrollOutcome {
+        self.scroll_page_with_overlap(context, transform, turn, params, now)
+            .0
+    }
+
+    /// Scroll-then-turn returning both the outcome and the overlap band
+    /// retained on screen when an axial scroll step advances with overlap.
+    pub fn scroll_page_with_overlap(
+        &mut self,
+        context: ViewContext,
+        transform: &mut ViewTransform,
+        turn: Turn,
+        params: &ScrollPageParams,
+        now: Duration,
+    ) -> (ScrollOutcome, Option<OverlapBand>) {
         let ViewContext {
             order, geometry, ..
         } = context;
@@ -1175,14 +1251,15 @@ impl PanZoom {
             && limited
             && (step.is_terminated() || params.stop_at == LineBreakStop::Line)
         {
-            return ScrollOutcome::Held;
+            return (ScrollOutcome::Held, None);
         }
         if step.is_terminated() {
-            return ScrollOutcome::Turn;
+            return (ScrollOutcome::Turn, None);
         }
+        let overlap = step.overlap_band(geometry.content, geometry.view);
         self.anchored = false;
         transform.shift(step.delta);
-        ScrollOutcome::Scrolled
+        (ScrollOutcome::Scrolled, overlap)
     }
 }
 
@@ -1257,5 +1334,137 @@ impl Glide {
     /// Draws the logical position at once.
     pub fn cancel(&mut self) {
         *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+
+    fn params(pattern: ScrollPattern, fraction: f64) -> ScrollPageParams {
+        ScrollPageParams {
+            pattern,
+            fraction,
+            end_margin: 10.0,
+            stop: Duration::ZERO,
+            stop_at: LineBreakStop::Line,
+        }
+    }
+
+    #[test]
+    fn n_type_vertical_advance_computes_exact_overlap_band_and_frontier() {
+        let view = Rect::new(0.0, 0.0, 800.0, 1000.0);
+        // Tall portrait page centred horizontally (width 600, height 2200).
+        let content = Rect::new(100.0, 0.0, 700.0, 2200.0);
+        let step = n_scroll(
+            Turn::Next,
+            ReadOrder::RightToLeft,
+            &params(ScrollPattern::NType, 1.0),
+            content,
+            view,
+        );
+        // Remaining 1200 px split into 2 equal steps of 600 px -> 400 px overlap at top.
+        assert_eq!(step.delta, Point::new(0.0, -600.0));
+        let band = step.overlap_band(content, view).expect("has overlap");
+        assert_eq!(band.rect, Rect::new(100.0, 0.0, 700.0, 400.0));
+        assert_eq!(band.frontier, OverlapEdge::Bottom);
+
+        // Scrolling back up from bottom produces overlap at the bottom with Top frontier.
+        let scrolled = content.translate(0.0, -600.0);
+        let back = n_scroll(
+            Turn::Previous,
+            ReadOrder::RightToLeft,
+            &params(ScrollPattern::NType, 1.0),
+            scrolled,
+            view,
+        );
+        assert_eq!(back.delta, Point::new(0.0, 600.0));
+        let back_band = back.overlap_band(scrolled, view).expect("has overlap");
+        assert_eq!(back_band.rect, Rect::new(100.0, 600.0, 700.0, 1000.0));
+        assert_eq!(back_band.frontier, OverlapEdge::Top);
+    }
+
+    #[test]
+    fn horizontal_overlap_and_line_breaks_and_zero_overlap_behave_cleanly() {
+        let view = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let wide = Rect::new(0.0, 0.0, 1400.0, 600.0);
+        // Horizontal step right of -600 leaves 200 px overlap on the left.
+        let right = n_scroll(
+            Turn::Next,
+            ReadOrder::LeftToRight,
+            &params(ScrollPattern::ZType, 1.0),
+            wide,
+            view,
+        );
+        assert_eq!(right.delta, Point::new(-600.0, 0.0));
+        let band = right.overlap_band(wide, view).expect("left overlap");
+        assert_eq!(band.rect, Rect::new(0.0, 0.0, 200.0, 600.0));
+        assert_eq!(band.frontier, OverlapEdge::Right);
+
+        // Step left from shifted content leaves overlap on the right.
+        let shifted = wide.translate(-600.0, 0.0);
+        let left = n_scroll(
+            Turn::Previous,
+            ReadOrder::LeftToRight,
+            &params(ScrollPattern::ZType, 1.0),
+            shifted,
+            view,
+        );
+        assert_eq!(left.delta, Point::new(600.0, 0.0));
+        let band = left.overlap_band(shifted, view).expect("right overlap");
+        assert_eq!(band.rect, Rect::new(600.0, 0.0, 800.0, 600.0));
+        assert_eq!(band.frontier, OverlapEdge::Left);
+
+        // Line break (both axes move) returns None.
+        let at_bottom_right = Rect::new(-800.0, -1000.0, 800.0, 600.0);
+        let line_break = n_scroll(
+            Turn::Next,
+            ReadOrder::RightToLeft,
+            &params(ScrollPattern::NType, 0.8),
+            at_bottom_right,
+            view,
+        );
+        assert!(line_break.is_line_break());
+        assert_eq!(line_break.overlap_band(at_bottom_right, view), None);
+
+        // Full-viewport jump (delta = -height) has zero overlap -> None.
+        let exact = Rect::new(0.0, 0.0, 800.0, 1200.0);
+        let full = n_scroll(
+            Turn::Next,
+            ReadOrder::LeftToRight,
+            &params(ScrollPattern::NType, 1.0),
+            exact,
+            view,
+        );
+        assert_eq!(full.delta, Point::new(0.0, -600.0));
+        assert_eq!(full.overlap_band(exact, view), None);
+
+        // PanZoom::scroll_page_with_overlap propagates the band and updates transform.
+        let prefs = TransformPreferences::default();
+        let mut pz = PanZoom::new(&prefs, Duration::ZERO);
+        let mut transform = ViewTransform::default();
+        let tall = Rect::new(0.0, 0.0, 800.0, 1000.0);
+        let (outcome, band) = pz.scroll_page_with_overlap(
+            ViewContext {
+                preferences: &prefs,
+                order: ReadOrder::LeftToRight,
+                geometry: Geometry {
+                    content: tall,
+                    view,
+                },
+            },
+            &mut transform,
+            Turn::Next,
+            &params(ScrollPattern::NType, 1.0),
+            Duration::from_secs(1),
+        );
+        assert_eq!(outcome, ScrollOutcome::Scrolled);
+        assert_eq!(
+            band,
+            Some(OverlapBand {
+                rect: Rect::new(0.0, 0.0, 800.0, 200.0),
+                frontier: OverlapEdge::Bottom,
+            })
+        );
     }
 }

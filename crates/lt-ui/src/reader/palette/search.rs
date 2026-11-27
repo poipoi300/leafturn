@@ -4,7 +4,7 @@
 use std::fmt;
 
 use lt_command::{Argument, ArgumentKind, Background, CommandId, CommandSpec, Direction};
-use lt_core::book_setting::ReadOrder;
+use lt_core::{book_setting::ReadOrder, strip::StripOrientation};
 
 /// Which of a command's names a query matched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +293,17 @@ const PANS: &[Choice] = &[
     },
 ];
 
+const STRIP_ORIENTATIONS: &[Choice] = &[
+    Choice {
+        label: "Horizontal",
+        argument: Argument::StripOrientation(StripOrientation::Horizontal),
+    },
+    Choice {
+        label: "Vertical",
+        argument: Argument::StripOrientation(StripOrientation::Vertical),
+    },
+];
+
 impl Ask {
     /// The prompt for a parameter of `kind`, when a reader can type one. A
     /// book with no pages has no page to ask for.
@@ -308,6 +319,7 @@ impl Ask {
             // offer; the Effects panel picks one, and the palette runs the
             // default profile.
             ArgumentKind::EffectProfile => None,
+            ArgumentKind::StripOrientation => Some(Self::Choice(STRIP_ORIENTATIONS)),
             // These always have a default, so the palette never asks.
             ArgumentKind::Reversible
             | ArgumentKind::ScrollPage
