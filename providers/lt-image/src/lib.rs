@@ -1,16 +1,18 @@
-//! Built-in standard raster stills and animated rasters over the format
-//! provider contract.
+//! Built-in standard raster stills, animated rasters and SVG over the
+//! format provider contract.
 
 mod animated;
 mod ico;
 mod scaled_jpeg;
+mod svg;
 mod tiled_tiff;
 
 pub use animated::AnimatedProvider;
 #[cfg(feature = "fixtures")]
 pub use animated::fixtures;
+pub use svg::{MAX_SVG_BYTES, SvgFonts, SvgProvider};
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits};
@@ -367,19 +369,22 @@ fn webp_decoder(
     decoder.set_memory_limit(limit);
     webp_working_set(decoder.dimensions(), decoder.is_animated())?;
     if decoder.is_animated() || decoder.is_lossy() {
-        check_webp_frame(source, decoder.dimensions(), decoder.is_animated())?;
+        check_webp_frame(
+            SourceReader::new(source, CHUNK),
+            decoder.dimensions(),
+            decoder.is_animated(),
+        )?;
     }
     Ok(decoder)
 }
 
 /// The codec allocates the VP8 planes from the frame header before it checks
 /// that the frame agrees with the RIFF canvas used for the output budget.
-fn check_webp_frame(
-    source: &dyn ByteSource,
+pub(crate) fn check_webp_frame(
+    mut input: impl Read + Seek,
     canvas: (u32, u32),
     animated: bool,
 ) -> Result<(), ProviderError> {
-    let mut input = SourceReader::new(source, CHUNK);
     let mut riff = [0; 12];
     input.read_exact(&mut riff).map_err(io_error)?;
     let mut end = 8 + u64::from(u32::from_le_bytes(riff[4..8].try_into().unwrap()));
@@ -710,9 +715,12 @@ mod tests {
     fn lossy_webp_frames_must_match_the_budgeted_canvas() {
         // A generated flat 3 by 2 gray bitmap encoded as lossy WebP.
         let record = Bytes(b"RIFF\x24\0\0\0WEBPVP8 \x18\0\0\0\x30\x01\0\x9d\x01\x2a\x03\0\x02\0\0\xc0\x12\x25\xa4\0\x03\x70\0\xfe\xf1\xd3\x80\0".to_vec());
-        assert_eq!(check_webp_frame(&record, (3, 2), false), Ok(()));
+        assert_eq!(
+            check_webp_frame(Cursor::new(&record.0), (3, 2), false),
+            Ok(())
+        );
         assert!(matches!(
-            check_webp_frame(&record, (2, 2), false),
+            check_webp_frame(Cursor::new(&record.0), (2, 2), false),
             Err(ProviderError::Corrupt(_))
         ));
         let image = decode_webp(webp_decoder(&record, MAX_METADATA_BYTES).unwrap()).unwrap();

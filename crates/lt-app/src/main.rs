@@ -923,26 +923,32 @@ fn input_credit(encoded: u64, archive_member: bool) -> u64 {
 
 fn codec_input_credit(provider: &str, head: &[u8], encoded: u64, archive_member: bool) -> u64 {
     let initial = input_credit(encoded, archive_member);
-    if provider != lt_image::ImageProvider::ID {
-        return initial;
-    }
     initial
-        + if archive_member {
-            lt_image::ImageProvider::metadata_credit(head, encoded)
-        } else {
-            lt_image::ImageProvider::local_input_credit(head, encoded)
+        + match provider {
+            lt_image::ImageProvider::ID if archive_member => {
+                lt_image::ImageProvider::metadata_credit(head, encoded)
+            }
+            lt_image::ImageProvider::ID => {
+                lt_image::ImageProvider::local_input_credit(head, encoded)
+            }
+            // An SVG is read whole and converted before it renders.
+            lt_image::SvgProvider::ID => lt_image::SvgProvider::input_credit(encoded),
+            _ => 0,
         }
 }
 
 fn still_version(policy: &StillPolicy) -> Arc<str> {
     let png = lt_png::PngProvider::default();
     let image = lt_image::ImageProvider::default();
+    let svg = lt_image::SvgProvider::default();
     format!(
-        "{}@{};{}@{};{:?};{}",
+        "{}@{};{}@{};{}@{};{:?};{}",
         png.info().id,
         png.info().version,
         image.info().id,
         image.info().version,
+        svg.info().id,
+        svg.info().version,
         policy.maximum_source_size,
         policy.use_pixel_aspect
     )
@@ -969,6 +975,12 @@ fn stills(policy: StillPolicy) -> Registry {
     register(
         &mut stills,
         Box::new(lt_image::ImageProvider::reader()),
+        Executor::Builtin,
+    );
+    // Text draws with the installed fonts, as a reader shows it.
+    register(
+        &mut stills,
+        Box::new(lt_image::SvgProvider::new(lt_image::SvgFonts::System)),
         Executor::Builtin,
     );
     stills
@@ -1637,6 +1649,36 @@ mod tests {
         let pyramid = frame.page.sprites.pyramid();
         assert_eq!((pyramid.width(), pyramid.height()), (1200, 600));
         assert!(frame.detail.is_none());
+    }
+
+    #[test]
+    fn an_svg_page_is_charged_its_open_credit_and_renders_at_its_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("page.svg");
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let encoded = std::fs::metadata(&path).unwrap().len();
+        let credit = codec_input_credit(lt_image::SvgProvider::ID, b"<svg", encoded, false);
+        let probe = u64::try_from(lt_format_api::MAX_PROBE_HEAD).unwrap();
+        assert_eq!(credit, probe + lt_image::SvgProvider::input_credit(encoded));
+        let limits = Limits::low_memory();
+        assert!(credit <= limits.input);
+        let book = scheduled_book(&path);
+        assert!(book.provider.contains(lt_image::SvgProvider::ID));
+        let make = |urgency| {
+            book.job(0, Quality::Preview, None, urgency, limits)
+                .unwrap()
+        };
+        let run = |job: DecodeJob| (job.work.data)(Arc::new(AtomicBool::new(false)));
+        let Err(DecodeFailure::Credit { bytes, .. }) = run(make(DecodeUrgency::Visible)) else {
+            panic!("an unfunded SVG was opened");
+        };
+        assert_eq!(bytes.input, credit);
+        let output = run(make(DecodeUrgency::Retry(bytes))).unwrap();
+        assert_eq!(output.display_size, (300.0, 200.0));
     }
 
     #[test]

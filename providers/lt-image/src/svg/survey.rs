@@ -1,0 +1,1870 @@
+//! What usvg 0.46 builds from a document, priced before it runs.
+//!
+//! Conversion multiplies a document. A `use` copies what it names, and usvg
+//! parses the copy's attributes and CSS again. A marker copies its content
+//! at every vertex of every shape that names it. A gradient or pattern in
+//! object bounding box units is copied for each shape it paints, a
+//! pattern's whole content with it, and clip paths, masks and filters in
+//! those units are converted again for each element they serve. An arc
+//! becomes more curves the larger it is (`shapes`). Conversion also follows
+//! each reference before caching it and breaks only cycles of one or two
+//! links, so a longer cycle recurses until the stack overflows, whatever
+//! its size.
+//!
+//! usvg strokes every stroked path to measure it, and strokes it again in
+//! absolute coordinates when its transform rotates or skews, holding the
+//! outline while it measures; how large that outline grows depends on the
+//! exact geometry (`stroke`). It draws text with the system's faces, each
+//! glyph's outline copied into its span's path (`fonts`).
+//!
+//! The survey reads the document as conversion does: presentation
+//! attributes, then the document's CSS in usvg's order, then `style`
+//! attributes, with `fill`, `stroke`, the markers, the stroke's width,
+//! joins and caps, the font's size and family, spacing and writing mode
+//! inherited, through `use` too, and bounds on each element's absolute
+//! transform and on where text lays its glyphs out. It prices every
+//! copy at the measured cost of an element, its further attributes and the
+//! declarations usvg copies onto it, its geometry, glyphs and embedded
+//! data; the style sheet as simplecss builds it (`css`); the glyph cache and
+//! shaping; and the largest outline usvg strokes, counted by stroking the
+//! same geometry a segment at a time where the survey can rebuild it, and
+//! bounded where it cannot. It refuses a document whose conversion outgrows
+//! its budget or the nesting limit as soon as the count passes them, any
+//! reference cycle, an arc of too many curves, a stroke beyond what can be
+//! counted or bounded, and a cascade whose selector matching or a stroke
+//! count that would take too long.
+//!
+//! It reads the XML as usvg's tree keeps it (`tree`): the elements usvg
+//! knows, their attributes in the namespaces usvg copies, and ids resolved
+//! as usvg resolves each kind of link, so a decoy with the same id, or one
+//! usvg drops, cannot stand in for what conversion copies. It refuses a
+//! template chain usvg would follow forever. It lays text out as usvg
+//! collects it (`text`), with the text each `tref` copies, and counts the
+//! time shaping takes: every span shapes its whole chunk, again for each
+//! face it falls back to. That time is counted for every copy conversion
+//! makes, as the bytes are, and refused past its limit.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+use std::sync::Arc;
+
+use lt_format_api::{Limit, ProviderError};
+use resvg::usvg::fontdb::{Database, ID};
+use resvg::usvg::roxmltree::{Document, Node, NodeId};
+use simplecss::{AttributeOperator, DeclarationTokenizer, Element, PseudoClass, StyleSheet};
+use svgtypes::{FontShorthand, Length, LengthListParser, LengthUnit, Transform as Matrix, ViewBox};
+use ttf_parser::GlyphId;
+
+use super::css;
+use super::fonts::{Glyph, Glyphs};
+use super::stroke::{self, Pen, Place, STROKE_BYTES, VERB_BYTES};
+
+mod shapes;
+mod text;
+mod tree;
+
+use shapes::Shape;
+use text::Laid;
+use tree::Tree;
+
+/// Bytes a converted element holds with up to [`COVERED_ATTRIBUTES`]
+/// attributes and the geometry of a basic shape, in usvg's document tree
+/// and the render tree together; at most 924 measured.
+const ELEMENT_BYTES: u64 = 1024;
+/// Attributes [`ELEMENT_BYTES`] covers.
+const COVERED_ATTRIBUTES: u64 = 4;
+/// Bytes each further attribute holds in usvg's document tree; 37 measured.
+const ATTRIBUTE_BYTES: u64 = 48;
+/// Bytes a CSS or `style` declaration holds beside its value, which usvg
+/// copies onto every element the declaration applies to; 41 measured.
+const DECLARATION_BYTES: u64 = 64;
+/// Declarations usvg writes for one `font` shorthand.
+const FONT_DECLARATIONS: u64 = 18;
+/// Bytes a point of path or polyline geometry holds once converted, with
+/// its verb and the builder's spare capacity; 12 measured.
+const POINT_BYTES: u64 = 20;
+/// Bytes each byte of a `data:` URL holds once decoded, spare capacity
+/// included; 1.5 measured.
+const DATA_BYTES: u64 = 2;
+/// Bytes a gradient stop holds wherever a gradient is copied.
+const STOP_BYTES: u64 = 64;
+/// Bytes a character holds while laid out and shaped besides its glyph's
+/// outline: its cluster, positioned glyph and shaping buffers.
+const CLUSTER_BYTES: u64 = 1024;
+/// Bytes a segment of a glyph's outline holds in its span's path or in the
+/// glyph cache, a builder's spare capacity included.
+const OUTLINE_SEGMENT_BYTES: u64 = 64;
+/// Bytes usvg's glyph cache holds per glyph besides its outline.
+const GLYPH_BYTES: u64 = 512;
+/// Bytes shaping holds while it runs: rustybuzz's plan for one font, about
+/// 1 MiB measured for Tibetan.
+const SHAPING_BYTES: u64 = 2 << 20;
+/// Bytes a text element holds besides its characters; about 3 KiB measured.
+const TEXT_BYTES: u64 = 4096;
+/// Bytes an `id` holds besides its text: usvg's link to it and its entry
+/// in the lookup usvg builds while parsing.
+const ID_BYTES: u64 = 128;
+/// Bytes usvg holds for any document; 2 KiB measured for an empty one.
+const DOCUMENT_BYTES: u64 = 64 << 10;
+/// How far a glyph's advance may carry the next one, in font sizes.
+const ADVANCE_REACH: f32 = 2.0;
+/// usvg's font size before a document sets one.
+const DEFAULT_FONT_SIZE: f32 = 12.0;
+/// The deepest conversion may nest, each reference it follows counting as a
+/// level. usvg allows as much element nesting.
+pub(super) const MAX_DEPTH: usize = 1024;
+/// Element tests the CSS cascade may make, a bound on usvg's work and the
+/// survey's.
+const MAX_MATCHES: u64 = 1 << 26;
+/// Segments the survey may stroke to count outlines, a bound on its work.
+const MAX_STROKED: u64 = 1 << 22;
+/// Nanoseconds conversion may spend laying text out and stroking paths to
+/// measure them, with the survey's own reading of fonts.
+const MAX_NANOS: u64 = 1 << 33;
+/// Nanoseconds tiny-skia takes per verb of an outline it strokes: 100
+/// measured for wide curves, 8 to 19 for lines.
+const STROKE_NANOS: u64 = 128;
+
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+
+/// The properties the survey cascades, in the order of [`Declared`]. The
+/// eight whose `url(#id)` conversion follows come first, the first five of
+/// them inherited; all but the transform and the baseline shift after them
+/// are inherited too.
+const PROPERTIES: [&str; 18] = [
+    "fill",
+    "stroke",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "clip-path",
+    "mask",
+    "filter",
+    "stroke-width",
+    "font-size",
+    "stroke-linejoin",
+    "stroke-linecap",
+    "font-family",
+    "transform",
+    "letter-spacing",
+    "word-spacing",
+    "writing-mode",
+    "baseline-shift",
+];
+const FILL: usize = 0;
+const STROKE: usize = 1;
+const MARKER_START: usize = 2;
+const MARKER_MID: usize = 3;
+const MARKER_END: usize = 4;
+const STROKE_WIDTH: usize = 8;
+const FONT_SIZE: usize = 9;
+const LINE_JOIN: usize = 10;
+const LINE_CAP: usize = 11;
+const FONT_FAMILY: usize = 12;
+const TRANSFORM: usize = 13;
+const LETTER_SPACING: usize = 14;
+const WORD_SPACING: usize = 15;
+const WRITING_MODE: usize = 16;
+const BASELINE_SHIFT: usize = 17;
+
+/// Elements whose fill and stroke conversion resolves.
+const PAINTED: [&str; 10] = [
+    "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "textPath",
+];
+/// Elements that take markers.
+const MARKABLE: [&str; 4] = ["path", "line", "polyline", "polygon"];
+/// Elements whose text a `text` element draws.
+const TEXTUAL: [&str; 5] = ["text", "tspan", "textPath", "a", "tref"];
+/// Elements converted where they are referenced, never in place.
+const RESOURCES: [&str; 7] = [
+    "clipPath",
+    "filter",
+    "linearGradient",
+    "marker",
+    "mask",
+    "pattern",
+    "radialGradient",
+];
+
+/// One declared value and whether it was `!important`.
+#[derive(Clone, Copy)]
+struct Value<'a> {
+    text: &'a str,
+    important: bool,
+}
+
+/// The cascaded values of [`PROPERTIES`] on one element.
+type Declared<'a> = [Option<Value<'a>>; 18];
+
+/// What an element inherits that conversion prices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Inherited<'a> {
+    /// The ids its fill, stroke and markers name.
+    refs: [Option<&'a str>; 5],
+    /// Whether its stroke paints.
+    stroked: bool,
+    /// The bits of its stroke width and font size in user units, so the
+    /// context can key a map.
+    width: u32,
+    font: u32,
+    /// Whether the stroke width reads exactly as usvg's.
+    exact_width: bool,
+    /// Whether its stroke's joins, and its caps, are round.
+    round_joins: bool,
+    round_caps: bool,
+    /// Its `font-family` value.
+    family: Option<&'a str>,
+    /// Whether it lies in a clip path, where usvg strokes nothing.
+    clipped: bool,
+    /// Bounds on its absolute transform: whether it may rotate or skew,
+    /// how much it may scale and how far it may move, as bits.
+    skewed: bool,
+    scale: u32,
+    shift: u32,
+    /// The size a `use` gives the symbol or `svg` it names, as bits; zero
+    /// when it gives none.
+    size: [u32; 2],
+    /// Its letter and word spacing, as bits.
+    letter: u32,
+    word: u32,
+    /// Whether text lays its glyphs out top to bottom.
+    vertical: bool,
+    /// Whether it lies in a `text` element, and where that lays its glyphs
+    /// out ([`Survey::layout`]): how far from the origin, as bits, and
+    /// whether rotated or stretched rather than only moved.
+    text: bool,
+    reach: u32,
+    rotated: bool,
+    stretched: bool,
+}
+
+impl Default for Inherited<'_> {
+    fn default() -> Self {
+        Self {
+            refs: [None; 5],
+            stroked: false,
+            width: 1f32.to_bits(),
+            font: DEFAULT_FONT_SIZE.to_bits(),
+            exact_width: true,
+            round_joins: false,
+            round_caps: false,
+            family: None,
+            clipped: false,
+            skewed: false,
+            scale: 1f32.to_bits(),
+            shift: 0f32.to_bits(),
+            size: [0; 2],
+            letter: 0,
+            word: 0,
+            vertical: false,
+            text: false,
+            reach: 0,
+            rotated: false,
+            stretched: false,
+        }
+    }
+}
+
+/// Bounds on an absolute transform: whether it may rotate or skew, the
+/// most it may scale a distance, and the farthest it may move the origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bound {
+    skewed: bool,
+    scale: f32,
+    shift: f32,
+}
+
+impl Bound {
+    fn of(inherited: &Inherited) -> Self {
+        Self {
+            skewed: inherited.skewed,
+            scale: f32::from_bits(inherited.scale),
+            shift: f32::from_bits(inherited.shift),
+        }
+    }
+
+    fn store(self, inherited: &mut Inherited) {
+        inherited.skewed = self.skewed;
+        inherited.scale = self.scale.to_bits();
+        inherited.shift = self.shift.to_bits();
+    }
+
+    /// This transform followed by `matrix`, as usvg concatenates a child's.
+    /// Distances are the larger of their two coordinates, as `stroke`
+    /// measures them, so a matrix scales one by at most its largest row sum.
+    fn then(self, matrix: Matrix) -> Self {
+        let norm = (matrix.a.abs() + matrix.c.abs()).max(matrix.b.abs() + matrix.d.abs());
+        Self {
+            skewed: self.skewed || matrix.b != 0.0 || matrix.c != 0.0,
+            scale: self.scale * narrow(norm),
+            shift: self.shift + self.scale * narrow(matrix.e.abs().max(matrix.f.abs())),
+        }
+    }
+
+    /// This transform followed by a move of at most `distance`.
+    fn moved(self, distance: f32) -> Self {
+        Self {
+            shift: self.shift + self.scale * distance.abs(),
+            ..self
+        }
+    }
+
+    /// This transform followed by a scale of at most `factor`.
+    fn scaled(self, factor: f32) -> Self {
+        Self {
+            scale: self.scale * factor.abs(),
+            ..self
+        }
+    }
+
+    /// The bound rounded up to powers of two, so few distinct ones arise.
+    fn coarse(self) -> Self {
+        Self {
+            skewed: self.skewed,
+            scale: coarse(self.scale),
+            shift: coarse(self.shift),
+        }
+    }
+
+    fn place(self) -> Place {
+        Place::Bounded {
+            scale: self.scale,
+            shift: self.shift,
+        }
+    }
+}
+
+/// An element's cascade and what cascading it costs.
+#[derive(Clone, Copy)]
+struct Cascade<'a> {
+    declared: Declared<'a>,
+    /// Bytes of the declarations usvg copies onto the element.
+    copies: u64,
+    /// Element tests matching the style sheet makes, each time usvg parses
+    /// the element.
+    work: u64,
+}
+
+/// What one referenced resource costs each time conversion copies it.
+#[derive(Clone, Copy, Default)]
+struct Resource {
+    bytes: u64,
+    /// Elements in a marker that paint with the marked shape's paint
+    /// (`context-fill`, `context-stroke`), copying it per instance.
+    context: u64,
+    /// Nanoseconds converting it takes.
+    nanos: u64,
+}
+
+/// What one `use` or `feImage` target costs each time usvg copies it: its
+/// bytes, the element tests parsing the copy makes, and the nanoseconds
+/// converting it takes.
+#[derive(Clone, Copy)]
+struct Instance {
+    bytes: u64,
+    work: u64,
+    nanos: u64,
+}
+
+/// What an outline was counted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Outlined {
+    /// A shape, by element and the bits of the font size it resolves `em`
+    /// against.
+    Shape(NodeId, u32),
+    /// A glyph, by face, glyph and the bits of its font size.
+    Glyph(ID, GlyphId, u32),
+}
+
+/// An outline count's key: what, with which pen and where.
+type OutlineKey = (Outlined, u32, bool, [u32; 3]);
+
+/// Prices converting `document` with `fonts`, refusing it once the price
+/// passes `budget`.
+///
+/// # Errors
+///
+/// [`Limit::Memory`] when conversion would outgrow `budget`, nest past
+/// [`MAX_DEPTH`], convert an arc into too many curves or stroke a shape
+/// beyond what can be counted, [`Limit::Deadline`] when the cascade or the
+/// stroke counts would take too long, and [`ProviderError::Corrupt`] for a
+/// reference cycle.
+pub(super) fn price(
+    document: &Document,
+    fonts: &Arc<Database>,
+    budget: u64,
+) -> Result<u64, ProviderError> {
+    price_within(document, fonts, budget, MAX_MATCHES)
+}
+
+fn price_within(
+    document: &Document,
+    fonts: &Arc<Database>,
+    budget: u64,
+    max_matches: u64,
+) -> Result<u64, ProviderError> {
+    let styles: Vec<&str> = document
+        .descendants()
+        .filter(|node| node.has_tag_name("style"))
+        .filter(|style| matches!(style.attribute("type"), None | Some("text/css")))
+        .filter_map(|style| style.text())
+        .collect();
+    // The sheet is counted before simplecss builds it, here and in usvg.
+    let mut counted = css::Sheet::default();
+    for text in &styles {
+        css::count(text, &mut counted)?;
+    }
+    let mut fixed = DOCUMENT_BYTES.saturating_add(counted.bytes());
+    for attribute in document.descendants().flat_map(|node| node.attributes()) {
+        if attribute.name() == "id" && tree::copied(attribute.namespace()) {
+            fixed = fixed.saturating_add(ID_BYTES + attribute.value().len() as u64);
+        }
+    }
+    if fixed > budget {
+        return Err(too_big());
+    }
+    let tree = Tree::of(document);
+    tree.templates_end()?;
+    let mut sheet = StyleSheet::new();
+    for text in styles {
+        sheet.parse_more(text);
+    }
+    // Every character the document's text may draw, looked up in the
+    // fonts at once when any is needed.
+    let mut characters: Vec<char> = document
+        .descendants()
+        .filter(Node::is_text)
+        .filter_map(|node| node.text())
+        .flat_map(str::chars)
+        .collect();
+    characters.sort_unstable();
+    characters.dedup();
+    let mut glyphs = Glyphs::new(Arc::clone(fonts));
+    if glyphs.reading(characters.len()) > MAX_NANOS {
+        return Err(ProviderError::LimitExceeded(Limit::Deadline));
+    }
+    glyphs.expect(characters);
+    let mut survey = Survey::new(tree, sheet, viewport(document), glyphs, budget - fixed);
+    survey.max_matches = max_matches;
+    let walk = survey.element(document.root_element(), Inherited::default(), 0)?;
+    let text = if survey.shaped { SHAPING_BYTES } else { 0 }.saturating_add(survey.glyph_cache);
+    let bytes = fixed
+        .saturating_add(walk)
+        .saturating_add(survey.stroking)
+        .saturating_add(text);
+    if bytes > budget {
+        return Err(too_big());
+    }
+    Ok(bytes)
+}
+
+fn too_big() -> ProviderError {
+    ProviderError::LimitExceeded(Limit::Memory)
+}
+
+fn cycle() -> ProviderError {
+    ProviderError::Corrupt("SVG references form a cycle".into())
+}
+
+/// How conversion reached an element it prices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edge {
+    Fill,
+    Stroke,
+    Marker,
+    ClipPath,
+    Mask,
+    Filter,
+    /// A pattern or gradient taking its content from another.
+    Template,
+    Use,
+    /// An `feImage` rendering an element.
+    Image,
+}
+
+impl Edge {
+    /// The reference properties an element follows itself, by index.
+    const OWN: [(usize, Self); 3] = [(5, Self::ClipPath), (6, Self::Mask), (7, Self::Filter)];
+
+    /// Whether conversion follows this edge to an element named `name`.
+    fn reaches(self, name: &str) -> bool {
+        match self {
+            Self::Fill | Self::Stroke | Self::Template => {
+                matches!(name, "pattern" | "linearGradient" | "radialGradient")
+            }
+            Self::Marker => name == "marker",
+            Self::ClipPath => name == "clipPath",
+            Self::Mask => name == "mask",
+            Self::Filter => name == "filter",
+            Self::Use | Self::Image => true,
+        }
+    }
+
+    /// Whether usvg's `fix_recursive_*` passes break short cycles of it.
+    fn broken_by_usvg(self) -> bool {
+        matches!(
+            self,
+            Self::Fill | Self::Stroke | Self::ClipPath | Self::Mask | Self::Filter
+        )
+    }
+}
+
+struct Survey<'a, 'input> {
+    tree: Tree<'a, 'input>,
+    sheet: StyleSheet<'a>,
+    /// The most a percentage of a length may resolve against.
+    percent: f32,
+    /// Priced resources, by element.
+    resources: HashMap<NodeId, Resource>,
+    /// Priced `use` and `feImage` targets, by element and what it inherits.
+    instances: HashMap<(NodeId, Inherited<'a>), Instance>,
+    /// What each element hands its children, by element.
+    contexts: HashMap<NodeId, Inherited<'a>>,
+    cascades: HashMap<NodeId, Cascade<'a>>,
+    /// Geometry, by element and the bits of the font size it resolves `em`
+    /// against.
+    shapes: HashMap<(NodeId, u32), Shape>,
+    /// What usvg lays out of each `text` element, by element.
+    laid: HashMap<NodeId, Arc<Laid<'a, 'input>>>,
+    /// Nanoseconds laying each `text` element out takes, by element and
+    /// the family it inherits.
+    layouts: HashMap<(NodeId, Option<&'a str>), u64>,
+    /// Nodes within each element a `tref` copies, by element.
+    subtrees: HashMap<NodeId, u64>,
+    glyphs: Glyphs,
+    /// Glyphs usvg's cache may hold, and what they hold.
+    cached: HashSet<(ID, GlyphId)>,
+    glyph_cache: u64,
+    /// Whether any text is shaped.
+    shaped: bool,
+    /// Outline verbs counted.
+    outlines: HashMap<OutlineKey, u64>,
+    /// Segments stroked to count outlines.
+    stroked: u64,
+    /// Markers priced under a rotating or skewing transform, by marker and
+    /// coarse bound.
+    markers: HashSet<(NodeId, u32, u32)>,
+    /// Elements being priced through a reference, and how each was reached.
+    open: Vec<(NodeId, Edge)>,
+    /// References dropped because usvg drops them. A price taken while one
+    /// was dropped depends on what is open, so it is not kept for reuse.
+    dropped: u64,
+    /// Elements priced so far.
+    walked: u64,
+    /// The largest outline usvg strokes to measure a shape.
+    stroking: u64,
+    /// Element tests the cascade has made so far, and the most it may.
+    matches: u64,
+    max_matches: u64,
+    /// Nanoseconds of conversion counted so far.
+    nanos: u64,
+    budget: u64,
+}
+
+impl<'a, 'input> Survey<'a, 'input> {
+    fn new(
+        tree: Tree<'a, 'input>,
+        sheet: StyleSheet<'a>,
+        percent: f32,
+        glyphs: Glyphs,
+        budget: u64,
+    ) -> Self {
+        Self {
+            tree,
+            sheet,
+            percent,
+            resources: HashMap::new(),
+            instances: HashMap::new(),
+            contexts: HashMap::new(),
+            cascades: HashMap::new(),
+            shapes: HashMap::new(),
+            laid: HashMap::new(),
+            layouts: HashMap::new(),
+            subtrees: HashMap::new(),
+            glyphs,
+            cached: HashSet::new(),
+            glyph_cache: 0,
+            shaped: false,
+            outlines: HashMap::new(),
+            stroked: 0,
+            markers: HashSet::new(),
+            open: Vec::new(),
+            dropped: 0,
+            walked: 0,
+            stroking: 0,
+            matches: 0,
+            max_matches: MAX_MATCHES,
+            nanos: 0,
+            budget,
+        }
+    }
+
+    /// The cost of converting `node` and everything it copies, given what
+    /// it inherits.
+    fn element(
+        &mut self,
+        node: Node<'a, 'input>,
+        parent: Inherited<'a>,
+        depth: usize,
+    ) -> Result<u64, ProviderError> {
+        self.walked += 1;
+        // Each element priced adds at least its own bytes to the total.
+        if depth > MAX_DEPTH || self.walked.saturating_mul(ELEMENT_BYTES) > self.budget {
+            return Err(too_big());
+        }
+        let name = node.tag_name().name();
+        if RESOURCES.contains(&name) {
+            // Kept in usvg's document tree, converted where referenced.
+            let mut bytes = 0u64;
+            for element in node.descendants().filter(Node::is_element) {
+                self.walked += 1;
+                let cascade = self.cascade(element)?;
+                self.work(cascade.work)?;
+                bytes = bytes
+                    .saturating_add(parsed(element, &cascade))
+                    .saturating_add(self.tref(element)?);
+            }
+            return Ok(bytes);
+        }
+        let cascade = self.cascade(node)?;
+        self.work(cascade.work)?;
+        let inherited = inherit(parent, &cascade.declared, self.percent);
+        let mut inherited = placed(inherited, node, &cascade.declared, self.percent);
+        if name == "text" {
+            self.layout(node, parent, &mut inherited)?;
+            if self.tree.kept.contains(&node.id()) {
+                let laid = self.laid(node)?;
+                self.lay_out(node, inherited, &laid)?;
+            }
+        }
+        // usvg draws text only within a `text` element.
+        let textual = TEXTUAL.contains(&name) && inherited.text;
+        let mut bytes = parsed(node, &cascade)
+            .saturating_add(self.tref(node)?)
+            .saturating_add(self.own(node, &cascade.declared, depth)?)
+            .saturating_add(self.geometry(node, &inherited)?);
+        let (mut paints, mut painting) = (0u64, 0u64);
+        if PAINTED.contains(&name) || textual {
+            for (index, edge) in [(FILL, Edge::Fill), (STROKE, Edge::Stroke)] {
+                if let Some(id) = inherited.refs[index] {
+                    let paint = self.reference(id, node, edge, depth)?;
+                    paints = paints.saturating_add(paint.bytes);
+                    painting = painting.saturating_add(paint.nanos);
+                }
+            }
+        }
+        if MARKABLE.contains(&name) {
+            bytes = bytes.saturating_add(self.marked(node, &inherited, paints, depth)?);
+        }
+        let characters = textual.then(|| self.characters(node));
+        // Text may paint each glyph as its own path, copying the paint for
+        // each; converting a paint once is counted already.
+        let copies = characters.unwrap_or(1).max(1);
+        bytes = bytes.saturating_add(paints.saturating_mul(copies));
+        self.spend(painting.saturating_mul(copies - 1))?;
+        if textual {
+            bytes = bytes.saturating_add(self.text(node, &inherited)?);
+        }
+        match name {
+            "use" => {
+                if let Some(id) = tree::xml_href(node) {
+                    bytes = bytes.saturating_add(self.instance(id, node, inherited, depth)?);
+                }
+            }
+            "feImage" => {
+                if let Some(id) = tree::href(node) {
+                    bytes = bytes.saturating_add(self.instance(id, node, inherited, depth)?);
+                }
+            }
+            "text" => bytes = bytes.saturating_add(TEXT_BYTES),
+            "textPath" if textual => bytes = bytes.saturating_add(self.followed(node)?),
+            _ => {}
+        }
+        for child in node.children().filter(Node::is_element) {
+            bytes = bytes.saturating_add(self.element(child, inherited, depth + 1)?);
+        }
+        Ok(bytes)
+    }
+
+    /// Counts `work` element tests of the cascade, refusing the document
+    /// once they pass the limit.
+    fn work(&mut self, work: u64) -> Result<(), ProviderError> {
+        self.matches = self.matches.saturating_add(work);
+        if self.matches > self.max_matches {
+            return Err(ProviderError::LimitExceeded(Limit::Deadline));
+        }
+        Ok(())
+    }
+
+    /// Counts `nanos` of conversion, and the time reading fonts took since
+    /// last counted, refusing the document once they pass the limit.
+    fn spend(&mut self, nanos: u64) -> Result<(), ProviderError> {
+        self.nanos = self
+            .nanos
+            .saturating_add(nanos)
+            .saturating_add(self.glyphs.take_spent());
+        if self.nanos > MAX_NANOS {
+            return Err(ProviderError::LimitExceeded(Limit::Deadline));
+        }
+        Ok(())
+    }
+
+    /// What converting `node`'s geometry and embedded data holds, keeping
+    /// the outlines usvg strokes to measure it.
+    fn geometry(
+        &mut self,
+        node: Node<'a, 'input>,
+        inherited: &Inherited<'a>,
+    ) -> Result<u64, ProviderError> {
+        let shape = self.shape(node, inherited);
+        let points = shape.points.saturating_mul(POINT_BYTES);
+        if shape.runaway || points > self.budget {
+            return Err(too_big());
+        }
+        if shape.segments > 0
+            && let Some(pen) = pen(inherited)
+        {
+            self.stroke_shape(node, inherited, &shape, pen)?;
+        }
+        let data = match node.tag_name().name() {
+            "image" | "feImage" => data_url(node).map_or(0, |url| url.len() as u64),
+            _ => 0,
+        };
+        Ok(points.saturating_add(data.saturating_mul(DATA_BYTES)))
+    }
+
+    /// `node`'s geometry, read once per font size.
+    fn shape(&mut self, node: Node<'a, 'input>, inherited: &Inherited) -> Shape {
+        let key = (node.id(), inherited.font);
+        if let Some(&shape) = self.shapes.get(&key) {
+            return shape;
+        }
+        let max_points = self.budget / POINT_BYTES;
+        let shape = shapes::shape(
+            node,
+            f32::from_bits(inherited.font),
+            self.percent,
+            max_points,
+        );
+        self.shapes.insert(key, shape);
+        shape
+    }
+
+    /// Counts the outlines usvg strokes a shape into: in its own
+    /// coordinates, and in absolute ones when its transform may rotate or
+    /// skew.
+    fn stroke_shape(
+        &mut self,
+        node: Node<'a, 'input>,
+        inherited: &Inherited<'a>,
+        shape: &Shape,
+        pen: Pen,
+    ) -> Result<(), ProviderError> {
+        let local = if shape.exact && inherited.exact_width {
+            Place::Exact { res_scale: 1.0 }
+        } else {
+            // A path the survey cannot rebuild exactly is bounded instead.
+            Place::Bounded {
+                scale: 1.0,
+                shift: 0.0,
+            }
+        };
+        let absolute = inherited.skewed.then(|| Bound::of(inherited).place());
+        let mut path = None;
+        for place in [Some(local), absolute].into_iter().flatten() {
+            let key = (
+                Outlined::Shape(node.id(), inherited.font),
+                pen.width.to_bits(),
+                pen.round,
+                place_key(place),
+            );
+            let verbs = if let Some(&verbs) = self.outlines.get(&key) {
+                verbs
+            } else {
+                let data = path.get_or_insert_with(|| {
+                    shapes::path(node, f32::from_bits(inherited.font), self.percent)
+                });
+                let Some(data) = data.as_ref() else {
+                    // usvg draws nothing to stroke.
+                    return Ok(());
+                };
+                self.count_strokes(shape.segments)?;
+                let verbs = stroke::outline(data, pen, place, self.budget / VERB_BYTES)?;
+                self.outlines.insert(key, verbs);
+                verbs
+            };
+            self.outline(verbs)?;
+        }
+        Ok(())
+    }
+
+    /// Counts `segments` toward the survey's stroking work.
+    fn count_strokes(&mut self, segments: u64) -> Result<(), ProviderError> {
+        self.stroked = self.stroked.saturating_add(segments);
+        if self.stroked > MAX_STROKED {
+            return Err(ProviderError::LimitExceeded(Limit::Deadline));
+        }
+        Ok(())
+    }
+
+    /// Keeps the largest outline stroked so far, and counts the time
+    /// stroking it takes, which usvg spends again for every copy.
+    fn outline(&mut self, verbs: u64) -> Result<(), ProviderError> {
+        let bytes = verbs
+            .saturating_mul(VERB_BYTES)
+            .saturating_add(STROKE_BYTES);
+        if bytes > self.budget {
+            return Err(too_big());
+        }
+        self.stroking = self.stroking.max(bytes);
+        self.spend(verbs.saturating_mul(STROKE_NANOS))
+    }
+
+    /// Characters usvg lays out within an element of a text element.
+    fn characters(&self, node: Node<'a, 'input>) -> u64 {
+        self.laid_of(node)
+            .and_then(|laid| laid.within.get(&node.id()).copied())
+            .unwrap_or(0)
+    }
+
+    /// What `node`'s own text holds once laid out: each character and its
+    /// glyph's outline, the glyphs cached, and the outlines usvg strokes.
+    fn text(
+        &mut self,
+        node: Node<'a, 'input>,
+        inherited: &Inherited<'a>,
+    ) -> Result<u64, ProviderError> {
+        let Some(laid) = self.laid_of(node) else {
+            return Ok(0);
+        };
+        let characters = laid.own_chars(node.id());
+        if characters.is_empty() {
+            return Ok(0);
+        }
+        let key = node
+            .ancestors()
+            .find(|ancestor| ancestor.tag_name().name() == "text")
+            .map_or(0, |text| text.id().get());
+        let family = self.glyphs.family(inherited.family);
+        let drawn = self.glyphs.glyphs(&family, (key, &laid.chars), &characters);
+        self.spend(0)?;
+        self.shaped |= !family.is_empty();
+        let mut bytes = (characters.len() as u64).saturating_mul(CLUSTER_BYTES);
+        for glyph in drawn.iter().flatten() {
+            let outline = u64::from(glyph.segments).saturating_mul(OUTLINE_SEGMENT_BYTES);
+            bytes = bytes.saturating_add(outline);
+            if self.cached.insert((glyph.face, glyph.id)) {
+                self.glyph_cache = self.glyph_cache.saturating_add(GLYPH_BYTES + outline);
+            }
+        }
+        if let Some(pen) = pen(inherited) {
+            self.stroke_text(inherited, &drawn, pen)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Counts the outline usvg strokes a span of `drawn` glyphs into, each
+    /// glyph's outline moved, or rotated, to where its text element may lay
+    /// it out.
+    ///
+    /// # Errors
+    ///
+    /// [`Limit::Memory`] for glyphs stretched to a text length, by a factor
+    /// not known before layout, besides [`stroke::outline`]'s.
+    fn stroke_text(
+        &mut self,
+        inherited: &Inherited<'a>,
+        drawn: &[Option<Glyph>],
+        pen: Pen,
+    ) -> Result<(), ProviderError> {
+        if inherited.stretched {
+            return Err(too_big());
+        }
+        let size = f32::from_bits(inherited.font);
+        let reach = coarse(f32::from_bits(inherited.reach));
+        let place = if inherited.rotated {
+            Place::Bounded {
+                scale: 1.0,
+                shift: reach,
+            }
+        } else {
+            Place::Moved { magnitude: reach }
+        };
+        let mut verbs = 0u64;
+        for &glyph in drawn.iter().flatten() {
+            let key = (
+                Outlined::Glyph(glyph.face, glyph.id, size.to_bits()),
+                pen.width.to_bits(),
+                pen.round,
+                place_key(place),
+            );
+            let count = if let Some(&count) = self.outlines.get(&key) {
+                count
+            } else {
+                self.count_strokes(u64::from(glyph.segments))?;
+                let count = match self.glyphs.outline(glyph, size) {
+                    Some(outline) => {
+                        stroke::outline(&outline, pen, place, self.budget / VERB_BYTES)?
+                    }
+                    None => 0,
+                };
+                self.outlines.insert(key, count);
+                count
+            };
+            verbs = verbs.saturating_add(count);
+        }
+        self.outline(verbs)
+    }
+
+    /// Bounds where usvg lays out the glyphs of the `text` element `node`,
+    /// which inherits `parent`, and hands the bounds to its content in
+    /// `inherited`: how far from the origin a glyph may lie, at most its
+    /// largest position, every shift, and twice every advance, which text
+    /// anchoring may undo; and whether a glyph may be rotated, along a path,
+    /// by `rotate` or top to bottom, or stretched to a text length.
+    fn layout(
+        &mut self,
+        node: Node<'a, 'input>,
+        parent: Inherited<'a>,
+        inherited: &mut Inherited<'a>,
+    ) -> Result<(), ProviderError> {
+        let percent = self.percent;
+        let mut rotated = inherited.vertical;
+        let mut lengths = false;
+        let mut adjusted = node.ancestors().any(stretches);
+        let (mut x, mut y, mut carry, mut largest) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut stack = vec![(node, parent)];
+        while let Some((element, parent)) = stack.pop() {
+            let declared = self.cascade(element)?.declared;
+            let own = inherit(parent, &declared, percent);
+            let font = f32::from_bits(own.font);
+            largest = largest.max(font);
+            let list = |name: &str| {
+                tree::attribute(element, name)
+                    .into_iter()
+                    .flat_map(LengthListParser::from)
+                    .filter_map(Result::ok)
+                    .map(move |length| resolve(length, font, percent))
+            };
+            x = x.max(list("x").fold(0.0, f32::max));
+            y = y.max(list("y").fold(0.0, f32::max));
+            carry += list("dx").sum::<f32>()
+                + list("dy").sum::<f32>()
+                + 2.0 * list("textLength").sum::<f32>();
+            carry += declared[BASELINE_SHIFT]
+                .map_or(0.0, |value| baseline_shift(value.text, font, percent));
+            rotated |= tree::attribute(element, "rotate").is_some();
+            lengths |= tree::attribute(element, "textLength").is_some();
+            adjusted |= stretches(element);
+            if element.has_tag_name("textPath") {
+                rotated = true;
+                carry += self.path_reach(element)?;
+            }
+            let advance =
+                ADVANCE_REACH * font + f32::from_bits(own.letter) + f32::from_bits(own.word);
+            for child in element.children() {
+                if child.is_element() {
+                    stack.push((child, own));
+                } else if let Some(text) = child.text() {
+                    carry += 2.0 * text.chars().count() as f32 * advance;
+                }
+            }
+        }
+        inherited.text = true;
+        // Alignment to a baseline may move a glyph by its font size.
+        inherited.reach = (x + y + carry + ADVANCE_REACH * largest).to_bits();
+        inherited.rotated = rotated;
+        inherited.stretched = lengths && adjusted;
+        Ok(())
+    }
+
+    /// How far from the origin the path a `textPath` follows reaches, its
+    /// own transform applied as usvg applies it.
+    fn path_reach(&mut self, text_path: Node<'a, 'input>) -> Result<f32, ProviderError> {
+        let Some(target) = tree::href(text_path).and_then(|id| self.tree.links.get(id).copied())
+        else {
+            return Ok(0.0);
+        };
+        let declared = self.cascade(target)?.declared;
+        let bound = Bound::of(&placed(
+            Inherited::default(),
+            target,
+            &declared,
+            self.percent,
+        ));
+        let inherited = self.context(target)?;
+        let shape = self.shape(target, &inherited);
+        Ok(bound.shift + bound.scale * shape.magnitude)
+    }
+
+    /// What converting the path a `textPath` follows holds, once more for
+    /// each `textPath`.
+    fn followed(&mut self, text_path: Node<'a, 'input>) -> Result<u64, ProviderError> {
+        let Some(target) = tree::href(text_path).and_then(|id| self.tree.links.get(id).copied())
+        else {
+            return Ok(0);
+        };
+        let inherited = self.context(target)?;
+        let shape = self.shape(target, &inherited);
+        if shape.runaway {
+            return Err(too_big());
+        }
+        Ok(shape.points.saturating_mul(POINT_BYTES))
+    }
+
+    /// The clip paths, masks and filters `node` converts for itself.
+    fn own(
+        &mut self,
+        node: Node<'a, 'input>,
+        declared: &Declared<'a>,
+        depth: usize,
+    ) -> Result<u64, ProviderError> {
+        let mut bytes = 0u64;
+        for (index, edge) in Edge::OWN {
+            for id in declared[index].iter().flat_map(|value| urls(value.text)) {
+                let resource = self.reference(id, node, edge, depth)?;
+                bytes = bytes.saturating_add(resource.bytes);
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// The markers a shape copies at its vertices.
+    fn marked(
+        &mut self,
+        node: Node<'a, 'input>,
+        inherited: &Inherited<'a>,
+        paints: u64,
+        depth: usize,
+    ) -> Result<u64, ProviderError> {
+        let shape = self.shape(node, inherited);
+        // Every vertex usvg may place a marker on, and the two ends.
+        let vertices = shape.segments.saturating_add(shape.moves).saturating_add(2);
+        let mut bytes = 0u64;
+        for (index, copies) in [(MARKER_START, 1), (MARKER_MID, vertices), (MARKER_END, 1)] {
+            let Some(id) = inherited.refs[index] else {
+                continue;
+            };
+            let marker = self.reference(id, node, Edge::Marker, depth)?;
+            let each = marker
+                .bytes
+                .saturating_add(marker.context.saturating_mul(paints));
+            bytes = bytes.saturating_add(each.saturating_mul(copies));
+            // Converting the marker once is counted already.
+            self.spend(marker.nanos.saturating_mul(copies - 1))?;
+            if marker.bytes > 0
+                && let Some(&marker) = self.tree.links.get(id)
+            {
+                self.placed_marker(marker, inherited, &shape, depth)?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Prices again, for what usvg strokes in absolute coordinates, a
+    /// marker's content placed at a shape's vertices: moved there, rotated
+    /// to its `orient`, and scaled by the stroke width and view box.
+    fn placed_marker(
+        &mut self,
+        marker: Node<'a, 'input>,
+        inherited: &Inherited<'a>,
+        shape: &Shape,
+        depth: usize,
+    ) -> Result<(), ProviderError> {
+        let font = f32::from_bits(inherited.font);
+        let percent = self.percent;
+        let length = |name: &str, default: f32| {
+            tree::attribute(marker, name)
+                .and_then(|value| length(value, font, percent))
+                .unwrap_or(default)
+        };
+        let units = if tree::attribute(marker, "markerUnits") == Some("userSpaceOnUse") {
+            1.0
+        } else {
+            f32::from_bits(inherited.width)
+        };
+        let (view, origin) = match tree::attribute(marker, "viewBox")
+            .and_then(|value| ViewBox::from_str(value).ok())
+        {
+            Some(view_box) => (
+                viewport_scale(
+                    length("markerWidth", 3.0),
+                    length("markerHeight", 3.0),
+                    &view_box,
+                ),
+                narrow(view_box.x.abs() + view_box.y.abs()),
+            ),
+            None => (1.0, 0.0),
+        };
+        let rotating = tree::attribute(marker, "orient").is_some_and(|orient| orient.trim() != "0");
+        let mut bound = Bound::of(inherited)
+            .moved(shape.magnitude)
+            .scaled(units * view)
+            .moved(length("refX", 0.0) + length("refY", 0.0) + origin)
+            .coarse();
+        bound.skewed |= rotating;
+        if !bound.skewed
+            || !self
+                .markers
+                .insert((marker.id(), bound.scale.to_bits(), bound.shift.to_bits()))
+        {
+            return Ok(());
+        }
+        let mut context = self.context(marker)?;
+        bound.store(&mut context);
+        for child in marker.children().filter(Node::is_element) {
+            self.element(child, context, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// What `from` copies by naming `id` through `edge`: the resource's
+    /// content, priced once, or nothing when conversion would not follow it.
+    fn reference(
+        &mut self,
+        id: &'a str,
+        from: Node<'a, 'input>,
+        edge: Edge,
+        depth: usize,
+    ) -> Result<Resource, ProviderError> {
+        let Some(&node) = self.tree.links.get(id) else {
+            return Ok(Resource::default());
+        };
+        if !edge.reaches(node.tag_name().name()) {
+            return Ok(Resource::default());
+        }
+        if let Some(&resource) = self.resources.get(&node.id()) {
+            self.spend(resource.nanos)?;
+            return Ok(resource);
+        }
+        if self.open.iter().any(|&(open, _)| open == node.id()) {
+            if self.dropped_by_usvg(from.id(), node.id(), edge) {
+                self.dropped += 1;
+                return Ok(Resource::default());
+            }
+            return Err(cycle());
+        }
+        let (dropped, nanos) = (self.dropped, self.nanos);
+        self.open.push((node.id(), edge));
+        let resource = self.content(node, depth + 1);
+        self.open.pop();
+        let resource = Resource {
+            nanos: self.nanos - nanos,
+            ..resource?
+        };
+        if self.dropped == dropped {
+            self.resources.insert(node.id(), resource);
+        }
+        Ok(resource)
+    }
+
+    /// Whether usvg drops a reference to an element already being priced,
+    /// as its marker stack and `fix_recursive_*` passes do: a marker named
+    /// inside its own content; a resource's content naming the resource,
+    /// directly or back across one other resource named the same way; and
+    /// an `feImage` target's own filter naming that `feImage`'s filter.
+    /// Every other cycle recurses without end in usvg.
+    fn dropped_by_usvg(&self, from: NodeId, target: NodeId, edge: Edge) -> bool {
+        if edge == Edge::Marker {
+            return self.open.contains(&(target, Edge::Marker));
+        }
+        // usvg checks copies of `use` content as the resource's own.
+        let mut resources = self
+            .open
+            .iter()
+            .rev()
+            .filter(|(_, reached)| *reached != Edge::Use);
+        let (Some(&(top, reached)), below) = (resources.next(), resources.next().copied()) else {
+            return false;
+        };
+        if reached == Edge::Image {
+            return edge == Edge::Filter
+                && from == top
+                && below.is_some_and(|(filter, _)| filter == target);
+        }
+        edge.broken_by_usvg()
+            && (top == target
+                || (reached == edge && below.is_some_and(|(below, _)| below == target)))
+    }
+
+    /// What converting a resource's content builds. Its absolute transforms
+    /// start over at the resource, as usvg's do.
+    fn content(&mut self, node: Node<'a, 'input>, depth: usize) -> Result<Resource, ProviderError> {
+        let name = node.tag_name().name();
+        if matches!(name, "linearGradient" | "radialGradient") {
+            let stops = node
+                .children()
+                .filter(|child| {
+                    self.tree.kept.contains(&child.id()) && tree::known(*child) == Some("stop")
+                })
+                .count();
+            // A gradient without stops takes its template's.
+            return match tree::href(node) {
+                Some(template) if stops == 0 => {
+                    self.reference(template, node, Edge::Template, depth)
+                }
+                _ => Ok(Resource {
+                    bytes: (stops as u64).saturating_mul(STOP_BYTES),
+                    ..Resource::default()
+                }),
+            };
+        }
+        if name == "pattern"
+            && !node
+                .children()
+                .any(|child| self.tree.kept.contains(&child.id()))
+            && let Some(template) = tree::href(node)
+        {
+            // A pattern without content takes its template's.
+            return self.reference(template, node, Edge::Template, depth);
+        }
+        let mut bytes = 0u64;
+        // A clip path or mask can be clipped or masked in turn.
+        if matches!(name, "clipPath" | "mask") {
+            let declared = self.cascade(node)?.declared;
+            let edge = if name == "mask" {
+                Edge::Mask
+            } else {
+                Edge::ClipPath
+            };
+            let index = if name == "mask" { 6 } else { 5 };
+            for id in declared[index].iter().flat_map(|value| urls(value.text)) {
+                bytes = bytes.saturating_add(self.reference(id, node, edge, depth)?.bytes);
+            }
+        }
+        let mut inherited = self.context(node)?;
+        inherited.clipped = name == "clipPath";
+        for child in node.children().filter(Node::is_element) {
+            bytes = bytes.saturating_add(self.element(child, inherited, depth + 1)?);
+        }
+        let context = if name == "marker" && self.uses_context_paint(node)? {
+            node.descendants().skip(1).filter(Node::is_element).count() as u64
+        } else {
+            0
+        };
+        Ok(Resource {
+            bytes,
+            context,
+            nanos: 0,
+        })
+    }
+
+    /// Whether anything in a marker paints with the marked shape's paint.
+    fn uses_context_paint(&mut self, marker: Node<'a, 'input>) -> Result<bool, ProviderError> {
+        for node in marker.descendants().filter(Node::is_element) {
+            let declared = self.cascade(node)?.declared;
+            if [FILL, STROKE].into_iter().any(|index| {
+                declared[index].is_some_and(|value| value.text.trim_start().starts_with("context-"))
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A `use` or `feImage` target, copied whole with what the reference
+    /// hands it: a `use` its own context, an `feImage` the target's.
+    fn instance(
+        &mut self,
+        id: &'a str,
+        reference: Node<'a, 'input>,
+        inherited: Inherited<'a>,
+        depth: usize,
+    ) -> Result<u64, ProviderError> {
+        let edge = if reference.has_tag_name("use") {
+            Edge::Use
+        } else {
+            Edge::Image
+        };
+        // A `use` names the first element of the XML with the id, which
+        // usvg copies when it knows it; an `feImage` names a link.
+        let target = match edge {
+            Edge::Use => self
+                .tree
+                .ids
+                .get(id)
+                .map(|&(node, _)| node)
+                .filter(|&node| tree::known(node).is_some()),
+            _ => self.tree.links.get(id).copied(),
+        };
+        let Some(node) = target else {
+            return Ok(0);
+        };
+        let inherited = match (edge, node.parent_element()) {
+            (Edge::Use, _) => inherited,
+            (_, Some(parent)) => self.context(parent)?,
+            (_, None) => Inherited::default(),
+        };
+        let key = (node.id(), inherited);
+        if let Some(&instance) = self.instances.get(&key) {
+            // Each copy is parsed and converted again.
+            self.work(instance.work)?;
+            self.spend(instance.nanos)?;
+            return Ok(instance.bytes);
+        }
+        if self.open.iter().any(|&(open, _)| open == node.id()) {
+            return Err(cycle());
+        }
+        let (dropped, matches, nanos) = (self.dropped, self.matches, self.nanos);
+        self.open.push((node.id(), edge));
+        let bytes = self.element(node, inherited, depth + 1);
+        self.open.pop();
+        let bytes = bytes?;
+        if self.dropped == dropped {
+            let instance = Instance {
+                bytes,
+                work: self.matches - matches,
+                nanos: self.nanos - nanos,
+            };
+            self.instances.insert(key, instance);
+        }
+        Ok(bytes)
+    }
+
+    /// What `node` hands its children: its ancestors' inherited values with
+    /// its own applied. Transforms are not included: resources start them
+    /// over.
+    fn context(&mut self, node: Node<'a, 'input>) -> Result<Inherited<'a>, ProviderError> {
+        let mut path = Vec::new();
+        let mut inherited = Inherited::default();
+        for ancestor in node.ancestors().filter(Node::is_element) {
+            if let Some(&known) = self.contexts.get(&ancestor.id()) {
+                inherited = known;
+                break;
+            }
+            path.push(ancestor);
+            if path.len() > MAX_DEPTH {
+                return Err(too_big());
+            }
+        }
+        for ancestor in path.into_iter().rev() {
+            inherited = inherit(inherited, &self.cascade(ancestor)?.declared, self.percent);
+            self.contexts.insert(ancestor.id(), inherited);
+        }
+        Ok(inherited)
+    }
+
+    /// The cascaded properties of `node`, as usvg cascades them: attributes,
+    /// then CSS rules in specificity order, then `style`, a later value
+    /// replacing an earlier one unless that was `!important`. Matching
+    /// counts its steps and gives up past the cascade's remaining work, and
+    /// the survey's own matching counts as work, whatever later prices the
+    /// element.
+    fn cascade(&mut self, node: Node<'a, 'input>) -> Result<Cascade<'a>, ProviderError> {
+        if let Some(&cascade) = self.cascades.get(&node.id()) {
+            return Ok(cascade);
+        }
+        let mut declared = [None; 18];
+        // usvg reads the first attribute of a name, so later ones are
+        // declared first and replaced.
+        for attribute in node.attributes().rev() {
+            if tree::copied(attribute.namespace()) {
+                declare(&mut declared, attribute.name(), attribute.value(), false);
+            }
+        }
+        let work = Cell::new(0u64);
+        let limit = self.max_matches.saturating_sub(self.matches);
+        let mut copies = 0u64;
+        for rule in &self.sheet.rules {
+            work.set(work.get() + 1);
+            let element = Css {
+                node,
+                work: &work,
+                limit,
+            };
+            let matched = rule.selector.matches(&element);
+            if work.get() > limit {
+                return Err(ProviderError::LimitExceeded(Limit::Deadline));
+            }
+            if matched {
+                for declaration in &rule.declarations {
+                    declare(
+                        &mut declared,
+                        declaration.name,
+                        declaration.value,
+                        declaration.important,
+                    );
+                    copies = copies.saturating_add(copied(declaration.name, declaration.value));
+                }
+            }
+        }
+        if let Some(style) = node.attribute("style") {
+            for declaration in DeclarationTokenizer::from(style) {
+                declare(
+                    &mut declared,
+                    declaration.name,
+                    declaration.value,
+                    declaration.important,
+                );
+                copies = copies.saturating_add(copied(declaration.name, declaration.value));
+            }
+        }
+        let cascade = Cascade {
+            declared,
+            copies,
+            work: work.get(),
+        };
+        self.work(cascade.work)?;
+        self.cascades.insert(node.id(), cascade);
+        Ok(cascade)
+    }
+}
+
+/// The pen usvg strokes an element with, none when it strokes nothing.
+fn pen(inherited: &Inherited) -> Option<Pen> {
+    let width = f32::from_bits(inherited.width);
+    (inherited.stroked && !inherited.clipped && width > 0.0 && width.is_finite()).then_some(Pen {
+        width,
+        round: inherited.round_joins || inherited.round_caps,
+    })
+}
+
+/// A place as bits, to key a map.
+fn place_key(place: Place) -> [u32; 3] {
+    match place {
+        Place::Exact { res_scale } => [0, res_scale.to_bits(), 0],
+        Place::Bounded { scale, shift } => [1, scale.to_bits(), shift.to_bits()],
+        Place::Moved { magnitude } => [2, magnitude.to_bits(), 0],
+    }
+}
+
+/// What usvg's document tree holds for one parse of `node`: the element,
+/// the attributes beyond those its rate covers, and the declarations
+/// copied onto it.
+fn parsed(node: Node, cascade: &Cascade) -> u64 {
+    let attributes = node
+        .attributes()
+        .filter(|attribute| tree::copied(attribute.namespace()))
+        .count() as u64;
+    ELEMENT_BYTES
+        .saturating_add(
+            attributes
+                .saturating_sub(COVERED_ATTRIBUTES)
+                .saturating_mul(ATTRIBUTE_BYTES),
+        )
+        .saturating_add(cascade.copies)
+}
+
+/// Bytes usvg copies for one applied declaration; `marker` and `font` are
+/// shorthands it writes as several.
+fn copied(name: &str, value: &str) -> u64 {
+    let copies = match name {
+        "marker" => 3,
+        "font" => FONT_DECLARATIONS,
+        _ => 1,
+    };
+    (value.len() as u64)
+        .saturating_add(DECLARATION_BYTES)
+        .saturating_mul(copies)
+}
+
+/// Records one declaration of a cascaded property; `marker` sets all three
+/// markers and `font` the font's size and family.
+fn declare<'a>(declared: &mut Declared<'a>, name: &str, text: &'a str, important: bool) {
+    let mut set = |index: usize, text: &'a str| {
+        if declared[index].is_none_or(|value| !value.important) {
+            declared[index] = Some(Value { text, important });
+        }
+    };
+    match name {
+        "marker" => {
+            for index in [MARKER_START, MARKER_MID, MARKER_END] {
+                set(index, text);
+            }
+        }
+        "font" => {
+            if let Ok(font) = FontShorthand::from_str(text) {
+                set(FONT_SIZE, font.font_size);
+                set(FONT_FAMILY, font.font_family);
+            }
+        }
+        _ => {
+            if let Some(index) = PROPERTIES.iter().position(|property| *property == name) {
+                set(index, text);
+            }
+        }
+    }
+}
+
+/// What an element hands its children: its own value of each inherited
+/// property, unless it declares none or `inherit`.
+fn inherit<'a>(
+    mut inherited: Inherited<'a>,
+    declared: &Declared<'a>,
+    percent: f32,
+) -> Inherited<'a> {
+    let own = |index: usize| {
+        declared[index]
+            .map(|value| value.text.trim())
+            .filter(|text| *text != "inherit")
+    };
+    for (index, slot) in inherited.refs.iter_mut().enumerate() {
+        if let Some(text) = own(index) {
+            *slot = urls(text).next();
+        }
+    }
+    if let Some(text) = own(STROKE) {
+        inherited.stroked = text != "none";
+    }
+    let parent = f32::from_bits(inherited.font);
+    if let Some(size) = own(FONT_SIZE).and_then(|text| font_size(text, parent, percent)) {
+        inherited.font = size.to_bits();
+    }
+    let font = f32::from_bits(inherited.font);
+    if let Some(text) = own(STROKE_WIDTH)
+        && let Ok(width) = Length::from_str(text)
+    {
+        inherited.width = resolve(width, font, percent).to_bits();
+        inherited.exact_width =
+            matches!(width.unit, LengthUnit::None | LengthUnit::Px) && width.number >= 0.0;
+    }
+    if let Some(text) = own(LINE_JOIN) {
+        inherited.round_joins = text == "round";
+    }
+    if let Some(text) = own(LINE_CAP) {
+        inherited.round_caps = text == "round";
+    }
+    if let Some(text) = own(FONT_FAMILY) {
+        inherited.family = Some(text);
+    }
+    if let Some(text) = own(LETTER_SPACING) {
+        inherited.letter = spacing(text, font, percent).to_bits();
+    }
+    if let Some(text) = own(WORD_SPACING) {
+        inherited.word = spacing(text, font, percent).to_bits();
+    }
+    if let Some(text) = own(WRITING_MODE) {
+        inherited.vertical = text.starts_with("tb") || text.starts_with("vertical");
+    }
+    inherited
+}
+
+/// A letter or word spacing in user units, as large as usvg could resolve
+/// it; `normal` and what usvg cannot read are none.
+fn spacing(text: &str, font: f32, percent: f32) -> f32 {
+    length(text, font, percent).unwrap_or(0.0)
+}
+
+/// How far a `baseline-shift` may move a glyph: a length, or its font size
+/// for `sub` and `super`.
+fn baseline_shift(text: &str, font: f32, percent: f32) -> f32 {
+    match text.trim() {
+        "sub" | "super" => font,
+        other => length(other, font, percent).unwrap_or(0.0),
+    }
+}
+
+/// Whether an element stretches its glyphs to its text length.
+fn stretches(node: Node) -> bool {
+    tree::attribute(node, "lengthAdjust").is_some_and(|value| value.trim() == "spacingAndGlyphs")
+}
+
+/// `value` rounded up to a power of two, so few distinct ones arise; a
+/// value that is not positive stays as it is.
+fn coarse(value: f32) -> f32 {
+    if value > 0.0 {
+        2f32.powf(value.log2().ceil()).max(value)
+    } else {
+        value
+    }
+}
+
+/// What `node` hands its children of its absolute transform: its parent's
+/// followed by its own `transform`, and by a `use` element's position or an
+/// `svg` or `symbol` element's viewport.
+fn placed<'a>(
+    mut inherited: Inherited<'a>,
+    node: Node,
+    declared: &Declared,
+    percent: f32,
+) -> Inherited<'a> {
+    let font = f32::from_bits(inherited.font);
+    let length =
+        |name: &str| tree::attribute(node, name).and_then(|value| length(value, font, percent));
+    // A `use` sizes only the element it names.
+    let given = std::mem::take(&mut inherited.size).map(f32::from_bits);
+    let mut bound = Bound::of(&inherited);
+    // The attribute, and a declaration that may replace it: both, to be safe.
+    let attribute = tree::attribute(node, "transform");
+    let declaration = declared[TRANSFORM]
+        .map(|value| value.text)
+        .filter(|text| Some(*text) != attribute);
+    for text in [attribute, declaration].into_iter().flatten() {
+        if let Ok(matrix) = Matrix::from_str(text) {
+            // An origin moves the transform there and back.
+            let origin = tree::attribute(node, "transform-origin")
+                .map_or(0.0, |value| origin(value, font, percent));
+            bound = bound.moved(origin).then(matrix).moved(origin);
+        }
+    }
+    let position = length("x").unwrap_or(0.0) + length("y").unwrap_or(0.0);
+    match node.tag_name().name() {
+        "use" => {
+            bound = bound.moved(position);
+            inherited.size =
+                [length("width"), length("height")].map(|side| side.unwrap_or(0.0).to_bits());
+        }
+        "svg" | "symbol" => {
+            // usvg places the root at the origin, its viewport the size of
+            // its view box unless it says otherwise.
+            let root = node.parent_element().is_none();
+            if !root {
+                bound = bound.moved(position);
+            }
+            if let Some(view_box) =
+                tree::attribute(node, "viewBox").and_then(|value| ViewBox::from_str(value).ok())
+            {
+                let side = |index: usize, name: &str, view: f64| {
+                    let own = tree::attribute(node, name)
+                        .and_then(|value| Length::from_str(value.trim()).ok());
+                    match own {
+                        _ if given[index] > 0.0 => given[index],
+                        Some(own) if root && own.unit == LengthUnit::Percent => {
+                            narrow((view * own.number / 100.0).abs())
+                        }
+                        Some(own) => resolve(own, font, percent),
+                        None if root => narrow(view.abs()),
+                        None => percent,
+                    }
+                };
+                let (width, height) = (side(0, "width", view_box.w), side(1, "height", view_box.h));
+                // Aligning the view box moves it at most the viewport's size.
+                bound = bound
+                    .moved(width + height)
+                    .scaled(viewport_scale(width, height, &view_box))
+                    .moved(narrow(view_box.x.abs() + view_box.y.abs()));
+            }
+        }
+        _ => {}
+    }
+    bound.store(&mut inherited);
+    inherited
+}
+
+/// The most a view box scales its content to fill `width` by `height`.
+fn viewport_scale(width: f32, height: f32, view_box: &ViewBox) -> f32 {
+    narrow(
+        (f64::from(width) / view_box.w)
+            .abs()
+            .max((f64::from(height) / view_box.h).abs()),
+    )
+}
+
+/// How far a `transform-origin` may lie from the origin: its lengths, and
+/// its keywords at the largest viewport.
+fn origin(value: &str, font: f32, percent: f32) -> f32 {
+    value
+        .split_ascii_whitespace()
+        .map(|part| match part {
+            "left" | "top" => 0.0,
+            "center" | "right" | "bottom" => percent,
+            _ => length(part, font, percent).unwrap_or(percent),
+        })
+        .sum()
+}
+
+/// A length in user units, as large as usvg could resolve it: a percentage
+/// against the largest viewport, `em` and `ex` against the font size.
+fn length(text: &str, font: f32, percent: f32) -> Option<f32> {
+    Length::from_str(text.trim())
+        .ok()
+        .map(|length| resolve(length, font, percent))
+}
+
+fn resolve(length: Length, font: f32, percent: f32) -> f32 {
+    let scale = match length.unit {
+        LengthUnit::None | LengthUnit::Px => 1.0,
+        LengthUnit::In => 96.0,
+        LengthUnit::Cm => 96.0 / 2.54,
+        LengthUnit::Mm => 96.0 / 25.4,
+        LengthUnit::Pt => 4.0 / 3.0,
+        LengthUnit::Pc => 16.0,
+        LengthUnit::Em => f64::from(font),
+        LengthUnit::Ex => f64::from(font) / 2.0,
+        LengthUnit::Percent => f64::from(percent) / 100.0,
+    };
+    narrow((length.number * scale).abs())
+}
+
+/// A font size given the parent's, with CSS's keywords at their largest.
+fn font_size(text: &str, parent: f32, percent: f32) -> Option<f32> {
+    Some(match text {
+        "xx-small" => 9.0,
+        "x-small" => 10.0,
+        "small" => 13.0,
+        "medium" => 16.0,
+        "large" => 18.0,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "larger" => parent * 1.2,
+        "smaller" => parent / 1.2,
+        _ => {
+            let length = Length::from_str(text).ok()?;
+            if length.unit == LengthUnit::Percent {
+                narrow((f64::from(parent) * length.number / 100.0).abs())
+            } else {
+                resolve(length, parent, percent)
+            }
+        }
+    })
+}
+
+/// usvg's conversion of a resolved length or coordinate to `f32`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "usvg resolves lengths and coordinates to f32 the same way"
+)]
+fn narrow(value: f64) -> f32 {
+    value as f32
+}
+
+/// The ids `url(#id)` names in `text`, quoted or not.
+fn urls(text: &str) -> impl Iterator<Item = &str> {
+    text.split("url(").skip(1).filter_map(|rest| {
+        let inner = rest.split(')').next()?.trim().trim_matches(['\'', '"']);
+        inner.strip_prefix('#').filter(|id| !id.is_empty())
+    })
+}
+
+/// An image's `data:` URL, which usvg decodes.
+fn data_url<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    let url = tree::attribute(node, "href")?;
+    url.trim_start()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        .then_some(url)
+}
+
+/// The largest viewport a percentage could resolve against: every `svg`
+/// element's view box and absolute size, and at least the largest render.
+fn viewport(document: &Document) -> f32 {
+    let mut largest = 16_384.0f32;
+    for svg in document
+        .descendants()
+        .filter(|node| node.has_tag_name("svg"))
+    {
+        if let Some(view_box) =
+            tree::attribute(svg, "viewBox").and_then(|value| ViewBox::from_str(value).ok())
+        {
+            largest = largest.max(narrow(view_box.w.abs().max(view_box.h.abs())));
+        }
+        for name in ["width", "height"] {
+            if let Some(size) = tree::attribute(svg, name)
+                .and_then(|value| Length::from_str(value).ok())
+                .filter(|length| length.unit != LengthUnit::Percent)
+            {
+                largest = largest.max(resolve(size, DEFAULT_FONT_SIZE, 0.0));
+            }
+        }
+    }
+    largest
+}
+
+/// An element as simplecss matches selectors against it, as usvg does,
+/// counting each step of a match and failing every step past `limit`.
+#[derive(Clone, Copy)]
+struct Css<'a, 'input, 'work> {
+    node: Node<'a, 'input>,
+    work: &'work Cell<u64>,
+    limit: u64,
+}
+
+impl Css<'_, '_, '_> {
+    fn step(&self) -> bool {
+        let work = self.work.get() + 1;
+        self.work.set(work);
+        work <= self.limit
+    }
+}
+
+impl Element for Css<'_, '_, '_> {
+    fn parent_element(&self) -> Option<Self> {
+        if !self.step() {
+            return None;
+        }
+        self.node
+            .parent_element()
+            .map(|node| Self { node, ..*self })
+    }
+
+    fn prev_sibling_element(&self) -> Option<Self> {
+        if !self.step() {
+            return None;
+        }
+        self.node
+            .prev_sibling_element()
+            .map(|node| Self { node, ..*self })
+    }
+
+    fn has_local_name(&self, local_name: &str) -> bool {
+        self.step() && self.node.tag_name().name() == local_name
+    }
+
+    fn attribute_matches(&self, local_name: &str, operator: AttributeOperator) -> bool {
+        self.step()
+            && self
+                .node
+                .attribute(local_name)
+                .is_some_and(|value| operator.matches(value))
+    }
+
+    fn pseudo_class_matches(&self, class: PseudoClass) -> bool {
+        self.step()
+            && matches!(class, PseudoClass::FirstChild)
+            && self.node.prev_sibling_element().is_none()
+    }
+}
+
+/// Bytes roxmltree holds per node or attribute: 72 measured.
+pub(super) const XML_BYTES: u64 = 80;
+
+/// An upper bound on what roxmltree builds from `text`, whose entity
+/// references expand to at most `expansion` bytes: every node and
+/// attribute it could hold, the values it copies to normalize them, and
+/// the expanded text with its own nodes.
+pub(super) fn xml_bound(text: &[u8], expansion: u64) -> u64 {
+    // Every element, comment and instruction opens with `<`, a text node
+    // lies between two of them, and every attribute has an `=`.
+    let opens = text.iter().filter(|&&byte| byte == b'<').count() as u64;
+    let equals = text.iter().filter(|&&byte| byte == b'=').count() as u64;
+    let nodes = opens
+        .saturating_mul(2)
+        .saturating_add(equals)
+        .saturating_add(1)
+        .saturating_add(expansion / 2);
+    nodes
+        .saturating_mul(XML_BYTES)
+        .saturating_add(text.len() as u64)
+        .saturating_add(expansion)
+}
+
+/// What roxmltree built: every node and attribute at [`XML_BYTES`], and
+/// every value it copied out of the text to normalize it.
+pub(super) fn xml_bytes(document: &Document) -> u64 {
+    let input = document.input_text().as_bytes().as_ptr_range();
+    let copied = |value: &str| {
+        if value.is_empty() || input.contains(&value.as_ptr()) {
+            0
+        } else {
+            value.len() as u64
+        }
+    };
+    let mut bytes = 0u64;
+    for node in document.descendants() {
+        bytes = bytes.saturating_add(XML_BYTES);
+        if node.is_text() {
+            bytes = bytes.saturating_add(node.text().map_or(0, copied));
+        }
+        for attribute in node.attributes() {
+            bytes = bytes
+                .saturating_add(XML_BYTES)
+                .saturating_add(copied(attribute.value()));
+        }
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests;

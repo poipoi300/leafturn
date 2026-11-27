@@ -1,0 +1,1528 @@
+//! What resvg 0.46 allocates and spends to render a tree, bounded before it
+//! runs.
+//!
+//! resvg allocates as it renders. Each isolated group (opacity, clip, mask,
+//! filter or blend mode) gets a layer the size of its bounding box with two
+//! pixels around it, or of its filter region, fitted to a window five
+//! targets wide and tall, and a clip or mask gets a pixmap and a mask of
+//! the layer's size. A filter keeps a buffer the size of its region per
+//! primitive, and an `feImage` renders its content into another. A pattern
+//! fill renders a tile at the pattern's device size, which nothing clips,
+//! and an embedded raster is decoded whole, at the size its decoder takes.
+//! Nested ones are alive together. Every path is filled and stroked whole,
+//! wherever it lies: tiny-skia copies it, builds its edges and strokes its
+//! outline at the device's resolution, dash by dash when it is dashed. The
+//! plan counts that outline by stroking the path a segment at a time, as
+//! `stroke` does.
+//!
+//! The plan walks the tree twice, following resvg's recursion. The first
+//! walk prices the worst moment in two parts, layers and bytes that do not
+//! scale with the band, and finds the rows a band needs for resvg's layer
+//! windows to hold what they must (`Windows`). The second walk, once the
+//! bands are known, prices the time of every band together (`time`).
+//!
+//! resvg fits a layer to a window five times the target, measured from its
+//! parent layer's origin. In a band the target is the band, so a layer
+//! taller than its window is cut, and the layers inside a cut one have
+//! windows that start where it was cut. A filter reading a cut layer sees
+//! less than its region: lighting, displacement and arithmetic compositing
+//! assert that the two agree and panic, and blurs, offsets and turbulence
+//! draw what a whole render would not. Two cuts in a row leave the third
+//! layer's window above the band, which then loses that layer's content.
+//! Bands are therefore at least as tall as these layers need.
+
+mod time;
+
+use std::collections::HashMap;
+use std::io::Cursor;
+
+use lt_format_api::{Limit, ProviderError};
+use resvg::tiny_skia::{NonZeroRect, Path as PathData, PathSegment, Point, Rect, Transform};
+use resvg::usvg::{
+    ClipPath, Fill, Group, Image, ImageKind, LineCap, LineJoin, Mask, Node, Paint, Path, Pattern,
+    Stroke, filter,
+};
+
+use super::stroke::{self, Pen, Place, RENDER_VERB_BYTES, STROKE_BYTES};
+pub(super) use time::Bands;
+use time::Pass;
+
+/// Nodes a walk may visit, a bound on the plan's own work.
+const MAX_VISITS: u64 = 1 << 22;
+/// Segments the plan may stroke to count outlines, a bound on its work.
+const MAX_STROKED: u64 = 1 << 22;
+/// Segments the second walk may trace for their edges.
+const MAX_TRACED: u64 = 1 << 25;
+/// tiny-skia's scratch per segment to fill a path: its transformed copy and
+/// edges; at most 600 measured, at any scale.
+const FILL_BYTES: u64 = 1024;
+/// tiny-skia's scratch per dash of a straight path, round caps included;
+/// 368 measured.
+const DASH_BYTES: u64 = 512;
+/// tiny-skia's scratch per dash of a curved path.
+const CURVED_DASH_BYTES: u64 = 4 << 10;
+/// The most dashes tiny-skia makes of a path; past it, it draws none.
+const MAX_DASHES: f32 = 1_000_000.0;
+/// Outline verbs tiny-skia strokes each dash into, besides its sides: a
+/// rectangle's corners, or a curve's offset quads and caps.
+const DASH_VERBS: u64 = 16;
+/// The longest miter in half pens: tiny-skia bevels a turn within 1/4096
+/// of reversing, so a miter's half angle is at least 0.65 degrees.
+const MITER_RATIO: f32 = 89.0;
+/// The budget's unit: the 350 nanoseconds resvg took to fill a small
+/// rectangle, the cheapest node measured.
+pub(super) const VISIT_NANOS: u64 = 350;
+/// Most top-level layers whose rows a plan keeps for windows that must
+/// never cut them; past it, the render takes one band.
+const MAX_WHOLE: usize = 256;
+
+/// Layer-sized buffers alive together, as wide as their groups up to five
+/// targets and as tall up to five bands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Layers {
+    /// Their bytes uncut.
+    pub area: u64,
+    /// Their bytes a row.
+    pub row: u64,
+}
+
+impl Layers {
+    /// A pixmap of `extent`, as wide as five targets of `width` at most.
+    fn of(extent: Extent, width: u32) -> Self {
+        let row = extent.cols().min(u64::from(width) * 5).saturating_mul(4);
+        Self {
+            area: row.saturating_mul(extent.rows()),
+            row,
+        }
+    }
+
+    /// Bytes they hold in bands of `rows`.
+    pub fn bytes(self, rows: u32) -> u64 {
+        self.area
+            .min(self.row.saturating_mul(u64::from(rows).saturating_mul(5)))
+    }
+
+    /// Either of two sets alive one after the other.
+    fn or(self, other: Self) -> Self {
+        Self {
+            area: self.area.max(other.area),
+            row: self.row.max(other.row),
+        }
+    }
+
+    /// Two sets alive at once.
+    fn and(self, other: Self) -> Self {
+        Self {
+            area: self.area.saturating_add(other.area),
+            row: self.row.saturating_add(other.row),
+        }
+    }
+}
+
+/// The worst moment of a render.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Peak {
+    /// Layer-sized buffers alive together.
+    pub layers: Layers,
+    /// Bytes alive together that do not scale with the band.
+    pub fixed: u64,
+}
+
+impl Peak {
+    /// A moment holding only `layers`.
+    fn layer(layers: Layers) -> Self {
+        Self { layers, fixed: 0 }
+    }
+
+    /// A moment holding only `fixed` bytes.
+    fn bytes(fixed: u64) -> Self {
+        Self {
+            layers: Layers::default(),
+            fixed,
+        }
+    }
+
+    /// Either of two moments that come one after the other.
+    fn or(self, other: Self) -> Self {
+        Self {
+            layers: self.layers.or(other.layers),
+            fixed: self.fixed.max(other.fixed),
+        }
+    }
+
+    /// Two moments at once.
+    fn and(self, other: Self) -> Self {
+        Self {
+            layers: self.layers.and(other.layers),
+            fixed: self.fixed.saturating_add(other.fixed),
+        }
+    }
+}
+
+/// The rows a band needs for resvg's layer windows to hold every layer
+/// whose cut would change the image.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Windows {
+    /// The fewest rows a band may have.
+    pub rows: u64,
+    /// Rows of top-level layers no window may cut, even in a band they do
+    /// not reach: those holding a lighting, displacement or arithmetic
+    /// filter, which panics on a cut layer.
+    pub whole: Vec<(i64, i64)>,
+    /// More such layers than are kept; only one band holds them all.
+    pub too_many: bool,
+}
+
+impl Windows {
+    /// Whether bands of `rows` rows, `count` of them, cut none of the
+    /// layers in `whole`. A band's window runs from two bands above it to
+    /// three below, so it cuts a layer straddling a multiple of `rows`
+    /// from two above the first band to three below the last.
+    pub fn spares(&self, rows: u32, count: u32) -> bool {
+        if count <= 1 {
+            return true;
+        }
+        if self.too_many {
+            return false;
+        }
+        let rows = i64::from(rows);
+        let count = i64::from(count);
+        self.whole.iter().all(|&(top, bottom)| {
+            // The multiples of `rows` strictly inside the layer, against a
+            // window's top (two above a band) and bottom (three below).
+            let first = top.div_euclid(rows) + 1;
+            let last = (bottom - 1).div_euclid(rows);
+            let meets = |low: i64, high: i64| first.max(low) <= last.min(high);
+            !meets(-2, count - 3) && !meets(3, count + 2)
+        })
+    }
+}
+
+/// A render's peak and band needs, and what it takes to time it.
+#[derive(Debug)]
+pub(super) struct Plan {
+    /// The worst moment.
+    pub peak: Peak,
+    /// What bands need.
+    pub windows: Windows,
+    /// Outline verbs counted, kept for the second walk.
+    outlines: Outlines,
+}
+
+/// Outline verbs counted, by path, resolution and pen.
+type Outlines = HashMap<(*const PathData, u32, u32, bool), u64>;
+
+impl Plan {
+    /// Prices the time of rendering `root`'s children under `transform` in
+    /// `bands`, refusing it past `budget` nanoseconds.
+    ///
+    /// # Errors
+    ///
+    /// [`Limit::Deadline`] once the render would take longer than
+    /// `budget`, or the plan would trace more segments than it may.
+    pub fn time(
+        &mut self,
+        root: &Group,
+        transform: Transform,
+        bands: Bands,
+        budget: u64,
+    ) -> Result<u64, ProviderError> {
+        let mut walk = Walk::new(bands.width, Some(bands), budget);
+        walk.outlines = std::mem::take(&mut self.outlines);
+        let pixels = u64::from(bands.width) * u64::from(bands.rows) * u64::from(bands.count);
+        let timed = walk
+            .charge(
+                time::RENDER_NANOS.saturating_add(pixels.saturating_mul(time::BAND_PIXEL_NANOS)),
+            )
+            .and_then(|()| walk.nodes(root, Scope::band(transform, Pass::banded(bands))));
+        self.outlines = std::mem::take(&mut walk.outlines);
+        timed.map(|_| walk.nanos)
+    }
+}
+
+/// Plans rendering `root`'s children under `transform` onto a target
+/// `width` pixels wide.
+///
+/// # Errors
+///
+/// [`Limit::Deadline`] once a walk would visit more than [`MAX_VISITS`]
+/// nodes or stroke more than [`MAX_STROKED`] segments, [`Limit::Memory`]
+/// for an outline too large to count or an embedded SVG, which parsing
+/// drops.
+pub(super) fn plan(root: &Group, transform: Transform, width: u32) -> Result<Plan, ProviderError> {
+    let mut walk = Walk::new(width, None, u64::MAX);
+    let peak = walk.nodes(root, Scope::band(transform, Pass::banded(Bands::default())))?;
+    Ok(Plan {
+        peak,
+        windows: walk.windows,
+        outlines: walk.outlines,
+    })
+}
+
+impl Default for Bands {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            rows: 1,
+            count: 1,
+        }
+    }
+}
+
+/// A box in device pixels, half-open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Extent {
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+}
+
+impl Extent {
+    /// The pixels resvg gives the layer of a group whose bounding box is
+    /// `bbox`: two more each way unless a filter region sets it.
+    fn layer(bbox: NonZeroRect, filtered: bool) -> Self {
+        let pad = if filtered { 0 } else { 2 };
+        let (left, top) = (floor(bbox.x()) - pad, floor(bbox.y()) - pad);
+        let (cols, rows) = (ceil(bbox.width()).max(1), ceil(bbox.height()).max(1));
+        Self {
+            left,
+            top,
+            right: left.saturating_add(cols).saturating_add(2 * pad),
+            bottom: top.saturating_add(rows).saturating_add(2 * pad),
+        }
+    }
+
+    /// The pixels `rect` touches.
+    fn covering(rect: Rect) -> Self {
+        Self {
+            left: floor(rect.left()),
+            top: floor(rect.top()),
+            right: ceil(rect.right()),
+            bottom: ceil(rect.bottom()),
+        }
+    }
+
+    /// Its columns.
+    fn cols(self) -> u64 {
+        time::span(self.left, self.right)
+    }
+
+    /// Its rows.
+    fn rows(self) -> u64 {
+        time::span(self.top, self.bottom)
+    }
+
+    /// Rows a band needs for its window, from two bands above `origin` to
+    /// three below, to hold these rows and the row either side, which
+    /// rounding a band's shift may add.
+    fn contained(self, origin: i64) -> u64 {
+        let below = time::span(origin, self.bottom.saturating_add(1)).div_ceil(3);
+        let above = time::span(self.top.saturating_sub(1), origin).div_ceil(2);
+        below.max(above)
+    }
+}
+
+/// A float rounded down as `as` saturates it.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "mirrors tiny-skia's own saturating cast"
+)]
+fn floor(value: f32) -> i64 {
+    f64::from(value).floor() as i64
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "mirrors tiny-skia's own saturating cast"
+)]
+fn ceil(value: f32) -> i64 {
+    f64::from(value).ceil() as i64
+}
+
+/// Whose windows a node's layers follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frame {
+    /// The band's: a top-level layer's window moves with the band.
+    Band,
+    /// A pattern tile's, which starts at the tile wherever the band is.
+    Tile,
+    /// An `feImage`'s, which is its region in every render alike.
+    Region,
+}
+
+/// Where a node renders.
+#[derive(Clone, Copy, Debug)]
+struct Scope {
+    transform: Transform,
+    frame: Frame,
+    /// The top row of the innermost layer around, or the tile's, which the
+    /// windows of layers inside start from; `None` straight in the band.
+    origin: Option<i64>,
+    /// Layers around the node in the band's frame.
+    depth: u64,
+    /// The rows of the outermost layer around.
+    anchor: Option<(i64, i64)>,
+    /// The rows a band needs for every layer around to lie in its window.
+    chain: u64,
+    /// How the second walk counts the node's work.
+    pass: Pass,
+}
+
+impl Scope {
+    /// Straight in the band, under `transform`, drawn over `pass`.
+    fn band(transform: Transform, pass: Pass) -> Self {
+        Self {
+            transform,
+            frame: Frame::Band,
+            origin: None,
+            depth: 0,
+            anchor: None,
+            chain: 0,
+            pass,
+        }
+    }
+
+    /// A pixmap rendered whole, its windows starting at its own origin.
+    fn whole(transform: Transform, frame: Frame, pass: Pass) -> Self {
+        Self {
+            transform,
+            frame,
+            origin: Some(0),
+            depth: 0,
+            anchor: None,
+            chain: 0,
+            pass,
+        }
+    }
+
+    /// Inside a layer of `extent`, processed in `pass`.
+    fn inside(self, extent: Extent, pass: Pass) -> Self {
+        let link = self.origin.map_or(0, |origin| extent.contained(origin));
+        Self {
+            origin: Some(extent.top),
+            depth: self.depth + 1,
+            anchor: self.anchor.or(Some((extent.top, extent.bottom))),
+            chain: self.chain.max(link),
+            pass,
+            ..self
+        }
+    }
+}
+
+/// A walk over the tree: the first finds the peak and the windows, the
+/// second, given bands, prices their time.
+struct Walk {
+    /// The target's width.
+    width: u32,
+    /// The bands, in the second walk only.
+    bands: Option<Bands>,
+    /// Nodes visited.
+    visits: u64,
+    /// Segments stroked to count outlines.
+    stroked: u64,
+    /// Segments traced for their edges.
+    traced: u64,
+    /// Outline verbs counted, by path, resolution and pen.
+    outlines: Outlines,
+    /// The time of every band, in the second walk.
+    nanos: u64,
+    /// The most `nanos` may reach.
+    budget: u64,
+    /// What bands need, in the first walk.
+    windows: Windows,
+    /// The edges of the path being priced.
+    edges: time::Edges,
+}
+
+impl Walk {
+    /// A walk over a target `width` wide, pricing `bands` within `budget`
+    /// nanoseconds when given them.
+    fn new(width: u32, bands: Option<Bands>, budget: u64) -> Self {
+        Self {
+            width,
+            bands,
+            visits: 0,
+            stroked: 0,
+            traced: 0,
+            outlines: HashMap::new(),
+            nanos: 0,
+            budget,
+            windows: Windows::default(),
+            edges: time::Edges::default(),
+        }
+    }
+
+    /// Counts a node visited in every render of `scope`.
+    fn visit(&mut self, scope: Scope) -> Result<(), ProviderError> {
+        self.visits += 1;
+        if self.visits > MAX_VISITS {
+            return Err(ProviderError::LimitExceeded(Limit::Deadline));
+        }
+        self.charge(scope.pass.renders.saturating_mul(time::NODE_NANOS))
+    }
+
+    /// Adds work to the second walk's time.
+    fn charge(&mut self, nanos: u64) -> Result<(), ProviderError> {
+        if self.bands.is_none() {
+            return Ok(());
+        }
+        self.nanos = self.nanos.saturating_add(nanos);
+        if self.nanos > self.budget {
+            return Err(ProviderError::LimitExceeded(Limit::Deadline));
+        }
+        Ok(())
+    }
+
+    /// Notes that bands need at least `rows` rows.
+    fn need(&mut self, rows: u64) {
+        self.windows.rows = self.windows.rows.max(rows);
+    }
+
+    /// Outline verbs of `data` stroked under `transform`, counted once per
+    /// path and resolution.
+    fn outline(
+        &mut self,
+        data: &PathData,
+        stroke: &Stroke,
+        transform: Transform,
+    ) -> Result<u64, ProviderError> {
+        let res_scale = resolution(transform);
+        let pen = Pen {
+            width: stroke.width().get(),
+            round: stroke.linejoin() == LineJoin::Round || stroke.linecap() == LineCap::Round,
+        };
+        let key = (
+            std::ptr::from_ref(data),
+            res_scale.to_bits(),
+            pen.width.to_bits(),
+            pen.round,
+        );
+        if let Some(&verbs) = self.outlines.get(&key) {
+            return Ok(verbs);
+        }
+        self.stroked = self.stroked.saturating_add(segments(data));
+        if self.stroked > MAX_STROKED {
+            return Err(ProviderError::LimitExceeded(Limit::Deadline));
+        }
+        let verbs = stroke::outline(
+            data,
+            pen,
+            Place::Exact { res_scale },
+            super::FIXED_BYTES / RENDER_VERB_BYTES,
+        )?;
+        self.outlines.insert(key, verbs);
+        Ok(verbs)
+    }
+
+    /// tiny-skia's scratch to stroke `data` under `transform`: the outline
+    /// at the device's resolution and every dash it is cut into.
+    fn stroked(
+        &mut self,
+        data: &PathData,
+        stroke: &Stroke,
+        transform: Transform,
+    ) -> Result<u64, ProviderError> {
+        let verbs = self.outline(data, stroke, transform)?;
+        let outline = verbs
+            .saturating_mul(RENDER_VERB_BYTES)
+            .saturating_add(STROKE_BYTES);
+        let dashes = dashes(data, stroke);
+        if dashes == 0 {
+            return Ok(outline);
+        }
+        let curved = data
+            .segments()
+            .any(|segment| matches!(segment, PathSegment::QuadTo(..) | PathSegment::CubicTo(..)));
+        let each = if curved {
+            CURVED_DASH_BYTES
+        } else {
+            DASH_BYTES
+        };
+        Ok(outline.saturating_add(each.saturating_mul(dashes)))
+    }
+
+    /// `render::render_nodes`.
+    fn nodes(&mut self, parent: &Group, scope: Scope) -> Result<Peak, ProviderError> {
+        let mut peak = Peak::default();
+        for node in parent.children() {
+            peak = peak.or(self.node(node, scope)?);
+        }
+        Ok(peak)
+    }
+
+    /// `render::render_node`.
+    fn node(&mut self, node: &Node, scope: Scope) -> Result<Peak, ProviderError> {
+        self.visit(scope)?;
+        match node {
+            Node::Group(group) => self.group(group, scope),
+            Node::Path(path) => self.path(path, scope),
+            Node::Image(image) => self.image(image, scope),
+            Node::Text(text) => self.group(text.flattened(), scope),
+        }
+    }
+
+    /// `render::render_group`: a layer, holding in turn the children, each
+    /// filter, the clip path and the mask.
+    fn group(&mut self, group: &Group, scope: Scope) -> Result<Peak, ProviderError> {
+        let transform = scope.transform.pre_concat(group.transform());
+        let scope = Scope { transform, ..scope };
+        if !group.should_isolate() {
+            return self.nodes(group, scope);
+        }
+        // resvg skips a group whose box does not transform.
+        let Some(bbox) = group.layer_bounding_box().transform(transform) else {
+            return Ok(Peak::default());
+        };
+        let filtered = !group.filters().is_empty();
+        let extent = Extent::layer(bbox, filtered);
+        self.windows_for(group, extent, scope);
+        let layer = Layers::of(extent, self.width);
+        let inside = self.layer(extent, scope)?;
+        let inner = scope.inside(extent, inside.pass);
+        let mut peak = self.nodes(group, inner)?;
+        for filter in group.filters() {
+            peak = peak.or(self.filter(filter, inner, inside.pixels)?);
+        }
+        if let Some(clip) = group.clip_path() {
+            peak = peak.or(self.clip(clip, inner, layer, inside.pixels)?);
+        }
+        if let Some(mask) = group.mask() {
+            peak = peak.or(self.mask(mask, inner, layer, inside.pixels)?);
+        }
+        Ok(peak.and(Peak::layer(layer)))
+    }
+
+    /// Notes the rows bands need for a layer of `extent`: a filtered
+    /// layer, or one with two layers around it, must lie whole in its
+    /// window wherever a band shows it, and in a pattern's tile every
+    /// layer must.
+    fn windows_for(&mut self, group: &Group, extent: Extent, scope: Scope) {
+        let contained = scope.origin.map_or(0, |origin| extent.contained(origin));
+        match scope.frame {
+            Frame::Region => {}
+            Frame::Tile => self.need(contained),
+            Frame::Band => {
+                if !group.filters().is_empty() {
+                    // Shown by a band, it lies within two bands of it.
+                    self.need((extent.rows() + 1).div_ceil(2));
+                    self.need(contained);
+                }
+                if scope.depth >= 2 {
+                    self.need(contained);
+                }
+                if group.filters().iter().any(|filter| asserts(filter)) {
+                    self.need(scope.chain.max(contained));
+                    let rows = scope.anchor.unwrap_or((extent.top, extent.bottom));
+                    if self.windows.whole.len() < MAX_WHOLE {
+                        self.windows.whole.push(rows);
+                    } else {
+                        self.windows.too_many = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A layer's own time: set up in every render reaching it, its pixels
+    /// cleared and composited onto its parent.
+    fn layer(&mut self, extent: Extent, scope: Scope) -> Result<Inside, ProviderError> {
+        let Some(bands) = self.bands else {
+            return Ok(Inside {
+                pass: scope.pass,
+                pixels: 0,
+            });
+        };
+        let pass = scope.pass;
+        let renders = pass.layer_renders(bands, extent.top, extent.bottom);
+        let cols = extent.cols().min(u64::from(bands.width) * 5);
+        let inner = pass.inside(renders, cols);
+        let pixels = cols.saturating_mul(inner.rows(bands, extent.top, extent.bottom));
+        let composited = if pass.depth == 0 && pass.whole.is_none() {
+            pass.cols(bands, extent.left, extent.right)
+                .saturating_mul(pass.rows(bands, extent.top, extent.bottom))
+        } else {
+            pixels
+        };
+        self.charge(
+            renders
+                .saturating_mul(time::LAYER_NANOS)
+                .saturating_add(pixels.saturating_mul(time::LAYER_PIXEL_NANOS))
+                .saturating_add(composited.saturating_mul(time::COMPOSITE_NANOS)),
+        )?;
+        Ok(Inside {
+            pass: inner,
+            pixels,
+        })
+    }
+
+    /// `path::render`: the fill, then the stroke, each with tiny-skia's
+    /// scratch and a pattern's tile.
+    fn path(&mut self, path: &Path, scope: Scope) -> Result<Peak, ProviderError> {
+        if !path.is_visible() {
+            return Ok(Peak::default());
+        }
+        let data = path.data();
+        let fill = if path.fill().is_some() {
+            segments(data).saturating_mul(FILL_BYTES)
+        } else {
+            0
+        };
+        let stroke = match path.stroke() {
+            Some(stroke) => self.stroked(data, stroke, scope.transform)?,
+            None => 0,
+        };
+        if let Some(fill) = path.fill() {
+            self.fill_time(path, fill, scope)?;
+        }
+        if let Some(stroke) = path.stroke() {
+            self.stroke_time(path, stroke, scope)?;
+        }
+        let paints = [
+            path.fill().map(Fill::paint),
+            path.stroke().map(Stroke::paint),
+        ];
+        let mut tiles = Peak::default();
+        for paint in paints.into_iter().flatten() {
+            if let Paint::Pattern(pattern) = paint {
+                tiles = tiles.or(self.pattern(pattern, scope)?);
+            }
+        }
+        // A pattern's tile is alive while its path is painted.
+        Ok(tiles.and(Peak::bytes(fill.max(stroke))))
+    }
+
+    /// A fill's time: its segments in every render, its edges and pixels
+    /// where it is drawn. Any span of a fill may be narrower than a pixel.
+    fn fill_time(&mut self, path: &Path, fill: &Fill, scope: Scope) -> Result<(), ProviderError> {
+        let Some(bands) = self.bands else {
+            return Ok(());
+        };
+        let data = path.data();
+        let bounds = data.bounds();
+        // resvg does not fill a path without area.
+        if bounds.width() == 0.0 || bounds.height() == 0.0 {
+            return Ok(());
+        }
+        let Some(device) = bounds.transform(scope.transform) else {
+            return Ok(());
+        };
+        let extent = Extent::covering(device);
+        let pass = scope.pass;
+        let count = segments(data);
+        self.edges.begin(
+            (extent.top, extent.bottom),
+            (extent.left, extent.right),
+            count,
+            pass,
+            bands,
+        );
+        // Each contour's closing line is an edge too, given or not.
+        let mut built = 0u64;
+        self.trace(data, scope.transform, true, |edges, piece| {
+            built += 1;
+            let pieces = piece.pieces;
+            let run = if piece.curved() {
+                piece.run(0)
+            } else {
+                time::Run::line(piece.start, piece.end)
+            };
+            edges.push(time::Run {
+                walked: pieces,
+                thin: pieces,
+                held: pieces,
+                count: pieces,
+                ..run
+            });
+        })?;
+        let edges = self.edges.nanos();
+        let pixels = pass
+            .cols(bands, extent.left, extent.right)
+            .saturating_mul(pass.rows(bands, extent.top, extent.bottom));
+        self.charge(
+            pass.renders
+                .saturating_mul(count.saturating_mul(time::SEGMENT_NANOS))
+                .saturating_add(
+                    pass.draws(bands, extent.top, extent.bottom)
+                        .saturating_mul(built.saturating_mul(time::PIECE_NANOS)),
+                )
+                .saturating_add(edges)
+                .saturating_add(pixels.saturating_mul(paint_nanos(fill.paint()))),
+        )
+    }
+
+    /// A stroke's time: its outline and dashes made in every render, the
+    /// edges of each where it is drawn, or the steps of a hairline, and the
+    /// pixels.
+    fn stroke_time(
+        &mut self,
+        path: &Path,
+        stroke: &Stroke,
+        scope: Scope,
+    ) -> Result<(), ProviderError> {
+        let Some(bands) = self.bands else {
+            return Ok(());
+        };
+        let data = path.data();
+        let Some(device) = path.stroke_bounding_box().transform(scope.transform) else {
+            return Ok(());
+        };
+        let extent = Extent::covering(device);
+        let verbs = self.outline(data, stroke, scope.transform)?;
+        let dashes = dashes(data, stroke);
+        let pass = scope.pass;
+        let draws = pass.draws(bands, extent.top, extent.bottom);
+        let edges = if hairline(path, stroke, scope.transform) {
+            // tiny-skia steps along each line it flattens a hairline into,
+            // a pixel at a time, and each dash is a line of its own.
+            let (mut steps, mut lines) = (0u64, dashes);
+            self.trace(data, scope.transform, false, |_, piece| {
+                steps = steps.saturating_add(whole(piece.device));
+                lines = lines.saturating_add(piece.lines());
+            })?;
+            steps
+                .saturating_mul(pass.times())
+                .saturating_add(draws.saturating_mul(lines.saturating_mul(3)))
+                .saturating_mul(time::HAIRLINE_NANOS)
+        } else {
+            let nib = Nib::of(stroke, scope.transform);
+            let Some(device) = data.bounds().transform(scope.transform) else {
+                return Ok(());
+            };
+            let reach = Extent::covering(device);
+            self.edges.begin(
+                (reach.top - nib.tip, reach.bottom + nib.tip),
+                (reach.left - nib.tip, reach.right + nib.tip),
+                segments(data),
+                pass,
+                bands,
+            );
+            self.trace(data, scope.transform, false, |edges, piece| {
+                nib.push(edges, piece)
+            })?;
+            self.edges.nanos()
+        };
+        let pixels = pass
+            .cols(bands, extent.left, extent.right)
+            .saturating_mul(pass.rows(bands, extent.top, extent.bottom));
+        let made = verbs
+            .saturating_mul(time::STROKE_NANOS + time::SEGMENT_NANOS)
+            .saturating_add(dashes.saturating_mul(time::DASH_NANOS));
+        let built = verbs.saturating_add(dashes.saturating_mul(DASH_VERBS));
+        self.charge(
+            pass.renders
+                .saturating_mul(made)
+                .saturating_add(draws.saturating_mul(built.saturating_mul(time::PIECE_NANOS)))
+                .saturating_add(edges)
+                .saturating_add(pixels.saturating_mul(paint_nanos(stroke.paint()))),
+        )
+    }
+
+    /// Hands each segment of `data` under `transform` to `each`, with the
+    /// lines closing each contour when `close`, as filling does.
+    fn trace(
+        &mut self,
+        data: &PathData,
+        transform: Transform,
+        close: bool,
+        mut each: impl FnMut(&mut time::Edges, Piece),
+    ) -> Result<(), ProviderError> {
+        self.traced = self.traced.saturating_add(segments(data));
+        if self.traced > MAX_TRACED {
+            return Err(ProviderError::LimitExceeded(Limit::Deadline));
+        }
+        let edges = &mut self.edges;
+        let mut add = |points: &[Point], first: bool| {
+            each(edges, Piece::new(points, transform, first));
+        };
+        let (mut start, mut at, mut first) = (Point::zero(), Point::zero(), true);
+        for segment in data.segments() {
+            match segment {
+                PathSegment::MoveTo(to) => {
+                    if close && at != start {
+                        add(&[at, start], first);
+                    }
+                    (start, at, first) = (to, to, true);
+                    continue;
+                }
+                PathSegment::LineTo(to) => {
+                    add(&[at, to], first);
+                    at = to;
+                }
+                PathSegment::QuadTo(control, to) => {
+                    add(&[at, control, to], first);
+                    at = to;
+                }
+                PathSegment::CubicTo(control, other, to) => {
+                    add(&[at, control, other, to], first);
+                    at = to;
+                }
+                PathSegment::Close => {
+                    add(&[at, start], first);
+                    at = start;
+                }
+            }
+            first = false;
+        }
+        if close && at != start {
+            add(&[at, start], first);
+        }
+        Ok(())
+    }
+
+    /// `image::render`: the raster decoded whole in every render reaching
+    /// it, then drawn.
+    fn image(&mut self, image: &Image, scope: Scope) -> Result<Peak, ProviderError> {
+        let bytes = image_bytes(image.kind())?;
+        if let Some(bands) = self.bands
+            && image.is_visible()
+            && let Some(((width, height), _)) = raster(image.kind())
+        {
+            let pass = scope.pass;
+            let decode = time::decode_nanos(image.kind(), u64::from(width) * u64::from(height));
+            #[expect(clippy::cast_precision_loss, reason = "rasters stay below 2^24 a side")]
+            let rect = Rect::from_xywh(0.0, 0.0, width as f32, height as f32)
+                .and_then(|rect| rect.transform(scope.transform));
+            let pixels = rect.map_or(0, |rect| {
+                let extent = Extent::covering(rect);
+                pass.cols(bands, extent.left, extent.right)
+                    .saturating_mul(pass.rows(bands, extent.top, extent.bottom))
+            });
+            self.charge(
+                pass.renders
+                    .saturating_mul(decode)
+                    .saturating_add(pixels.saturating_mul(time::IMAGE_DRAW_NANOS)),
+            )?;
+        }
+        Ok(Peak::bytes(bytes))
+    }
+
+    /// `path::render_pattern_pixmap`: a tile at the pattern's device size,
+    /// holding its content rendered at that scale, in every render.
+    fn pattern(&mut self, pattern: &Pattern, scope: Scope) -> Result<Peak, ProviderError> {
+        let (sx, sy) = scope.transform.pre_concat(pattern.transform()).get_scale();
+        let rect = pattern.rect();
+        let (width, height) = (pixels(rect.width() * sx), pixels(rect.height() * sy));
+        if width == 0 || height == 0 {
+            return Ok(Peak::default());
+        }
+        let tile = (u64::from(width), u64::from(height));
+        let renders = scope.pass.renders;
+        self.charge(renders.saturating_mul((tile.0 * tile.1).saturating_mul(time::TILE_NANOS)))?;
+        let content = Scope::whole(
+            Transform::from_scale(sx, sy),
+            Frame::Tile,
+            Pass::whole(renders, tile),
+        );
+        let content = self.nodes(pattern.root(), content)?;
+        Ok(content.and(Peak::bytes(rgba(width, height))))
+    }
+
+    /// `clip::apply`: a pixmap holding in turn the content and the nested
+    /// clip path, then the mask made from it, over the whole layer.
+    fn clip(
+        &mut self,
+        clip: &ClipPath,
+        scope: Scope,
+        layer: Layers,
+        pixels: u64,
+    ) -> Result<Peak, ProviderError> {
+        self.charge(pixels.saturating_mul(time::CLIP_NANOS))?;
+        let inside = Scope {
+            transform: scope.transform.pre_concat(clip.transform()),
+            ..scope
+        };
+        let mut peak = self.clip_children(clip.root(), inside, layer, pixels)?;
+        if let Some(nested) = clip.clip_path() {
+            peak = peak.or(self.clip(nested, scope, layer, pixels)?);
+        }
+        Ok(peak.or(Peak::layer(layer)).and(Peak::layer(layer)))
+    }
+
+    /// `clip::draw_children`: a clipped group draws onto a pixmap of its own.
+    fn clip_children(
+        &mut self,
+        parent: &Group,
+        scope: Scope,
+        layer: Layers,
+        pixels: u64,
+    ) -> Result<Peak, ProviderError> {
+        let mut peak = Peak::default();
+        for node in parent.children() {
+            self.visit(scope)?;
+            let node = match node {
+                Node::Path(path) => self.path(path, scope)?,
+                Node::Text(text) => self.clip_children(text.flattened(), scope, layer, pixels)?,
+                Node::Group(group) => {
+                    let transform = scope.transform.pre_concat(group.transform());
+                    let scope = Scope { transform, ..scope };
+                    let children = self.clip_children(group, scope, layer, pixels)?;
+                    match group.clip_path() {
+                        Some(clip) => {
+                            self.charge(pixels.saturating_mul(time::CLIP_NANOS))?;
+                            children
+                                .or(self.clip(clip, scope, layer, pixels)?)
+                                .and(Peak::layer(layer))
+                        }
+                        None => children,
+                    }
+                }
+                Node::Image(_) => Peak::default(),
+            };
+            peak = peak.or(node);
+        }
+        Ok(peak)
+    }
+
+    /// `mask::apply`: a pixmap holding in turn the content beside an alpha
+    /// mask and the nested mask, then the mask made from it. (An empty mask
+    /// allocates nothing, but usvg drops what it masks before rendering.)
+    fn mask(
+        &mut self,
+        mask: &Mask,
+        scope: Scope,
+        layer: Layers,
+        pixels: u64,
+    ) -> Result<Peak, ProviderError> {
+        self.charge(pixels.saturating_mul(time::MASK_NANOS))?;
+        let mut peak = self.nodes(mask.root(), scope)?.and(Peak::layer(layer));
+        if let Some(nested) = mask.mask() {
+            peak = peak.or(self.mask(nested, scope, layer, pixels)?);
+        }
+        Ok(peak.or(Peak::layer(layer)).and(Peak::layer(layer)))
+    }
+
+    /// `filter::apply`: every primitive's result kept to the end, the inputs
+    /// and output of the one running, and its scratch, each the size of the
+    /// region; an `feImage` renders its content into one more. Each
+    /// primitive runs over the whole region in every render reaching it.
+    fn filter(
+        &mut self,
+        filter: &filter::Filter,
+        scope: Scope,
+        layer_pixels: u64,
+    ) -> Result<Peak, ProviderError> {
+        let transform = scope.transform;
+        let Some(region) = filter.rect().transform(transform) else {
+            return Ok(Peak::default());
+        };
+        let region = region.to_int_rect();
+        // Rounding a shifted layer can add a pixel each way.
+        let (width, height) = (
+            region.width().saturating_add(1),
+            region.height().saturating_add(1),
+        );
+        let pixels = u64::from(width) * u64::from(height);
+        let bytes = rgba(width, height);
+        let primitives = filter.primitives().len() as u64;
+        let mut fixed = bytes.saturating_mul(primitives.saturating_add(6));
+        let (sx, sy) = transform.get_scale();
+        // The region is the layer, at most, in every render reaching it.
+        let processed = layer_pixels.min(scope.pass.renders.saturating_mul(pixels));
+        let mut per_pixel = time::FILTER_NANOS;
+        for primitive in filter.primitives() {
+            per_pixel = per_pixel.saturating_add(time::primitive_nanos(
+                primitive.kind(),
+                (width, height),
+                (sx, sy),
+            ));
+            if let filter::Kind::Image(image) = primitive.kind() {
+                // Its layers are clipped to the region, not to the band.
+                let content = Scope::whole(
+                    Transform::from_scale(sx, sy),
+                    Frame::Region,
+                    Pass::whole(scope.pass.renders, (u64::from(width), u64::from(height))),
+                );
+                let content = self.nodes(image.root(), content)?;
+                fixed = fixed
+                    .saturating_add(
+                        content
+                            .layers
+                            .area
+                            .min(content.layers.row.saturating_mul(u64::from(height))),
+                    )
+                    .saturating_add(content.fixed);
+            }
+        }
+        self.charge(processed.saturating_mul(per_pixel))?;
+        Ok(Peak::bytes(fixed))
+    }
+}
+
+/// A layer's work as the second walk counts it.
+struct Inside {
+    /// How its content renders.
+    pass: Pass,
+    /// Its pixels over every render.
+    pixels: u64,
+}
+
+/// A segment of a path under its device transform.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    /// Where it starts and ends in user space.
+    from: Point,
+    to: Point,
+    /// The corners of its control points' device box.
+    low: Point,
+    high: Point,
+    /// Where it starts and ends on the device.
+    start: Point,
+    end: Point,
+    /// Its control polygon's length in user units and device pixels.
+    length: f32,
+    device: f32,
+    /// Monotone pieces it may cross a row with.
+    pieces: u64,
+    /// Whether it starts a contour.
+    first: bool,
+}
+
+impl Piece {
+    /// The segment through `points`, mapped by `transform`.
+    fn new(points: &[Point], transform: Transform, first: bool) -> Self {
+        let mut device = [Point::zero(); 4];
+        for (slot, point) in device.iter_mut().zip(points) {
+            *slot = *point;
+            transform.map_point(slot);
+        }
+        let device = &device[..points.len()];
+        let (low, high) = device
+            .iter()
+            .fold((device[0], device[0]), |(low, high), point| {
+                (
+                    Point::from_xy(low.x.min(point.x), low.y.min(point.y)),
+                    Point::from_xy(high.x.max(point.x), high.y.max(point.y)),
+                )
+            });
+        let polygon = |points: &[Point]| {
+            points
+                .windows(2)
+                .map(|pair| pair[0].distance(pair[1]))
+                .sum::<f32>()
+        };
+        Self {
+            from: points[0],
+            to: points[points.len() - 1],
+            low,
+            high,
+            start: device[0],
+            end: device[device.len() - 1],
+            length: polygon(points),
+            device: polygon(device),
+            pieces: time::pieces(points.len()),
+            first,
+        }
+    }
+
+    /// Whether it is a curve.
+    fn curved(self) -> bool {
+        self.pieces > 1
+    }
+
+    /// The lines tiny-skia flattens it into for a hairline: one for a
+    /// line, and for a curve as many as bring it within a pixel, which
+    /// grow as the square root of its size, at most 512.
+    fn lines(self) -> u64 {
+        if !self.curved() {
+            return 1;
+        }
+        whole(self.device.sqrt() * 6.0).saturating_add(2).min(512)
+    }
+
+    /// Its rows and columns, widened by `pad`.
+    fn run(self, pad: i64) -> time::Run {
+        Self::boxed(self.low, self.high, pad)
+    }
+
+    /// The rows and columns within `reach` of `point`.
+    fn around(point: Point, reach: i64) -> time::Run {
+        Self::boxed(point, point, reach)
+    }
+
+    /// The rows and columns from `low` to `high`, widened by `pad`.
+    fn boxed(low: Point, high: Point, pad: i64) -> time::Run {
+        let top = floor(low.y).saturating_sub(pad);
+        let left = floor(low.x).saturating_sub(pad);
+        time::Run {
+            top,
+            bottom: ceil(high.y).saturating_add(pad).max(top.saturating_add(1)),
+            left,
+            right: ceil(high.x).saturating_add(pad).max(left.saturating_add(1)),
+            ..time::Run::default()
+        }
+    }
+}
+
+/// A pen wider than a pixel, as tiny-skia outlines a stroke with it on the
+/// device. Inside its sides a span is at least the pen wide; only the ends
+/// of each side, a curve's top and bottom, and each join, cap and dash end
+/// may make spans narrower than a pixel.
+#[derive(Clone, Copy, Debug)]
+struct Nib {
+    /// Rows and columns its sides reach past the path: half the pen and a
+    /// pixel.
+    pad: i64,
+    /// How far a join or cap reaches from its point: a miter's length at
+    /// the limit, else the pad.
+    tip: i64,
+    /// Rows a miter's tip is narrower than a pixel.
+    spike: u64,
+    /// Edges a join or cap adds: a round one's arcs and the inner join's
+    /// two lines, or a few lines.
+    join: u64,
+    /// Edges each end of a dash adds.
+    cap: u64,
+    /// Dashes a unit of length holds, none when undashed.
+    density: f32,
+    /// Dashes a period of the pattern holds.
+    period: u64,
+    /// Half the pen in user units, and how they map to the device.
+    half: f32,
+    transform: Transform,
+}
+
+impl Nib {
+    /// `stroke`'s pen under `transform`.
+    fn of(stroke: &Stroke, transform: Transform) -> Self {
+        let pen = stroke.width().get() * spread(transform);
+        let pad = ceil(pen / 2.0).saturating_add(1);
+        // tiny-skia draws a round join or cap as conics, each split into
+        // quads until within a quarter pixel: a few more as the pen grows.
+        let arcs = whole(pen / 8.0).saturating_add(8);
+        // A miter at the ratio `limit` has a half angle whose sine is its
+        // inverse; its tip is narrower than a pixel for a pixel over twice
+        // that angle's tangent, half the root of `limit² - 1`.
+        let limit = stroke.miterlimit().get().clamp(1.0, MITER_RATIO);
+        let (tip, spike, join) = match stroke.linejoin() {
+            LineJoin::Miter | LineJoin::MiterClip => (
+                pad.max(ceil(limit * pen / 2.0).saturating_add(1)),
+                whole((limit * limit - 1.0).sqrt() / 2.0).saturating_add(2),
+                4,
+            ),
+            LineJoin::Round => (pad, 0, arcs.saturating_add(2)),
+            LineJoin::Bevel => (pad, 0, 3),
+        };
+        let cap = match stroke.linecap() {
+            LineCap::Round => arcs,
+            LineCap::Square => 3,
+            LineCap::Butt => 1,
+        };
+        Self {
+            pad,
+            tip,
+            spike,
+            join: join.max(cap),
+            cap,
+            density: dash_density(stroke),
+            period: stroke
+                .dasharray()
+                .map_or(0, |array| (array.len() / 2) as u64),
+            half: stroke.width().get() / 2.0,
+            transform,
+        }
+    }
+
+    /// Adds the outline along `piece`: both sides, twice that for a curve
+    /// whose offset may loop; the join or cap at its end, and at its start
+    /// when it starts a contour; a curve's top and bottom; and the ends of
+    /// its dashes, spread along it as the pattern repeats.
+    fn push(self, edges: &mut time::Edges, piece: Piece) {
+        let along = piece.run(self.pad);
+        let normal = Point::from_xy(piece.from.y - piece.to.y, piece.to.x - piece.from.x);
+        let length = normal.length();
+        if piece.curved() || !length.is_normal() {
+            let sides = piece.pieces.saturating_mul(4);
+            edges.push(time::Run {
+                walked: sides,
+                held: sides,
+                count: sides,
+                ..along
+            });
+        } else {
+            // tiny-skia offsets a line by half the pen in user space.
+            let offset =
+                Point::from_xy(normal.x * self.half / length, normal.y * self.half / length);
+            for sign in [1.0, -1.0] {
+                let mut ends = [
+                    Point::from_xy(
+                        piece.from.x + offset.x * sign,
+                        piece.from.y + offset.y * sign,
+                    ),
+                    Point::from_xy(piece.to.x + offset.x * sign, piece.to.y + offset.y * sign),
+                ];
+                self.transform.map_points(&mut ends);
+                edges.push(time::Run::line(ends[0], ends[1]));
+            }
+        }
+        // A miter's tip is narrower than a pixel for `spike` rows, and two
+        // corners of each side's end for two rows each.
+        let box_rows =
+            u64::try_from(self.tip.saturating_mul(2).saturating_add(1)).unwrap_or(u64::MAX);
+        let join = |point| time::Run {
+            walked: self.join,
+            thin: (self.spike + 4).div_ceil(box_rows),
+            held: self.join,
+            count: self.join,
+            ..Piece::around(point, self.tip)
+        };
+        edges.push(join(piece.end));
+        if piece.first {
+            edges.push(join(piece.start));
+        }
+        if piece.curved() {
+            for y in [piece.low.y, piece.high.y] {
+                let row = Piece::around(Point::from_xy(piece.low.x, y), self.pad);
+                edges.push(time::Run {
+                    thin: 2,
+                    left: along.left,
+                    right: along.right,
+                    ..row
+                });
+            }
+        }
+        if self.density <= 0.0 {
+            return;
+        }
+        let ends = whole((piece.length * self.density).min(MAX_DASHES)).saturating_mul(2);
+        if ends == 0 {
+            return;
+        }
+        // An end's edges reach `pad` rows each way, and its two corners
+        // are narrower than a pixel for two rows each. Ends lie evenly
+        // along the segment, so the rows share them evenly.
+        let reach = u64::try_from(self.pad.saturating_mul(2).saturating_add(1)).unwrap_or(u64::MAX);
+        let rows = time::span(along.top, along.bottom).max(1);
+        let walked = ends
+            .saturating_mul(self.cap)
+            .saturating_mul(reach)
+            .div_ceil(rows);
+        let thin = ends.saturating_mul(4).div_ceil(rows);
+        let (cell_rows, cell_cols) = edges.cell();
+        #[expect(clippy::cast_precision_loss, reason = "a pad stays below 2^24")]
+        let near = cell_rows.hypot(cell_cols) + reach as f32;
+        let share = (near / piece.device.max(1.0)).min(1.0);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a fraction of at most 2^23 ends"
+        )]
+        let per_cell = whole(ends as f32 * share).saturating_add(self.period.saturating_mul(2));
+        // A cell may hold more than its share: the ends of one period.
+        edges.push(time::Run {
+            walked,
+            thin,
+            held: per_cell.saturating_mul(self.cap),
+            count: ends.saturating_mul(self.cap),
+            ..along
+        });
+    }
+}
+
+/// Whether tiny-skia draws `path`'s `stroke` under `transform` as a
+/// hairline: an anti-aliased pen at most about a pixel wide each way.
+fn hairline(path: &Path, stroke: &Stroke, transform: Transform) -> bool {
+    if !path.rendering_mode().use_shape_antialiasing() {
+        return false;
+    }
+    let width = stroke.width().get();
+    // tiny-skia's quick length: the longer side and half the shorter.
+    let reach = |x: f32, y: f32| {
+        let (x, y) = (x.abs(), y.abs());
+        x.max(y) + x.min(y) / 2.0
+    };
+    reach(transform.sx * width, transform.ky * width) <= 1.0
+        && reach(transform.kx * width, transform.sy * width) <= 1.0
+}
+
+/// The most a transform stretches any length: at most the root of the sum
+/// of its squared scales and skews.
+fn spread(transform: Transform) -> f32 {
+    let spread = (transform.sx * transform.sx
+        + transform.kx * transform.kx
+        + transform.ky * transform.ky
+        + transform.sy * transform.sy)
+        .sqrt();
+    if spread.is_finite() && spread > 0.0 {
+        spread
+    } else {
+        1.0
+    }
+}
+
+/// Whether a filter holds a primitive that panics on a cut layer: one that
+/// requires its inputs and output to be the region's size.
+fn asserts(filter: &filter::Filter) -> bool {
+    filter
+        .primitives()
+        .iter()
+        .any(|primitive| match primitive.kind() {
+            filter::Kind::DiffuseLighting(_)
+            | filter::Kind::SpecularLighting(_)
+            | filter::Kind::DisplacementMap(_) => true,
+            filter::Kind::Composite(composite) => matches!(
+                composite.operator(),
+                filter::CompositeOperator::Arithmetic { .. }
+            ),
+            _ => false,
+        })
+}
+
+/// What a pixel of `paint` costs.
+fn paint_nanos(paint: &Paint) -> u64 {
+    match paint {
+        Paint::Color(_) => time::SOLID_NANOS,
+        Paint::LinearGradient(gradient) => time::gradient_nanos(gradient.stops().len()),
+        Paint::RadialGradient(gradient) => time::gradient_nanos(gradient.stops().len()),
+        Paint::Pattern(_) => time::PATTERN_NANOS,
+    }
+}
+
+/// Dashes tiny-skia cuts `data` into, none when undashed.
+fn dashes(data: &PathData, stroke: &Stroke) -> u64 {
+    if stroke.dasharray().is_none() {
+        return 0;
+    }
+    whole((length(data) * dash_density(stroke)).min(MAX_DASHES))
+}
+
+/// Dashes a unit of length holds, none when undashed.
+fn dash_density(stroke: &Stroke) -> f32 {
+    let Some(array) = stroke.dasharray() else {
+        return 0.0;
+    };
+    let period: f32 = array.iter().sum();
+    (array.len() / 2) as f32 / period
+}
+
+/// A float cast as resvg casts it: saturating, nothing for not a number.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "mirrors resvg's own saturating cast"
+)]
+fn saturating_u32(value: f32) -> u32 {
+    value as u32
+}
+
+/// Segments of a path, closes included.
+fn segments(data: &PathData) -> u64 {
+    data.segments()
+        .filter(|segment| !matches!(segment, PathSegment::MoveTo(_)))
+        .count() as u64
+}
+
+/// tiny-skia's resolution scale for a transform: the longer column.
+fn resolution(transform: Transform) -> f32 {
+    let x = Point::from_xy(transform.sx, transform.kx).length();
+    let y = Point::from_xy(transform.ky, transform.sy).length();
+    let scale = x.max(y);
+    if x.is_finite() && y.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// At least the length of every contour: chords of lines, control polygons
+/// of curves, and each close back to its start.
+fn length(data: &PathData) -> f32 {
+    let mut length = 0.0f32;
+    let (mut start, mut at) = (Point::zero(), Point::zero());
+    let mut walk = |to: Point, at: &mut Point| {
+        length += at.distance(to);
+        *at = to;
+    };
+    for segment in data.segments() {
+        match segment {
+            PathSegment::MoveTo(to) => (start, at) = (to, to),
+            PathSegment::LineTo(to) => walk(to, &mut at),
+            PathSegment::QuadTo(control, to) => {
+                walk(control, &mut at);
+                walk(to, &mut at);
+            }
+            PathSegment::CubicTo(first, second, to) => {
+                walk(first, &mut at);
+                walk(second, &mut at);
+                walk(to, &mut at);
+            }
+            PathSegment::Close => walk(start, &mut at),
+        }
+    }
+    length
+}
+
+/// A count rounded up, nothing when it is not a number.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "`as` saturates, and the counts are bounded before casting"
+)]
+fn whole(count: f32) -> u64 {
+    count.ceil() as u64
+}
+
+/// `image::render`: the raster decoded whole.
+fn image_bytes(kind: &ImageKind) -> Result<u64, ProviderError> {
+    match kind {
+        // Parsing drops embedded SVG, so this is never reached.
+        ImageKind::SVG(_) => Err(ProviderError::LimitExceeded(Limit::Memory)),
+        _ => raster(kind)
+            .map(|(_, bytes)| bytes)
+            .ok_or_else(|| ProviderError::Corrupt("unreadable embedded image".into())),
+    }
+}
+
+/// The size resvg decodes a raster at, and what decoding it holds: the
+/// raster beside the pixmap it becomes and the codec's own buffers. A
+/// progressive JPEG keeps its coefficients, six bytes a pixel. A GIF
+/// decodes its first frame at that frame's size, whatever its screen. A
+/// WebP holds five times its RGBA: a lossy frame decodes through YUV and an
+/// alpha plane decoded as lossless RGBA, and an animation composites onto a
+/// canvas of its own. image-webp sizes a lossy frame from the frame's own
+/// header before comparing it with the image's, so the two must agree.
+/// `None` for a raster that does not read so.
+pub(super) fn raster(kind: &ImageKind) -> Option<((u32, u32), u64)> {
+    let (size, times) = match kind {
+        ImageKind::JPEG(data) | ImageKind::PNG(data) => {
+            let size = imagesize::blob_size(data).ok()?;
+            let side = |length: usize| u32::try_from(length).unwrap_or(u32::MAX);
+            ((side(size.width), side(size.height)), 3)
+        }
+        ImageKind::GIF(data) => {
+            let mut options = gif::DecodeOptions::new();
+            options.skip_frame_decoding(true);
+            let mut decoder = options.read_info(data.as_slice()).ok()?;
+            let frame = decoder.next_frame_info().ok()??;
+            ((u32::from(frame.width), u32::from(frame.height)), 3)
+        }
+        ImageKind::WEBP(data) => {
+            let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data.as_slice())).ok()?;
+            let size = decoder.dimensions();
+            if decoder.is_animated() || decoder.is_lossy() {
+                crate::check_webp_frame(Cursor::new(data.as_slice()), size, decoder.is_animated())
+                    .ok()?;
+            }
+            (size, 5)
+        }
+        ImageKind::SVG(_) => return None,
+    };
+    Some((size, rgba(size.0, size.1).saturating_mul(times)))
+}
+
+/// Bytes of a premultiplied RGBA pixmap.
+fn rgba(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height) * 4
+}
+
+/// Whole pixels as resvg rounds a device length; `as` saturates as there.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "mirrors resvg's own saturating cast"
+)]
+fn pixels(length: f32) -> u32 {
+    length.round() as u32
+}
+
+#[cfg(test)]
+mod tests;
