@@ -42,7 +42,7 @@ use lt_input::{
 use lt_theme::{BackgroundMode, ColorToken};
 
 use super::{
-    ReaderView, TOOLBAR_HEIGHT, composition, input,
+    ReaderView, composition, input,
     settings::SettingsModel,
     theme::{alpha, paint},
 };
@@ -225,8 +225,8 @@ impl ReaderView {
         if command.id() != CommandId::BindingInspector {
             return false;
         }
-        if self.inspector.session.is_some() {
-            self.close_inspector(window, cx);
+        if self.binding_inspector.session.is_some() {
+            self.close_binding_inspector(window, cx);
         } else {
             self.open_inspector(window, cx);
         }
@@ -236,13 +236,13 @@ impl ReaderView {
     /// Whether the binding inspector is open.
     #[must_use]
     pub fn inspector_open(&self) -> bool {
-        self.inspector.session.is_some()
+        self.binding_inspector.session.is_some()
     }
 
     /// The context the inspector explains inputs in, while it is open.
     #[must_use]
     pub fn inspector_context(&self) -> Option<lt_input::Context> {
-        self.inspector
+        self.binding_inspector
             .session
             .as_ref()
             .map(|session| session.context)
@@ -251,13 +251,13 @@ impl ReaderView {
     /// Why the typed input names nothing.
     #[must_use]
     pub fn inspector_message(&self) -> Option<&str> {
-        self.inspector.session.as_ref()?.error.as_deref()
+        self.binding_inspector.session.as_ref()?.error.as_deref()
     }
 
     /// What the inspector says about the input it explained last.
     #[must_use]
     pub fn inspector_report(&self) -> Option<InspectorReport> {
-        let session = self.inspector.session.as_ref()?;
+        let session = self.binding_inspector.session.as_ref()?;
         let explanation = session.explanation.as_ref()?;
         let (command, origin) = match &explanation.verdict {
             Verdict::Runs { invocation, bound } => (
@@ -305,9 +305,9 @@ impl ReaderView {
 
     /// Whether the inspector's field has an input-method composition open.
     pub(super) fn inspector_composing(&self, window: &mut Window, cx: &mut App) -> bool {
-        self.inspector.session.is_some()
+        self.binding_inspector.session.is_some()
             && self
-                .inspector
+                .binding_inspector
                 .field
                 .as_ref()
                 .is_some_and(|(field, _)| composition::composing(field, window, cx))
@@ -315,7 +315,7 @@ impl ReaderView {
 
     fn open_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let previous = window.focused(cx);
-        if self.inspector.field.is_none() {
+        if self.binding_inspector.field.is_none() {
             if !cx.has_global::<KitTheme>() {
                 // The field is a Kit component.
                 gpui_kit::init(cx);
@@ -334,16 +334,16 @@ impl ReaderView {
             );
             self.track_text_input(field.read(cx).focus_handle(cx));
             let guarded = field.clone();
-            self.inspector.guard = Some(composition::intercept(
+            self.binding_inspector.guard = Some(composition::intercept(
                 window.window_handle(),
                 move |_, _| vec![guarded.clone()],
                 cx,
             ));
-            self.inspector.field = Some((field, changes));
+            self.binding_inspector.field = Some((field, changes));
             let pad = cx.focus_handle();
             let reader = cx.entity().downgrade();
             let handle = window.window_handle();
-            self.inspector.capture = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            self.binding_inspector.capture = Some(cx.intercept_keystrokes(move |event, window, cx| {
                 if window.window_handle() == handle {
                     // A closed reader takes nothing.
                     let _ = reader.update(cx, |reader, cx| {
@@ -351,26 +351,26 @@ impl ReaderView {
                     });
                 }
             }));
-            self.inspector.blur = Some(cx.on_blur(&pad, window, |reader, _, _| {
+            self.binding_inspector.blur = Some(cx.on_blur(&pad, window, |reader, _, _| {
                 reader.forget_inspector_input();
             }));
-            self.inspector.pad = Some(pad);
+            self.binding_inspector.pad = Some(pad);
         }
         super::settings::style_search(&self.appearance.theme, cx);
-        let field = self.inspector.field().clone();
+        let field = self.binding_inspector.field().clone();
         field.update(cx, |field, cx| {
             field.set_placeholder(PLACEHOLDER, window, cx);
             field.set_value("", window, cx);
         });
-        self.inspector.pad().clone().focus(window, cx);
-        self.inspector.session = Some(Session {
+        self.binding_inspector.pad().clone().focus(window, cx);
+        self.binding_inspector.session = Some(Session {
             previous,
             context: lt_input::Context::Viewer,
             input: None,
             explanation: None,
             error: None,
             chords: Vec::new(),
-            held: self.inspector.pressing.clone(),
+            held: self.binding_inspector.pressing.clone(),
             mouse: MouseRecognizer::default(),
             gesture: None,
             file_text: None,
@@ -381,13 +381,13 @@ impl ReaderView {
         // read off the UI thread, and meanwhile from the text it is saved as.
         let file = SettingsModel::global(cx)
             .and_then(|model| model.read(cx).keymap_file().map(Path::to_path_buf));
-        self.inspector.reading = file.map(|path| {
+        self.binding_inspector.reading = file.map(|path| {
             let read = cx.background_spawn(async move { std::fs::read_to_string(path).ok() });
             cx.spawn(async move |reader, cx| {
                 let text = read.await;
                 // A closed reader has nothing to show it in.
                 let _ = reader.update(cx, |reader, cx| {
-                    if let Some(session) = reader.inspector.session.as_mut() {
+                    if let Some(session) = reader.binding_inspector.session.as_mut() {
                         session.file_text = text;
                     }
                     reader.restate_inspector(cx);
@@ -399,12 +399,12 @@ impl ReaderView {
     }
 
     /// Closes the inspector and gives the keyboard back to what had it.
-    pub fn close_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.inspector.session.take() else {
+    pub fn close_binding_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.binding_inspector.session.take() else {
             return;
         };
-        self.inspector.reading = None;
-        composition::cancel(self.inspector.field(), window, cx);
+        self.binding_inspector.reading = None;
+        composition::cancel(self.binding_inspector.field(), window, cx);
         session
             .previous
             .unwrap_or_else(|| self.focus.clone())
@@ -415,7 +415,7 @@ impl ReaderView {
     /// The window lost focus, so a key that was down may never be reported
     /// up, and a gesture being drawn is over.
     pub(super) fn forget_inspector_input(&mut self) {
-        if let Some(session) = self.inspector.session.as_mut() {
+        if let Some(session) = self.binding_inspector.session.as_mut() {
             session.held = None;
             session.gesture = None;
             session.mouse.reset();
@@ -426,7 +426,7 @@ impl ReaderView {
     /// user's changes are saved and on which lines, and what the input shown
     /// does now.
     pub(super) fn restate_inspector(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.inspector.session.as_mut() else {
+        let Some(session) = self.binding_inspector.session.as_mut() else {
             return;
         };
         let (file, overrides) = SettingsModel::global(cx).map_or((None, None), |model| {
@@ -449,7 +449,7 @@ impl ReaderView {
     /// Explains `input` in the session's context and shows the answer.
     /// Returns whether a command would run.
     fn inspect(&mut self, input: Input, cx: &mut Context<Self>) -> bool {
-        let Some(session) = self.inspector.session.as_ref() else {
+        let Some(session) = self.binding_inspector.session.as_ref() else {
             return false;
         };
         let scene = Scene {
@@ -459,7 +459,7 @@ impl ReaderView {
         };
         let explanation = self.input.explain(scene, input);
         let runs = explanation.runs().is_some();
-        let session = self.inspector.session.as_mut().expect("checked above");
+        let session = self.binding_inspector.session.as_mut().expect("checked above");
         // Only a sequence that waits goes on with the next chord.
         if !matches!(explanation.verdict, Verdict::Waits(_)) {
             session.chords.clear();
@@ -474,7 +474,7 @@ impl ReaderView {
     /// A chord pressed on the pad: on its own, or after the chords of a key
     /// sequence that waits for it.
     fn inspect_chord(&mut self, chord: Chord, cx: &mut Context<Self>) {
-        let Some(session) = self.inspector.session.as_mut() else {
+        let Some(session) = self.binding_inspector.session.as_mut() else {
             return;
         };
         session.chords.push(chord);
@@ -497,13 +497,13 @@ impl ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.inspector.session.is_none() || !self.inspector.pad().is_focused(window) {
+        if self.binding_inspector.session.is_none() || !self.binding_inspector.pad().is_focused(window) {
             return;
         }
         cx.stop_propagation();
         let modifiers = keystroke.modifiers;
         if keystroke.key == "escape" && !modifiers.modified() {
-            self.close_inspector(window, cx);
+            self.close_binding_inspector(window, cx);
             return;
         }
         if keystroke.key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
@@ -513,7 +513,7 @@ impl ReaderView {
         let Ok(chord) = Chord::from_event(input::modifiers(modifiers), &keystroke.key) else {
             return;
         };
-        let session = self.inspector.session.as_mut().expect("checked above");
+        let session = self.binding_inspector.session.as_mut().expect("checked above");
         if session.held.as_deref() == Some(keystroke.key.as_str()) {
             return;
         }
@@ -523,7 +523,7 @@ impl ReaderView {
 
     /// A key came up on the pad, so its next press is a new one.
     fn pad_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(session) = self.inspector.session.as_mut()
+        if let Some(session) = self.binding_inspector.session.as_mut()
             && session.held.as_deref() == Some(event.keystroke.key.as_str())
         {
             session.held = None;
@@ -531,15 +531,15 @@ impl ReaderView {
     }
 
     fn focus_inspector_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let field = self.inspector.field().clone();
+        let field = self.binding_inspector.field().clone();
         field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 
     fn focus_inspector_pad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A composition does not survive the field losing the keyboard.
-        composition::cancel(self.inspector.field(), window, cx);
-        self.inspector.pad().clone().focus(window, cx);
+        composition::cancel(self.binding_inspector.field(), window, cx);
+        self.binding_inspector.pad().clone().focus(window, cx);
         cx.notify();
     }
 
@@ -548,14 +548,14 @@ impl ReaderView {
     /// the press is.
     fn pad_pressed(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if self.inspector.session.is_none() {
+        if self.binding_inspector.session.is_none() {
             return;
         }
         self.focus_inspector_pad(window, cx);
         if let Some(button) = input::button(event.button) {
             let at = input::point(event.position);
             let modifiers = input::modifiers(event.modifiers);
-            let session = self.inspector.session.as_mut().expect("checked above");
+            let session = self.binding_inspector.session.as_mut().expect("checked above");
             session.chords.clear();
             // A left click inside a gesture is one of its strokes.
             if button == Button::Left
@@ -572,14 +572,14 @@ impl ReaderView {
                 // the router does.
                 && self.inspect(Input::Trigger(Trigger::Mouse(double)), cx)
             {
-                let session = self.inspector.session.as_mut().expect("checked above");
+                let session = self.binding_inspector.session.as_mut().expect("checked above");
                 session.mouse.cancel();
             }
         }
     }
 
     fn pad_moved(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(session) = self.inspector.session.as_mut() {
+        if let Some(session) = self.binding_inspector.session.as_mut() {
             let at = input::point(event.position);
             session.mouse.moved(at);
             if let Some(gesture) = session.gesture.as_mut() {
@@ -592,7 +592,7 @@ impl ReaderView {
     fn pad_released(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let (Some(button), Some(session)) =
-            (input::button(event.button), self.inspector.session.as_mut())
+            (input::button(event.button), self.binding_inspector.session.as_mut())
         else {
             return;
         };
@@ -615,7 +615,7 @@ impl ReaderView {
     /// from the pad still ends.
     fn pad_released_away(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let (Some(button), Some(session)) =
-            (input::button(event.button), self.inspector.session.as_mut())
+            (input::button(event.button), self.binding_inspector.session.as_mut())
         else {
             return;
         };
@@ -643,7 +643,7 @@ impl ReaderView {
         } else {
             Wheel::Left
         };
-        let Some(session) = self.inspector.session.as_mut() else {
+        let Some(session) = self.binding_inspector.session.as_mut() else {
             return;
         };
         session.chords.clear();
@@ -656,14 +656,14 @@ impl ReaderView {
         // A wheel turn that runs a command takes the click of the button
         // held, as the router decides.
         if self.inspect(Input::Trigger(Trigger::Mouse(trigger)), cx) {
-            let session = self.inspector.session.as_mut().expect("checked above");
+            let session = self.binding_inspector.session.as_mut().expect("checked above");
             session.mouse.cancel();
         }
     }
 
     /// A tap zone chosen from the zone buttons.
     fn inspect_tap(&mut self, zone: TapZone, cx: &mut Context<Self>) {
-        if let Some(session) = self.inspector.session.as_mut() {
+        if let Some(session) = self.binding_inspector.session.as_mut() {
             session.chords.clear();
             self.inspect(Input::Tap(zone), cx);
         }
@@ -671,8 +671,8 @@ impl ReaderView {
 
     /// Explains the input typed in the field, or says why it names nothing.
     fn submit_inspector(&mut self, cx: &mut Context<Self>) {
-        let text = self.inspector.field().read(cx).value().to_string();
-        let Some(session) = self.inspector.session.as_mut() else {
+        let text = self.binding_inspector.field().read(cx).value().to_string();
+        let Some(session) = self.binding_inspector.session.as_mut() else {
             return;
         };
         session.chords.clear();
@@ -689,7 +689,7 @@ impl ReaderView {
 
     /// Explains inputs in `context` from now on, and the input shown again.
     fn set_inspector_context(&mut self, context: lt_input::Context, cx: &mut Context<Self>) {
-        let Some(session) = self.inspector.session.as_mut() else {
+        let Some(session) = self.binding_inspector.session.as_mut() else {
             return;
         };
         session.context = context;
@@ -719,11 +719,11 @@ impl ReaderView {
 
     fn inspector_act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if self.inspector.session.is_none() {
+        if self.binding_inspector.session.is_none() {
             return;
         }
         match act {
-            Act::Close => self.close_inspector(window, cx),
+            Act::Close => self.close_binding_inspector(window, cx),
             Act::Submit => self.submit_inspector(cx),
             Act::Context(forward) => self.step_inspector_context(forward, cx),
             Act::Pad => self.focus_inspector_pad(window, cx),
@@ -785,15 +785,15 @@ impl ReaderView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
-        let session = self.inspector.session.as_ref()?;
+        let session = self.binding_inspector.session.as_ref()?;
         let theme = &self.appearance.theme;
         let ink = paint(theme.color(ColorToken::OsdForeground));
         let muted = ink.opacity(alpha::MUTED_TEXT);
         // The canvas choice is for pages, not chrome.
         let surface = paint(theme.osd_background(BackgroundMode::Themed));
-        let field = self.inspector.field();
+        let field = self.binding_inspector.field();
         let field_focused = field.read(cx).focus_handle(cx).is_focused(window);
-        let pad_focused = self.inspector.pad().is_focused(window);
+        let pad_focused = self.binding_inspector.pad().is_focused(window);
         let reader = cx.entity().downgrade();
         let ring = |focused: bool| {
             if focused {
@@ -804,7 +804,7 @@ impl ReaderView {
         };
         let mut pad = div()
             .id("binding-inspector-pad")
-            .track_focus(self.inspector.pad())
+            .track_focus(self.binding_inspector.pad())
             // The pad passes every key to the inspector, not to a screen
             // reader's own commands.
             .role(Role::Application)
@@ -840,12 +840,12 @@ impl ReaderView {
                 .flex()
                 .justify_center()
                 .items_start()
-                .pt(px(TOOLBAR_HEIGHT + 16.0))
+                .pt(px(self.appearance.metrics().toolbar + 16.0))
                 .px_4()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|reader, _: &MouseDownEvent, window, cx| {
-                        reader.close_inspector(window, cx);
+                        reader.close_binding_inspector(window, cx);
                     }),
                 )
                 .child(

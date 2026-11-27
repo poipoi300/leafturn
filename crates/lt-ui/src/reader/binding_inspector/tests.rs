@@ -9,7 +9,7 @@ use lt_settings::native::NativeSettings;
 
 use super::*;
 use crate::reader::{
-    ReaderOptions,
+    ReaderOptions, TOOLBAR_HEIGHT,
     tests::{indices, page},
     theme::chrome_contrast::{BUILT_INS, contrast, over, theme},
 };
@@ -69,12 +69,12 @@ fn report(window: &TestAppWindow<ReaderView>) -> InspectorReport {
 }
 
 fn pad_focused(window: &mut TestAppWindow<ReaderView>) -> bool {
-    window.update(|view, window, _| view.inspector.pad().is_focused(window))
+    window.update(|view, window, _| view.binding_inspector.pad().is_focused(window))
 }
 
 fn field_focused(window: &mut TestAppWindow<ReaderView>) -> bool {
     window.update(|view, window, cx| {
-        view.inspector
+        view.binding_inspector
             .field()
             .read(cx)
             .focus_handle(cx)
@@ -87,7 +87,7 @@ fn page_focused(window: &mut TestAppWindow<ReaderView>) -> bool {
 }
 
 fn field(window: &mut TestAppWindow<ReaderView>) -> String {
-    window.read(|view, cx| view.inspector.field().read(cx).value().to_string())
+    window.read(|view, cx| view.binding_inspector.field().read(cx).value().to_string())
 }
 
 fn message(window: &TestAppWindow<ReaderView>) -> Option<String> {
@@ -197,7 +197,7 @@ fn keys_on_the_pad_are_explained_with_where_they_came_from_and_never_run() {
     assert_eq!(report(&window).input, last);
     window.simulate_keystroke("f");
     window.simulate_keystroke("f");
-    assert!(window.read(|view, _| view.inspector.session.as_ref().unwrap().held.is_some()));
+    assert!(window.read(|view, _| view.binding_inspector.session.as_ref().unwrap().held.is_some()));
     window.update(|view, window, cx| {
         view.pad_key_up(
             &KeyUpEvent {
@@ -214,11 +214,11 @@ fn keys_on_the_pad_are_explained_with_where_they_came_from_and_never_run() {
             cx,
         );
     });
-    assert!(window.read(|view, _| view.inspector.session.as_ref().unwrap().held.is_none()));
+    assert!(window.read(|view, _| view.binding_inspector.session.as_ref().unwrap().held.is_none()));
     // Blur forgets what is held.
     window.simulate_keystroke("f");
     window.simulate_keystroke("tab");
-    assert!(window.read(|view, _| view.inspector.session.as_ref().unwrap().held.is_none()));
+    assert!(window.read(|view, _| view.binding_inspector.session.as_ref().unwrap().held.is_none()));
 }
 
 #[test]
@@ -599,7 +599,7 @@ fn ime(
     call: impl FnOnce(&mut InputState, &mut Window, &mut Context<InputState>),
 ) {
     window.update(|view, window, cx| {
-        let field = view.inspector.field().clone();
+        let field = view.binding_inspector.field().clone();
         field.update(cx, |field, cx| call(field, window, cx));
     });
     window.draw();
@@ -607,7 +607,7 @@ fn ime(
 
 fn marked(window: &mut TestAppWindow<ReaderView>) -> Option<std::ops::Range<usize>> {
     window.update(|view, window, cx| {
-        let field = view.inspector.field().clone();
+        let field = view.binding_inspector.field().clone();
         field.update(cx, |field, cx| field.marked_text_range(window, cx))
     })
 }
@@ -756,7 +756,7 @@ fn a_page_turn_that_the_reading_order_reverses_says_so() {
 fn the_key_that_opened_the_inspector_is_not_pressed_again_by_its_repeats() {
     let (_app, mut window) = inspecting();
     // The `i` of Ctrl+K I is still down when the pad takes the keyboard.
-    let held = window.read(|view, _| view.inspector.session.as_ref().unwrap().held.clone());
+    let held = window.read(|view, _| view.binding_inspector.session.as_ref().unwrap().held.clone());
     assert_eq!(held.as_deref(), Some("i"));
     window.simulate_keystroke("i");
     assert_eq!(window.read(|view, _| view.inspector_report()), None);

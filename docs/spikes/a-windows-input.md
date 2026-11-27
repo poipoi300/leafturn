@@ -124,7 +124,9 @@ fontconfig are loaded at run time). Two clean builds in the same directory diffe
 versus 61 571 656 bytes. `strings` shows the difference is confined to LLVM-renamed local symbols
 (`….llvm.<hash>`, a 64-bit hash that changes per build) plus the ELF build-id. So the build is
 repeatable but **not bit-reproducible** by default. Untested remedies, for the packaging spike:
-`-C codegen-units=1`, `lto = "fat"`, and `--remap-path-prefix` for cross-directory builds. CI runs
+`-C codegen-units=1`, `lto = "fat"`, and `--remap-path-prefix` for cross-directory builds.
+Those and a fixed seed for ahash's compile-time keys later made the builds identical across
+checkouts; [reproducible-builds.md](../reproducible-builds.md) records the result. CI runs
 a `spike-a` job on `ubuntu-latest`, `macos-latest` and `windows-latest` and uploads each binary with
 its SHA-256.
 
@@ -207,6 +209,9 @@ check passes with a fresh server per scenario.
 | C5 IME | **Inconclusive for release**: protocol path passes on both lanes with synthetic engines; no real engine tested | Blocker until L2 and L3 of the manual plan pass; escalate with a minimal upstream patch if they fail |
 | C6 accessibility | **Fail** for the plan's criteria: unnamed controls, tree loses nodes after partial redraws, no screen-reader run | Release blocker per PLAN §13. Name Kit's buttons through our skin, reproduce the lost-node bug upstream, and run Orca before Phase 1 exits |
 | C7 macOS, Windows | **Not run**; builds are in CI | Execute the manual plan before relying on either lane |
+
+Follow-up for C3 and C4 on X11: the scale is fixed until restart, and XDND drops open the book at
+scale 1 but are misplaced at other scales; see [X11: display scale and file drops](../x11/README.md).
 
 What Phase 1 may start: the reader window, dock, floating-panel, reveal and layout-persistence work,
 and key and focus routing, all on `lt-layout`, `lt-input` and `lt-platform` as written. What it may

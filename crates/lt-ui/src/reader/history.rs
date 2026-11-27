@@ -11,20 +11,22 @@ use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     AccessibleAction, AnyWindowHandle, App, ClickEvent, Context, CursorStyle, ElementId,
-    FocusHandle, FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    FocusHandle, FontWeight, Global, Hsla, InteractiveElement as _, KeyDownEvent,
     ParentElement as _, Pixels, Role, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
     UniformListScrollHandle, Window, div, px, transparent_black, uniform_list,
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 
 use super::{
-    ReaderView, TOOLBAR_HEIGHT,
+    ReaderView,
     page_list::{self, RowColors},
     theme::alpha,
 };
 
 pub(super) const WIDTH: f32 = page_list::WIDTH;
-const ROW_HEIGHT: f32 = 48.0;
+/// A row at the default density, as the tests lay rows out.
+#[cfg(test)]
+const ROW_HEIGHT: f32 = lt_theme::Density::Comfortable.metrics().history_row;
 /// Width of the keyboard focus outline. Every row reserves it.
 const ROW_BORDER: f32 = 2.0;
 
@@ -189,19 +191,21 @@ impl HistoryPanel {
         self.books.as_ref().map_or(0, |books| books.len())
     }
 
-    /// Draws the panel, if it is open, `right` pixels from the window's edge.
+    /// Draws the panel, if it is open, `right` pixels from the window's edge,
+    /// sized by `metrics`.
     pub fn render(
         &self,
         ink: Hsla,
         surface: Hsla,
         colors: RowColors,
-        right: f32,
+        (right, metrics): (f32, lt_theme::DensityMetrics),
         window: &Window,
         cx: &Context<ReaderView>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
         if !self.open {
             return None;
         }
+        let height = metrics.history_row;
         let muted = ink.opacity(alpha::MUTED_TEXT);
         let focused = self.focus.is_focused(window);
         let body = match &self.books {
@@ -238,7 +242,11 @@ impl HistoryPanel {
                                             selected: index == cursor,
                                             focused: focused && index == cursor,
                                         },
-                                        Paint { ink, colors },
+                                        Paint {
+                                            ink,
+                                            colors,
+                                            height,
+                                        },
                                         activate,
                                     )
                                 })
@@ -266,12 +274,15 @@ impl HistoryPanel {
         Some(
             div()
                 .id("history-panel")
+                // The Effects panel may slide over this one in a narrow
+                // window; each panel keeps pointer events to itself.
+                .occlude()
                 .role(Role::ListBox)
-                .aria_label("Recent books")
+                .aria_label(crate::i18n::RECENT_BOOKS.shared())
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(ReaderView::history_key))
                 .absolute()
-                .top(px(TOOLBAR_HEIGHT))
+                .top(px(metrics.toolbar))
                 .right(px(right))
                 .bottom_0()
                 .w(px(WIDTH))
@@ -286,7 +297,7 @@ impl HistoryPanel {
                         .px_4()
                         .py_3()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Recent books"),
+                        .child(crate::i18n::RECENT_BOOKS.shared()),
                 )
                 .child(body)
                 .children(refusal),
@@ -309,12 +320,18 @@ struct Position {
 struct Paint {
     ink: Hsla,
     colors: RowColors,
+    /// The row's height.
+    height: f32,
 }
 
 fn row(
     book: &RecentBook,
     position: Position,
-    Paint { ink, colors }: Paint,
+    Paint {
+        ink,
+        colors,
+        height,
+    }: Paint,
     activate: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let muted = ink.opacity(alpha::MUTED_TEXT);
@@ -344,7 +361,7 @@ fn row(
         .aria_selected(position.selected)
         .cursor(CursorStyle::PointingHand)
         .relative()
-        .h(px(ROW_HEIGHT))
+        .h(px(height))
         .w_full()
         .pl_3()
         .pr_2()
@@ -578,7 +595,8 @@ impl ReaderView {
                     "home" => 0,
                     "end" => last,
                     _ => {
-                        let rows = (history.viewport_height() / px(ROW_HEIGHT)).floor();
+                        let row = self.appearance.metrics().history_row;
+                        let rows = (history.viewport_height() / px(row)).floor();
                         // The list's height is bounded by the window and the row height is positive.
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         let step = (rows as usize).max(1);

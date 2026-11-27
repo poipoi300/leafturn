@@ -147,9 +147,9 @@ impl ReaderView {
         // Whatever the sequence made of the chord, nothing else acts on it.
         let consumed = !matches!(outcome, Outcome::Captured | Outcome::Unbound);
         // An overlay this chord opens ignores the key's own repeats.
-        self.inspector.pressing = Some(event.keystroke.key.clone());
+        self.binding_inspector.pressing = Some(event.keystroke.key.clone());
         self.apply_input(outcome, window, cx);
-        self.inspector.pressing = None;
+        self.binding_inspector.pressing = None;
         if consumed {
             cx.stop_propagation();
         }

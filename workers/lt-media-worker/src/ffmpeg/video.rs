@@ -6,9 +6,9 @@ use ffmpeg_next::{Error as FfError, Rational, codec, frame};
 use lt_format_api::ProviderError;
 use lt_format_api::stream::FrameMeta;
 
-use super::convert::{Converter, Source};
-use super::units::{fit_box, to_us};
-use super::{HwPolicy, Item, Shared, Track};
+use super::picture::Pictures;
+use super::units::to_us;
+use super::{HwPolicy, Item, Shared, Track, limit_pixels};
 use crate::backend::FpsCap;
 
 /// Everything the thread needs, gathered while binding.
@@ -19,6 +19,8 @@ pub(super) struct Config {
     pub max_box: (u32, u32),
     pub max_fps: u32,
     pub frame_rate: (i32, i32),
+    /// Turns, square pixels and colour.
+    pub pictures: Pictures,
 }
 
 /// Opens the decoder for `track`.
@@ -32,6 +34,7 @@ pub(super) fn open(track: &Track, hw: HwPolicy) -> Result<decoder::Video, Provid
     let mut context =
         codec::Context::from_parameters(track.parameters.clone()).map_err(unsupported)?;
     hw.configure(&mut context);
+    limit_pixels(&mut context);
     let mut decoder = context.decoder();
     decoder.set_packet_time_base(Rational::new(track.time_base.0, track.time_base.1));
     decoder.video().map_err(unsupported)
@@ -56,7 +59,7 @@ struct Epoch {
 struct Pipeline {
     decoder: decoder::Video,
     decoded: frame::Video,
-    converter: Option<Converter>,
+    pictures: Pictures,
     epoch: Epoch,
     cap: FpsCap,
     time_base: (i32, i32),
@@ -97,7 +100,7 @@ impl Pipeline {
         Self {
             decoder: config.decoder,
             decoded: frame::Video::empty(),
-            converter: None,
+            pictures: config.pictures,
             epoch: Epoch {
                 serial: 0,
                 generation: 0,
@@ -181,20 +184,19 @@ impl Pipeline {
         let output = &shared.output;
         // SAFETY: `raw` is the frame the decoder just filled.
         let raw = unsafe { self.decoded.as_ptr() };
-        let (timestamp, duration, source) =
-            unsafe { (self.decoded.timestamp(), (*raw).duration, Source::of(raw)) };
-        let pts_us = timestamp
-            .and_then(|ts| to_us(ts, self.time_base.0, self.time_base.1))
-            .map_or(self.next_us, |us| us - self.start_us);
+        let (timestamp, duration) = unsafe { (self.decoded.timestamp(), (*raw).duration) };
         let duration_us = to_us(duration, self.time_base.0, self.time_base.1)
             .filter(|us| *us > 0)
             .unwrap_or(self.period_us);
-        self.next_us = pts_us + duration_us;
+        let (pts_us, end_us) = picture_span(
+            timestamp.and_then(|ts| to_us(ts, self.time_base.0, self.time_base.1)),
+            self.start_us,
+            self.next_us,
+            duration_us,
+        );
+        self.next_us = end_us;
         output.count(1, 0);
-        if self.epoch.exact
-            && self.epoch.awaiting_first
-            && pts_us + duration_us <= self.epoch.target_us
-        {
+        if self.epoch.exact && self.epoch.awaiting_first && end_us <= self.epoch.target_us {
             output.count(0, 1);
             return Flow::Continue;
         }
@@ -210,16 +212,14 @@ impl Pipeline {
                 Flow::Continue
             };
         };
-        let (out_w, out_h) = fit_box(source.width, source.height, self.max_box.0, self.max_box.1);
+        // SAFETY: `raw` is the frame the decoder just filled.
+        let (out_w, out_h) = unsafe { self.pictures.fitted(raw, self.max_box) };
         let stride = output.layout().row_stride() as usize;
-        let converted = self
-            .converter_for(source, out_w, out_h)
-            .and_then(|converter| {
-                output.write_slot(slot, |bytes| {
-                    // SAFETY: `raw` is the frame `source` was read from.
-                    unsafe { converter.convert(raw, bytes, stride) }
-                })
-            });
+        let pictures = &mut self.pictures;
+        let converted = output.write_slot(slot, |bytes| {
+            // SAFETY: `raw` is the frame the decoder just filled.
+            unsafe { pictures.render(raw, out_w, out_h, bytes, stride) }
+        });
         if let Err(error) = converted {
             output.abandon_slot(slot);
             output.fail(error);
@@ -238,24 +238,36 @@ impl Pipeline {
         }
         Flow::Continue
     }
+}
 
-    /// The converter for these pictures, rebuilt when their shape changes.
-    fn converter_for(
-        &mut self,
-        source: Source,
-        out_w: u32,
-        out_h: u32,
-    ) -> Result<&mut Converter, ProviderError> {
-        let current = self
-            .converter
-            .as_ref()
-            .is_some_and(|converter| converter.fits(&source, out_w, out_h));
-        if !current {
-            self.converter = Some(Converter::new(source, out_w, out_h)?);
-        }
-        Ok(self
-            .converter
-            .as_mut()
-            .expect("a converter was just made or kept"))
+/// Where a picture starts and ends in media time: from its timestamp `ts_us`
+/// less the container's start, or where the last picture ended, lasting
+/// `duration_us`. Saturates, so a hostile timestamp cannot wrap or panic.
+fn picture_span(ts_us: Option<i64>, start_us: i64, next_us: i64, duration_us: i64) -> (i64, i64) {
+    let pts_us = ts_us.map_or(next_us, |us| us.saturating_sub(start_us));
+    (pts_us, pts_us.saturating_add(duration_us))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_times_saturate_at_the_ends_of_the_range() {
+        assert_eq!(picture_span(Some(1_000), 400, 0, 40), (600, 640));
+        assert_eq!(picture_span(None, 400, 640, 40), (640, 680));
+        assert_eq!(
+            picture_span(Some(i64::MIN), 1, 0, 40),
+            (i64::MIN, i64::MIN + 40)
+        );
+        assert_eq!(
+            picture_span(Some(i64::MAX), -1, 0, 40),
+            (i64::MAX, i64::MAX)
+        );
+        assert_eq!(
+            picture_span(None, 0, i64::MAX, i64::MAX),
+            (i64::MAX, i64::MAX)
+        );
+        assert_eq!(picture_span(Some(0), i64::MIN, 0, 1), (i64::MAX, i64::MAX));
     }
 }

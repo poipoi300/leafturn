@@ -144,15 +144,28 @@ pub enum ScriptEvent {
 }
 
 impl ScriptEvent {
-    fn from_stem(stem: &str) -> Option<Self> {
-        match stem {
-            "OnStartup" => Some(Self::Startup),
-            "OnBookLoaded" => Some(Self::BookLoaded),
-            "OnPageChanged" => Some(Self::PageChanged),
-            "OnPageEnd" => Some(Self::PageEnd),
-            "OnWindowStateChanged" => Some(Self::WindowStateChanged),
-            _ => None,
+    /// Every event, in `ScriptCommandSource.cs` order.
+    pub const ALL: [Self; 5] = [
+        Self::Startup,
+        Self::BookLoaded,
+        Self::PageChanged,
+        Self::PageEnd,
+        Self::WindowStateChanged,
+    ];
+
+    /// The case-sensitive file stem of the script that handles this event.
+    pub const fn stem(self) -> &'static str {
+        match self {
+            Self::Startup => "OnStartup",
+            Self::BookLoaded => "OnBookLoaded",
+            Self::PageChanged => "OnPageChanged",
+            Self::PageEnd => "OnPageEnd",
+            Self::WindowStateChanged => "OnWindowStateChanged",
         }
+    }
+
+    fn from_stem(stem: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|event| event.stem() == stem)
     }
 }
 
@@ -374,9 +387,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "RenameBook"
         | "SaveSetting"
         | "SelectArchiver"
-        | "SetBackgroundCheck"
-        | "SetBackgroundCheckDark"
-        | "SetBackgroundCustom"
         | "SetBookOrderByEntryTimeA"
         | "SetBookOrderByEntryTimeD"
         | "SetBookOrderByFileNameA"
@@ -403,13 +413,11 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "ShowHiddenPanels"
         | "StretchWindow"
         | "ToggleAutoScroll"
-        | "ToggleBackground"
         | "ToggleBookLock"
         | "ToggleBookOrder"
         | "ToggleFullDesktop"
         | "ToggleHideLeftPanel"
         | "ToggleHideMenu"
-        | "ToggleHidePageSlider"
         | "ToggleHidePanel"
         | "ToggleHideRightPanel"
         | "ToggleHoverScroll"
@@ -436,7 +444,6 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "ToggleVisibleBookmarkList"
         | "ToggleVisibleBookshelf"
         | "ToggleVisibleContentsTree"
-        | "ToggleVisibleEffectInfo"
         | "ToggleVisibleFileInfo"
         | "ToggleVisibleFoldersTree"
         | "ToggleVisibleNavigator"
@@ -456,16 +463,12 @@ fn disposition(name: &str) -> Option<Disposition> {
         | "ExportBookAs"
         | "ExportImage"
         | "ExportImageAs"
-        | "NextEffectProfile"
         | "NextMediaPosition"
         | "OpenConsole"
         | "OpenScriptsFolder"
-        | "PrevEffectProfile"
         | "PrevMediaPosition"
         | "Print"
-        | "SetEffectProfile"
         | "ToggleCustomSize"
-        | "ToggleEffect"
         | "ToggleGrid"
         | "ToggleMediaPlay"
         | "ToggleNearestNeighbor"

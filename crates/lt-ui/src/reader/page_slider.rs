@@ -15,25 +15,38 @@
 //! back during a drag, while the filmstrip is shown, until the pointer is let
 //! go. `IsEnabled` is what `panel.page-slider.toggle` changes and saves.
 //!
+//! `IsHidePageSlider`, which `panel.page-slider.hide-toggle` changes and
+//! saves, and `IsHidePageSliderInAutoHideMode` move the bar off the dock and
+//! over the page, on the bottom edge's auto-hide layer, with its background
+//! at `Opacity`. It then shows while the pointer is in the bottom edge's hit
+//! margin or over the bar, while a drag holds it or the track has the
+//! keyboard, and after `panel.page-slider.toggle` asks for it, with the
+//! timing of NeeView's `AutoHideBehavior` (`lt_layout::reveal`). The window
+//! is in auto-hide mode while it is fullscreen, unless a host says otherwise.
+//!
 //! Over the track, or while the track has the keyboard, a popover shows the
 //! thumbnail of the page under the pointer or the thumb, from the same entry
 //! the filmstrip draws. Looking never moves the reader: only a press, a drag
 //! or a key does.
 
-use std::{cell::Cell, num::NonZeroUsize, rc::Rc};
+use std::{cell::Cell, num::NonZeroUsize, rc::Rc, time::Duration};
 
 use gpui_kit::{
-    AccessibleAction, Bounds, Context, CursorStyle, Div, FocusHandle, Hsla,
-    InteractiveElement as _, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Orientation, ParentElement as _, Pixels, Role, ScrollEvent, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px, relative,
-    transparent_black,
+    AccessibleAction, Bounds, Context, CursorStyle, DispatchPhase, Div, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Orientation, ParentElement as _, Pixels, Point,
+    Role, ScrollEvent, Stateful, StatefulInteractiveElement as _, Styled as _, Task, Window,
+    canvas, div, px, relative, transparent_black,
 };
 use lt_command::{Argument, CommandId, Invocation, ToggleMode};
 use lt_core::{
     book_setting::PageMode,
     pan_zoom::WheelNotches,
     slider::{SliderIndexLayout, SliderMouseWheelAction, follow_page_mode},
+};
+use lt_layout::{
+    ChromePlacement, Edge, EdgeReveal, RevealConfig, SliderOverlay,
+    reveal::{PointerState, StateRequest},
 };
 use lt_settings::native::SliderSettings;
 use lt_theme::{ColorToken, ReaderTheme};
@@ -87,6 +100,17 @@ impl Metrics {
             bar: track + BAR_PAD,
             track,
             thumb: thickness * THUMB / DEFAULT_THICKNESS,
+        }
+    }
+
+    /// The same bar with a pointer target at least `target` tall, as the
+    /// touch density asks. The thumb keeps its size.
+    fn at_least(self, target: f32) -> Self {
+        let track = self.track.max(target);
+        Self {
+            bar: track + BAR_PAD,
+            track,
+            ..self
         }
     }
 }
@@ -194,6 +218,53 @@ impl SliderColors {
     }
 }
 
+/// The bar's place on the bottom edge's auto-hide layer.
+pub(super) struct Overlay {
+    /// When the bar shows while it lies over the page.
+    reveal: EdgeReveal,
+    /// A host's word on whether the window is in auto-hide mode
+    /// (`Window.IsAutoHideIn*`). Without one the mode follows fullscreen, as
+    /// NeeView's defaults have it.
+    mode: Option<bool>,
+    /// The pointer's last position in the window, for checking the edge
+    /// again when the bar's hover changes.
+    pointer: Option<Point<Pixels>>,
+    /// Where the reader was last laid out: its bottom edge is the one the
+    /// bar reveals from, wherever the reader sits in its window.
+    pub(super) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The pending show or hide the wake-up is set for.
+    due: Option<Duration>,
+    /// Applies the pending show or hide when it comes due.
+    wake: Option<Task<()>>,
+}
+
+impl Overlay {
+    fn new() -> Self {
+        Self {
+            reveal: EdgeReveal::new(Edge::Bottom, RevealConfig::default(), false),
+            mode: None,
+            pointer: None,
+            bounds: Rc::default(),
+            due: None,
+            wake: None,
+        }
+    }
+
+    /// Whether the overlaid bar is up. A docked bar does not ask.
+    pub fn revealed(&self) -> bool {
+        self.reveal.is_visible()
+    }
+}
+
+/// The request a `panel.page-slider.toggle` argument makes of the overlay.
+fn state_request(mode: ToggleMode) -> StateRequest {
+    match mode {
+        ToggleMode::Toggle => StateRequest::Toggle,
+        ToggleMode::On => StateRequest::Enable,
+        ToggleMode::Off => StateRequest::Disable,
+    }
+}
+
 pub(super) struct PageSlider {
     /// `Slider.IsEnabled`, which `cmd.ToggleVisiblePageSlider` changes.
     /// NeeView shows the slider by default.
@@ -214,6 +285,10 @@ pub(super) struct PageSlider {
     pub hovered: bool,
     /// The page under the pointer over the track.
     hover: Option<usize>,
+    /// The bar's place on the bottom edge's auto-hide layer.
+    pub(super) overlay: Overlay,
+    /// The least height of the pointer target, from the density.
+    pub min_target: f32,
 }
 
 impl PageSlider {
@@ -229,6 +304,8 @@ impl PageSlider {
             pending: None,
             hovered: false,
             hover: None,
+            overlay: Overlay::new(),
+            min_target: 0.0,
         }
     }
 
@@ -239,7 +316,7 @@ impl PageSlider {
 
     /// The bar's sizes under `Slider.Thickness`.
     fn metrics(&self) -> Metrics {
-        Metrics::new(self.config.thickness)
+        Metrics::new(self.config.thickness).at_least(self.min_target)
     }
 
     /// The bar's height when it is shown.
@@ -266,40 +343,312 @@ fn jump(index: usize) -> Invocation {
 }
 
 impl ReaderView {
-    /// Shows, hides or toggles the page slider through its registered command.
+    /// Shows, hides or toggles the page slider, or its auto-hide, through
+    /// `panel.page-slider.toggle` and `panel.page-slider.hide-toggle`. As in
+    /// NeeView, auto-hide is available only while the slider is enabled.
     pub fn dispatch_page_slider(
         &mut self,
         command: Invocation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (CommandId::TogglePageSlider, Some(Argument::Toggle(mode))) =
-            (command.id(), command.argument())
-        else {
-            return false;
-        };
-        let slider = &self.page_slider;
-        let visible = match mode {
-            ToggleMode::Toggle => !slider.visible,
-            ToggleMode::On => true,
-            ToggleMode::Off => false,
-        };
-        if visible != slider.visible {
+        match (command.id(), command.argument()) {
+            (CommandId::TogglePageSlider, Some(Argument::Toggle(mode))) => {
+                if self.slider_overlay(true).hides(self.auto_hide_mode(window)) {
+                    self.show_slider_once(mode, window, cx);
+                    return true;
+                }
+                let visible = match mode {
+                    ToggleMode::Toggle => !self.page_slider.visible,
+                    ToggleMode::On => true,
+                    ToggleMode::Off => false,
+                };
+                self.remember_slider_visible(visible, window, cx);
+            }
+            (CommandId::ToggleHidePageSlider, None) if self.page_slider.visible => {
+                let hide = !self.page_slider.config.is_hide_page_slider;
+                self.page_slider.config.is_hide_page_slider = hide;
+                super::settings::remember(
+                    "Slider.IsHidePageSlider",
+                    |settings| settings.slider.is_hide_page_slider = hide,
+                    cx,
+                );
+                self.sync_slider_overlay(window, cx);
+                cx.notify();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Shows or hides the bar and saves `Slider.IsEnabled`: as in NeeView,
+    /// the toggle changes the saved setting, so the next window starts as
+    /// this one is.
+    fn remember_slider_visible(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if visible != self.page_slider.visible {
             self.set_slider_visible(visible, window, cx);
-            // As in NeeView, the toggle changes the saved setting, so the
-            // next window starts as this one is.
             super::settings::remember(
                 "Slider.IsEnabled",
                 |settings| settings.slider.is_enabled = visible,
                 cx,
             );
         }
-        true
+    }
+
+    /// NeeView's `SetPageSliderVisible` for a slider that hides itself: the
+    /// slider is enabled, and the command shows, hides or flips the overlaid
+    /// bar once before the edge's own rules take over again.
+    fn show_slider_once(&mut self, mode: ToggleMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_slider_visible(true, window, cx);
+        self.sync_slider_overlay(window, cx);
+        let now = self.transforms.now();
+        self.page_slider
+            .overlay
+            .reveal
+            .visible_once(now, state_request(mode));
+        self.schedule_slider_wake(now, cx);
+        cx.notify();
+    }
+
+    /// Sets whether the window is in auto-hide mode, NeeView's
+    /// `MainWindowController.AutoHideMode`, for a host that keeps
+    /// `Window.IsAutoHideIn*` for each window state. `None` follows
+    /// fullscreen again. The bar follows when the reader next draws.
+    pub fn set_auto_hide_mode(&mut self, mode: Option<bool>, cx: &mut Context<Self>) {
+        if self.page_slider.overlay.mode != mode {
+            self.page_slider.overlay.mode = mode;
+            cx.notify();
+        }
+    }
+
+    /// Whether the window is in auto-hide mode.
+    pub(super) fn auto_hide_mode(&self, window: &Window) -> bool {
+        self.page_slider
+            .overlay
+            .mode
+            .unwrap_or_else(|| window.is_fullscreen())
+    }
+
+    /// The `Slider` settings that place the bar, with `enabled` standing for
+    /// `Slider.IsEnabled`.
+    fn slider_overlay(&self, enabled: bool) -> SliderOverlay {
+        let config = &self.page_slider.config;
+        SliderOverlay {
+            enabled,
+            hide: config.is_hide_page_slider,
+            hide_in_auto_hide_mode: config.is_hide_page_slider_in_auto_hide_mode,
+            opacity: config.opacity,
+        }
+    }
+
+    /// Where the bar goes: nowhere, docked below the page, or over it.
+    pub(super) fn slider_placement(&self, window: &Window) -> ChromePlacement {
+        self.slider_overlay(self.page_slider.visible)
+            .placement(self.auto_hide_mode(window))
+    }
+
+    /// Whether the bar lies over the page, on the bottom edge's auto-hide
+    /// layer.
+    pub(super) fn slider_overlaid(&self, window: &Window) -> bool {
+        matches!(
+            self.slider_placement(window),
+            ChromePlacement::Overlay { .. }
+        )
+    }
+
+    /// Whether the bar is on screen: docked, or overlaid and up.
+    pub(super) fn slider_shown(&self, window: &Window) -> bool {
+        match self.slider_placement(window) {
+            ChromePlacement::Hidden => false,
+            ChromePlacement::Docked => true,
+            ChromePlacement::Overlay { .. } => self.page_slider.overlay.revealed(),
+        }
+    }
+
+    /// The height of the bar on screen.
+    pub(super) fn slider_drawn_height(&self, window: &Window) -> f32 {
+        if self.slider_shown(window) {
+            self.page_slider.height()
+        } else {
+            0.0
+        }
+    }
+
+    /// The height the page gives up to the bar: none while it lies over the
+    /// page.
+    pub(super) fn slider_docked_height(&self, window: &Window) -> f32 {
+        match self.slider_placement(window) {
+            ChromePlacement::Docked => self.page_slider.height(),
+            ChromePlacement::Hidden | ChromePlacement::Overlay { .. } => 0.0,
+        }
+    }
+
+    /// Brings the bottom edge's reveal in line with where the bar goes, with
+    /// a drag and with the keyboard on the track, which hold the overlaid bar
+    /// up, and wakes when a pending show or hide comes due. Returns whether
+    /// the bar came up or went away.
+    pub(super) fn sync_slider_overlay(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let now = self.transforms.now();
+        let overlaid = self.slider_overlaid(window);
+        // The filmstrip lies over the page with the bar, so its keyboard
+        // holds the bar up too.
+        let held = self.page_slider.dragging
+            || self.page_slider.focus.is_focused(window)
+            || self.filmstrip.focus.is_focused(window);
+        let reveal = &mut self.page_slider.overlay.reveal;
+        let mut changed = false;
+        if reveal.is_enabled() != overlaid {
+            changed |= reveal.set_enabled(now, overlaid).is_some();
+        }
+        changed |= reveal.set_locked(now, held).is_some();
+        self.forget_hidden_hover();
+        self.schedule_slider_wake(now, cx);
+        changed
+    }
+
+    /// A bar that went away takes its hover with it: no pointer leaves it to
+    /// say so, and a stale hover would hold the edge up.
+    fn forget_hidden_hover(&mut self) {
+        if self.page_slider.overlay.revealed() {
+            return;
+        }
+        self.page_slider.hovered = false;
+        self.page_slider.hover = None;
+        self.filmstrip.hovered = false;
+    }
+
+    /// A key went down: a pending hide of the overlaid bar waits afresh, so
+    /// typing keeps it up (`IsAutoHideKeyDownDelay`).
+    pub(super) fn slider_edge_key_down(&mut self, cx: &mut Context<Self>) {
+        let now = self.transforms.now();
+        self.page_slider.overlay.reveal.key_down(now);
+        self.schedule_slider_wake(now, cx);
+    }
+
+    /// Follows the pointer for the overlaid bar: the bottom edge's hit
+    /// margin, the bar and the filmstrip over it each bring it up. `None`
+    /// is a pointer that left the window.
+    pub(super) fn slider_edge_pointer(
+        &mut self,
+        position: Option<Point<Pixels>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.page_slider.overlay.pointer = position;
+        let bounds = self
+            .page_slider
+            .overlay
+            .bounds
+            .get()
+            .unwrap_or_else(|| Bounds::new(Point::default(), window.viewport_size()));
+        // A pointer outside the reader, over a panel beside it, is not at
+        // its edge.
+        let inside = position.filter(|at| bounds.contains(at));
+        let pointer = PointerState {
+            position: inside.map(|at| {
+                lt_layout::Point::new(
+                    f32::from(at.x - bounds.origin.x),
+                    f32::from(at.y - bounds.origin.y),
+                )
+            }),
+            area: lt_layout::Size::new(f32::from(bounds.size.width), f32::from(bounds.size.height)),
+            over_panel: self.page_slider.hovered || self.filmstrip.hovered,
+            side_panel: None,
+        };
+        let now = self.transforms.now();
+        if self
+            .page_slider
+            .overlay
+            .reveal
+            .pointer(now, &pointer)
+            .is_some()
+        {
+            self.forget_hidden_hover();
+            cx.notify();
+        }
+        self.schedule_slider_wake(now, cx);
+    }
+
+    /// Follows the pointer anywhere in the window, over whatever is drawn
+    /// there, for a drag on the track and for the overlaid bar: the bar and
+    /// the filmstrip take the pointer from the elements below them, so the
+    /// reader cannot wait for it to reach its own.
+    pub(super) fn slider_pointer_tracker(&self, cx: &Context<Self>) -> impl IntoElement {
+        let reader = cx.entity().downgrade();
+        let bounds = Rc::clone(&self.page_slider.overlay.bounds);
+        canvas(
+            move |laid_out, _, _| bounds.set(Some(laid_out)),
+            move |_, (), window, _| {
+                let moved = reader.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = moved.update(cx, |reader, cx| {
+                            reader.slider_dragged(event, window, cx);
+                            reader.slider_edge_pointer(Some(event.position), window, cx);
+                        });
+                    }
+                });
+                let left = reader.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = left.update(cx, |reader, cx| {
+                            reader.slider_edge_pointer(None, window, cx);
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// The bar's or the strip's hover changed: the edge looks again from the
+    /// pointer's last position.
+    pub(super) fn slider_edge_hover_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let pointer = self.page_slider.overlay.pointer;
+        self.slider_edge_pointer(pointer, window, cx);
+    }
+
+    /// Sets a wake-up for the reveal's pending show or hide, unless one is
+    /// already set for it.
+    fn schedule_slider_wake(&mut self, now: Duration, cx: &mut Context<Self>) {
+        let overlay = &mut self.page_slider.overlay;
+        let due = overlay.reveal.next_wakeup();
+        if due == overlay.due {
+            return;
+        }
+        overlay.due = due;
+        overlay.wake = due.map(|due| {
+            let timer = cx.background_executor().timer(due.saturating_sub(now));
+            cx.spawn(async move |reader, cx| {
+                timer.await;
+                let _ = reader.update(cx, |reader, cx| {
+                    // The timer never fires early, so the deadline has passed.
+                    let now = reader.transforms.now().max(due);
+                    reader.page_slider.overlay.due = None;
+                    if reader.page_slider.overlay.reveal.tick(now).is_some() {
+                        reader.forget_hidden_hover();
+                        cx.notify();
+                    }
+                    reader.schedule_slider_wake(now, cx);
+                });
+            })
+        });
     }
 
     /// Shows or hides the bar, handing the keyboard back to the page when the
     /// track has it.
-    fn set_slider_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_slider_visible(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if visible == self.page_slider.visible {
             return;
         }
@@ -331,6 +680,7 @@ impl ReaderView {
             self.filmstrip.reveal_selected();
         }
         self.set_slider_visible(settings.is_enabled, window, cx);
+        self.sync_slider_overlay(window, cx);
         cx.notify();
     }
 
@@ -544,7 +894,7 @@ impl ReaderView {
     /// The page the preview shows: the one under the pointer over the track,
     /// else, while the track has the keyboard, the one under the thumb.
     pub(super) fn slider_preview(&self, window: &Window) -> Option<usize> {
-        if !self.page_slider.visible {
+        if !self.slider_shown(window) {
             return None;
         }
         let (scale, current) = self.slider_position()?;
@@ -590,7 +940,7 @@ impl ReaderView {
         let right = f32::from(window.viewport_size().width) - panel - width - PREVIEW_PAD;
         let left = (along - width / 2.0).min(right).max(PREVIEW_PAD);
         let top = (f32::from(track.top()) - height - PREVIEW_PAD)
-            .max(super::TOOLBAR_HEIGHT + PREVIEW_PAD);
+            .max(self.appearance.metrics().toolbar + PREVIEW_PAD);
         Some(
             div()
                 .id("page-slider-preview")
@@ -729,26 +1079,38 @@ impl ReaderView {
         cx.stop_propagation();
     }
 
-    /// The bar along the bottom of the reader. It keeps its place while the
-    /// book has no frame, so the canvas does not move when one arrives.
+    /// The bar along the bottom of the reader, docked below the page or, up,
+    /// over it with its background at `Slider.Opacity`. It keeps its place
+    /// while the book has no frame, so the canvas does not move when one
+    /// arrives.
     pub(super) fn page_slider_bar(
         &self,
         ink: Hsla,
         surface: Hsla,
         colors: SliderColors,
-        right: f32,
+        (placement, right): (ChromePlacement, f32),
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        if !self.page_slider.visible {
-            return None;
-        }
+        let background = match placement {
+            ChromePlacement::Hidden => return None,
+            ChromePlacement::Docked => surface,
+            ChromePlacement::Overlay { opacity } => {
+                if !self.page_slider.overlay.revealed() {
+                    return None;
+                }
+                surface.opacity(opacity)
+            }
+        };
         let metrics = self.page_slider.metrics();
+        // The bar takes the pointer and the wheel from the page under it.
         let bar = div()
             .id("page-slider-bar")
+            .occlude()
             .on_scroll(cx.listener(Self::slider_scrolled))
-            .on_hover(cx.listener(|reader, hovered: &bool, _, cx| {
+            .on_hover(cx.listener(|reader, hovered: &bool, window, cx| {
                 if reader.page_slider.hovered != *hovered {
                     reader.page_slider.hovered = *hovered;
+                    reader.slider_edge_hover_changed(window, cx);
                     cx.notify();
                 }
             }))
@@ -757,7 +1119,7 @@ impl ReaderView {
             .bottom_0()
             .right(px(right))
             .h(px(metrics.bar))
-            .bg(surface)
+            .bg(background)
             .border_t_1()
             .border_color(ink.opacity(alpha::RULE))
             .flex()
@@ -859,7 +1221,7 @@ impl ReaderView {
             .id("page-slider")
             .track_focus(&self.page_slider.focus)
             .role(Role::Slider)
-            .aria_label("Page")
+            .aria_label(crate::i18n::PAGE.shared())
             .aria_orientation(Orientation::Horizontal)
             .aria_min_numeric_value(1.0)
             .aria_max_numeric_value(maximum)

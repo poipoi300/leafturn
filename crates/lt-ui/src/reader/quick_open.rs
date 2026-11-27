@@ -41,7 +41,7 @@ use lt_theme::{BackgroundMode, ColorToken};
 pub use self::search::Category;
 use self::search::{Corpus, Entry, Hit, Query};
 use super::{
-    ReaderView, TOOLBAR_HEIGHT, composition,
+    ReaderView, composition,
     history::{self, RecentBook, Unreachable, clean},
     page_list::RowColors,
     theme::{alpha, paint},
@@ -636,7 +636,7 @@ impl ReaderView {
                 .flex()
                 .justify_center()
                 .items_start()
-                .pt(px(TOOLBAR_HEIGHT + 16.0))
+                .pt(px(self.appearance.metrics().toolbar + 16.0))
                 .px_4()
                 .on_mouse_down(
                     MouseButton::Left,

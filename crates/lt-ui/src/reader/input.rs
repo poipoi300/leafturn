@@ -38,6 +38,7 @@ pub(super) enum Owner {
     Sort,
     PageList,
     History,
+    Effects,
     PageSlider,
     Filmstrip,
     Jump,
@@ -46,8 +47,9 @@ pub(super) enum Owner {
     Book,
     Palette,
     QuickOpen,
-    Inspector,
+    BindingInspector,
     Window,
+    Inspector,
 }
 
 impl Owner {
@@ -56,13 +58,15 @@ impl Owner {
         use CommandId::{
             ActualSize, BindingInspector, CommandPalette, CycleStretch, FillWindow, FirstPage,
             FitToArea, FitToHeight, FitToWidth, FitToWindow, FlipHorizontal, FlipVertical,
-            FocusReader, Fullscreen, JumpPage, LastPage, MaximizeWindow, NextOnePage, NextPage,
-            NextScrollPage, OpenSettings, PageLeft, PageRight, PanView, PreviousOnePage,
-            PreviousPage, PreviousScrollPage, QuickOpen, RefitView, ResetView, RotateLeft,
-            RotateRight, SetBackground, SetFacingPages, SetReadOrder, SetSinglePage,
-            SortPagesByEntry, SortPagesByName, ToggleDividePages, ToggleFilmstrip,
-            ToggleHideFilmstrip, ToggleHistory, TogglePageList, TogglePageMode, TogglePageSlider,
-            TogglePageSort, ToggleReadOrder, ToggleWidePages, ZoomIn, ZoomOut,
+            FocusReader, Fullscreen, JumpPage, LastPage, MaximizeWindow, NextEffectProfile,
+            NextOnePage, NextPage, NextScrollPage, OpenSettings, PageLeft, PageRight, PanView,
+            PreviousEffectProfile, PreviousOnePage, PreviousPage, PreviousScrollPage, QuickOpen,
+            RefitView, ResetView, RotateLeft, RotateRight, SetBackground, SetEffectProfile,
+            SetFacingPages, SetReadOrder, SetSinglePage, SortPagesByEntry, SortPagesByName,
+            ToggleBackground, ToggleDividePages, ToggleEffects, ToggleEffectsPanel,
+            ToggleFilmstrip, ToggleHideFilmstrip, ToggleHidePageSlider, ToggleHistory,
+            TogglePageList, TogglePageMode, TogglePageSlider, TogglePageSort, ToggleReadOrder,
+            ToggleWidePages, TokenInspector, ZoomIn, ZoomOut,
         };
         Some(match id {
             PreviousPage | NextPage | PreviousOnePage | NextOnePage | PageLeft | PageRight
@@ -77,16 +81,22 @@ impl Owner {
             TogglePageSort | SortPagesByEntry | SortPagesByName => Self::Sort,
             TogglePageList => Self::PageList,
             ToggleHistory => Self::History,
-            TogglePageSlider => Self::PageSlider,
+            ToggleEffects
+            | NextEffectProfile
+            | PreviousEffectProfile
+            | SetEffectProfile
+            | ToggleEffectsPanel => Self::Effects,
+            TogglePageSlider | ToggleHidePageSlider => Self::PageSlider,
             ToggleFilmstrip | ToggleHideFilmstrip => Self::Filmstrip,
             JumpPage => Self::Jump,
-            SetBackground => Self::Background,
+            SetBackground | ToggleBackground => Self::Background,
+            TokenInspector => Self::Inspector,
             OpenSettings => Self::Settings,
             TogglePageMode | SetSinglePage | SetFacingPages | ToggleReadOrder | SetReadOrder
             | ToggleWidePages | ToggleDividePages => Self::Book,
             CommandPalette => Self::Palette,
             QuickOpen => Self::QuickOpen,
-            BindingInspector => Self::Inspector,
+            BindingInspector => Self::BindingInspector,
             Fullscreen | MaximizeWindow | FocusReader => Self::Window,
             _ => return None,
         })
@@ -286,6 +296,7 @@ impl ReaderView {
             Owner::Sort => self.dispatch_sort(command, window, cx),
             Owner::PageList => self.dispatch_page_list(command, window, cx),
             Owner::History => self.dispatch_history(command, window, cx),
+            Owner::Effects => self.dispatch_effects(command, window, cx),
             Owner::PageSlider => self.dispatch_page_slider(command, window, cx),
             Owner::Filmstrip => self.dispatch_filmstrip(command, window, cx),
             Owner::Jump => self.dispatch_jump(command, window, cx),
@@ -300,11 +311,12 @@ impl ReaderView {
                 self.close_overlays(owner, window, cx);
                 self.dispatch_quick_open(command, window, cx)
             }
-            Owner::Inspector => {
+            Owner::BindingInspector => {
                 self.close_overlays(owner, window, cx);
                 self.dispatch_inspector(command, window, cx)
             }
             Owner::Window => self.dispatch_window(command, window, cx),
+            Owner::Inspector => self.dispatch_token_inspector(command, window, cx),
         }
     }
 
@@ -318,8 +330,8 @@ impl ReaderView {
         if keep != Owner::QuickOpen {
             self.close_quick_open(window, cx);
         }
-        if keep != Owner::Inspector {
-            self.close_inspector(window, cx);
+        if keep != Owner::BindingInspector {
+            self.close_binding_inspector(window, cx);
         }
     }
 
@@ -384,9 +396,9 @@ impl ReaderView {
         let scene = self.scene(window, cx);
         let outcome = self.input.key(scene, chord, event.is_held);
         // An overlay this key opens ignores the key's own repeats.
-        self.inspector.pressing = Some(event.keystroke.key.clone());
+        self.binding_inspector.pressing = Some(event.keystroke.key.clone());
         let handled = self.apply_input(outcome, window, cx);
-        self.inspector.pressing = None;
+        self.binding_inspector.pressing = None;
         handled
     }
 

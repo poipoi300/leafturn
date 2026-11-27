@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 The Leafturn contributors -->
+<component type="desktop-application">
+  <id>io.github.poipoi300.Leafturn</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Leafturn</name>
+  <summary>Read image folders, comic archives and books</summary>
+  <developer id="io.github.poipoi300">
+    <name>poipoi300</name>
+  </developer>
+  <description>
+    <p>
+      Leafturn is a fast reader for folders of images and comic archives. It opens
+      a folder, a single picture, or a ZIP, CBZ or CBR book, shows one or two pages
+      at a time, and remembers where each book was left.
+    </p>
+    <p>
+      Opening a second book while Leafturn runs hands it to the window you are
+      already using. In the sandbox, Leafturn reads only the files and folders you
+      choose.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.poipoi300.Leafturn.desktop</launchable>
+  <url type="homepage">https://github.com/poipoi300/leafturn</url>
+  <url type="bugtracker">https://github.com/poipoi300/leafturn/issues</url>
+  <url type="vcs-browser">https://github.com/poipoi300/leafturn</url>
+  <categories>
+    <category>Graphics</category>
+    <category>Viewer</category>
+  </categories>
+  <provides>
+    <binary>lt-app</binary>
+    <mediatype>inode/directory</mediatype>
+    <mediatype>application/zip</mediatype>
+    <mediatype>application/vnd.comicbook+zip</mediatype>
+    <mediatype>application/x-cbz</mediatype>
+    <mediatype>application/vnd.comicbook-rar</mediatype>
+    <mediatype>application/x-cbr</mediatype>
+    <mediatype>image/png</mediatype>
+    <mediatype>image/jpeg</mediatype>
+    <mediatype>image/gif</mediatype>
+    <mediatype>image/bmp</mediatype>
+    <mediatype>image/tiff</mediatype>
+    <mediatype>image/webp</mediatype>
+    <mediatype>image/vnd.microsoft.icon</mediatype>
+    <mediatype>image/vnd.ms-dds</mediatype>
+    <mediatype>image/qoi</mediatype>
+  </provides>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">570</display_length>
+  </requires>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-11-25"/>
+  </releases>
+</component>

@@ -1,0 +1,19 @@
+# The Leafturn plugin manifest (RFC 176). Leafturn reads it without running
+# anything, shows the user what it asks for, and starts the payload only
+# once the user approves its exact SHA-256.
+schema = 1
+
+[plugin]
+id = "org.example.netpbm"
+name = "Netpbm images"
+version = "0.1.0"
+api = "1.0"
+kind = "wasm"
+payload = "netpbm.wasm"
+license = "MIT"
+description = "Opens binary PGM and PPM images (P5 and P6) with up to 8 bits per sample."
+authors = ["Leafturn contributors"]
+
+[provides]
+media = ["still"]
+extensions = ["pgm", "ppm", "pnm"]

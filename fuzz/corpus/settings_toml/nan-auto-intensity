@@ -1,0 +1,5 @@
+schema_version = 1
+
+[Background]
+default_source = "leafturn-1-background-config"
+AutoIntensity = nan

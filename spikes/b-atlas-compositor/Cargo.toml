@@ -14,4 +14,6 @@ image = { workspace = true, features = ["jpeg", "png"] }
 lt-core.workspace = true
 lt-fx.workspace = true
 lt-raster.workspace = true
+pollster.workspace = true
 serde_json.workspace = true
+wgpu.workspace = true

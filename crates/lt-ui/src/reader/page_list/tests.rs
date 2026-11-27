@@ -240,6 +240,34 @@ fn a_row_press_is_not_transferred_to_its_replacement_after_a_sort() {
 }
 
 #[test]
+fn a_panel_slid_over_the_page_list_keeps_its_clicks() {
+    // At the 570 px minimum the Effects panel slides 38 px over the page
+    // list's left edge.
+    let mut app = TestApp::new();
+    let (mut window, listing, _) = open(&mut app, 100, 570.0);
+    window.simulate_keystroke("p");
+    window.draw();
+    window.update(|view, window, cx| view.show_effects_panel(true, window, cx));
+    window.draw();
+    let covered = window.read(|view, _| {
+        let bounds = view.page_list.scroll.0.borrow().base_handle.bounds();
+        // Inside the page list, left of the Effects panel's right edge.
+        assert!(bounds.left() < px(290.0) && px(290.0) < px(312.0));
+        point(px(290.0), bounds.top() + px(ROW_HEIGHT * 1.5))
+    });
+    window.simulate_mouse_move(covered);
+    window.simulate_click(covered, MouseButton::Left);
+    selected(&window, 0, listing.generation.handle(0));
+
+    // With the Effects panel away, the same click reaches the row.
+    window.update(|view, window, cx| view.show_effects_panel(false, window, cx));
+    window.draw();
+    window.simulate_mouse_move(covered);
+    window.simulate_click(covered, MouseButton::Left);
+    selected(&window, 1, listing.generation.handle(1));
+}
+
+#[test]
 fn a_large_page_list_only_requests_viewport_rows_and_leaves_decoding_idle() {
     let mut app = TestApp::new();
     let (mut window, listing, decodes) = open(&mut app, 100_000, 900.0);
@@ -485,4 +513,46 @@ fn page_list_row_states_resolve_from_theme_tokens() {
         let (pressed_current, _) = painted(&mut window, 0);
         assert_eq!(fill(pressed_current), Some(colors.pressed), "{name}");
     }
+}
+
+// The direction is process-wide: this relies on nextest running each test in
+// its own process.
+#[test]
+fn a_right_to_left_interface_puts_the_current_page_mark_on_the_right() {
+    use lt_i18n::UiDirection;
+
+    let mut app = TestApp::new();
+    let (mut window, _, _) = open(&mut app, 20, 900.0);
+    window.simulate_keystrokes("p");
+    let mark = |window: &mut TestAppWindow<ReaderView>| {
+        window.draw();
+        let indicator = window.read(|view, _| RowColors::new(&view.appearance.theme).indicator);
+        let (center, scale) = window.update(|view, window, _| {
+            let bounds = view.page_list.scroll.0.borrow().base_handle.bounds();
+            (bounds.center().x, window.scale_factor())
+        });
+        let quads = window.update(|_, window, _| window.painted_quads());
+        let bar = quads
+            .iter()
+            .find(|quad| {
+                quad.background.as_solid() == Some(indicator)
+                    && quad.bounds.size.width == px(3.0).scale(scale)
+            })
+            .expect("the current row paints its indicator");
+        bar.bounds.origin.x > center.scale(scale)
+    };
+    assert!(
+        !mark(&mut window),
+        "left to right, the mark leads on the left"
+    );
+    window.update(|_, _, cx| {
+        assert!(crate::i18n::set_ui_direction(
+            Some(UiDirection::RightToLeft),
+            cx
+        ));
+    });
+    assert!(
+        mark(&mut window),
+        "right to left, the mark leads on the right"
+    );
 }

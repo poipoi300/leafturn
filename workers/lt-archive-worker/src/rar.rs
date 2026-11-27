@@ -1,16 +1,15 @@
 //! RAR sessions preserve header ordinals and retain the forward decode cursor.
 
 use lt_format_api::{
-    AccessClass, ByteSource, DecodeRequest, Description, Entry, EntryKind, FormatProvider,
-    FrameSink, Limit, ListPage, MediaClass, ProbeResult, ProviderError, ProviderInfo, Session,
+    AccessClass, ByteSource, FormatProvider, MediaClass, ProbeResult, ProviderError, ProviderInfo,
+    Session,
 };
 
-use super::libarchive::{Header, Reader};
+use super::libarchive::{Format, Reader};
+use super::stream::StreamSession;
 
 const RAR4: &[u8] = b"Rar!\x1a\x07\x00";
 const RAR5: &[u8] = b"Rar!\x1a\x07\x01\x00";
-const MAX_HEADERS: u64 = 100_000;
-const MAX_LIST_NAME_BYTES: usize = 2 << 20;
 
 pub(crate) struct RarProvider(ProviderInfo);
 
@@ -43,125 +42,15 @@ impl FormatProvider for RarProvider {
     }
 
     fn open(&mut self, source: Box<dyn ByteSource>) -> Result<Box<dyn Session>, ProviderError> {
-        let mut session = RarSession {
-            reader: Reader::new(source),
-            next: None,
-        };
-        session.position(0)?;
-        Ok(Box::new(session))
+        StreamSession::open(Reader::new(source, Format::Rar), false)
     }
-}
-
-struct RarSession {
-    reader: Reader,
-    next: Option<u64>,
-}
-
-impl RarSession {
-    fn position(&mut self, target: u64) -> Result<(), ProviderError> {
-        if target > MAX_HEADERS {
-            return Err(ProviderError::LimitExceeded(Limit::Entries));
-        }
-        if self.next.is_none_or(|next| next > target) {
-            self.next = None;
-            self.reader.restart()?;
-            self.next = Some(0);
-        }
-        while self.next.is_some_and(|next| next < target) {
-            self.next_header()?.ok_or_else(unknown_member)?;
-            self.skip()?;
-        }
-        Ok(())
-    }
-
-    fn next_header(&mut self) -> Result<Option<(u64, Header)>, ProviderError> {
-        let ordinal = self.next.take().expect("cursor positioned");
-        let Some(header) = self.reader.next()? else {
-            return Ok(None);
-        };
-        if ordinal == MAX_HEADERS {
-            return Err(ProviderError::LimitExceeded(Limit::Entries));
-        }
-        self.next = Some(ordinal + 1);
-        Ok(Some((ordinal, header)))
-    }
-
-    fn skip(&mut self) -> Result<(), ProviderError> {
-        self.reader.skip().inspect_err(|_| self.next = None)
-    }
-}
-
-impl Session for RarSession {
-    fn describe(&mut self) -> Result<Description, ProviderError> {
-        Err(ProviderError::Unsupported)
-    }
-
-    fn decode(&mut self, _: &DecodeRequest, _: &mut dyn FrameSink) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported)
-    }
-
-    fn list(&mut self, cursor: u64, limit: u32) -> Result<ListPage, ProviderError> {
-        if limit == 0 {
-            return Ok(ListPage::default());
-        }
-        self.position(cursor)?;
-        let mut entries = Vec::new();
-        let mut names = 0;
-        while let Some((token, header)) = self.next_header()? {
-            self.skip()?;
-            if let Some(kind) = header.kind {
-                names += header.name.len();
-                entries.push(Entry {
-                    token,
-                    raw_name: header.name,
-                    kind,
-                    size: header.size,
-                    encoding_hint: Some("utf-8".into()),
-                    packed_size: None,
-                    access: AccessClass::Forward,
-                });
-                if entries.len() == limit as usize || names >= MAX_LIST_NAME_BYTES {
-                    return Ok(ListPage {
-                        entries,
-                        next: self.next,
-                    });
-                }
-            }
-        }
-        Ok(ListPage {
-            entries,
-            next: None,
-        })
-    }
-
-    fn read_member(&mut self, token: u64, max_bytes: u32) -> Result<Vec<u8>, ProviderError> {
-        self.position(token)?;
-        let (_, header) = self.next_header()?.ok_or_else(unknown_member)?;
-        if header.kind != Some(EntryKind::File) {
-            self.next = None;
-            return Err(unknown_member());
-        }
-        if header.encrypted {
-            self.next = None;
-            return Err(ProviderError::PasswordRequired);
-        }
-        if header.size.is_some_and(|size| size > u64::from(max_bytes)) {
-            self.next = None;
-            return Err(ProviderError::LimitExceeded(Limit::OutputBytes));
-        }
-        self.reader
-            .member(max_bytes)
-            .inspect_err(|_| self.next = None)
-    }
-}
-
-fn unknown_member() -> ProviderError {
-    ProviderError::OutputRejected("unknown RAR member".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::MAX_HEADERS;
+    use lt_format_api::Limit;
     use lt_format_host::source::MemorySource;
 
     const SAMPLE: &[u8] = include_bytes!("../../../fixtures/kill-test/sample.cbr");

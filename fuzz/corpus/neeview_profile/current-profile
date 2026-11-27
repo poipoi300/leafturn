@@ -1,0 +1,248 @@
+@@ Bookmark.json
+{
+  "Format": "NeeView.Bookmark/46.3.0",
+  "Nodes": {
+    "Children": [
+      {
+        "Name": "Manga",
+        "Color": "#FFFF8800",
+        "EntryTime": "2026-08-10T12:00:00.0000000+09:00",
+        "Children": [
+          {
+            "Path": "D:\\Manga\\Vol 02.zip",
+            "Page": "012.jpg",
+            "Props": "WidePage IsWide Sort=Entry"
+          },
+          {
+            "Name": "First volume",
+            "Path": "D:\\Manga\\Vol 01.zip",
+            "Page": "030.jpg",
+            "Props": "WidePage IsWide Sort=Entry"
+          },
+          {
+            "Name": "Later",
+            "EntryTime": "2026-08-11T09:30:00.0000000+09:00",
+            "Children": [
+              {
+                "Path": "D:\\Manga\\Vol 02.zip",
+                "Page": "012.jpg",
+                "Props": "WidePage IsWide Sort=Entry"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "Path": "F:\\Removed\\gone.cbz",
+        "Page": "",
+        "Props": "IsWide",
+        "Invalid": true
+      }
+    ]
+  }
+}
+@@ Foldres.json
+{
+  "Format": "NeeView.Folders/46.3.0",
+  "Folders": [
+    {
+      "Place": "D:\\Manga",
+      "Parameter": {
+        "FolderOrder": "TimeStampDescending"
+      }
+    },
+    {
+      "Place": "D:\\Scans",
+      "Parameter": {
+        "IsFolderRecursive": true
+      },
+      "Thumbs": {
+        "Art Book": "plates\\cover.png"
+      }
+    },
+    {
+      "Place": "bookmark:Manga",
+      "Parameter": {
+        "FolderOrder": "Random",
+        "Seed": 48213377
+      }
+    }
+  ]
+}
+@@ History.json
+{
+  "Format": "NeeView.History/46.3.0",
+  "Items": [
+    {
+      "Path": "D:\\Manga\\Vol 02.zip",
+      "LastAccessTime": "2026-08-14T22:31:07.4120000+09:00",
+      "Page": "012.jpg",
+      "Props": "WidePage IsWide Sort=Entry"
+    },
+    {
+      "Path": "\\\\NAS\\Comics\\シリーズ\\第01巻.zip",
+      "LastAccessTime": "2026-08-13T08:02:55.0010000+09:00",
+      "Page": "ch1\\004.jpg",
+      "Props": "WidePage LeftToRight IsSingleFirst IsWide Sort=Random Rot=Left Base=1.25 Seed=1836214 Fx=2"
+    },
+    {
+      "Path": "D:\\Scans\\Art Book",
+      "LastAccessTime": "2026-08-01T19:45:00.0000000+09:00",
+      "Page": "plates\\p07.png",
+      "Props": "IsDivide IsWide IsRecursive Sort=TimeStampDescending"
+    },
+    {
+      "Path": "E:\\Downloads\\loose.zip",
+      "LastAccessTime": "2026-07-30T10:00:00.5000000+09:00",
+      "Page": "",
+      "Props": "IsWide"
+    }
+  ],
+  "BookshelfSearchHistory": [
+    "vol"
+  ]
+}
+@@ Playlists\Default.nvpls
+{
+  "Format": "NeeView.Playlist/2.0.1",
+  "Items": [
+    {
+      "Path": "D:\\Manga\\Vol 02.zip\\012.jpg"
+    },
+    {
+      "Path": "D:\\Manga\\Vol 02.zip\\013.jpg",
+      "Name": "favourite spread"
+    },
+    {
+      "Path": "D:\\Manga\\Vol 02.zip\\012.jpg"
+    },
+    {
+      "Path": "F:\\Removed\\gone.cbz\\001.png",
+      "Invalid": true
+    }
+  ]
+}
+@@ QuicAccess.json
+{
+  "Format": "NeeView.QuickAccess/46.3.0",
+  "Items": [
+    {
+      "Path": "D:\\Manga"
+    },
+    {
+      "Name": "Pinned",
+      "Children": [
+        {
+          "Name": "NAS",
+          "Path": "\\\\NAS\\Comics"
+        },
+        {
+          "Path": "D:\\Scans?search=cover"
+        }
+      ]
+    }
+  ]
+}
+@@ Scripts\OnBookLoaded.nvjs
+// @description Shows the book name when a book opens.
+
+nv.ShowMessage(nv.Book.Path)
+@@ Scripts\Volume.nvjs
+// @name Volume step
+// @description Changes the media volume by the argument, in percent.
+// @shortcutkey Ctrl+Up
+// @args 10
+
+const step = Number(nv.Args[0]) / 100
+nv.Config.Archive.Media.Volume = Math.min(1, Math.max(0, nv.Config.Archive.Media.Volume + step))
+@@ Themes\Paper.json
+{
+  "Format": "NeeView.Theme/1.0.0",
+  "BasedOn": "themes://Light",
+  "Colors": {
+    "Window.Background": "#FFF4EEDD"
+  }
+}
+@@ UserSetting.json
+{
+  "Format": "NeeView/46.3.0",
+  "Config": {
+    "System": {
+      "Language": "ja"
+    },
+    "Performance": {
+      "CacheMemorySize": 400,
+      "PreLoadSize": 8
+    },
+    "History": {
+      "LimitSize": 2000
+    },
+    "Book": {
+      "WideRatio": 1.2,
+      "PageEndAction": "NextBook"
+    },
+    "BookSetting": {
+      "PageMode": "WidePage",
+      "SortMode": "FileName"
+    },
+    "BookSettingDefault": {
+      "PageMode": "WidePage",
+      "IsSupportedSingleFirstPage": true
+    },
+    "BookSettingPolicy": {
+      "Page": "RestoreOrDefaultReset",
+      "BookReadOrder": "Continue",
+      "BaseScale": "RestoreOrContinue"
+    },
+    "Command": {
+      "PresetInputScheme": "TypeB",
+      "PresetPageReadOrder": "LeftToRight"
+    },
+    "Script": {
+      "IsScriptFolderEnabled": true
+    }
+  },
+  "DragActions": {
+    "Gesture": {
+      "MouseButton": "MiddleButton"
+    }
+  },
+  "Commands": {
+    "NextPage": {
+      "ShortCutKey": "Right,WheelDown,Space"
+    },
+    "ToggleFullScreen": {
+      "MouseGesture": "DUD"
+    },
+    "JumpPage": {
+      "ShortCutKey": "Ctrl+G"
+    },
+    "CopyToFolderAs:1": {
+      "ShortCutKey": "Ctrl+Alt+1",
+      "Parameter": {
+        "$type": "CopyToFolderAs",
+        "Index": 1
+      }
+    },
+    "CopyToFolderAs:2": {
+      "ShortCutKey": "Ctrl+Alt+2",
+      "Parameter": {
+        "$type": "CopyToFolderAs",
+        "Index": 2
+      }
+    },
+    "Script_Volume": {
+      "MouseGesture": "DU"
+    },
+    "Script_Volume:1": {
+      "ShortCutKey": "Ctrl+Down",
+      "Parameter": {
+        "$type": "Script",
+        "Argument": "-10"
+      }
+    },
+    "Script_OnBookLoaded": {
+      "IsShowMessage": true
+    }
+  }
+}

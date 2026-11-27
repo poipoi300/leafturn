@@ -8,6 +8,7 @@ use std::{
 };
 
 use gpui_kit::{EntityInputHandler as _, MouseButton, TestApp, TestAppWindow, point};
+use crate::reader::TOOLBAR_HEIGHT;
 use lt_core::{
     book_setting::PageSortMode,
     page_order::{PageGeneration, PageHandle, PageListing, PageOrder},

@@ -72,11 +72,26 @@ fn arch() -> TargetArch {
     return TargetArch::aarch64;
 }
 
+/// What a worker may do beyond the base allow-list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Allowances {
+    /// Duplicate descriptors it already holds, through `fcntl` with
+    /// `F_DUPFD_CLOEXEC` and no other command. A duplicate reaches nothing
+    /// the original did not; the media worker hands one socket and its
+    /// shared memory to several threads this way.
+    pub duplicate: bool,
+}
+
 /// The allow-list, plus `clone` only for threads (`CLONE_THREAD` set),
 /// `tgkill` only within this process (`abort` signals itself), `prctl` only
-/// to name threads, and `openat` only when Landlock guards the filesystem:
-/// libraries that probe files then fail with Landlock's `EACCES`.
-fn allow_list(pid: u32, landlock: bool) -> Result<BpfProgram, seccompiler::Error> {
+/// to name threads, `openat` only when Landlock guards the filesystem
+/// (libraries that probe files then fail with Landlock's `EACCES`), and
+/// whatever `allowances` grant.
+fn allow_list(
+    pid: u32,
+    landlock: bool,
+    allowances: Allowances,
+) -> Result<BpfProgram, seccompiler::Error> {
     let thread_only = SeccompCondition::new(
         0,
         SeccompCmpArgLen::Qword,
@@ -98,6 +113,15 @@ fn allow_list(pid: u32, landlock: bool) -> Result<BpfProgram, seccompiler::Error
     rules.insert(libc::SYS_prctl, vec![SeccompRule::new(vec![set_name])?]);
     if landlock {
         rules.insert(libc::SYS_openat, Vec::new());
+    }
+    if allowances.duplicate {
+        let duplicate = SeccompCondition::new(
+            1,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            libc::F_DUPFD_CLOEXEC as u64,
+        )?;
+        rules.insert(libc::SYS_fcntl, vec![SeccompRule::new(vec![duplicate])?]);
     }
     // clone3 passes its flags in memory, out of seccomp's reach; it is allowed
     // here and answered ENOSYS by `no_clone3`, so libc falls back to clone.
@@ -129,6 +153,13 @@ fn no_clone3() -> Result<BpfProgram, seccompiler::Error> {
 /// force. A mechanism the kernel lacks is reported, not faked.
 #[must_use]
 pub fn confine() -> Confinement {
+    confine_with(Allowances::default())
+}
+
+/// [`confine`] with the extra `allowances` a worker needs.
+#[must_use]
+pub fn confine_with(allowances: Allowances) -> Confinement {
+    crate::coverage::keep_profile();
     let mut achieved = Confinement::default();
     let ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(LANDLOCK_ABI))
@@ -145,7 +176,7 @@ pub fn confine() -> Confinement {
     if achieved.no_new_privs {
         let installed = no_clone3()
             .and_then(|program| seccompiler::apply_filter(&program))
-            .and_then(|()| allow_list(std::process::id(), achieved.landlock_abi >= 1))
+            .and_then(|()| allow_list(std::process::id(), achieved.landlock_abi >= 1, allowances))
             .and_then(|program| seccompiler::apply_filter(&program));
         achieved.seccomp = installed.is_ok();
     }
@@ -255,7 +286,10 @@ mod tests {
                 unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
                 0
             );
-            seccompiler::apply_filter(&allow_list(std::process::id(), false).unwrap()).unwrap();
+            seccompiler::apply_filter(
+                &allow_list(std::process::id(), false, Allowances::default()).unwrap(),
+            )
+            .unwrap();
             let open = std::fs::File::open(file.path())
                 .map(drop)
                 .map_err(|error| error.raw_os_error());
@@ -274,6 +308,40 @@ mod tests {
             (-1, Some(libc::EPERM)),
             "seccomp alone refuses tgkill outside this process"
         );
+    }
+
+    #[test]
+    fn duplicating_held_descriptors_is_allowed_only_when_granted() {
+        let file = tempfile();
+        let held = std::fs::File::open(file.path()).unwrap();
+        let (granted, other_command) = std::thread::spawn(move || {
+            let confinement = confine_with(Allowances { duplicate: true });
+            assert!(confinement.seccomp, "{confinement:?}");
+            let granted = held
+                .try_clone()
+                .map(drop)
+                .map_err(|error| error.raw_os_error());
+            // SAFETY: F_GETFL reads flags of a descriptor this thread holds.
+            let flags =
+                unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&held), libc::F_GETFL) };
+            let other = (flags, std::io::Error::last_os_error().raw_os_error());
+            (granted, other)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(granted, Ok(()));
+        assert_eq!(
+            other_command,
+            (-1, Some(libc::EPERM)),
+            "only F_DUPFD_CLOEXEC"
+        );
+        let held = std::fs::File::open(file.path()).unwrap();
+        let refused = in_confined_thread(move |_| {
+            held.try_clone()
+                .map(drop)
+                .map_err(|error| error.raw_os_error())
+        });
+        assert_eq!(refused, Err(Some(libc::EPERM)), "not granted by default");
     }
 
     #[test]
