@@ -1567,6 +1567,34 @@ fn sequential_spread_turns_stay_within_the_low_memory_budget() {
     }
 }
 
+#[test]
+fn a_low_memory_spread_can_lease_every_visible_tile() {
+    // The benchmark's 1988×3056 JPEG pages each hold a pyramid and a 1 MiB
+    // seed tile. The fallback holds both 666×1024 previews and their seeds.
+    const PREVIEW_BYTES: u64 = 4_629_504;
+    const DETAIL_BYTES: u64 = 33_324_520;
+    let limits = Limits::low_memory();
+    assert_eq!(limits.bytes, 156 * MIB);
+    let mut table = Table::new(limits);
+    let reader = subscriber(1, 0);
+    table.advance(reader);
+    let mut visible = Vec::new();
+    let pages = [(Group::VisiblePreview, PREVIEW_BYTES); 2]
+        .into_iter()
+        .chain([(Group::VisibleRefinement, DETAIL_BYTES); 2]);
+    let tiles = [(Group::VisibleRefinement, MIB); 12];
+    for (key, (group, bytes)) in (0..).zip(pages.chain(tiles)) {
+        ask_for(&mut table, reader, (key, group, 0, bytes), vec![]);
+        let work = table.dispatch(Duration::ZERO).expect("visible tile fits");
+        assert!(table.resident + table.output <= limits.decoded);
+        assert!(table.charged_bytes() <= limits.bytes);
+        let ready = table
+            .complete(work.attempt, Duration::ZERO, Some((key, bytes)))
+            .unwrap();
+        visible.push(ready.value.unwrap());
+    }
+}
+
 /// Asks for `key`, whose decode keeps `bytes`, at a reading `distance`.
 fn ask_for(
     table: &mut Table,
