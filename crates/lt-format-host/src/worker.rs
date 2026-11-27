@@ -26,7 +26,8 @@ use lt_format_api::wire::{
 };
 use lt_format_api::{
     ByteSource, DecodeRequest, Description, FormatProvider, FrameShape, FrameSink, Limit, ListPage,
-    MAX_READ_BYTES, ProbeResult, ProviderError, ProviderInfo, Session,
+    MAX_READ_BYTES, OutlinePage, PageGeometry, PageView, ProbeResult, ProviderError, ProviderInfo,
+    Session,
 };
 use memmap2::Mmap;
 use rustix::fs::{MemfdFlags, SealFlags};
@@ -56,6 +57,9 @@ pub struct WorkerSpec {
     /// The largest source copied into memory for a source without a
     /// descriptor.
     pub spool_bytes: u64,
+    /// Environment variables set for the worker, on top of what it inherits:
+    /// how a host selects a provider's backend or names its library.
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 impl WorkerSpec {
@@ -76,6 +80,7 @@ impl WorkerSpec {
                 Duration::from_millis(1600),
             ],
             spool_bytes: 512 << 20,
+            env: Vec::new(),
         }
     }
 }
@@ -180,8 +185,21 @@ impl ChildProcess {
         memory: Option<u64>,
         cpus: &[usize],
     ) -> std::io::Result<Self> {
+        Self::spawn_with(program, args, connection, memory, cpus, &[])
+    }
+
+    /// As [`Self::spawn`], with extra environment variables.
+    pub(crate) fn spawn_with(
+        program: &std::path::Path,
+        args: &[std::ffi::OsString],
+        connection: &UnixStream,
+        memory: Option<u64>,
+        cpus: &[usize],
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> std::io::Result<Self> {
         let child_fd = connection.as_raw_fd();
         let mut command = Command::new(program);
+        command.envs(env.iter().map(|(name, value)| (name, value)));
         command
             .args(args)
             .env(WORKER_FD_ENV, WORKER_FD.to_string())
@@ -399,12 +417,13 @@ impl Supervisor {
     fn spawn(&mut self) -> Result<(), StartError> {
         let (arena_file, arena_map) = arena(self.spec.arena_bytes)?;
         let (ours, theirs) = UnixStream::pair()?;
-        let child = ChildProcess::spawn(
+        let child = ChildProcess::spawn_with(
             &self.spec.program,
             &self.spec.args,
             &theirs,
             self.spec.memory_bytes,
             &[],
+            &self.spec.env,
         )?;
         drop(theirs);
         let process = Process {
@@ -861,6 +880,62 @@ impl Session for WorkerSession {
         match supervisor.exchange(&message, None, deadline, Some(sink))? {
             WorkerMessage::Decoded(result) => result,
             _ => Err(supervisor.violation("decode answered out of turn")),
+        }
+    }
+
+    fn page_geometry(&mut self, index: u32) -> Result<PageGeometry, ProviderError> {
+        let shared = Arc::clone(&self.shared);
+        let mut supervisor = lock(&shared);
+        let session = self.remote(&mut supervisor)?;
+        let deadline = supervisor.spec.deadlines.open;
+        match supervisor.exchange(
+            &HostMessage::PageGeometry { session, index },
+            None,
+            deadline,
+            None,
+        )? {
+            WorkerMessage::Geometry(result) => result?.checked(),
+            _ => Err(supervisor.violation("page geometry answered out of turn")),
+        }
+    }
+
+    fn decode_view(
+        &mut self,
+        view: &PageView,
+        sink: &mut dyn FrameSink,
+    ) -> Result<(), ProviderError> {
+        let shared = Arc::clone(&self.shared);
+        let mut supervisor = lock(&shared);
+        let session = self.remote(&mut supervisor)?;
+        let deadline = supervisor.spec.deadlines.decode;
+        let message = HostMessage::DecodeView {
+            session,
+            view: *view,
+        };
+        match supervisor.exchange(&message, None, deadline, Some(sink))? {
+            WorkerMessage::Decoded(result) => result,
+            _ => Err(supervisor.violation("decode view answered out of turn")),
+        }
+    }
+
+    fn outline(&mut self, cursor: u64, limit: u32) -> Result<OutlinePage, ProviderError> {
+        let shared = Arc::clone(&self.shared);
+        let mut supervisor = lock(&shared);
+        let session = self.remote(&mut supervisor)?;
+        let deadline = supervisor.spec.deadlines.list;
+        match supervisor.exchange(
+            &HostMessage::Outline {
+                session,
+                cursor,
+                limit,
+            },
+            None,
+            deadline,
+            None,
+        )? {
+            // The page count is the book's to know: it checks targets again.
+            WorkerMessage::Outlined(result) => result?.checked(cursor, limit, u32::MAX),
+            _ => Err(supervisor.violation("outline answered out of turn")),
         }
     }
 

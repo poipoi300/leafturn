@@ -194,9 +194,8 @@ impl ZipIndex {
         };
         let body = match location.method {
             Method::Stored => Body::Stored(stored),
-            Method::Deflate => Body::Deflate(DeflateDecoder::new(BufReader::with_capacity(
-                COMPRESSED_BUFFER,
-                TagSource(stored),
+            Method::Deflate => Body::Deflate(Box::new(DeflateDecoder::new(
+                BufReader::with_capacity(COMPRESSED_BUFFER, TagSource(stored)),
             ))),
         };
         let crc32 = entry.crc32;
@@ -210,6 +209,8 @@ impl ZipIndex {
         })
     }
 }
+
+type Compressed<'s, S> = DeflateDecoder<BufReader<TagSource<Stored<'s, S>>>>;
 
 /// Validates a local header against its directory entry and the source
 /// length, and returns where the member's data lies.
@@ -250,7 +251,9 @@ fn local_location(
 
 enum Body<'s, S: ?Sized> {
     Stored(Stored<'s, S>),
-    Deflate(DeflateDecoder<BufReader<TagSource<Stored<'s, S>>>>),
+    // Boxed: with flate2's zlib-rs backend, which the PDF provider's hayro
+    // enables for the whole workspace, the decoder is a few hundred bytes.
+    Deflate(Box<Compressed<'s, S>>),
 }
 
 /// The stored bytes of a member, as the source's seek class reads them best.

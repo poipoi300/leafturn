@@ -5,6 +5,7 @@ pub mod adjacent;
 pub mod book;
 pub mod conformance;
 mod deadline;
+pub mod document;
 pub mod registry;
 pub mod source;
 pub mod still;

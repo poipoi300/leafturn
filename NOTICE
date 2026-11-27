@@ -81,3 +81,19 @@ entries in crates/lt-theme/data/kit-palette.json are extracted from
 src/theme/default-colors.json in the same release. Upstream credits shadcn
 and records the palette source in that file. GPUI Kit is distributed under
 Apache-2.0; see crates/lt-theme/data/LICENSE-APACHE.
+
+PDF rendering
+-------------
+
+`providers/lt-pdf` binds PDFium at run time with the pdfium-render crate
+(MIT OR Apache-2.0) and does not ship it. The pinned build named in
+`packaging/pdfium/pin.txt` comes from bblanchon/pdfium-binaries (MIT) and
+contains PDFium (BSD-3-Clause; Apache-2.0 for parts) with FreeType, ICU,
+libjpeg-turbo, libpng, OpenJPEG, zlib, lcms and others under their own
+licences. A package that includes the library must include the `LICENSE` and
+`licenses/` of that archive, which `scripts/fetch-pdfium.sh` unpacks beside it.
+
+The pure-Rust backend uses hayro (MIT OR Apache-2.0). Its default features
+embed the fourteen standard PDF fonts as Foxit Type 1 fonts extracted from
+PDFium, Copyright 2014 PDFium Authors, Original code copyright 2014 Foxit
+Software Inc., under the BSD-3-Clause terms in hayro-font's `LICENSE_FOXIT`.

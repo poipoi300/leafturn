@@ -1,0 +1,16 @@
+# The PDFium build the PDF provider is tested with and shipped beside.
+#
+# Source: https://github.com/bblanchon/pdfium-binaries, release chromium/8179
+# (PDFium 160.0.8179.0, built 2026-11-23): no V8 and no XFA, so PDF
+# JavaScript cannot run. Its build arguments are in the archive's args.gn.
+#
+# Format: `release` and `version` lines, then `<platform> <asset> <sha256>`.
+# GitHub publishes each asset's SHA-256, and `scripts/fetch-pdfium.sh`
+# refuses any download that does not match.
+release chromium/8179
+version 160.0.8179.0
+linux-x64 pdfium-linux-x64.tgz b4766a6bf2856efbcc6c3cc7d6ae9022bdc6bb36ddc1acdd92d1f1873f773f4b
+linux-arm64 pdfium-linux-arm64.tgz 18bb6d568257b28d14f6c3b8bfb48caf73d4615b319ca4d43b424c2a03431d9f
+mac-x64 pdfium-mac-x64.tgz b29bbfe37efcad5b443fa3556c0485ec96fc1992d5b19d84df49d48fbed1d0d2
+mac-arm64 pdfium-mac-arm64.tgz 44b7c6f55dd33454d0909728bd0adf6c86a8e141b36f07a6b6f50e228e1dfb46
+win-x64 pdfium-win-x64.tgz 836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6
