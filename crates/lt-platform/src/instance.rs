@@ -59,7 +59,11 @@ const LOCK_MAGIC: &str = "leafturn-instance 1";
 /// path that fits in `sun_path`, and the token. A longer file is not a lock,
 /// and reading stops there, so a planted file cannot ask for memory.
 const MAX_LOCK: usize = 512;
-const MAGIC: &[u8; 4] = b"LTH1";
+#[cfg(target_os = "linux")]
+const UNIX_MAGIC: &[u8; 4] = b"LTH1";
+// A client-first launcher reads the greeting as a failed acknowledgement
+// and launches locally. Require the new marker to keep its request out.
+const TCP_MAGIC: &[u8; 4] = b"LTT1";
 const TCP_HELLO: &[u8] = b"Leafturn handoff/1\n";
 const TOKEN_BYTES: usize = 16;
 /// The most a hand-off may carry, so a stray connection cannot ask for
@@ -391,9 +395,9 @@ impl Server {
     pub fn wait(&self) -> io::Result<Handoff> {
         loop {
             let handoff = match &self.listener {
-                Listener::Tcp(listener) => self.receive(listener.accept()?.0, TCP_HELLO),
+                Listener::Tcp(listener) => self.receive(listener.accept()?.0, TCP_HELLO, TCP_MAGIC),
                 #[cfg(target_os = "linux")]
-                Listener::Unix(listener) => self.receive(listener.accept()?.0, &[]),
+                Listener::Unix(listener) => self.receive(listener.accept()?.0, &[], UNIX_MAGIC),
             };
             if let Some(handoff) = handoff {
                 return Ok(handoff);
@@ -401,13 +405,18 @@ impl Server {
         }
     }
 
-    fn receive(&self, mut stream: impl Connection, hello: &[u8]) -> Option<Handoff> {
+    fn receive(
+        &self,
+        mut stream: impl Connection,
+        hello: &[u8],
+        magic: &[u8; 4],
+    ) -> Option<Handoff> {
         let deadline = Instant::now() + RECEIVE;
         stream.set_write_timeout(Some(TIMEOUT)).ok()?;
         stream.write_all(hello).ok()?;
         let mut header = [0; 4 + TOKEN_BYTES + 4];
         read_by(&mut stream, &mut header, deadline).ok()?;
-        if &header[..4] != MAGIC || header[4..4 + TOKEN_BYTES] != self.token {
+        if &header[..4] != magic || header[4..4 + TOKEN_BYTES] != self.token {
             return None;
         }
         let size = u32::from_le_bytes(header[4 + TOKEN_BYTES..].try_into().ok()?);
@@ -425,18 +434,21 @@ impl Server {
 
     /// A raw connection to the program, as a stray peer would make.
     #[cfg(test)]
-    fn connect(&self) -> io::Result<Box<dyn Write + Send>> {
+    fn connect(&self) -> io::Result<(&'static [u8; 4], Box<dyn Write + Send>)> {
         Ok(match &self.listener {
             Listener::Tcp(listener) => {
                 let mut stream = TcpStream::connect(listener.local_addr()?)?;
                 expect_tcp_hello(&mut stream)?;
-                Box::new(stream)
+                (TCP_MAGIC, Box::new(stream))
             }
             #[cfg(target_os = "linux")]
             Listener::Unix(listener) => {
                 let address = listener.local_addr()?;
                 let path = address.as_pathname().expect("the socket has a path");
-                Box::new(std::os::unix::net::UnixStream::connect(path)?)
+                (
+                    UNIX_MAGIC,
+                    Box::new(std::os::unix::net::UnixStream::connect(path)?),
+                )
             }
         })
     }
@@ -682,10 +694,10 @@ fn deliver(published: &Published, handoff: &Handoff) -> io::Result<()> {
             let address = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
             let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
             expect_tcp_hello(&mut stream)?;
-            send(stream, published, handoff)
+            send(stream, published, handoff, TCP_MAGIC)
         }
         #[cfg(target_os = "linux")]
-        Endpoint::Unix(path) => send(unix::connect(path)?, published, handoff),
+        Endpoint::Unix(path) => send(unix::connect(path)?, published, handoff, UNIX_MAGIC),
     }
 }
 
@@ -717,12 +729,17 @@ fn expect_tcp_hello(stream: &mut TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-fn send(mut stream: impl Connection, published: &Published, handoff: &Handoff) -> io::Result<()> {
+fn send(
+    mut stream: impl Connection,
+    published: &Published,
+    handoff: &Handoff,
+    magic: &[u8; 4],
+) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let body = handoff.encode();
     let mut message = Vec::with_capacity(4 + TOKEN_BYTES + 4 + body.len());
-    message.extend_from_slice(MAGIC);
+    message.extend_from_slice(magic);
     message.extend_from_slice(&published.token);
     message.extend_from_slice(&length(body.len()));
     message.extend_from_slice(&body);
@@ -966,14 +983,14 @@ mod tests {
         let received = thread::scope(|scope| {
             let receiver = scope.spawn(|| running.server.wait().unwrap());
             // Wrong token, foreign bytes, and a body larger than allowed.
-            let mut wrong = running.server.connect().unwrap();
-            wrong.write_all(MAGIC).unwrap();
+            let (magic, mut wrong) = running.server.connect().unwrap();
+            wrong.write_all(magic).unwrap();
             wrong.write_all(&[0; TOKEN_BYTES]).unwrap();
             wrong.write_all(&length(0)).unwrap();
-            let mut foreign = running.server.connect().unwrap();
+            let (_, mut foreign) = running.server.connect().unwrap();
             foreign.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-            let mut large = running.server.connect().unwrap();
-            large.write_all(MAGIC).unwrap();
+            let (magic, mut large) = running.server.connect().unwrap();
+            large.write_all(magic).unwrap();
             large.write_all(&running.server.token).unwrap();
             large.write_all(&u32::MAX.to_le_bytes()).unwrap();
             drop((wrong, foreign, large));
@@ -1052,6 +1069,54 @@ mod tests {
     }
 
     #[test]
+    fn an_old_tcp_launcher_does_not_deliver_a_second_copy() {
+        let Bound {
+            listener, endpoint, ..
+        } = bind_tcp().unwrap();
+        let port = match endpoint {
+            Endpoint::Tcp(port) => port,
+            #[cfg(target_os = "linux")]
+            Endpoint::Unix(_) => unreachable!(),
+        };
+        let token = [1; TOKEN_BYTES];
+        let running = Server { listener, token };
+        let current = handoff(&["current.cbz"]);
+        thread::scope(|scope| {
+            let receiver = scope.spawn(|| running.wait().unwrap());
+            let mut old = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            // Drain the greeting separately so the test can observe whether
+            // the primary also acknowledges a request from the old launcher.
+            expect_tcp_hello(&mut old).unwrap();
+            let body = handoff(&["old.cbz"]).encode();
+            let mut request = b"LTH1".to_vec();
+            request.extend_from_slice(&token);
+            request.extend_from_slice(&length(body.len()));
+            request.extend_from_slice(&body);
+            old.write_all(&request).unwrap();
+            old.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut reply = [0];
+            let result = old.read(&mut reply);
+            assert!(
+                matches!(result, Ok(0))
+                    || result.as_ref().is_err_and(|error| matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    )),
+                "legacy request received {result:?} with reply {reply:?}"
+            );
+            drop(old);
+
+            let published = Published {
+                endpoint: Endpoint::Tcp(port),
+                token,
+                text: String::new(),
+            };
+            deliver(&published, &current).unwrap();
+            assert_eq!(receiver.join().unwrap(), current);
+        });
+    }
+
+    #[test]
     fn launches_that_start_together_agree_on_one_running_program() {
         let directory = tempfile::tempdir().unwrap();
         let launches = 8;
@@ -1092,9 +1157,9 @@ mod tests {
             let receiver = scope.spawn(|| running.server.wait().unwrap());
             // A peer that sends one byte of a header every quarter second,
             // which a per-read timeout would never end.
-            let mut slow = running.server.connect().unwrap();
+            let (magic, mut slow) = running.server.connect().unwrap();
             let trickle = scope.spawn(move || {
-                while slow.write_all(&MAGIC[..1]).is_ok() {
+                while slow.write_all(&magic[..1]).is_ok() {
                     thread::sleep(Duration::from_millis(250));
                 }
             });
