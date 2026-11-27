@@ -458,7 +458,14 @@ fn a_blocked_plugin_offers_no_way_on_and_built_ins_turn_off() {
     );
     select(&mut app, window, "org.example.native");
     let tree = app.tree(window);
-    assert_eq!(tree.names(Role::Note), [NATIVE_NOTE]);
+    assert_eq!(
+        tree.names(Role::Note),
+        [
+            "Leafturn starts the approved copy of a native plugin and applies \
+          system restrictions and your memory limit before it runs. Enable native plugins only \
+          from publishers you trust."
+        ]
+    );
     assert_eq!(
         tree.names(Role::Alert),
         ["This Leafturn does not run native plugins"]

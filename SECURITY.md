@@ -72,11 +72,15 @@ The following surfaces are explicitly in scope for security reports:
   arena, receive sources as read-only file descriptors rather than paths, and
   enforce `RLIMIT_AS` caps and per-call deadlines with kill and backoff
   disablement.
-- On Linux, native workers confine themselves single-threaded with
-  `PR_SET_NO_NEW_PRIVS`, Landlock (ABI V9 with zero filesystem or network
-  rules), and a strict seccomp-bpf allow-list. Any bypass allowing a confined
-  worker to open files, spawn processes, create sockets, or escape its memory
-  or time cap is in scope.
+- On 64-bit little-endian x86 and Arm Linux, the host confines installed native
+  plugins before executing their sealed payload. It sets `PR_SET_NO_NEW_PRIVS`,
+  applies Landlock (ABI V1 or later) and seccomp-bpf, and passes only stdio,
+  the protocol connection and its environment setting at entry. Dynamic GNU
+  payloads receive file-level Landlock grants for the system interpreter and
+  selected system libraries.
+- Bundled Linux workers apply their own no-new-privileges, Landlock and
+  seccomp-bpf restrictions before serving media. Access outside the applicable
+  file, process, network, memory or time limits is in scope for both launch paths.
 - Planned macOS Seatbelt and Windows Job Object confinement surfaces will fall
   under the same scope as they land.
 

@@ -1152,7 +1152,12 @@ fn set_executable(path: &Path) {
 #[cfg(not(unix))]
 fn set_executable(_: &Path) {}
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn only_loading_an_enabled_native_plugin_starts_it() {
     let setup = Setup::new();
@@ -1186,9 +1191,14 @@ fn only_loading_an_enabled_native_plugin_starts_it() {
     assert_eq!(failures[0].0, "org.example.native");
 }
 
-/// Native workers confine themselves, so a default configuration leaves
-/// them off however the plugin was approved, and an application opts in.
-#[cfg(all(target_os = "linux", feature = "wasm"))]
+/// A default configuration leaves native plugins off even with a saved approval.
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "wasm"
+))]
 #[test]
 fn native_workers_are_off_unless_the_application_opts_in() {
     let setup = Setup::new();
