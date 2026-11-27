@@ -164,7 +164,7 @@ pub fn serve(
         return Err(WireError::Protocol("expected hello"));
     };
     if protocol != STREAM_PROTOCOL {
-        return Err(WireError::Version(protocol));
+        return Err(WireError::StreamVersion(protocol));
     }
     let backend = match make(kind) {
         Ok(backend) => backend,
@@ -307,6 +307,8 @@ impl Session {
                 output.reply(&StreamWorker::Stats(output.stats()));
                 Ok(())
             }
+            StreamHost::Tick(_) => Err(WireError::Protocol("tick is only for a scene worker")),
+            StreamHost::Grant { .. } => Err(WireError::Protocol("grant outside a scene request")),
         }
     }
 

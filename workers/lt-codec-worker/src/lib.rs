@@ -18,4 +18,4 @@ mod serve;
 #[cfg(target_os = "linux")]
 pub use confine::{Allowances, confine, confine_with};
 #[cfg(target_os = "linux")]
-pub use serve::{handshake, run, serve};
+pub use serve::{handshake, run, serve, single_threaded};
