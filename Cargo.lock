@@ -11015,6 +11015,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "image",
+ "lt-catalog",
  "lt-format-api",
  "lt-format-host",
  "lt-image",
@@ -11023,6 +11024,7 @@ dependencies = [
  "lt-provider-zip",
  "lt-settings",
  "roxmltree 0.21.2",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.1",

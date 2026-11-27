@@ -2,6 +2,7 @@
 //! May use headless format and model crates. Product crates must not depend on xtask.
 
 pub mod csharp;
+pub mod gates;
 pub mod import;
 pub mod ledger;
 pub mod linux;
@@ -24,6 +25,8 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
        cargo run -p xtask -- import-dry-run <profile dir | backup.nvzip> [--map '<windows prefix>=<native path>']... [--probe]
        cargo run -p xtask -- oracle-fixtures [output directory]
        cargo run -p xtask -- oracle-decode <trace directory> <manifest.json>
+       cargo run -p xtask -- gates seed --library <path> --book <path>
+       cargo run -p xtask -- gates upgrade --library <path> --book <path>
        cargo run -p xtask -- linux-check
        cargo run -p xtask -- linux-package --bin-dir <dir> --out <dir> [--gpg-home <dir>] [--key <id>] [--mtime <unix time>]
        cargo run -p xtask -- linux-verify <release dir> --fingerprint <fpr> [--gpg-home <dir>] [--install <empty prefix>]
@@ -39,6 +42,8 @@ pub const USAGE: &str = "usage: cargo run -p xtask -- ledger <generate|check|val
   import-dry-run    stage a NeeView profile or backup and print what an import would do
   oracle-fixtures   generate the synthetic books and their manifest (default: fixtures/oracle)
   oracle-decode     check capture fingerprints and decode the visible pages to decoded.json
+  gates seed        write a version-1 library using the catalog's native path key
+  gates upgrade     open a library with the catalog and require history and bookmarks to survive
   linux-check       hold the desktop entry, AppStream metadata and Flatpak manifest to packaging/linux/release.toml
   linux-package     build the signed Linux tarball, SHA256SUMS and their detached signatures
   linux-verify      check a Linux release's signatures, checksums and members, optionally installing it
@@ -84,6 +89,9 @@ pub enum TaskError {
     /// An oracle task failed.
     #[error(transparent)]
     Oracle(#[from] oracle::Error),
+    /// A release-gate task failed.
+    #[error(transparent)]
+    Gate(#[from] gates::Error),
     /// A reproducible-build task failed.
     #[error(transparent)]
     Repro(#[from] repro::Error),
@@ -156,6 +164,11 @@ pub fn run(args: &[String], root: &Path, out: &mut dyn Write) -> Result<(), Task
         && task == "import-dry-run"
     {
         return Ok(import::run(rest, out)?);
+    }
+    if let Some((task, rest)) = args.split_first()
+        && task == "gates"
+    {
+        return Ok(gates::run(rest, out)?);
     }
     if let Some((task, rest)) = args.split_first()
         && matches!(task.as_str(), "repro-check" | "repro-env")
